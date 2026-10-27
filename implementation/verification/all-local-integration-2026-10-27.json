@@ -1,0 +1,149 @@
+{
+  "date": "2026-10-27",
+  "timezone": "Europe/Istanbul",
+  "purpose": "Integrate all ready local changes without rolling back the live-accepted voice fixes",
+  "base": "01246056",
+  "qualified_source": "fbe9af4f72f99f918afaf33b953b045c085e2e3c",
+  "branch": "integrate/all-local-117",
+  "feature_sources": {
+    "qa_commits": [
+      "1307e776",
+      "d8bd2b54",
+      "6afa42da",
+      "3cf49315",
+      "e4794132",
+      "5ab97568",
+      "068c7422",
+      "273379a3",
+      "49a3a2bb",
+      "e2acafc9"
+    ],
+    "music_menu_commit": "f69d2b78",
+    "screen_patch_sha256": "e47e562169b942821f77ca40f2f06d4374ba7bb690965b3441735de82db9d47c",
+    "cpu_coverage_test_delta": "449ae49b"
+  },
+  "checks": [
+    {
+      "report": "artifacts/all-local-117/qualified-client-tests-report.json",
+      "sha256": "9bae60e83a395856caa379a0a09ed5fa2bbce4fc9de5cc87be33b25dc2973405",
+      "source": "fbe9af4f72f99f918afaf33b953b045c085e2e3c",
+      "node": "v24.22.1",
+      "source_stable": true,
+      "success": true,
+      "checks": [
+        {
+          "id": "client-test",
+          "status": "passed",
+          "summary": {
+            "passed": 4434,
+            "failed": 0,
+            "skipped": 0
+          }
+        }
+      ]
+    },
+    {
+      "report": "artifacts/all-local-117/qualified-client-build-report.json",
+      "sha256": "521fea4e7d1cee1b18b629829a678dae96822d6fa7502b9c8967042a72cd53ff",
+      "source": "fbe9af4f72f99f918afaf33b953b045c085e2e3c",
+      "node": "v24.22.1",
+      "source_stable": true,
+      "success": true,
+      "checks": [
+        {
+          "id": "client-build",
+          "status": "passed",
+          "summary": null
+        }
+      ]
+    },
+    {
+      "report": "artifacts/all-local-117/final-electron-node24-report.json",
+      "sha256": "e74b811b104c5f8da4d4c49e36cb3084318f96c8e891955dc1c2eead8039ab2f",
+      "source": "d464c34655bd28c501e18ae8823c7ff04148cadd",
+      "node": "v24.22.1",
+      "source_stable": true,
+      "success": true,
+      "checks": [
+        {
+          "id": "electron",
+          "status": "passed",
+          "summary": null
+        }
+      ]
+    }
+  ],
+  "postgres": {
+    "engine": "PostgreSQL18 isolated loopback disposable container",
+    "exit_code": 0,
+    "passed": 700,
+    "failed": 0,
+    "skipped": 0,
+    "scope": "repository and database; separate TLS certificate fixture excluded by the standard runner",
+    "source_boundary": "server sources identical from2eebd199 through qualified_source"
+  },
+  "prior_frozen_baseline": {
+    "source": "55a966af",
+    "source_stable": true,
+    "passed": [
+      "encoding",
+      "tooling",
+      "python-tools",
+      "client-lint",
+      "client-build",
+      "server",
+      "bot",
+      "e2e",
+      "acceptance-structure"
+    ],
+    "server": {
+      "passed": 3733,
+      "failed": 0,
+      "skipped": 22
+    },
+    "e2e_passed": 5,
+    "initial_failures": {
+      "client": "4428 passed,4 failed: two obsolete screen-control assumptions and async event-modal fixture leakage; fixed by test-only d464c346",
+      "electron": "two module loads raced auto-installation of missing binary; serial dependency installation and final Node24 rerun passed"
+    },
+    "optional_acceptance_complete": "pending existing global acceptance gates; no global completion claim"
+  },
+  "protected_audio_matches_base": [
+    {
+      "path": "client/src/hooks/useVoiceAutoRejoin.ts",
+      "sha256_lf": "fb4f17c20df0f4ff293627172d8f6f3e3ed4471a8881bac7a8bb9862aa11fb10"
+    },
+    {
+      "path": "client/src/hooks/useE2EEKeyProvider.ts",
+      "sha256_lf": "2900e2488987a85816fa86974996a9908658d65e5aa74992ba4438c8d55f0aa6"
+    },
+    {
+      "path": "client/src/hooks/useEncryptedRoomAdmission.ts",
+      "sha256_lf": "f2549ab4a5786687783b6f69983a0a0e4bdebdbfbb9c691703b4a2db352182b9"
+    },
+    {
+      "path": "client/src/components/voice/VoiceProvider.tsx",
+      "sha256_lf": "3cbec26bd7e0c77cd39d3fc06da0075e2e4ad347c63882806d7fca909a76a883"
+    },
+    {
+      "path": "server/musicworker/broker.go",
+      "sha256_lf": "1adb5c1636f50c895594094ca5f972957021214c49f1389c4f8bd182674accdf"
+    },
+    {
+      "path": "server/musicworker/worker.go",
+      "sha256_lf": "a20feb3251fb28084787cd271b5e202d5dd1cfd72133cf77fab70dbcd5602ff8"
+    }
+  ],
+  "not_published_here": true,
+  "publisher": "01a174ab-39dc-7851-ae10-8f051cbe0baa",
+  "remaining_publisher_deltas": [
+    "version117 and upgrade previous116 metadata",
+    "exact SQL review fingerprints",
+    "menu submenu CSS and viewport containment with separate visual and full-suite checks"
+  ],
+  "limits": [
+    "Screen hardware encoding, two-device interoperability, capture-to-display latency and packet-loss acceptance remain unmeasured",
+    "Menu live channel acceptance was unavailable after the bot left; separate production-component browser fixture used",
+    "No new tag, HF restart, stable feed or shared-index mutation by this integration task"
+  ]
+}
