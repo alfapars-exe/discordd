@@ -61,6 +61,13 @@ describe("MusicBotPanel", () => {
     fireEvent.click(await screen.findByRole("button", {name:"retryOriginal"}));
     await waitFor(()=>expect(fixture.toast).toHaveBeenCalledWith("info", "playlistItemsUnavailable"));
   });
+  it.each([false,true])("shows queue limit advisory on retry with partial=%s", async (partial) => {
+    vi.mocked(hasPendingMusicMutation).mockReturnValueOnce(true).mockReturnValue(false);
+    vi.mocked(retryMusicMutation).mockResolvedValue({success:true,data:{may_have_skipped_tracks:partial,truncated:true}});
+    render(<MusicBotPanel channelId="a" />);
+    fireEvent.click(await screen.findByRole("button", {name:"retryOriginal"}));
+    await waitFor(()=>expect(fixture.toast).toHaveBeenCalledWith("info", partial?"playlistPartialAndTruncated":"playlistTruncated"));
+  });
   it.each(["en", "tr"] as const)("distinguishes duplicate queue controls by position using real %s translations", async (language) => {
     const i18n = createInstance();
     await i18n.init({ lng: language, fallbackLng: false, defaultNS: "music", resources: { en: { music: musicEN }, tr: { music: musicTR } } });

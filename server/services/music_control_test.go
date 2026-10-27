@@ -339,3 +339,34 @@ func TestMusicControlInactiveStatePropagatesStoreFailure(t *testing.T) {
 		t.Fatalf("store failure reported inactive success: %#v %v", state, err)
 	}
 }
+
+func TestMusicControlTruncationReceiptSurvivesReplay(t *testing.T) {
+	svc, _ := guardedMusicFixture(t)
+	svc.bots["ch"].queue = make([]models.MusicTrack, maxQueueLen-1)
+	for i := range svc.bots["ch"].queue {
+		svc.bots["ch"].queue[i] = models.MusicTrack{QueueItemID: uuid.NewString(), VideoID: "existing"}
+	}
+	var extracts atomic.Int32
+	svc.extractTracksDetailedFn = func(context.Context, string, string, string) (musicMetadataResult, error) {
+		extracts.Add(1)
+		return musicMetadataResult{Tracks: []models.MusicTrack{{VideoID: "first"}, {VideoID: "second"}}, SawSkippedEntry: true}, nil
+	}
+	command := guardedCommand(t, svc, "play")
+	command.URL = "https://youtu.be/0KbRhUtFwkc"
+	first, err := svc.ApplyMusicCommand(context.Background(), "actor", "ch", command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Added     []models.MusicTrack `json:"added_tracks"`
+		Partial   bool                `json:"may_have_skipped_tracks"`
+		Truncated bool                `json:"truncated"`
+	}
+	if err = json.Unmarshal(first, &result); err != nil || len(result.Added) != 1 || !result.Partial || !result.Truncated {
+		t.Fatalf("receipt=%s err=%v", first, err)
+	}
+	second, err := svc.ApplyMusicCommand(context.Background(), "actor", "ch", command)
+	if err != nil || string(first) != string(second) || extracts.Load() != 1 || len(svc.GetState("ch").Queue) != maxQueueLen {
+		t.Fatalf("replay=%s err=%v extracts=%d", second, err, extracts.Load())
+	}
+}

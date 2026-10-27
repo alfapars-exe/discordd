@@ -199,7 +199,7 @@ func (s *musicBotService) ApplyMusicCommand(ctx context.Context, actorID, channe
 
 // persistEnqueue is called with the live bot session lock held. Its receipt and
 // queue snapshot commit together; failed extraction/connect never writes one.
-func (s *musicBotService) persistEnqueue(ctx context.Context, bot *botInstance, tracks []models.MusicTrack, actor string, mayHaveSkippedTracks bool) error {
+func (s *musicBotService) persistEnqueue(ctx context.Context, bot *botInstance, tracks []models.MusicTrack, actor string, mayHaveSkippedTracks, truncated bool) error {
 	if err := RecheckMusicAccess(ctx); err != nil {
 		return err
 	}
@@ -228,7 +228,8 @@ func (s *musicBotService) persistEnqueue(ctx context.Context, bot *botInstance, 
 	result, _ := json.Marshal(struct {
 		AddedTracks          []models.MusicTrack `json:"added_tracks"`
 		MayHaveSkippedTracks bool                `json:"may_have_skipped_tracks,omitempty"`
-	}{AddedTracks: tracks, MayHaveSkippedTracks: mayHaveSkippedTracks})
+		Truncated            bool                `json:"truncated,omitempty"`
+	}{AddedTracks: tracks, MayHaveSkippedTracks: mayHaveSkippedTracks, Truncated: truncated})
 	head := models.MusicControlHead{ChannelID: bot.channelID, ServerID: bot.serverID, SessionID: session.SessionID, Revision: session.Revision, MinimumProtocol: 2}
 	receipt, replayed, err := store.CommitMusicOperation(ctx, models.MusicOperationCommit{Operation: pending.operation, NextHead: head, Session: &session, Result: result})
 	if err != nil {

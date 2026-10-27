@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -42,11 +43,12 @@ func (s *stubMusicService) Enqueue(_ context.Context, _, _, url string) ([]model
 type stubDetailedMusicService struct {
 	*stubMusicService
 	mayHaveSkippedTracks bool
+	truncated            bool
 }
 
 func (s *stubDetailedMusicService) EnqueueWithResult(ctx context.Context, userID, channelID, url string) (services.MusicEnqueueResult, error) {
 	tracks, err := s.Enqueue(ctx, userID, channelID, url)
-	return services.MusicEnqueueResult{AddedTracks: tracks, MayHaveSkippedTracks: s.mayHaveSkippedTracks}, err
+	return services.MusicEnqueueResult{AddedTracks: tracks, MayHaveSkippedTracks: s.mayHaveSkippedTracks, Truncated: s.truncated}, err
 }
 func (s *stubMusicService) Skip(string) error                            { return nil }
 func (s *stubMusicService) Pause(string) error                           { return nil }
@@ -405,4 +407,27 @@ func jsonString(s string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+func TestPlay_ReportsQueueTruncationAndPreservesPartialContract(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprint(partial), func(t *testing.T) {
+			music := &stubDetailedMusicService{stubMusicService: &stubMusicService{}, mayHaveSkippedTracks: partial, truncated: true}
+			h := NewMusicHandler(music, stubPermResolver{}, nil)
+			rec := httptest.NewRecorder()
+			h.Play(rec, newPlayRequest(t, `{"url":"https://www.youtube.com/playlist?list=public"}`))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			var result struct {
+				Data struct {
+					Truncated bool `json:"truncated"`
+					Partial   bool `json:"may_have_skipped_tracks"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || !result.Data.Truncated || result.Data.Partial != partial {
+				t.Fatalf("body=%s err=%v", rec.Body.String(), err)
+			}
+		})
+	}
 }

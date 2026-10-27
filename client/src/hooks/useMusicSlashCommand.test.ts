@@ -36,6 +36,13 @@ describe("music command call ownership", () => {
     expect(fixture.toast).toHaveBeenCalledWith("success", "addedToQueue");
     expect(fixture.toast).toHaveBeenCalledWith("info", "playlistItemsUnavailable");
   });
+  it.each([false,true])("reports queue capacity with partial=%s", async (partial) => {
+    vi.mocked(playMusic).mockResolvedValue({ success: true, data: { added_tracks: [{}], may_have_skipped_tracks: partial, truncated:true } as PlayMusicResponse });
+    const { result } = renderHook(() => useMusicSlashCommand());
+    expect(await result.current("/play https://youtube.com/playlist?list=example")).toEqual({ handled: true, outcome: "success" });
+    expect(fixture.toast).toHaveBeenCalledWith("success", "addedToQueue");
+    expect(fixture.toast).toHaveBeenCalledWith("info", partial?"playlistPartialAndTruncated":"playlistTruncated");
+  });
   it("targets the connected voice server while browsing another server", async () => {
     const { result } = renderHook(() => useMusicSlashCommand());
     expect(await result.current("/skip")).toEqual({ handled: true, outcome: "success" });

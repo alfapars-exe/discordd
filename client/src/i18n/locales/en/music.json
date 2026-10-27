@@ -73,5 +73,7 @@
   "playSong": "Play a song…",
   "playNext": "Play next song",
   "botControls": "MusicBot controls",
-  "songQuery": "YouTube link or song name"
+  "songQuery": "YouTube link or song name",
+  "playlistTruncated": "The queue limit was reached. Only tracks that fit were added.",
+  "playlistPartialAndTruncated": "Some playlist items may be unavailable and the queue limit was reached. Only tracks that fit were added."
 }

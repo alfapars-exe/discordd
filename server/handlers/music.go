@@ -125,6 +125,7 @@ type playRequest struct {
 type playResponse struct {
 	AddedTracks          []models.MusicTrack `json:"added_tracks"`
 	MayHaveSkippedTracks bool                `json:"may_have_skipped_tracks,omitempty"`
+	Truncated            bool                `json:"truncated,omitempty"`
 }
 
 type detailedMusicEnqueuer interface {
@@ -200,11 +201,11 @@ func (h *MusicHandler) Play(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var tracks []models.MusicTrack
-	var mayHaveSkippedTracks bool
+	var mayHaveSkippedTracks, truncated bool
 	var enqueueErr error
 	if detailed, ok := h.music.(detailedMusicEnqueuer); ok {
 		result, err := detailed.EnqueueWithResult(ctx, user.ID, channelID, req.URL)
-		tracks, mayHaveSkippedTracks, enqueueErr = result.AddedTracks, result.MayHaveSkippedTracks, err
+		tracks, mayHaveSkippedTracks, truncated, enqueueErr = result.AddedTracks, result.MayHaveSkippedTracks, result.Truncated, err
 	} else {
 		tracks, enqueueErr = h.music.Enqueue(ctx, user.ID, channelID, req.URL)
 	}
@@ -238,7 +239,7 @@ func (h *MusicHandler) Play(w http.ResponseWriter, r *http.Request) {
 		pkg.ErrorCtx(r.Context(), w, http.StatusInternalServerError, "failed to queue track", err)
 		return
 	}
-	pkg.JSON(w, http.StatusOK, playResponse{AddedTracks: tracks, MayHaveSkippedTracks: mayHaveSkippedTracks})
+	pkg.JSON(w, http.StatusOK, playResponse{AddedTracks: tracks, MayHaveSkippedTracks: mayHaveSkippedTracks, Truncated: truncated})
 }
 
 // Skip — POST /api/servers/{serverId}/channels/{channelId}/music/skip

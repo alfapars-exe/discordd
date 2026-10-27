@@ -73,5 +73,7 @@
   "playSong": "Şarkı çal…",
   "playNext": "Sıradaki şarkıyı çal",
   "botControls": "MusicBot kontrolleri",
-  "songQuery": "YouTube bağlantısı veya şarkı adı"
+  "songQuery": "YouTube bağlantısı veya şarkı adı",
+  "playlistTruncated": "Kuyruk sınırına ulaşıldı. Yalnızca kuyruğa sığan parçalar eklendi.",
+  "playlistPartialAndTruncated": "Bazı liste öğeleri kullanılamıyor olabilir ve kuyruk sınırına ulaşıldı. Yalnızca kuyruğa sığan parçalar eklendi."
 }

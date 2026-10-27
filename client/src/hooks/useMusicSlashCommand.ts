@@ -77,7 +77,7 @@ export function useMusicSlashCommand() {
               return { handled: true, outcome: "failed" };
             }
             addToast("success", t("addedToQueue", { count: tracks.length }));
-            if (res.data?.may_have_skipped_tracks) addToast("info", t("playlistItemsUnavailable"));
+            if (res.data?.may_have_skipped_tracks || res.data?.truncated) addToast("info", t(res.data.may_have_skipped_tracks && res.data.truncated ? "playlistPartialAndTruncated" : res.data.truncated ? "playlistTruncated" : "playlistItemsUnavailable"));
             return { handled: true, outcome: "success" };
           }
           showMusicRequestError(res, "play");

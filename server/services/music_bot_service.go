@@ -88,6 +88,7 @@ type MusicBotService interface {
 type MusicEnqueueResult struct {
 	AddedTracks          []models.MusicTrack
 	MayHaveSkippedTracks bool
+	Truncated            bool
 }
 
 // MusicBotStopper — the shutdown-path contract, kept separate from
@@ -487,7 +488,7 @@ func (s *musicBotService) EnqueueWithResult(ctx context.Context, userID, channel
 	bot.cancelIdleTimer()
 	queueLen := len(bot.queue)
 	bot.mu.Unlock()
-	if err := s.persistEnqueue(ctx, bot, accepted, userID, sawSkippedEntry); err != nil {
+	if err := s.persistEnqueue(ctx, bot, accepted, userID, sawSkippedEntry, truncated); err != nil {
 		bot.mu.Lock()
 		bot.queue = previousQueue
 		bot.revision = previousRevision
@@ -534,7 +535,7 @@ func (s *musicBotService) EnqueueWithResult(ctx context.Context, userID, channel
 	}
 
 	s.broadcastState(bot)
-	return MusicEnqueueResult{AddedTracks: accepted, MayHaveSkippedTracks: sawSkippedEntry}, nil
+	return MusicEnqueueResult{AddedTracks: accepted, MayHaveSkippedTracks: sawSkippedEntry, Truncated: truncated}, nil
 }
 
 // lockLiveBot returns the channel's bot with bot.mu HELD, creating and
