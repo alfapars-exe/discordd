@@ -184,6 +184,104 @@ func EnsureDataExportStorage(uploadDir, archiveDir string) error {
 	return nil
 }
 
+// ensureArchiveInstanceID persists a stable random identity beside this
+// instance's private archive store. It intentionally does not derive identity
+// from hostname or a possibly shared DB. Copying an archive directory to a
+// different instance also copies this identity and is unsupported; deployments
+// that clone local storage must rotate the marker before serving traffic.
+func (r *sqliteDataExportRepo) ensureArchiveInstanceID() (string, error) {
+	r.archiveIdentityMu.Lock()
+	defer r.archiveIdentityMu.Unlock()
+	if r.archiveInstanceID != "" {
+		return r.archiveInstanceID, nil
+	}
+	if strings.TrimSpace(r.archiveDir) == "" {
+		return "", errors.New("export archive directory is not configured")
+	}
+	if r.uploadDir != "" {
+		if err := EnsureDataExportStorage(r.uploadDir, r.archiveDir); err != nil {
+			return "", err
+		}
+	}
+	if err := os.MkdirAll(r.archiveDir, 0o700); err != nil {
+		return "", fmt.Errorf("create export archive directory: %w", err)
+	}
+	marker := filepath.Join(r.archiveDir, ".instance-id")
+	readMarker := func() (string, error) {
+		info, err := os.Lstat(marker)
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 64 {
+			return "", errors.New("invalid export instance identity file")
+		}
+		data, err := os.ReadFile(marker)
+		if err != nil {
+			return "", err
+		}
+		id := strings.TrimSpace(string(data))
+		if !exportIDPattern.MatchString(id) {
+			return "", errors.New("invalid export instance identity file")
+		}
+		return id, nil
+	}
+	if id, err := readMarker(); err == nil {
+		r.archiveInstanceID = id
+		return id, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	id, err := exportID()
+	if err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(r.archiveDir, ".instance-id-tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("create temporary export identity: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if _, err = io.WriteString(tmp, id+"\n"); err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil || closeErr != nil {
+		return "", errors.Join(err, closeErr)
+	}
+	// Hard-link publication is an atomic create-if-absent operation on the
+	// same local filesystem. Readers can never observe a partially written
+	// marker, even if another process initializes the same directory or this
+	// process crashes between writing the temporary file and publication.
+	if err := os.Link(tmpPath, marker); errors.Is(err, os.ErrExist) {
+		id, err = readMarker()
+		if err != nil {
+			return "", err
+		}
+		r.archiveInstanceID = id
+		return id, nil
+	} else if err != nil {
+		return "", fmt.Errorf("publish export instance identity: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		if dir, err := os.Open(r.archiveDir); err == nil {
+			_ = dir.Sync()
+			_ = dir.Close()
+		}
+	}
+	r.archiveInstanceID = id
+	return id, nil
+}
+
+func (r *sqliteDataExportRepo) currentArchiveInstanceID() string {
+	r.archiveIdentityMu.Lock()
+	defer r.archiveIdentityMu.Unlock()
+	return r.archiveInstanceID
+}
+
 func pathsOverlap(a, b string) bool {
 	a, b = filepath.Clean(a), filepath.Clean(b)
 	if a == b {
@@ -444,9 +542,13 @@ func (r *sqliteDataExportRepo) openArchive(id, generation string) (*os.File, int
 }
 
 func (r *sqliteDataExportRepo) DownloadAttachments(ctx context.Context, userID, id string) (io.ReadCloser, int64, error) {
+	instanceID, err := r.ensureArchiveInstanceID()
+	if err != nil {
+		return nil, 0, pkg.ErrNotFound
+	}
 	var storedID string
 	var generation string
-	err := r.db.QueryRowContext(ctx, `SELECT e.id,r.lease_owner FROM data_exports e JOIN data_export_archive_reservations r ON r.job_id=e.id AND r.user_id=e.user_id AND r.state='ready' WHERE e.id=? AND e.user_id=? AND e.status='ready' AND e.attachment_status='ready' AND e.expires_at>CURRENT_TIMESTAMP AND EXISTS(SELECT 1 FROM users u WHERE u.id=e.user_id AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL))`, id, userID).Scan(&storedID, &generation)
+	err = r.db.QueryRowContext(ctx, `SELECT e.id,r.lease_owner FROM data_exports e JOIN data_export_archive_reservations r ON r.job_id=e.id AND r.user_id=e.user_id AND r.state='ready' AND r.instance_id=? WHERE e.id=? AND e.user_id=? AND e.status='ready' AND e.attachment_status='ready' AND e.archive_instance_id=? AND e.archive_owner_token=? || ':' || e.id AND e.expires_at>CURRENT_TIMESTAMP AND EXISTS(SELECT 1 FROM users u WHERE u.id=e.user_id AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL))`, instanceID, id, userID, instanceID, instanceID).Scan(&storedID, &generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, pkg.ErrNotFound
 	}
@@ -464,6 +566,9 @@ func (r *sqliteDataExportRepo) StartPendingArchives(ctx context.Context) error {
 		return nil
 	}
 	if err := EnsureDataExportStorage(r.uploadDir, r.archiveDir); err != nil {
+		return err
+	}
+	if _, err := r.ensureArchiveInstanceID(); err != nil {
 		return err
 	}
 	cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -555,9 +660,13 @@ type pendingExportArchive struct {
 }
 
 func (r *sqliteDataExportRepo) claimPendingArchive(ctx context.Context) (*pendingExportArchive, error) {
+	instanceID, err := r.ensureArchiveInstanceID()
+	if err != nil {
+		return nil, err
+	}
 	for {
 		var job pendingExportArchive
-		err := r.db.QueryRowContext(ctx, `SELECT id,user_id,COALESCE(attachment_payload,''),expires_at FROM data_exports WHERE status='ready' AND attachment_status='pending' AND expires_at>CURRENT_TIMESTAMP AND NOT EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.user_id=data_exports.user_id AND r.state='building') AND EXISTS(SELECT 1 FROM users u WHERE u.id=data_exports.user_id AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)) ORDER BY created_at,id LIMIT 1`).Scan(&job.id, &job.userID, &job.attachmentPayload, &job.expiresAt)
+		err := r.db.QueryRowContext(ctx, `SELECT id,user_id,COALESCE(attachment_payload,''),expires_at FROM data_exports WHERE status='ready' AND attachment_status='pending' AND archive_instance_id=? AND archive_owner_token=? || ':' || id AND expires_at>CURRENT_TIMESTAMP AND NOT EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.user_id=data_exports.user_id AND r.state='building') AND EXISTS(SELECT 1 FROM users u WHERE u.id=data_exports.user_id AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)) ORDER BY created_at,id LIMIT 1`, instanceID, instanceID).Scan(&job.id, &job.userID, &job.attachmentPayload, &job.expiresAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -586,7 +695,7 @@ func (r *sqliteDataExportRepo) claimPendingArchive(ctx context.Context) (*pendin
 				quota = true
 				return errArchiveQuota
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,lease_until) VALUES(?,?,1,'building',?,?,?)`, job.id, job.userID, job.expiresAt, workerID, time.Now().UTC().Add(exportArchiveLease)); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,lease_until,instance_id) VALUES(?,?,1,'building',?,?,?,?)`, job.id, job.userID, job.expiresAt, workerID, time.Now().UTC().Add(exportArchiveLease), instanceID); err != nil {
 				return err
 			}
 			result, err := tx.ExecContext(ctx, `UPDATE data_exports SET attachment_status='building',attachment_error=NULL WHERE id=? AND attachment_status='pending' AND expires_at>CURRENT_TIMESTAMP AND NOT EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.user_id=data_exports.user_id AND r.state='building' AND r.job_id<>data_exports.id)`, job.id)
@@ -790,7 +899,7 @@ func (r *sqliteDataExportRepo) reserveArchiveBudget(ctx context.Context, job pen
 			return errArchiveQuota
 		}
 		if errors.Is(lookupErr, sql.ErrNoRows) {
-			_, err = tx.ExecContext(ctx, `INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,lease_until) VALUES(?,?,?,'building',?,?,?)`, job.id, job.userID, amount, job.expiresAt, workerID, time.Now().UTC().Add(exportArchiveLease))
+			_, err = tx.ExecContext(ctx, `INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,lease_until,instance_id) VALUES(?,?,?,'building',?,?,?,?)`, job.id, job.userID, amount, job.expiresAt, workerID, time.Now().UTC().Add(exportArchiveLease), r.currentArchiveInstanceID())
 			return err
 		}
 		result, err = tx.ExecContext(ctx, `UPDATE data_export_archive_reservations SET reserved_bytes=?,lease_until=? WHERE job_id=? AND user_id=? AND state='building' AND lease_owner=?`, amount, time.Now().UTC().Add(exportArchiveLease), job.id, job.userID, workerID)
@@ -921,8 +1030,8 @@ func (r *sqliteDataExportRepo) releaseArchiveReservation(ctx context.Context, id
 			return err
 		}
 		var amount int64
-		var state, leaseOwner string
-		err := tx.QueryRowContext(ctx, `SELECT reserved_bytes,state,COALESCE(lease_owner,'') FROM data_export_archive_reservations WHERE job_id=?`, id).Scan(&amount, &state, &leaseOwner)
+		var state, leaseOwner, instanceID string
+		err := tx.QueryRowContext(ctx, `SELECT reserved_bytes,state,COALESCE(lease_owner,''),COALESCE(instance_id,'') FROM data_export_archive_reservations WHERE job_id=?`, id).Scan(&amount, &state, &leaseOwner, &instanceID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -935,7 +1044,16 @@ func (r *sqliteDataExportRepo) releaseArchiveReservation(ctx context.Context, id
 		if workerID == "" && state == "building" {
 			return nil
 		}
-		result, err := tx.ExecContext(ctx, `DELETE FROM data_export_archive_reservations WHERE job_id=? AND state=? AND COALESCE(lease_owner,'')=?`, id, state, leaseOwner)
+		currentInstanceID := r.currentArchiveInstanceID()
+		if workerID == "" && currentInstanceID != "" && instanceID != currentInstanceID {
+			return nil
+		}
+		var result sql.Result
+		if workerID == "" && currentInstanceID != "" {
+			result, err = tx.ExecContext(ctx, `DELETE FROM data_export_archive_reservations WHERE job_id=? AND state=? AND COALESCE(lease_owner,'')=? AND instance_id=?`, id, state, leaseOwner, currentInstanceID)
+		} else {
+			result, err = tx.ExecContext(ctx, `DELETE FROM data_export_archive_reservations WHERE job_id=? AND state=? AND COALESCE(lease_owner,'')=?`, id, state, leaseOwner)
+		}
 		if err != nil {
 			return err
 		}
@@ -971,11 +1089,15 @@ func (r *sqliteDataExportRepo) cleanupSupersededArchive(ctx context.Context, id 
 	if raw == nil {
 		return
 	}
+	instanceID := r.currentArchiveInstanceID()
+	if instanceID == "" {
+		return
+	}
 	_ = database.WithTx(cleanupCtx, raw, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(cleanupCtx, `UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1`); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(cleanupCtx, `UPDATE data_export_archive_reservations SET state='abandoned',lease_until=NULL WHERE job_id=? AND state='ready'`, id)
+		_, err := tx.ExecContext(cleanupCtx, `UPDATE data_export_archive_reservations SET state='abandoned',lease_until=NULL WHERE job_id=? AND state='ready' AND instance_id=?`, id, instanceID)
 		return err
 	})
 }
@@ -1044,6 +1166,9 @@ func (r *sqliteDataExportRepo) PurgeExpired(ctx context.Context) error {
 		if err := EnsureDataExportStorage(r.uploadDir, r.archiveDir); err != nil {
 			return err
 		}
+		if _, err := r.ensureArchiveInstanceID(); err != nil {
+			return err
+		}
 		if err := r.recoverExpiredArchiveLeases(ctx); err != nil {
 			return err
 		}
@@ -1058,6 +1183,10 @@ func (r *sqliteDataExportRepo) removeStaleArchives(ctx context.Context) error {
 	if r.archiveDir == "" {
 		return nil
 	}
+	instanceID, err := r.ensureArchiveInstanceID()
+	if err != nil {
+		return err
+	}
 	entries, err := os.ReadDir(r.archiveDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1065,7 +1194,7 @@ func (r *sqliteDataExportRepo) removeStaleArchives(ctx context.Context) error {
 		}
 		return err
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT e.id,r.lease_owner FROM data_exports e JOIN data_export_archive_reservations r ON r.job_id=e.id AND r.user_id=e.user_id AND r.state='ready' WHERE e.status='ready' AND e.attachment_status='ready' AND e.expires_at>CURRENT_TIMESTAMP AND EXISTS(SELECT 1 FROM users u WHERE u.id=e.user_id AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL))`)
+	rows, err := r.db.QueryContext(ctx, `SELECT e.id,r.lease_owner FROM data_exports e JOIN data_export_archive_reservations r ON r.job_id=e.id AND r.user_id=e.user_id AND r.state='ready' WHERE (r.instance_id=? OR r.instance_id IS NULL) AND e.status='ready' AND e.attachment_status='ready' AND (e.archive_instance_id=? OR e.archive_instance_id IS NULL) AND (e.archive_owner_token=e.archive_instance_id || ':' || e.id OR e.archive_owner_token IS NULL) AND e.expires_at>CURRENT_TIMESTAMP AND EXISTS(SELECT 1 FROM users u WHERE u.id=e.user_id AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL))`, instanceID, instanceID)
 	if err != nil {
 		return err
 	}
@@ -1085,7 +1214,7 @@ func (r *sqliteDataExportRepo) removeStaleArchives(ctx context.Context) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	building, err := r.db.QueryContext(ctx, `SELECT job_id,lease_owner FROM data_export_archive_reservations WHERE state='building'`)
+	building, err := r.db.QueryContext(ctx, `SELECT job_id,lease_owner FROM data_export_archive_reservations WHERE state='building' AND (instance_id=? OR instance_id IS NULL)`, instanceID)
 	if err != nil {
 		return err
 	}
@@ -1105,12 +1234,34 @@ func (r *sqliteDataExportRepo) removeStaleArchives(ctx context.Context) error {
 	if err := building.Close(); err != nil {
 		return err
 	}
+	foreignRows, err := r.db.QueryContext(ctx, `SELECT job_id,COALESCE(lease_owner,'') FROM data_export_archive_reservations WHERE state IN ('building','ready','abandoned') AND (instance_id IS NULL OR instance_id<>?)`, instanceID)
+	if err != nil {
+		return err
+	}
+	foreignProtected := make(map[string]struct{})
+	for foreignRows.Next() {
+		var id, generation string
+		if err := foreignRows.Scan(&id, &generation); err != nil {
+			_ = foreignRows.Close()
+			return err
+		}
+		if exportIDPattern.MatchString(id) && exportIDPattern.MatchString(generation) {
+			foreignProtected[id+"-"+generation] = struct{}{}
+		}
+	}
+	if err := foreignRows.Err(); err != nil {
+		_ = foreignRows.Close()
+		return err
+	}
+	if err := foreignRows.Close(); err != nil {
+		return err
+	}
 	type abandonedLease struct {
 		generation string
 		expires    time.Time
 	}
 	abandoned := make(map[string]abandonedLease)
-	abandonedRows, err := r.db.QueryContext(ctx, `SELECT job_id,lease_owner,expires_at FROM data_export_archive_reservations WHERE state='abandoned'`)
+	abandonedRows, err := r.db.QueryContext(ctx, `SELECT job_id,lease_owner,expires_at FROM data_export_archive_reservations WHERE state='abandoned' AND (instance_id=? OR instance_id IS NULL)`, instanceID)
 	if err != nil {
 		return err
 	}
@@ -1130,7 +1281,7 @@ func (r *sqliteDataExportRepo) removeStaleArchives(ctx context.Context) error {
 	if err := abandonedRows.Close(); err != nil {
 		return err
 	}
-	ready, err := r.db.QueryContext(ctx, `SELECT job_id,lease_owner,expires_at FROM data_export_archive_reservations WHERE state='ready'`)
+	ready, err := r.db.QueryContext(ctx, `SELECT job_id,lease_owner,expires_at FROM data_export_archive_reservations WHERE state='ready' AND instance_id=?`, instanceID)
 	if err != nil {
 		return err
 	}
@@ -1176,6 +1327,9 @@ func (r *sqliteDataExportRepo) removeStaleArchives(ctx context.Context) error {
 				generationStart := len(".tmp-") + 48 + 1
 				generation := name[generationStart : generationStart+48]
 				key := id + "-" + generation
+				if _, keep := foreignProtected[key]; keep {
+					continue
+				}
 				if _, keep := buildingKeys[key]; keep {
 					continue
 				}
@@ -1200,6 +1354,9 @@ func (r *sqliteDataExportRepo) removeStaleArchives(ctx context.Context) error {
 		}
 		id, generation := parts[0], parts[1]
 		key := id + "-" + generation
+		if _, keep := foreignProtected[key]; keep {
+			continue
+		}
 		if _, ok := active[key]; ok {
 			continue
 		}
@@ -1252,8 +1409,8 @@ func (r *sqliteDataExportRepo) abandonOrphanedReadyArchive(ctx context.Context, 
 		if _, err := tx.ExecContext(ctx, `UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1`); err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE data_export_archive_reservations SET state='abandoned',lease_until=NULL WHERE job_id=? AND lease_owner=? AND state='ready'
-			AND NOT EXISTS(SELECT 1 FROM data_exports e JOIN users u ON u.id=e.user_id WHERE e.id=data_export_archive_reservations.job_id AND e.user_id=data_export_archive_reservations.user_id AND e.status='ready' AND e.attachment_status='ready' AND e.expires_at>CURRENT_TIMESTAMP AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL))`, item.id, item.generation)
+		result, err := tx.ExecContext(ctx, `UPDATE data_export_archive_reservations SET state='abandoned',lease_until=NULL WHERE job_id=? AND lease_owner=? AND state='ready' AND instance_id=?
+			AND NOT EXISTS(SELECT 1 FROM data_exports e JOIN users u ON u.id=e.user_id WHERE e.id=data_export_archive_reservations.job_id AND e.user_id=data_export_archive_reservations.user_id AND e.archive_instance_id=data_export_archive_reservations.instance_id AND e.archive_owner_token=e.archive_instance_id || ':' || e.id AND e.status='ready' AND e.attachment_status='ready' AND e.expires_at>CURRENT_TIMESTAMP AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL))`, item.id, item.generation, r.currentArchiveInstanceID())
 		if err != nil {
 			return err
 		}
@@ -1266,7 +1423,7 @@ func (r *sqliteDataExportRepo) abandonOrphanedReadyArchive(ctx context.Context, 
 			return nil
 		}
 		var exists int
-		err = tx.QueryRowContext(ctx, `SELECT 1 FROM data_exports e JOIN data_export_archive_reservations r ON r.job_id=e.id AND r.user_id=e.user_id AND r.state='ready' AND r.lease_owner=? JOIN users u ON u.id=e.user_id WHERE e.id=? AND e.status='ready' AND e.attachment_status='ready' AND e.expires_at>CURRENT_TIMESTAMP AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)`, item.generation, item.id).Scan(&exists)
+		err = tx.QueryRowContext(ctx, `SELECT 1 FROM data_exports e JOIN data_export_archive_reservations r ON r.job_id=e.id AND r.user_id=e.user_id AND r.state='ready' AND r.lease_owner=? AND r.instance_id=? JOIN users u ON u.id=e.user_id WHERE e.id=? AND e.archive_instance_id=r.instance_id AND e.archive_owner_token=e.archive_instance_id || ':' || e.id AND e.status='ready' AND e.attachment_status='ready' AND e.expires_at>CURRENT_TIMESTAMP AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)`, item.generation, r.currentArchiveInstanceID(), item.id).Scan(&exists)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}

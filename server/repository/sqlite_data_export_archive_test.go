@@ -204,8 +204,10 @@ func TestDataExportMissingAttachmentFailsWithoutPublication(t *testing.T) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	if len(entries) != 0 {
-		t.Fatalf("failed export left archive files: %v", entries)
+	for _, entry := range entries {
+		if entry.Name() != ".instance-id" {
+			t.Fatalf("failed export left archive payload: %v", entries)
+		}
 	}
 }
 
@@ -238,12 +240,21 @@ func TestDataExportPendingArchiveResumesAfterRepositoryRestart(t *testing.T) {
 	if job.AttachmentsStatus != "pending" {
 		t.Fatalf("created archive status = %q, want pending", job.AttachmentsStatus)
 	}
+	firstInstanceID := firstProcess.archiveInstanceID
 	if err := firstProcess.StopArchiveWorker(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	// A fresh repository instance observes the durable pending record and starts
 	// a worker, matching process restart recovery rather than a request retry.
 	restarted := NewSQLiteDataExportRepo(wrapForRepo(db), options)
+	restartedRepo := restarted.(*sqliteDataExportRepo)
+	restartedInstanceID, err := restartedRepo.ensureArchiveInstanceID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restartedInstanceID != firstInstanceID {
+		t.Fatalf("persistent archive identity changed across restart: %q -> %q", firstInstanceID, restartedInstanceID)
+	}
 	if err := restarted.StartPendingArchives(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -283,21 +294,27 @@ func TestDataExportStartPendingDoesNotReviveStoppedRepository(t *testing.T) {
 func TestDataExportCanceledArchiveWorkerFailsClosedAndReleasesBudget(t *testing.T) {
 	db := newTestDB(t)
 	jobID, workerID := strings.Repeat("5", 48), strings.Repeat("6", 48)
+	archiveDir := t.TempDir()
+	ownerRepo := &sqliteDataExportRepo{db: wrapForRepo(db), archiveDir: archiveDir}
+	instanceID, err := ownerRepo.ensureArchiveInstanceID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	expires := time.Now().UTC().Add(time.Hour)
 	execSeed(t, db, []seedStmt{
 		{q: `INSERT INTO users(id,username,password_hash) VALUES('cancel-export-owner','cancelexport','x')`},
 	})
 	payload := `{"channel_attachments":[],"direct_message_attachments":[],"group_attachments":[]}`
-	if _, err := db.Conn.Exec(`INSERT INTO data_exports(id,user_id,status,payload,expires_at,attachment_status) VALUES(?,?,'ready',?,?,'building')`, jobID, "cancel-export-owner", payload, expires); err != nil {
+	if _, err := db.Conn.Exec(`INSERT INTO data_exports(id,user_id,status,payload,expires_at,attachment_status,archive_instance_id,archive_owner_token) VALUES(?,?,'ready',?,?,'building',?,?)`, jobID, "cancel-export-owner", payload, expires, instanceID, instanceID+":"+jobID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Conn.Exec(`INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,lease_until) VALUES(?,?,1,'building',?,?,?)`, jobID, "cancel-export-owner", expires, workerID, expires); err != nil {
+	if _, err := db.Conn.Exec(`INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,lease_until,instance_id) VALUES(?,?,1,'building',?,?,?,?)`, jobID, "cancel-export-owner", expires, workerID, expires, instanceID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Conn.Exec(`UPDATE data_export_archive_budget SET reserved_bytes=1 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
-	repo := &sqliteDataExportRepo{db: wrapForRepo(db), maxArchiveBytes: 1 << 20, maxTotalArchiveBytes: 1 << 20}
+	repo := &sqliteDataExportRepo{db: wrapForRepo(db), archiveDir: archiveDir, archiveInstanceID: instanceID, maxArchiveBytes: 1 << 20, maxTotalArchiveBytes: 1 << 20}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	repo.processPendingArchive(ctx, pendingExportArchive{id: jobID, userID: "cancel-export-owner", attachmentPayload: `[]`, workerID: workerID})
@@ -317,27 +334,27 @@ func TestDataExportCanceledArchiveWorkerFailsClosedAndReleasesBudget(t *testing.
 	}
 }
 
-func TestDataExportLegacyPendingArchiveWithoutInternalSnapshotFailsClosedAndReleasesBudget(t *testing.T) {
+func TestDataExportLegacyArchiveWithoutInstanceOwnerIsNotClaimed(t *testing.T) {
 	db := newTestDB(t)
 	jobID := strings.Repeat("7", 48)
 	expires := time.Now().UTC().Add(time.Hour)
-	execSeed(t, db, []seedStmt{{q: `INSERT INTO users(id,username,password_hash) VALUES('legacy-archive-owner','legacyarchive','x')`}})
-	// Simulate a pending export created before attachment_payload existed. The
-	// public payload still has attachment metadata, but the worker must not
-	// reconstruct a private snapshot from the downloadable JSON document.
-	legacyPayload := `{"channel_attachments":[{"id":"old-file","file_url":"/uploads/old-file"}]}`
-	if _, err := db.Conn.Exec(`INSERT INTO data_exports(id,user_id,status,payload,expires_at,attachment_status) VALUES(?,?,'ready',?,?,'pending')`, jobID, "legacy-archive-owner", legacyPayload, expires); err != nil {
+	root := t.TempDir()
+	uploads, archives := filepath.Join(root, "uploads"), filepath.Join(root, "archives")
+	if err := os.MkdirAll(uploads, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	repo := &sqliteDataExportRepo{db: wrapForRepo(db), maxTotalArchiveBytes: 1 << 20}
+	execSeed(t, db, []seedStmt{{q: `INSERT INTO users(id,username,password_hash) VALUES('legacy-archive-owner','legacyarchive','x')`}})
+	// Legacy unowned rows are terminalized by migration rather than guessed to
+	// belong to the first instance which starts after upgrade.
+	legacyPayload := `{"channel_attachments":[{"id":"old-file","file_url":"/uploads/old-file"}]}`
+	if _, err := db.Conn.Exec(`INSERT INTO data_exports(id,user_id,status,payload,expires_at,attachment_status,attachment_error) VALUES(?,?,'ready',?,?,'failed','instance_owner_unknown')`, jobID, "legacy-archive-owner", legacyPayload, expires); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewSQLiteDataExportRepo(wrapForRepo(db), DataExportStorageOptions{UploadDir: uploads, ArchiveDir: archives}).(*sqliteDataExportRepo)
 	job, err := repo.claimPendingArchive(context.Background())
-	if err != nil || job == nil {
-		t.Fatalf("claim legacy pending export = %#v, %v", job, err)
+	if err != nil || job != nil {
+		t.Fatalf("unowned legacy pending export must not be built on this instance: %#v, %v", job, err)
 	}
-	if job.attachmentPayload != "" {
-		t.Fatalf("legacy internal snapshot unexpectedly populated: %q", job.attachmentPayload)
-	}
-	repo.processPendingArchive(context.Background(), *job)
 	var status, code string
 	if err := db.Conn.QueryRow(`SELECT attachment_status,attachment_error FROM data_exports WHERE id=?`, jobID).Scan(&status, &code); err != nil {
 		t.Fatal(err)
@@ -349,8 +366,8 @@ func TestDataExportLegacyPendingArchiveWithoutInternalSnapshotFailsClosedAndRele
 	if err := db.Conn.QueryRow(`SELECT reserved_bytes FROM data_export_archive_budget WHERE id=1`).Scan(&budget); err != nil {
 		t.Fatal(err)
 	}
-	if status != "failed" || code != "snapshot_unavailable" || reservations != 0 || budget != 0 {
-		t.Fatalf("legacy snapshot recovery status/error/reservations/budget = %q/%q/%d/%d", status, code, reservations, budget)
+	if status != "failed" || code != "instance_owner_unknown" || reservations != 0 || budget != 0 {
+		t.Fatalf("unowned legacy archive status/error/reservations/budget = %q/%q/%d/%d", status, code, reservations, budget)
 	}
 }
 
@@ -377,8 +394,15 @@ func waitForArchiveStatus(t *testing.T, repo DataExportRepository, userID, jobID
 
 func TestDataExportArchiveBudgetSerializesConcurrentReservations(t *testing.T) {
 	db := newTestDB(t)
-	first := &sqliteDataExportRepo{db: wrapForRepo(db), maxTotalArchiveBytes: 100}
-	second := &sqliteDataExportRepo{db: wrapForRepo(db), maxTotalArchiveBytes: 100}
+	root := t.TempDir()
+	first := &sqliteDataExportRepo{db: wrapForRepo(db), archiveDir: filepath.Join(root, "first"), maxTotalArchiveBytes: 100}
+	second := &sqliteDataExportRepo{db: wrapForRepo(db), archiveDir: filepath.Join(root, "second"), maxTotalArchiveBytes: 100}
+	if _, err := first.ensureArchiveInstanceID(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.ensureArchiveInstanceID(); err != nil {
+		t.Fatal(err)
+	}
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	for i, repo := range []*sqliteDataExportRepo{first, second} {
@@ -431,11 +455,18 @@ func TestDataExportArchiveExpiredLeaseKeepsBudgetUntilFilesAreGone(t *testing.T)
 		t.Fatal(err)
 	}
 	repo := &sqliteDataExportRepo{db: wrapForRepo(db), archiveDir: archives, maxTotalArchiveBytes: 100}
+	instanceID, err := repo.ensureArchiveInstanceID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	job := pendingExportArchive{id: jobID, userID: "crashed-owner", expiresAt: time.Now().Add(time.Hour)}
 	if err := repo.reserveArchiveBudget(context.Background(), job, workerID, 50); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Conn.Exec(`UPDATE data_export_archive_reservations SET lease_until=datetime('now','-1 second') WHERE job_id=?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Conn.Exec(`UPDATE data_export_archive_reservations SET instance_id=? WHERE job_id=?`, instanceID, jobID); err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.recoverExpiredArchiveLeases(context.Background()); err != nil {
@@ -475,7 +506,10 @@ func TestDataExportArchiveExpiredLeaseKeepsBudgetUntilFilesAreGone(t *testing.T)
 func TestDataExportArchiveRecoverySerializesWithConcurrentReservation(t *testing.T) {
 	db := newTestDB(t)
 	jobID, workerID := strings.Repeat("e", 48), strings.Repeat("f", 48)
-	repo := &sqliteDataExportRepo{db: wrapForRepo(db), maxTotalArchiveBytes: 100}
+	repo := &sqliteDataExportRepo{db: wrapForRepo(db), archiveDir: t.TempDir(), maxTotalArchiveBytes: 100}
+	if _, err := repo.ensureArchiveInstanceID(); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.reserveArchiveBudget(context.Background(), pendingExportArchive{id: jobID, userID: "expired-user", expiresAt: time.Now().Add(time.Hour)}, workerID, 40); err != nil {
 		t.Fatal(err)
 	}
@@ -519,14 +553,18 @@ func TestDataExportArchiveStaleSnapshotCannotAbandonNewPublication(t *testing.T)
 	jobID, generation := strings.Repeat("3", 48), strings.Repeat("4", 48)
 	archives := t.TempDir()
 	repo := &sqliteDataExportRepo{db: wrapForRepo(db), archiveDir: archives, maxTotalArchiveBytes: 1 << 20}
+	instanceID, err := repo.ensureArchiveInstanceID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	expires := time.Now().UTC().Add(time.Hour)
 	execSeed(t, db, []seedStmt{
 		{q: `INSERT INTO users(id,username,password_hash) VALUES('publication-race-owner','publicationrace','x')`},
 	})
-	if _, err := db.Conn.Exec(`INSERT INTO data_exports(id,user_id,status,payload,expires_at,attachment_status) VALUES(?,?,'ready','{}',?,'ready')`, jobID, "publication-race-owner", expires); err != nil {
+	if _, err := db.Conn.Exec(`INSERT INTO data_exports(id,user_id,status,payload,expires_at,attachment_status,archive_instance_id,archive_owner_token) VALUES(?,?,'ready','{}',?,'ready',?,?)`, jobID, "publication-race-owner", expires, instanceID, instanceID+":"+jobID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Conn.Exec(`INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner) VALUES(?,?,25,'ready',?,?)`, jobID, "publication-race-owner", expires, generation); err != nil {
+	if _, err := db.Conn.Exec(`INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,instance_id) VALUES(?,?,25,'ready',?,?,?)`, jobID, "publication-race-owner", expires, generation, instanceID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Conn.Exec(`UPDATE data_export_archive_budget SET reserved_bytes=25 WHERE id=1`); err != nil {
@@ -591,7 +629,10 @@ func TestPostgresArchiveRecoveryHonorsCancellationWhileBudgetRowIsLocked(t *test
 
 func TestDataExportArchiveReservationsSerializePerUser(t *testing.T) {
 	db := newTestDB(t)
-	repo := &sqliteDataExportRepo{db: wrapForRepo(db), maxTotalArchiveBytes: 100}
+	repo := &sqliteDataExportRepo{db: wrapForRepo(db), archiveDir: t.TempDir(), maxTotalArchiveBytes: 100}
+	if _, err := repo.ensureArchiveInstanceID(); err != nil {
+		t.Fatal(err)
+	}
 	if err := repo.reserveArchiveBudget(context.Background(), pendingExportArchive{id: "job-one", userID: "same-user"}, "worker-one", 20); err != nil {
 		t.Fatal(err)
 	}

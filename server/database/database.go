@@ -292,6 +292,9 @@ func (db *DB) runMigrations(migrationsFS fs.FS) error {
 					return fmt.Errorf("failed to read bootstrap migration %s: %w", file, err)
 				}
 				if isBootstrapSafeAdditiveMigration(string(content)) {
+					if err := prepareBootstrapMigration(tx, file, string(content), migrationsFS); err != nil {
+						return fmt.Errorf("failed to prepare bootstrap migration %s: %w", file, err)
+					}
 					if err := execStatementsTx(tx, file, string(content)); err != nil {
 						return fmt.Errorf("failed to apply bootstrap-safe migration %s: %w", file, err)
 					}
@@ -341,6 +344,97 @@ func (db *DB) runMigrations(migrationsFS fs.FS) error {
 func isBootstrapSafeAdditiveMigration(content string) bool {
 	firstLine := strings.TrimSpace(strings.SplitN(content, "\n", 2)[0])
 	return strings.TrimSuffix(firstLine, "\r") == "-- bootstrap-safe: additive"
+}
+
+// prepareBootstrapMigration repairs prerequisites for the one additive
+// migration whose schema may not exist in a very old, partially migrated
+// database. Historical migrations are normally recorded without execution
+// during bootstrap; this narrowly reconstructs the data-export base schema
+// needed by migration 147, without replaying unrelated historical DDL.
+func prepareBootstrapMigration(tx *sql.Tx, filename, content string, migrations fs.FS) error {
+	if filename != "147_data_export_archive_instances.sql" || !strings.Contains(content, "-- bootstrap-prepare: data-export-archive-base") {
+		return nil
+	}
+	var exists int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='data_exports'`).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		base, err := fs.ReadFile(migrations, "105_data_exports.sql")
+		if err != nil {
+			return fmt.Errorf("read base data-export migration: %w", err)
+		}
+		if err := execStatementsTx(tx, "105_data_exports.sql", string(base)); err != nil {
+			return err
+		}
+	}
+
+	columns, err := sqliteTableColumns(tx, "data_exports")
+	if err != nil {
+		return err
+	}
+	for _, required := range []string{"id", "user_id", "status", "payload", "error_code", "created_at", "expires_at"} {
+		if !columns[required] {
+			return fmt.Errorf("existing data_exports table is missing core column %q", required)
+		}
+	}
+	for _, column := range []struct{ name, declaration string }{
+		{"attachment_status", "TEXT NOT NULL DEFAULT 'not_configured' CHECK (attachment_status IN ('none','not_configured','pending','building','ready','failed'))"},
+		{"attachment_error", "TEXT"},
+		{"attachment_payload", "TEXT"},
+	} {
+		if columns[column.name] {
+			continue
+		}
+		if _, err := tx.Exec("ALTER TABLE data_exports ADD COLUMN " + column.name + " " + column.declaration); err != nil {
+			return fmt.Errorf("add data_exports.%s: %w", column.name, err)
+		}
+	}
+
+	archiveBase, err := fs.ReadFile(migrations, "146_data_export_archives.sql")
+	if err != nil {
+		return fmt.Errorf("read archive base migration: %w", err)
+	}
+	var idempotentBase []string
+	for _, statement := range splitStatements(string(archiveBase)) {
+		core := strings.TrimSpace(statement)
+		for strings.HasPrefix(core, "--") {
+			if newline := strings.IndexByte(core, '\n'); newline >= 0 {
+				core = strings.TrimSpace(core[newline+1:])
+			} else {
+				core = ""
+			}
+		}
+		if core == "" || strings.HasPrefix(strings.ToUpper(core), "ALTER TABLE DATA_EXPORTS ADD COLUMN") {
+			continue
+		}
+		idempotentBase = append(idempotentBase, statement+";")
+	}
+	return execStatementsTx(tx, "146_data_export_archives.sql (bootstrap prerequisites)", strings.Join(idempotentBase, "\n"))
+}
+
+func sqliteTableColumns(queryer interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, table string) (map[string]bool, error) {
+	if table != "data_exports" && table != "data_export_archive_reservations" && table != "data_export_archive_budget" {
+		return nil, fmt.Errorf("unsupported bootstrap table %q", table)
+	}
+	rows, err := queryer.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns := make(map[string]bool)
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return nil, err
+		}
+		columns[name] = true
+	}
+	return columns, rows.Err()
 }
 
 // applyMigrationFile runs all statements in a single transaction so a

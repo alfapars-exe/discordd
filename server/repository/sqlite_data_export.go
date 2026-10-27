@@ -38,6 +38,8 @@ type sqliteDataExportRepo struct {
 	workerCtx            context.Context
 	workerCancel         context.CancelFunc
 	workerDone           chan struct{}
+	archiveIdentityMu    sync.Mutex
+	archiveInstanceID    string
 }
 
 func NewSQLiteDataExportRepo(db database.TxQuerier, options ...DataExportStorageOptions) DataExportRepository {
@@ -61,6 +63,13 @@ func exportID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+func nullableExportInstanceID(id string) any {
+	if id == "" {
+		return nil
+	}
+	return id
 }
 
 func (r *sqliteDataExportRepo) Create(ctx context.Context, user *models.User) (*models.DataExportJob, error) {
@@ -197,6 +206,15 @@ func (r *sqliteDataExportRepo) Create(ctx context.Context, user *models.User) (*
 			attachmentStatus = "pending"
 		}
 	}
+	archiveInstanceID := ""
+	archiveOwnerToken := ""
+	if attachmentStatus == "pending" {
+		archiveInstanceID, err = r.ensureArchiveInstanceID()
+		if err != nil {
+			return nil, err
+		}
+		archiveOwnerToken = archiveInstanceID + ":" + id
+	}
 	expires := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
 	raw := database.RawDB(r.db)
 	if raw == nil {
@@ -229,12 +247,12 @@ func (r *sqliteDataExportRepo) Create(ctx context.Context, user *models.User) (*
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM data_exports WHERE user_id=?`, user.ID).Scan(&supersededID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO data_exports(id,user_id,status,payload,expires_at,attachment_status,attachment_error,attachment_payload) VALUES(?,?,'ready',?,?,?,NULL,?)
-		 ON CONFLICT(user_id) DO UPDATE SET id=excluded.id,status='ready',payload=excluded.payload,error_code=NULL,created_at=CURRENT_TIMESTAMP,expires_at=excluded.expires_at,attachment_status=excluded.attachment_status,attachment_error=NULL,attachment_payload=excluded.attachment_payload`, id, user.ID, string(payload), expires, attachmentStatus, string(attachmentPayload)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO data_exports(id,user_id,status,payload,expires_at,attachment_status,attachment_error,attachment_payload,archive_instance_id,archive_owner_token) VALUES(?,?,'ready',?,?,?,NULL,?,?,?)
+		 ON CONFLICT(user_id) DO UPDATE SET id=excluded.id,status='ready',payload=excluded.payload,error_code=NULL,created_at=CURRENT_TIMESTAMP,expires_at=excluded.expires_at,attachment_status=excluded.attachment_status,attachment_error=NULL,attachment_payload=excluded.attachment_payload,archive_instance_id=excluded.archive_instance_id,archive_owner_token=excluded.archive_owner_token`, id, user.ID, string(payload), expires, attachmentStatus, string(attachmentPayload), nullableExportInstanceID(archiveInstanceID), nullableExportInstanceID(archiveOwnerToken)); err != nil {
 			return err
 		}
 		var err error
-		job, err = (&sqliteDataExportRepo{db: tx, uploadDir: r.uploadDir, archiveDir: r.archiveDir}).Get(ctx, user.ID, id)
+		job, err = (&sqliteDataExportRepo{db: tx, uploadDir: r.uploadDir, archiveDir: r.archiveDir, archiveInstanceID: archiveInstanceID}).Get(ctx, user.ID, id)
 		return err
 	})
 	if err == nil {
