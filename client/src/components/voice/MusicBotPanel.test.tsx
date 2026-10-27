@@ -211,6 +211,18 @@ describe("MusicBotPanel", () => {
     await waitFor(() => expect(playMusic).toHaveBeenCalledWith("server-a", "a", result.url));
   });
 
+  it("reports both unavailable playlist entries and queue truncation", async () => {
+    const result = { ...song().current_track!, video_id: "abcdefghijk", title: "Playlist result" };
+    vi.mocked(searchMusic).mockResolvedValue({ success: true, data: { results: [result] } });
+    vi.mocked(playMusic).mockResolvedValue({ success: true, data: { added_tracks: [result], some_items_unavailable: true, truncated: true } });
+    render(<MusicBotPanel channelId="a" />);
+    fireEvent.change(screen.getByRole("textbox", { name: "searchPlaceholder" }), { target: { value: "playlist" } });
+    fireEvent.click(screen.getByRole("button", { name: "search" }));
+    await screen.findByText("Playlist result");
+    fireEvent.click(screen.getByRole("button", { name: "add" }));
+    await waitFor(() => expect(fixture.toast).toHaveBeenLastCalledWith("warning", "playlistPartialAndTruncated"));
+  });
+
   it("removes exactly one duplicate track using its queue identity and revision", async () => {
     useVoiceStore.getState().setMusicBotState("a", song({ revision: 9, queue: [
       { ...song().current_track!, queue_item_id: "item-one", title: "Duplicate" },

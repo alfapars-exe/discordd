@@ -197,7 +197,8 @@ function MusicBotPanel({ channelId }: MusicBotPanelProps) {
     if(!serverId)return;
     await mutateQueue(()=>playMusic(serverId,channelId,track.url),response=>{
       const data=response.data as {added_tracks?:MusicTrack[];some_items_unavailable?:boolean;truncated?:boolean}|undefined;
-      if(data?.some_items_unavailable)useToastStore.getState().addToast("warning",t("playlistPartial"));
+      if(data?.some_items_unavailable&&data?.truncated)useToastStore.getState().addToast("warning",t("playlistPartialAndTruncated"));
+      else if(data?.some_items_unavailable)useToastStore.getState().addToast("warning",t("playlistPartial"));
       else if(data?.truncated)useToastStore.getState().addToast("warning",t("queueTruncated"));
       else useToastStore.getState().addToast("success",t("addedToQueue",{count:data?.added_tracks?.length??1}));
       setResults(items=>items.filter(item=>item.video_id!==track.video_id));

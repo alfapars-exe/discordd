@@ -39,6 +39,7 @@
   "addedToQueue_other": "{{count}} tracks added to queue",
   "playlistPartial": "Some playlist entries could not be read; the available tracks were added.",
   "queueTruncated": "The queue limit was reached; only the available space was filled.",
+  "playlistPartialAndTruncated": "Some playlist entries could not be read, and the queue limit was reached; only the available tracks that fit were added.",
   "addingTrack": "Adding track to the queue…",
   "playError": "Could not start playback",
   "invalidYouTubeUrl": "A valid YouTube URL is required",
