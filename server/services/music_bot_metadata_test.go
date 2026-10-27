@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/argeinfina/hichat/models"
 )
 
 func TestMusicMetadataDiagnostic_RedactsSensitiveDetails(t *testing.T) {
@@ -185,6 +187,56 @@ func TestParseMusicMetadata_SkipsInvalidEntriesAndBoundsPlaylist(t *testing.T) {
 	}
 	if tracks[0].VideoID != "00000000000" || tracks[0].RequestedByUserID != "u" {
 		t.Fatalf("unexpected first valid entry: %+v", tracks[0])
+	}
+}
+
+func TestParseMusicMetadataDetailed_ReportsOnlyObservedBadEntries(t *testing.T) {
+	valid := `{"id":"BaW_jenozKc","title":"Track"}`
+	for _, tc := range []struct {
+		name    string
+		input   string
+		want    bool
+		wantLen int
+	}{
+		{name: "clean", input: valid + "\n", want: false, wantLen: 1},
+		{name: "malformed row", input: valid + "\nnot json\n", want: true, wantLen: 1},
+		{name: "invalid video ID", input: valid + "\n{\"id\":\"playlist-entry-id\"}\n", want: true, wantLen: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseMusicMetadataDetailed(strings.NewReader(tc.input), "u", "n")
+			if err != nil || len(got.tracks) != tc.wantLen || got.someItemsUnavailable != tc.want {
+				t.Fatalf("result=%+v err=%v; want skipped=%v tracks=%d", got, err, tc.want, tc.wantLen)
+			}
+		})
+	}
+}
+
+func TestMusicMetadataPartialEvidenceIsConservativeAndSticky(t *testing.T) {
+	clean := musicMetadataResult{tracks: []models.MusicTrack{{VideoID: "BaW_jenozKc"}}}
+	if hasPartialMusicMetadataEvidence(clean, nil, false) {
+		t.Fatal("clean metadata was reported partial")
+	}
+	if !hasPartialMusicMetadataEvidence(clean, errors.New("partial exit"), false) {
+		t.Fatal("nonzero extractor exit with valid output was not reported")
+	}
+	if !hasPartialMusicMetadataEvidence(clean, nil, true) {
+		t.Fatal("observed stderr ERROR line was not reported")
+	}
+
+	stderr := newMusicMetadataStderr()
+	_, _ = stderr.Write([]byte("ERROR: one playlist entry unavailable\n"))
+	_, _ = stderr.Write([]byte(strings.Repeat("diagnostic noise ", ytDlpStderrTailBytes)))
+	if strings.Contains(stderr.String(), "ERROR: one playlist entry unavailable") {
+		t.Fatal("test did not evict the ERROR line from the bounded diagnostic tail")
+	}
+	if !stderr.hasError() {
+		t.Fatal("ERROR evidence was lost when it fell outside the stderr tail")
+	}
+
+	warningOnly := newMusicMetadataStderr()
+	_, _ = warningOnly.Write([]byte("WARNING: playlist contains private entries\n"))
+	if warningOnly.hasError() {
+		t.Fatal("warning-only output caused an unavailable-items notice")
 	}
 }
 

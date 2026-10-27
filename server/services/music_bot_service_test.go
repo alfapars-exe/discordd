@@ -86,6 +86,32 @@ func TestMusicQueueItemsHaveDistinctStableIDs(t *testing.T) {
 	}
 }
 
+func TestEnqueueWithResultReportsPartialMetadataAndQueueTruncation(t *testing.T) {
+	t.Run("observed unavailable entries", func(t *testing.T) {
+		svc := newTestMusicBotService("ch-1", "srv-1")
+		svc.extractTracksDetailedFn = func(context.Context, string, string, string) (musicMetadataResult, error) {
+			return musicMetadataResult{tracks: []models.MusicTrack{{VideoID: "abcdefghijk"}}, someItemsUnavailable: true}, nil
+		}
+		got, err := svc.EnqueueWithResult(context.Background(), "user", "ch-1", "https://youtube.com/playlist?list=x")
+		if err != nil || len(got.Tracks) != 1 || !got.SomeItemsUnavailable || got.Truncated {
+			t.Fatalf("enqueue result=%+v err=%v", got, err)
+		}
+	})
+
+	t.Run("queue-cap truncation", func(t *testing.T) {
+		svc := newTestMusicBotService("ch-2", "srv-2")
+		bot := svc.bots["ch-2"]
+		bot.queue = make([]models.MusicTrack, maxQueueLen-1)
+		svc.extractTracksDetailedFn = func(context.Context, string, string, string) (musicMetadataResult, error) {
+			return musicMetadataResult{tracks: []models.MusicTrack{{VideoID: "abcdefghijk"}, {VideoID: "lmnopqrstuv"}}}, nil
+		}
+		got, err := svc.EnqueueWithResult(context.Background(), "user", "ch-2", "https://youtube.com/playlist?list=x")
+		if err != nil || len(got.Tracks) != 1 || got.SomeItemsUnavailable || !got.Truncated {
+			t.Fatalf("enqueue result=%+v err=%v", got, err)
+		}
+	})
+}
+
 func TestMusicQueueRemoveAndReorderRequireCurrentRevision(t *testing.T) {
 	svc := newTestMusicBotService("ch-1", "srv-1")
 	bot := svc.bots["ch-1"]

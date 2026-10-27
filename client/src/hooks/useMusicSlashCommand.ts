@@ -76,7 +76,9 @@ export function useMusicSlashCommand() {
               addToast("error", t("playError"));
               return { handled: true, outcome: "failed" };
             }
-            addToast("success", t("addedToQueue", { count: tracks.length }));
+            if (res.data?.some_items_unavailable) addToast("warning", t("playlistPartial"));
+            else if (res.data?.truncated) addToast("warning", t("queueTruncated"));
+            else addToast("success", t("addedToQueue", { count: tracks.length }));
             return { handled: true, outcome: "success" };
           }
           showMusicRequestError(res, "play");

@@ -37,6 +37,8 @@
   "controlError": "İşlem başarısız",
   "addedToQueue_one": "1 şarkı kuyruğa eklendi",
   "addedToQueue_other": "{{count}} şarkı kuyruğa eklendi",
+  "playlistPartial": "Bazı oynatma listesi öğeleri okunamadı; alınabilen parçalar eklendi.",
+  "queueTruncated": "Kuyruk sınırına ulaşıldı; yalnızca kalan yer dolduruldu.",
   "addingTrack": "Şarkı kuyruğa ekleniyor…",
   "playError": "Müzik başlatılamadı",
   "invalidYouTubeUrl": "Geçerli bir YouTube bağlantısı gerekli",

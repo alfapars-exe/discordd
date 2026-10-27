@@ -51,6 +51,16 @@ func (s *stubMusicService) Restore(context.Context, string) error        { retur
 func (s *stubMusicService) GetState(string) *models.MusicBotChannelState { return nil }
 func (s *stubMusicService) StopAllForChannel(string)                     {}
 
+type stubMusicResultService struct {
+	*stubMusicService
+	result services.MusicEnqueueResult
+}
+
+func (s *stubMusicResultService) EnqueueWithResult(context.Context, string, string, string) (services.MusicEnqueueResult, error) {
+	s.enqueueCalled = true
+	return s.result, s.enqueueErr
+}
+
 // stubPermResolver always grants — perm check is not under test here.
 type stubPermResolver struct{}
 
@@ -253,6 +263,26 @@ func TestPlay_AcceptsHTTPSchemes(t *testing.T) {
 				t.Fatalf("Enqueue got url=%q, want %q", music.lastURL, url)
 			}
 		})
+	}
+}
+
+func TestPlay_AddsPartialPlaylistDiagnosticWithoutChangingTrackShape(t *testing.T) {
+	music := &stubMusicResultService{
+		stubMusicService: &stubMusicService{},
+		result: services.MusicEnqueueResult{
+			Tracks:               []models.MusicTrack{{VideoID: "BaW_jenozKc"}},
+			SomeItemsUnavailable: true,
+		},
+	}
+	h := NewMusicHandler(music, stubPermResolver{}, nil)
+	rec := httptest.NewRecorder()
+	h.Play(rec, newPlayRequest(t, `{"url":"https://www.youtube.com/playlist?list=x"}`))
+	if rec.Code != http.StatusOK || !music.enqueueCalled {
+		t.Fatalf("status=%d called=%v body=%s", rec.Code, music.enqueueCalled, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"added_tracks":[`) || !strings.Contains(body, `"some_items_unavailable":true`) {
+		t.Fatalf("legacy response lost tracks or partial warning: %s", body)
 	}
 }
 

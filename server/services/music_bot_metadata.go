@@ -40,6 +40,59 @@ type musicMetadataBuffer struct {
 	overflow bool
 }
 
+type musicMetadataResult struct {
+	tracks               []models.MusicTrack
+	someItemsUnavailable bool
+}
+
+// musicMetadataStderr preserves the bounded diagnostic tail and separately
+// remembers an ERROR line even when later output pushes it out of that tail.
+type musicMetadataStderr struct {
+	mu       sync.Mutex
+	tail     *tailBuffer
+	line     []byte
+	sawError bool
+}
+
+func newMusicMetadataStderr() *musicMetadataStderr {
+	return &musicMetadataStderr{tail: newTailBuffer(ytDlpStderrTailBytes)}
+}
+
+func (s *musicMetadataStderr) Write(p []byte) (int, error) {
+	_, _ = s.tail.Write(p)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, b := range p {
+		if b == '\n' {
+			s.checkLineLocked()
+			s.line = s.line[:0]
+			continue
+		}
+		// The only relevant prefix is short. Bound a pathological unterminated
+		// line while retaining enough bytes to recognize ANSI-prefixed ERROR.
+		if len(s.line) < 256 {
+			s.line = append(s.line, b)
+		}
+	}
+	return len(p), nil
+}
+
+func (s *musicMetadataStderr) checkLineLocked() {
+	line := musicDiagnosticANSI.ReplaceAllString(string(s.line), "")
+	if strings.HasPrefix(strings.TrimSpace(line), "ERROR:") {
+		s.sawError = true
+	}
+}
+
+func (s *musicMetadataStderr) hasError() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checkLineLocked() // include a final ERROR line without a newline
+	return s.sawError
+}
+
+func (s *musicMetadataStderr) String() string { return s.tail.String() }
+
 func (b *musicMetadataBuffer) Write(p []byte) (int, error) {
 	if len(p) > maxMusicMetadataBytes-b.buf.Len() {
 		b.overflow = true
@@ -99,12 +152,17 @@ var ytDlpPath = sync.OnceValues(func() (string, error) {
 // The subprocess sees at most maxQueueLen+1 entries; output is additionally
 // byte-bounded. 30s context timeout — playlist resolution never takes minutes.
 func extractTracks(parent context.Context, urlStr, requesterID, requesterName string) ([]models.MusicTrack, error) {
+	result, err := extractTracksDetailed(parent, urlStr, requesterID, requesterName)
+	return result.tracks, err
+}
+
+func extractTracksDetailed(parent context.Context, urlStr, requesterID, requesterName string) (musicMetadataResult, error) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 
 	validationStart := time.Now()
 	if err := validateMusicURLNetwork(ctx, urlStr); err != nil {
-		return nil, err
+		return musicMetadataResult{}, err
 	}
 	validationDuration := time.Since(validationStart)
 
@@ -115,41 +173,47 @@ func extractTracks(parent context.Context, urlStr, requesterID, requesterName st
 	// closest to the actual subprocess.
 	bin, err := ytDlpPath()
 	if err != nil {
-		return nil, fmt.Errorf("%w: yt-dlp not available: %w", errToolMissing, err)
+		return musicMetadataResult{}, fmt.Errorf("%w: yt-dlp not available: %w", errToolMissing, err)
 	}
 	cmd := exec.CommandContext(ctx, bin, extractTracksArgs(urlStr)...) // #nosec G204 -- urlStr is user-supplied, but bin is an absolute path resolved once by ytDlpPath, exec.CommandContext never invokes a shell (no metacharacter-injection vector), validateMusicURLNetwork above enforces a host allow-list (SSRF's primary control here — see music_url_guard.go doc comment) plus a post-DNS private/reserved-IP check, and "--" in extractTracksArgs stops urlStr from being parsed as a yt-dlp flag
 	stdout := &musicMetadataBuffer{}
-	stderr := newTailBuffer(ytDlpStderrTailBytes)
+	stderr := newMusicMetadataStderr()
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = subprocessWaitDelay
 	runDuration, runErr := runMusicMetadataCommand(ctx, cmd, "extraction", validationDuration, stderr)
 	// A cancelled request must not enqueue partially extracted tracks after
 	// the caller has left. Keep deadlines classifiable as network failures.
 	if ctx.Err() != nil {
-		return nil, musicMetadataInterruptedError("extraction", ctx.Err())
+		return musicMetadataResult{}, musicMetadataInterruptedError("extraction", ctx.Err())
 	}
 	if stdout.overflow {
-		return nil, errMusicMetadataTooLarge
+		return musicMetadataResult{}, errMusicMetadataTooLarge
 	}
-	out, err := parseMusicMetadata(bytes.NewReader(stdout.buf.Bytes()), requesterID, requesterName)
+	parsed, err := parseMusicMetadataDetailed(bytes.NewReader(stdout.buf.Bytes()), requesterID, requesterName)
 	if err != nil {
-		return nil, err
+		return musicMetadataResult{}, err
 	}
+	out := parsed.tracks
+	parsed.someItemsUnavailable = hasPartialMusicMetadataEvidence(parsed, runErr, stderr.hasError())
 	// A playlist may contain unavailable entries. Keep valid entries on a
 	// partial exit, but preserve classified errors if nothing can play.
 	if len(out) == 0 {
 		logMusicMetadataFailure("extraction", validationDuration, runDuration, runErr, stderr.String())
 	}
 	if len(out) == 0 && runErr != nil {
-		return nil, &trackPlaybackError{
+		return musicMetadataResult{}, &trackPlaybackError{
 			Reason: classifyPlaybackFailure(runErr, stderr.String()),
 			err:    fmt.Errorf("yt-dlp metadata failed: %w", runErr),
 		}
 	}
 	if len(out) == 0 {
-		return nil, &trackPlaybackError{Reason: reasonUnavailable, err: errors.New("no playable YouTube videos found")}
+		return musicMetadataResult{}, &trackPlaybackError{Reason: reasonUnavailable, err: errors.New("no playable YouTube videos found")}
 	}
-	return out, nil
+	return parsed, nil
+}
+
+func hasPartialMusicMetadataEvidence(parsed musicMetadataResult, runErr error, stderrError bool) bool {
+	return parsed.someItemsUnavailable || stderrError || (runErr != nil && len(parsed.tracks) > 0)
 }
 
 // Metadata deadlines are provider/network failures, not unclassified HTTP
@@ -163,7 +227,7 @@ func musicMetadataInterruptedError(operation string, cause error) error {
 	return err
 }
 
-func runMusicMetadataCommand(ctx context.Context, cmd *exec.Cmd, operation string, validationDuration time.Duration, stderr *tailBuffer) (time.Duration, error) {
+func runMusicMetadataCommand(ctx context.Context, cmd *exec.Cmd, operation string, validationDuration time.Duration, stderr interface{ String() string }) (time.Duration, error) {
 	started := time.Now()
 	err := cmd.Run()
 	duration := time.Since(started)
@@ -210,16 +274,24 @@ func logMusicMetadataFailure(operation string, validationDuration, runDuration t
 }
 
 func parseMusicMetadata(r io.Reader, requesterID, requesterName string) ([]models.MusicTrack, error) {
+	result, err := parseMusicMetadataDetailed(r, requesterID, requesterName)
+	return result.tracks, err
+}
+
+func parseMusicMetadataDetailed(r io.Reader, requesterID, requesterName string) (musicMetadataResult, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 4096), 256<<10)
 	out := make([]models.MusicTrack, 0)
+	skipped := false
 	for scanner.Scan() {
 		var raw ytdlpEntry
 		if json.Unmarshal(scanner.Bytes(), &raw) != nil {
+			skipped = true
 			continue
 		}
 		track := raw.toTrack("", requesterID, requesterName)
 		if track.VideoID == "" {
+			skipped = true
 			continue
 		}
 		out = append(out, track)
@@ -227,7 +299,7 @@ func parseMusicMetadata(r io.Reader, requesterID, requesterName string) ([]model
 			break
 		}
 	}
-	return out, scanner.Err()
+	return musicMetadataResult{tracks: out, someItemsUnavailable: skipped}, scanner.Err()
 }
 
 // extractTracksArgs builds extractTracks's yt-dlp argv. Factored out (rather

@@ -123,7 +123,9 @@ type playRequest struct {
 }
 
 type playResponse struct {
-	AddedTracks []models.MusicTrack `json:"added_tracks"`
+	AddedTracks          []models.MusicTrack `json:"added_tracks"`
+	SomeItemsUnavailable bool                `json:"some_items_unavailable,omitempty"`
+	Truncated            bool                `json:"truncated,omitempty"`
 }
 
 // Play — POST /api/servers/{serverId}/channels/{channelId}/music/play
@@ -194,7 +196,12 @@ func (h *MusicHandler) Play(w http.ResponseWriter, r *http.Request) {
 		pkg.Error(w, err)
 		return
 	}
-	tracks, err := h.music.Enqueue(ctx, user.ID, channelID, req.URL)
+	var result services.MusicEnqueueResult
+	if enqueuer, ok := h.music.(services.MusicEnqueueResultService); ok {
+		result, err = enqueuer.EnqueueWithResult(ctx, user.ID, channelID, req.URL)
+	} else {
+		result.Tracks, err = h.music.Enqueue(ctx, user.ID, channelID, req.URL)
+	}
 	if err != nil {
 		if errors.Is(err, services.ErrMusicProtocolRequired) {
 			musicControlError(w, err)
@@ -224,7 +231,7 @@ func (h *MusicHandler) Play(w http.ResponseWriter, r *http.Request) {
 		pkg.ErrorCtx(r.Context(), w, http.StatusInternalServerError, "failed to queue track", err)
 		return
 	}
-	pkg.JSON(w, http.StatusOK, playResponse{AddedTracks: tracks})
+	pkg.JSON(w, http.StatusOK, playResponse{AddedTracks: result.Tracks, SomeItemsUnavailable: result.SomeItemsUnavailable, Truncated: result.Truncated})
 }
 
 // Skip — POST /api/servers/{serverId}/channels/{channelId}/music/skip

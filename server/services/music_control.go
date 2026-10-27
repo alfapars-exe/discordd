@@ -57,8 +57,10 @@ type musicControlStore interface {
 type musicCommandContextKey struct{}
 type musicReconnectContextKey struct{}
 type musicPendingCommand struct {
-	operation models.MusicOperation
-	result    json.RawMessage
+	operation            models.MusicOperation
+	result               json.RawMessage
+	someItemsUnavailable bool
+	truncated            bool
 }
 
 // Striped request locks join concurrent identical retries without serializing
@@ -191,7 +193,7 @@ func (s *musicBotService) ApplyMusicCommand(ctx context.Context, actorID, channe
 	}
 	if command.Action == "play" {
 		pending := &musicPendingCommand{operation: op}
-		_, err := s.Enqueue(context.WithValue(ctx, musicCommandContextKey{}, pending), actorID, channelID, command.URL)
+		_, err := s.EnqueueWithResult(context.WithValue(ctx, musicCommandContextKey{}, pending), actorID, channelID, command.URL)
 		return pending.result, err
 	}
 	return s.applyImmediateMusicCommand(ctx, store, *head, op, command)
@@ -225,7 +227,11 @@ func (s *musicBotService) persistEnqueue(ctx context.Context, bot *botInstance, 
 	if session.SessionID != pending.operation.SessionID {
 		return pkg.ErrConflict
 	}
-	result, _ := json.Marshal(map[string]any{"added_tracks": tracks})
+	result, _ := json.Marshal(struct {
+		AddedTracks          []models.MusicTrack `json:"added_tracks"`
+		SomeItemsUnavailable bool                `json:"some_items_unavailable"`
+		Truncated            bool                `json:"truncated"`
+	}{tracks, pending.someItemsUnavailable, pending.truncated})
 	head := models.MusicControlHead{ChannelID: bot.channelID, ServerID: bot.serverID, SessionID: session.SessionID, Revision: session.Revision, MinimumProtocol: 2}
 	receipt, replayed, err := store.CommitMusicOperation(ctx, models.MusicOperationCommit{Operation: pending.operation, NextHead: head, Session: &session, Result: result})
 	if err != nil {

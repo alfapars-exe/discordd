@@ -196,6 +196,45 @@ func TestMusicControlTransientFailureHasNoSuccessReceipt(t *testing.T) {
 	}
 }
 
+func TestMusicControlPartialPlaylistFlagIsDurableAndReplayed(t *testing.T) {
+	svc, _ := guardedMusicFixture(t)
+	var extracts atomic.Int32
+	svc.extractTracksDetailedFn = func(context.Context, string, string, string) (musicMetadataResult, error) {
+		extracts.Add(1)
+		return musicMetadataResult{
+			tracks:               []models.MusicTrack{{URL: "https://www.youtube.com/watch?v=BaW_jenozKc", VideoID: "BaW_jenozKc"}},
+			someItemsUnavailable: true,
+		}, nil
+	}
+	command := guardedCommand(t, svc, "play")
+	command.URL = "https://www.youtube.com/playlist?list=public"
+	first, err := svc.ApplyMusicCommand(context.Background(), "actor", "ch", command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		AddedTracks          []models.MusicTrack `json:"added_tracks"`
+		SomeItemsUnavailable bool                `json:"some_items_unavailable"`
+		Truncated            bool                `json:"truncated"`
+	}
+	if err := json.Unmarshal(first, &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.AddedTracks) != 1 || !response.SomeItemsUnavailable || response.Truncated {
+		t.Fatalf("partial playlist receipt = %+v, raw=%s", response, first)
+	}
+	second, err := svc.ApplyMusicCommand(context.Background(), "actor", "ch", command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != string(second) {
+		t.Fatalf("idempotent replay changed result: first=%s second=%s", first, second)
+	}
+	if extracts.Load() != 1 || len(svc.GetState("ch").Queue) != 1 {
+		t.Fatalf("replay re-extracted or duplicated playlist: extracts=%d queue=%#v", extracts.Load(), svc.GetState("ch").Queue)
+	}
+}
+
 func TestMusicControlFailedReceiptDoesNotApplyPlaybackEffect(t *testing.T) {
 	svc, store := guardedMusicFixture(t)
 	svc.sessions = failedMusicCommandStore{svc.sessions, store}

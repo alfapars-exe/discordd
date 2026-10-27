@@ -51,6 +51,8 @@ const idleLeaveAfter = 5 * time.Minute
 // problem, one subprocess/goroutine per concurrent request.
 const maxConcurrentMusicExtractions = 4
 
+type musicEnqueueResultContextKey struct{}
+
 // maxQueueLen caps a single channel's music queue (security scan 2026-07-31,
 // finding N-15): bot.queue was unbounded, and broadcastState serialises the
 // full queue to every connected client on the server on every Enqueue, so an
@@ -81,6 +83,18 @@ type MusicBotService interface {
 	// StopAllForChannel is used for temporary voice/publication teardown. It
 	// preserves an interrupted track and queue as a paused durable session.
 	StopAllForChannel(channelID string)
+}
+
+// MusicEnqueueResult adds recoverable playlist diagnostics without changing
+// the legacy Enqueue signature or removing any existing response fields.
+type MusicEnqueueResult struct {
+	Tracks               []models.MusicTrack
+	SomeItemsUnavailable bool
+	Truncated            bool
+}
+
+type MusicEnqueueResultService interface {
+	EnqueueWithResult(ctx context.Context, userID, channelID, url string) (MusicEnqueueResult, error)
 }
 
 // MusicBotStopper — the shutdown-path contract, kept separate from
@@ -221,6 +235,9 @@ type musicBotService struct {
 	// package-level extractTracks; tests substitute a stub so extraction
 	// concurrency can be driven without real yt-dlp subprocesses.
 	extractTracksFn func(ctx context.Context, urlStr, requesterID, requesterName string) ([]models.MusicTrack, error)
+	// Production retains evidence from malformed output and extractor errors;
+	// tests may continue using the legacy extraction seam above.
+	extractTracksDetailedFn func(ctx context.Context, urlStr, requesterID, requesterName string) (musicMetadataResult, error)
 	// connectBotFn is the LiveKit connect seam, same shape as playTrackFn:
 	// nil in production, where getOrCreateBot falls back to
 	// s.connectBotToRoom; tests substitute a stub so connect races can be
@@ -312,6 +329,23 @@ func NewMusicBotService(
 // (1 for a single video URL, N for a playlist). Lazy-starts the bot on first
 // call per channel. PermSpeak is enforced by the HTTP handler.
 func (s *musicBotService) Enqueue(ctx context.Context, userID, channelID, url string) ([]models.MusicTrack, error) {
+	result, err := s.EnqueueWithResult(ctx, userID, channelID, url)
+	return result.Tracks, err
+}
+
+func (s *musicBotService) EnqueueWithResult(ctx context.Context, userID, channelID, url string) (MusicEnqueueResult, error) {
+	result := MusicEnqueueResult{}
+	tracks, err := s.enqueue(context.WithValue(ctx, musicEnqueueResultContextKey{}, &result), userID, channelID, url)
+	if err != nil {
+		return MusicEnqueueResult{}, err
+	}
+	if result.Tracks == nil {
+		result.Tracks = tracks
+	}
+	return result, nil
+}
+
+func (s *musicBotService) enqueue(ctx context.Context, userID, channelID, url string) ([]models.MusicTrack, error) {
 	if err := RecheckMusicAccess(ctx); err != nil {
 		return nil, err
 	}
@@ -331,7 +365,7 @@ func (s *musicBotService) Enqueue(ctx context.Context, userID, channelID, url st
 		musicBotLogger.Warn("enqueue: not a voice channel", "channel_id", channelID, "channel_type", channel.Type)
 		return nil, fmt.Errorf("%w: not a voice channel", pkg.ErrBadRequest)
 	}
-	if s.extractTracksFn == nil {
+	if s.extractTracksFn == nil && s.extractTracksDetailedFn == nil {
 		if _, err := ffmpegPath(); err != nil {
 			return nil, &trackPlaybackError{Reason: reasonToolMissing, err: fmt.Errorf("%w: ffmpeg: %w", errToolMissing, err)}
 		}
@@ -359,19 +393,28 @@ func (s *musicBotService) Enqueue(ctx context.Context, userID, channelID, url st
 		return nil, fmt.Errorf("%w: music extraction is busy, try again shortly", pkg.ErrBadRequest)
 	}
 
-	extract := s.extractTracksFn
-	if extract == nil {
-		extract = extractTracks
-	}
 	extractStart := time.Now()
 	// The release is deferred inside this closure (rather than a plain
 	// statement after the call) so a panic inside extract -- caught further
 	// up by middleware.Recover -- can't leak the semaphore slot for the rest
 	// of the process's lifetime.
 	var tracks []models.MusicTrack
+	var someItemsUnavailable bool
 	func() {
 		defer func() { <-s.extractSem }()
-		tracks, err = extract(ctx, url, userID, requesterName)
+		if s.extractTracksDetailedFn != nil {
+			var result musicMetadataResult
+			result, err = s.extractTracksDetailedFn(ctx, url, userID, requesterName)
+			tracks, someItemsUnavailable = result.tracks, result.someItemsUnavailable
+			return
+		}
+		if s.extractTracksFn != nil {
+			tracks, err = s.extractTracksFn(ctx, url, userID, requesterName)
+			return
+		}
+		var result musicMetadataResult
+		result, err = extractTracksDetailed(ctx, url, userID, requesterName)
+		tracks, someItemsUnavailable = result.tracks, result.someItemsUnavailable
 	}()
 	extractMs := time.Since(extractStart).Milliseconds()
 	if err != nil {
@@ -451,6 +494,10 @@ func (s *musicBotService) Enqueue(ctx context.Context, userID, channelID, url st
 		truncated = true
 	}
 	accepted = append([]models.MusicTrack(nil), accepted...)
+	if pending, ok := ctx.Value(musicCommandContextKey{}).(*musicPendingCommand); ok {
+		pending.someItemsUnavailable = someItemsUnavailable
+		pending.truncated = truncated
+	}
 	for i := range accepted {
 		accepted[i].QueueItemID = uuid.NewString()
 	}
@@ -507,6 +554,9 @@ func (s *musicBotService) Enqueue(ctx context.Context, userID, channelID, url st
 	}
 
 	s.broadcastState(bot)
+	if result, ok := ctx.Value(musicEnqueueResultContextKey{}).(*MusicEnqueueResult); ok {
+		*result = MusicEnqueueResult{Tracks: accepted, SomeItemsUnavailable: someItemsUnavailable, Truncated: truncated}
+	}
 	return accepted, nil
 }
 

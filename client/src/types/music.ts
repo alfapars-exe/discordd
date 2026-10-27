@@ -45,6 +45,10 @@ export type MusicBotChannelState = {
 
 export type PlayMusicResponse = {
   added_tracks: MusicTrack[];
+  /** True only when extraction reported errors or malformed/unusable entries. */
+  some_items_unavailable?: boolean;
+  /** True when the queue capacity truncated the resolved list. */
+  truncated?: boolean;
 };
 
 export type SearchMusicResponse = { results: MusicTrack[] };

@@ -68,6 +68,14 @@ describe("music command call ownership", () => {
     expect(searchMusic).not.toHaveBeenCalled();
   });
 
+  it("warns when a playlist response reports unavailable entries", async () => {
+    vi.mocked(playMusic).mockResolvedValue({ success: true, data: { added_tracks: [{}], some_items_unavailable: true } as PlayMusicResponse });
+    const { result } = renderHook(() => useMusicSlashCommand());
+
+    expect(await result.current("/play https://youtube.com/playlist?list=example")).toEqual({ handled: true, outcome: "success" });
+    expect(fixture.toast).toHaveBeenLastCalledWith("warning", "playlistPartial");
+  });
+
   it("retains a missing-URL command without an API request", async () => {
     const { result } = renderHook(() => useMusicSlashCommand());
     expect(await result.current("/play \n")).toEqual({ handled: true, outcome: "failed" });

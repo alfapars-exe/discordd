@@ -37,6 +37,8 @@
   "controlError": "Action failed",
   "addedToQueue_one": "1 track added to queue",
   "addedToQueue_other": "{{count}} tracks added to queue",
+  "playlistPartial": "Some playlist entries could not be read; the available tracks were added.",
+  "queueTruncated": "The queue limit was reached; only the available space was filled.",
   "addingTrack": "Adding track to the queue…",
   "playError": "Could not start playback",
   "invalidYouTubeUrl": "A valid YouTube URL is required",
