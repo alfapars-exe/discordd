@@ -24,7 +24,7 @@
   },
   "checks": [
     {
-      "report": "artifacts/all-local-117/qualified-client-tests-report.json",
+      "report": "artifacts/refactoring/all-local-117-integration/qualified-client-tests-report.json",
       "sha256": "9bae60e83a395856caa379a0a09ed5fa2bbce4fc9de5cc87be33b25dc2973405",
       "source": "fbe9af4f72f99f918afaf33b953b045c085e2e3c",
       "node": "v24.22.1",
@@ -43,7 +43,7 @@
       ]
     },
     {
-      "report": "artifacts/all-local-117/qualified-client-build-report.json",
+      "report": "artifacts/refactoring/all-local-117-integration/qualified-client-build-report.json",
       "sha256": "521fea4e7d1cee1b18b629829a678dae96822d6fa7502b9c8967042a72cd53ff",
       "source": "fbe9af4f72f99f918afaf33b953b045c085e2e3c",
       "node": "v24.22.1",
@@ -58,7 +58,7 @@
       ]
     },
     {
-      "report": "artifacts/all-local-117/final-electron-node24-report.json",
+      "report": "artifacts/refactoring/all-local-117-integration/final-electron-node24-report.json",
       "sha256": "e74b811b104c5f8da4d4c49e36cb3084318f96c8e891955dc1c2eead8039ab2f",
       "source": "d464c34655bd28c501e18ae8823c7ff04148cadd",
       "node": "v24.22.1",
