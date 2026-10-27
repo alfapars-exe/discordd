@@ -33,6 +33,7 @@ func TestMigration147_BootstrapsExistingArchiveSchemaSafely(t *testing.T) {
 
 	content := readEmbeddedMigration(t, "147_data_export_archive_instances.sql")
 	migrations := fstest.MapFS{
+		"105_data_exports.sql":                  &fstest.MapFile{Data: []byte("CREATE INDEX IF NOT EXISTS idx_data_exports_owner_created ON data_exports(user_id, created_at DESC);")},
 		"146_data_export_archives.sql":          &fstest.MapFile{Data: []byte("ALTER TABLE data_exports ADD COLUMN historical_only TEXT;")},
 		"147_data_export_archive_instances.sql": &fstest.MapFile{Data: []byte(content)},
 	}
@@ -63,6 +64,9 @@ func TestMigration147_BootstrapsExistingArchiveSchemaSafely(t *testing.T) {
 	}
 	if got := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE filename IN ('146_data_export_archives.sql','147_data_export_archive_instances.sql')`); got != 2 {
 		t.Fatalf("bootstrap migration history count = %d, want 2", got)
+	}
+	if got := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_data_exports_owner_created'`); got != 1 {
+		t.Fatalf("half-applied migration 105 owner index count = %d, want 1", got)
 	}
 }
 

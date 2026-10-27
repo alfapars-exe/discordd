@@ -359,11 +359,11 @@ func prepareBootstrapMigration(tx *sql.Tx, filename, content string, migrations 
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='data_exports'`).Scan(&exists); err != nil {
 		return err
 	}
+	base, err := fs.ReadFile(migrations, "105_data_exports.sql")
+	if err != nil {
+		return fmt.Errorf("read base data-export migration: %w", err)
+	}
 	if exists == 0 {
-		base, err := fs.ReadFile(migrations, "105_data_exports.sql")
-		if err != nil {
-			return fmt.Errorf("read base data-export migration: %w", err)
-		}
 		if err := execStatementsTx(tx, "105_data_exports.sql", string(base)); err != nil {
 			return err
 		}
@@ -377,6 +377,23 @@ func prepareBootstrapMigration(tx *sql.Tx, filename, content string, migrations 
 		if !columns[required] {
 			return fmt.Errorf("existing data_exports table is missing core column %q", required)
 		}
+	}
+	var baseIndexes []string
+	for _, statement := range splitStatements(string(base)) {
+		core := strings.TrimSpace(statement)
+		for strings.HasPrefix(core, "--") {
+			if newline := strings.IndexByte(core, '\n'); newline >= 0 {
+				core = strings.TrimSpace(core[newline+1:])
+			} else {
+				core = ""
+			}
+		}
+		if strings.HasPrefix(strings.ToUpper(core), "CREATE INDEX IF NOT EXISTS") {
+			baseIndexes = append(baseIndexes, statement+";")
+		}
+	}
+	if err := execStatementsTx(tx, "105_data_exports.sql (bootstrap indexes)", strings.Join(baseIndexes, "\n")); err != nil {
+		return err
 	}
 	for _, column := range []struct{ name, declaration string }{
 		{"attachment_status", "TEXT NOT NULL DEFAULT 'not_configured' CHECK (attachment_status IN ('none','not_configured','pending','building','ready','failed'))"},
