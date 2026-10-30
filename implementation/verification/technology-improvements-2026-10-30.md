@@ -42,14 +42,27 @@ Local integrated source commit: `2effa52075e280af336432758250b2e9ecc3a2a7` (befo
 
 Final CI-only follow-up: mobile/artifact installs disable npm lifecycle scripts and invoke locked local CLI files instead of allowing npx to resolve packages. Sonar's duplication finding was the intentionally identical SQLite/PostgreSQL migration pair. Only legacy migration 147 is excluded from copy/paste metrics; both migrations remain in issue analysis, and dependency vulnerability gates are unchanged. This narrow scope is documented in PR #196.
 
-CI evidence before that follow-up: Server CI passed on #192 (41085477547), #193 (41086385480), #194 (41093809559), #196 (41094404385), #197 (41091206483), #198 (41092994603), and #199 (41093564640). Follow-up runs are 41098581354/mobile, 41098596637/email, 41098564451/Sentry, 41098581331/native builds and 41098564593/desktop artifacts. Their latest outcome must be checked separately; earlier results do not claim that a new head has completed.
+CI evidence before that follow-up: Server CI passed on #192 (41085477547), #193 (41086385480), #194 (41093809559), #196 (41094404385), #197 (41091206483), #198 (41092994603), and #199 (41093564640). On 2026-10-31 (Europe/Istanbul), follow-up runs 41098581354/mobile, 41098596637/email, 41098564451/Sentry, 41098581331/native builds and 41098564593/desktop artifacts were individually rechecked and all completed successfully at their final PR heads.
 
 The isolated PostgreSQL cluster and browser fixture server were shut down after validation. Final attachment wake ordering test passed: no wake before preparation, one wake after completion.
 
-## Final checkpoint
+## Final checkpoint — rechecked 2026-10-31
 
 - All eight implementation branches have a successful Server CI run. The last outbox run 41095020956 completed successfully, including PostgreSQL race testing.
 - SonarCloud quality gates passed on the final heads of all eight PRs, including follow-up heads mobile `aaaaa90f`, email `2fd1efde`, and Sentry `11e58df4`.
 - Final-head native builds (41098581331) and Windows/Linux desktop artifact builds (41098564593) passed after the install-policy changes.
-- The general Server CI matrices rerun automatically for the three CI-only follow-up commits (41098581354, 41098596637, 41098564451). They are still running at this checkpoint, with no observed failed jobs; their completion is **pending**, not claimed as passed. Runtime source is unchanged from the successful earlier runs.
+- The general Server CI matrices for all three CI-only follow-up commits (41098581354, 41098596637, 41098564451) completed successfully. No CI completion remains pending.
 - Physical-device and actual Sentry symbolication acceptance remain open as described above. PRs #194 and #198 stay draft. Nothing was deployed or merged.
+
+GitHub check-runs and commit statuses were queried at each current PR head, not at an older successful commit. All 239 check-runs report success; there are no pending/failed checks or additional commit statuses. All eight PRs are open, unmerged and mergeable without conflicts (`mergeable_state=clean`). No code fix was needed during this follow-up.
+
+| PR | Verified head | Successful checks | Review state |
+|---|---|---:|---|
+| #192 | fdaf757aeeb8c2d90775096333d25a55e2cc9868 | 29/29 | Ready for review |
+| #193 | f47148e963f94446d137e87f1592044630232baa | 32/32 | Ready for review |
+| #194 | aaaaa90fd963ae8939deb4a1d39db91a19b5d410 | 31/31 | Draft: physical devices unavailable |
+| #195 | 177bc53cbd475dac865e86d025a2d7743ddd1d6e | 29/29 | Ready for review |
+| #196 | 2fd1efde861bfbebd04a7774aa7d493346db197a | 29/29 | Ready for review |
+| #197 | df7e0c542249467d7d3c0d77c0730a6d8a017433 | 29/29 | Ready for review |
+| #198 | 11e58df432ebdd69733f0b1faf08f1f6fde79f7d | 31/31 | Draft: actual Sentry symbolication unverified |
+| #199 | 332a41f734858640c89e6aa8695b04ef2735a3a8 | 29/29 | Ready for review |
