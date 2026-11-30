@@ -10,22 +10,38 @@
 ; Hooked via package.json `build.nsis.include` = "build/installer.nsh".
 ; -------------------------------------------------------------------------
 
-!macro customInit
-  ; Force-kill any running HiChat instance (and its spawned audio-capture.exe
-  ; child process) silently. /F = force, /IM = image-name match, /T = also
-  ; terminate child processes.
-  ;
-  ; nsExec::Exec (capital E) runs the command without opening a console
-  ; window. ExitCode 0 = killed, 128 = not running — both are fine, the
-  ; installer should proceed in either case so we don't gate on $0.
-  nsExec::Exec 'taskkill /F /IM "HiChat.exe" /T'
+; Close HiChat.exe and its native helpers without /T. Auto-update spawns this
+; installer FROM HiChat.exe, so while the app is still shutting down the
+; installer is in its process tree: /T would kill the installer itself, leaving
+; the old version in place and offering the same update again forever.
+;
+; /IM already matches every HiChat.exe process. Helpers are named explicitly.
+; Repeat until taskkill reports nothing left (128), so no HiChat.exe remains for
+; the previous version's uninstaller, whose own kill still uses /T.
+; nsExec::Exec (capital E) runs the command without opening a console window.
+!macro closeHiChat
+  Push $0
+  Push $1
+  StrCpy $1 0
+  ${Do}
+    nsExec::Exec 'taskkill /F /IM "HiChat.exe"'
+    Pop $0
+    ${If} $0 != 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $1 $1 + 1
+    Sleep 500
+  ${LoopUntil} $1 >= 10
+  nsExec::Exec 'taskkill /F /IM "audio-capture.exe"'
   Pop $0
+  nsExec::Exec 'taskkill /F /IM "game-window.exe"'
+  Pop $0
+  Pop $1
+  Pop $0
+!macroend
 
-  ; Same for the native audio capture helper. Usually killed by /T above
-  ; (it's a child of HiChat.exe), but a manually-launched capture or a
-  ; crashed parent can leave it orphaned.
-  nsExec::Exec 'taskkill /F /IM "audio-capture.exe" /T'
-  Pop $0
+!macro customInit
+  !insertmacro closeHiChat
 
   ; Brief pause so Windows actually releases the file handles before
   ; NSIS tries to overwrite them. 500ms is empirically enough for
@@ -46,9 +62,6 @@
 !macro customUnInit
   ; Mirror the install-side kill on uninstall — the user is uninstalling
   ; because they want it gone, no point showing them a running-app dialog.
-  nsExec::Exec 'taskkill /F /IM "HiChat.exe" /T'
-  Pop $0
-  nsExec::Exec 'taskkill /F /IM "audio-capture.exe" /T'
-  Pop $0
+  !insertmacro closeHiChat
   Sleep 500
 !macroend

@@ -188,3 +188,25 @@ Assert-InstalledVersion -InstallPath $installRoot -ExpectedVersion $PreviousVers
 node $probe $installedExe $testProfile rollback $profileMarker
 if ($LASTEXITCODE -ne 0) { throw 'Rolled-back renderer or profile continuity probe failed.' }
 Write-Host 'Windows rollback and profile continuity smoke test passed.'
+
+# Auto-update path: the installer is a child of a still-running HiChat.exe.
+$childProbe = Join-Path $PSScriptRoot '../e2e/scripts/start-update-from-app.mjs'
+try {
+    node $childProbe $installedExe $testProfile $resolvedCurrentInstaller $installRoot
+    if ($LASTEXITCODE -ne 0) { throw 'Could not start the update installer from the running application.' }
+
+    $deadline = (Get-Date).AddSeconds(180)
+    while (Get-Process -Name 'hichat-setup' -ErrorAction SilentlyContinue) {
+        if ((Get-Date) -ge $deadline) { throw 'Child installer exceeded the 180-second timeout.' }
+        Start-Sleep -Milliseconds 500
+    }
+    Assert-InstalledVersion -InstallPath $installRoot -ExpectedVersion $currentVersion
+    Assert-CurrentPackage -InstallPath $installRoot
+    Write-Host 'Windows update started by the running application passed.'
+}
+finally {
+    # --force-run relaunches the app; close only processes from this test install.
+    Get-Process -Name 'HiChat' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($installRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+}
