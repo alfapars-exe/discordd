@@ -60,6 +60,8 @@ export class LiveKitScreenShareUpdater {
     && this.track.mediaStreamTrack.readyState !== "ended";
 
   get active() { return this.current(); }
+  /** Display metrics behind the currently applied encoding. */
+  get display() { return this.config.display; }
   /** Source is alive but its Room is re-admitting encryption. */
   get isSuspended() { return this.suspended && !this.disposed && this.track.mediaStreamTrack.readyState !== "ended"; }
 

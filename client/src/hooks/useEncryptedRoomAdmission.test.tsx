@@ -272,6 +272,73 @@ describe("encrypted room admission", () => {
     view.unmount();expect(closed).toHaveBeenLastCalledWith("retire");expect(captureAdmissionSuspended(participant)).toBe(false);expect(captureAdmissionCurrent(participant)).toBe(false);
   });
 
+  // A screen source captured before a rekey/reconnect and kept published through
+  // it must stay republishable: the share updater republishes the same track.
+  async function capturedShare(view: { result: { current: ReturnType<typeof useEncryptedRoomAdmission> } }, source = Track.Source.ScreenShare) {
+    const room = view.result.current.room as unknown as TestRoom;
+    const participant = room.localParticipant as unknown as { createScreenTracks: () => Promise<unknown[]>; publishTrack: (track: unknown) => Promise<unknown>; unpublishTrack: (track: unknown, stop?: boolean) => Promise<unknown> };
+    const track = { mediaStreamTrack: { enabled: true, readyState: "live" }, isMuted: false, stop: vi.fn() };
+    sdk.capture = async () => [track];
+    await participant.createScreenTracks();
+    await participant.publishTrack(track);
+    const published = { source, track };
+    room.localParticipant.trackPublications.set("share", published);
+    const republish = async () => {
+      room.localParticipant.trackPublications.delete("share");
+      await participant.unpublishTrack(track, false);
+      return participant.publishTrack(track);
+    };
+    return { room, track, republish };
+  }
+
+  it.each(["rekey", "reconnect"])("republishes a share that stayed published across a %s", async (kind) => {
+    const initial = { ...options(), keyReady: true };
+    const view = renderHook((props: Options) => useEncryptedRoomAdmission(props), { initialProps: initial });
+    await connectAndAdmit(view);
+    const f = await capturedShare(view);
+    if (kind === "rekey") {
+      view.rerender({ ...initial, keyScope: "rotated", keyReady: false });
+      view.rerender({ ...initial, keyScope: "rotated" });
+    } else {
+      act(() => { f.room.state = "reconnecting"; f.room.emit("reconnecting"); });
+      act(() => { f.room.state = "connected"; f.room.emit("reconnected"); });
+    }
+    await connectAndAdmit(view);
+    await expect(f.republish()).resolves.toEqual({ track: f.track });
+    expect(f.track.stop).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it.each(["disallowed", "unpublished", "replaced media", "ended"])("still refuses to republish a %s capture after a rekey", async (kind) => {
+    const initial = { ...options(), keyReady: true };
+    const view = renderHook((props: Options) => useEncryptedRoomAdmission(props), { initialProps: initial });
+    await connectAndAdmit(view);
+    const f = await capturedShare(view);
+    view.rerender({ ...initial, keyScope: "rotated", keyReady: false });
+    if (kind === "unpublished") f.room.localParticipant.trackPublications.delete("share");
+    if (kind === "replaced media") f.track.mediaStreamTrack = { enabled: false, readyState: "live" };
+    if (kind === "ended") f.track.mediaStreamTrack.readyState = "ended";
+    view.rerender({ ...initial, keyScope: "rotated", allowRestore: () => kind !== "disallowed" });
+    await connectAndAdmit(view);
+    await expect(f.republish()).rejects.toThrow("not admitted");
+    expect(f.track.stop).toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("refuses to republish before re-admission completes and after the room retires", async () => {
+    const initial = { ...options(), keyReady: true };
+    const view = renderHook((props: Options) => useEncryptedRoomAdmission(props), { initialProps: initial });
+    await connectAndAdmit(view);
+    const f = await capturedShare(view);
+    view.rerender({ ...initial, keyScope: "rotated", keyReady: false });
+    await expect(f.republish()).rejects.toThrow("not admitted");
+    f.room.localParticipant.trackPublications.set("share", { source: Track.Source.ScreenShare, track: f.track });
+    view.rerender({ ...initial, keyScope: "rotated" });
+    await connectAndAdmit(view);
+    view.unmount();
+    await expect(f.republish()).rejects.toThrow("not admitted");
+  });
+
 });
 
 it("classifies a slow transport separately from the encryption acknowledgement deadline", async () => {
