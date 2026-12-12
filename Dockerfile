@@ -50,7 +50,7 @@ RUN --mount=type=secret,id=SENTRY_AUTH_TOKEN \
 # builder tag avoids a moving GOTOOLCHAIN=auto download during the build.
 # 1.27.4 includes the crypto/x509 fix for GO-2026-6809/CVE-2026-111943;
 # CI also checks the supported Go 1.26 line at its patched 1.26.11 release.
-FROM golang:1.27.4-bookworm AS backend
+FROM golang:1.27.5-bookworm AS backend
 WORKDIR /app
 
 # Module cache layer: download what's already in go.sum. We don't run
