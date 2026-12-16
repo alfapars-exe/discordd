@@ -69,3 +69,5 @@
 .ui-redesign .input-box { border-radius:12px; }
 .ui-redesign .input-box .input-send-btn:not(:disabled) { background:var(--primary);color:var(--on-primary); }
 .ui-redesign .input-box .input-send-btn:not(:disabled):hover { background:var(--primary-h);color:var(--on-primary); }
+/* Prominent bot messages keep their accent fill on hover. */
+.ui-redesign .msg-official-prominent:hover { background:color-mix(in srgb,var(--primary) 12%,transparent); }
