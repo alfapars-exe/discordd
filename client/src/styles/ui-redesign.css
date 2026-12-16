@@ -71,7 +71,7 @@
 .ui-redesign .ui-shell-v2 .member:hover { background:color-mix(in srgb,var(--t2) 12%,transparent); }
 .ui-redesign .ui-shell-v2 .member-name { font-size:16px;font-weight:500; }
 /* Presence shows on the avatar dot; names stay neutral instead of glowing
-   in the status color. Role and cosmetic colors set inline still win. */
+   in the status color (the list sets no role or cosmetic name color). */
 .ui-redesign .ui-shell-v2 .member:is(.member-online,.member-idle,.member-dnd,.member-offline) .member-name { color:var(--t1);text-shadow:none; }
 .ui-redesign .ui-shell-v2 .member:is(.member-online,.member-idle,.member-dnd,.member-offline):hover .member-name { color:var(--t0); }
 .ui-redesign .ui-shell-v2 .member-status { border-color:var(--bg-2); }
@@ -88,7 +88,7 @@
 .ui-redesign .msg-row { gap:12px; }
 .ui-redesign .msg-body { flex:1;max-width:none;background:none;border:0;border-radius:0;padding:0;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none; }
 .ui-redesign .msg-meta { gap:8px; }
-.ui-redesign .msg-name { font-size:16px;font-weight:500; }
+.ui-redesign .msg-name { font-size:var(--chat-font-size);font-weight:500; }
 .ui-redesign .msg-time { font-size:11px; }
 .ui-redesign .msg-text { line-height:1.375;color:var(--t1); }
 /* Rows are full width now, so the toolbar floats over the row's top-right
@@ -130,7 +130,7 @@
 .ui-redesign .group-dm-chat .group-dm-messages { padding:16px 0; }
 .ui-redesign .group-dm-chat .group-dm-message { position:relative;grid-template-columns:38px minmax(0,1fr);gap:14px;padding:6px 18px;margin-bottom:4px; }
 .ui-redesign .group-dm-chat .group-dm-message:hover { background:color-mix(in srgb,var(--t0) 4%,transparent); }
-.ui-redesign .group-dm-chat .group-dm-message strong { font-size:16px;font-weight:500;color:var(--t0); }
+.ui-redesign .group-dm-chat .group-dm-message strong { font-size:var(--chat-font-size);font-weight:500;color:var(--t0); }
 .ui-redesign .group-dm-chat .group-dm-message time { font-size:11px;color:var(--t3); }
 .ui-redesign .group-dm-chat .group-dm-message [data-message-shortcuts] > button { margin:6px 4px 0 0;padding:2px 8px;border:1px solid var(--b1);border-radius:8px;background:var(--bg-3);color:var(--t1);font:inherit;font-size:13px;cursor:pointer; }
 .ui-redesign .group-dm-chat .group-dm-message [data-message-shortcuts] > button:hover { background:var(--bg-4); }
