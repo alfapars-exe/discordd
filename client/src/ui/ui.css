@@ -3,7 +3,9 @@
  * variables, so the components follow all themes, light ones included.
  * No backdrop-filter: flat layers keep compositing cheap.
  */
-:root {
+/* Declared on body, not :root: body.high-contrast overrides --t0..--t3 on
+   body, and an alias resolved on :root would keep the normal values. */
+body {
   --surface-base: var(--bg-0);
   --surface-panel: var(--bg-1);
   --surface-content: var(--bg-2);
@@ -23,7 +25,7 @@
 }
 
 body.reduce-motion { --hc-enter: 0ms; --hc-exit: 0ms; }
-@media (prefers-reduced-motion: reduce) { :root { --hc-enter: 0ms; --hc-exit: 0ms; } }
+@media (prefers-reduced-motion: reduce) { body { --hc-enter: 0ms; --hc-exit: 0ms; } }
 
 .hc-focusable:focus-visible,
 .hc-button:focus-visible,
@@ -51,7 +53,8 @@ body.reduce-motion { --hc-enter: 0ms; --hc-exit: 0ms; }
 .hc-button[data-variant="secondary"]:hover:not(:disabled) { background: var(--surface-hover); }
 .hc-button[data-variant="ghost"] { background: transparent; color: var(--text-body); }
 .hc-button[data-variant="ghost"]:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-strong); }
-.hc-button[data-variant="danger"] { background: var(--red); color: #fff; }
+/* Darkened so white text keeps 4.5:1 on every theme's red. */
+.hc-button[data-variant="danger"] { background: color-mix(in srgb, var(--red) 80%, black); color: #fff; }
 .hc-button[data-variant="danger"]:hover:not(:disabled) { filter: brightness(0.92); }
 .hc-button:disabled { opacity: 0.5; cursor: not-allowed; }
 
@@ -90,7 +93,7 @@ body.reduce-motion { --hc-enter: 0ms; --hc-exit: 0ms; }
   position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%;
   background: #fff; transition: transform var(--hc-enter);
 }
-.hc-switch[aria-checked="true"] .hc-switch-thumb { transform: translateX(20px); }
+.hc-switch[aria-checked="true"] .hc-switch-thumb { transform: translateX(20px); background: var(--on-primary); }
 .hc-switch:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* Slider */
@@ -152,4 +155,9 @@ body.reduce-motion { --hc-enter: 0ms; --hc-exit: 0ms; }
 .hc-dialog-title { flex: 1; margin: 0; font-size: 18px; font-weight: 800; color: var(--text-strong); }
 .hc-dialog-body { padding: 4px 22px 18px; line-height: 1.5; }
 .hc-dialog-footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 22px 18px; border-top: 1px solid var(--border-subtle); }
+body.high-contrast .hc-dialog,
+body.high-contrast .hc-menu,
+body.high-contrast .hc-tooltip,
+body.high-contrast .hc-field-input,
+body.high-contrast .hc-button[data-variant="secondary"] { border-color: var(--panel-border); }
 @keyframes hc-fade { from { opacity: 0; } to { opacity: 1; } }

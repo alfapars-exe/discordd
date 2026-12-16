@@ -536,10 +536,18 @@ export const THEME_ORDER: ThemeId[] = [
   "obsidianRose",
   "sageTerminal",
   "slateOcean",
-  // Offered only in redesign builds until the new screens ship. A synced
-  // "graphite" choice still applies elsewhere because THEMES holds it.
+  // Offered only in redesign builds until the new screens ship.
   ...(UI_REDESIGN ? (["graphite"] as ThemeId[]) : []),
 ];
+
+/**
+ * True for themes this build offers. Stored or server-synced ids go through
+ * this, so a Graphite choice made in a redesign build falls back to the
+ * default in a shipping build instead of reskinning the old UI.
+ */
+export function isOfferedTheme(id: string): id is ThemeId {
+  return (THEME_ORDER as string[]).includes(id);
+}
 
 export const DEFAULT_THEME: ThemeId = "midnight";
 
