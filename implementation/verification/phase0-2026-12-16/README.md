@@ -29,7 +29,7 @@ Both runs use `scripts/measure-windows-resources.cjs` with the same method, 3 ro
 
 | Other | Electron | Tauri |
 | --- | ---: | ---: |
-| Launch to server rail visible (median of 3) | 5.2–5.6 s | 4.4–4.8 s |
+| Launch to server rail visible, range of 3 rounds (not a startup measurement, see below) | 5.2–5.6 s | 4.4–4.8 s |
 | Scroll: fps / frame p95 / frames over 50 ms | 238 / 4.3 ms / 2 | 241 / 4.3 ms / 0 |
 | Processes in tree | 6 | 7 |
 | Page errors | 0 | 0 |
@@ -37,8 +37,11 @@ Both runs use `scripts/measure-windows-resources.cjs` with the same method, 3 ro
 ### How far this result can be trusted
 
 - **The Tauri number is an upper bound on the saving.** The spike is `tauri::Builder::default()` and nothing else. It has none of Electron's main-process work: IPC handlers, tray, updater, credential store, global shortcuts, game detection, overlay window, native audio and window helpers. The renderer also runs without `window.electronAPI`, so desktop-only code paths stay off. Porting those features will add memory back. Phase 3's gate must be measured on the real port, not on this spike.
-- Working set falls less than private memory because WebView2 shares more pages with the system Edge runtime; private memory is the better measure of what HiChat itself costs.
-- Idle CPU is near zero for both and within noise, except when minimized, where Electron stays at about 2% of a core.
+- Working set falls less than private memory. The cause was not investigated; shared pages of the WebView2 runtime are one possible reason. Private memory is the closer measure of what HiChat itself costs.
+- Idle CPU is near zero for both and within noise, except when minimized, where Electron stays at about 2% of a core. HiChat turns Chromium's background throttling off (`backgroundThrottling: false` in `electron/window.ts`), and the Tauri spike leaves it on. So this gap comes from the app's setting, not from the shell; a Tauri port that keeps voice running in the background would likely need the same setting and lose the gap.
+- Both windows are 1280×800: the Tauri config sets it, and Electron uses the same default in `electron/window.ts` on a fresh profile.
+- **The launch row is not a startup measurement.** It covers process start, a fixed 3 s wait, a forced navigation to `/` (a warm reload) and, for Tauri, CDP polling in 500 ms steps. Do not read it as "Tauri starts faster". A cold-start measurement is listed under "Not measured".
+- An error toast ("Bir Şeyler Ters Gitti") appears in the mocked Electron session, probably from an endpoint the mock does not answer. It was not investigated, and whether the Tauri run shows it was not checked. `pageerror` counted 0 in both runs.
 - Smoothness is equal: both run at the display refresh rate.
 - One machine, one display, synthetic data. Media scenarios (voice, camera, screen share) were not measured here.
 
@@ -89,12 +92,13 @@ For comparison, the Tauri spike's single executable with the same renderer embed
 | Mobile native plugin methods | 15 |
 | i18n keys, English / Turkish | 3455 / 3453 |
 
-`--check` passes on this branch.
+`--check` passes on this branch. That proves nothing yet, because the baseline was written from this same tree; it starts to matter once Phase 1 changes the code. This inventory counts surfaces (routes, IPC channels, components, keys). It is not the behaviour list the plan named: `implementation/coverage.json` (261 behaviours) was not extended with the missing mobile, admin and soundboard items, and that remains to do.
 
 ## Not measured in Phase 0, and why
 
 | Item | Reason | What it needs |
 | --- | --- | --- |
+| Cold start time (launch to first usable frame) | The benchmark's launch row includes waits and a reload. `scripts/measure-windows-startup.cjs` covers Electron only. | Extend the startup script to both shells before Phase 1, whose gate compares startup. |
 | Server load (latency p50/p95, RSS, WS fan-out) | `loadtest/run-local-fanout.ps1` exists but needs k6, which is not installed. | Permission to install k6. |
 | Voice and screen share resources | Not rerun. The latest evidence is `implementation/verification/windows-voice-benchmark-2026-11-22.json`. | A Phase 3 rerun against the real Tauri port. |
 | Encrypted LiveKit room, custom screen picker and transparent overlay in Tauri | The spike only loads the existing renderer. | Phase 3 work. |
