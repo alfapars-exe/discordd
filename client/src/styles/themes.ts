@@ -6,6 +6,8 @@
  */
 
 import { UI_SHELL_V2 } from "../utils/uiShell";
+import { UI_REDESIGN } from "../utils/uiRedesign";
+import { graphiteColors, graphiteSwatches } from "../ui/tokens";
 
 export type ThemeId =
   | "ocean"
@@ -18,7 +20,8 @@ export type ThemeId =
   | "nordicFrost"
   | "obsidianRose"
   | "sageTerminal"
-  | "slateOcean";
+  | "slateOcean"
+  | "graphite";
 
 export type ThemePalette = {
   id: ThemeId;
@@ -492,6 +495,17 @@ const slateOcean: ThemePalette = {
 };
 
 // ────────────────────────────────────────
+// Graphite — Phase 1 redesign, mint accent (values live in ui/tokens.ts)
+// ────────────────────────────────────────
+const graphite: ThemePalette = {
+  id: "graphite",
+  nameKey: "themeGraphite",
+  descKey: "themeGraphiteDesc",
+  swatches: graphiteSwatches,
+  colors: { ...graphiteColors },
+};
+
+// ────────────────────────────────────────
 // Export
 // ────────────────────────────────────────
 
@@ -507,6 +521,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
   obsidianRose,
   sageTerminal,
   slateOcean,
+  graphite,
 };
 
 export const THEME_ORDER: ThemeId[] = [
@@ -521,6 +536,9 @@ export const THEME_ORDER: ThemeId[] = [
   "obsidianRose",
   "sageTerminal",
   "slateOcean",
+  // Offered only in redesign builds until the new screens ship. A synced
+  // "graphite" choice still applies elsewhere because THEMES holds it.
+  ...(UI_REDESIGN ? (["graphite"] as ThemeId[]) : []),
 ];
 
 export const DEFAULT_THEME: ThemeId = "midnight";
@@ -549,7 +567,10 @@ export function applyTheme(id: ThemeId): void {
 
   root.classList.add("theme-transitioning");
 
-  for (const [key, value] of Object.entries(theme.colors)) {
+  // Themes that do not set --on-primary get white, so switching away from
+  // Graphite never leaves its dark on-accent text behind.
+  const colors = { "--on-primary": "#ffffff", ...theme.colors };
+  for (const [key, value] of Object.entries(colors)) {
     root.style.setProperty(key, value);
   }
 

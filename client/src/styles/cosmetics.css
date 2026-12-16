@@ -226,7 +226,7 @@
 .cos-equipped-list strong { color: var(--t0); font-weight: 600; }
 .cos-type-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 10px; }
 .cos-type-tab { border: 1px solid var(--panel-border, var(--bg-5)); background: transparent; color: var(--t1); padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 13px; }
-.cos-type-tab[aria-selected="true"] { background: var(--primary); border-color: var(--primary); color: #fff; }
+.cos-type-tab[aria-selected="true"] { background: var(--primary); border-color: var(--primary); color:var(--on-primary); }
 .cos-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin-bottom: 16px; }
 .cos-tile { position: relative; display: flex; flex-direction: column; align-items: center; gap: 8px; min-height: 108px; padding: 12px 8px 8px; border: 2px solid transparent; border-radius: 8px; background: var(--bg-3, rgba(255, 255, 255, 0.04)); color: var(--t1); cursor: pointer; text-align: center; font-size: 12px; }
 .cos-tile:hover { background: var(--bg-h, rgba(255, 255, 255, 0.08)); }

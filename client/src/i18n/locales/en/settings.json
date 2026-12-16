@@ -819,6 +819,8 @@
   "themeSageTerminalDesc": "Green-black terminal aesthetic, retro-futuristic",
   "themeSlateOcean": "Slate Ocean",
   "themeSlateOceanDesc": "Deep navy-gray, professional and timeless",
+  "themeGraphite": "Graphite",
+  "themeGraphiteDesc": "Calm graphite surfaces with a mint accent",
 
   "noMemberSelected": "Select a member to manage their roles",
   "memberCurrentRoles": "Current Roles",
