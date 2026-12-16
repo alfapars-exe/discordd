@@ -213,3 +213,31 @@
 .ui-redesign .shell-user-dock .ub-voice-btns .ub-ctrl-group > .ub-ctrl:not(.active):not(:hover) { background:transparent; }
 .ui-redesign .shell-user-dock .ub-voice-btns .ub-end { background:var(--red-s); }
 .ui-redesign .shell-user-dock .ub-voice-btns .ub-end:hover { background:var(--red) !important;color:#fff !important; }
+
+/* In-room control bar (VoiceRoomControls). Without video it sits under the
+   tiles and always shows. With a camera or screen share it overlays the
+   bottom of the video on a dark gradient and fades out when the room is
+   idle; it stays while a control has focus. Touch screens keep it in the
+   flow under the participants, always visible.
+   body.reduce-motion already removes the fade. */
+.voice-room-controls { order:1;position:relative;z-index:3;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:12px;min-height:82px;flex-shrink:0;padding:0 16px;box-sizing:border-box;transition:opacity .2s; }
+@media (hover:hover) {
+  .voice-room:has(.voice-grid-strip) > .voice-room-controls { order:0;margin-top:-82px;background:linear-gradient(rgba(0,0,0,0),rgba(0,0,0,.85)); }
+  .voice-room:has(.voice-grid-strip) > .voice-room-controls.is-idle:not(:focus-within) { opacity:0;pointer-events:none; }
+}
+@media (max-width:767px) {
+  .voice-room-controls { gap:8px;padding:8px 12px; }
+  .vrc-btn.vrc-leave { width:56px;height:40px; }
+}
+@media (prefers-reduced-motion:reduce) { .voice-room-controls { transition:none; } }
+.vrc-btn { display:grid;place-items:center;min-width:40px;height:40px;padding:0;border:0;border-radius:8px;background:#2b2b31;color:#ABACB2;font:500 13px var(--f-ui);cursor:pointer; }
+.vrc-btn:hover { background:#35353C;color:#fff; }
+.vrc-btn:focus-visible { outline:2px solid var(--primary);outline-offset:2px; }
+.vrc-btn.is-off { background:#3a1d22;color:#f87171; }
+.vrc-btn.is-on { background:var(--primary);color:var(--on-primary); }
+.vrc-btn.vrc-text { padding:0 14px; }
+.vrc-btn.vrc-text[aria-checked="true"] { color:#EFEFF1; }
+.vrc-btn.vrc-text[aria-checked="true"]::before { content:"";width:8px;height:8px;margin-right:8px;border-radius:50%;background:var(--green);display:inline-block; }
+.vrc-btn.vrc-text { display:inline-flex;align-items:center; }
+.vrc-btn.vrc-leave { width:66px;height:50px;border-radius:12px;background:var(--red);color:#fff; }
+.vrc-btn.vrc-leave:hover { background:color-mix(in srgb,var(--red) 85%,#000); }

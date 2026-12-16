@@ -30,7 +30,7 @@ export default function ShellV2({ sidebarProps, sendTyping, sendDMTyping }: {
   const app = <div className="mqvi-app ui-shell-v2">
     <Sidebar {...sidebarProps} />
     <main className="shell-workspace">
-      <DestinationView sendTyping={sendTyping} sendDMTyping={sendDMTyping} onJoinVoice={sidebarProps.onJoinVoice} onDisconnect={sidebarProps.onDisconnect} />
+      <DestinationView sendTyping={sendTyping} sendDMTyping={sendDMTyping} onJoinVoice={sidebarProps.onJoinVoice} onDisconnect={sidebarProps.onDisconnect} voiceControls={{ onToggleMute: sidebarProps.onToggleMute, onToggleDeafen: sidebarProps.onToggleDeafen, onToggleScreenShare: sidebarProps.onToggleScreenShare, onDisconnect: sidebarProps.onDisconnect }} />
       {hasMembers && <>
         {tablet && membersOpen && <button className="shell-members-backdrop" aria-label={t("close")} onClick={() => useUIStore.getState().toggleMembers()} />}
         <MemberList />
