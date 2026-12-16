@@ -152,12 +152,22 @@ function killTree(pid) {
   try { execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* already gone */ }
 }
 
-/** Minimizes the root process's top-level window (same call for both shells). */
-function minimizeWindow(pid) {
-  const script = `Add-Type -Namespace B -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);';` +
-    `$p = Get-Process -Id ${pid}; if ($p.MainWindowHandle -ne 0) { [B.W]::ShowWindow($p.MainWindowHandle, 6) | Out-Null; 'ok' } else { 'no-window' }`;
+/**
+ * Shows the root process's top-level window with ShowWindow (6 = minimize,
+ * 9 = restore) and, for restore, asks for the foreground. Same call for both
+ * shells. Windows may refuse the foreground request; frame pacing then shows it.
+ */
+function showWindow(rootPid, command) {
+  // The window may belong to any process of the tree (Electron does not keep
+  // it on the root process), so look at every pid and use the first that has one.
+  const pids = sampleTree(rootPid).pids.join(',');
+  const script = `Add-Type -Namespace B -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);';` +
+    `$p = Get-Process -Id ${pids} -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1; ` +
+    `if ($p) { [B.W]::ShowWindow($p.MainWindowHandle, ${command}) | Out-Null; ` +
+    (command === 9 ? `[B.W]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; ` : '') + `'ok:' + $p.ProcessName } else { 'no-window' }`;
   return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }).trim();
 }
+const minimizeWindow = (pid) => showWindow(pid, 6);
 
 async function runRound(index) {
   const profile = path.join(outDir, `${label}-profile`);
@@ -173,7 +183,10 @@ async function runRound(index) {
     if (!app.alive()) throw Error('Launched app exited at once: single-instance lock collision? Close other HiChat windows and retry.');
     const page = await app.mainWindow();
     page.on('pageerror', (e) => result.errors.push(e.message.slice(0, 300)));
-    await page.reload();
+    // The renderer uses relative asset paths. Electron's app:// handler serves
+    // them from any route; Tauri's default asset resolver does not, so a reload
+    // on a deep route breaks there. Start from the root in both shells.
+    await page.goto(new URL('/', page.url()).href);
     await page.locator('.server-rail').waitFor({ timeout: 60000 });
     result.readyMs = Date.now() - launchedAt;
 
@@ -189,6 +202,8 @@ async function runRound(index) {
     result.scenarios['idle-channel'] = await measureWindow(rootPid, sampleMs);
     result.scenarios['idle-channel'].appMetrics = await app.metrics();
 
+    result.foreground = showWindow(rootPid, 9);
+    await sleep(1000);
     result.scenarios.scroll = await measureWindow(rootPid, scrollMs, () => scrollHistory(page, scrollMs));
 
     result.minimize = minimizeWindow(rootPid);
@@ -223,7 +238,6 @@ async function scrollHistory(page, durationMs) {
     const tick = (now) => { frames.push(now - last); last = now; if (window.__benchFramesOn) requestAnimationFrame(tick); };
     requestAnimationFrame(tick);
   });
-  const before = await page.locator('.messages-scroll [id^="msg-"], .messages-scroll [data-message-id]').count().catch(() => null);
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   const started = Date.now();
   while (Date.now() - started < durationMs) {
@@ -231,7 +245,6 @@ async function scrollHistory(page, durationMs) {
     await sleep(50);
   }
   const frames = await page.evaluate(() => { window.__benchFramesOn = false; return window.__benchFrames; });
-  const after = await page.locator('.messages-scroll [id^="msg-"], .messages-scroll [data-message-id]').count().catch(() => null);
   const requests = await page.evaluate(() => window.__benchRequests.filter((r) => r.path.endsWith('/messages')).length);
   const longFrames = frames.filter((f) => f > 50).length;
   return {
@@ -239,7 +252,9 @@ async function scrollHistory(page, durationMs) {
     fps: round(frames.length / (durationMs / 1000)),
     frameMs: { median: round(median(frames)), p95: round(nearestRank(frames, 95)), p99: round(nearestRank(frames, 99)), max: round(Math.max(...frames)) },
     longFramesOver50ms: longFrames,
-    renderedMessageNodes: { before, after },
+    // A hidden or covered window gets ~1 fps from the browser's rAF throttling;
+    // such a round says nothing about smoothness and is left out of the summary.
+    valid: frames.length / (durationMs / 1000) >= 30,
     historyPagesRequested: requests,
   };
 }
@@ -254,9 +269,11 @@ function summarize(roundsOut) {
       cpuPercentOfOneCore: median(list.map((s) => s.cpuPercentOfOneCore.overall)),
       processCount: median(list.map((s) => s.processCount)),
       ...(name === 'scroll' ? {
-        fps: median(list.map((s) => s.interaction?.fps)),
-        frameP95Ms: median(list.map((s) => s.interaction?.frameMs.p95)),
-        longFramesOver50ms: median(list.map((s) => s.interaction?.longFramesOver50ms)),
+        validRounds: list.filter((s) => s.interaction?.valid).length,
+        fps: median(list.filter((s) => s.interaction?.valid).map((s) => s.interaction.fps)),
+        frameP95Ms: median(list.filter((s) => s.interaction?.valid).map((s) => s.interaction.frameMs.p95)),
+        longFramesOver50ms: median(list.filter((s) => s.interaction?.valid).map((s) => s.interaction.longFramesOver50ms)),
+        cpuPercentOfOneCore: median(list.filter((s) => s.interaction?.valid).map((s) => s.cpuPercentOfOneCore.overall)),
       } : {}),
     }];
   }));
@@ -282,7 +299,7 @@ function summarize(roundsOut) {
       settleMs, sampleMs, intervalMs, scrollMs, rounds,
       fixture: 'synthetic renderer fetch/WS mocks, 250 ms response delay, 1000 plain-text messages, 12 members, no network, no media',
       crossCheck: 'Electron app.getAppMetrics() recorded per scenario (Electron only)',
-      background: 'top-level window of the root process minimized with user32 ShowWindow(SW_MINIMIZE), same call for every shell',
+      background: 'main window of the process tree minimized with user32 ShowWindow(SW_MINIMIZE), same call for every shell',
     },
     limitations: [
       'Synthetic data only; no production network latency, no E2EE, no voice/video/screen share',
