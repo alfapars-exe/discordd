@@ -29,3 +29,19 @@ describe("Graphite theme", () => {
     vi.useRealTimers();
   });
 });
+
+describe("Default theme in redesign builds", () => {
+  it("uses the draft palette only when the redesign flag is set", async () => {
+    vi.stubEnv("VITE_UI_REDESIGN", "");
+    const off = await import("./themes");
+    expect(off.THEMES.midnight.colors["--primary"]).toBe("#5865F2");
+    expect(off.THEMES.midnight.colors["--bg-2"]).toBe("#202024");
+    vi.resetModules();
+    vi.stubEnv("VITE_UI_REDESIGN", "true");
+    const on = await import("./themes");
+    expect(on.THEMES.midnight.colors["--primary"]).toBe("#3b82f6");
+    expect(on.THEMES.midnight.colors["--t2"]).toBe("#96979E");
+    expect(on.THEMES.midnight.swatches[1]).toBe("#3b82f6");
+    expect(on.THEMES.ocean.colors["--primary"]).toBe("#00d0fc");
+  });
+});

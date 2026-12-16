@@ -76,3 +76,38 @@ export const graphiteColors: Record<string, string> = {
 };
 
 export const graphiteSwatches: [string, string, string] = ["#0e1013", "#2ec4a0", "#191c21"];
+
+/**
+ * Default dark theme in redesign builds: the approved Phase 1 draft's
+ * surfaces and text colors with the HiChat blue accent. Applied over
+ * "midnight" only when VITE_UI_REDESIGN is set; shipping builds keep their
+ * own midnight values. Other themes are untouched.
+ */
+export const redesignMidnightColors: Record<string, string> = {
+  "--bg-0": "#121214",
+  "--bg-1": "#1A1A1E",
+  "--bg-2": "#202024",
+  "--bg-3": "#28282D",
+  "--bg-4": "#2B2B31",
+  "--bg-5": "#35353C",
+  "--bg-h": "#2B2B31",
+  "--bg-ub": "#1A1A1E",
+  "--b1": "#2a2a30",
+  "--b2": "#323238",
+  "--t0": "#EFEFF1",
+  "--t1": "#DBDCE0",
+  "--t2": "#96979E",
+  "--t3": "#81828A",
+  "--primary": "#3b82f6",
+  "--primary-h": "#2f6fd8",
+  "--primary-s": "rgba(59,130,246,0.16)",
+  "--primary-m": "rgba(59,130,246,0.30)",
+  "--on-primary": "#ffffff",
+  "--green": "#23A55A",
+  "--green-s": "rgba(35,165,90,0.12)",
+  "--red": "#D22D39",
+  "--red-s": "rgba(210,45,57,0.16)",
+  "--gradient": "none",
+};
+
+export const redesignMidnightSwatches: [string, string, string] = ["#121214", "#3b82f6", "#202024"];

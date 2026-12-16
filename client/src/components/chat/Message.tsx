@@ -475,7 +475,7 @@ function Message({
               name={displayName}
               role={roleType}
               avatarUrl={message.author?.avatar_url ?? undefined}
-              size={SHELL_REDESIGN ? 38 : 30}
+              size={SHELL_REDESIGN ? 40 : 30}
               frame={cosmetics.avatar_frame}
               animateFrame={false}
             />

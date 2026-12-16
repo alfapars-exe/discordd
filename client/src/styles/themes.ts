@@ -7,7 +7,7 @@
 
 import { UI_SHELL_V2 } from "../utils/uiShell";
 import { UI_REDESIGN } from "../utils/uiRedesign";
-import { graphiteColors, graphiteSwatches } from "../ui/tokens";
+import { graphiteColors, graphiteSwatches, redesignMidnightColors, redesignMidnightSwatches } from "../ui/tokens";
 
 export type ThemeId =
   | "ocean"
@@ -561,6 +561,12 @@ if (UI_SHELL_V2) {
     "--primary-m": "rgba(88,101,242,.3)", "--t0": "#F2F3F5", "--t1": "#DBDEE1",
     "--t2": "#B5BAC1", "--t3": "#A1A1AA", "--gradient": "none",
   });
+}
+
+// Redesign builds draw the default theme with the approved draft's palette.
+if (UI_REDESIGN) {
+  midnight.swatches = redesignMidnightSwatches;
+  Object.assign(midnight.colors, redesignMidnightColors);
 }
 
 /**
