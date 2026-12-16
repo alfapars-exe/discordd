@@ -82,7 +82,7 @@
 /* ── Group DMs ──
    The group screen reads variables no theme defines (--bg-primary,
    --bg-secondary, --text-muted, --border-subtle); map them to the theme. */
-.ui-redesign .group-dm-chat { --bg-primary:var(--bg-2);--bg-secondary:var(--bg-1);--text-muted:var(--t3);--border-subtle:var(--b1);background:var(--bg-2); }
+.ui-redesign .group-dm-chat { --bg-primary:var(--bg-2);--bg-secondary:var(--bg-1);--text-muted:var(--t3);--border-subtle:var(--b1);--input-bg:var(--bg-1);--input-border:var(--b1);background:var(--bg-2); }
 .ui-redesign .group-dm-chat > .channel-bar { gap:6px; }
 .ui-redesign .group-dm-chat > .channel-bar > strong { font-size:15px; }
 .ui-redesign .group-dm-chat > .channel-bar > input[type="search"] { min-height:32px;max-width:220px;padding:4px 10px;border-radius:8px;border-color:var(--b1);background:var(--bg-1); }
@@ -102,7 +102,7 @@
    Touch screens keep them visible in the row. Hidden by opacity only, so
    screen readers still reach them. */
 @media (hover:hover) {
-  .ui-redesign .group-dm-chat .group-dm-message-actions { position:absolute;top:-12px;right:18px;margin:0;padding:2px;gap:2px;flex-wrap:nowrap;background:var(--bg-4);border:1px solid var(--b2);border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,0.35);z-index:2; }
+  .ui-redesign .group-dm-chat .group-dm-message-actions { position:absolute;top:-12px;right:18px;max-width:calc(100% - 36px);justify-content:flex-end;margin:0;padding:2px;gap:2px;flex-wrap:wrap;background:var(--bg-4);border:1px solid var(--b2);border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,0.35);z-index:2; }
   .ui-redesign .group-dm-chat .group-dm-message-actions > button { min-height:28px;padding:3px 8px;white-space:nowrap; }
   .ui-redesign .group-dm-chat .group-dm-message > div > button { position:absolute;right:18px;bottom:4px;min-height:24px;padding:2px 8px; }
   .ui-redesign .group-dm-chat :is(.group-dm-message-actions,.group-dm-message > div > button) { opacity:0;pointer-events:none;transition:opacity var(--hc-exit,80ms); }
