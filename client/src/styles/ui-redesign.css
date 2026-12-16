@@ -1,0 +1,44 @@
+/*
+ * Phase 1 redesigned shell. Loaded only in redesign builds (with ShellTopBar)
+ * and scoped to html.ui-redesign, so the shipping V2 shell is untouched.
+ * Colors come from the theme variables; works on every theme.
+ */
+
+/* One 40 px bar: Electron window title bar or the web top bar. */
+.ui-redesign .custom-titlebar { height:40px;background:var(--bg-0);backdrop-filter:none;-webkit-backdrop-filter:none;border-bottom:1px solid var(--b1); }
+.ui-redesign .titlebar-btn,.ui-redesign .titlebar-update-btn { height:40px; }
+.ui-redesign .electron-app-wrapper .settings-overlay { top:40px; }
+.ui-redesign .titlebar-slot { display:flex;align-items:center;min-width:0;height:100%; }
+.shell-frame { display:flex;flex-direction:column;height:100%;min-height:0; }
+.electron-app-wrapper .shell-frame { height:auto;flex:1; }
+.shell-frame > .mqvi-app { flex:1;min-height:0;height:auto; }
+.shell-topbar { display:flex;align-items:center;height:40px;flex-shrink:0;padding:0 8px;background:var(--bg-0);border-bottom:1px solid var(--b1); }
+.shell-topbar-content { display:grid;grid-template-columns:1fr minmax(0,440px) 1fr;align-items:center;gap:8px;width:100%;min-width:0;height:100%; }
+/* Inside the Electron bar the empty space drags the window; controls must not. */
+.shell-topbar-search,.shell-topbar-actions { -webkit-app-region:no-drag; }
+.shell-topbar-search { display:flex;align-items:center;gap:8px;height:28px;min-width:0;padding:0 10px;border-radius:8px;border:1px solid var(--b1);background:var(--bg-1);color:var(--t2);font:500 13px var(--f-ui);cursor:pointer; }
+.shell-topbar-search:hover { border-color:var(--b2);color:var(--t0); }
+.shell-topbar-search-text { flex:1;min-width:0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+.shell-topbar-search kbd { flex-shrink:0;padding:1px 6px;border-radius:5px;background:var(--bg-3);color:var(--t2);font:600 11px var(--f-ui); }
+.shell-topbar-actions { justify-self:end;display:flex;align-items:center;gap:2px; }
+.shell-topbar-actions .hc-icon-button[aria-current="page"] { background:var(--bg-h);color:var(--t0); }
+.shell-topbar-search:focus-visible { outline:2px solid var(--primary);outline-offset:2px; }
+
+/* Search moved to the top bar on desktop; the mobile drawer keeps its own. */
+.shell-frame .shell-sidebar-search { display:none; }
+
+/* Navigation column: rail on the base surface, channel list as a raised sheet. */
+.ui-redesign .shell-navigation { background:var(--bg-0); }
+.ui-redesign .rail-item { width:44px;height:44px;min-height:44px;border-radius:22px;background:var(--bg-3); }
+.ui-redesign .rail-item:hover,.ui-redesign .rail-item.selected { border-radius:14px;background:var(--primary);color:var(--on-primary); }
+.ui-redesign .rail-item::before { left:-14px; }
+.ui-redesign .shell-context-sidebar { border:1px solid var(--b1);border-right:0;border-bottom:0;border-top-left-radius:12px; }
+.ui-redesign .server-context-header { border-top-left-radius:12px; }
+
+/* User dock: same grid row, drawn as a floating panel. */
+.ui-redesign .shell-user-dock { margin:8px;border-radius:14px;background:var(--bg-3);border:1px solid var(--b2);box-shadow:0 12px 32px rgba(0,0,0,0.35);overflow:hidden; }
+.ui-redesign .shell-user-dock .ub-voice-row { border-bottom:1px solid var(--b1); }
+
+/* Content and member list. */
+.ui-redesign .shell-workspace { border-top:1px solid var(--b1); }
+.ui-redesign .ui-shell-v2 .input-box { border-radius:12px; }

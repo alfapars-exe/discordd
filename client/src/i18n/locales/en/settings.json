@@ -821,6 +821,10 @@
   "themeSlateOceanDesc": "Deep navy-gray, professional and timeless",
   "themeGraphite": "Graphite",
   "themeGraphiteDesc": "Calm graphite surfaces with a mint accent",
+  "windowMinimize": "Minimize",
+  "windowMaximize": "Maximize",
+  "windowRestore": "Restore",
+  "windowClose": "Close to tray",
 
   "noMemberSelected": "Select a member to manage their roles",
   "memberCurrentRoles": "Current Roles",
