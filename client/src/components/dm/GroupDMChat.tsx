@@ -40,6 +40,7 @@ import StickerPicker from "../shared/StickerPicker";
 import GroupDMMessageBody from "./GroupDMMessageBody";
 import GroupDMPinsPanel from "./GroupDMPinsPanel";
 import { pinCurrentGroupDMMessage } from "../../utils/groupDMPins";
+import { SHELL_REDESIGN } from "../../utils/uiRedesign";
 const EMPTY_GROUP_MESSAGES:GroupDMMessage[]=[];
 const EMPTY_UPLOAD_RECOVERIES:GroupUploadRecovery[]=[];
 
@@ -392,6 +393,17 @@ export default function GroupDMChat({ groupId }: { groupId: string }) {
     return useGroupCallStore.getState().join(groupId);
   }
 
+  const fileField = <input ref={fileInput} type="file" multiple disabled={!canAttach} aria-label={t("groupAttachFiles")} onChange={(e)=>{
+        const selected = Array.from(e.target.files ?? []);
+        e.target.value = "";
+        if (!canAttach) return;
+        const { valid, rejected } = validateFiles(selected);
+        reportFileRejections(rejected);
+        const currentFiles = useComposerDraftStore.getState().drafts[draftKey]?.files ?? [];
+        const remaining = Math.max(0, MAX_FILES - currentFiles.length);
+        if (valid.length > remaining) useToastStore.getState().addToast("warning", t("chat:tooManyFiles", { max: MAX_FILES }));
+        setFiles([...currentFiles, ...valid.slice(0, remaining)]);
+      }}/>;
   return <div className="group-dm-chat">
     <header className="channel-bar">
       <span aria-hidden="true">◉</span><strong>{group.name}</strong>
@@ -498,17 +510,10 @@ export default function GroupDMChat({ groupId }: { groupId: string }) {
         if(event.key==="Escape"&&editingId&&!sending){event.preventDefault();event.stopPropagation();useComposerDraftStore.getState().cancelGroupEdit(draftKey);return}
         if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); }
       }} />
-      {!editingId&&<input ref={fileInput} type="file" multiple disabled={!canAttach} aria-label={t("groupAttachFiles")} onChange={(e)=>{
-        const selected = Array.from(e.target.files ?? []);
-        e.target.value = "";
-        if (!canAttach) return;
-        const { valid, rejected } = validateFiles(selected);
-        reportFileRejections(rejected);
-        const currentFiles = useComposerDraftStore.getState().drafts[draftKey]?.files ?? [];
-        const remaining = Math.max(0, MAX_FILES - currentFiles.length);
-        if (valid.length > remaining) useToastStore.getState().addToast("warning", t("chat:tooManyFiles", { max: MAX_FILES }));
-        setFiles([...currentFiles, ...valid.slice(0, remaining)]);
-      }}/>} {files.length>0&&<ul className="group-dm-composer-files">{files.map((file,index)=><li key={index}><span>{file.name}</span><button type="button" aria-label={t("groupRemoveFile",{filename:file.name})} onClick={()=>setFiles(files.filter((_,position)=>position!==index))}>×</button></li>)}</ul>}
+      {!editingId&&(SHELL_REDESIGN
+        // Redesign: a labelled icon button instead of the browser's untranslated "Choose Files" control.
+        ? <label className="group-dm-attach" title={t("groupAttachFiles")} data-disabled={canAttach ? undefined : "true"}>{fileField}<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></label>
+        : fileField)} {files.length>0&&<ul className="group-dm-composer-files">{files.map((file,index)=><li key={index}><span>{file.name}</span><button type="button" aria-label={t("groupRemoveFile",{filename:file.name})} onClick={()=>setFiles(files.filter((_,position)=>position!==index))}>×</button></li>)}</ul>}
       <button className="btn-primary" disabled={sending || restoreStatus!=="ready" || restoreBlocked || Boolean(pendingSend) || retryingUploads || (!draft.trim()&&!files.length)}>{t("send")}</button>
     </form>
   </div>;

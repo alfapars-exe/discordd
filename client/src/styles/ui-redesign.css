@@ -71,3 +71,52 @@
 .ui-redesign .input-box .input-send-btn:not(:disabled):hover { background:var(--primary-h);color:var(--on-primary); }
 /* Prominent bot messages keep their accent fill on hover. */
 .ui-redesign .msg-official-prominent:hover { background:color-mix(in srgb,var(--primary) 12%,transparent); }
+
+/* ── Friends ── */
+.ui-redesign .ui-shell-v2 .fv-tab-add,.ui-redesign .ui-shell-v2 .fv-tab-add:hover,.ui-redesign .ui-shell-v2 .fv-tab-add.active { color:var(--on-primary); }
+.ui-redesign .ui-shell-v2 .fv-tab { border-radius:8px; }
+.ui-redesign .ui-shell-v2 .fi-item { border-top-color:transparent;border-radius:10px; }
+.ui-redesign .ui-shell-v2 .fi-item + .fi-item { border-top-color:var(--b1); }
+.ui-redesign .ui-shell-v2 .fi-item:hover,.ui-redesign .ui-shell-v2 .fi-item:hover + .fi-item { border-top-color:transparent; }
+
+/* ── Group DMs ──
+   The group screen reads variables no theme defines (--bg-primary,
+   --bg-secondary, --text-muted, --border-subtle); map them to the theme. */
+.ui-redesign .group-dm-chat { --bg-primary:var(--bg-2);--bg-secondary:var(--bg-1);--text-muted:var(--t3);--border-subtle:var(--b1);background:var(--bg-2); }
+.ui-redesign .group-dm-chat > .channel-bar { gap:6px; }
+.ui-redesign .group-dm-chat > .channel-bar > strong { font-size:15px; }
+.ui-redesign .group-dm-chat > .channel-bar > input[type="search"] { min-height:32px;max-width:220px;padding:4px 10px;border-radius:8px;border-color:var(--b1);background:var(--bg-1); }
+.ui-redesign .group-dm-chat :is(.channel-bar > button,.group-dm-message-actions > button,.group-dm-expression-tools > button,.group-dm-message > div > button) { border-color:transparent;background:transparent;color:var(--t2);border-radius:8px; }
+.ui-redesign .group-dm-chat :is(.channel-bar > button,.group-dm-message-actions > button,.group-dm-expression-tools > button,.group-dm-message > div > button):hover:not(:disabled) { background:var(--bg-h);color:var(--t0); }
+.ui-redesign .group-dm-chat .channel-bar > button[aria-expanded="true"],.ui-redesign .group-dm-chat .channel-bar > button[aria-pressed="true"] { background:var(--bg-4);color:var(--t0); }
+
+/* Messages: flat rows like channel chat. */
+.ui-redesign .group-dm-chat .group-dm-messages { padding:16px 0; }
+.ui-redesign .group-dm-chat .group-dm-message { position:relative;grid-template-columns:38px minmax(0,1fr);gap:14px;padding:6px 18px;margin-bottom:4px; }
+.ui-redesign .group-dm-chat .group-dm-message:hover { background:color-mix(in srgb,var(--t0) 4%,transparent); }
+.ui-redesign .group-dm-chat .group-dm-message strong { font-size:14px;font-weight:700;color:var(--t0); }
+.ui-redesign .group-dm-chat .group-dm-message time { font-size:11px;color:var(--t3); }
+.ui-redesign .group-dm-chat .group-dm-message [data-message-shortcuts] > button { margin:6px 4px 0 0;padding:2px 8px;border:1px solid var(--b1);border-radius:8px;background:var(--bg-3);color:var(--t1);font:inherit;font-size:13px;cursor:pointer; }
+.ui-redesign .group-dm-chat .group-dm-message [data-message-shortcuts] > button:hover { background:var(--bg-4); }
+/* With a pointer, actions float as a toolbar on hover or keyboard focus.
+   Touch screens keep them visible in the row. Hidden by opacity only, so
+   screen readers still reach them. */
+@media (hover:hover) {
+  .ui-redesign .group-dm-chat .group-dm-message-actions { position:absolute;top:-12px;right:18px;margin:0;padding:2px;gap:2px;flex-wrap:nowrap;background:var(--bg-4);border:1px solid var(--b2);border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,0.35);z-index:2; }
+  .ui-redesign .group-dm-chat .group-dm-message-actions > button { min-height:28px;padding:3px 8px;white-space:nowrap; }
+  .ui-redesign .group-dm-chat .group-dm-message > div > button { position:absolute;right:18px;bottom:4px;min-height:24px;padding:2px 8px; }
+  .ui-redesign .group-dm-chat :is(.group-dm-message-actions,.group-dm-message > div > button) { opacity:0;pointer-events:none;transition:opacity var(--hc-exit,80ms); }
+  .ui-redesign .group-dm-chat .group-dm-message:is(:hover,:focus-within) :is(.group-dm-message-actions,.group-dm-message > div > button) { opacity:1;pointer-events:auto; }
+}
+
+/* Composer: one rounded box, attach as an icon button. */
+.ui-redesign .group-dm-chat .group-dm-composer { margin:0 16px 16px;padding:6px 8px;gap:6px;border:1px solid var(--b1);border-radius:12px;background:var(--bg-3); }
+.ui-redesign .group-dm-chat .group-dm-composer:focus-within { border-color:var(--primary); }
+.ui-redesign .group-dm-chat .group-dm-composer textarea { min-height:36px;padding:8px 6px;border:0;background:transparent;resize:none; }
+.ui-redesign .group-dm-chat .group-dm-composer textarea:focus-visible { outline:none; }
+.group-dm-attach { position:relative;display:inline-grid;place-items:center;width:36px;height:36px;flex-shrink:0;border-radius:8px;color:var(--t2);cursor:pointer; }
+.group-dm-attach:hover { background:var(--bg-h);color:var(--t0); }
+.group-dm-attach[data-disabled] { opacity:.5;cursor:not-allowed; }
+.group-dm-attach:focus-within { outline:2px solid var(--primary);outline-offset:2px; }
+.group-dm-attach > input[type="file"] { position:absolute;width:1px;height:1px;opacity:0;overflow:hidden; }
+.ui-redesign .group-dm-chat .group-dm-composer > .btn-primary { border-radius:9px; }
