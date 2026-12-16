@@ -241,3 +241,86 @@
 .vrc-btn.vrc-text { display:inline-flex;align-items:center; }
 .vrc-btn.vrc-leave { width:66px;height:50px;border-radius:12px;background:var(--red);color:#fff; }
 .vrc-btn.vrc-leave:hover { background:color-mix(in srgb,var(--red) 85%,#000); }
+
+/* ── Music ──
+   The voice stage is black on every theme, so everything drawn on it
+   (music panel, clip and connection notices) uses the draft's dark
+   palette; only the accent follows the theme. */
+.ui-redesign .ui-shell-v2 .voice-room .voice-room { --bg-0:#121214;--bg-1:#1A1A1E;--bg-2:#202024;--bg-3:#28282D;--bg-4:#2B2B31;--bg-5:#35353C;--bg-h:#2B2B31;--b1:#2a2a30;--b2:#323238;--t0:#EFEFF1;--t1:#DBDCE0;--t2:#96979E;--t3:#81828A;color:var(--t0); }
+/* The panel's own rules read variables no theme defines; map them. */
+.ui-redesign .music-bot-panel { --text-1:var(--t0);--text-2:var(--t2);--text-muted:var(--t3); }
+.ui-redesign .ui-shell-v2 .music-bot-panel { margin:12px 16px 0;padding:12px 14px;gap:12px;background:var(--bg-2);border:1px solid var(--b1);border-radius:14px; }
+.ui-redesign .ui-shell-v2 .music-bot-icon { display:block;flex-shrink:0; }
+
+/* Search */
+.ui-redesign .ui-shell-v2 .music-bot-search form { margin-bottom:0; }
+.ui-redesign .ui-shell-v2 .music-bot-search input { height:36px;padding:0 12px;border:1px solid #2f2f36;border-radius:8px;background:#222327;color:var(--t0);font:500 14px var(--f-ui); }
+.ui-redesign .ui-shell-v2 .music-bot-search input:focus-visible { outline:none;border-color:var(--primary); }
+.ui-redesign .ui-shell-v2 .music-bot-search form > .music-bot-btn { width:auto;padding:0 14px;background:var(--primary);color:var(--on-primary);font:600 13px var(--f-ui); }
+.ui-redesign .ui-shell-v2 .music-bot-search form > .music-bot-btn:hover:not(:disabled) { background:var(--primary-h);color:var(--on-primary); }
+.ui-redesign .ui-shell-v2 .music-bot-search-results { margin:8px 0 0; }
+.ui-redesign .ui-shell-v2 .music-bot-search-results li { padding:6px 8px;border:0;border-radius:8px; }
+.ui-redesign .ui-shell-v2 .music-bot-search-results li:hover { background:color-mix(in srgb,var(--t2) 12%,transparent); }
+.ui-redesign .ui-shell-v2 .music-bot-search-results strong { font-weight:600;color:var(--t0); }
+.ui-redesign .ui-shell-v2 .music-bot-search-results small { color:var(--t2); }
+.ui-redesign .ui-shell-v2 .music-bot-search-results .music-bot-btn { width:auto;padding:0 12px;font:600 13px var(--f-ui); }
+
+/* Now playing */
+.ui-redesign .ui-shell-v2 .music-bot-now { gap:12px; }
+.ui-redesign .ui-shell-v2 .music-bot-thumb { width:56px;height:56px;border-radius:8px; }
+.ui-redesign .ui-shell-v2 .music-bot-thumb-icon { display:grid;place-items:center;background:color-mix(in srgb,var(--primary) 22%,var(--bg-3));color:var(--primary); }
+.ui-redesign .ui-shell-v2 .music-bot-thumb-icon .music-bot-icon { width:24px;height:24px; }
+.ui-redesign .ui-shell-v2 .music-bot-now-label { font-size:12px;text-transform:none;letter-spacing:0;color:var(--t2); }
+.ui-redesign .ui-shell-v2 .music-bot-title { font-size:16px;font-weight:600; }
+.ui-redesign .ui-shell-v2 .music-bot-artist { font-size:13px; }
+/* Seek bar: a 4 px accent track with a thumb that shows on hover/focus. */
+.ui-redesign .ui-shell-v2 .music-bot-progress { height:4px;margin-top:8px;border-radius:2px;background:var(--b2); }
+.ui-redesign .ui-shell-v2 .music-bot-seek { -webkit-appearance:none;appearance:none;width:100%;height:16px;margin:4px 0 0;background:transparent;cursor:pointer;overflow:visible; }
+.ui-redesign .ui-shell-v2 .music-bot-seek::-webkit-slider-runnable-track { height:4px;border-radius:2px;background:linear-gradient(90deg,var(--primary) var(--music-pct,0%),var(--b2) var(--music-pct,0%)); }
+.ui-redesign .ui-shell-v2 .music-bot-seek::-moz-range-track { height:4px;border-radius:2px;background:linear-gradient(90deg,var(--primary) var(--music-pct,0%),var(--b2) var(--music-pct,0%)); }
+.ui-redesign .ui-shell-v2 .music-bot-seek::-webkit-slider-thumb { -webkit-appearance:none;width:12px;height:12px;margin-top:-4px;border:0;border-radius:50%;background:#fff;opacity:0;transition:opacity .12s; }
+.ui-redesign .ui-shell-v2 .music-bot-seek::-moz-range-thumb { width:12px;height:12px;border:0;border-radius:50%;background:#fff;opacity:0; }
+.ui-redesign .ui-shell-v2 .music-bot-seek:is(:hover,:focus-visible)::-webkit-slider-thumb { opacity:1; }
+.ui-redesign .ui-shell-v2 .music-bot-seek:is(:hover,:focus-visible)::-moz-range-thumb { opacity:1; }
+.ui-redesign .ui-shell-v2 .music-bot-seek:focus-visible { outline:2px solid var(--primary);outline-offset:2px;border-radius:4px; }
+.ui-redesign .ui-shell-v2 .music-bot-times { font-size:12px;color:var(--t2);font-variant-numeric:tabular-nums; }
+
+/* Buttons: square 36 px, play/pause filled with the accent. */
+.ui-redesign .ui-shell-v2 .music-bot-controls { gap:8px; }
+.ui-redesign .ui-shell-v2 .music-bot-btn { width:36px;height:36px;border:0;border-radius:8px;background:var(--bg-4);color:#ABACB2;font-size:14px; }
+.ui-redesign .ui-shell-v2 .music-bot-btn:hover:not(:disabled) { background:var(--bg-5);color:#fff;border:0; }
+.ui-redesign .ui-shell-v2 .music-bot-btn:focus-visible { outline:2px solid var(--primary);outline-offset:2px; }
+.ui-redesign .ui-shell-v2 .music-bot-btn:disabled { opacity:.45;cursor:default; }
+.ui-redesign .ui-shell-v2 .music-bot-btn.is-on { color:var(--primary); }
+.ui-redesign .ui-shell-v2 .music-bot-btn-primary { width:40px;height:40px;border-radius:50%;background:var(--primary);color:var(--on-primary); }
+.ui-redesign .ui-shell-v2 .music-bot-btn-primary:hover:not(:disabled) { background:var(--primary-h);color:var(--on-primary); }
+.ui-redesign .ui-shell-v2 .music-bot-btn-danger:hover:not(:disabled) { background:#3a1d22;color:#f87171; }
+
+/* Personal volume */
+.ui-redesign .ui-shell-v2 .music-bot-volume { padding:0;font-size:13px;color:var(--t2); }
+
+/* Queue: quiet rows, actions as small icon buttons. */
+.ui-redesign .ui-shell-v2 .music-bot-queue { padding-top:12px; }
+.ui-redesign .ui-shell-v2 .music-bot-queue-label { font-size:13px;font-weight:500;text-transform:none;letter-spacing:0;color:var(--t3);margin-bottom:4px; }
+.ui-redesign .ui-shell-v2 .music-bot-queue-list { gap:2px; }
+.ui-redesign .ui-shell-v2 .music-bot-queue-item { min-height:36px;padding:0 4px 0 8px;gap:10px;border-radius:8px;font-size:14px;color:var(--t1); }
+.ui-redesign .ui-shell-v2 .music-bot-queue-item:hover { background:color-mix(in srgb,var(--t2) 12%,transparent); }
+.ui-redesign .ui-shell-v2 .music-bot-queue-item[draggable="true"] { cursor:grab; }
+.ui-redesign .ui-shell-v2 .music-bot-queue-pos { width:20px;color:var(--t3); }
+.ui-redesign .ui-shell-v2 .music-bot-queue-dur { font-size:12px;color:var(--t2); }
+.ui-redesign .ui-shell-v2 .music-bot-queue-item .music-bot-btn { width:28px;height:28px;background:transparent;color:var(--t2); }
+.ui-redesign .ui-shell-v2 .music-bot-queue-item .music-bot-btn .music-bot-icon { width:16px;height:16px; }
+.ui-redesign .ui-shell-v2 .music-bot-queue-item .music-bot-btn:hover:not(:disabled) { background:var(--bg-5);color:var(--t0); }
+
+/* Status, retry and restored-session notices. */
+.ui-redesign .ui-shell-v2 :is(.music-bot-status,.music-bot-search > [role="status"]) { display:flex;align-items:center;gap:10px;font-size:13px;color:var(--t1); }
+.ui-redesign .ui-shell-v2 :is(.music-bot-status,.music-bot-search > [role="status"]) button { width:auto;height:30px;padding:0 12px;border:0;border-radius:8px;background:var(--bg-4);color:var(--t0);font:600 13px var(--f-ui);cursor:pointer; }
+.ui-redesign .ui-shell-v2 .music-bot-restored > strong { font-size:15px;color:var(--t0); }
+.ui-redesign .ui-shell-v2 .music-bot-restored > p { margin:0;font-size:13px;color:var(--t2); }
+/* Narrow panel (phone, or a tight desktop window): playback buttons get
+   their own row so the title and times keep their width. */
+.ui-redesign .ui-shell-v2 .music-bot-panel { container-type:inline-size; }
+@container (max-width:560px) {
+  .ui-redesign .ui-shell-v2 .music-bot-now { flex-wrap:wrap; }
+  .ui-redesign .ui-shell-v2 .music-bot-now > .music-bot-controls { width:100%;justify-content:center; }
+}
