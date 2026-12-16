@@ -4,7 +4,6 @@ import { useUIStore, type TabType } from "../../stores/uiStore";
 import { useTitleBarSlot } from "../../utils/titleBarSlot";
 import { IconInbox } from "../shared/Icons";
 import { IconButton } from "../../ui/IconButton";
-import "../../styles/ui-redesign.css";
 
 /**
  * Search and navigation for the redesigned shell. On Electron it sits inside

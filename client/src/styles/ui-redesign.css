@@ -42,3 +42,30 @@
 /* Content and member list. */
 .ui-redesign .shell-workspace { border-top:1px solid var(--b1); }
 .ui-redesign .ui-shell-v2 .input-box { border-radius:12px; }
+
+/* ── Chat: flat rows instead of message cards ──
+   Applies wherever Message renders (channels, DMs, threads, pins, search),
+   on desktop and mobile. Vertical padding is left to the density settings;
+   text size stays on --chat-font-size. */
+.ui-redesign .msg { padding-left:18px;padding-right:18px; }
+.ui-redesign .msg:hover,.ui-redesign .msg.picker-open { background:color-mix(in srgb,var(--t0) 4%,transparent); }
+.ui-redesign .msg-row { gap:14px; }
+.ui-redesign .msg-body { flex:1;max-width:none;background:none;border:0;border-radius:0;padding:0;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none; }
+.ui-redesign .msg-meta { gap:8px; }
+.ui-redesign .msg-name { font-size:14px;font-weight:700; }
+.ui-redesign .msg-time { font-size:11px; }
+.ui-redesign .msg-text { line-height:1.5; }
+/* Rows are full width now, so the toolbar floats over the row's top-right
+   corner instead of taking space beside the text. */
+.ui-redesign .msg-hover-actions { position:absolute;top:-14px;right:18px;margin:0;z-index:2;border-radius:8px; }
+/* Keep the left edge aligned with the wider row padding (3 px / 2 px borders). */
+.ui-redesign .msg-mentioned { padding-left:15px; }
+.ui-redesign .msg-official-subtle { padding-left:16px; }
+.ui-redesign .date-divider { padding:6px 18px; }
+.ui-redesign .date-divider span { font-size:12px;text-transform:none;letter-spacing:0;color:var(--t2); }
+.ui-redesign .msg-reaction-btn { border-radius:8px; }
+
+/* Composer: same box, send button carries the accent. */
+.ui-redesign .input-box { border-radius:12px; }
+.ui-redesign .input-box .input-send-btn:not(:disabled) { background:var(--primary);color:var(--on-primary); }
+.ui-redesign .input-box .input-send-btn:not(:disabled):hover { background:var(--primary-h);color:var(--on-primary); }
