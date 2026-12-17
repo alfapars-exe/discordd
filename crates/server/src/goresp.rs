@@ -30,7 +30,7 @@ pub fn encode(value: &Value) -> String {
     s
 }
 
-fn json_string(s: &str) -> String {
+pub fn json_string(s: &str) -> String {
     go_escape(serde_json::to_string(s).expect("string"))
 }
 
@@ -72,6 +72,50 @@ pub fn write_error(
 /// pkg.ErrorWithMessage.
 pub fn error_message(status: StatusCode, message: &str) -> Response<Body> {
     write_error(status, message, "", "")
+}
+
+/// pkg.ErrorWithCode: a message and a code, no correlation id.
+pub fn error_code(status: StatusCode, message: &str, code: &str) -> Response<Body> {
+    write_error(status, message, code, "")
+}
+
+/// pkg.JSON: `{"success":true,"data":...}` around already encoded data.
+pub fn success(status: StatusCode, data: &str) -> Response<Body> {
+    json_response(status, format!("{{\"success\":true,\"data\":{data}}}\n"))
+}
+
+/// A JSON object written field by field, in Go struct declaration order.
+pub struct Obj(String);
+
+impl Obj {
+    pub fn new() -> Self {
+        Obj(String::from("{"))
+    }
+    pub fn raw(mut self, key: &str, json: &str) -> Self {
+        if self.0.len() > 1 {
+            self.0.push(',');
+        }
+        self.0.push_str(&json_string(key));
+        self.0.push(':');
+        self.0.push_str(json);
+        self
+    }
+    pub fn str(self, key: &str, value: &str) -> Self {
+        self.raw(key, &json_string(value))
+    }
+    pub fn opt_str(self, key: &str, value: Option<&str>) -> Self {
+        match value {
+            Some(v) => self.str(key, v),
+            None => self.raw(key, "null"),
+        }
+    }
+    pub fn bool(self, key: &str, value: bool) -> Self {
+        self.raw(key, if value { "true" } else { "false" })
+    }
+    pub fn finish(mut self) -> String {
+        self.0.push('}');
+        self.0
+    }
 }
 
 /// The sentinel errors of server/pkg/errors.go with their status and code.
@@ -136,10 +180,6 @@ impl GoError {
             detail: Some(detail.into()),
         }
     }
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used as the auth and domain handlers are ported")
-    )]
     pub fn bare(sentinel: Sentinel) -> Self {
         GoError {
             sentinel,

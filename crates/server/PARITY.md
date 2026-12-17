@@ -5,7 +5,11 @@ against this crate:
 
 ```
 HICHAT_E2E_POSTGRES_DSN=... node contract/with-rust-server.mjs --suites surface
+HICHAT_E2E_POSTGRES_DSN=... node contract/with-rust-server.mjs --suites auth
 ```
+
+The runner builds with `--release`: unoptimised bcrypt at cost 12 is slow
+enough to move the rate-limit windows the auth suite measures.
 
 ## Ported and matching
 
@@ -23,14 +27,46 @@ HICHAT_E2E_POSTGRES_DSN=... node contract/with-rust-server.mjs --suites surface
   - the security headers and the CSP, including the loopback LiveKit `connect-src` rule;
   - rs/cors 1.11.1: preflight 204, the sorted header list check, `Vary` ordering, credentials and exposed headers;
   - panic recovery to the Go 500 body.
-- **The auth gate on all 332 authenticated routes matches Go for:**
-  - a missing header;
-  - a malformed header;
-  - an invalid token (`unauthorized: invalid token` with `correlation_id`).
+- **The auth gate (`middleware.AuthMiddleware.Require`) on all authenticated
+  routes**, in Go's order and with Go's messages:
+  - the header checks and the JWT check;
+  - a scoped token (media) is refused;
+  - `ValidateSession`, including the `last_active_at` touch after a minute;
+  - the user row, `token_version` and the platform ban.
+  
+  Routes with the server-member, permission or platform-admin gates pass the
+  auth part and then answer 501 until those domains are ported.
 - **These endpoints are ported:**
   - `GET /api/health` (see the gap below);
   - `GET /api/ready`;
-  - `GET /api/version` (`Cache-Control: no-store`, a per-start id).
+  - `GET /api/version` (`Cache-Control: no-store`, a per-start id);
+  - `POST /api/auth/register`, `/login`, `/refresh`, `/logout`, `/logout-all`
+    and `GET /api/users/me`.
+- **The auth service behind them** (`src/auth/`):
+  - registration in one transaction (user, logical session, refresh row), the
+    e-mail ban check, the unique-index messages;
+  - login with the timing-equalizer hash, the ban and disabled-account rules,
+    and the MFA login check (TOTP or recovery code, five attempts per five
+    minutes);
+  - refresh rotation with the expected account/session checks, the 5-second
+    `REFRESH_SUPERSEDED` window and token-reuse revocation;
+  - logout of the bound session, and logout-all with password and MFA
+    verification;
+  - the session metadata rules (`web`/`electron` else `unknown`; the user
+    agent without control characters, cut to 256 bytes on a character
+    boundary);
+  - the login (5/2 min), registration (3/10 min), refresh (30/min) and
+    device-enumeration (30/min) limiters, with `ExtractIP` and
+    `TRUSTED_PROXIES`.
+- **Request bodies are decoded like `encoding/json`** (`gojson.rs`, vectors
+  from Go 1.26): first value only, case-insensitive keys with
+  `strings.EqualFold` folding, last duplicate wins, type errors that still fill
+  the other fields, invalid UTF-8 and lone surrogates as U+FFFD.
+- **Database rows match Go:** the same register, login, refresh, me and wrong
+  password logout-all scenario run against both servers on fresh databases
+  leaves identical rows in `users`, `sessions`, `auth_sessions` and
+  `account_mfa` (id lengths, the hashed refresh token in both columns,
+  whole-second expiry, client type, the cut user agent, the MFA attempt row).
 - **Startup matches Go:**
   - the database connection rules (verify-full TLS, `application_name=hichat`, UTC);
   - the backend ownership lock (`pg_try_advisory_lock(7341982, 30)`), with handoff, wait and fail-closed behaviour tested against a running Go server.
@@ -57,20 +93,33 @@ HICHAT_E2E_POSTGRES_DSN=... node contract/with-rust-server.mjs --suites surface
   `POSTGRES_MAX_IDLE_CONNS` is validated like Go but not applied, because sqlx
   has no idle-count cap.
 
-Surface suite: **621 / 638** exchanges match (re-run at HEAD with migrations).
+Surface suite: **624 / 638** exchanges match. Auth suite: **43 / 43**.
 
 ## Known differences (not yet ported)
 
 | Exchange | Go | Rust today | Closes with |
 |---|---|---|---|
 | `/api/health` `checks.account_asset_cleanup` | job status object | absent | the account asset cleanup job |
-| Public handlers: auth (register, login, refresh, forgot/reset password, verify email), email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
-| Any request with a **valid** token | handler | 501 after the JWT check | the session/user lookup in the auth domain |
+| Public handlers: forgot/reset password, verify email, email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
+| Authenticated routes whose handler is not ported, and every route behind the server, permission or admin gates | handler | 501 after the auth gate | each domain's port |
+| Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
+| Login with `reactivate` on a disabled account | restored session | 501 | the account lifecycle port |
+
+These differences are not visible in the contract:
+
+- **No 30-second user cache in the gate.** Rust reads the user row on every
+  request, so it is never staler than Go; Go can serve a user record up to
+  30 seconds old.
+- **Audit rows:** Go writes failed logins, suspended-account logins and token
+  reuse to `app_logs`; Rust writes them to stderr until the app log service is
+  ported.
+- **No WebSocket or voice disconnects** after a revocation (there is no hub
+  yet); the revocation itself is the same transaction as Go's.
 
 A 501 is deliberate: an unported handler never answers with a guess.
 
 ## Not done yet, in order
 
-1. The auth handlers on top of the ported pieces: sessions and the refresh
-   rotation, MFA; then the auth contract suite.
+1. The rest of the auth domain: sessions list and revoke, password change and
+   reset, e-mail change and verification, MFA setup, WebSocket tickets.
 2. Then the domains in plan order: users and friends, servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

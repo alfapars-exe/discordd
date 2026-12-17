@@ -259,10 +259,6 @@ pub fn hash_with_salt(password: &[u8], cost: u32, salt16: [u8; 16]) -> Result<St
 }
 
 /// bcrypt.GenerateFromPassword.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by register and password change")
-)]
 pub fn hash(password: &[u8], cost: u32) -> Result<String, BcryptError> {
     let mut salt = [0u8; 16];
     getrandom_fill(&mut salt);
@@ -274,7 +270,6 @@ fn getrandom_fill(buf: &mut [u8]) {
 }
 
 /// bcrypt.CompareHashAndPassword.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by login"))]
 pub fn verify(stored: &[u8], password: &[u8]) -> Result<(), BcryptError> {
     let p = Hashed::decode(stored)?;
     let other = raw_hash(password, p.cost, &p.salt)?.into_bytes();

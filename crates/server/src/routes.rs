@@ -28,10 +28,6 @@ pub struct Route {
     pub method: &'static str,
     pub pattern: &'static str,
     pub gate: Gate,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used as the auth and domain handlers are ported")
-    )]
     pub rate_limit: Option<RateLimit>,
     /// The Go handler, e.g. "Auth.Login"; the key Rust handlers register under.
     pub handler: &'static str,

@@ -5,7 +5,7 @@
  *
  *   HICHAT_E2E_POSTGRES_DSN=... node contract/with-rust-server.mjs [run.mjs options]
  *
- * Builds the Rust server (cargo --offline) and the project's PostgreSQL fixture
+ * Builds the Rust server (cargo --offline --release) and the project's PostgreSQL fixture
  * tool (e2e/scripts/pg-fixture.go), creates a unique run database in the
  * disposable verified-TLS PostgreSQL, and drops it afterwards. Port 9091.
  */
@@ -20,10 +20,12 @@ const root = join(here, "..");
 const PORT = process.env.RUST_CONTRACT_PORT ?? "9091";
 if (!process.env.HICHAT_E2E_POSTGRES_DSN) throw new Error("set HICHAT_E2E_POSTGRES_DSN (see scripts/start-e2e-postgres.sh)");
 
+// Release build: bcrypt at cost 12 is several times slower unoptimised, which
+// shifts the rate-limit windows the auth suite measures (Retry-After).
 const crate = join(root, "crates", "server");
-const built = spawnSync("cargo", ["build", "--offline", "--quiet"], { cwd: crate, stdio: "inherit" });
+const built = spawnSync("cargo", ["build", "--offline", "--quiet", "--release"], { cwd: crate, stdio: "inherit" });
 if (built.status !== 0) throw new Error("cargo build failed");
-const exe = join(crate, "target", "debug", process.platform === "win32" ? "hichat-server.exe" : "hichat-server");
+const exe = join(crate, "target", "release", process.platform === "win32" ? "hichat-server.exe" : "hichat-server");
 
 const runId = `run-${Math.floor(Date.now() / 1000)}-${process.pid}-${randomBytes(8).toString("hex")}`;
 const runDir = join(root, "e2e", ".tmp", runId);

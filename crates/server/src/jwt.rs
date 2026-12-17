@@ -129,10 +129,6 @@ pub struct TokenClaims {
 }
 
 /// The issuer the Go server writes into every token.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when login and refresh are ported")
-)]
 pub const ISSUER: &str = "mqvi";
 
 fn is_zero(v: &i64) -> bool {
@@ -153,10 +149,6 @@ fn numeric_date<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D
 
 /// Signs claims with HS256 (the Go server's SigningMethodHS256): header
 /// `{"alg":"HS256","typ":"JWT"}`, payload as json.Marshal writes it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used as the auth and domain handlers are ported")
-)]
 pub fn sign_hs256<C: Serialize>(claims: &C, key: &[u8]) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
     let json = crate::goresp::go_escape(serde_json::to_string(claims).expect("claims serialize"));

@@ -3,9 +3,10 @@
 //! RequestLogger (X-Request-Id) -> BodyLimit -> Recover -> securityHeaders ->
 //! finalHandler (CORS except for /ws) -> ServeMux -> route gate -> handler.
 
+use crate::auth::user::User;
 use crate::goresp::{self, GoError, Sentinel};
 use crate::mux::{Mux, Outcome};
-use crate::routes::{Gate, Route};
+use crate::routes::{Gate, RateLimit, Route};
 use crate::routes_table::ROUTES;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -27,6 +28,10 @@ pub struct Ctx {
     pub params: Vec<String>,
     pub request_id: String,
     pub route: &'static Route,
+    /// The authenticated user (password hash cleared), set by the auth gate.
+    pub user: Option<User>,
+    /// The bound auth session id from the access token's `sid` claim.
+    pub session_id: String,
 }
 
 pub struct App {
@@ -34,8 +39,8 @@ pub struct App {
     pub handlers: HashMap<&'static str, Handler>,
     pub cors: Cors,
     pub csp: String,
-    pub jwt_secret: Vec<u8>,
     pub state: crate::state::State,
+    pub auth: crate::auth::Auth,
 }
 
 impl App {
@@ -43,8 +48,8 @@ impl App {
         handlers: HashMap<&'static str, Handler>,
         cors: Cors,
         livekit_url: &str,
-        jwt_secret: Vec<u8>,
         state: crate::state::State,
+        auth: crate::auth::Auth,
     ) -> Self {
         let table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
         App {
@@ -52,8 +57,8 @@ impl App {
             handlers,
             cors,
             csp: content_security_policy(livekit_url),
-            jwt_secret,
             state,
+            auth,
         }
     }
 }
@@ -463,6 +468,8 @@ async fn route(app: Arc<App>, request: Request, request_id: String) -> Response<
                 params,
                 request_id,
                 route,
+                user: None,
+                session_id: String::new(),
             };
             gate(app, ctx).await
         }
@@ -473,41 +480,103 @@ async fn route(app: Arc<App>, request: Request, request_id: String) -> Response<
 
 const BOT_TOKEN_PREFIX: &str = "hb_"; // models.BotTokenPrefix
 
-async fn gate(app: Arc<App>, ctx: Ctx) -> Response<Body> {
+async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
     if ctx.route.gate != Gate::Public {
-        let auth = header_str(ctx.request.headers(), "authorization").to_string();
-        if auth.is_empty() {
-            return goresp::error_message(
-                StatusCode::UNAUTHORIZED,
-                "authorization header required",
-            );
+        if let Err(res) = require_auth(&app, &mut ctx).await {
+            return res;
         }
-        let Some(token) = auth.strip_prefix("Bearer ") else {
-            return goresp::error_message(
-                StatusCode::UNAUTHORIZED,
-                "invalid authorization format, use: Bearer <token>",
-            );
+        match ctx.route.gate {
+            Gate::Auth => {}
+            Gate::AuthServer | Gate::AuthServerPerm(_) => {
+                return not_ported(&ctx, "server membership checks");
+            }
+            Gate::AuthAdmin => return not_ported(&ctx, "platform admin checks"),
+            Gate::Public => unreachable!(),
+        }
+    }
+    if let Some(kind) = ctx.route.rate_limit {
+        let limiter = match kind {
+            RateLimit::Refresh => &app.auth.refresh_limiter,
+            RateLimit::DeviceEnum => &app.auth.device_enum_limiter,
         };
-        if token.starts_with(BOT_TOKEN_PREFIX) {
-            return not_ported(&ctx, "bot token authentication");
+        let ip = crate::auth::handlers::client_ip(&app, &ctx);
+        if let Some(res) = crate::auth::handlers::rate_limit_by_ip(limiter, &ip) {
+            return res;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        if crate::jwt::parse::<crate::jwt::TokenClaims>(token, &app.jwt_secret, now).is_err() {
-            return goresp::error(
-                &GoError::new(Sentinel::Unauthorized, "invalid token"),
-                &ctx.request_id,
-            );
-        }
-        // Session, user and membership checks come with the auth domain port.
-        return not_ported(&ctx, "authenticated routes");
     }
     match app.handlers.get(ctx.route.handler).copied() {
         Some(handler) => handler(app.clone(), ctx).await,
         None => not_ported(&ctx, ctx.route.handler),
     }
+}
+
+/// middleware.AuthMiddleware.Require, without the 30-second user cache (every
+/// request reads the user row, so revocations apply at once).
+async fn require_auth(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> {
+    let auth = header_str(ctx.request.headers(), "authorization").to_string();
+    if auth.is_empty() {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "authorization header required",
+        ));
+    }
+    let Some(token) = auth.strip_prefix("Bearer ") else {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "invalid authorization format, use: Bearer <token>",
+        ));
+    };
+    if token.starts_with(BOT_TOKEN_PREFIX) {
+        return Err(not_ported(ctx, "bot token authentication"));
+    }
+    let Some(claims) = app.auth.parse_access_token(token) else {
+        return Err(goresp::error(
+            &GoError::new(Sentinel::Unauthorized, "invalid token"),
+            &ctx.request_id,
+        ));
+    };
+    if !claims.scope.is_empty() {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "token scope not valid for this endpoint",
+        ));
+    }
+    if let Err(e) = app
+        .auth
+        .validate_session(&claims.user_id, &claims.session_id)
+        .await
+    {
+        return Err(match e {
+            crate::auth::AuthError::Go(e) => goresp::error(&e, &ctx.request_id),
+            _ => goresp::error(&GoError::bare(Sentinel::Internal), &ctx.request_id),
+        });
+    }
+    let loaded = match app.auth.pool.acquire().await {
+        Ok(mut conn) => crate::auth::repo::user_by_id(&mut conn, &claims.user_id).await,
+        Err(e) => Err(e),
+    };
+    let Ok(Some(mut user)) = loaded else {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "user not found",
+        ));
+    };
+    user.password_hash.clear();
+    if claims.token_version < user.token_version {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "token revoked (logged out from all devices)",
+        ));
+    }
+    if user.is_platform_banned {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "account suspended",
+        ));
+    }
+    ctx.user = Some(user);
+    ctx.session_id = claims.session_id;
+    Ok(())
 }
 
 /// An honest placeholder: the route exists but its handler is not ported yet.

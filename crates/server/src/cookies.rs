@@ -1,10 +1,6 @@
 //! The auth cookies of server/handlers/auth.go, written as Go's
 //! `http.Cookie.String()` writes them, plus the `X-HiChat-Client` rule that
 //! picks SameSite for the refresh cookie.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when login, refresh and logout are ported")
-)]
 
 pub const REFRESH_COOKIE: &str = "hichat_refresh";
 pub const MEDIA_COOKIE: &str = "hichat_media";

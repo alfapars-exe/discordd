@@ -1,0 +1,400 @@
+//! `json.NewDecoder(r.Body).Decode(&req)` for HiChat's flat request structs,
+//! with encoding/json v1's exact behaviour:
+//!
+//! - only the first JSON value is read; whatever follows it is ignored;
+//! - an empty or all-whitespace body is io.EOF;
+//! - a syntax error anywhere in that first value decodes nothing;
+//! - `null` (top level or for a field) leaves the zero value;
+//! - keys match the exact field name first, then case-insensitively with
+//!   simple case folding (strings.EqualFold: 'ſ' matches 's' and the Kelvin
+//!   sign 'k', but neither Turkish i matches 'i'); the last occurrence of a
+//!   key wins;
+//! - a value of the wrong type is a type error, but decoding goes on, so the
+//!   other fields are still filled;
+//! - invalid UTF-8 and lone surrogate escapes become U+FFFD, one per bad byte.
+//!
+//! Vectors from Go itself: tools/gojson-vectors.go.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    Eof,
+    Syntax,
+    Type,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Str,
+    Bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Field {
+    Unset,
+    Str(String),
+    Bool(bool),
+}
+
+impl Field {
+    pub fn string(&self) -> String {
+        match self {
+            Field::Str(s) => s.clone(),
+            _ => String::new(),
+        }
+    }
+    pub fn boolean(&self) -> bool {
+        matches!(self, Field::Bool(true))
+    }
+}
+
+/// A parsed JSON value; only what struct decoding needs.
+enum Value {
+    Null,
+    Bool(bool),
+    Str(String),
+    Other,
+    Object(Vec<(String, Value)>),
+}
+
+/// Decodes `body` into the fields `spec` names, in Go's struct order.
+pub fn decode(body: &[u8], spec: &[(&str, Kind)]) -> (Vec<Field>, Result<(), DecodeError>) {
+    let mut out = vec![Field::Unset; spec.len()];
+    let mut p = Parser { b: body, i: 0 };
+    p.ws();
+    if p.i >= body.len() {
+        return (out, Err(DecodeError::Eof));
+    }
+    let value = match p.value(0) {
+        Some(v) => v,
+        None => return (out, Err(DecodeError::Syntax)),
+    };
+    let members = match value {
+        Value::Null => return (out, Ok(())),
+        Value::Object(m) => m,
+        _ => return (out, Err(DecodeError::Type)),
+    };
+    let mut result = Ok(());
+    for (key, value) in members {
+        let index = spec.iter().position(|(name, _)| *name == key).or_else(|| {
+            let folded = fold(&key);
+            spec.iter().position(|(name, _)| fold(name) == folded)
+        });
+        let Some(index) = index else { continue };
+        match (spec[index].1, value) {
+            (_, Value::Null) => {}
+            (Kind::Str, Value::Str(s)) => out[index] = Field::Str(s),
+            (Kind::Bool, Value::Bool(b)) => out[index] = Field::Bool(b),
+            _ => {
+                if result.is_ok() {
+                    result = Err(DecodeError::Type);
+                }
+            }
+        }
+    }
+    (out, result)
+}
+
+/// A key for strings.EqualFold against ASCII field names: ASCII lower case,
+/// plus the only two non-ASCII letters whose simple case-folding orbit holds
+/// an ASCII letter.
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'ſ' => 's',
+            '\u{212A}' => 'k',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+const MAX_DEPTH: usize = 10_000; // encoding/json maxNestingDepth
+
+impl Parser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        if self.b.get(self.i) == Some(&c) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        self.ws();
+        match *self.b.get(self.i)? {
+            b'{' => {
+                self.i += 1;
+                let mut members = Vec::new();
+                self.ws();
+                if self.eat(b'}') {
+                    return Some(Value::Object(members));
+                }
+                loop {
+                    self.ws();
+                    if self.b.get(self.i) != Some(&b'"') {
+                        return None;
+                    }
+                    let key = self.string()?;
+                    self.ws();
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    let v = self.value(depth + 1)?;
+                    members.push((key, v));
+                    self.ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b'}') {
+                        return Some(Value::Object(members));
+                    }
+                    return None;
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                self.ws();
+                if self.eat(b']') {
+                    return Some(Value::Other);
+                }
+                loop {
+                    self.value(depth + 1)?;
+                    self.ws();
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b']') {
+                        return Some(Value::Other);
+                    }
+                    return None;
+                }
+            }
+            b'"' => self.string().map(Value::Str),
+            b't' => self.literal(b"true").then_some(Value::Bool(true)),
+            b'f' => self.literal(b"false").then_some(Value::Bool(false)),
+            b'n' => self.literal(b"null").then_some(Value::Null),
+            b'-' | b'0'..=b'9' => self.number().then_some(Value::Other),
+            _ => None,
+        }
+    }
+
+    fn literal(&mut self, word: &[u8]) -> bool {
+        if self.b[self.i..].starts_with(word) {
+            self.i += word.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.i;
+        while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+            self.i += 1;
+        }
+        self.i - start
+    }
+
+    fn number(&mut self) -> bool {
+        self.eat(b'-');
+        if self.eat(b'0') {
+            // a leading zero is a whole integer part
+        } else if self.digits() == 0 {
+            return false;
+        }
+        if self.eat(b'.') && self.digits() == 0 {
+            return false;
+        }
+        if self.b.get(self.i).is_some_and(|c| *c == b'e' || *c == b'E') {
+            self.i += 1;
+            if !self.eat(b'+') {
+                self.eat(b'-');
+            }
+            if self.digits() == 0 {
+                return false;
+            }
+        }
+        // A number must be followed by a delimiter or the end of input.
+        !self
+            .b
+            .get(self.i)
+            .is_some_and(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']'))
+    }
+
+    fn hex4(&self, at: usize) -> Option<u32> {
+        let s = self.b.get(at..at + 4)?;
+        let mut v = 0u32;
+        for c in s {
+            v = v * 16 + (*c as char).to_digit(16)?;
+        }
+        Some(v)
+    }
+
+    /// A string at self.i (an opening quote), unquoted like encoding/json.
+    fn string(&mut self) -> Option<String> {
+        self.i += 1;
+        let mut out = String::new();
+        let mut raw: Vec<u8> = Vec::new();
+        loop {
+            let c = *self.b.get(self.i)?;
+            match c {
+                b'"' => {
+                    self.i += 1;
+                    push_lossy(&mut out, &raw);
+                    return Some(out);
+                }
+                b'\\' => {
+                    push_lossy(&mut out, &raw);
+                    raw.clear();
+                    let e = *self.b.get(self.i + 1)?;
+                    self.i += 2;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let r = self.hex4(self.i)?;
+                            self.i += 4;
+                            if (0xD800..0xE000).contains(&r) {
+                                // utf16.DecodeRune with the next \u escape, if any.
+                                let pair = if self.b.get(self.i..self.i + 2) == Some(b"\\u") {
+                                    self.hex4(self.i + 2)
+                                } else {
+                                    None
+                                };
+                                match pair {
+                                    Some(lo)
+                                        if (0xD800..0xDC00).contains(&r)
+                                            && (0xDC00..0xE000).contains(&lo) =>
+                                    {
+                                        let c = 0x10000 + ((r - 0xD800) << 10) + (lo - 0xDC00);
+                                        out.push(char::from_u32(c)?);
+                                        self.i += 6;
+                                    }
+                                    _ => out.push('\u{FFFD}'),
+                                }
+                            } else {
+                                out.push(char::from_u32(r)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0..=0x1F => return None,
+                _ => {
+                    raw.push(c);
+                    self.i += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Appends bytes as Go's string conversion through utf8.DecodeRune would:
+/// every byte that does not start a valid sequence becomes one U+FFFD.
+pub fn push_lossy(out: &mut String, bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut taken = false;
+        for len in 1..=4.min(bytes.len() - i) {
+            if let Ok(s) = std::str::from_utf8(&bytes[i..i + len]) {
+                out.push_str(s);
+                i += len;
+                taken = true;
+                break;
+            }
+        }
+        if !taken {
+            out.push('\u{FFFD}');
+            i += 1;
+        }
+    }
+}
+
+/// `string(bytes)` ranged over as runes: the lossy decoding above.
+pub fn go_lossy(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len());
+    push_lossy(&mut s, bytes);
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GO_VECTORS: &str = include_str!("../tests/gojson_go_vectors.txt");
+
+    fn unhex(s: &str) -> Vec<u8> {
+        hex::decode(s).unwrap()
+    }
+
+    #[test]
+    fn decodes_like_go() {
+        let create = [
+            ("username", Kind::Str),
+            ("password", Kind::Str),
+            ("display_name", Kind::Str),
+            ("email", Kind::Str),
+            ("invite_code", Kind::Str),
+        ];
+        let login = [
+            ("username", Kind::Str),
+            ("password", Kind::Str),
+            ("mfa_code", Kind::Str),
+            ("reactivate", Kind::Bool),
+        ];
+        let mut n = 0;
+        for line in GO_VECTORS.lines().filter(|l| !l.is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let body = unhex(f[1]);
+            let spec: &[(&str, Kind)] = if f[0] == "create" { &create } else { &login };
+            let (fields, err) = decode(&body, spec);
+            let class = match err {
+                Ok(()) => "ok",
+                Err(DecodeError::Eof) => "eof",
+                Err(DecodeError::Syntax) => "syntax",
+                Err(DecodeError::Type) => "type",
+            };
+            assert_eq!(class, f[2], "{line}");
+            for (i, (_, kind)) in spec.iter().enumerate() {
+                match kind {
+                    Kind::Str => assert_eq!(
+                        fields[i].string().as_bytes(),
+                        unhex(f[3 + i]),
+                        "{line} field {i}"
+                    ),
+                    Kind::Bool => {
+                        assert_eq!(fields[i].boolean(), f[3 + i] == "1", "{line} field {i}")
+                    }
+                }
+            }
+            n += 1;
+        }
+        assert_eq!(n, 96);
+    }
+
+    #[test]
+    fn lossy_replaces_each_bad_byte() {
+        assert_eq!(go_lossy(b"\xe2\x82a"), "\u{FFFD}\u{FFFD}a");
+        assert_eq!(go_lossy("ü".as_bytes()), "ü");
+    }
+}
