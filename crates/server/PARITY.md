@@ -45,21 +45,19 @@ HICHAT_E2E_POSTGRES_DSN=... node contract/with-rust-server.mjs --suites surface
   - access and media token issuance: byte-identical to golang-jwt over `models.TokenClaims`;
   - refresh and media `Set-Cookie` values, and the `X-HiChat-Client` SameSite rule.
 
-Surface suite: **621 / 638** exchanges match, measured at commit 35c92fad
-(before the migration runner was added).
-
-## Ported but not yet run against PostgreSQL
-
-- **Migrations** (`migrate.rs`): the same 56 files, the same transaction lock
-  and the same `postgres_schema_migrations` ledger as Go. Not executed yet; the
-  local PostgreSQL was unavailable. To prove it:
-  1. compare `pg_dump --schema-only` of a Go-migrated and a Rust-migrated fresh database;
-  2. cross-start both ways and expect 0 new migrations;
-  3. re-run the suites at HEAD.
+- **Migrations** (`migrate.rs`): proven against PostgreSQL 18 on 2026-12-17.
+  - A database migrated by Go and one migrated by Rust have identical
+    `pg_dump --schema-only` output (9254 lines).
+  - The same 56 ledger rows.
+  - The same seed rows, apart from their `created_at` time.
+  - Cross-start both ways: Rust on the Go database applies 0 new migrations,
+    Go on the Rust database leaves the ledger at 56 and the schema unchanged.
+- **The PostgreSQL 18 check** passed on the same runs.
 - **Pool rules:** `POSTGRES_MAX_OPEN_CONNS` and the idle timeout are applied.
   `POSTGRES_MAX_IDLE_CONNS` is validated like Go but not applied, because sqlx
   has no idle-count cap.
-- **PostgreSQL 18 check:** written, not run yet.
+
+Surface suite: **621 / 638** exchanges match (re-run at HEAD with migrations).
 
 ## Known differences (not yet ported)
 
@@ -73,7 +71,6 @@ A 501 is deliberate: an unported handler never answers with a guess.
 
 ## Not done yet, in order
 
-1. Prove the migrations (above).
-2. The auth handlers on top of the ported pieces: sessions and the refresh
+1. The auth handlers on top of the ported pieces: sessions and the refresh
    rotation, MFA; then the auth contract suite.
-3. Then the domains in plan order: users and friends, servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
+2. Then the domains in plan order: users and friends, servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
