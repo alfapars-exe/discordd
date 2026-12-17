@@ -105,4 +105,19 @@ describe("NowPlayingMini", () => {
     await user.click(screen.getByRole("button", { name: /Lo-fi/ }));
     expect(openTab).toHaveBeenCalledWith("voice", "voice", "Lo-fi çalışma listesi", { serverId: "srv", serverName: "Bench Server", serverIconUrl: null });
   });
+
+  it("as the phone strip, steps aside inside the voice room and returns elsewhere", () => {
+    useUIStore.setState({ destination: { type: "voice", channelId: "voice", label: "Sohbet" } } as never);
+    const { container, rerender } = render(<NowPlayingMini variant="strip" />);
+    expect(container).toBeEmptyDOMElement();
+    act(() => useUIStore.setState({ destination: { type: "text", channelId: "c1", label: "general" } } as never));
+    rerender(<NowPlayingMini variant="strip" />);
+    expect(container.querySelector(".now-playing-mini--strip")).not.toBeNull();
+  });
+
+  it("stays in the user panel inside the voice room", () => {
+    useUIStore.setState({ destination: { type: "voice", channelId: "voice", label: "Sohbet" } } as never);
+    render(<NowPlayingMini />);
+    expect(screen.getByRole("region", { name: "nowPlaying" })).not.toHaveClass("now-playing-mini--strip");
+  });
 });

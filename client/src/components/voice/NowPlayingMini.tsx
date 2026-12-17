@@ -26,7 +26,12 @@ function controlKey(state: MusicBotChannelState): string {
   return JSON.stringify([state.server_id, state.channel_id, state.session_id, state.current_track?.queue_item_id, musicTrackKey(state), state.is_paused]);
 }
 
-export default function NowPlayingMini() {
+type NowPlayingMiniProps = {
+  /** "dock": top row of the user panel. "strip": phone strip above the tab bar. */
+  variant?: "dock" | "strip";
+};
+
+export default function NowPlayingMini({ variant = "dock" }: NowPlayingMiniProps) {
   const { t } = useTranslation("music");
   const channelId = useVoiceStore((s) => s.currentVoiceChannelId);
   const serverId = useVoiceStore((s) => s.currentVoiceServerId);
@@ -36,6 +41,8 @@ export default function NowPlayingMini() {
   const channelName = useChannelStore((s) => serverId && channelId
     ? s.categoriesByServer[serverId]?.flatMap((group) => group.channels).find((channel) => channel.id === channelId)?.name
     : undefined);
+  // The phone strip steps aside inside the voice room, where the full panel is.
+  const inRoom = useUIStore((s) => s.destination.type === "voice" && s.destination.channelId === channelId);
   const [timeline, setTimeline] = useState<MusicTimeline | null>(null);
   const [now, setNow] = useState(Date.now);
   const [pending, setPending] = useState(false);
@@ -52,6 +59,7 @@ export default function NowPlayingMini() {
     return () => { cancelled = true; if (timer !== null) window.clearInterval(timer); };
   }, [state, updatedAt]);
 
+  if (variant === "strip" && inRoom) return null;
   if (!channelId || !serverId || !state?.is_active || !state.current_track || state.server_id !== serverId) return null;
 
   const track = state.current_track;
@@ -89,7 +97,7 @@ export default function NowPlayingMini() {
   }
 
   return (
-    <section className={`now-playing-mini${paused ? " paused" : ""}`} aria-label={statusLabel}>
+    <section className={`now-playing-mini${variant === "strip" ? " now-playing-mini--strip" : ""}${paused ? " paused" : ""}`} aria-label={statusLabel}>
       <span className="now-playing-mini-art" aria-hidden="true">
         {track.thumbnail
           ? <img src={track.thumbnail} alt="" />

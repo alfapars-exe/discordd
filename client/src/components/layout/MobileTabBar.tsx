@@ -1,6 +1,8 @@
 /**
  * MobileTabBar — bottom navigation for phones in the redesigned shell.
  *
+ * A now-playing strip sits above the bar while music plays in your call.
+ *
  * Four tabs, each wired to an action that already exists elsewhere:
  *   Servers       → the left drawer (server rail + channel list)
  *   Messages      → the full-page Inbox (every DM conversation)
@@ -13,13 +15,17 @@
  * --mobile-tabbar-h so the drawers and the inbox sheet end above it.
  */
 
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useUIStore } from "../../stores/uiStore";
 import { useMobileStore } from "../../stores/mobileStore";
 import { useDMStore } from "../../stores/dmStore";
 import { useNotificationStore } from "../../stores/notificationStore";
 import { useSettingsStore } from "../../stores/settingsStore";
+import { ensureNamespaces } from "../../i18n";
+
+// The now-playing strip loads with its translations only once the bar does.
+const NowPlayingMini = lazy(async () => { await ensureNamespaces(["music"]); return import("../voice/NowPlayingMini"); });
 
 /** Visible height of the bar, not counting the bottom safe area. */
 export const MOBILE_TABBAR_HEIGHT = 72;
@@ -100,7 +106,8 @@ export default function MobileTabBar() {
     { key: "profile", label: t("profile", { ns: "settings" }), badge: 0 },
   ];
 
-  return (
+  return (<>
+    <Suspense fallback={null}><NowPlayingMini variant="strip" /></Suspense>
     <nav className="mobile-tabbar" aria-label={t("navigation")}>
       {tabs.map(({ key, label, badge }) => (
         <button
@@ -121,5 +128,5 @@ export default function MobileTabBar() {
         </button>
       ))}
     </nav>
-  );
+  </>);
 }

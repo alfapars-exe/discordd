@@ -514,3 +514,6 @@
 .ui-redesign .now-playing-mini-toggle:hover:not(:disabled) { background:var(--bg-4);color:var(--t0); }
 .ui-redesign .now-playing-mini-toggle:disabled { opacity:.5;cursor:default; }
 @media (prefers-reduced-motion:reduce) { .ui-redesign .now-playing-mini-fill { transition:none; } }
+/* Phone strip: the same now-playing row, docked above the tab bar. */
+.ui-redesign .now-playing-mini--strip { flex:none;padding:8px 8px 8px 12px;background:var(--bg-2);border-top:1px solid var(--b1);border-bottom:0; }
+.ui-redesign .now-playing-mini--strip .now-playing-mini-toggle { width:44px;height:44px; }
