@@ -80,6 +80,7 @@ import { focusMessageComposer, runMessageShortcut } from "../../utils/messageSho
 import { speakMessage } from "../../utils/textToSpeech";
 import { useShortcutBindingsStore } from "../../stores/shortcutBindingsStore";
 import { useShortcutCaptureStore } from "../../stores/shortcutCaptureStore";
+import { SHELL_REDESIGN } from "../../utils/uiRedesign";
 
 type MessageProps = {
   message: ChatMessage;
@@ -474,7 +475,7 @@ function Message({
               name={displayName}
               role={roleType}
               avatarUrl={message.author?.avatar_url ?? undefined}
-              size={30}
+              size={SHELL_REDESIGN ? 40 : 30}
               frame={cosmetics.avatar_frame}
               animateFrame={false}
             />

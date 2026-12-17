@@ -8,7 +8,7 @@
 
 import { completePreferenceMutation } from "./preferenceMutation";
 import { create } from "zustand";
-import { type ThemeId, DEFAULT_THEME, THEMES, applyTheme } from "../styles/themes";
+import { type ThemeId, DEFAULT_THEME, applyTheme, isOfferedTheme } from "../styles/themes";
 import { usePreferencesStore } from "./preferencesStore";
 import { capturePreferenceScope } from "./preferenceScope";
 import { useServerStore } from "./serverStore";
@@ -75,7 +75,7 @@ export function scaleFromPosition(
 function loadPersistedTheme(): ThemeId {
   try {
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
-    if (stored && stored in THEMES) {
+    if (stored && isOfferedTheme(stored)) {
       return stored as ThemeId;
     }
   } catch {
@@ -534,7 +534,7 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   setPendingWallpaperPreviewUrl: (url) => set({ pendingWallpaperPreviewUrl: url }),
 
   applyFromServer: (themeId: string) => {
-    if (themeId in THEMES) {
+    if (isOfferedTheme(themeId)) {
       const id = themeId as ThemeId;
       applyTheme(id);
       try {

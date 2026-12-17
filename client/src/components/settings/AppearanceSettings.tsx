@@ -29,6 +29,7 @@ import { resolveAssetUrl } from "../../utils/constants";
 import { clearWallpaperCache } from "../../utils/wallpaperCache";
 import { THEMES, THEME_ORDER, type ThemeId } from "../../styles/themes";
 import { isElectron } from "../../utils/constants";
+import { SHELL_REDESIGN } from "../../utils/uiRedesign";
 
 function AppearanceSettings() {
   const { t } = useTranslation("settings");
@@ -272,6 +273,7 @@ function AppearanceSettings() {
               onClick={() => handleSelectTheme(id)}
               type="button"
               aria-pressed={isActive}
+              title={SHELL_REDESIGN ? t(theme.nameKey) : undefined}
             >
               <div className="theme-swatches">
                 {theme.swatches.map((color, i) => (
@@ -291,6 +293,11 @@ function AppearanceSettings() {
           );
         })}
       </div>
+      {SHELL_REDESIGN && THEMES[themeId] && (
+        <p className="theme-current" aria-hidden="true">
+          <strong>{t(THEMES[themeId].nameKey)}</strong> · {t(THEMES[themeId].descKey)}
+        </p>
+      )}
 
       {/* ─── App / UI scale — whole-interface zoom (Appearance request) ─── */}
       <h2 className="settings-section-title" data-settings-section="scale" style={{ marginTop: 28 }}>

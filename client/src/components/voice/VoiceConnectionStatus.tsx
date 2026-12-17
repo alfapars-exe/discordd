@@ -30,6 +30,12 @@ function LiveVoiceConnectionStatus({ showConnected = false }: { showConnected?: 
       dotClass: "voice-connection-dot connecting",
       textClass: "voice-connection-text warning",
     },
+    // Only the signalling link dropped; media may still flow. Same message for the user.
+    [ConnectionState.SignalReconnecting]: {
+      message: t("reconnectingToVoice"),
+      dotClass: "voice-connection-dot connecting",
+      textClass: "voice-connection-text warning",
+    },
     [ConnectionState.Disconnected]: {
       message: t("voiceDisconnectedHint"),
       dotClass: "voice-connection-dot error",
@@ -37,11 +43,8 @@ function LiveVoiceConnectionStatus({ showConnected = false }: { showConnected?: 
     },
   };
 
-  const config = statusConfig[connectionState] ?? {
-    message: connectionState,
-    dotClass: "voice-connection-dot",
-    textClass: "voice-connection-text muted",
-  };
+  // A state added by a future LiveKit version reads as "connecting", never as a raw identifier.
+  const config = statusConfig[connectionState] ?? statusConfig[ConnectionState.Connecting];
 
   return (
     <div className="voice-connection-status" role="status" aria-live="polite">

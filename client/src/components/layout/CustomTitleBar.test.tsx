@@ -61,3 +61,10 @@ it("observes a rejected install request and keeps the downloaded update availabl
     expect(install).toHaveBeenCalledTimes(2);
   } finally { view.unmount(); }
 });
+
+it("names every window button for screen readers", () => {
+  render(<CustomTitleBar />);
+  expect(screen.getByRole("button", { name: "windowMinimize" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "windowMaximize" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "windowClose" })).toBeInTheDocument();
+});

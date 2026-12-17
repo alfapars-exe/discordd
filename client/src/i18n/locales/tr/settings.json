@@ -819,6 +819,12 @@
   "themeSageTerminalDesc": "Yeşil-siyah terminal estetiği, retro-futuristik",
   "themeSlateOcean": "Arduvaz Okyanus",
   "themeSlateOceanDesc": "Derin lacivert-gri, profesyonel ve zamansız",
+  "themeGraphite": "Grafit",
+  "themeGraphiteDesc": "Sakin grafit yüzeyler, nane yeşili vurgu",
+  "windowMinimize": "Küçült",
+  "windowMaximize": "Büyüt",
+  "windowRestore": "Önceki boyuta getir",
+  "windowClose": "Tepsiye kapat",
 
   "noMemberSelected": "Rollerini yönetmek için bir üye seçin",
   "memberCurrentRoles": "Mevcut Roller",

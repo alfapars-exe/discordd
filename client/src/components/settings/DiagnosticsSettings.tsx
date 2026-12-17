@@ -44,7 +44,7 @@ const btnPrimary: React.CSSProperties = {
   ...btn,
   background: "var(--primary)",
   borderColor: "var(--primary)",
-  color: "#fff",
+  color: "var(--on-primary)",
 };
 
 function DiagnosticsSettings() {
