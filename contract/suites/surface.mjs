@@ -22,7 +22,11 @@ export function goldenRoutes(goldenPath) {
   });
 }
 
-const fill = (pattern) => pattern.replace(/\{[^}]+\}/g, (param) => (/\.\.\.\}$/.test(param) ? "missing/file.bin" : PLACEHOLDER_ID));
+// Every parameter in routes.golden is a whole path segment: "{id}" or "{path...}".
+const fill = (pattern) => pattern.split("/").map((segment) => {
+  if (!segment.startsWith("{") || !segment.endsWith("}")) return segment;
+  return segment.endsWith("...}") ? "missing/file.bin" : PLACEHOLDER_ID;
+}).join("/");
 
 export function surfaceProbes(goldenPath) {
   const routes = goldenRoutes(goldenPath);

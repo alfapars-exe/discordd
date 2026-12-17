@@ -22,6 +22,9 @@ const VOLATILE_NUMBER_KEYS = /^(?:exp|iat|nbf|expires_in|expires_at|issued_at|up
 /** Keys whose string values are build or host identity, not contract. */
 const VOLATILE_STRING_KEYS = /^(?:version|commit|build(?:_time|_date)?|go_version|runtime|hostname|instance(?:_id)?|request_id|trace_id)$/i;
 
+/** Code-unit order (the default sort order), written out so it is explicit. */
+const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
 export class Normalizer {
   constructor() {
     this.maps = new Map();
@@ -68,7 +71,7 @@ export class Normalizer {
     if (Array.isArray(input)) return input.map((item) => this.value(item, key));
     if (typeof input === "object") {
       const out = {};
-      for (const k of Object.keys(input).sort()) out[k] = this.value(input[k], k);
+      for (const k of Object.keys(input).sort(byCodeUnit)) out[k] = this.value(input[k], k);
       return out;
     }
     return input;

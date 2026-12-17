@@ -29,7 +29,7 @@ function stop() {
   if (server.exitCode !== null) return;
   // The launcher drops its database on SIGTERM/SIGINT. On Windows a signal cannot
   // be delivered, so end the tree; the database lives in the disposable fixture.
-  if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" });
+  if (process.platform === "win32") spawnSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" });
   else server.kill("SIGTERM");
 }
 process.on("exit", stop);
