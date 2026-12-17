@@ -481,3 +481,17 @@
 .ui-redesign .welcome-modal h3 { color:var(--t0); }
 .ui-redesign .welcome-btn { height:44px;padding:0; }
 @media (max-width:767px) { .ui-redesign .auth-card { padding:28px 20px; } }
+/* ── Mobile bottom tab bar ──
+   Text tabs from the mobile draft with an accent bar over the active one.
+   It sits in the flow under the content, so the composer stays above it;
+   drawers and the inbox sheet end above it while it is shown. */
+.ui-redesign .mobile-tabbar { flex:none;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));height:calc(72px + var(--safe-area-inset-bottom, 0px));padding-bottom:var(--safe-area-inset-bottom, 0px);box-sizing:border-box;border-top:1px solid var(--b1);background:var(--bg-0); }
+.ui-redesign .mobile-tabbar-tab { display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-width:0;padding:0 4px;border:0;background:none;color:var(--t2);font:inherit;font-size:12px;font-weight:600;cursor:pointer;-webkit-tap-highlight-color:transparent; }
+.ui-redesign .mobile-tabbar-tab.active { color:var(--t0); }
+.ui-redesign .mobile-tabbar-tab:focus-visible { outline:2px solid var(--primary);outline-offset:-4px;border-radius:10px; }
+.ui-redesign .mobile-tabbar-indicator { width:24px;height:4px;border-radius:2px;background:transparent; }
+.ui-redesign .mobile-tabbar-tab.active .mobile-tabbar-indicator { background:var(--primary); }
+.ui-redesign .mobile-tabbar-label { display:inline-flex;align-items:center;gap:4px;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+.ui-redesign .mobile-tabbar-badge { flex:none;min-width:18px;height:18px;padding:0 5px;box-sizing:border-box;border-radius:9px;background:var(--red);color:#fff;font-size:11px;font-weight:700;line-height:18px;text-align:center; }
+.ui-redesign :is(.mobile-drawer,.mobile-drawer-backdrop) { bottom:calc(var(--safe-area-inset-bottom, 0px) + var(--mobile-tabbar-h, 0px)); }
+@media (max-width:768px) { .ui-redesign .inbox-popover.mobile { max-height:calc(100vh - var(--mobile-header-h) - var(--mobile-tabbar-h, 0px) - 16px); } }
