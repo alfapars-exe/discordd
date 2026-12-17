@@ -67,6 +67,17 @@ enough to move the rate-limit windows the auth suite measures.
   leaves identical rows in `users`, `sessions`, `auth_sessions` and
   `account_mfa` (id lengths, the hashed refresh token in both columns,
   whole-second expiry, client type, the cut user agent, the MFA attempt row).
+- **MFA, logout-all and reuse revocation, end to end** (2026-12-17, a scratch
+  script run once with Go and once with Rust as the server under test; Go
+  enabled MFA on both databases): identical status, message, code,
+  correlation id and `Retry-After` for login without a code, a wrong code, a
+  fresh TOTP (Rust decrypts the secret Go encrypted), its replay, a recovery
+  code and its reuse, the 429 after five attempts, logout-all without, with a
+  wrong and with a valid code, `/me` with the revoked token, and a refresh
+  token reused after the 5-second window; the same `last_step`, remaining
+  recovery codes, `token_version` and session counts afterwards.
+- **Limiter order:** the device-enumeration and refresh limiters run before
+  the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
   - the database connection rules (verify-full TLS, `application_name=hichat`, UTC);
   - the backend ownership lock (`pg_try_advisory_lock(7341982, 30)`), with handoff, wait and fail-closed behaviour tested against a running Go server.

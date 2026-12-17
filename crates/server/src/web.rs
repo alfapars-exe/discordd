@@ -481,6 +481,18 @@ async fn route(app: Arc<App>, request: Request, request_id: String) -> Response<
 const BOT_TOKEN_PREFIX: &str = "hb_"; // models.BotTokenPrefix
 
 async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
+    // The per-IP limiters wrap the gated handler (init_routes.go deviceEnum,
+    // refresh), so they count requests before authentication.
+    if let Some(kind) = ctx.route.rate_limit {
+        let limiter = match kind {
+            RateLimit::Refresh => &app.auth.refresh_limiter,
+            RateLimit::DeviceEnum => &app.auth.device_enum_limiter,
+        };
+        let ip = crate::auth::handlers::client_ip(&app, &ctx);
+        if let Some(res) = crate::auth::handlers::rate_limit_by_ip(limiter, &ip) {
+            return res;
+        }
+    }
     if ctx.route.gate != Gate::Public {
         if let Err(res) = require_auth(&app, &mut ctx).await {
             return res;
@@ -492,16 +504,6 @@ async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
             }
             Gate::AuthAdmin => return not_ported(&ctx, "platform admin checks"),
             Gate::Public => unreachable!(),
-        }
-    }
-    if let Some(kind) = ctx.route.rate_limit {
-        let limiter = match kind {
-            RateLimit::Refresh => &app.auth.refresh_limiter,
-            RateLimit::DeviceEnum => &app.auth.device_enum_limiter,
-        };
-        let ip = crate::auth::handlers::client_ip(&app, &ctx);
-        if let Some(res) = crate::auth::handlers::rate_limit_by_ip(limiter, &ip) {
-            return res;
         }
     }
     match app.handlers.get(ctx.route.handler).copied() {
