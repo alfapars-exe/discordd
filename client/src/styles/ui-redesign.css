@@ -15,7 +15,9 @@
 .shell-topbar { display:flex;align-items:center;height:40px;flex-shrink:0;padding:0 8px;background:var(--bg-0);border-bottom:1px solid var(--b1); }
 .shell-topbar-content { display:grid;grid-template-columns:1fr minmax(0,440px) 1fr;align-items:center;gap:8px;width:100%;min-width:0;height:100%; }
 /* Inside the Electron bar the empty space drags the window; controls must not. */
-.shell-topbar-search,.shell-topbar-actions { -webkit-app-region:no-drag; }
+.shell-topbar-search,.shell-topbar-actions,.shell-topbar-history { -webkit-app-region:no-drag; }
+.shell-topbar-history { justify-self:start;display:flex;align-items:center;gap:2px; }
+.shell-topbar-history .hc-icon-button:disabled { opacity:.35;cursor:default; }
 .shell-topbar-search { display:flex;align-items:center;gap:8px;height:28px;min-width:0;padding:0 10px;border-radius:8px;border:1px solid var(--b1);background:var(--bg-1);color:var(--t2);font:500 13px var(--f-ui);cursor:pointer; }
 .shell-topbar-search:hover { border-color:var(--b2);color:var(--t0); }
 .shell-topbar-search-text { flex:1;min-width:0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
