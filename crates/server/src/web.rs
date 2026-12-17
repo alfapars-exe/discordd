@@ -471,27 +471,6 @@ async fn route(app: Arc<App>, request: Request, request_id: String) -> Response<
 
 // ---------------------------------------------------------------- gates
 
-/// Claims carried by access tokens (models.TokenClaims).
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
-pub struct TokenClaims {
-    #[serde(default, rename = "sid", skip_serializing_if = "String::is_empty")]
-    pub session_id: String,
-    pub user_id: String,
-    pub username: String,
-    #[serde(default, rename = "tv", skip_serializing_if = "is_zero")]
-    pub token_version: i64,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub scope: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exp: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub iat: Option<i64>,
-}
-
-fn is_zero(v: &i64) -> bool {
-    *v == 0
-}
-
 const BOT_TOKEN_PREFIX: &str = "hb_"; // models.BotTokenPrefix
 
 async fn gate(app: Arc<App>, ctx: Ctx) -> Response<Body> {
@@ -516,7 +495,7 @@ async fn gate(app: Arc<App>, ctx: Ctx) -> Response<Body> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        if crate::jwt::parse::<TokenClaims>(token, &app.jwt_secret, now).is_err() {
+        if crate::jwt::parse::<crate::jwt::TokenClaims>(token, &app.jwt_secret, now).is_err() {
             return goresp::error(
                 &GoError::new(Sentinel::Unauthorized, "invalid token"),
                 &ctx.request_id,

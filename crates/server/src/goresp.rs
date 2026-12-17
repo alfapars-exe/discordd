@@ -10,7 +10,7 @@ use axum::http::{HeaderValue, Response, StatusCode, header};
 use serde_json::Value;
 
 /// json.Marshal string escaping on top of serde_json output.
-fn go_escape(json: String) -> String {
+pub fn go_escape(json: String) -> String {
     if !json.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
         return json;
     }
