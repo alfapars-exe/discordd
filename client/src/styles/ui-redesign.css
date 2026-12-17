@@ -324,3 +324,71 @@
   .ui-redesign .ui-shell-v2 .music-bot-now { flex-wrap:wrap; }
   .ui-redesign .ui-shell-v2 .music-bot-now > .music-bot-controls { width:100%;justify-content:center; }
 }
+
+/* ── Settings ──
+   Draft layout: 254 px section list on the lighter surface, content on the
+   base surface, 36 px rows, 40×24 switches, round theme buttons. Mobile
+   keeps the stacked layout from voice-settings-shell.css. */
+.ui-redesign .settings-overlay--v2,.ui-redesign .settings-overlay--v2 :is(.settings-content-wrap,.settings-content) { background:var(--bg-0); }
+.ui-redesign .settings-overlay--v2 .settings-nav { background:var(--bg-2); }
+@media (min-width:769px) {
+  .ui-redesign .settings-overlay--v2 .settings-nav { width:254px;padding:50px 12px 24px 24px; }
+  .ui-redesign .settings-overlay--v2 .settings-content { padding:40px max(56px, calc(50% - 400px)) 80px; }
+  .ui-redesign .settings-overlay--v2 .settings-close { top:36px;right:40px; }
+}
+.ui-redesign .settings-overlay--v2 .settings-nav-label { padding:14px 10px 6px;font-size:11px;font-weight:600;letter-spacing:.06em;color:var(--t2); }
+.ui-redesign .settings-overlay--v2 .settings-nav-item { min-height:36px;padding:0 10px;gap:10px;border-radius:8px;font-size:15px;font-weight:500;color:var(--t2); }
+.ui-redesign .settings-overlay--v2 .settings-nav-item:hover { background:color-mix(in srgb,var(--t2) 12%,transparent);color:var(--t1); }
+.ui-redesign .settings-overlay--v2 .settings-nav-item.active { background:color-mix(in srgb,var(--t2) 16%,transparent);color:var(--t0); }
+.ui-redesign .settings-overlay--v2 .settings-nav-section { border-radius:6px;font-size:14px; }
+.ui-redesign .settings-overlay--v2 .settings-nav-section.active { background:color-mix(in srgb,var(--t2) 16%,transparent);box-shadow:none; }
+.ui-redesign .settings-overlay--v2 .settings-nav-section:hover { background:color-mix(in srgb,var(--t2) 12%,transparent); }
+.ui-redesign .settings-overlay--v2 .settings-nav-search { border-radius:8px;border-color:var(--b1);background:var(--bg-1); }
+.ui-redesign .settings-overlay--v2 .settings-nav-search input { height:36px; }
+.ui-redesign .settings-overlay--v2 .settings-close { border-radius:50%; }
+.ui-redesign .settings-overlay--v2 .settings-context-heading { font-size:13px; }
+.ui-redesign .settings-overlay--v2 .settings-context-heading strong { font-size:24px;font-weight:700; }
+
+/* Headings: sentence case. Pages here have no separate title, so section
+   headers stay at 16 px (the draft's 13 px assumes a 24 px page title). */
+.ui-redesign .settings-overlay--v2 .settings-section-title { margin:0 0 12px;font-size:16px;font-weight:600;color:var(--t0); }
+.ui-redesign .settings-overlay--v2 .vs-section-header { font-size:16px;font-weight:600;letter-spacing:0;color:var(--t0); }
+.ui-redesign .settings-overlay--v2 .vs-label { font-size:14px;font-weight:500;text-transform:none;letter-spacing:0;color:var(--t0); }
+.ui-redesign .settings-overlay--v2 :is(.vs-desc,.theme-section-desc,.settings-field-hint) { font-size:13px;color:var(--t2); }
+.ui-redesign .settings-overlay--v2 .settings-toggle-row { gap:16px;padding:12px 0;border-bottom:1px solid var(--b1); }
+
+/* Switches: 40×24 track, 16 px knob, accent when on (all three kinds). */
+.ui-redesign :is(.ub-switch,.toggle-switch) { width:40px;height:24px;border-radius:12px;background:var(--bg-5); }
+.ui-redesign :is(.ub-switch,.toggle-switch):hover:not(:disabled) { background:color-mix(in srgb,var(--t3) 60%,var(--bg-5)); }
+.ui-redesign :is(.ub-switch.active,.toggle-switch-on),.ui-redesign :is(.ub-switch.active,.toggle-switch-on):hover:not(:disabled) { background:var(--primary); }
+.ui-redesign :is(.ub-switch-thumb,.toggle-switch-thumb) { top:4px;left:4px;width:16px;height:16px; }
+.ui-redesign :is(.ub-switch.active .ub-switch-thumb,.toggle-switch-on .toggle-switch-thumb) { transform:translateX(16px); }
+.ui-redesign .vs-switch { width:40px;height:24px; }
+.ui-redesign .vs-switch-slider { border:0;border-radius:12px;background:var(--bg-5); }
+.ui-redesign .vs-switch-slider::before { left:4px;background:#fff; }
+.ui-redesign .vs-switch input:checked + .vs-switch-slider { background:var(--primary); }
+.ui-redesign .vs-switch input:checked + .vs-switch-slider::before { transform:translateX(16px) translateY(-50%); }
+
+/* Density and other short choices: a segmented control. The radio stays
+   in the DOM (visually hidden) for keyboard and screen readers. */
+.ui-redesign .settings-overlay--v2 .acc-radio-group { display:inline-flex;gap:0;padding:4px;border:1px solid var(--b1);border-radius:10px;background:var(--bg-1); }
+.ui-redesign .settings-overlay--v2 .acc-radio-option { position:relative;height:32px;padding:0 16px;border-radius:7px;color:var(--t2);font-weight:500; }
+.ui-redesign .settings-overlay--v2 .acc-radio-option input[type="radio"] { position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer; }
+.ui-redesign .settings-overlay--v2 .acc-radio-option:has(input:checked) { background:var(--b2);color:var(--t0); }
+.ui-redesign .settings-overlay--v2 .acc-radio-option:has(input:focus-visible) { outline:2px solid var(--primary);outline-offset:1px; }
+.ui-redesign .settings-overlay--v2 .vs-radio { border-width:1px;border-radius:10px; }
+
+/* Themes: 48 px round buttons — base color with the accent as a dot.
+   Name and description stay in the button for screen readers and the
+   tooltip; the selected theme gets an accent ring. */
+.ui-redesign .settings-overlay--v2 .theme-grid { display:flex;flex-wrap:wrap;gap:16px;max-width:900px; }
+.ui-redesign .settings-overlay--v2 .theme-card { width:48px;height:48px;padding:0;border:1px solid var(--b2);border-radius:50%;background:none;overflow:visible;box-shadow:0 0 0 2px var(--bg-0); }
+.ui-redesign .settings-overlay--v2 .theme-card:hover { background:none;border-color:var(--t3); }
+.ui-redesign .settings-overlay--v2 .theme-card-active,.ui-redesign .settings-overlay--v2 .theme-card-active:hover { background:none;border-color:transparent;box-shadow:0 0 0 2px var(--bg-0),0 0 0 4px var(--primary); }
+.ui-redesign .settings-overlay--v2 .theme-swatches { position:absolute;inset:0;display:block; }
+.ui-redesign .settings-overlay--v2 .theme-swatch { position:absolute;border:0; }
+.ui-redesign .settings-overlay--v2 .theme-swatch:nth-child(1) { inset:0;width:auto;height:auto;border-radius:50%; }
+.ui-redesign .settings-overlay--v2 .theme-swatch:nth-child(2) { right:-2px;bottom:-2px;width:16px;height:16px;border:2px solid var(--bg-0); }
+.ui-redesign .settings-overlay--v2 .theme-swatch:nth-child(3) { display:none; }
+.ui-redesign .settings-overlay--v2 :is(.theme-card-name,.theme-card-desc) { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap; }
+.ui-redesign .settings-overlay--v2 .theme-card-check { display:none; }
