@@ -7,6 +7,7 @@
  *   node contract/run.mjs --base http://127.0.0.1:9090            # compare with snapshots
  *
  * Options: --suites surface,auth   --snapshots contract/snapshots
+ *          --dump dir (write what the server answered, for inspection)
  * Each suite needs a server on a FRESH database (no accounts yet); the auth suite
  * creates fixed usernames and fails on a database that already has them.
  */
@@ -25,6 +26,16 @@ const record = args.includes("--record");
 const snapshots = resolve(opt("snapshots", join(here, "snapshots")));
 const golden = resolve(opt("golden", join(here, "..", "server", "testdata", "routes.golden")));
 const suites = opt("suites", "surface,auth").split(",");
+const dump = opt("dump", null);
+
+/** Paths (a.b.c) where two records differ, so a diff names the field. */
+function differences(a, b, prefix = "") {
+  if (isDeepStrictEqual(a, b)) return [];
+  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+    return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) => differences(a[k], b[k], prefix ? `${prefix}.${k}` : k));
+  }
+  return [`${prefix || "(root)"}: expected ${JSON.stringify(a)?.slice(0, 200)} got ${JSON.stringify(b)?.slice(0, 200)}`];
+}
 
 const SUITES = { surface: () => runSurface(base, golden), auth: () => runAuth(base) };
 
@@ -33,6 +44,10 @@ for (const name of suites) {
   if (!SUITES[name]) throw new Error(`unknown suite ${name}`);
   const actual = await SUITES[name]();
   const file = join(snapshots, `${name}.json`);
+  if (dump) {
+    mkdirSync(dump, { recursive: true });
+    writeFileSync(join(dump, `${name}.json`), `${JSON.stringify(actual, null, 2)}\n`);
+  }
   if (record) {
     mkdirSync(snapshots, { recursive: true });
     writeFileSync(file, `${JSON.stringify(actual, null, 2)}\n`);
@@ -48,8 +63,7 @@ for (const name of suites) {
     diffs += 1;
     if (diffs <= 25) {
       console.log(`DIFF ${name} :: ${key}`);
-      console.log(`  expected ${JSON.stringify(expected[key])?.slice(0, 600)}`);
-      console.log(`  actual   ${JSON.stringify(actual[key])?.slice(0, 600)}`);
+      for (const line of differences(expected[key], actual[key]).slice(0, 6)) console.log(`  ${line}`);
     }
   }
   console.log(`${name}: ${names.size - diffs}/${names.size} exchanges match`);

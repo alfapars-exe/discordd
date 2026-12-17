@@ -1,0 +1,201 @@
+//! Responses byte-compatible with the Go server (server/pkg/response.go and
+//! net/http.Error).
+//!
+//! Go's json.Encoder escapes `<`, `>`, `&`, U+2028 and U+2029 inside strings
+//! and ends with "\n"; map keys are sorted; struct fields keep declaration
+//! order. Clients and caches see these bytes, so they are reproduced exactly.
+
+use axum::body::Body;
+use axum::http::{header, HeaderValue, Response, StatusCode};
+use serde_json::Value;
+
+/// json.Marshal string escaping on top of serde_json output.
+fn go_escape(json: String) -> String {
+    if !json.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
+        return json;
+    }
+    // These characters can only occur inside JSON strings, so a plain
+    // replacement over the whole document is exact.
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// json.NewEncoder(w).Encode(v) for a map/any value: sorted keys, "\n" at the end.
+pub fn encode(value: &Value) -> String {
+    let mut s = go_escape(serde_json::to_string(value).expect("serializable"));
+    s.push('\n');
+    s
+}
+
+fn json_string(s: &str) -> String {
+    go_escape(serde_json::to_string(s).expect("string"))
+}
+
+pub fn json_response(status: StatusCode, body: String) -> Response<Body> {
+    let mut res = Response::new(Body::from(body));
+    *res.status_mut() = status;
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    res
+}
+
+/// pkg.writeError: APIResponse{Success:false, Error, Code, CorrelationID} with
+/// omitempty, in struct order.
+pub fn write_error(status: StatusCode, message: &str, code: &str, correlation_id: &str) -> Response<Body> {
+    let mut body = String::from("{\"success\":false");
+    if !message.is_empty() {
+        body.push_str(",\"error\":");
+        body.push_str(&json_string(message));
+    }
+    if !code.is_empty() {
+        body.push_str(",\"code\":");
+        body.push_str(&json_string(code));
+    }
+    if !correlation_id.is_empty() {
+        body.push_str(",\"correlation_id\":");
+        body.push_str(&json_string(correlation_id));
+    }
+    body.push_str("}\n");
+    json_response(status, body)
+}
+
+/// pkg.ErrorWithMessage.
+pub fn error_message(status: StatusCode, message: &str) -> Response<Body> {
+    write_error(status, message, "", "")
+}
+
+/// The sentinel errors of server/pkg/errors.go with their status and code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(dead_code, reason = "used as the auth and domain handlers are ported")]
+pub enum Sentinel {
+    NotFound,
+    Unauthorized,
+    Forbidden,
+    AlreadyExists,
+    Conflict,
+    BadRequest,
+    Internal,
+}
+
+impl Sentinel {
+    fn text(self) -> &'static str {
+        match self {
+            Sentinel::NotFound => "not found",
+            Sentinel::Unauthorized => "unauthorized",
+            Sentinel::Forbidden => "forbidden",
+            Sentinel::AlreadyExists => "already exists",
+            Sentinel::Conflict => "conflict",
+            Sentinel::BadRequest => "bad request",
+            Sentinel::Internal => "internal error",
+        }
+    }
+    fn status(self) -> StatusCode {
+        match self {
+            Sentinel::NotFound => StatusCode::NOT_FOUND,
+            Sentinel::Unauthorized => StatusCode::UNAUTHORIZED,
+            Sentinel::Forbidden => StatusCode::FORBIDDEN,
+            Sentinel::AlreadyExists | Sentinel::Conflict => StatusCode::CONFLICT,
+            Sentinel::BadRequest => StatusCode::BAD_REQUEST,
+            Sentinel::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+    fn code(self) -> &'static str {
+        match self {
+            Sentinel::NotFound => "NOT_FOUND",
+            Sentinel::Unauthorized => "UNAUTHORIZED",
+            Sentinel::Forbidden => "FORBIDDEN",
+            Sentinel::AlreadyExists => "ALREADY_EXISTS",
+            Sentinel::Conflict => "CONFLICT",
+            Sentinel::BadRequest => "BAD_REQUEST",
+            Sentinel::Internal => "INTERNAL",
+        }
+    }
+}
+
+/// An error as Go builds it: `fmt.Errorf("%w: detail", pkg.ErrX)`, or the bare sentinel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoError {
+    pub sentinel: Sentinel,
+    pub detail: Option<String>,
+}
+
+impl GoError {
+    pub fn new(sentinel: Sentinel, detail: impl Into<String>) -> Self {
+        GoError { sentinel, detail: Some(detail.into()) }
+    }
+    #[cfg_attr(not(test), expect(dead_code, reason = "used as the auth and domain handlers are ported"))]
+    pub fn bare(sentinel: Sentinel) -> Self {
+        GoError { sentinel, detail: None }
+    }
+    pub fn message(&self) -> String {
+        match &self.detail {
+            Some(d) => format!("{}: {d}", self.sentinel.text()),
+            None => self.sentinel.text().to_string(),
+        }
+    }
+}
+
+/// pkg.Error / pkg.ErrorCtxErr inside the request logger: message, code and the
+/// request id as correlation_id; 5xx messages are replaced.
+pub fn error(err: &GoError, request_id: &str) -> Response<Body> {
+    let status = err.sentinel.status();
+    let message = if status.is_server_error() { "internal server error".to_string() } else { err.message() };
+    write_error(status, &message, err.sentinel.code(), request_id)
+}
+
+/// net/http.Error: text/plain, nosniff, message + "\n".
+pub fn http_error(status: StatusCode, message: &str) -> Response<Body> {
+    let mut res = Response::new(Body::from(format!("{message}\n")));
+    *res.status_mut() = status;
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    res
+}
+
+/// net/http.Redirect with 307 for a URL that already starts with "/".
+pub fn redirect_307(method: &str, location: &str) -> Response<Body> {
+    let body = if method == "GET" {
+        format!("<a href=\"{}\">Temporary Redirect</a>.\n\n", html_escape(location))
+    } else {
+        String::new()
+    };
+    let mut res = Response::new(Body::from(body));
+    *res.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+    let h = res.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(location) {
+        h.insert(header::LOCATION, v);
+    }
+    if method == "GET" || method == "HEAD" {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    }
+    res
+}
+
+/// html.EscapeString.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&#34;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn encodes_like_go_json_encoder() {
+        assert_eq!(encode(&json!({"b": 1, "a": "<x&y>"})), "{\"a\":\"\\u003cx\\u0026y\\u003e\",\"b\":1}\n");
+    }
+
+    #[test]
+    fn error_shapes_match_go() {
+        let plain = error_message(StatusCode::UNAUTHORIZED, "authorization header required");
+        assert_eq!(plain.status(), 401);
+        let err = GoError::new(Sentinel::Unauthorized, "invalid token");
+        assert_eq!(err.message(), "unauthorized: invalid token");
+        let internal = GoError::bare(Sentinel::Internal);
+        assert_eq!(error(&internal, "id").status(), 500);
+    }
+}

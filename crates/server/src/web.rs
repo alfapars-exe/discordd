@@ -1,0 +1,455 @@
+//! The request pipeline, layer for layer as server/main.go builds it:
+//!
+//! RequestLogger (X-Request-Id) -> BodyLimit -> Recover -> securityHeaders ->
+//! finalHandler (CORS except for /ws) -> ServeMux -> route gate -> handler.
+
+use crate::goresp::{self, GoError, Sentinel};
+use crate::mux::{Mux, Outcome};
+use crate::routes::{Gate, Route};
+use crate::routes_table::ROUTES;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
+use futures_util::FutureExt;
+use std::collections::HashMap;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+use std::sync::Arc;
+
+pub type HandlerFuture = Pin<Box<dyn Future<Output = Response<Body>> + Send>>;
+pub type Handler = fn(Arc<App>, Ctx) -> HandlerFuture;
+
+/// What a handler gets besides shared state.
+pub struct Ctx {
+    pub request: Request,
+    #[expect(dead_code, reason = "used as the auth and domain handlers are ported")]
+    pub params: Vec<String>,
+    pub request_id: String,
+    pub route: &'static Route,
+}
+
+pub struct App {
+    pub mux: Mux,
+    pub handlers: HashMap<&'static str, Handler>,
+    pub cors: Cors,
+    pub csp: String,
+    pub jwt_secret: Vec<u8>,
+    pub state: crate::state::State,
+}
+
+impl App {
+    pub fn new(handlers: HashMap<&'static str, Handler>, cors: Cors, livekit_url: &str, jwt_secret: Vec<u8>, state: crate::state::State) -> Self {
+        let table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
+        App { mux: Mux::new(&table), handlers, cors, csp: content_security_policy(livekit_url), jwt_secret, state }
+    }
+}
+
+// ---------------------------------------------------------------- security headers
+
+fn content_security_policy(livekit_url: &str) -> String {
+    let mut connect = String::from("connect-src 'self' wss: https:");
+    if let Some(src) = trusted_livekit_ws_source(livekit_url) {
+        connect.push(' ');
+        connect.push_str(&src);
+    }
+    format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' blob:; {connect}; \
+         worker-src 'self' blob:; frame-ancestors 'none'; frame-src 'none'; object-src 'none'; \
+         base-uri 'self'; form-action 'self'"
+    )
+}
+
+/// routes_static.go trustedLiveKitWSSource: only a plain ws:// loopback URL is
+/// added to connect-src.
+fn trusted_livekit_ws_source(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains(['\r', '\n', '\t', ' ', '\0']) {
+        return None;
+    }
+    let rest = raw.strip_prefix("ws://")?;
+    if rest.contains(['?', '#', '@']) {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() || authority.ends_with(':') {
+        return None;
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, tail) = v6.split_once(']')?;
+        (h.to_string(), tail.strip_prefix(':').map(str::to_string))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p.to_string())),
+            None => (authority.to_string(), None),
+        }
+    };
+    let ip: Option<std::net::IpAddr> = host.parse().ok();
+    let loopback = match ip {
+        Some(ip) => ip.is_loopback(),
+        None => host.eq_ignore_ascii_case("localhost"),
+    };
+    if host.is_empty() || !loopback {
+        return None;
+    }
+    let port: u16 = match port {
+        None => 80,
+        Some(p) => p.parse().ok().filter(|p| *p >= 1)?,
+    };
+    let host = match ip {
+        Some(std::net::IpAddr::V6(_)) => format!("[{}]", host.to_lowercase()),
+        _ => host.to_lowercase(),
+    };
+    Some(format!("ws://{host}:{port}"))
+}
+
+fn set_security_headers(headers: &mut HeaderMap, csp: &str) {
+    let set = |headers: &mut HeaderMap, name: &'static str, value: &str| {
+        let name = HeaderName::from_static(name);
+        if !headers.contains_key(&name)
+            && let Ok(v) = HeaderValue::from_str(value)
+        {
+            headers.insert(name, v);
+        }
+    };
+    set(headers, "x-content-type-options", "nosniff");
+    set(headers, "x-frame-options", "DENY");
+    set(headers, "referrer-policy", "strict-origin-when-cross-origin");
+    set(headers, "permissions-policy", "geolocation=()");
+    set(headers, "strict-transport-security", "max-age=63072000; includeSubDomains");
+    set(headers, "cross-origin-opener-policy", "same-origin");
+    set(headers, "content-security-policy", csp);
+}
+
+// ---------------------------------------------------------------- CORS (rs/cors v1.11.1)
+
+pub struct Cors {
+    origins: Vec<String>,
+    wildcards: Vec<(String, String)>,
+    all: bool,
+}
+
+const ALLOWED_METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+/// Sorted, lower-case: rs/cors SortedSet order.
+const ALLOWED_HEADERS: [&str; 4] = ["authorization", "content-type", "range", "x-hichat-client"];
+
+impl Cors {
+    /// bootstrap.go initCORS.
+    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Cors {
+        let mut list: Vec<String> = vec!["capacitor://localhost".into(), "ionic://localhost".into(), "app://hichat".into()];
+        if !env("HICHAT_MOBILE_ORIGINS").is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+            list.push("http://localhost".into());
+            list.push("https://localhost".into());
+        }
+        let hichat_env = env("HICHAT_ENV").unwrap_or_default().to_lowercase();
+        if hichat_env == "development" || hichat_env == "dev" {
+            list.push("http://localhost:3030".into());
+            list.push("http://localhost:1420".into());
+        }
+        if env("SPACE_ID").is_some_and(|v| !v.is_empty()) || env("SDK_SPACE").is_some_and(|v| !v.is_empty()) {
+            list.push("https://huggingface.co".into());
+        }
+        if let Some(extra) = env("CORS_ORIGINS") {
+            list.extend(extra.split(',').map(str::trim).filter(|o| !o.is_empty()).map(str::to_string));
+        }
+        let mut cors = Cors { origins: Vec::new(), wildcards: Vec::new(), all: false };
+        for origin in list {
+            let origin = origin.to_lowercase();
+            if origin == "*" {
+                cors.all = true;
+            } else if let Some(i) = origin.find('*') {
+                cors.wildcards.push((origin[..i].to_string(), origin[i + 1..].to_string()));
+            } else {
+                cors.origins.push(origin);
+            }
+        }
+        cors
+    }
+
+    fn origin_allowed(&self, origin: &str) -> bool {
+        if self.all {
+            return true;
+        }
+        let origin = origin.to_lowercase();
+        self.origins.contains(&origin)
+            || self.wildcards.iter().any(|(pre, suf)| origin.len() >= pre.len() + suf.len() && origin.starts_with(pre.as_str()) && origin.ends_with(suf.as_str()))
+    }
+
+    /// internal.SortedSet.Accepts.
+    fn headers_accepted(values: &[&str]) -> bool {
+        let max_len = 1 + ALLOWED_HEADERS.iter().map(|h| h.len()).max().unwrap_or(0) + 1 + 1;
+        let mut last: i64 = -1;
+        let mut empty = 0;
+        for value in values {
+            let mut s: &str = value;
+            loop {
+                let end = s.len().min(max_len);
+                let (name, rest, comma) = match s.as_bytes()[..end].iter().position(|b| *b == b',') {
+                    Some(i) => (&s[..i], &s[i + 1..], true),
+                    None => (s, "", false),
+                };
+                let Some(name) = trim_ows(name) else { return false };
+                if name.is_empty() {
+                    empty += 1;
+                    if empty > 16 {
+                        return false;
+                    }
+                } else {
+                    let Some(pos) = ALLOWED_HEADERS.iter().position(|h| *h == name) else { return false };
+                    if pos as i64 <= last {
+                        return false;
+                    }
+                    last = pos as i64;
+                }
+                if !comma {
+                    break;
+                }
+                s = rest;
+            }
+        }
+        true
+    }
+}
+
+/// trimOWS with at most one space/tab on each side.
+fn trim_ows(s: &str) -> Option<&str> {
+    let ows = |b: u8| b == b' ' || b == b'\t';
+    let mut t = s;
+    let mut n = 0;
+    while t.as_bytes().last().is_some_and(|b| ows(*b)) {
+        n += 1;
+        if n > 1 {
+            return None;
+        }
+        t = &t[..t.len() - 1];
+    }
+    n = 0;
+    while t.as_bytes().first().is_some_and(|b| ows(*b)) {
+        n += 1;
+        if n > 1 {
+            return None;
+        }
+        t = &t[1..];
+    }
+    Some(t)
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+}
+
+fn append_vary(headers: &mut HeaderMap, value: &'static str) {
+    headers.append(header::VARY, HeaderValue::from_static(value));
+}
+
+// ---------------------------------------------------------------- request id
+
+fn safe_request_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
+}
+
+// ---------------------------------------------------------------- entry point
+
+pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Body> {
+    // RequestLogger passes WebSocket paths straight through: no request id.
+    let socket = matches!(request.uri().path(), "/ws" | "/api/internal/music-worker/control" | "/api/internal/music-worker/job");
+    let inbound = header_str(request.headers(), "x-request-id");
+    let request_id = if socket {
+        String::new()
+    } else if safe_request_id(inbound) {
+        inbound.to_string()
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
+    let csp = app.csp.clone();
+    let rid = request_id.clone();
+    let mut response = match AssertUnwindSafe(dispatch(app, request, request_id)).catch_unwind().await {
+        Ok(r) => r,
+        Err(_) => goresp::error_message(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
+    };
+    let headers = response.headers_mut();
+    set_security_headers(headers, &csp);
+    if !rid.is_empty()
+        && let Ok(v) = HeaderValue::from_str(&rid)
+    {
+        headers.insert(HeaderName::from_static("x-request-id"), v);
+    }
+    response
+}
+
+async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Response<Body> {
+    let path = request.uri().path().to_string();
+    // WebSocket upgrades bypass CORS; ws.CheckOrigin does its own validation.
+    if path == "/ws" {
+        return route(app, request, request_id).await;
+    }
+    let headers = request.headers().clone();
+    let method = request.method().clone();
+    let origin = header_str(&headers, "origin").to_string();
+    let allowed = app.cors.origin_allowed(&origin);
+
+    if method == Method::OPTIONS && !header_str(&headers, "access-control-request-method").is_empty() {
+        // handlePreflight, then 204 (no passthrough).
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::NO_CONTENT;
+        let h = res.headers_mut();
+        append_vary(h, "Origin, Access-Control-Request-Method, Access-Control-Request-Headers");
+        if origin.is_empty() || !allowed {
+            return res;
+        }
+        let req_method = header_str(&headers, "access-control-request-method");
+        if !(req_method == "OPTIONS" || ALLOWED_METHODS.contains(&req_method)) {
+            return res;
+        }
+        let req_headers: Vec<&str> = headers.get_all("access-control-request-headers").iter().filter_map(|v| v.to_str().ok()).collect();
+        let found = !req_headers.is_empty();
+        if found && !Cors::headers_accepted(&req_headers) {
+            return res;
+        }
+        if let Some(v) = headers.get("origin") {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, if app.cors.all { HeaderValue::from_static("*") } else { v.clone() });
+        }
+        if let Some(v) = headers.get("access-control-request-method") {
+            h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, v.clone());
+        }
+        if found && !req_headers[0].is_empty() {
+            for v in headers.get_all("access-control-request-headers") {
+                h.append(header::ACCESS_CONTROL_ALLOW_HEADERS, v.clone());
+            }
+        }
+        h.insert(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+        return res;
+    }
+
+    // handleActualRequest: its headers are written before the handler runs.
+    let mut cors_headers = HeaderMap::new();
+    append_vary(&mut cors_headers, "Origin");
+    if !origin.is_empty() && allowed && ALLOWED_METHODS.contains(&method.as_str()) {
+        if let Some(v) = headers.get("origin") {
+            cors_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, if app.cors.all { HeaderValue::from_static("*") } else { v.clone() });
+        }
+        cors_headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("Content-Range"));
+        cors_headers.insert(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
+    }
+    let mut res = route(app, request, request_id).await;
+    let h = res.headers_mut();
+    let handler_vary: Vec<HeaderValue> = h.get_all(header::VARY).iter().cloned().collect();
+    h.remove(header::VARY);
+    for (name, value) in cors_headers.iter() {
+        if name != header::VARY && !h.contains_key(name) {
+            h.insert(name.clone(), value.clone());
+        }
+    }
+    for v in cors_headers.get_all(header::VARY).iter().chain(handler_vary.iter()) {
+        h.append(header::VARY, v.clone());
+    }
+    res
+}
+
+async fn route(app: Arc<App>, request: Request, request_id: String) -> Response<Body> {
+    let method = request.method().as_str().to_string();
+    let raw_path = request.uri().path().to_string();
+    let raw_query = request.uri().query().map(str::to_string);
+    match app.mux.find(&method, &raw_path, raw_query.as_deref()) {
+        Outcome::Redirect(location) => goresp::redirect_307(&method, &location),
+        Outcome::NotFound => goresp::http_error(StatusCode::NOT_FOUND, "404 page not found"),
+        Outcome::MethodNotAllowed(allow) => {
+            let mut res = goresp::http_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+            if let Ok(v) = HeaderValue::from_str(&allow) {
+                res.headers_mut().insert(header::ALLOW, v);
+            }
+            res
+        }
+        Outcome::Route(index, params) => {
+            let route = &ROUTES[index];
+            let ctx = Ctx { request, params, request_id, route };
+            gate(app, ctx).await
+        }
+    }
+}
+
+// ---------------------------------------------------------------- gates
+
+/// Claims carried by access tokens (models.TokenClaims).
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct TokenClaims {
+    #[serde(default, rename = "sid", skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+    pub user_id: String,
+    pub username: String,
+    #[serde(default, rename = "tv", skip_serializing_if = "is_zero")]
+    pub token_version: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iat: Option<i64>,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
+const BOT_TOKEN_PREFIX: &str = "hb_"; // models.BotTokenPrefix
+
+async fn gate(app: Arc<App>, ctx: Ctx) -> Response<Body> {
+    if ctx.route.gate != Gate::Public {
+        let auth = header_str(ctx.request.headers(), "authorization").to_string();
+        if auth.is_empty() {
+            return goresp::error_message(StatusCode::UNAUTHORIZED, "authorization header required");
+        }
+        let Some(token) = auth.strip_prefix("Bearer ") else {
+            return goresp::error_message(StatusCode::UNAUTHORIZED, "invalid authorization format, use: Bearer <token>");
+        };
+        if token.starts_with(BOT_TOKEN_PREFIX) {
+            return not_ported(&ctx, "bot token authentication");
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        if crate::jwt::parse::<TokenClaims>(token, &app.jwt_secret, now).is_err() {
+            return goresp::error(&GoError::new(Sentinel::Unauthorized, "invalid token"), &ctx.request_id);
+        }
+        // Session, user and membership checks come with the auth domain port.
+        return not_ported(&ctx, "authenticated routes");
+    }
+    match app.handlers.get(ctx.route.handler).copied() {
+        Some(handler) => handler(app.clone(), ctx).await,
+        None => not_ported(&ctx, ctx.route.handler),
+    }
+}
+
+/// An honest placeholder: the route exists but its handler is not ported yet.
+fn not_ported(_ctx: &Ctx, what: &str) -> Response<Body> {
+    goresp::error_message(StatusCode::NOT_IMPLEMENTED, &format!("not implemented in the Rust server yet: {what}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn livekit_csp_source_only_for_loopback_ws() {
+        assert_eq!(trusted_livekit_ws_source("ws://localhost:7880"), Some("ws://localhost:7880".into()));
+        assert_eq!(trusted_livekit_ws_source("ws://127.0.0.1"), Some("ws://127.0.0.1:80".into()));
+        assert_eq!(trusted_livekit_ws_source("ws://[::1]:7880"), Some("ws://[::1]:7880".into()));
+        for bad in ["", "wss://localhost:7880", "ws://example.com:7880", "ws://localhost:", "ws://u@localhost", "ws://localhost?x"] {
+            assert_eq!(trusted_livekit_ws_source(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn cors_header_list_rules() {
+        assert!(Cors::headers_accepted(&["content-type,x-hichat-client"]));
+        assert!(Cors::headers_accepted(&["authorization, content-type"]));
+        assert!(!Cors::headers_accepted(&["x-hichat-client,content-type"]), "must be sorted");
+        assert!(!Cors::headers_accepted(&["x-forbidden"]));
+        assert!(!Cors::headers_accepted(&["Content-Type"]), "browsers send lower case");
+    }
+
+    #[test]
+    fn request_id_alphabet() {
+        assert!(safe_request_id("contract-req.1:a_b"));
+        assert!(!safe_request_id("bad id!"));
+        assert!(!safe_request_id(&"a".repeat(129)));
+    }
+}

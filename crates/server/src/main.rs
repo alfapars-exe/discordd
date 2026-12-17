@@ -1,45 +1,32 @@
-//! HiChat server, Rust port: scaffold.
+//! HiChat server, Rust port.
 //!
-//! Today this only connects with the Go server's rules, takes the single-backend
-//! ownership lock exactly as Go does, and answers `GET /api/health`. It does not
-//! run migrations and serves no other route: point it only at a database that the
-//! Go server has already migrated, and never at one a Go server is running on
-//! except in a deliberate lock-handoff test.
+//! Connects with the Go server's rules, takes the single-backend ownership lock
+//! exactly as Go does, and serves the Go route table through a ServeMux-exact
+//! pipeline (see web.rs). Handlers not ported yet answer 501 behind the real
+//! gates; PARITY.md tracks what is ported. It runs no migrations: point it only
+//! at a database the Go server has migrated, and never at one a Go server is
+//! running on except in a deliberate lock-handoff test.
 //!
-//! Environment: DATABASE_URL (required), PORT (default 8080),
+//! Environment (same names as server/config): DATABASE_URL, SERVER_HOST
+//! (default 0.0.0.0), SERVER_PORT (default 9090), JWT_SECRET (>= 32 chars),
+//! LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET, CORS settings, and
 //! HICHAT_BACKEND_OWNER_WAIT as a Go duration (default 3m, max 30m).
 
 mod db;
 mod duration;
+mod goresp;
+mod handlers;
+mod jwt;
+mod mux;
 mod owner;
+mod routes;
+mod routes_table;
+mod state;
+mod web;
 
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::get;
-use axum::{Json, Router};
-use serde_json::{json, Value};
-use sqlx::PgPool;
-use std::time::{Duration, Instant};
-
-#[derive(Clone)]
-struct AppState {
-    pool: PgPool,
-    started: Instant,
-}
-
-async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let database = tokio::time::timeout(Duration::from_secs(2), sqlx::query("SELECT 1").execute(&state.pool))
-        .await
-        .is_ok_and(|r| r.is_ok());
-    let status = if database { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
-    let body = json!({
-        "service": "hichat",
-        "status": if database { "ok" } else { "degraded" },
-        "uptime_seconds": state.started.elapsed().as_secs(),
-        "checks": { "database": database },
-    });
-    (status, Json(body))
-}
+use axum::Router;
+use std::sync::Arc;
+use std::time::Duration;
 
 const DEFAULT_OWNER_WAIT: Duration = Duration::from_secs(180);
 const MAX_OWNER_WAIT: Duration = Duration::from_secs(30 * 60);
@@ -64,15 +51,29 @@ fn fatal(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// getEnv: an empty value counts as set, as in Go's os.LookupEnv.
+fn env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
 #[tokio::main]
 async fn main() {
-    let dsn = std::env::var("DATABASE_URL").unwrap_or_else(|_| fatal("DATABASE_URL is required"));
+    let dsn = env("DATABASE_URL").unwrap_or_else(|| fatal("DATABASE_URL is required"));
+    let jwt_secret = env("JWT_SECRET").filter(|s| !s.is_empty()).unwrap_or_else(|| fatal("JWT_SECRET environment variable is required"));
+    if jwt_secret.len() < 32 {
+        fatal(&format!("JWT_SECRET must be at least 32 characters (got {})", jwt_secret.len()));
+    }
+    let host = env("SERVER_HOST").unwrap_or_else(|| "0.0.0.0".into());
+    let port: u16 = env("SERVER_PORT").unwrap_or_else(|| "9090".into()).parse().unwrap_or_else(|_| fatal("invalid SERVER_PORT"));
+    let livekit_url = env("LIVEKIT_URL").unwrap_or_else(|| "ws://localhost:7880".into());
+    let livekit_configured = env("LIVEKIT_API_KEY").is_some_and(|v| !v.is_empty()) && env("LIVEKIT_API_SECRET").is_some_and(|v| !v.is_empty());
+
     let options = db::connect_options(&dsn).unwrap_or_else(|e| fatal(&e.to_string()));
     let pool = db::pool(options.clone())
         .await
         .unwrap_or_else(|_| fatal("PostgreSQL connection failed; check TLS, credentials and reachability"));
 
-    let owner = owner::wait_for(&options, &pool, owner_wait(std::env::var("HICHAT_BACKEND_OWNER_WAIT").ok().as_deref()), |holder| match holder {
+    let owner = owner::wait_for(&options, &pool, owner_wait(env("HICHAT_BACKEND_OWNER_WAIT").as_deref()), |holder| match holder {
         Some(h) => eprintln!(
             "WARN backend ownership busy; waiting (holder pid {}, app {:?}, state {:?})",
             h.pid, h.application_name, h.state
@@ -87,15 +88,24 @@ async fn main() {
         fatal("backend ownership lost; stopping service");
     });
 
-    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
-    let app = Router::new()
-        .route("/api/health", get(health))
-        .with_state(AppState { pool, started: Instant::now() });
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    let state = state::State::new(pool, livekit_configured);
+    let cors = web::Cors::from_env(env);
+    let app = Arc::new(web::App::new(handlers::registry(), cors, &livekit_url, jwt_secret.into_bytes(), state));
+    let poller = app.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(state::READINESS_INTERVAL);
+        loop {
+            ticker.tick().await;
+            poller.state.poll_readiness().await;
+        }
+    });
+
+    let router = Router::new().fallback(web::entry).with_state(app);
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
-        .unwrap_or_else(|_| fatal("could not bind port"));
-    eprintln!("INFO listening on http://127.0.0.1:{port}");
-    axum::serve(listener, app)
+        .unwrap_or_else(|_| fatal("could not bind SERVER_HOST:SERVER_PORT"));
+    eprintln!("INFO listening on http://{host}:{port}");
+    axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
