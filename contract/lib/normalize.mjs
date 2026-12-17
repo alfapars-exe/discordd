@@ -104,7 +104,14 @@ export const CONTRACT_HEADERS = [
   "access-control-allow-credentials",
   "access-control-allow-headers",
   "access-control-allow-methods",
+  "access-control-expose-headers",
+  "access-control-max-age",
   "vary",
+  "content-security-policy",
+  "permissions-policy",
+  "strict-transport-security",
+  "cross-origin-opener-policy",
+  "x-request-id",
 ];
 
 /** Reads a fetch Response into a normalized record. */
