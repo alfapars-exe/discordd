@@ -10,6 +10,11 @@ import { useUIStore } from "../../stores/uiStore";
 import { useMobileStore } from "../../stores/mobileStore";
 import HeaderInboxButtons from "../inbox/HeaderInboxButtons";
 import { UI_SHELL_V2 } from "../../utils/uiShell";
+import { SHELL_REDESIGN } from "../../utils/uiRedesign";
+
+// In the redesign the bottom tab bar carries the drawer, inbox and
+// notifications, so the header keeps only the title and the members toggle.
+const TAB_BAR = SHELL_REDESIGN;
 
 function MobileHeader() {
   const { t } = useTranslation("common");
@@ -46,7 +51,7 @@ function MobileHeader() {
 
   return (
     <div className="mobile-header">
-      <button
+      {!TAB_BAR && <button
         className="mobile-header-btn"
         onClick={leftDrawerOpen ? closeLeftDrawer : openLeftDrawer}
         title={t(leftDrawerOpen ? "closeSidebar" : "openSidebar")}
@@ -59,7 +64,7 @@ function MobileHeader() {
           <line x1="3" y1="12" x2="21" y2="12" />
           <line x1="3" y1="18" x2="21" y2="18" />
         </svg>
-      </button>
+      </button>}
 
       <div className="mobile-header-title">
         <span className="mobile-header-hash">{getTabIcon()}</span>
@@ -67,7 +72,7 @@ function MobileHeader() {
       </div>
 
       {/* Inbox + notifications — full-width sheet under the header */}
-      <HeaderInboxButtons variant="mobile" />
+      {!TAB_BAR && <HeaderInboxButtons variant="mobile" />}
 
       {/* Members drawer toggle */}
       {(!UI_SHELL_V2 || destination.serverInfo) && <button
