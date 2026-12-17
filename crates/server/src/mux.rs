@@ -15,11 +15,16 @@ enum Segment {
     Literal(String),
     Wild,
     /// `{name...}` or the anonymous tail of a pattern ending in "/".
-    Multi { named: bool },
+    Multi {
+        named: bool,
+    },
 }
 
 fn parse_segments(pattern: &str) -> Vec<Segment> {
-    assert!(pattern.starts_with('/'), "pattern must start with /: {pattern}");
+    assert!(
+        pattern.starts_with('/'),
+        "pattern must start with /: {pattern}"
+    );
     let mut segments = Vec::new();
     let mut rest = &pattern[1..];
     loop {
@@ -77,13 +82,26 @@ impl Node {
                 child.last_multi = true;
                 child.named_multi = *named;
             }
-            Some(Segment::Wild) => self.empty_child.get_or_insert_with(Default::default).add(&segs[1..], route, count),
-            Some(Segment::Literal(s)) => self.children.entry(s.clone()).or_default().add(&segs[1..], route, count),
+            Some(Segment::Wild) => {
+                self.empty_child
+                    .get_or_insert_with(Default::default)
+                    .add(&segs[1..], route, count)
+            }
+            Some(Segment::Literal(s)) => {
+                self.children
+                    .entry(s.clone())
+                    .or_default()
+                    .add(&segs[1..], route, count)
+            }
         }
     }
 
     /// routing_tree.go matchPath.
-    fn match_path<'a>(&'a self, path: &str, mut matches: Vec<String>) -> Option<(&'a Node, Vec<String>)> {
+    fn match_path<'a>(
+        &'a self,
+        path: &str,
+        mut matches: Vec<String>,
+    ) -> Option<(&'a Node, Vec<String>)> {
         if path.is_empty() {
             return self.route.map(|_| (self, matches));
         }
@@ -132,7 +150,10 @@ pub fn path_unescape(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = |b: u8| (b as char).to_digit(16);
-            match (bytes.get(i + 1).and_then(|b| hex(*b)), bytes.get(i + 2).and_then(|b| hex(*b))) {
+            match (
+                bytes.get(i + 1).and_then(|b| hex(*b)),
+                bytes.get(i + 2).and_then(|b| hex(*b)),
+            ) {
                 (Some(h), Some(l)) => {
                     out.push((h * 16 + l) as u8);
                     i += 3;
@@ -180,7 +201,11 @@ pub fn clean_path(p: &str) -> String {
     if p.is_empty() {
         return "/".into();
     }
-    let p = if p.starts_with('/') { p.to_string() } else { format!("/{p}") };
+    let p = if p.starts_with('/') {
+        p.to_string()
+    } else {
+        format!("/{p}")
+    };
     let mut np = path_clean(&p);
     if p.ends_with('/') && np != "/" {
         if p.len() == np.len() + 1 && p.starts_with(&np) {
@@ -213,17 +238,27 @@ impl Mux {
         for (index, (method, pattern)) in routes.iter().enumerate() {
             let segs = parse_segments(pattern);
             let count = segs.len();
-            methods.entry(method.to_string()).or_default().add(&segs, index, count);
+            methods
+                .entry(method.to_string())
+                .or_default()
+                .add(&segs, index, count);
         }
         Mux { methods }
     }
 
     fn match_method_and_path(&self, method: &str, path: &str) -> Option<(&Node, Vec<String>)> {
-        if let Some(found) = self.methods.get(method).and_then(|n| n.match_path(path, Vec::new())) {
+        if let Some(found) = self
+            .methods
+            .get(method)
+            .and_then(|n| n.match_path(path, Vec::new()))
+        {
             return Some(found);
         }
         if method == "HEAD" {
-            return self.methods.get("GET").and_then(|n| n.match_path(path, Vec::new()));
+            return self
+                .methods
+                .get("GET")
+                .and_then(|n| n.match_path(path, Vec::new()));
         }
         None
     }
@@ -244,7 +279,8 @@ impl Mux {
         let mut set: Vec<&str> = Vec::new();
         for (method, node) in &self.methods {
             let hit = node.match_path(path, Vec::new()).is_some()
-                || (!path.ends_with('/') && node.match_path(&format!("{path}/"), Vec::new()).is_some());
+                || (!path.ends_with('/')
+                    && node.match_path(&format!("{path}/"), Vec::new()).is_some());
             if hit {
                 set.push(method);
             }
@@ -266,7 +302,10 @@ impl Mux {
         };
         // matchOrRedirect
         let found = self.match_method_and_path(method, &path);
-        if !Self::exact_match(found.as_ref().map(|(n, _)| *n), &path) && !path.ends_with('/') && !path.is_empty() {
+        if !Self::exact_match(found.as_ref().map(|(n, _)| *n), &path)
+            && !path.ends_with('/')
+            && !path.is_empty()
+        {
             let slashed = format!("{path}/");
             let n2 = self.match_method_and_path(method, &slashed);
             if Self::exact_match(n2.as_ref().map(|(n, _)| *n), &slashed) {
@@ -280,7 +319,11 @@ impl Mux {
             Some((node, matches)) => Outcome::Route(node.route.expect("route").0, matches),
             None => {
                 let allow = self.matching_methods(&path);
-                if allow.is_empty() { Outcome::NotFound } else { Outcome::MethodNotAllowed(allow) }
+                if allow.is_empty() {
+                    Outcome::NotFound
+                } else {
+                    Outcome::MethodNotAllowed(allow)
+                }
             }
         }
     }
@@ -306,8 +349,15 @@ mod tests {
     #[test]
     fn clean_path_matches_go() {
         for (input, want) in [
-            ("", "/"), ("/", "/"), ("/a//b", "/a/b"), ("/a/../b", "/b"), ("/a/./b/", "/a/b/"),
-            ("/a/b//", "/a/b/"), ("/..", "/"), ("a", "/a"), ("/api/auth/../health", "/api/health"),
+            ("", "/"),
+            ("/", "/"),
+            ("/a//b", "/a/b"),
+            ("/a/../b", "/b"),
+            ("/a/./b/", "/a/b/"),
+            ("/a/b//", "/a/b/"),
+            ("/..", "/"),
+            ("a", "/a"),
+            ("/api/auth/../health", "/api/health"),
         ] {
             assert_eq!(clean_path(input), want, "{input}");
         }
@@ -316,23 +366,62 @@ mod tests {
     #[test]
     fn routes_redirects_and_errors_like_servemux() {
         let m = mux();
-        assert_eq!(m.find("GET", "/api/health", None), Outcome::Route(0, vec![]));
-        assert_eq!(m.find("HEAD", "/api/health", None), Outcome::Route(0, vec![]));
-        assert_eq!(m.find("POST", "/api/health", None), Outcome::MethodNotAllowed("GET, HEAD".into()));
-        assert_eq!(m.find("OPTIONS", "/api/auth/login", None), Outcome::MethodNotAllowed("POST".into()));
+        assert_eq!(
+            m.find("GET", "/api/health", None),
+            Outcome::Route(0, vec![])
+        );
+        assert_eq!(
+            m.find("HEAD", "/api/health", None),
+            Outcome::Route(0, vec![])
+        );
+        assert_eq!(
+            m.find("POST", "/api/health", None),
+            Outcome::MethodNotAllowed("GET, HEAD".into())
+        );
+        assert_eq!(
+            m.find("OPTIONS", "/api/auth/login", None),
+            Outcome::MethodNotAllowed("POST".into())
+        );
         assert_eq!(m.find("GET", "/api/health/", None), Outcome::NotFound);
         assert_eq!(m.find("GET", "/API/HEALTH", None), Outcome::NotFound);
-        assert_eq!(m.find("GET", "/api//health", Some("x=1")), Outcome::Redirect("/api/health?x=1".into()));
-        assert_eq!(m.find("GET", "/api/auth/../health", None), Outcome::Redirect("/api/health".into()));
+        assert_eq!(
+            m.find("GET", "/api//health", Some("x=1")),
+            Outcome::Redirect("/api/health?x=1".into())
+        );
+        assert_eq!(
+            m.find("GET", "/api/auth/../health", None),
+            Outcome::Redirect("/api/health".into())
+        );
         // A wildcard pattern under another method catches the path: 405 names it.
-        assert_eq!(m.find("GET", "/api/users/me/profile", None), Outcome::Route(2, vec!["me".into()]));
-        assert_eq!(m.find("PUT", "/api/users/me/profile", None), Outcome::MethodNotAllowed("GET, HEAD, PATCH".into()));
+        assert_eq!(
+            m.find("GET", "/api/users/me/profile", None),
+            Outcome::Route(2, vec!["me".into()])
+        );
+        assert_eq!(
+            m.find("PUT", "/api/users/me/profile", None),
+            Outcome::MethodNotAllowed("GET, HEAD, PATCH".into())
+        );
         // Literal beats wildcard per segment; other methods on the literal path give 405.
-        assert_eq!(m.find("POST", "/api/servers/join", None), Outcome::Route(7, vec![]));
-        assert_eq!(m.find("GET", "/api/servers/join", None), Outcome::MethodNotAllowed("DELETE, POST".into()));
+        assert_eq!(
+            m.find("POST", "/api/servers/join", None),
+            Outcome::Route(7, vec![])
+        );
+        assert_eq!(
+            m.find("GET", "/api/servers/join", None),
+            Outcome::MethodNotAllowed("DELETE, POST".into())
+        );
         // Subtree patterns: missing slash redirects, deeper paths match.
-        assert_eq!(m.find("GET", "/api/uploads", None), Outcome::Redirect("/api/uploads/".into()));
-        assert_eq!(m.find("GET", "/api/uploads/a/b", None), Outcome::Route(4, vec![]));
-        assert_eq!(m.find("GET", "/api/files/a%2Fb/c", None), Outcome::Route(5, vec!["a/b/c".into()]));
+        assert_eq!(
+            m.find("GET", "/api/uploads", None),
+            Outcome::Redirect("/api/uploads/".into())
+        );
+        assert_eq!(
+            m.find("GET", "/api/uploads/a/b", None),
+            Outcome::Route(4, vec![])
+        );
+        assert_eq!(
+            m.find("GET", "/api/files/a%2Fb/c", None),
+            Outcome::Route(5, vec!["a/b/c".into()])
+        );
     }
 }

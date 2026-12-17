@@ -39,12 +39,18 @@ impl State {
     }
 
     pub async fn ping(&self) -> bool {
-        tokio::time::timeout(PROBE_TIMEOUT, sqlx::query("SELECT 1").execute(&self.pool)).await.is_ok_and(|r| r.is_ok())
+        tokio::time::timeout(PROBE_TIMEOUT, sqlx::query("SELECT 1").execute(&self.pool))
+            .await
+            .is_ok_and(|r| r.is_ok())
     }
 
     /// startReadinessChecker: one probe now, then every 30 s.
     pub async fn poll_readiness(&self) {
-        let snap = Readiness { db_ok: self.ping().await, livekit_ok: self.livekit_configured, checked_at: Instant::now() };
+        let snap = Readiness {
+            db_ok: self.ping().await,
+            livekit_ok: self.livekit_configured,
+            checked_at: Instant::now(),
+        };
         *self.readiness.write().expect("readiness lock") = Some(snap);
     }
 

@@ -10,7 +10,8 @@ HICHAT_E2E_POSTGRES_DSN=... node contract/with-rust-server.mjs --suites surface
 ## Ported and matching
 
 - **Every one of the 346 golden routes is registered,** through the table
-  generated from the Go registrations (`tools/gen-routes.mjs`, `--check` in CI).
+  generated from the Go registrations (`tools/gen-routes.mjs`; the `--check`
+  runs in `.github/workflows/rust-server.yml`).
 - **Routing matches Go's `net/http.ServeMux`:**
   - literal segments win over wildcards;
   - HEAD falls back to GET;
@@ -34,7 +35,29 @@ HICHAT_E2E_POSTGRES_DSN=... node contract/with-rust-server.mjs --suites surface
   - the database connection rules (verify-full TLS, `application_name=hichat`, UTC);
   - the backend ownership lock (`pg_try_advisory_lock(7341982, 30)`), with handoff, wait and fail-closed behaviour tested against a running Go server.
 
-Surface suite: **621 / 638** exchanges match.
+- **Formats verified against vectors from Go's own code**
+  (`tools/*-vectors.go`, in `cargo test`):
+  - bcrypt, ported from x/crypto: `$2a$`, the 72-byte rule, Go's lenient parsing;
+  - AES-256-GCM secrets;
+  - the E2EE backup HMAC;
+  - TOTP (6/8 digits, ±1 step);
+  - HMAC JWT validation with zero leeway.
+
+Surface suite: **621 / 638** exchanges match, measured at commit 35c92fad
+(before the migration runner was added).
+
+## Ported but not yet run against PostgreSQL
+
+- **Migrations** (`migrate.rs`): the same 56 files, the same transaction lock
+  and the same `postgres_schema_migrations` ledger as Go. Not executed yet; the
+  local PostgreSQL was unavailable. To prove it:
+  1. compare `pg_dump --schema-only` of a Go-migrated and a Rust-migrated fresh database;
+  2. cross-start both ways and expect 0 new migrations;
+  3. re-run the suites at HEAD.
+- **Pool rules:** `POSTGRES_MAX_OPEN_CONNS` and the idle timeout are applied.
+  `POSTGRES_MAX_IDLE_CONNS` is validated like Go but not applied, because sqlx
+  has no idle-count cap.
+- **PostgreSQL 18 check:** written, not run yet.
 
 ## Known differences (not yet ported)
 
@@ -48,6 +71,7 @@ A 501 is deliberate: an unported handler never answers with a guess.
 
 ## Not done yet, in order
 
-1. Migration bookkeeping identical to `server/database` (no `sqlx::migrate!`).
-2. bcrypt (port of x/crypto, cross-tested against Go hashes), sessions, refresh cookie with the `X-HiChat-Client` gate, MFA/TOTP; then the auth contract suite.
+1. Prove the migrations (above).
+2. Token issuance (claims layout as golang-jwt writes it), sessions, the refresh
+   cookie with the `X-HiChat-Client` gate, MFA; then the auth contract suite.
 3. Then the domains in plan order: users and friends, servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

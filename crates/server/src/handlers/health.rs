@@ -2,8 +2,8 @@
 
 use crate::goresp::{encode, json_response};
 use crate::web::{App, Ctx, HandlerFuture};
-use axum::http::{header, HeaderValue, StatusCode};
-use serde_json::{json, Map, Value};
+use axum::http::{HeaderValue, StatusCode, header};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 pub fn health(app: Arc<App>, _ctx: Ctx) -> HandlerFuture {
@@ -16,12 +16,18 @@ pub fn health(app: Arc<App>, _ctx: Ctx) -> HandlerFuture {
         if let Some(s) = snap {
             checks.insert("database".into(), Value::Bool(s.db_ok));
             checks.insert("livekit_configured".into(), Value::Bool(s.livekit_ok));
-            checks.insert("last_checked_seconds_ago".into(), json!(s.checked_at.elapsed().as_secs()));
+            checks.insert(
+                "last_checked_seconds_ago".into(),
+                json!(s.checked_at.elapsed().as_secs()),
+            );
             if !s.db_ok {
                 status = "degraded";
             }
         }
-        checks.insert("livekit_reachable".into(), Value::Bool(state.livekit_reachable()));
+        checks.insert(
+            "livekit_reachable".into(),
+            Value::Bool(state.livekit_reachable()),
+        );
         // account_asset_cleanup is reported once that background job is ported
         // (PARITY.md); until then the key is absent rather than invented.
         let body = json!({
@@ -38,7 +44,11 @@ pub fn ready(app: Arc<App>, _ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
         let state = &app.state;
         let db_ok = state.ping().await;
-        let (status, code) = if db_ok { ("ready", StatusCode::OK) } else { ("degraded", StatusCode::SERVICE_UNAVAILABLE) };
+        let (status, code) = if db_ok {
+            ("ready", StatusCode::OK)
+        } else {
+            ("degraded", StatusCode::SERVICE_UNAVAILABLE)
+        };
         let body = json!({
             "status": status,
             "service": "hichat",
@@ -52,8 +62,12 @@ pub fn ready(app: Arc<App>, _ctx: Ctx) -> HandlerFuture {
 pub fn version(app: Arc<App>, _ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
         // fmt.Fprintf(w, `{"version":"%s"}`, startupID): no trailing newline.
-        let mut res = json_response(StatusCode::OK, format!("{{\"version\":\"{}\"}}", app.state.startup_id));
-        res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        let mut res = json_response(
+            StatusCode::OK,
+            format!("{{\"version\":\"{}\"}}", app.state.startup_id),
+        );
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         res
     })
 }

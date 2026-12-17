@@ -9,9 +9,9 @@
 //! - comparison re-encodes the stored hash and compares in constant time.
 
 use crate::blowfish_tables::{P, S0, S1, S2, S3};
+use base64::Engine;
 use base64::alphabet::Alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use base64::Engine;
 use subtle::ConstantTimeEq;
 
 pub const MIN_COST: u32 = 4;
@@ -34,10 +34,18 @@ pub enum BcryptError {
 }
 
 fn engine() -> GeneralPurpose {
-    let alphabet = Alphabet::new("./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789").expect("bcrypt alphabet");
+    let alphabet =
+        Alphabet::new("./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+            .expect("bcrypt alphabet");
     // Go's base64.NewEncoding is padded and strict about trailing bits only
     // when Strict() is set; it is not here, so non-canonical trailing bits pass.
-    GeneralPurpose::new(&alphabet, GeneralPurposeConfig::new().with_encode_padding(false).with_decode_padding_mode(DecodePaddingMode::Indifferent).with_decode_allow_trailing_bits(true))
+    GeneralPurpose::new(
+        &alphabet,
+        GeneralPurposeConfig::new()
+            .with_encode_padding(false)
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    )
 }
 
 struct Cipher {
@@ -47,12 +55,16 @@ struct Cipher {
 
 impl Cipher {
     fn new() -> Box<Cipher> {
-        Box::new(Cipher { p: P, s: [S0, S1, S2, S3] })
+        Box::new(Cipher {
+            p: P,
+            s: [S0, S1, S2, S3],
+        })
     }
 
     #[inline(always)]
     fn f(&self, x: u32) -> u32 {
-        (self.s[0][(x >> 24) as usize].wrapping_add(self.s[1][((x >> 16) & 0xff) as usize]) ^ self.s[2][((x >> 8) & 0xff) as usize])
+        (self.s[0][(x >> 24) as usize].wrapping_add(self.s[1][((x >> 16) & 0xff) as usize])
+            ^ self.s[2][((x >> 8) & 0xff) as usize])
             .wrapping_add(self.s[3][(x & 0xff) as usize])
     }
 
@@ -124,7 +136,9 @@ fn next_word(b: &[u8], pos: &mut usize) -> u32 {
 }
 
 fn raw_hash(password: &[u8], cost: u32, encoded_salt: &[u8]) -> Result<String, BcryptError> {
-    let salt = engine().decode(encoded_salt).map_err(|_| BcryptError::Malformed)?;
+    let salt = engine()
+        .decode(encoded_salt)
+        .map_err(|_| BcryptError::Malformed)?;
     let mut key = password.to_vec();
     key.push(0);
     let mut c = Cipher::new();
@@ -196,7 +210,11 @@ impl Hashed {
             return Err(BcryptError::VersionTooNew);
         }
         let major = stored[1];
-        let (minor, mut n) = if stored[2] != b'$' { (stored[2], 4) } else { (0, 3) };
+        let (minor, mut n) = if stored[2] != b'$' {
+            (stored[2], 4)
+        } else {
+            (0, 3)
+        };
         let cost = parse_go_atoi(&stored[n..n + 2]).ok_or(BcryptError::Malformed)?;
         if !(MIN_COST as i64..=MAX_COST as i64).contains(&cost) {
             return Err(BcryptError::InvalidCost);
@@ -204,7 +222,13 @@ impl Hashed {
         n += 3;
         let salt = stored[n..n + ENCODED_SALT_SIZE].to_vec();
         let hash = stored[n + ENCODED_SALT_SIZE..].to_vec();
-        Ok(Hashed { hash, salt, cost: cost as u32, major, minor })
+        Ok(Hashed {
+            hash,
+            salt,
+            cost: cost as u32,
+            major,
+            minor,
+        })
     }
 }
 
@@ -224,12 +248,21 @@ pub fn hash_with_salt(password: &[u8], cost: u32, salt16: [u8; 16]) -> Result<St
     }
     let salt = engine().encode(salt16).into_bytes();
     let hash = raw_hash(password, cost, &salt)?.into_bytes();
-    let p = Hashed { hash, salt, cost, major: b'2', minor: b'a' };
+    let p = Hashed {
+        hash,
+        salt,
+        cost,
+        major: b'2',
+        minor: b'a',
+    };
     Ok(String::from_utf8(p.encode()).expect("ascii"))
 }
 
 /// bcrypt.GenerateFromPassword.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by register and password change"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by register and password change")
+)]
 pub fn hash(password: &[u8], cost: u32) -> Result<String, BcryptError> {
     let mut salt = [0u8; 16];
     getrandom_fill(&mut salt);
@@ -245,8 +278,18 @@ fn getrandom_fill(buf: &mut [u8]) {
 pub fn verify(stored: &[u8], password: &[u8]) -> Result<(), BcryptError> {
     let p = Hashed::decode(stored)?;
     let other = raw_hash(password, p.cost, &p.salt)?.into_bytes();
-    let other = Hashed { hash: other, salt: p.salt.clone(), cost: p.cost, major: p.major, minor: p.minor };
-    if bool::from(p.encode().ct_eq(&other.encode())) { Ok(()) } else { Err(BcryptError::Mismatched) }
+    let other = Hashed {
+        hash: other,
+        salt: p.salt.clone(),
+        cost: p.cost,
+        major: p.major,
+        minor: p.minor,
+    };
+    if bool::from(p.encode().ct_eq(&other.encode())) {
+        Ok(())
+    } else {
+        Err(BcryptError::Mismatched)
+    }
 }
 
 #[cfg(test)]
@@ -261,14 +304,23 @@ mod tests {
         let mut checked = 0;
         for line in GO_VECTORS.lines().filter(|l| !l.is_empty()) {
             let mut parts = line.split('\t');
-            let (kind, password_hex, a, b) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap_or(""));
+            let (kind, password_hex, a, b) = (
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap_or(""),
+            );
             let password = hex::decode(password_hex).unwrap();
             match kind {
                 // salt16 hex, cost, expected hash
                 "gen" => {
                     let salt: [u8; 16] = hex::decode(a).unwrap().try_into().unwrap();
                     let (cost, want) = b.split_once(' ').unwrap();
-                    assert_eq!(hash_with_salt(&password, cost.parse().unwrap(), salt).unwrap(), want, "{line}");
+                    assert_eq!(
+                        hash_with_salt(&password, cost.parse().unwrap(), salt).unwrap(),
+                        want,
+                        "{line}"
+                    );
                 }
                 // stored hash, "ok" or the Go error
                 "cmp" => {
@@ -284,9 +336,15 @@ mod tests {
 
     #[test]
     fn refuses_long_passwords_only_when_hashing() {
-        assert_eq!(hash_with_salt(&[b'a'; 73], 4, [0; 16]), Err(BcryptError::PasswordTooLong));
+        assert_eq!(
+            hash_with_salt(&[b'a'; 73], 4, [0; 16]),
+            Err(BcryptError::PasswordTooLong)
+        );
         let h = hash_with_salt(&[b'a'; 72], 4, [7; 16]).unwrap();
-        assert!(verify(h.as_bytes(), &[b'a'; 80]).is_ok(), "bytes past 72 are ignored");
+        assert!(
+            verify(h.as_bytes(), &[b'a'; 80]).is_ok(),
+            "bytes past 72 are ignored"
+        );
         assert!(hash(b"pw", 4).unwrap().starts_with("$2a$04$"));
     }
 }

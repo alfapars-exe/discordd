@@ -33,21 +33,31 @@ impl From<sqlx::Error> for MigrateError {
 /// Applies pending migrations; returns how many ran.
 pub async fn migrate_postgres(pool: &PgPool) -> Result<usize, MigrateError> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(7341982001)").execute(&mut *tx).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(7341982001)")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS postgres_schema_migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         .execute(&mut *tx)
         .await?;
     let mut ran = 0;
     for (name, script) in POSTGRES_MIGRATIONS {
-        let applied: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM postgres_schema_migrations WHERE filename=$1)")
-            .bind(*name)
-            .fetch_one(&mut *tx)
-            .await?;
+        let applied: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM postgres_schema_migrations WHERE filename=$1)",
+        )
+        .bind(*name)
+        .fetch_one(&mut *tx)
+        .await?;
         if applied {
             continue;
         }
-        sqlx::raw_sql(*script).execute(&mut *tx).await.map_err(|e| MigrateError::Script(name, e))?;
-        sqlx::query("INSERT INTO postgres_schema_migrations(filename) VALUES($1)").bind(*name).execute(&mut *tx).await?;
+        sqlx::raw_sql(*script)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| MigrateError::Script(name, e))?;
+        sqlx::query("INSERT INTO postgres_schema_migrations(filename) VALUES($1)")
+            .bind(*name)
+            .execute(&mut *tx)
+            .await?;
         ran += 1;
     }
     tx.commit().await?;

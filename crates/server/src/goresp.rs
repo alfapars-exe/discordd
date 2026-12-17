@@ -6,7 +6,7 @@
 //! order. Clients and caches see these bytes, so they are reproduced exactly.
 
 use axum::body::Body;
-use axum::http::{header, HeaderValue, Response, StatusCode};
+use axum::http::{HeaderValue, Response, StatusCode, header};
 use serde_json::Value;
 
 /// json.Marshal string escaping on top of serde_json output.
@@ -37,13 +37,21 @@ fn json_string(s: &str) -> String {
 pub fn json_response(status: StatusCode, body: String) -> Response<Body> {
     let mut res = Response::new(Body::from(body));
     *res.status_mut() = status;
-    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     res
 }
 
 /// pkg.writeError: APIResponse{Success:false, Error, Code, CorrelationID} with
 /// omitempty, in struct order.
-pub fn write_error(status: StatusCode, message: &str, code: &str, correlation_id: &str) -> Response<Body> {
+pub fn write_error(
+    status: StatusCode,
+    message: &str,
+    code: &str,
+    correlation_id: &str,
+) -> Response<Body> {
     let mut body = String::from("{\"success\":false");
     if !message.is_empty() {
         body.push_str(",\"error\":");
@@ -123,11 +131,20 @@ pub struct GoError {
 
 impl GoError {
     pub fn new(sentinel: Sentinel, detail: impl Into<String>) -> Self {
-        GoError { sentinel, detail: Some(detail.into()) }
+        GoError {
+            sentinel,
+            detail: Some(detail.into()),
+        }
     }
-    #[cfg_attr(not(test), expect(dead_code, reason = "used as the auth and domain handlers are ported"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used as the auth and domain handlers are ported")
+    )]
     pub fn bare(sentinel: Sentinel) -> Self {
-        GoError { sentinel, detail: None }
+        GoError {
+            sentinel,
+            detail: None,
+        }
     }
     pub fn message(&self) -> String {
         match &self.detail {
@@ -141,7 +158,11 @@ impl GoError {
 /// request id as correlation_id; 5xx messages are replaced.
 pub fn error(err: &GoError, request_id: &str) -> Response<Body> {
     let status = err.sentinel.status();
-    let message = if status.is_server_error() { "internal server error".to_string() } else { err.message() };
+    let message = if status.is_server_error() {
+        "internal server error".to_string()
+    } else {
+        err.message()
+    };
     write_error(status, &message, err.sentinel.code(), request_id)
 }
 
@@ -150,15 +171,24 @@ pub fn http_error(status: StatusCode, message: &str) -> Response<Body> {
     let mut res = Response::new(Body::from(format!("{message}\n")));
     *res.status_mut() = status;
     let h = res.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     res
 }
 
 /// net/http.Redirect with 307 for a URL that already starts with "/".
 pub fn redirect_307(method: &str, location: &str) -> Response<Body> {
     let body = if method == "GET" {
-        format!("<a href=\"{}\">Temporary Redirect</a>.\n\n", html_escape(location))
+        format!(
+            "<a href=\"{}\">Temporary Redirect</a>.\n\n",
+            html_escape(location)
+        )
     } else {
         String::new()
     };
@@ -169,14 +199,21 @@ pub fn redirect_307(method: &str, location: &str) -> Response<Body> {
         h.insert(header::LOCATION, v);
     }
     if method == "GET" || method == "HEAD" {
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
     }
     res
 }
 
 /// html.EscapeString.
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&#34;")
+    s.replace('&', "&amp;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&#34;")
 }
 
 #[cfg(test)]
@@ -186,7 +223,10 @@ mod tests {
 
     #[test]
     fn encodes_like_go_json_encoder() {
-        assert_eq!(encode(&json!({"b": 1, "a": "<x&y>"})), "{\"a\":\"\\u003cx\\u0026y\\u003e\",\"b\":1}\n");
+        assert_eq!(
+            encode(&json!({"b": 1, "a": "<x&y>"})),
+            "{\"a\":\"\\u003cx\\u0026y\\u003e\",\"b\":1}\n"
+        );
     }
 
     #[test]

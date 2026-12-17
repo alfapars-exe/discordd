@@ -4,8 +4,8 @@
 //! sessions `hichat` in UTC. The stale-owner reclaim in `owner.rs` matches on that
 //! application name, so a Rust instance must use exactly the same one.
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -35,9 +35,12 @@ pub fn connect_options(dsn: &str) -> Result<PgConnectOptions, ConfigError> {
         || param("sslcert").is_none()
         || param("sslkey").is_none()
     {
-        return Err(ConfigError("PostgreSQL requires sslmode=verify-full, sslrootcert, sslcert and sslkey"));
+        return Err(ConfigError(
+            "PostgreSQL requires sslmode=verify-full, sslrootcert, sslcert and sslkey",
+        ));
     }
-    let options = PgConnectOptions::from_str(dsn).map_err(|_| ConfigError("invalid PostgreSQL connection configuration"))?;
+    let options = PgConnectOptions::from_str(dsn)
+        .map_err(|_| ConfigError("invalid PostgreSQL connection configuration"))?;
     Ok(options
         .ssl_mode(PgSslMode::VerifyFull)
         .application_name(APPLICATION_NAME)
@@ -49,7 +52,10 @@ pub fn connect_options(dsn: &str) -> Result<PgConnectOptions, ConfigError> {
 pub fn pool_limits(env: impl Fn(&str) -> Option<String>) -> Result<(u32, u32), String> {
     let mut open: i64 = 8;
     let mut idle: i64 = -1;
-    for (name, dest) in [("POSTGRES_MAX_OPEN_CONNS", &mut open), ("POSTGRES_MAX_IDLE_CONNS", &mut idle)] {
+    for (name, dest) in [
+        ("POSTGRES_MAX_OPEN_CONNS", &mut open),
+        ("POSTGRES_MAX_IDLE_CONNS", &mut idle),
+    ] {
         if let Some(raw) = env(name).filter(|r| !r.is_empty()) {
             match raw.parse::<i64>() {
                 Ok(n) if (0..=256).contains(&n) => *dest = n,
@@ -77,7 +83,11 @@ pub fn max_idle_time(env: impl Fn(&str) -> Option<String>) -> Result<Duration, S
     }
 }
 
-pub async fn pool(options: PgConnectOptions, max_open: u32, idle_timeout: Duration) -> Result<PgPool, sqlx::Error> {
+pub async fn pool(
+    options: PgConnectOptions,
+    max_open: u32,
+    idle_timeout: Duration,
+) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
         .max_connections(max_open)
         .max_lifetime(Duration::from_secs(30 * 60))
@@ -89,10 +99,15 @@ pub async fn pool(options: PgConnectOptions, max_open: u32, idle_timeout: Durati
 
 /// Go refuses anything but PostgreSQL 18.
 pub async fn check_version(pool: &PgPool) -> Result<(), String> {
-    let raw: String = sqlx::query_scalar("SHOW server_version_num").fetch_one(pool).await.map_err(|_| "expected PostgreSQL 18, got server_version_num 0".to_string())?;
+    let raw: String = sqlx::query_scalar("SHOW server_version_num")
+        .fetch_one(pool)
+        .await
+        .map_err(|_| "expected PostgreSQL 18, got server_version_num 0".to_string())?;
     let version: i64 = raw.trim().parse().unwrap_or(0);
     if !(180000..190000).contains(&version) {
-        return Err(format!("expected PostgreSQL 18, got server_version_num {version}"));
+        return Err(format!(
+            "expected PostgreSQL 18, got server_version_num {version}"
+        ));
     }
     Ok(())
 }
@@ -118,8 +133,15 @@ mod tests {
     fn pool_limits_follow_go() {
         let none = |_: &str| None;
         assert_eq!(pool_limits(none), Ok((8, 8)));
-        assert!(pool_limits(|k: &str| (k == "POSTGRES_MAX_OPEN_CONNS").then(|| "1".to_string())).unwrap_err().contains(">= 2"));
-        assert!(pool_limits(|k: &str| (k == "POSTGRES_MAX_IDLE_CONNS").then(|| "9".to_string())).is_err());
+        assert!(
+            pool_limits(|k: &str| (k == "POSTGRES_MAX_OPEN_CONNS").then(|| "1".to_string()))
+                .unwrap_err()
+                .contains(">= 2")
+        );
+        assert!(
+            pool_limits(|k: &str| (k == "POSTGRES_MAX_IDLE_CONNS").then(|| "9".to_string()))
+                .is_err()
+        );
         assert!(pool_limits(|_: &str| Some("x".to_string())).is_err());
         assert_eq!(max_idle_time(none), Ok(Duration::from_secs(300)));
         assert!(max_idle_time(|_: &str| Some("1801".to_string())).is_err());
@@ -127,7 +149,10 @@ mod tests {
 
     #[test]
     fn accepts_verified_tls_and_sets_session_identity() {
-        let options = connect_options("postgres://u:p@127.0.0.1:5432/db?sslmode=verify-full&sslrootcert=a&sslcert=b&sslkey=c").unwrap();
+        let options = connect_options(
+            "postgres://u:p@127.0.0.1:5432/db?sslmode=verify-full&sslrootcert=a&sslcert=b&sslkey=c",
+        )
+        .unwrap();
         assert_eq!(options.get_application_name(), Some(APPLICATION_NAME));
         assert_eq!(options.get_options(), Some("-c timezone=UTC"));
     }

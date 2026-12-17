@@ -38,7 +38,9 @@ impl std::fmt::Display for OwnerError {
                 "single backend ownership unavailable: held by pid {} (application {:?}, client {:?}, state {:?})",
                 h.pid, h.application_name, h.client_addr, h.state
             ),
-            OwnerError::Busy(None) => f.write_str("single backend ownership unavailable: holder not visible"),
+            OwnerError::Busy(None) => {
+                f.write_str("single backend ownership unavailable: holder not visible")
+            }
             OwnerError::Db(err) => write!(f, "backend ownership check failed: {err}"),
         }
     }
@@ -55,7 +57,9 @@ pub struct Holder {
 /// One attempt. Returns the owning connection, which must be kept open for as
 /// long as the service runs: closing it releases the lock.
 pub async fn acquire(options: &PgConnectOptions) -> Result<PgConnection, OwnerError> {
-    let mut conn = PgConnection::connect_with(options).await.map_err(OwnerError::Db)?;
+    let mut conn = PgConnection::connect_with(options)
+        .await
+        .map_err(OwnerError::Db)?;
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(7341982,30)")
         .fetch_one(&mut conn)
         .await
@@ -69,7 +73,9 @@ pub async fn acquire(options: &PgConnectOptions) -> Result<PgConnection, OwnerEr
         .execute(&mut conn)
         .await
     {
-        let _ = sqlx::query("SELECT pg_advisory_unlock(7341982,30)").execute(&mut conn).await;
+        let _ = sqlx::query("SELECT pg_advisory_unlock(7341982,30)")
+            .execute(&mut conn)
+            .await;
         let _ = conn.close().await;
         return Err(OwnerError::Db(err));
     }
@@ -97,7 +103,10 @@ pub async fn wait_for(
         }
         // As Go: sleep the retry interval unless the deadline comes first, and
         // then give up without a further attempt.
-        if tokio::time::timeout_at(deadline, tokio::time::sleep(RETRY)).await.is_err() {
+        if tokio::time::timeout_at(deadline, tokio::time::sleep(RETRY))
+            .await
+            .is_err()
+        {
             return Err(OwnerError::Busy(holder));
         }
     }
@@ -111,7 +120,10 @@ async fn lookup_holder(pool: &PgPool) -> Option<Holder> {
          LIMIT 1",
     )
     .fetch_one(pool);
-    let (pid, app, addr, state) = tokio::time::timeout(Duration::from_secs(2), query).await.ok()?.ok()?;
+    let (pid, app, addr, state) = tokio::time::timeout(Duration::from_secs(2), query)
+        .await
+        .ok()?
+        .ok()?;
     Some(Holder {
         pid,
         application_name: app.unwrap_or_default(),
@@ -135,7 +147,10 @@ async fn reclaim_stale(pool: &PgPool, holder: Option<&Holder>) -> bool {
     .bind(h.pid)
     .bind(STALE_AFTER_SECS)
     .fetch_one(pool);
-    matches!(tokio::time::timeout(Duration::from_secs(5), query).await, Ok(Ok(true)))
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), query).await,
+        Ok(Ok(true))
+    )
 }
 
 /// Does this session still hold the lock? Any error counts as "no".
@@ -144,7 +159,10 @@ pub async fn still_owned(conn: &mut PgConnection) -> bool {
         "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid() AND classid=7341982 AND objid=30 AND objsubid=2 AND granted)",
     )
     .fetch_one(conn);
-    matches!(tokio::time::timeout(PROBE_TIMEOUT, query).await, Ok(Ok(true)))
+    matches!(
+        tokio::time::timeout(PROBE_TIMEOUT, query).await,
+        Ok(Ok(true))
+    )
 }
 
 /// Probes every second; returns when ownership is lost. The caller stops the process.
