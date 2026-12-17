@@ -293,6 +293,11 @@ function AppearanceSettings() {
           );
         })}
       </div>
+      {SHELL_REDESIGN && THEMES[themeId] && (
+        <p className="theme-current" aria-hidden="true">
+          <strong>{t(THEMES[themeId].nameKey)}</strong> · {t(THEMES[themeId].descKey)}
+        </p>
+      )}
 
       {/* ─── App / UI scale — whole-interface zoom (Appearance request) ─── */}
       <h2 className="settings-section-title" data-settings-section="scale" style={{ marginTop: 28 }}>
