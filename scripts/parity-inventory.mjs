@@ -40,7 +40,9 @@ function walk(dir, filter, out = []) {
   }
   return out;
 }
-const uniqueSorted = (values) => [...new Set(values)].sort();
+// Code-unit order, the same as the default sort, written out so it is explicit.
+const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const uniqueSorted = (values) => [...new Set(values)].sort(byCodeUnit);
 const isTest = (rel) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(rel) || rel.includes("/test/") || rel.includes("/__tests__/");
 
 function clientRoutes() {
@@ -55,7 +57,7 @@ function settingsTargets() {
 function components() {
   return walk("client/src/components", (rel) => rel.endsWith(".tsx") && !isTest(rel))
     .map((rel) => rel.replace(/^client\/src\/components\//, "").replace(/\.tsx$/, ""))
-    .sort();
+    .sort(byCodeUnit);
 }
 
 function serverRoutes() {
@@ -108,7 +110,7 @@ function i18nKeys() {
       };
       flatten(JSON.parse(read(rel)), "");
     }
-    out[lang] = keys.sort();
+    out[lang] = keys.sort(byCodeUnit);
   }
   return out;
 }

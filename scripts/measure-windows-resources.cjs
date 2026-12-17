@@ -27,7 +27,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { sampleTree, cpuPercent } = require('./bench/process-tree.cjs');
+const { POWERSHELL, TASKKILL, sampleTree, cpuPercent } = require('./bench/process-tree.cjs');
 const { installElectronMocks } = require('./bench/electron-mock.cjs');
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((pairs, value, index, all) => {
@@ -149,7 +149,7 @@ async function launch(profile) {
 
 /** Ends only the tree this script started. */
 function killTree(pid) {
-  try { execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* already gone */ }
+  try { execFileSync(TASKKILL, ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* already gone */ }
 }
 
 /**
@@ -165,7 +165,7 @@ function showWindow(rootPid, command) {
     `$p = Get-Process -Id ${pids} -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1; ` +
     `if ($p) { [B.W]::ShowWindow($p.MainWindowHandle, ${command}) | Out-Null; ` +
     (command === 9 ? `[B.W]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; ` : '') + `'ok:' + $p.ProcessName } else { 'no-window' }`;
-  return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }).trim();
+  return execFileSync(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true }).trim();
 }
 const minimizeWindow = (pid) => showWindow(pid, 6);
 

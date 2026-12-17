@@ -81,7 +81,7 @@ export function Menu({ label, items, trigger, align = "start" }: MenuProps) {
         onClick: () => setOpen((value) => !value),
       })}
       {open && (
-        <div id={menuId} role="menu" aria-label={label} className="hc-menu" data-align={align} onKeyDown={onKeyDown}>
+        <div id={menuId} role="menu" aria-label={label} tabIndex={-1} className="hc-menu" data-align={align} onKeyDown={onKeyDown}>
           {items.map((item, index) => (
             <button
               key={item.id}

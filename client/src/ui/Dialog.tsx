@@ -70,6 +70,8 @@ export function Dialog({ open, onClose, title, closeLabel, children, footer, siz
   return createPortal(
     <div
       className="hc-dialog-backdrop"
+      // Pointer convenience only: keyboard users close with Escape or the close button.
+      role="presentation"
       onMouseDown={(event) => { if (closeOnBackdrop && event.target === event.currentTarget) onClose(); }}
     >
       <div

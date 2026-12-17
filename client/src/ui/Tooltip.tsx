@@ -20,6 +20,8 @@ export function Tooltip({ content, children, side = "top" }: TooltipProps) {
   return (
     <span
       className="hc-tooltip-anchor"
+      // Listens for events bubbling from the focusable child; not itself interactive.
+      role="presentation"
       onMouseEnter={() => setOpen(true)}
       onMouseLeave={() => setOpen(false)}
       onFocus={() => setOpen(true)}

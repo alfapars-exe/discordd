@@ -37,7 +37,7 @@ export function Tabs({ label, items, value, onChange }: TabsProps) {
 
   return (
     <div className="hc-tabs">
-      <div role="tablist" aria-label={label} className="hc-tablist" onKeyDown={move}>
+      <div role="tablist" aria-label={label} tabIndex={-1} className="hc-tablist" onKeyDown={move}>
         {items.map((item) => {
           const selected = item.id === value;
           return (

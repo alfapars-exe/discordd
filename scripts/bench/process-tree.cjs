@@ -14,6 +14,12 @@
  *   cpuTime100ns   KernelModeTime + UserModeTime
  */
 const { execFileSync } = require('node:child_process');
+const path = require('node:path');
+
+/** Windows tools by absolute path, so a writable PATH entry cannot shadow them. */
+const SYSTEM32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+const POWERSHELL = path.join(SYSTEM32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const TASKKILL = path.join(SYSTEM32, 'taskkill.exe');
 
 const QUERY = [
   '$ErrorActionPreference="Stop";',
@@ -23,7 +29,7 @@ const QUERY = [
 ].join(' ');
 
 function listProcesses() {
-  const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', QUERY], {
+  const out = execFileSync(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', QUERY], {
     encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true,
   });
   const rows = JSON.parse(out);
@@ -89,4 +95,4 @@ function cpuPercent(first, last) {
   return Math.max(0, (cpuMs / wallMs) * 100);
 }
 
-module.exports = { listProcesses, treeOf, sampleTree, cpuPercent };
+module.exports = { POWERSHELL, TASKKILL, listProcesses, treeOf, sampleTree, cpuPercent };
