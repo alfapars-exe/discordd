@@ -92,6 +92,14 @@ enough to move the rate-limit windows the auth suite measures.
   `sessions`, `auth_sessions`, `password_reset_tokens`, `account_mfa`). The
   only difference seen was the order of sessions active in the same second,
   which is by random id in both servers.
+- **Rollback direction:** state written by Rust is accepted by Go on the same
+  database: an MFA secret set up and confirmed through Rust (TOTP and
+  recovery-code login, MFA status, disable), a password changed through
+  Rust, and one set through Rust's reset-password.
+- **The scripts behind these runs** are in `contract/parity/`: `rows.mjs`
+  (database rows), `mfa-login.mjs` (Go enables MFA, the server under test
+  serves it), `account.mjs` (the account-security scenario) and `reverse.mjs`
+  (Rust writes, Go reads). Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -138,8 +146,8 @@ These differences are not visible in the contract:
 - **No 30-second user cache in the gate.** Rust reads the user row on every
   request, so it is never staler than Go; Go can serve a user record up to
   30 seconds old.
-- **Audit rows:** Go writes failed logins, suspended-account logins and token
-  reuse to `app_logs`; Rust writes them to stderr until the app log service is
+- **Audit rows:** Go writes failed logins, suspended-account logins, token
+  reuse and password changes with a wrong current password to `app_logs`; Rust writes them to stderr until the app log service is
   ported.
 - **No WebSocket or voice disconnects** after a revocation (there is no hub
   yet); the revocation itself is the same transaction as Go's.

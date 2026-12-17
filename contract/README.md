@@ -29,6 +29,14 @@ Against a server you started yourself (any language, fresh database):
 node contract/run.mjs --base http://127.0.0.1:9090 [--suites surface,auth]
 ```
 
+## Go-vs-Rust parity scripts
+
+`contract/parity/` holds scenario scripts that drive one server binary on a
+fresh database and print responses and rows in a comparable form; run each
+with the Go and the Rust binary and diff the output. They also need
+`HICHAT_E2E_PG_CONTAINER`, the fixture container's name, for `psql`. Each
+file's header gives its arguments.
+
 ## Suites
 
 - **surface** (632 exchanges): every route in `server/testdata/routes.golden`
