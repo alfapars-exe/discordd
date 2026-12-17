@@ -16,5 +16,19 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Auth.Logout", crate::auth::handlers::logout);
     map.insert("Auth.LogoutAll", crate::auth::handlers::logout_all);
     map.insert("Auth.Me", crate::auth::handlers::me);
+    map.insert("Auth.ListSessions", crate::auth::handlers::list_sessions);
+    map.insert("Auth.RevokeSession", crate::auth::handlers::revoke_session);
+    map.insert(
+        "Auth.ChangePassword",
+        crate::auth::handlers::change_password,
+    );
+    map.insert("Auth.ChangeEmail", crate::auth::handlers::change_email);
+    map.insert(
+        "Auth.ForgotPassword",
+        crate::auth::handlers::forgot_password,
+    );
+    map.insert("Auth.ResetPassword", crate::auth::handlers::reset_password);
+    map.insert("Auth.MFAStatus", crate::auth::handlers::mfa_status);
+    map.insert("Auth.MFAAction", crate::auth::handlers::mfa_action);
     map
 }

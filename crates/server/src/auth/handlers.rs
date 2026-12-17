@@ -1,4 +1,4 @@
-//! handlers/auth.go: Register, Login, Refresh, Logout, LogoutAll and Me.
+//! handlers/auth.go, auth_sessions.go and mfa.go: the auth and account-security endpoints.
 
 use super::{AuthError, Meta, Tokens, validate::NewUser};
 use crate::cookies;
@@ -431,6 +431,415 @@ pub fn me(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Some(user) => goresp::success(StatusCode::OK, &user.to_json()),
             None => error_message(StatusCode::UNAUTHORIZED, "user not found in context"),
         }
+    })
+}
+
+// ---------------------------------------------------------------- account security
+// handlers/auth_sessions.go, handlers/mfa.go and the password/e-mail handlers
+// of handlers/auth.go.
+
+const MAX_SECURITY_BODY: usize = 8192;
+
+/// A limiter refusal with a handler-specific message prefix.
+fn limited_with(limiter: &LoginRateLimiter, ip: &str, prefix: &str) -> Option<Response<Body>> {
+    if limiter.allow(ip) {
+        return None;
+    }
+    let retry = limiter.retry_after_seconds(ip);
+    Some(with_retry_after(
+        error_message(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("{prefix}{}", format_retry_message(retry)),
+        ),
+        retry,
+    ))
+}
+
+/// url.QueryUnescape: None for a malformed escape.
+fn query_unescape(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hex = |c: u8| (c as char).to_digit(16);
+                let hi = b.get(i + 1).copied().and_then(hex)?;
+                let lo = b.get(i + 2).copied().and_then(hex)?;
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// r.URL.Query().Get(key): url.ParseQuery skips pairs with ';' or a bad
+/// escape and keeps the rest; the first value wins.
+fn query_get(raw: Option<&str>, key: &str) -> String {
+    for pair in raw.unwrap_or("").split('&') {
+        if pair.contains(';') || pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let (Some(k), Some(v)) = (query_unescape(k), query_unescape(v)) else {
+            continue;
+        };
+        if k == key.as_bytes() {
+            return gojson::go_lossy(&v);
+        }
+    }
+    String::new()
+}
+
+fn no_store(mut res: Response<Body>) -> Response<Body> {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn go_error(ctx: &Ctx, sentinel: goresp::Sentinel) -> Response<Body> {
+    goresp::error(&goresp::GoError::bare(sentinel), &ctx.request_id)
+}
+
+/// sessionActor: the user, or the refusal.
+fn session_actor(ctx: &Ctx) -> Result<String, Response<Body>> {
+    let Some(user) = &ctx.user else {
+        return Err(go_error(ctx, goresp::Sentinel::Unauthorized));
+    };
+    if user.is_bot {
+        return Err(go_error(ctx, goresp::Sentinel::Forbidden));
+    }
+    if ctx.session_id.is_empty() {
+        return Err(error_code(
+            StatusCode::UNAUTHORIZED,
+            "session upgrade required; refresh your sign-in",
+            "SESSION_UPGRADE_REQUIRED",
+        ));
+    }
+    Ok(user.id.clone())
+}
+
+fn expected_user_query(ctx: &Ctx) -> String {
+    query_get(ctx.request.uri().query(), "expected_user_id")
+}
+
+pub fn list_sessions(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user_id = match session_actor(&ctx) {
+            Ok(id) => id,
+            Err(res) => return no_store(res),
+        };
+        if expected_user_query(&ctx) != user_id {
+            return no_store(auth_error(AuthError::AccountMismatch, &ctx));
+        }
+        let sid = ctx.session_id.clone();
+        no_store(match app.auth.list_sessions(&user_id, &sid).await {
+            Ok(list) => {
+                goresp::success(StatusCode::OK, &super::account::sessions_json(&list, &sid))
+            }
+            Err(e) => auth_error(e, &ctx),
+        })
+    })
+}
+
+pub fn revoke_session(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user_id = match session_actor(&ctx) {
+            Ok(id) => id,
+            Err(res) => return no_store(res),
+        };
+        let limit = body_limit(&ctx).min(MAX_SECURITY_BODY);
+        let body = read_body(&mut ctx, limit).await;
+        let (f, err) = gojson::decode(
+            &body,
+            &[
+                ("expected_user_id", Kind::Str),
+                ("password", Kind::Str),
+                ("code", Kind::Str),
+            ],
+        );
+        if err.is_err() {
+            return no_store(error_code(
+                StatusCode::BAD_REQUEST,
+                "invalid request body",
+                "VALIDATION_FAILED",
+            ));
+        }
+        if f[0].string() != user_id {
+            return no_store(auth_error(AuthError::AccountMismatch, &ctx));
+        }
+        let target = ctx.params.first().cloned().unwrap_or_default();
+        let (password, code) = (f[1].string(), f[2].string());
+        let result = if target == "others" {
+            app.auth
+                .revoke_other_sessions(&user_id, &ctx.session_id, &password, &code)
+                .await
+        } else {
+            app.auth
+                .revoke_session(&user_id, &ctx.session_id, &target, &password, &code)
+                .await
+                .map(|()| 1)
+        };
+        no_store(match result {
+            Ok(count) => goresp::success(
+                StatusCode::OK,
+                &goresp::Obj::new()
+                    .bool("current_revoked", target == ctx.session_id)
+                    .raw("revoked_count", &count.to_string())
+                    .finish(),
+            ),
+            Err(e) => auth_error(e, &ctx),
+        })
+    })
+}
+
+const CREDENTIAL_MISMATCH: &str = "account changed; sign in again before changing credentials";
+
+pub fn change_password(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let Some(user_id) = ctx.user.as_ref().map(|u| u.id.clone()) else {
+            return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
+        };
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let (f, err) = gojson::decode(
+            &body,
+            &[
+                ("expected_user_id", Kind::Str),
+                ("current_password", Kind::Str),
+                ("new_password", Kind::Str),
+            ],
+        );
+        if err.is_err() {
+            return error_message(StatusCode::BAD_REQUEST, "invalid request body");
+        }
+        let expected = f[0].string();
+        if !expected.is_empty() && expected != user_id {
+            return error_code(
+                StatusCode::CONFLICT,
+                CREDENTIAL_MISMATCH,
+                "ACCOUNT_MISMATCH",
+            );
+        }
+        let (current, new) = (f[1].string(), f[2].string());
+        if new.is_empty() {
+            return error_message(StatusCode::BAD_REQUEST, "new_password is required");
+        }
+        if current.is_empty() {
+            return error_message(StatusCode::BAD_REQUEST, "current_password is required");
+        }
+        match app.auth.change_password(&user_id, &current, &new).await {
+            Ok(()) => goresp::success(StatusCode::OK, "{\"message\":\"password changed\"}"),
+            Err(e) => auth_error(e, &ctx),
+        }
+    })
+}
+
+pub fn change_email(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let Some(user_id) = ctx.user.as_ref().map(|u| u.id.clone()) else {
+            return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
+        };
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let (f, err) = gojson::decode(
+            &body,
+            &[
+                ("expected_user_id", Kind::Str),
+                ("password", Kind::Str),
+                ("new_email", Kind::Str),
+            ],
+        );
+        if err.is_err() {
+            return error_message(StatusCode::BAD_REQUEST, "invalid request body");
+        }
+        let expected = f[0].string();
+        if !expected.is_empty() && expected != user_id {
+            return error_code(
+                StatusCode::CONFLICT,
+                CREDENTIAL_MISMATCH,
+                "ACCOUNT_MISMATCH",
+            );
+        }
+        // ChangeEmailRequest.Validate trims new_email in place.
+        let password = f[1].string();
+        let new_email = f[2].string().trim().to_string();
+        if password.is_empty()
+            || (!new_email.is_empty() && !super::validate::email_matches(&new_email))
+        {
+            return error_code(
+                StatusCode::BAD_REQUEST,
+                "invalid password or email",
+                "VALIDATION_FAILED",
+            );
+        }
+        match app.auth.change_email(&user_id, &password, &new_email).await {
+            Ok(()) => goresp::success(
+                StatusCode::OK,
+                &goresp::Obj::new()
+                    .opt_str("email", Some(new_email.as_str()).filter(|e| !e.is_empty()))
+                    .str("message", "email updated")
+                    .finish(),
+            ),
+            Err(e) => auth_error(e, &ctx),
+        }
+    })
+}
+
+pub fn forgot_password(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let ip = client_ip(&app, &ctx);
+        if let Some(res) = limited_with(
+            &app.auth.forgot_password_limiter,
+            &ip,
+            "too many requests, please try again in ",
+        ) {
+            return res;
+        }
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let (f, err) = gojson::decode(&body, &[("identifier", Kind::Str)]);
+        if err.is_err() {
+            return error_message(StatusCode::BAD_REQUEST, "invalid request body");
+        }
+        if f[0].string().trim().is_empty() {
+            return error_code(
+                StatusCode::BAD_REQUEST,
+                "invalid username or email",
+                "VALIDATION_FAILED",
+            );
+        }
+        match app.auth.forgot_password() {
+            Ok(()) => goresp::success(
+                StatusCode::OK,
+                "{\"message\":\"if the account exists, a reset link has been sent\"}",
+            ),
+            Err(e) => auth_error(e, &ctx),
+        }
+    })
+}
+
+pub fn reset_password(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let ip = client_ip(&app, &ctx);
+        if let Some(res) = limited_with(
+            &app.auth.reset_password_limiter,
+            &ip,
+            "too many attempts, please try again in ",
+        ) {
+            return res;
+        }
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let (f, err) = gojson::decode(&body, &[("token", Kind::Str), ("new_password", Kind::Str)]);
+        if err.is_err() {
+            return error_message(StatusCode::BAD_REQUEST, "invalid request body");
+        }
+        let (token, new_password) = (f[0].string(), f[1].string());
+        if token.is_empty()
+            || new_password.is_empty()
+            || super::validate::validate_new_password(&new_password).is_err()
+        {
+            return error_code(
+                StatusCode::BAD_REQUEST,
+                "invalid reset token or password",
+                "VALIDATION_FAILED",
+            );
+        }
+        match app.auth.reset_password(&token, &new_password).await {
+            Ok(()) => goresp::success(
+                StatusCode::OK,
+                "{\"message\":\"password has been reset successfully\"}",
+            ),
+            Err(e) => auth_error(e, &ctx),
+        }
+    })
+}
+
+pub fn mfa_status(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let Some(user_id) = ctx.user.as_ref().map(|u| u.id.clone()) else {
+            return no_store(go_error(&ctx, goresp::Sentinel::Unauthorized));
+        };
+        if expected_user_query(&ctx) != user_id {
+            return no_store(auth_error(AuthError::AccountMismatch, &ctx));
+        }
+        no_store(match app.auth.mfa_status(&user_id).await {
+            Ok(json) => goresp::success(StatusCode::OK, &json),
+            Err(e) => auth_error(e, &ctx),
+        })
+    })
+}
+
+pub fn mfa_action(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let Some(user) = ctx.user.as_ref() else {
+            return no_store(go_error(&ctx, goresp::Sentinel::Unauthorized));
+        };
+        if user.is_bot {
+            return no_store(go_error(&ctx, goresp::Sentinel::Forbidden));
+        }
+        let user_id = user.id.clone();
+        let limit = body_limit(&ctx).min(MAX_SECURITY_BODY);
+        let body = read_body(&mut ctx, limit).await;
+        let (f, err) = gojson::decode(
+            &body,
+            &[
+                ("expected_user_id", Kind::Str),
+                ("password", Kind::Str),
+                ("code", Kind::Str),
+                ("setup_id", Kind::Str),
+            ],
+        );
+        if err.is_err() {
+            return no_store(error_code(
+                StatusCode::BAD_REQUEST,
+                "invalid request body",
+                "VALIDATION_FAILED",
+            ));
+        }
+        if f[0].string() != user_id {
+            return no_store(auth_error(AuthError::AccountMismatch, &ctx));
+        }
+        let (password, code, setup_id) = (f[1].string(), f[2].string(), f[3].string());
+        let auth = &app.auth;
+        let action = ctx.params.first().cloned().unwrap_or_default();
+        let result = match action.as_str() {
+            "cancel" => auth
+                .mfa_cancel(&user_id, &setup_id)
+                .await
+                .map(|()| "{\"cancelled\":true}".to_string()),
+            "setup" => auth
+                .mfa_begin(&user_id, &password)
+                .await
+                .map(|s| s.to_json()),
+            "confirm" => auth
+                .mfa_confirm(&user_id, &setup_id, &code)
+                .await
+                .map(|c| super::account::recovery_codes_json(&c)),
+            "recovery" => auth
+                .mfa_regenerate(&user_id, &password, &code)
+                .await
+                .map(|c| super::account::recovery_codes_json(&c)),
+            "disable" => auth
+                .mfa_disable(&user_id, &password, &code)
+                .await
+                .map(|()| "{\"enabled\":false}".to_string()),
+            _ => return no_store(go_error(&ctx, goresp::Sentinel::NotFound)),
+        };
+        no_store(match result {
+            Ok(json) => goresp::success(StatusCode::OK, &json),
+            Err(e) => auth_error(e, &ctx),
+        })
     })
 }
 

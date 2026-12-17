@@ -165,6 +165,10 @@ async fn main() {
             refresh_days,
             encryption_key,
             trusted_proxies,
+            // configuredEmailProvider: all three set, else e-mail is off.
+            email_configured: ["RESEND_API_KEY", "RESEND_FROM", "APP_URL"]
+                .iter()
+                .all(|k| env(k).is_some_and(|v| !v.is_empty())),
         },
     );
     let cors = web::Cors::from_env(env);

@@ -6,6 +6,7 @@
 //! reactivation on login, bot tokens, the app_logs audit rows, the 30-second
 //! user cache, and the WebSocket/voice disconnects after a revocation.
 
+pub mod account;
 pub mod handlers;
 pub mod repo;
 pub mod user;
@@ -126,7 +127,10 @@ pub struct Auth {
     pub register_limiter: LoginRateLimiter,
     pub refresh_limiter: LoginRateLimiter,
     pub device_enum_limiter: LoginRateLimiter,
+    pub forgot_password_limiter: LoginRateLimiter,
+    pub reset_password_limiter: LoginRateLimiter,
     pub trusted_proxies: Vec<Prefix>,
+    email_configured: bool,
     dummy_hash: String,
 }
 
@@ -155,6 +159,8 @@ pub struct Config {
     /// crypto.DeriveKey(ENCRYPTION_KEY).
     pub encryption_key: [u8; 32],
     pub trusted_proxies: Vec<Prefix>,
+    /// RESEND_API_KEY, RESEND_FROM and APP_URL are all set.
+    pub email_configured: bool,
 }
 
 impl Auth {
@@ -173,6 +179,9 @@ impl Auth {
             register_limiter: LoginRateLimiter::new(3, Duration::from_secs(600)),
             refresh_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
             device_enum_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            forgot_password_limiter: LoginRateLimiter::new(3, Duration::from_secs(300)),
+            reset_password_limiter: LoginRateLimiter::new(5, Duration::from_secs(300)),
+            email_configured: config.email_configured,
             trusted_proxies: config.trusted_proxies,
             dummy_hash,
         }
@@ -184,6 +193,8 @@ impl Auth {
         self.register_limiter.cleanup();
         self.refresh_limiter.cleanup();
         self.device_enum_limiter.cleanup();
+        self.forgot_password_limiter.cleanup();
+        self.reset_password_limiter.cleanup();
         let now = Instant::now();
         self.used_refresh
             .lock()
@@ -647,13 +658,14 @@ impl Auth {
             return Err(AuthError::MfaRequired);
         }
         self.mfa_attempt(user_id).await?;
-        self.mfa_verify(user_id, code).await
+        self.mfa_verify(user_id, code).await.map(|_| ())
     }
 
     /// MFAService.verify.
-    async fn mfa_verify(&self, user_id: &str, code: &str) -> AuthResult<()> {
+    async fn mfa_verify(&self, user_id: &str, code: &str) -> AuthResult<repo::MfaRecord> {
         let mut conn = self.pool.acquire().await?;
-        let record_secret = repo::mfa_secret(&mut conn, user_id).await?;
+        let record = repo::mfa_record(&mut conn, user_id).await?;
+        let record_secret = record.secret.clone();
         if record_secret.is_empty() {
             return Err(AuthError::MfaInvalid);
         }
@@ -676,7 +688,7 @@ impl Auth {
         if !ok {
             return Err(AuthError::MfaInvalid);
         }
-        Ok(())
+        Ok(record)
     }
 }
 

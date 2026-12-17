@@ -464,3 +464,368 @@ pub async fn mfa_consume_recovery(
     .await?;
     Ok(done.rows_affected() == 1)
 }
+
+// ---------------------------------------------------------------- sessions
+
+fn auth_session_from(r: &sqlx::postgres::PgRow) -> DbResult<AuthSession> {
+    Ok(AuthSession {
+        id: r.try_get(0)?,
+        user_id: r.try_get(1)?,
+        token_version: r.try_get(2)?,
+        client_type: r.try_get(3)?,
+        user_agent: r.try_get(4)?,
+        created_at: r.try_get(5)?,
+        last_active_at: r.try_get(6)?,
+        expires_at: r.try_get(7)?,
+    })
+}
+
+/// sqliteAuthSessionRepo.ListActive.
+pub async fn list_active(
+    db: &mut PgConnection,
+    user_id: &str,
+    now: i64,
+) -> DbResult<Vec<AuthSession>> {
+    let rows = sqlx::query(
+        "SELECT a.id,a.user_id,a.token_version,a.client_type,a.user_agent,a.created_at,a.last_active_at,a.expires_at \
+         FROM auth_sessions a JOIN users u ON u.id=a.user_id AND u.token_version=a.token_version \
+         WHERE a.user_id=$1 AND a.revoked_at IS NULL AND a.expires_at>$2 ORDER BY a.last_active_at DESC,a.id",
+    )
+    .bind(user_id)
+    .bind(now)
+    .fetch_all(db)
+    .await?;
+    rows.iter().map(auth_session_from).collect()
+}
+
+/// sqliteAuthSessionRepo.Revoke with the acting-session condition.
+pub async fn revoke_auth_session_as(
+    db: &mut PgConnection,
+    user_id: &str,
+    id: &str,
+    now: i64,
+    actor: &str,
+) -> DbResult<bool> {
+    let done = sqlx::query(
+        "UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,$1) WHERE user_id=$2 AND id=$3 \
+         AND EXISTS(SELECT 1 FROM auth_sessions actor JOIN users u ON u.id=actor.user_id AND u.token_version=actor.token_version \
+         WHERE actor.id=$4 AND actor.user_id=$5 AND actor.revoked_at IS NULL AND actor.expires_at>$6)",
+    )
+    .bind(now)
+    .bind(user_id)
+    .bind(id)
+    .bind(actor)
+    .bind(user_id)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// sqliteAuthSessionRepo.RevokeOthers: None is Go's pkg.ErrUnauthorized.
+pub async fn revoke_others(
+    pool: &PgPool,
+    user_id: &str,
+    current: &str,
+    now: i64,
+) -> DbResult<Option<Vec<String>>> {
+    let mut tx = pool.begin().await?;
+    if active_auth_session(&mut tx, user_id, current, now)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM auth_sessions WHERE user_id=$1 AND id<>$2 AND revoked_at IS NULL AND expires_at>$3",
+    )
+    .bind(user_id)
+    .bind(current)
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE auth_sessions SET revoked_at=$1 WHERE user_id=$2 AND id<>$3 AND revoked_at IS NULL",
+    )
+    .bind(now)
+    .bind(user_id)
+    .bind(current)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(ids))
+}
+
+/// The one proof UpdatePasswordAndRevoke accepts.
+pub enum PasswordProof<'a> {
+    /// The password hash the service already checked.
+    Expected(&'a str),
+    /// A live reset-token hash.
+    Reset(&'a str),
+}
+
+/// sqliteAuthSessionRepo.UpdatePasswordAndRevoke on PostgreSQL: Ok(false) is
+/// Go's pkg.ErrUnauthorized.
+pub async fn update_password_and_revoke(
+    pool: &PgPool,
+    user_id: &str,
+    proof: PasswordProof<'_>,
+    new_hash: &str,
+    now: i64,
+) -> DbResult<bool> {
+    let mut tx = pool.begin().await?;
+    let done = match proof {
+        PasswordProof::Expected(expected) => {
+            sqlx::query(
+                "UPDATE users SET password_hash=$1,token_version=token_version+1 WHERE id=$2 AND password_hash=$3",
+            )
+            .bind(new_hash)
+            .bind(user_id)
+            .bind(expected)
+            .execute(&mut *tx)
+            .await?
+        }
+        PasswordProof::Reset(reset_hash) => {
+            let locked: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if locked.is_none() {
+                return Ok(false);
+            }
+            sqlx::query(
+                "UPDATE users SET password_hash=$1,token_version=token_version+1 WHERE id=$2 \
+                 AND EXISTS(SELECT 1 FROM password_reset_tokens WHERE user_id=$3 AND token_hash=$4 \
+                 AND CAST(EXTRACT(EPOCH FROM expires_at) AS BIGINT)>$5)",
+            )
+            .bind(new_hash)
+            .bind(user_id)
+            .bind(user_id)
+            .bind(reset_hash)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?
+        }
+    };
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,$1) WHERE user_id=$2")
+        .bind(now)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id=$1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM password_reset_tokens WHERE user_id=$1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Why sqliteUserRepo.UpdateEmail refused.
+pub enum UpdateEmailError {
+    Taken,
+    NotFound,
+    Db(sqlx::Error),
+}
+
+/// sqliteUserRepo.UpdateEmail.
+pub async fn update_email(
+    db: &mut PgConnection,
+    user_id: &str,
+    email: &str,
+) -> Result<(), UpdateEmailError> {
+    let done = sqlx::query("UPDATE users SET email = $1 WHERE id = $2")
+        .bind(email)
+        .bind(user_id)
+        .execute(db)
+        .await;
+    match done {
+        Ok(d) if d.rows_affected() == 0 => Err(UpdateEmailError::NotFound),
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23505") => {
+            Err(UpdateEmailError::Taken)
+        }
+        Err(e) => Err(UpdateEmailError::Db(e)),
+    }
+}
+
+// ---------------------------------------------------------------- reset tokens
+
+pub struct ResetToken {
+    pub id: String,
+    pub user_id: String,
+    /// expires_at in Unix microseconds.
+    pub expires_at: i64,
+}
+
+/// sqliteResetTokenRepo.GetByTokenHash.
+pub async fn reset_token_by_hash(
+    db: &mut PgConnection,
+    hash: &str,
+) -> DbResult<Option<ResetToken>> {
+    let row = sqlx::query(concat!(
+        "SELECT id, user_id, ",
+        epoch_micros!("expires_at"),
+        " FROM password_reset_tokens WHERE token_hash = $1"
+    ))
+    .bind(hash)
+    .fetch_optional(db)
+    .await?;
+    row.map(|r| {
+        Ok(ResetToken {
+            id: r.try_get(0)?,
+            user_id: r.try_get(1)?,
+            expires_at: r.try_get(2)?,
+        })
+    })
+    .transpose()
+}
+
+pub async fn delete_reset_token(db: &mut PgConnection, id: &str) -> DbResult<()> {
+    sqlx::query("DELETE FROM password_reset_tokens WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- MFA records
+
+/// models.MFARecord.
+#[derive(Default)]
+pub struct MfaRecord {
+    pub secret: String,
+    pub pending_secret: String,
+    pub pending_id: String,
+    pub pending_expires: i64,
+    pub recovery_remaining: i64,
+    pub recovery_version: i64,
+}
+
+/// sqliteMFARepo.Get: an empty record when the row does not exist.
+pub async fn mfa_record(db: &mut PgConnection, user_id: &str) -> DbResult<MfaRecord> {
+    let row = sqlx::query(
+        "SELECT COALESCE(secret,''), COALESCE(pending_secret,''), COALESCE(pending_id,''), pending_expires, last_step, \
+         json_array_length(recovery_hashes)::bigint, recovery_version FROM account_mfa WHERE user_id=$1",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    let Some(r) = row else {
+        return Ok(MfaRecord::default());
+    };
+    Ok(MfaRecord {
+        secret: r.try_get(0)?,
+        pending_secret: r.try_get(1)?,
+        pending_id: r.try_get(2)?,
+        pending_expires: r.try_get(3)?,
+        recovery_remaining: r.try_get(5)?,
+        recovery_version: r.try_get(6)?,
+    })
+}
+
+async fn mfa_update(
+    q: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    db: &mut PgConnection,
+) -> DbResult<bool> {
+    Ok(q.execute(db).await?.rows_affected() == 1)
+}
+
+pub async fn mfa_prepare(
+    db: &mut PgConnection,
+    user_id: &str,
+    encrypted: &str,
+    setup_id: &str,
+    expires: i64,
+) -> DbResult<bool> {
+    mfa_update(
+        sqlx::query("UPDATE account_mfa SET pending_secret=$1, pending_id=$2, pending_expires=$3 WHERE user_id=$4 AND secret IS NULL")
+            .bind(encrypted.to_string())
+            .bind(setup_id.to_string())
+            .bind(expires)
+            .bind(user_id.to_string()),
+        db,
+    )
+    .await
+}
+
+pub async fn mfa_cancel_setup(
+    db: &mut PgConnection,
+    user_id: &str,
+    setup_id: &str,
+) -> DbResult<bool> {
+    mfa_update(
+        sqlx::query("UPDATE account_mfa SET pending_secret=NULL,pending_id=NULL,pending_expires=0 WHERE user_id=$1 AND pending_id=$2 AND secret IS NULL")
+            .bind(user_id.to_string())
+            .bind(setup_id.to_string()),
+        db,
+    )
+    .await
+}
+
+/// json.Marshal of a []string of hex/dash codes.
+fn json_strings(items: &[String]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|s| crate::goresp::json_string(s))
+        .collect();
+    format!("[{}]", parts.join(","))
+}
+
+pub async fn mfa_enable(
+    db: &mut PgConnection,
+    user_id: &str,
+    setup_id: &str,
+    now: i64,
+    step: i64,
+    hashes: &[String],
+) -> DbResult<bool> {
+    mfa_update(
+        sqlx::query(
+            "UPDATE account_mfa SET secret=pending_secret, pending_secret=NULL, pending_id=NULL, pending_expires=0, last_step=$1, \
+             recovery_hashes=$2, recovery_version=recovery_version+1 WHERE user_id=$3 AND secret IS NULL AND pending_id=$4 \
+             AND pending_secret IS NOT NULL AND pending_expires>$5",
+        )
+        .bind(step)
+        .bind(json_strings(hashes))
+        .bind(user_id.to_string())
+        .bind(setup_id.to_string())
+        .bind(now),
+        db,
+    )
+    .await
+}
+
+pub async fn mfa_replace_recovery(
+    db: &mut PgConnection,
+    user_id: &str,
+    secret: &str,
+    version: i64,
+    hashes: &[String],
+) -> DbResult<bool> {
+    mfa_update(
+        sqlx::query("UPDATE account_mfa SET recovery_hashes=$1, recovery_version=recovery_version+1 WHERE user_id=$2 AND secret=$3 AND recovery_version=$4")
+            .bind(json_strings(hashes))
+            .bind(user_id.to_string())
+            .bind(secret.to_string())
+            .bind(version),
+        db,
+    )
+    .await
+}
+
+pub async fn mfa_disable(db: &mut PgConnection, user_id: &str, secret: &str) -> DbResult<bool> {
+    mfa_update(
+        sqlx::query("UPDATE account_mfa SET secret=NULL, pending_secret=NULL, pending_id=NULL, pending_expires=0, last_step=-1, recovery_hashes='[]' WHERE user_id=$1 AND secret=$2")
+            .bind(user_id.to_string())
+            .bind(secret.to_string()),
+        db,
+    )
+    .await
+}

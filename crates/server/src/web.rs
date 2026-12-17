@@ -24,7 +24,6 @@ pub type Handler = fn(Arc<App>, Ctx) -> HandlerFuture;
 /// What a handler gets besides shared state.
 pub struct Ctx {
     pub request: Request,
-    #[expect(dead_code, reason = "used as the auth and domain handlers are ported")]
     pub params: Vec<String>,
     pub request_id: String,
     pub route: &'static Route,

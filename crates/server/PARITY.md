@@ -41,7 +41,11 @@ enough to move the rate-limit windows the auth suite measures.
   - `GET /api/ready`;
   - `GET /api/version` (`Cache-Control: no-store`, a per-start id);
   - `POST /api/auth/register`, `/login`, `/refresh`, `/logout`, `/logout-all`
-    and `GET /api/users/me`.
+    and `GET /api/users/me`;
+  - the session list and revocation (`/api/users/me/sessions`, one session or
+    `others`), password and e-mail change, `forgot-password` (see below) and
+    `reset-password`, MFA status and the setup, confirm, cancel, recovery-code
+    and disable actions.
 - **The auth service behind them** (`src/auth/`):
   - registration in one transaction (user, logical session, refresh row), the
     e-mail ban check, the unique-index messages;
@@ -76,6 +80,18 @@ enough to move the rate-limit windows the auth suite measures.
   wrong and with a valid code, `/me` with the revoked token, and a refresh
   token reused after the 5-second window; the same `last_step`, remaining
   recovery codes, `token_version` and session counts afterwards.
+- **Account security, end to end** (2026-12-17, the same scratch scenario of
+  79 steps on fresh databases against each server): identical status,
+  message, code, correlation id, `Retry-After` and `Cache-Control` for the
+  session list (including `url.ParseQuery` edge cases in `expected_user_id`),
+  revocation of one, an unknown and the other sessions, every e-mail and
+  password change refusal and the MFA attempt limit they share, the
+  forgot-password and reset-password limiters, expired, unknown, used and
+  valid reset tokens, and the full MFA setup, cancel, confirm, recovery-code
+  regeneration and disable sequence; identical rows afterwards (`users`,
+  `sessions`, `auth_sessions`, `password_reset_tokens`, `account_mfa`). The
+  only difference seen was the order of sessions active in the same second,
+  which is by random id in both servers.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -104,14 +120,15 @@ enough to move the rate-limit windows the auth suite measures.
   `POSTGRES_MAX_IDLE_CONNS` is validated like Go but not applied, because sqlx
   has no idle-count cap.
 
-Surface suite: **624 / 638** exchanges match. Auth suite: **43 / 43**.
+Surface suite: **626 / 638** exchanges match. Auth suite: **43 / 43**.
 
 ## Known differences (not yet ported)
 
 | Exchange | Go | Rust today | Closes with |
 |---|---|---|---|
 | `/api/health` `checks.account_asset_cleanup` | job status object | absent | the account asset cleanup job |
-| Public handlers: forgot/reset password, verify email, email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
+| `forgot-password` with e-mail configured (`RESEND_API_KEY`, `RESEND_FROM`, `APP_URL`) | reset e-mail sent | 501 | the e-mail domain (Resend sender); without e-mail both answer 400 |
+| Public handlers: verify email, email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
 | Authenticated routes whose handler is not ported, and every route behind the server, permission or admin gates | handler | 501 after the auth gate | each domain's port |
 | Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
 | Login with `reactivate` on a disabled account | restored session | 501 | the account lifecycle port |
@@ -131,6 +148,7 @@ A 501 is deliberate: an unported handler never answers with a guess.
 
 ## Not done yet, in order
 
-1. The rest of the auth domain: sessions list and revoke, password change and
-   reset, e-mail change and verification, MFA setup, WebSocket tickets.
+1. The rest of the account domain: account status, disable, delete and
+   deletion status, e-mail verification (with the e-mail sender), and the
+   WebSocket ticket together with `/ws`.
 2. Then the domains in plan order: users and friends, servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

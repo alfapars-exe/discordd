@@ -1,0 +1,478 @@
+//! Account security actions: the session list and revocation of
+//! services/auth_sessions.go, services/auth_password.go, and the MFA setup,
+//! recovery-code and disable paths of services/mfa_service.go.
+
+use super::repo::{self, MfaRecord, PasswordProof, UpdateEmailError};
+use super::{
+    AuthError, AuthResult, BCRYPT_COST, bare, bcrypt_verify, go, mfa_account_key, now_unix,
+    recovery_hash,
+};
+use crate::goresp::{Obj, Sentinel, json_string};
+use repo::AuthSession;
+
+/// The reset-token lifetime in auth_password.go is not needed here: the
+/// token rows are written by ForgotPassword, which needs the e-mail sender.
+const MFA_SETUP_TTL: i64 = 10 * 60;
+
+/// models.AuthSession as the session list sends it.
+pub struct ListedSession {
+    pub session: AuthSession,
+    pub current: bool,
+}
+
+impl ListedSession {
+    fn to_json(&self) -> String {
+        let s = &self.session;
+        Obj::new()
+            .str("id", &s.id)
+            .str("client_type", &s.client_type)
+            .str("user_agent", &s.user_agent)
+            .raw("created_at", &s.created_at.to_string())
+            .raw("last_active_at", &s.last_active_at.to_string())
+            .raw("expires_at", &s.expires_at.to_string())
+            .bool("current", self.current)
+            .finish()
+    }
+}
+
+pub fn sessions_json(list: &[ListedSession], current: &str) -> String {
+    let items: Vec<String> = list.iter().map(ListedSession::to_json).collect();
+    Obj::new()
+        .str("current_session_id", current)
+        .raw("sessions", &format!("[{}]", items.join(",")))
+        .finish()
+}
+
+/// models.MFASetup.
+pub struct MfaSetup {
+    pub setup_id: String,
+    pub secret: String,
+    pub uri: String,
+    pub expires_at: i64,
+}
+
+impl MfaSetup {
+    pub fn to_json(&self) -> String {
+        Obj::new()
+            .str("setup_id", &self.setup_id)
+            .str("secret", &self.secret)
+            .str("uri", &self.uri)
+            .raw("expires_at", &self.expires_at.to_string())
+            .finish()
+    }
+}
+
+pub fn recovery_codes_json(codes: &[String]) -> String {
+    let items: Vec<String> = codes.iter().map(|c| json_string(c)).collect();
+    format!("{{\"recovery_codes\":[{}]}}", items.join(","))
+}
+
+/// base32.StdEncoding.WithPadding(NoPadding).
+fn base32_nopad(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let (mut buffer, mut bits) = (0u32, 0u32);
+    for &b in data {
+        buffer = (buffer << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            out.push(ALPHABET[((buffer >> (bits - 5)) & 31) as usize] as char);
+            bits -= 5;
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// newRecoveryCodes: ten codes of 16 random bytes as 8-8-8-8 hex.
+fn new_recovery_codes(user_id: &str) -> (Vec<String>, Vec<String>) {
+    let codes: Vec<String> = (0..10)
+        .map(|_| {
+            let h = repo::random_hex(16);
+            format!("{}-{}-{}-{}", &h[..8], &h[8..16], &h[16..24], &h[24..])
+        })
+        .collect();
+    let hashes = codes.iter().map(|c| recovery_hash(user_id, c)).collect();
+    (codes, hashes)
+}
+
+async fn bcrypt_hash(password: &str) -> AuthResult<String> {
+    let password = password.to_string();
+    tokio::task::spawn_blocking(move || crate::bcrypt::hash(password.as_bytes(), BCRYPT_COST))
+        .await
+        .map_err(|_| bare(Sentinel::Internal))?
+        .map_err(|_| bare(Sentinel::Internal))
+}
+
+impl super::Auth {
+    // ------------------------------------------------------------ sessions
+
+    /// ListSessions with reportCurrentSessionActivity.
+    pub async fn list_sessions(
+        &self,
+        user_id: &str,
+        current: &str,
+    ) -> AuthResult<Vec<ListedSession>> {
+        if current.is_empty() {
+            return Err(go(Sentinel::Unauthorized, "session upgrade required"));
+        }
+        let mut conn = self.pool.acquire().await?;
+        let now = now_unix();
+        let Some(active) = repo::active_auth_session(&mut conn, user_id, current, now).await?
+        else {
+            return Err(go(Sentinel::Unauthorized, "session revoked or expired"));
+        };
+        let mut list: Vec<ListedSession> = repo::list_active(&mut conn, user_id, now_unix())
+            .await?
+            .into_iter()
+            .map(|session| {
+                let current = session.id == current;
+                ListedSession { session, current }
+            })
+            .collect();
+        if let Some(i) = list.iter().position(|l| {
+            l.session.id == active.id && l.session.last_active_at < active.last_active_at
+        }) {
+            list[i].session.last_active_at = active.last_active_at;
+            let mut j = i;
+            while j > 0 {
+                let (prev, cur) = (&list[j - 1].session, &list[j].session);
+                if prev.last_active_at > cur.last_active_at
+                    || (prev.last_active_at == cur.last_active_at && prev.id < cur.id)
+                {
+                    break;
+                }
+                list.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        Ok(list)
+    }
+
+    /// RevokeSession.
+    pub async fn revoke_session(
+        &self,
+        user_id: &str,
+        current: &str,
+        target: &str,
+        password: &str,
+        code: &str,
+    ) -> AuthResult<()> {
+        self.verify_session_action(user_id, current, password, code)
+            .await?;
+        let mut conn = self.pool.acquire().await?;
+        if !repo::revoke_auth_session_as(&mut conn, user_id, target, now_unix(), current).await? {
+            return Err(bare(Sentinel::NotFound));
+        }
+        Ok(())
+    }
+
+    /// RevokeOtherSessions: the number of sessions ended.
+    pub async fn revoke_other_sessions(
+        &self,
+        user_id: &str,
+        current: &str,
+        password: &str,
+        code: &str,
+    ) -> AuthResult<usize> {
+        self.verify_session_action(user_id, current, password, code)
+            .await?;
+        match repo::revoke_others(&self.pool, user_id, current, now_unix()).await? {
+            Some(ids) => Ok(ids.len()),
+            None => Err(bare(Sentinel::Unauthorized)),
+        }
+    }
+
+    // ------------------------------------------------------------ password and e-mail
+
+    /// ChangePassword.
+    pub async fn change_password(
+        &self,
+        user_id: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> AuthResult<()> {
+        self.mfa_attempt(user_id).await?;
+        super::validate::validate_new_password(new_password)
+            .map_err(|m| go(Sentinel::BadRequest, m))?;
+        if current_password.is_empty() {
+            return Err(go(Sentinel::BadRequest, "current password is required"));
+        }
+        let mut conn = self.pool.acquire().await?;
+        let Some(user) = repo::user_by_id(&mut conn, user_id).await? else {
+            return Err(bare(Sentinel::NotFound));
+        };
+        drop(conn);
+        if !bcrypt_verify(user.password_hash.clone(), current_password.to_string()).await {
+            eprintln!(
+                "WARN auth password change attempted with wrong current password user_id={user_id}"
+            );
+            return Err(go(Sentinel::Unauthorized, "current password is incorrect"));
+        }
+        let new_hash = bcrypt_hash(new_password).await?;
+        let proof = PasswordProof::Expected(&user.password_hash);
+        if !repo::update_password_and_revoke(&self.pool, user_id, proof, &new_hash, now_unix())
+            .await?
+        {
+            return Err(bare(Sentinel::Unauthorized));
+        }
+        Ok(())
+    }
+
+    /// ChangeEmail.
+    pub async fn change_email(
+        &self,
+        user_id: &str,
+        password: &str,
+        new_email: &str,
+    ) -> AuthResult<()> {
+        self.mfa_attempt(user_id).await?;
+        let mut conn = self.pool.acquire().await?;
+        let Some(user) = repo::user_by_id(&mut conn, user_id).await? else {
+            return Err(bare(Sentinel::NotFound));
+        };
+        drop(conn);
+        if !bcrypt_verify(user.password_hash, password.to_string()).await {
+            return Err(go(Sentinel::Unauthorized, "password is incorrect"));
+        }
+        let new_email = new_email.trim();
+        if new_email.is_empty() {
+            return Err(go(Sentinel::BadRequest, "email cannot be removed"));
+        }
+        if !super::validate::email_matches(new_email) {
+            return Err(go(Sentinel::BadRequest, "invalid email format"));
+        }
+        if user.email.as_deref() == Some(new_email) {
+            return Err(go(
+                Sentinel::BadRequest,
+                "new email is the same as current email",
+            ));
+        }
+        let mut conn = self.pool.acquire().await?;
+        match repo::update_email(&mut conn, user_id, new_email).await {
+            Ok(()) => Ok(()),
+            Err(UpdateEmailError::Taken) => {
+                Err(go(Sentinel::AlreadyExists, "email already in use"))
+            }
+            Err(UpdateEmailError::NotFound) => Err(bare(Sentinel::NotFound)),
+            Err(UpdateEmailError::Db(e)) => Err(e.into()),
+        }
+    }
+
+    /// ForgotPassword up to the e-mail: without RESEND_API_KEY, RESEND_FROM
+    /// and APP_URL Go refuses with ErrPasswordRecoveryUnavailable.
+    pub fn forgot_password(&self) -> AuthResult<()> {
+        if !self.email_configured {
+            return Err(go(
+                Sentinel::BadRequest,
+                "password reset is not configured on this server",
+            ));
+        }
+        Err(AuthError::NotPorted("password reset e-mail"))
+    }
+
+    /// ResetPassword.
+    pub async fn reset_password(&self, token: &str, new_password: &str) -> AuthResult<()> {
+        super::validate::validate_new_password(new_password)
+            .map_err(|m| go(Sentinel::BadRequest, m))?;
+        let token_hash = repo::hash_refresh_token(token);
+        let mut conn = self.pool.acquire().await?;
+        let Some(reset) = repo::reset_token_by_hash(&mut conn, &token_hash).await? else {
+            return Err(go(Sentinel::BadRequest, "invalid or expired reset token"));
+        };
+        let now_micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as i64)
+            .unwrap_or(0);
+        if now_micros > reset.expires_at {
+            if let Err(e) = repo::delete_reset_token(&mut conn, &reset.id).await {
+                eprintln!(
+                    "WARN auth failed to delete expired reset token token_id={} err={e}",
+                    reset.id
+                );
+            }
+            return Err(go(Sentinel::BadRequest, "reset token has expired"));
+        }
+        drop(conn);
+        let new_hash = bcrypt_hash(new_password).await?;
+        let proof = PasswordProof::Reset(&token_hash);
+        if !repo::update_password_and_revoke(
+            &self.pool,
+            &reset.user_id,
+            proof,
+            &new_hash,
+            now_unix(),
+        )
+        .await?
+        {
+            return Err(bare(Sentinel::Unauthorized));
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ MFA management
+
+    /// MFAService.password.
+    async fn mfa_password(&self, user_id: &str, password: &str) -> AuthResult<()> {
+        let mut conn = self.pool.acquire().await?;
+        let Some(user) = repo::user_by_id(&mut conn, user_id).await? else {
+            return Err(bare(Sentinel::NotFound));
+        };
+        drop(conn);
+        if user.is_bot {
+            return Err(bare(Sentinel::Forbidden));
+        }
+        if !bcrypt_verify(user.password_hash, password.to_string()).await {
+            return Err(go(Sentinel::Unauthorized, "current password is incorrect"));
+        }
+        Ok(())
+    }
+
+    /// MFAService.Status as JSON.
+    pub async fn mfa_status(&self, user_id: &str) -> AuthResult<String> {
+        let mut conn = self.pool.acquire().await?;
+        let record = repo::mfa_record(&mut conn, user_id).await?;
+        Ok(Obj::new()
+            .bool("enabled", !record.secret.is_empty())
+            .raw("recovery_remaining", &record.recovery_remaining.to_string())
+            .finish())
+    }
+
+    /// MFAService.Cancel.
+    pub async fn mfa_cancel(&self, user_id: &str, setup_id: &str) -> AuthResult<()> {
+        if setup_id.is_empty() {
+            return Err(AuthError::MfaInvalid);
+        }
+        let mut conn = self.pool.acquire().await?;
+        if !repo::mfa_cancel_setup(&mut conn, user_id, setup_id).await? {
+            return Err(AuthError::MfaInvalid);
+        }
+        Ok(())
+    }
+
+    /// MFAService.Begin.
+    pub async fn mfa_begin(&self, user_id: &str, password: &str) -> AuthResult<MfaSetup> {
+        self.mfa_attempt(user_id).await?;
+        self.mfa_password(user_id, password).await?;
+        let mut raw = [0u8; 20];
+        getrandom::fill(&mut raw).map_err(|_| bare(Sentinel::Internal))?;
+        let secret = base32_nopad(&raw);
+        let encrypted = crate::gocrypto::encrypt(&secret, &mfa_account_key(&self.mfa_key, user_id));
+        let setup_id = repo::random_hex(16);
+        let expires_at = now_unix() + MFA_SETUP_TTL;
+        let mut conn = self.pool.acquire().await?;
+        if !repo::mfa_prepare(&mut conn, user_id, &encrypted, &setup_id, expires_at).await? {
+            return Err(go(Sentinel::AlreadyExists, "MFA is already enabled"));
+        }
+        // url.PathEscape keeps ':' and the hex id; url.Values.Encode sorts keys.
+        let uri = format!(
+            "otpauth://totp/HiChat:{user_id}?algorithm=SHA1&digits=6&issuer=HiChat&period=30&secret={secret}"
+        );
+        Ok(MfaSetup {
+            setup_id,
+            secret,
+            uri,
+            expires_at,
+        })
+    }
+
+    /// MFAService.Confirm: the new recovery codes.
+    pub async fn mfa_confirm(
+        &self,
+        user_id: &str,
+        setup_id: &str,
+        code: &str,
+    ) -> AuthResult<Vec<String>> {
+        self.mfa_attempt(user_id).await?;
+        let mut conn = self.pool.acquire().await?;
+        let record = repo::mfa_record(&mut conn, user_id).await?;
+        let now = now_unix();
+        if !record.secret.is_empty()
+            || record.pending_id != setup_id
+            || setup_id.is_empty()
+            || record.pending_expires <= now
+        {
+            return Err(AuthError::MfaInvalid);
+        }
+        let secret = crate::gocrypto::decrypt(
+            &record.pending_secret,
+            &mfa_account_key(&self.mfa_key, user_id),
+        )
+        .map_err(|_| bare(Sentinel::Internal))?;
+        let secret = String::from_utf8_lossy(&secret).into_owned();
+        let Some(step) = crate::gocrypto::match_totp(&secret, code, now) else {
+            return Err(AuthError::MfaInvalid);
+        };
+        let (codes, hashes) = new_recovery_codes(user_id);
+        if !repo::mfa_enable(&mut conn, user_id, setup_id, now_unix(), step, &hashes).await? {
+            return Err(AuthError::MfaInvalid);
+        }
+        Ok(codes)
+    }
+
+    /// MFAService.Regenerate: the replacement recovery codes.
+    pub async fn mfa_regenerate(
+        &self,
+        user_id: &str,
+        password: &str,
+        code: &str,
+    ) -> AuthResult<Vec<String>> {
+        self.mfa_attempt(user_id).await?;
+        self.mfa_password(user_id, password).await?;
+        let record: MfaRecord = self.mfa_verify(user_id, code).await?;
+        let (codes, hashes) = new_recovery_codes(user_id);
+        let mut conn = self.pool.acquire().await?;
+        if !repo::mfa_replace_recovery(
+            &mut conn,
+            user_id,
+            &record.secret,
+            record.recovery_version,
+            &hashes,
+        )
+        .await?
+        {
+            return Err(AuthError::MfaInvalid);
+        }
+        Ok(codes)
+    }
+
+    /// MFAService.Disable.
+    pub async fn mfa_disable(&self, user_id: &str, password: &str, code: &str) -> AuthResult<()> {
+        self.mfa_attempt(user_id).await?;
+        self.mfa_password(user_id, password).await?;
+        let record = self.mfa_verify(user_id, code).await?;
+        let mut conn = self.pool.acquire().await?;
+        if !repo::mfa_disable(&mut conn, user_id, &record.secret).await? {
+            return Err(AuthError::MfaInvalid);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base32_matches_go_nopad() {
+        // base32.StdEncoding.WithPadding(NoPadding).EncodeToString
+        assert_eq!(base32_nopad(b""), "");
+        assert_eq!(base32_nopad(b"f"), "MY");
+        assert_eq!(base32_nopad(b"foobar"), "MZXW6YTBOI");
+        assert_eq!(base32_nopad(&[0xff; 20]).len(), 32);
+    }
+
+    #[test]
+    fn recovery_codes_shape() {
+        let (codes, hashes) = new_recovery_codes("u");
+        assert_eq!(codes.len(), 10);
+        assert!(
+            codes
+                .iter()
+                .all(|c| c.len() == 35 && c.matches('-').count() == 3)
+        );
+        assert_eq!(hashes[0], recovery_hash("u", &codes[0]));
+    }
+}
