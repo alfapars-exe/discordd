@@ -452,3 +452,32 @@
 
 /* Admin dialogs (ban, platform actions). */
 .ui-redesign :is(.platform-ban-dialog,.platform-action-dialog).modal-card,.ui-redesign :is(.platform-ban-dialog,.platform-action-dialog) .modal-card { border-color:var(--b1);border-radius:12px;background:var(--bg-2);backdrop-filter:none;-webkit-backdrop-filter:none; }
+/* ── Sign-in, registration, password reset, invite, welcome ──
+   Draft language on the logged-out pages: a flat page (no accent glow),
+   one card on the lighter surface, 44 px fields on bg-1, sentence-case
+   labels, the primary button as the only filled control. */
+.ui-redesign :is(.auth-page,.invite-join-page) { background:var(--bg-0); }
+.ui-redesign .auth-card { max-width:440px;padding:36px 40px;background:var(--bg-2);border:1px solid var(--b1);border-radius:12px;box-shadow:0 16px 48px rgba(0,0,0,.28);backdrop-filter:none;-webkit-backdrop-filter:none; }
+.ui-redesign .auth-title { font-size:24px; }
+.ui-redesign .auth-title + form { margin-top:24px; } /* register has no subtitle under the title */
+.ui-redesign .auth-terms-check { margin:12px 0 20px; }
+.ui-redesign .auth-subtitle { color:var(--t2); }
+.ui-redesign .auth-field .auth-subtitle { margin:0 0 10px;text-align:left;font-size:13px; } /* two-factor hint under its label */
+.ui-redesign .auth-label { font-size:14px;font-weight:500;text-transform:none;letter-spacing:0;color:var(--t1);margin-bottom:8px; }
+.ui-redesign .auth-input { background:var(--bg-1);border-color:var(--b1);border-radius:8px; }
+.ui-redesign .auth-input:hover { border-color:var(--b2); }
+.ui-redesign .auth-input:focus { border-color:var(--primary); }
+.ui-redesign .auth-btn { border-radius:8px;background:var(--primary);color:var(--on-primary);font-size:15px; }
+.ui-redesign .auth-btn:hover:not(:disabled) { background:var(--primary-h); }
+.ui-redesign .auth-error { border-color:color-mix(in srgb,var(--red) 40%,transparent); }
+.ui-redesign .auth-download-link { height:40px;border-color:var(--b2);color:var(--t1); }
+.ui-redesign .auth-download-link:hover { background:var(--bg-3);border-color:var(--b2);color:var(--t0); }
+.ui-redesign .auth-home-link { color:var(--t2); }
+.ui-redesign .auth-home-link:hover { color:var(--t0); }
+.ui-redesign .invite-join-card { background:var(--bg-2);border-radius:12px; }
+.ui-redesign .invite-join-btn-secondary { background:transparent;border-color:var(--b2); }
+.ui-redesign .invite-join-btn-secondary:hover { background:var(--bg-3); }
+.ui-redesign :is(.welcome-modal,.legal-modal) { background:var(--bg-2);border-color:var(--b1);border-radius:12px;backdrop-filter:none;-webkit-backdrop-filter:none; }
+.ui-redesign .welcome-modal h3 { color:var(--t0); }
+.ui-redesign .welcome-btn { height:44px;padding:0; }
+@media (max-width:767px) { .ui-redesign .auth-card { padding:28px 20px; } }
