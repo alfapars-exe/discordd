@@ -400,3 +400,55 @@
 /* Selected theme's name, visible on touch where the tooltip is not. */
 .ui-redesign .settings-overlay--v2 .theme-current { margin:12px 0 0;font-size:13px;color:var(--t2); }
 .ui-redesign .settings-overlay--v2 .theme-current strong { color:var(--t0);font-weight:600; }
+/* ── Admin screens (platform and server settings) ──
+   No admin screen in the draft: these follow its settings language. Flat
+   rows on the page surface, 36 px controls on bg-1, tinted selection,
+   sentence-case labels, 6 px badges. */
+.ui-redesign { --color-primary:var(--primary); } /* error-screen retry buttons fell back to #5865f2 */
+.ui-redesign .settings-overlay--v2 :is(.settings-label,.report-label) { font-size:14px;font-weight:500;text-transform:none;letter-spacing:0;color:var(--t0); }
+.ui-redesign .settings-overlay--v2 :is(.settings-input,.settings-select,.admin-user-search,.admin-server-search,.admin-report-search,.admin-logs-search,.admin-logs-select,.admin-report-status-filter,.feedback-status-select,.admin-report-status-select,.admin-server-instance-select,.settings-nav-select) { border-color:var(--b1);border-radius:8px;background:var(--bg-1); }
+.ui-redesign .settings-overlay--v2 :is(.admin-user-search,.admin-server-search,.admin-report-search,.admin-logs-search,.admin-logs-select,.admin-report-status-filter) { height:36px;font-size:14px; }
+.ui-redesign .settings-overlay--v2 :is(.settings-input,.settings-select,.admin-user-search,.admin-server-search,.admin-report-search,.admin-logs-search):focus { border-color:var(--primary); }
+.ui-redesign .settings-overlay--v2 :is(.admin-user-count,.admin-server-count,.admin-report-count) { font-family:inherit;color:var(--t2); }
+
+/* Wide list pages use the full content width, as before the redesign. */
+@media (min-width:769px) { .ui-redesign .settings-overlay--v2 .settings-content:has(.admin-user-list,.admin-server-list,.admin-report-list,.admin-logs-panel,.lk-edit-layout) { padding-inline:56px; } }
+/* Tables: header on the page surface, 44 px rows, tinted hover. */
+.ui-redesign .settings-overlay--v2 :is(.admin-user-table,.admin-server-table,.admin-report-table) { font-size:14px; }
+.ui-redesign .settings-overlay--v2 :is(.admin-user-table,.admin-server-table,.admin-report-table) th { padding:10px 12px;font-size:13px;font-weight:600;color:var(--t2);background:var(--bg-0);border-bottom:1px solid var(--b2); }
+.ui-redesign .settings-overlay--v2 :is(.admin-user-table,.admin-server-table,.admin-report-table) td { height:44px;padding:6px 12px;border-bottom-color:var(--b1); }
+.ui-redesign .settings-overlay--v2 :is(.admin-user-table,.admin-server-table,.admin-report-table) tbody tr:hover td { background:color-mix(in srgb,var(--t2) 8%,transparent); }
+.ui-redesign .settings-overlay--v2 :is(.admin-user-avatar) { width:28px;height:28px;font-size:12px; }
+.ui-redesign .settings-overlay--v2 :is(.admin-user-status-badge,.admin-user-admin-badge,.admin-user-banned-badge,.admin-server-type-badge,.admin-report-reason-badge,.feedback-type-badge,.feedback-status-badge,.log-badge) { border-radius:6px;font-size:12px;font-weight:600;padding:2px 8px;letter-spacing:0; }
+
+/* Two-pane editors (LiveKit servers, roles, members, channels). */
+.ui-redesign .settings-overlay--v2 .channel-settings-header-label { font-size:14px; }
+.ui-redesign .settings-overlay--v2 .role-list { border-right-color:var(--b1); }
+.ui-redesign .settings-overlay--v2 .role-list-item { min-height:36px;padding:8px 10px;margin-bottom:2px;border-radius:8px; }
+.ui-redesign .settings-overlay--v2 .role-list-item:hover { background:color-mix(in srgb,var(--t2) 12%,transparent); }
+.ui-redesign .settings-overlay--v2 .role-list-item.active { background:color-mix(in srgb,var(--t2) 16%,transparent); }
+.ui-redesign .settings-overlay--v2 .role-list-name { font-size:14px; }
+.ui-redesign .settings-overlay--v2 .permission-toggle { padding:12px 0;border-bottom:1px solid var(--b1); }
+.ui-redesign .settings-overlay--v2 .permission-toggle-label { font-size:14px; }
+.ui-redesign .settings-overlay--v2 .permission-toggle-checkbox { border-radius:6px; }
+
+/* Logs: flat rows with separators instead of stacked cards. */
+.ui-redesign .settings-overlay--v2 .admin-logs-list { gap:0; }
+.ui-redesign .settings-overlay--v2 .admin-log-entry { padding:10px 12px;border-radius:0;background:transparent;border-bottom:1px solid var(--b1); }
+.ui-redesign .settings-overlay--v2 :is(.admin-log-entry:hover,.admin-log-entry.expanded) { background:color-mix(in srgb,var(--t2) 8%,transparent); }
+.ui-redesign .settings-overlay--v2 .admin-log-category { flex:0 0 80px;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--t2); }
+.ui-redesign .settings-overlay--v2 :is(.admin-log-message,.admin-log-category,.admin-log-user,.admin-log-time) { font-size:14px; }
+.ui-redesign .settings-overlay--v2 .admin-log-time { color:var(--t2); }
+.ui-redesign .settings-overlay--v2 .admin-log-row .log-badge { min-width:56px;text-align:center; }
+.ui-redesign .settings-overlay--v2 .admin-logs-health { border-color:var(--b1);border-radius:10px;background:var(--bg-1); }
+
+/* Feedback tickets and metric cards: one card surface (bg-1). */
+.ui-redesign .settings-overlay--v2 .feedback-ticket-row { min-height:48px;border-radius:10px;background:var(--bg-1); }
+.ui-redesign .settings-overlay--v2 .feedback-ticket-row:hover { background:var(--bg-2); }
+.ui-redesign .settings-overlay--v2 :is(.metrics-card,.metrics-chart-block) { background:var(--bg-1);border:1px solid var(--b1);border-radius:10px; } /* were var(--bg3), an undefined variable */
+.ui-redesign .settings-overlay--v2 .metrics-card-label { color:var(--t2); }
+.ui-redesign .settings-overlay--v2 .metrics-card-value { font-family:inherit; }
+.ui-redesign .settings-overlay--v2 .dz-card { background:var(--bg-1); }
+
+/* Admin dialogs (ban, platform actions). */
+.ui-redesign :is(.platform-ban-dialog,.platform-action-dialog).modal-card,.ui-redesign :is(.platform-ban-dialog,.platform-action-dialog) .modal-card { border-color:var(--b1);border-radius:12px;background:var(--bg-2);backdrop-filter:none;-webkit-backdrop-filter:none; }
