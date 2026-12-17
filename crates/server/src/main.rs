@@ -12,6 +12,8 @@
 //! LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET, CORS settings, and
 //! HICHAT_BACKEND_OWNER_WAIT as a Go duration (default 3m, max 30m).
 
+mod bcrypt;
+mod blowfish_tables;
 mod db;
 mod duration;
 mod goresp;
