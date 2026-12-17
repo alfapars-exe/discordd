@@ -41,7 +41,9 @@ HICHAT_E2E_POSTGRES_DSN=... node contract/with-rust-server.mjs --suites surface
   - AES-256-GCM secrets;
   - the E2EE backup HMAC;
   - TOTP (6/8 digits, ±1 step);
-  - HMAC JWT validation with zero leeway.
+  - HMAC JWT validation with zero leeway;
+  - access and media token issuance: byte-identical to golang-jwt over `models.TokenClaims`;
+  - refresh and media `Set-Cookie` values, and the `X-HiChat-Client` SameSite rule.
 
 Surface suite: **621 / 638** exchanges match, measured at commit 35c92fad
 (before the migration runner was added).
@@ -72,6 +74,6 @@ A 501 is deliberate: an unported handler never answers with a guess.
 ## Not done yet, in order
 
 1. Prove the migrations (above).
-2. Token issuance (claims layout as golang-jwt writes it), sessions, the refresh
-   cookie with the `X-HiChat-Client` gate, MFA; then the auth contract suite.
+2. The auth handlers on top of the ported pieces: sessions and the refresh
+   rotation, MFA; then the auth contract suite.
 3. Then the domains in plan order: users and friends, servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
