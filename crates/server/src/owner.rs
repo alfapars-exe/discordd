@@ -95,10 +95,11 @@ pub async fn wait_for(
         if reclaim_stale(pool, holder.as_ref()).await {
             continue;
         }
-        if tokio::time::Instant::now() + RETRY > deadline {
+        // As Go: sleep the retry interval unless the deadline comes first, and
+        // then give up without a further attempt.
+        if tokio::time::timeout_at(deadline, tokio::time::sleep(RETRY)).await.is_err() {
             return Err(OwnerError::Busy(holder));
         }
-        tokio::time::sleep(RETRY).await;
     }
 }
 

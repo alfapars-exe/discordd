@@ -24,15 +24,27 @@ sqlx 0.9.0 (postgres, rustls-ring). `livekit-api` 0.10.0 is cached for later.
 | `idle_session_timeout` 30 s on the owner session | same | same |
 | busy: retry 5 s; terminate an idle `hichat` holder unchanged for 60 s | same | same |
 | probe ownership every 1 s (5 s timeout); exit 1 when lost | `database/singleton.go`, `main.go` | `src/owner.rs`, `src/main.rs` |
-| wait limit `HICHAT_BACKEND_OWNER_WAIT`, default 3 min, max 30 min | `backend_owner_wait.go` | `src/main.rs` (seconds) |
+| wait limit `HICHAT_BACKEND_OWNER_WAIT`: Go duration ("3m", "1m30s"), default 3m, max 30m, warn on invalid | `backend_owner_wait.go` | `src/main.rs`, `src/duration.rs` |
+| give up at the deadline without a further attempt | `database/singleton.go` | `src/owner.rs` |
 
 ## Verified (2026-12-17, disposable local PostgreSQL 18)
 
 1. Go running on a database: Rust waits, logs the holder (`hichat`, idle), does not
-   serve and does not terminate Go (Go's 1 s probe keeps it fresh).
-2. Go stopped: Rust takes the lock within ~4 s and serves health.
-3. Rust's lock session terminated: Rust exits 1 with "backend ownership lost".
+   serve. Over an overlap past 80 s (beyond the 60 s reclaim threshold) Go stayed
+   healthy and the lock holder pid never changed: Go's 1 s probe keeps its session
+   fresh, so Rust never terminates a live Go owner.
+2. With `HICHAT_BACKEND_OWNER_WAIT=100s` Rust gave up after 20 attempts with
+   "another backend owns this database: ... held by pid N (application "hichat" ...)".
+3. Go stopped: Rust takes the lock within ~4 s and serves health.
+4. Rust's lock session terminated: Rust exits 1 with "backend ownership lost".
 
-Not yet verified: Rust -> Go handoff, a frozen-owner reclaim after 60 s, and any of
+Not yet verified: Rust -> Go handoff, reclaim of a really frozen owner, and any of
 this in the separate test environment the plan requires before cutover.
-`HICHAT_BACKEND_OWNER_WAIT` takes whole seconds here; Go takes a duration ("3m").
+
+## Not at parity yet
+
+`/api/health` here is a placeholder. It does not pass the recorded contract
+exchange: it lacks the security headers (`x-content-type-options`,
+`x-frame-options`, `referrer-policy`, `vary: Origin`) and the body fields
+`livekit_configured`, `readiness_polled`, `last_checked_seconds_ago`,
+`account_asset_cleanup`. No contract exchange passes against this crate today.
