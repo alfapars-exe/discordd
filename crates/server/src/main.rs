@@ -3,9 +3,9 @@
 //! Connects with the Go server's rules, takes the single-backend ownership lock
 //! exactly as Go does, and serves the Go route table through a ServeMux-exact
 //! pipeline (see web.rs). Handlers not ported yet answer 501 behind the real
-//! gates; PARITY.md tracks what is ported. It runs no migrations: point it only
-//! at a database the Go server has migrated, and never at one a Go server is
-//! running on except in a deliberate lock-handoff test.
+//! gates; PARITY.md tracks what is ported. It applies the same PostgreSQL
+//! migrations with the same ledger as Go (migrate.rs), so either server can start
+//! on a database the other prepared.
 //!
 //! Environment (same names as server/config): DATABASE_URL, SERVER_HOST
 //! (default 0.0.0.0), SERVER_PORT (default 9090), JWT_SECRET (>= 32 chars),
@@ -17,6 +17,7 @@ mod duration;
 mod goresp;
 mod handlers;
 mod jwt;
+mod migrate;
 mod mux;
 mod owner;
 mod routes;
@@ -69,9 +70,18 @@ async fn main() {
     let livekit_configured = env("LIVEKIT_API_KEY").is_some_and(|v| !v.is_empty()) && env("LIVEKIT_API_SECRET").is_some_and(|v| !v.is_empty());
 
     let options = db::connect_options(&dsn).unwrap_or_else(|e| fatal(&e.to_string()));
-    let pool = db::pool(options.clone())
+    let (max_open, _max_idle) = db::pool_limits(env).unwrap_or_else(|e| fatal(&e));
+    let idle_timeout = db::max_idle_time(env).unwrap_or_else(|e| fatal(&e));
+    let pool = db::pool(options.clone(), max_open, idle_timeout)
         .await
         .unwrap_or_else(|_| fatal("PostgreSQL connection failed; check TLS, credentials and reachability"));
+    db::check_version(&pool).await.unwrap_or_else(|e| fatal(&e));
+    // database.New migrates before the ownership lock; the migration takes its
+    // own transaction lock, so two starting servers never run it twice.
+    match migrate::migrate_postgres(&pool).await {
+        Ok(ran) => eprintln!("INFO using PostgreSQL 18 backend; native migrations applied ({ran} new)"),
+        Err(e) => fatal(&e.to_string()),
+    }
 
     let owner = owner::wait_for(&options, &pool, owner_wait(env("HICHAT_BACKEND_OWNER_WAIT").as_deref()), |holder| match holder {
         Some(h) => eprintln!(

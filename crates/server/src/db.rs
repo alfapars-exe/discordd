@@ -44,12 +44,57 @@ pub fn connect_options(dsn: &str) -> Result<PgConnectOptions, ConfigError> {
         .options([("timezone", "UTC")]))
 }
 
-pub async fn pool(options: PgConnectOptions) -> Result<PgPool, sqlx::Error> {
+/// postgresPoolLimits: POSTGRES_MAX_OPEN_CONNS (default 8) and
+/// POSTGRES_MAX_IDLE_CONNS (default = open), each 0..256, open >= 2, idle <= open.
+pub fn pool_limits(env: impl Fn(&str) -> Option<String>) -> Result<(u32, u32), String> {
+    let mut open: i64 = 8;
+    let mut idle: i64 = -1;
+    for (name, dest) in [("POSTGRES_MAX_OPEN_CONNS", &mut open), ("POSTGRES_MAX_IDLE_CONNS", &mut idle)] {
+        if let Some(raw) = env(name).filter(|r| !r.is_empty()) {
+            match raw.parse::<i64>() {
+                Ok(n) if (0..=256).contains(&n) => *dest = n,
+                _ => return Err(format!("invalid {name}; expected integer 0..256")),
+            }
+        }
+    }
+    if idle < 0 {
+        idle = open;
+    }
+    if open < 2 || idle > open {
+        return Err("PostgreSQL pool requires max-open >= 2 (one dedicated backend owner) and max-idle <= max-open".into());
+    }
+    Ok((open as u32, idle as u32))
+}
+
+/// postgresConnMaxIdleTime: POSTGRES_CONN_MAX_IDLE_SECONDS, 1..1800, default 300.
+pub fn max_idle_time(env: impl Fn(&str) -> Option<String>) -> Result<Duration, String> {
+    match env("POSTGRES_CONN_MAX_IDLE_SECONDS").filter(|r| !r.is_empty()) {
+        None => Ok(Duration::from_secs(300)),
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(n) if (1..=1800).contains(&n) => Ok(Duration::from_secs(n)),
+            _ => Err("invalid POSTGRES_CONN_MAX_IDLE_SECONDS; expected integer 1..1800".into()),
+        },
+    }
+}
+
+pub async fn pool(options: PgConnectOptions, max_open: u32, idle_timeout: Duration) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
-        .max_connections(16)
+        .max_connections(max_open)
+        .max_lifetime(Duration::from_secs(30 * 60))
+        .idle_timeout(idle_timeout)
         .acquire_timeout(Duration::from_secs(10))
         .connect_with(options)
         .await
+}
+
+/// Go refuses anything but PostgreSQL 18.
+pub async fn check_version(pool: &PgPool) -> Result<(), String> {
+    let raw: String = sqlx::query_scalar("SHOW server_version_num").fetch_one(pool).await.map_err(|_| "expected PostgreSQL 18, got server_version_num 0".to_string())?;
+    let version: i64 = raw.trim().parse().unwrap_or(0);
+    if !(180000..190000).contains(&version) {
+        return Err(format!("expected PostgreSQL 18, got server_version_num {version}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -67,6 +112,17 @@ mod tests {
             let err = connect_options(dsn).unwrap_err();
             assert!(!err.0.contains("u:p"), "error must not leak credentials");
         }
+    }
+
+    #[test]
+    fn pool_limits_follow_go() {
+        let none = |_: &str| None;
+        assert_eq!(pool_limits(none), Ok((8, 8)));
+        assert!(pool_limits(|k: &str| (k == "POSTGRES_MAX_OPEN_CONNS").then(|| "1".to_string())).unwrap_err().contains(">= 2"));
+        assert!(pool_limits(|k: &str| (k == "POSTGRES_MAX_IDLE_CONNS").then(|| "9".to_string())).is_err());
+        assert!(pool_limits(|_: &str| Some("x".to_string())).is_err());
+        assert_eq!(max_idle_time(none), Ok(Duration::from_secs(300)));
+        assert!(max_idle_time(|_: &str| Some("1801".to_string())).is_err());
     }
 
     #[test]
