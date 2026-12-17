@@ -68,8 +68,8 @@
 .ui-shell-v2 .fv-content { padding:20px 24px; }
 .ui-shell-v2 .fv-tab { border-radius:5px;padding:5px 10px;border:0; }
 .ui-shell-v2 .fv-tab.active { background:var(--bg-4); }
-.ui-shell-v2 .fv-tab-add { color:#fff;background:var(--primary); }
-.ui-shell-v2 .fv-tab-add:hover,.ui-shell-v2 .fv-tab-add.active { color:#fff;background:var(--primary-h); }
+.ui-shell-v2 .fv-tab-add { color:var(--on-primary);background:var(--primary); }
+.ui-shell-v2 .fv-tab-add:hover,.ui-shell-v2 .fv-tab-add.active { color:var(--on-primary);background:var(--primary-h); }
 .ui-shell-v2 .fi-item { min-height:62px;border:0;border-top:1px solid var(--b1);border-radius:0;background:transparent; }
 .ui-shell-v2 .fi-item:hover { border-radius:6px;background:var(--bg-h); }
 .ui-shell-v2 .frf-container { max-width:760px;padding:12px 0; }

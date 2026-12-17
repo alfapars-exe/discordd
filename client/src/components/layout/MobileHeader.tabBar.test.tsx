@@ -35,3 +35,19 @@ describe("MobileHeader with the bottom tab bar", () => {
     expect(screen.getByRole("button", { name: "openMembers" })).toBeInTheDocument();
   });
 });
+
+describe("MobileHeader title", () => {
+  it("fills in the channel name once the channel list arrives after an empty route label", async () => {
+    vi.resetModules();
+    const { useUIStore } = await import("../../stores/uiStore");
+    const { useChannelStore } = await import("../../stores/channelStore");
+    const { act } = await import("@testing-library/react");
+    useUIStore.setState({ destination: { type: "text", channelId: "c1", label: "", serverInfo: { serverId: "s1", serverName: "S", serverIconUrl: null } } } as never);
+    useChannelStore.setState({ categoriesByServer: {} } as never);
+    const { default: MobileHeader } = await import("./MobileHeader");
+    render(<MobileHeader />);
+    expect(screen.queryByText("general")).toBeNull();
+    act(() => useChannelStore.setState({ categoriesByServer: { s1: [{ category: { id: "k", name: "K", position: 0 }, channels: [{ id: "c1", name: "general" }] }] } } as never));
+    expect(screen.getByText("general")).toBeInTheDocument();
+  });
+});

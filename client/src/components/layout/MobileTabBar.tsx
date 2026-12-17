@@ -1,7 +1,8 @@
 /**
  * MobileTabBar — bottom navigation for phones in the redesigned shell.
  *
- * A now-playing strip sits above the bar while music plays in your call.
+ * Above the bar: a voice card while you are in a call elsewhere, and a now-playing
+ * strip while music plays in that call.
  *
  * Four tabs, each wired to an action that already exists elsewhere:
  *   Servers       → the left drawer (server rail + channel list)
@@ -26,6 +27,12 @@ import { ensureNamespaces } from "../../i18n";
 
 // The now-playing strip loads with its translations only once the bar does.
 const NowPlayingMini = lazy(async () => { await ensureNamespaces(["music"]); return import("../voice/NowPlayingMini"); });
+const MobileVoiceCard = lazy(async () => { await ensureNamespaces(["voice"]); return import("./MobileVoiceCard"); });
+
+export type MobileTabBarProps = {
+  /** Voice handlers from the layout, shared with the user panel. Without them the voice card is not shown. */
+  voice?: { onToggleMute: () => void; onDisconnect: () => void };
+};
 
 /** Visible height of the bar, not counting the bottom safe area. */
 export const MOBILE_TABBAR_HEIGHT = 72;
@@ -55,7 +62,7 @@ function useKeyboardOpen(): boolean {
   return open;
 }
 
-export default function MobileTabBar() {
+export default function MobileTabBar({ voice }: MobileTabBarProps = {}) {
   const { t } = useTranslation("common");
   const destinationType = useUIStore((s) => s.destination.type);
   const inServer = useUIStore((s) => !!s.destination.serverInfo);
@@ -107,6 +114,7 @@ export default function MobileTabBar() {
   ];
 
   return (<>
+    {voice && <Suspense fallback={null}><MobileVoiceCard onToggleMute={voice.onToggleMute} onDisconnect={voice.onDisconnect} /></Suspense>}
     <Suspense fallback={null}><NowPlayingMini variant="strip" /></Suspense>
     <nav className="mobile-tabbar" aria-label={t("navigation")}>
       {tabs.map(({ key, label, badge }) => (

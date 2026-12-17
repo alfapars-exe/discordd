@@ -519,3 +519,18 @@
 /* Phone strip: the same now-playing row, docked above the tab bar. */
 .ui-redesign .now-playing-mini--strip { flex:none;padding:8px 8px 8px 12px;background:var(--bg-2);border-top:1px solid var(--b1);border-bottom:0; }
 .ui-redesign .now-playing-mini--strip .now-playing-mini-toggle { width:44px;height:44px; }
+/* These buttons point at --accent, --color-accent and --brand-primary, which no theme defines, so their
+   background was transparent and their white text vanished on light themes. The redesign gives them the accent. */
+.ui-redesign .dm-request-accept,.ui-redesign .sb-upload-btn,.ui-redesign .sb-submit-btn,.ui-redesign .metrics-period-btn.active,.ui-redesign .new-conversation-mode button.active { background:var(--primary);border-color:var(--primary);color:var(--on-primary); }
+.ui-redesign .mention-nav-fab { background:var(--primary);color:var(--on-primary); }
+.ui-redesign .mention-nav-fab:hover { background:var(--primary-h); }
+/* Phone voice card above the tab bar (draft: "Ses bağlı" + room, mic, leave). */
+.ui-redesign .mobile-voice-card { flex:none;display:flex;align-items:center;gap:10px;margin:8px 12px;padding:8px 8px 8px 12px;border-radius:14px;background:var(--bg-3);border:1px solid var(--b2); }
+.ui-redesign .mobile-voice-card-icon { flex:none;color:var(--green); }
+.ui-redesign .mobile-voice-card-info { flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:1px;padding:0;border:0;background:none;color:inherit;text-align:left;cursor:pointer; }
+.ui-redesign .mobile-voice-card-status { font:600 13px var(--f-ui);color:var(--green); }
+.ui-redesign .mobile-voice-card-room { max-width:100%;font:500 12px var(--f-ui);color:var(--t2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+.ui-redesign .mobile-voice-card-btn { flex:none;width:44px;height:44px;display:grid;place-items:center;border:0;border-radius:12px;background:var(--bg-4);color:var(--t0);cursor:pointer; }
+.ui-redesign .mobile-voice-card-btn[aria-pressed="true"] { color:var(--red); }
+.ui-redesign .mobile-voice-card-leave { background:var(--red-s);color:var(--red); }
+.ui-redesign .mobile-voice-card-info:focus-visible,.ui-redesign .mobile-voice-card-btn:focus-visible { outline:2px solid var(--primary);outline-offset:2px; }

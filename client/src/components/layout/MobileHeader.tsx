@@ -8,6 +8,7 @@
 import { useTranslation } from "react-i18next";
 import { useUIStore } from "../../stores/uiStore";
 import { useMobileStore } from "../../stores/mobileStore";
+import { useChannelStore } from "../../stores/channelStore";
 import HeaderInboxButtons from "../inbox/HeaderInboxButtons";
 import { UI_SHELL_V2 } from "../../utils/uiShell";
 import { SHELL_REDESIGN } from "../../utils/uiRedesign";
@@ -32,6 +33,13 @@ function MobileHeader() {
 
   const panel = activePanelId ? panels[activePanelId] : null;
   const activeTab = UI_SHELL_V2 ? destination : panel?.tabs.find((tab) => tab.id === panel.activeTabId);
+  // A channel opened from its address before the channel list arrived carries an empty label;
+  // read the live name so the title fills in (and follows renames).
+  const serverId = activeTab?.serverInfo?.serverId;
+  const channelId = activeTab?.channelId;
+  const liveName = useChannelStore((s) => serverId
+    ? s.categoriesByServer[serverId]?.flatMap((group) => group.channels).find((channel) => channel.id === channelId)?.name
+    : undefined);
 
   function getTabIcon(): string {
     if (!activeTab) return "#";
@@ -68,7 +76,7 @@ function MobileHeader() {
 
       <div className="mobile-header-title">
         <span className="mobile-header-hash">{getTabIcon()}</span>
-        <span>{activeTab?.label ?? t("channels")}</span>
+        <span>{liveName || (activeTab?.label ?? t("channels"))}</span>
       </div>
 
       {/* Inbox + notifications — full-width sheet under the header */}

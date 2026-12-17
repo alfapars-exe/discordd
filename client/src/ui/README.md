@@ -8,12 +8,13 @@ Graphite is offered only when the build sets `VITE_UI_REDESIGN=true`. `isOffered
 
 ## Before Graphite can be offered to everyone
 
-Graphite's mint accent needs dark text on it (`--on-primary: #08110e`). 29 single-line CSS rules were moved to `var(--on-primary)`. Counted on 2026-12-16, the code still holds:
+Graphite's mint accent needs dark text on it (`--on-primary: #08110e`). Every theme except Graphite sets `--on-primary` to white, so using it changes nothing elsewhere.
 
-- 56 CSS declarations of `color: #fff` / `white`. Some of these sit on a `--primary` fill but were not matched: multi-line rules, `color` written before `background`, `--primary-h`, or gradients.
-- 10 inline `color: "#fff"` styles in TSX.
+Reviewed on 2026-12-17. Text on an accent fill now uses `var(--on-primary)`: role avatars (`.av-admin`, `.av-default`), the voice participant avatar, the permission tick, the switch's check mark, the banner upload box, the V2 "+" tab, the avatar upload placeholder and the diagnostics button. The other white-text declarations sit on dark overlays, red/green/status fills or user-chosen colours, where white is right.
 
-Review each one and switch the ones drawn on the accent to `var(--on-primary)`. Graphite must not appear in the default theme list until that is done.
+Six buttons (`.dm-request-accept`, `.sb-upload-btn`, `.sb-submit-btn`, `.metrics-period-btn.active`, `.mention-nav-fab`, `.new-conversation-mode button.active`) point at `--accent`, `--color-accent` or `--brand-primary`, which no theme defines. Their background is transparent, so their white text disappears on light themes. The redesign gives them the accent; the classic stylesheet still has the bug.
+
+Still open before Graphite is offered by default: the error boundaries use a fixed blurple fallback (`--color-primary`, also undefined) and the update banner a fixed gradient; both keep white text. Check Graphite on screen before enabling it.
 
 ## Dialog migration notes
 

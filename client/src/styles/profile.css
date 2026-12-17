@@ -108,7 +108,7 @@
   overflow: hidden;
   cursor: pointer;
   background: linear-gradient(135deg, var(--primary), var(--secondary));
-  color: #fff;
+  color: var(--on-primary);
   font-size: 13px;
 }
 

@@ -1319,9 +1319,9 @@ button.ch-tree-vu-stream.watching { box-shadow:0 0 0 1.5px #fff; }
    ═══════════════════════════════════════ */
 .avatar { border-radius:6px;display:flex;align-items:center;justify-content:center;font-weight:600;color:#fff;flex-shrink:0; }
 .avatar-round { border-radius:999px; }
-.av-admin { background:linear-gradient(135deg,var(--primary),var(--primary-h)); }
+.av-admin { background:linear-gradient(135deg,var(--primary),var(--primary-h));color:var(--on-primary); }
 .av-mod { background:linear-gradient(135deg,#6fb07a,#4d8a5a); }
-.av-default { background:linear-gradient(135deg,var(--primary),var(--secondary)); }
+.av-default { background:linear-gradient(135deg,var(--primary),var(--secondary));color:var(--on-primary); }
 .av-u1 { background:linear-gradient(135deg,#8a7ab8,#6a5a98); }
 .av-u2 { background:linear-gradient(135deg,#b87a6a,#986050); }
 .av-u3 { background:linear-gradient(135deg,#5ea5a8,#468588); }
@@ -1554,7 +1554,7 @@ button.ch-tree-vu-stream.watching { box-shadow:0 0 0 1.5px #fff; }
 .vs-switch input:checked + .vs-switch-slider { background:var(--primary);border-color:var(--primary); }
 .vs-switch input:checked + .vs-switch-slider::before { transform:translateX(20px) translateY(-50%);background:#fff; }
 body.switch-indicators .vs-switch-slider::after { content:'×';position:absolute;right:6px;top:50%;transform:translateY(-53%);font-weight:800;font-size:13px;color:var(--t1); }
-body.switch-indicators .vs-switch input:checked + .vs-switch-slider::after { content:'✓';left:6px;right:auto;color:#fff; }
+body.switch-indicators .vs-switch input:checked + .vs-switch-slider::after { content:'✓';left:6px;right:auto;color:var(--on-primary); }
 
 body.high-contrast {
   --t0:#fff;
@@ -1899,7 +1899,7 @@ body.high-contrast :where(button,a,input,select,[tabindex]):focus-visible { outl
 .permission-toggle { display:flex;align-items:flex-start;gap:12px;padding:8px 0; }
 .permission-toggle-checkbox { width:20px;height:20px;border-radius:4px;border:2px solid var(--b2);background:transparent;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:all .1s; }
 .permission-toggle-checkbox.checked { background:var(--primary);border-color:var(--primary); }
-.permission-toggle-check { width:12px;height:12px;color:#fff; }
+.permission-toggle-check { width:12px;height:12px;color:var(--on-primary); }
 .permission-toggle-label { font-size:13px;font-weight:500;color:var(--t0); }
 .permission-toggle-desc { font-size:13px;color:var(--t2);margin-top:2px; }
 .permission-toggle-warn { font-size:13px;color:var(--red);margin-top:2px; }
@@ -2520,7 +2520,7 @@ body.high-contrast :where(button,a,input,select,[tabindex]):focus-visible { outl
 /* No box-shadow transition: we want the green speaking ring to light up
    the same instant useSpeakingDetection flips activeSpeakers — a 150ms
    ease-in adds perceptible lag to the otherwise tight feedback loop. */
-.voice-participant-avatar { width:128px;height:128px;border-radius:999px;background:linear-gradient(135deg,var(--primary),var(--secondary));display:flex;align-items:center;justify-content:center;font-size:40px;font-weight:700;color:#fff;position:relative; }
+.voice-participant-avatar { width:128px;height:128px;border-radius:999px;background:linear-gradient(135deg,var(--primary),var(--secondary));display:flex;align-items:center;justify-content:center;font-size:40px;font-weight:700;color:var(--on-primary);position:relative; }
 .voice-participant-avatar.speaking { box-shadow:0 0 0 3px var(--bg-2),0 0 0 6px var(--green); }
 .voice-participant-name { font-size:22px;font-weight:500;color:var(--t0);max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
 .voice-participant-overlay { position:absolute;bottom:-2px;right:-2px;width:22px;height:22px;border-radius:999px;background:var(--bg-3);display:flex;align-items:center;justify-content:center; }

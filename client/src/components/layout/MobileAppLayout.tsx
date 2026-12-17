@@ -108,7 +108,7 @@ function MobileAppLayout({ sidebarProps, sendTyping, sendDMTyping }: MobileAppLa
           {UI_SHELL_V2 ? <DestinationView sendTyping={sendTyping} sendDMTyping={sendDMTyping} onJoinVoice={sidebarProps.onJoinVoice} onDisconnect={sidebarProps.onDisconnect} voiceControls={{ onToggleMute: sidebarProps.onToggleMute, onToggleDeafen: sidebarProps.onToggleDeafen, onToggleScreenShare: sidebarProps.onToggleScreenShare, onDisconnect: sidebarProps.onDisconnect }} /> : <SplitPaneContainer node={layout} sendTyping={sendTyping} sendDMTyping={sendDMTyping} />}
         </main>
       </div>
-      {MobileTabBar && <Suspense fallback={null}><MobileTabBar /></Suspense>}
+      {MobileTabBar && <Suspense fallback={null}><MobileTabBar voice={{ onToggleMute: sidebarProps.onToggleMute, onDisconnect: sidebarProps.onDisconnect }} /></Suspense>}
     </div>
   );
 }
