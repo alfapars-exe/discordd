@@ -8356,6 +8356,1312 @@
         "implementation/verification/p11-windows-rc-packaging-4b0e196d-2026-10-26.json",
         "implementation/verification/p11-windows-rc-packaging-e7b1e56c-2026-10-26.json"
       ]
+    },
+    {
+      "id": "p1.mobile-layout",
+      "title": "Phone layout orchestration",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "None (derived from viewport media query)",
+      "authorization": "Signed-in user",
+      "acceptance": [
+        "Below the mobile breakpoint the app renders MobileAppLayout instead of the desktop shell: one panel at a time, no split panes, with the same hooks and routes as desktop."
+      ],
+      "code": [
+        "client/src/components/layout/MobileAppLayout.tsx",
+        "client/src/components/layout/AppLayout.tsx",
+        "client/src/hooks/useMediaQuery.ts",
+        "client/src/components/layout/SplitPaneContainer.tsx"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.mobile-drawers",
+      "title": "Phone sidebar and member drawers",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "In-memory mobile UI state",
+      "authorization": "Signed-in user; drawer contents keep normal server/channel permission filtering",
+      "acceptance": [
+        "Left-edge swipe or hamburger opens the server rail and channel list drawer; right-edge swipe or members toggle opens the member list drawer.",
+        "Only one drawer is open at a time; backdrop tap or a swipe in the closing direction closes it, and body scroll is locked while open.",
+        "Vertical scrolling does not trigger a drawer swipe."
+      ],
+      "code": [
+        "client/src/components/layout/MobileDrawer.tsx",
+        "client/src/stores/mobileStore.ts",
+        "client/src/hooks/useSwipeGesture.ts",
+        "client/src/components/layout/MobileAppLayout.tsx"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.mobile-header",
+      "title": "Phone top bar",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "None",
+      "authorization": "Signed-in user",
+      "acceptance": [
+        "The 48px phone header shows the active channel or tab name with a drawer (hamburger) control and a members toggle; it is hidden above the 768px breakpoint."
+      ],
+      "code": [
+        "client/src/components/layout/MobileHeader.tsx"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.mobile-tab-bar",
+      "title": "Phone bottom tab bar",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "None (active tab derived from navigation state)",
+      "authorization": "Signed-in user",
+      "acceptance": [
+        "Servers, Messages, Notifications and Profile tabs open the left drawer, the full-page inbox, the notifications view and Settings on the Profile page respectively.",
+        "The active tab follows navigation state, and the bar hides while the on-screen keyboard is open so it never sits between composer and keyboard.",
+        "The bar is part of the redesigned shell only; the default bundle keeps the header-based layout."
+      ],
+      "code": [
+        "client/src/components/layout/MobileTabBar.tsx",
+        "client/src/components/layout/MobileAppLayout.tsx"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.mobile-keyboard-offset",
+      "title": "Composer stays above the on-screen keyboard",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "None",
+      "authorization": "Signed-in user",
+      "acceptance": [
+        "When the software keyboard opens on a phone the message composer stays visible above it (visual-viewport offset on Web; native WebView resize and keyboard inset animation in the Capacitor shell); desktop is unaffected."
+      ],
+      "code": [
+        "client/src/hooks/useMobileKeyboardOffset.ts",
+        "client/capacitor.config.ts",
+        "client/android/app/src/main/java/net/mqvi/app/MainActivity.java"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.mobile-safe-area",
+      "title": "Safe-area insets and status bar",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "None",
+      "authorization": "Not applicable",
+      "acceptance": [
+        "Capacitor Android/iOS shell only: content is not hidden under notches, status bar or gesture bar (Android injects --safe-area-inset-* CSS variables from WindowInsets; iOS uses env(safe-area-inset-*)), and the status bar uses the dark style."
+      ],
+      "code": [
+        "client/src/utils/nativePlugins.ts",
+        "client/android/app/src/main/java/net/mqvi/app/MainActivity.java",
+        "client/ios/App/App/MqviViewController.swift",
+        "client/src/main.tsx"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.mobile-app-resume",
+      "title": "Resume from background",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "Session tokens",
+      "authorization": "Signed-in user",
+      "acceptance": [
+        "Capacitor Android/iOS shell only: when the app returns to the foreground the access token is refreshed and the realtime connection reconnects if needed, without requiring a reload or a new sign-in."
+      ],
+      "code": [
+        "client/src/utils/nativePlugins.ts",
+        "client/src/hooks/useWebSocket.ts",
+        "client/src/main.tsx"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.mobile-back-button",
+      "title": "Android hardware back button",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "None",
+      "authorization": "Not applicable",
+      "acceptance": [
+        "Capacitor Android/iOS shell only: on Android the hardware back button goes back in in-app history and minimizes the app (instead of closing it) when there is no history left."
+      ],
+      "code": [
+        "client/src/utils/nativePlugins.ts"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-platform-access",
+      "title": "Platform admin settings access",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server user record (is_platform_admin)",
+      "authorization": "Platform admin only; every /api/admin route is wrapped in authAdmin",
+      "acceptance": [
+        "Platform settings (LiveKit instances, quota, servers, users, reports, logs, email campaigns, feedback, and desktop-only connections) appear only for platform admins, and a non-admin calling any admin endpoint directly is rejected."
+      ],
+      "code": [
+        "client/src/components/settings/settingsNavigation.ts",
+        "client/src/components/settings/SettingsModal.tsx",
+        "client/src/components/settings/PlatformSettings.tsx",
+        "server/init_routes.go",
+        "server/init_routes_global.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-livekit-instances",
+      "title": "Manage LiveKit media instances",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server LiveKit instance records",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "Admin lists LiveKit instances with capacity, then creates, edits and deletes instances (URL and API credentials); API credentials are never returned to the client, and deleting an instance that still hosts servers requires choosing a migration target (not the same instance)."
+      ],
+      "code": [
+        "client/src/components/settings/PlatformSettings.tsx",
+        "client/src/components/settings/InstanceForm.tsx",
+        "client/src/api/admin.ts",
+        "server/handlers/admin.go",
+        "server/services/livekit_admin_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-livekit-metrics",
+      "title": "LiveKit instance metrics",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server metrics history",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "For a selected instance the admin sees live rooms, participants, tracks, bandwidth, CPU and memory, plus history summaries and time-series charts; refresh works, and unavailable metrics show a clear unavailable/no-data state instead of zeros."
+      ],
+      "code": [
+        "client/src/components/settings/MetricsPanel.tsx",
+        "client/src/api/admin.ts",
+        "server/handlers/admin.go",
+        "server/services/metrics_collector.go",
+        "server/services/metrics_history_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-livekit-quota",
+      "title": "LiveKit quota management",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server LiveKit instance quota settings",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "Each cloud instance shows this month's usage, remaining minutes and days to reset, with an auto-switch toggle and threshold that persist; self-hosted instances show as unlimited without quota controls."
+      ],
+      "code": [
+        "client/src/components/settings/LiveKitQuotaPanel.tsx",
+        "client/src/api/admin.ts",
+        "server/handlers/admin.go",
+        "server/services/livekit_admin_service.go",
+        "server/services/voice_token.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-servers",
+      "title": "Platform server directory",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server records",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "Admin searches and sorts all servers (managed vs self-hosted, last activity), moves a server to another LiveKit instance, messages its owner, and deletes a server after a confirmation with a recorded reason."
+      ],
+      "code": [
+        "client/src/components/settings/AdminServerList.tsx",
+        "client/src/components/settings/AdminTable.tsx",
+        "client/src/components/settings/PlatformActionDialog.tsx",
+        "client/src/api/admin.ts",
+        "server/handlers/admin.go",
+        "server/services/admin_server_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-users",
+      "title": "Platform user directory and admin grants",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server user records",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "Admin searches and sorts all users (last seen, banned and admin badges), sends a DM, and grants or revokes platform admin after a confirmation; the change takes effect on the target's admin access."
+      ],
+      "code": [
+        "client/src/components/settings/AdminUserList.tsx",
+        "client/src/components/settings/AdminTable.tsx",
+        "client/src/api/admin.ts",
+        "server/handlers/admin.go",
+        "server/services/admin_user_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-logs",
+      "title": "Platform application log viewer",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server app_logs table",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "Admin filters stored voice/video/WS/auth logs by category, level and text with pagination, sees log pipeline health, and clears all logs after a confirmation."
+      ],
+      "code": [
+        "client/src/components/settings/AdminLogsPanel.tsx",
+        "client/src/api/admin.ts",
+        "server/handlers/admin.go",
+        "server/services/app_log_service.go",
+        "server/handlers/client_log.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-delivery-health",
+      "title": "Channel delivery health endpoint",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "remaining_implementation": [
+        "API-only: no client screen calls this endpoint."
+      ],
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "None (live delivery queue state)",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "GET /api/admin/channel-delivery/health returns the live state of the channel message delivery pipeline to platform admins only."
+      ],
+      "code": [
+        "server/handlers/message.go",
+        "server/services/channel_delivery.go",
+        "server/init_routes_global.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-feedback",
+      "title": "Feedback ticket triage",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server feedback tickets and replies",
+      "authorization": "Platform admin for triage; ticket owner for own tickets",
+      "acceptance": [
+        "Admin lists user feedback tickets, opens one with its attachments, replies, and changes its status; the reply and status are visible to the ticket owner."
+      ],
+      "code": [
+        "client/src/components/settings/AdminFeedbackList.tsx",
+        "client/src/api/feedback.ts",
+        "server/handlers/feedback.go",
+        "server/services/feedback_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.admin-connections",
+      "title": "Backend server connections",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows"
+      ],
+      "persistence": "Local device storage",
+      "authorization": "Platform admin on the desktop app",
+      "acceptance": [
+        "On desktop, the admin saves, selects and removes backend server connections; switching reloads the app against the chosen server. The tab is absent on Web."
+      ],
+      "code": [
+        "client/src/components/settings/ConnectionsSettings.tsx",
+        "client/src/components/settings/settingsNavigation.ts"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.server-general-admin",
+      "title": "Server general settings",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server record",
+      "authorization": "Admin permission for edits (PATCH /api/servers/{serverId}); owner-only deletion",
+      "acceptance": [
+        "Server admins change name, AFK timeout, invite-required and community classification, and (self-hosted) LiveKit URL/credentials; unsaved-changes and save errors are shown, and other members see the update live.",
+        "The owner deletes the server after confirmation; members lose it from their server list."
+      ],
+      "code": [
+        "client/src/components/settings/ServerGeneralSettings.tsx",
+        "client/src/api/servers.ts",
+        "server/handlers/server.go",
+        "server/services/server_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.server-channel-admin",
+      "title": "Channel, category and permission override management",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server channels, categories and channel permission overrides",
+      "authorization": "Manage channels permission",
+      "acceptance": [
+        "Managers create, rename, reorder and delete channels and categories, and set per-role allow/deny overrides on a channel; members' visibility and actions change live without reload."
+      ],
+      "code": [
+        "client/src/components/settings/ChannelSettings.tsx",
+        "client/src/components/settings/ChannelPermissionEditor.tsx",
+        "client/src/components/channels/CreateChannelModal.tsx",
+        "client/src/api/channels.ts",
+        "client/src/api/channelPermissions.ts",
+        "server/handlers/channel.go",
+        "server/handlers/category.go",
+        "server/handlers/channel_permission.go",
+        "server/services/channel_permission_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.server-roles",
+      "title": "Role management",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server roles",
+      "authorization": "Manage roles permission; cannot edit roles at or above own highest role or the owner role",
+      "acceptance": [
+        "Managers create, rename, recolor, set emoji, mentionable flag and permission bits, reorder by drag, and delete roles; the default and owner roles show their restrictions, and changes apply to members live."
+      ],
+      "code": [
+        "client/src/components/settings/RoleSettings.tsx",
+        "client/src/stores/roleStore.ts",
+        "client/src/api/roles.ts",
+        "server/handlers/role.go",
+        "server/services/role_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.server-member-roles",
+      "title": "Assign roles to members",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server member role assignments",
+      "authorization": "Manage roles permission and role hierarchy",
+      "acceptance": [
+        "From server settings or the member popup, a manager adds and removes roles on a member; the member's permissions and displayed role colors update live."
+      ],
+      "code": [
+        "client/src/components/settings/MembersSettings.tsx",
+        "client/src/components/members/RoleEditorPopup.tsx",
+        "client/src/api/members.ts",
+        "server/handlers/member.go",
+        "server/services/member_roles.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.server-nickname",
+      "title": "Per-server nicknames",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server member nickname",
+      "authorization": "Self, or manage-nicknames permission for others",
+      "acceptance": [
+        "Members set their own per-server nickname and moderators set or clear others'; the nickname shows in that server only."
+      ],
+      "code": [
+        "client/src/components/members/MemberCard.tsx",
+        "client/src/api/members.ts",
+        "server/handlers/member.go",
+        "server/services/member_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.server-expressions-admin",
+      "title": "Custom emoji and sticker management",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server emoji and sticker assets",
+      "authorization": "Manage expressions permission (viewing is open to members)",
+      "acceptance": [
+        "Managers upload, rename and delete server custom emoji and stickers within size/count limits; members see the change live in pickers and messages."
+      ],
+      "code": [
+        "client/src/components/settings/EmojiSettings.tsx",
+        "client/src/components/settings/StickerSettings.tsx",
+        "client/src/api/emojis.ts",
+        "client/src/api/stickers.ts",
+        "server/handlers/emoji.go",
+        "server/handlers/sticker.go",
+        "server/services/emoji_service.go",
+        "server/services/sticker_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.server-invite-admin",
+      "title": "Server invite management",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server invites",
+      "authorization": "Manage invites permission",
+      "acceptance": [
+        "Managers see all server invites with uses and expiry, copy them, create new ones, and delete an invite so it stops working immediately."
+      ],
+      "code": [
+        "client/src/components/settings/InviteSettings.tsx",
+        "client/src/api/invites.ts",
+        "server/handlers/invite.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p1.server-ownership-transfer",
+      "title": "Server ownership transfer",
+      "phase": "P1",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server owner field",
+      "authorization": "Current owner with password, second-factor code and typed confirmation",
+      "acceptance": [
+        "The owner picks a member and confirms with password, 2FA code and typed confirmation text; ownership moves atomically and both users' permissions update."
+      ],
+      "code": [
+        "client/src/components/settings/ServerOwnershipTransfer.tsx",
+        "client/src/api/serverOwnership.ts",
+        "server/handlers/server_ownership.go",
+        "server/services/auth_server_ownership.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p3.server-kick",
+      "title": "Kick member",
+      "phase": "P3",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server membership",
+      "authorization": "Kick members permission and role hierarchy",
+      "acceptance": [
+        "A moderator kicks a member after confirmation from the member list, member card or server settings; the member loses access immediately and may rejoin with an invite."
+      ],
+      "code": [
+        "client/src/components/settings/MembersSettings.tsx",
+        "client/src/components/members/MemberItem.tsx",
+        "client/src/components/members/MemberCard.tsx",
+        "client/src/api/members.ts",
+        "server/handlers/member.go",
+        "server/services/member_moderation.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p3.server-ban",
+      "title": "Ban, temporary ban and unban",
+      "phase": "P3",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server bans",
+      "authorization": "Ban members permission and role hierarchy",
+      "acceptance": [
+        "A moderator bans a member permanently or for a chosen duration with a reason; the banned member is removed and cannot rejoin until unbanned or the ban expires.",
+        "The banned-members list shows reason, who banned and when, and expiry; unban takes effect immediately."
+      ],
+      "code": [
+        "client/src/components/settings/MembersSettings.tsx",
+        "client/src/components/members/ModDurationPicker.tsx",
+        "client/src/components/members/modDurationPresets.ts",
+        "client/src/components/voice/VoiceUserContextMenu.tsx",
+        "client/src/api/members.ts",
+        "server/handlers/member.go",
+        "server/services/member_moderation.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p3.server-timeout",
+      "title": "Member timeout",
+      "phase": "P3",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server member timeout expiry",
+      "authorization": "Timeout members permission and role hierarchy",
+      "acceptance": [
+        "A moderator times out a member for a chosen duration; while active the member is restricted from sending messages and joining or speaking in voice, and the timeout ends on expiry or manual removal; other clients update live."
+      ],
+      "code": [
+        "client/src/components/members/ModDurationPicker.tsx",
+        "client/src/components/members/MemberItem.tsx",
+        "client/src/components/settings/MembersSettings.tsx",
+        "client/src/components/voice/VoiceUserContextMenu.tsx",
+        "client/src/api/members.ts",
+        "server/handlers/member.go",
+        "server/services/member_moderation.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p3.server-audit-log",
+      "title": "Server audit log channel",
+      "phase": "P3",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server audit log entries",
+      "authorization": "View audit log permission, enforced on the endpoint and the live broadcast",
+      "acceptance": [
+        "Users with audit permission see a read-only, chat-style audit feed of moderation and configuration events that loads older entries on scroll and receives new entries live; others see no data even if they open the view directly."
+      ],
+      "code": [
+        "client/src/components/audit/AuditChannel.tsx",
+        "client/src/components/audit/AuditEntry.tsx",
+        "client/src/stores/auditStore.ts",
+        "client/src/api/audit.ts",
+        "client/src/hooks/ws/systemEventHandlers.ts",
+        "server/handlers/audit_log.go",
+        "server/services/audit_log_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p3.voice-moderation",
+      "title": "Voice moderation",
+      "phase": "P3",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Live voice state",
+      "authorization": "Mute/deafen/move/disconnect member permissions and role hierarchy, checked on the server",
+      "acceptance": [
+        "From a participant's voice context menu a moderator server-mutes or server-deafens, moves to another voice channel, or disconnects the user; the target's client applies it immediately and unauthorized requests are rejected server-side."
+      ],
+      "code": [
+        "client/src/components/voice/VoiceUserContextMenu.tsx",
+        "client/src/hooks/ws/voiceEventHandlers.ts",
+        "client/src/stores/voicePendingMoveStore.ts",
+        "server/ws/client_voice.go",
+        "server/services/voice_admin.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p3.platform-ban",
+      "title": "Platform ban, unban and account deletion",
+      "phase": "P3",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server user records",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "A platform admin bans a user platform-wide with a reason (authenticated requests from that account are refused), unbans them, or hard-deletes the account and its files after a confirmation with a reason, from the user directory or a report."
+      ],
+      "code": [
+        "client/src/components/settings/AdminUserList.tsx",
+        "client/src/components/settings/PlatformBanDialog.tsx",
+        "client/src/components/settings/PlatformActionDialog.tsx",
+        "client/src/api/admin.ts",
+        "server/handlers/admin.go",
+        "server/services/admin_user_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p3.admin-reports",
+      "title": "Report moderation queue",
+      "phase": "P3",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server reports and attachments",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "Platform admins search and filter reports by status, change status inline, view attached evidence, and act on the reported user (DM, ban, delete) from the row menu."
+      ],
+      "code": [
+        "client/src/components/settings/AdminReportList.tsx",
+        "client/src/components/settings/AdminReportEvidence.tsx",
+        "client/src/api/admin.ts",
+        "server/handlers/admin.go",
+        "server/handlers/report.go",
+        "server/services/report_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p5.admin-badges",
+      "title": "Platform badge management",
+      "phase": "P5",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server badge definitions and assignments",
+      "authorization": "Platform admin for create/edit/assign; everyone can view assigned badges",
+      "acceptance": [
+        "A platform admin creates, edits and deletes badges (name, built-in or uploaded icon, solid or gradient color, live preview), and assigns or unassigns them to users; assigned badges show on the user's profile and member card."
+      ],
+      "code": [
+        "client/src/components/members/BadgeAssignModal.tsx",
+        "client/src/stores/badgeStore.ts",
+        "client/src/api/badges.ts",
+        "client/src/hooks/useUserBadges.ts",
+        "server/handlers/badge.go",
+        "server/services/badge_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p6.admin-email-campaigns",
+      "title": "Compose and publish email campaigns",
+      "phase": "P6",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server email campaigns and delivery jobs",
+      "authorization": "Platform admin",
+      "acceptance": [
+        "A platform admin drafts a campaign for a category, previews the rendered email, and publishes it; publishing queues delivery only to verified, subscribed recipients for that category."
+      ],
+      "code": [
+        "client/src/components/settings/EmailCampaignPanel.tsx",
+        "client/src/api/emailCampaigns.ts",
+        "server/handlers/email_campaign.go",
+        "server/services/email_campaign_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.mobile-voice-card",
+      "title": "Phone in-call card",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "Live call state",
+      "authorization": "Current voice channel membership",
+      "acceptance": [
+        "While in a server voice channel but viewing something else, a card above the tab bar names the room and offers mute and leave using the same handlers as the user panel; tapping the room name opens it, and the card hides inside the room."
+      ],
+      "code": [
+        "client/src/components/layout/MobileVoiceCard.tsx",
+        "client/src/components/layout/MobileTabBar.tsx"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.mobile-background-call",
+      "title": "Keep call alive in the background",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "Live call state",
+      "authorization": "Current voice channel membership",
+      "acceptance": [
+        "Capacitor Android/iOS shell only: joining voice starts the VoiceCallService plugin (an Android foreground service with a notification, restarted if the system kills it) and leaving stops it; on iOS start/stop are no-ops and background audio relies on the app's active audio session. The call keeps running while the app is backgrounded or the screen is off."
+      ],
+      "code": [
+        "client/src/utils/nativePlugins.ts",
+        "client/src/stores/voiceStore.ts",
+        "client/android/app/src/main/java/net/mqvi/app/VoiceCallPlugin.java",
+        "client/android/app/src/main/java/net/mqvi/app/VoiceCallService.java",
+        "client/ios/App/App/VoiceCallPlugin.swift",
+        "client/ios/App/App/MqviViewController.swift"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.mobile-native-voice",
+      "title": "iOS native voice connection",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "Live call state",
+      "authorization": "Voice token issued for the current channel",
+      "acceptance": [
+        "Capacitor Android/iOS shell only: on iOS voice uses the NativeVoice plugin (connect, disconnect, setMicEnabled, setDeafened, isConnected) instead of the WebView LiveKit room; joining with initial mute/deafen, toggling mic and deafen, server mute and leaving all reach the native session, and the UI shows a connected state."
+      ],
+      "code": [
+        "client/src/utils/nativePlugins.ts",
+        "client/src/stores/voiceStore.ts",
+        "client/src/components/voice/VoiceProvider.tsx",
+        "client/src/components/voice/VoiceConnectionStatus.tsx",
+        "client/ios/App/App/NativeVoicePlugin.swift"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.mobile-native-voice-drop",
+      "title": "iOS native voice drop recovery",
+      "phase": "P9",
+      "status": "missing",
+      "remaining_implementation": [
+        "NativeVoicePlugin.swift emits nativeVoiceDisconnected and nativePlugins.ts exposes onNativeVoiceDisconnected, but no client code subscribes to it, and useVoiceAutoRejoin skips native voice."
+      ],
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "Live call state",
+      "authorization": "Current voice channel membership",
+      "acceptance": [
+        "Capacitor Android/iOS shell only: when the native iOS voice session drops, the UI leaves the connected state, shows the error and offers or performs a rejoin."
+      ],
+      "code": [
+        "client/src/utils/nativePlugins.ts",
+        "client/ios/App/App/NativeVoicePlugin.swift",
+        "client/src/hooks/useVoiceAutoRejoin.ts"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.mobile-audio-interruption",
+      "title": "iOS audio interruption recovery",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "Live call state",
+      "authorization": "Current voice channel membership",
+      "acceptance": [
+        "Capacitor Android/iOS shell only: after an iOS audio interruption (phone call, Siri, another app) ends with the resume hint, call audio resumes, and backgrounding the app does not suspend WebView media playback."
+      ],
+      "code": [
+        "client/ios/App/App/AppDelegate.swift",
+        "client/ios/App/VoiceSession/Sources/VoiceSession/AudioInterruption.swift",
+        "client/ios/App/App/MqviViewController.swift"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.mobile-native-screenshare",
+      "title": "Native mobile screen sharing",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "remaining_implementation": [
+        "Android ScreenSharePlugin.kt never emits screenShareStopped, so a share stopped from the Android system UI is not reported back to the app."
+      ],
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "web"
+      ],
+      "persistence": "Live call state",
+      "authorization": "Current voice channel membership and screen-share permission",
+      "acceptance": [
+        "Capacitor Android/iOS shell only: starting a screen share uses the native ScreenShare plugin (Android MediaProjection consent; iOS ReplayKit broadcast extension) and publishes into the current call; stop and isActive reflect the real state.",
+        "Stopping the share from the OS (iOS broadcast stop) updates the in-app share state through the screenShareStopped event."
+      ],
+      "code": [
+        "client/src/utils/nativePlugins.ts",
+        "client/src/webrtc/nativeScreenShareController.ts",
+        "client/src/hooks/useScreenShareToggle.ts",
+        "client/android/app/src/main/java/net/mqvi/app/ScreenSharePlugin.kt",
+        "client/ios/App/App/ScreenSharePlugin.swift",
+        "client/ios/App/MqviBroadcast/SampleHandler.swift",
+        "client/ios/App/MqviBroadcastSetupUI/BroadcastSetupViewController.swift"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.soundboard-panel",
+      "title": "Open and browse the soundboard",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "None",
+      "authorization": "Current voice channel membership; use-soundboard permission to play",
+      "acceptance": [
+        "The soundboard opens from the user bar button or Ctrl+Shift+B while in voice, anchored above the button, closes on outside click or Escape, and filters sounds by name; play is disabled without the use permission or outside voice."
+      ],
+      "code": [
+        "client/src/components/soundboard/SoundboardPanel.tsx",
+        "client/src/components/layout/UserBar.tsx",
+        "client/src/stores/soundboardStore.ts",
+        "client/src/utils/shortcutRegistry.ts"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.soundboard-upload",
+      "title": "Upload and trim soundboard sounds",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server soundboard sounds and stored audio files",
+      "authorization": "Manage soundboard permission",
+      "acceptance": [
+        "A manager selects an audio file, trims it on a waveform with draggable handles, names it and picks an emoji, and uploads; sounds over 7 seconds, over the size limit or beyond 50 per server are rejected with a clear error."
+      ],
+      "code": [
+        "client/src/components/soundboard/SoundUploadForm.tsx",
+        "client/src/components/soundboard/WaveformTrimmer.tsx",
+        "client/src/utils/wavEncode.ts",
+        "client/src/api/soundboard.ts",
+        "server/handlers/soundboard.go",
+        "server/services/soundboard_service.go",
+        "server/repository/sqlite_soundboard.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.soundboard-delete",
+      "title": "Delete soundboard sounds",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server soundboard sounds and stored audio files",
+      "authorization": "Manage soundboard permission",
+      "acceptance": [
+        "A manager deletes a sound from the panel; it disappears for all members and its file is no longer served."
+      ],
+      "code": [
+        "client/src/components/soundboard/SoundboardPanel.tsx",
+        "client/src/api/soundboard.ts",
+        "server/handlers/soundboard.go",
+        "server/services/soundboard_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.soundboard-rename",
+      "title": "Rename soundboard sounds",
+      "phase": "P9",
+      "status": "existing",
+      "remaining_implementation": [
+        "Server PATCH route and client API function exist, but no client UI calls updateSound."
+      ],
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server soundboard sounds",
+      "authorization": "Manage soundboard permission",
+      "acceptance": [
+        "A manager changes a sound's name and emoji; all members see the change live."
+      ],
+      "code": [
+        "client/src/api/soundboard.ts",
+        "server/handlers/soundboard.go",
+        "server/services/soundboard_service.go",
+        "server/repository/sqlite_soundboard.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.soundboard-live-sync",
+      "title": "Live soundboard updates",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server soundboard sounds",
+      "authorization": "Server membership",
+      "acceptance": [
+        "Sound create, update and delete events update every member's soundboard without reopening it, and a play event from another member plays for listeners in that voice channel only."
+      ],
+      "code": [
+        "client/src/hooks/ws/systemEventHandlers.ts",
+        "client/src/stores/soundboardStore.ts",
+        "client/src/audio/soundboardPlayback.ts",
+        "server/services/soundboard_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.soundboard-indicator",
+      "title": "Soundboard playing indicator",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Live call state",
+      "authorization": "Current voice channel membership",
+      "acceptance": [
+        "While a participant's soundboard sound plays, their voice tile shows the speaking ring even if their microphone is silent."
+      ],
+      "code": [
+        "client/src/components/voice/VoiceParticipant.tsx",
+        "client/src/stores/soundboardStore.ts"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.entrance-personal",
+      "title": "Personal entrance sounds",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server per-user entrance clips and selection",
+      "authorization": "Owner",
+      "acceptance": [
+        "A user uploads, trims, previews, renames and deletes entrance clips in a personal library, selects one globally or per server, and that clip plays to others when they join voice."
+      ],
+      "code": [
+        "client/src/components/settings/EntranceSoundSettings.tsx",
+        "client/src/stores/entranceStore.ts",
+        "client/src/api/entrance.ts",
+        "server/handlers/entrance.go",
+        "server/services/entrance_service.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.entrance-listener",
+      "title": "Entrance sound listening preferences",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Synced account preferences (entrance_sounds key)",
+      "authorization": "Owner",
+      "acceptance": [
+        "A listener turns other members' entrance sounds on or off and sets their volume; join events play accordingly and are silent while the listener is deafened."
+      ],
+      "code": [
+        "client/src/hooks/useEntranceListenerPrefs.ts",
+        "client/src/components/settings/EntranceSoundSettings.tsx",
+        "client/src/hooks/ws/entranceEventHandlers.ts"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.entrance-server",
+      "title": "Server entrance sound settings",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server entrance settings and per-channel flags",
+      "authorization": "Manage soundboard permission",
+      "acceptance": [
+        "A manager enables entrance sounds for the server and per voice channel and sets the maximum duration; disabled channels play no entrance sounds."
+      ],
+      "code": [
+        "client/src/components/settings/EntranceServerSettings.tsx",
+        "client/src/api/entrance.ts",
+        "server/handlers/entrance.go",
+        "server/services/entrance_service.go",
+        "server/init_routes_entrance.go"
+      ],
+      "evidence": []
+    },
+    {
+      "id": "p9.entrance-mutes",
+      "title": "Moderator entrance-sound mutes",
+      "phase": "P9",
+      "status": "implemented_unverified",
+      "sources": [
+        "user-plan"
+      ],
+      "platforms": [
+        "windows",
+        "web"
+      ],
+      "persistence": "Server entrance mutes",
+      "authorization": "Mute members permission",
+      "acceptance": [
+        "A moderator mutes or unmutes a member's entrance sound from the voice context menu or the server entrance settings list; a muted member's entrance sound plays for nobody in that server."
+      ],
+      "code": [
+        "client/src/components/settings/EntranceServerSettings.tsx",
+        "client/src/components/voice/VoiceUserContextMenu.tsx",
+        "server/handlers/entrance.go",
+        "server/services/entrance_service.go"
+      ],
+      "evidence": []
     }
   ]
 }
