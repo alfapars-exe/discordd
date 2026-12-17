@@ -16,6 +16,7 @@ mod bcrypt;
 mod blowfish_tables;
 mod db;
 mod duration;
+mod gocrypto;
 mod goresp;
 mod handlers;
 mod jwt;

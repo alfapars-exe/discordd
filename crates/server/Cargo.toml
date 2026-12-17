@@ -23,6 +23,9 @@ uuid = { version = "1.29", features = ["v4"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 subtle = "2"
 getrandom = "0.4"
+aes-gcm = "0.11"
+hkdf = "0.13"
+sha1 = "0.11"
 
 [dev-dependencies]
 hex = "0.4"

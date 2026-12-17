@@ -145,7 +145,7 @@ fn raw_hash(password: &[u8], cost: u32, encoded_salt: &[u8]) -> Result<String, B
         }
     }
     let mut data = *MAGIC;
-    for block in data.chunks_exact_mut(8) {
+    for block in data.as_chunks_mut::<8>().0 {
         let mut l = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
         let mut r = u32::from_be_bytes([block[4], block[5], block[6], block[7]]);
         for _ in 0..64 {
