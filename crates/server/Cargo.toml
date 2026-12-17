@@ -1,0 +1,21 @@
+[package]
+name = "hichat-server"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "HiChat server, Rust port (Phase 2). Not yet a replacement for server/ (Go)."
+
+[[bin]]
+name = "hichat-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
