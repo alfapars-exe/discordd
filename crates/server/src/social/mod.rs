@@ -368,7 +368,7 @@ impl Social {
             return;
         }
         if !matches!(
-            repo::accept_pending_unblocked(&self.pool, &channel).await,
+            repo::accept_pending_unblocked(conn, &channel).await,
             Ok(true)
         ) {
             return;
@@ -401,7 +401,7 @@ impl Social {
         if f.status != "pending" {
             return Err(err(Sentinel::BadRequest, "request is not pending"));
         }
-        if !repo::delete(&self.pool, request_id).await? {
+        if !repo::delete(&mut conn, request_id).await? {
             return Err(err(Sentinel::NotFound, format!("friendship {request_id}")));
         }
         let other = if f.user_id == user_id {
@@ -430,7 +430,7 @@ impl Social {
         if f.status != "accepted" {
             return Err(err(Sentinel::BadRequest, "not friends with this user"));
         }
-        if !repo::delete_by_pair(&self.pool, user_id, target).await? {
+        if !repo::delete_by_pair(&mut conn, user_id, target).await? {
             return Err(between());
         }
         self.hub.relationship_changed(user_id, target);
@@ -448,9 +448,8 @@ impl Social {
         if !matches!(user_by_id(&mut conn, target).await, Ok(Some(_))) {
             return Err(err(Sentinel::NotFound, "user not found"));
         }
-        drop(conn);
         let now = (now_nanos() / 1000) as i64;
-        match repo::create_block(&self.pool, &repo::new_uuid(), blocker, target, now).await? {
+        match repo::create_block(&mut conn, &repo::new_uuid(), blocker, target, now).await? {
             BlockOutcome::AlreadyBlocked => {
                 Err(err(Sentinel::AlreadyExists, "user already blocked"))
             }
@@ -483,7 +482,7 @@ impl Social {
                 "you can only unblock users you blocked",
             ));
         }
-        if !repo::delete(&self.pool, &f.id).await? {
+        if !repo::delete(&mut conn, &f.id).await? {
             return Err(err(Sentinel::NotFound, format!("friendship {}", f.id)));
         }
         self.hub.to_user(blocker, "user_unblock", String::new);

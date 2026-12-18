@@ -8,7 +8,7 @@ use crate::goresp::{Obj, json_string};
 use crate::gotime::rfc3339_nano;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 
 /// A microsecond epoch value bound as a timestamptz, exactly.
 macro_rules! at_micros {
@@ -225,8 +225,8 @@ pub async fn update_status(
 }
 
 /// Delete: false is pkg.ErrNotFound.
-pub async fn delete(pool: &PgPool, id: &str) -> DbResult<bool> {
-    let mut tx = pool.begin().await?;
+pub async fn delete(db: &mut PgConnection, id: &str) -> DbResult<bool> {
+    let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM friendship_anniversary_deliveries WHERE friendship_id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -241,8 +241,8 @@ pub async fn delete(pool: &PgPool, id: &str) -> DbResult<bool> {
 }
 
 /// DeleteByPair: false is pkg.ErrNotFound.
-pub async fn delete_by_pair(pool: &PgPool, a: &str, b: &str) -> DbResult<bool> {
-    let mut tx = pool.begin().await?;
+pub async fn delete_by_pair(db: &mut PgConnection, a: &str, b: &str) -> DbResult<bool> {
+    let mut tx = db.begin().await?;
     sqlx::query(
         "DELETE FROM friendship_anniversary_deliveries WHERE friendship_id IN (\
          SELECT id FROM friendships WHERE (user_id=$1 AND friend_id=$2) OR (user_id=$3 AND friend_id=$4))",
@@ -287,13 +287,13 @@ pub enum BlockOutcome {
 
 /// CreateBlockAtomic.
 pub async fn create_block(
-    pool: &PgPool,
+    db: &mut PgConnection,
     id: &str,
     blocker: &str,
     target: &str,
     now_micros: i64,
 ) -> DbResult<BlockOutcome> {
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(dm_pair_lock_key(blocker, target))
         .execute(&mut *tx)
@@ -499,8 +499,8 @@ pub async fn is_blocked(db: &mut PgConnection, a: &str, b: &str) -> DbResult<boo
 }
 
 /// AcceptPendingUnblocked.
-pub async fn accept_pending_unblocked(pool: &PgPool, channel: &str) -> DbResult<bool> {
-    let mut tx = pool.begin().await?;
+pub async fn accept_pending_unblocked(db: &mut PgConnection, channel: &str) -> DbResult<bool> {
+    let mut tx = db.begin().await?;
     sqlx::query("UPDATE dm_channels SET status = status WHERE id = $1")
         .bind(channel)
         .execute(&mut *tx)

@@ -90,7 +90,7 @@ try {
   const del = (u, path) => call("DELETE", path, undefined, A(u));
   const post = (u, path) => call("POST", path, undefined, A(u));
   const reqId = (from, to) => q(`SELECT id FROM friendships WHERE user_id='${users[from].id}' AND friend_id='${users[to].id}'`);
-  const rows = () => anon(q(`SELECT u1.username, u2.username, f.status, f.accepted_at IS NOT NULL, f.anniversary_day IS NOT NULL, f.updated_at >= f.created_at FROM friendships f JOIN users u1 ON u1.id=f.user_id JOIN users u2 ON u2.id=f.friend_id ORDER BY 1,2`));
+  const rows = () => anon(q(`SELECT u1.username, u2.username, f.status, f.accepted_at IS NOT NULL, f.anniversary_day IS NOT NULL, f.anniversary_day = to_char(f.accepted_at AT TIME ZONE 'UTC', 'MM-DD'), f.updated_at >= f.created_at FROM friendships f JOIN users u1 ON u1.id=f.user_id JOIN users u2 ON u2.id=f.friend_id ORDER BY 1,2`));
   const notes = () => anon(q(`SELECT u.username, n.kind, a.username, n.read_at IS NOT NULL, n.payload LIKE '{"friendship_id":"%"}' FROM notifications n JOIN users u ON u.id=n.user_id LEFT JOIN users a ON a.id=n.actor_id ORDER BY n.created_at, 1, 3`));
 
   out.emptyFriends = sum(await get("alice", "/api/friends"));
@@ -202,5 +202,9 @@ try {
   out.limitBadBody = sum(await send("limit", "{"));
   out.rows3 = rows();
   out.notes4 = notes();
+  // Every table's row count, so a write to a table the checks above do not
+  // look at still shows up. app_logs is left out: Go also stores each 5xx
+  // "server error" log line there, which Rust does not yet (PARITY.md).
+  out.tables = q(`SELECT string_agg(t.tablename || '=' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', t.schemaname, t.tablename), false, true, '')))[1]::text, ',' ORDER BY t.tablename) FROM pg_tables t WHERE t.schemaname='public' AND t.tablename <> 'app_logs'`);
   console.log(JSON.stringify(out, null, 1));
 } finally { cleanup(); }
