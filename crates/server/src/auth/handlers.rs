@@ -31,7 +31,7 @@ fn header_text(headers: &HeaderMap, name: &str) -> String {
 /// Reads at most `limit` bytes, as a MaxBytesReader would hand them to the
 /// JSON decoder; anything past the limit is cut off (so an unfinished value
 /// fails to decode, like Go's read error).
-async fn read_body(ctx: &mut Ctx, limit: usize) -> Vec<u8> {
+pub(crate) async fn read_body(ctx: &mut Ctx, limit: usize) -> Vec<u8> {
     let body = std::mem::replace(ctx.request.body_mut(), Body::empty());
     let mut stream = body.into_data_stream();
     let mut out = Vec::new();
@@ -45,7 +45,7 @@ async fn read_body(ctx: &mut Ctx, limit: usize) -> Vec<u8> {
     out
 }
 
-fn body_limit(ctx: &Ctx) -> usize {
+pub(crate) fn body_limit(ctx: &Ctx) -> usize {
     let multipart = header_first(ctx.request.headers(), "content-type")
         .is_some_and(|v| v.starts_with(b"multipart/"));
     if multipart {
@@ -73,7 +73,7 @@ pub fn client_ip(app: &App, ctx: &Ctx) -> String {
     )
 }
 
-fn with_retry_after(mut res: Response<Body>, seconds: u64) -> Response<Body> {
+pub(crate) fn with_retry_after(mut res: Response<Body>, seconds: u64) -> Response<Body> {
     if let Ok(v) = HeaderValue::from_str(&seconds.to_string()) {
         res.headers_mut().insert(header::RETRY_AFTER, v);
     }
@@ -499,7 +499,7 @@ fn query_unescape(s: &str) -> Option<Vec<u8>> {
 
 /// r.URL.Query().Get(key): url.ParseQuery skips pairs with ';' or a bad
 /// escape and keeps the rest; the first value wins.
-fn query_get(raw: Option<&str>, key: &str) -> String {
+pub(crate) fn query_get(raw: Option<&str>, key: &str) -> String {
     for pair in raw.unwrap_or("").split('&') {
         if pair.contains(';') || pair.is_empty() {
             continue;

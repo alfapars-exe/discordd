@@ -40,5 +40,32 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         crate::auth::handlers::disable_account,
     );
     map.insert("Auth.DeleteAccount", crate::auth::handlers::delete_account);
+    map.insert(
+        "Friendship.ListFriends",
+        crate::social::handlers::list_friends,
+    );
+    map.insert(
+        "Friendship.ListRequests",
+        crate::social::handlers::list_requests,
+    );
+    map.insert(
+        "Friendship.SendRequest",
+        crate::social::handlers::send_request,
+    );
+    map.insert(
+        "Friendship.AcceptRequest",
+        crate::social::handlers::accept_request,
+    );
+    map.insert(
+        "Friendship.DeclineRequest",
+        crate::social::handlers::decline_request,
+    );
+    map.insert(
+        "Friendship.RemoveFriend",
+        crate::social::handlers::remove_friend,
+    );
+    map.insert("Block.ListBlocked", crate::social::handlers::list_blocked);
+    map.insert("Block.BlockUser", crate::social::handlers::block_user);
+    map.insert("Block.UnblockUser", crate::social::handlers::unblock_user);
     map
 }

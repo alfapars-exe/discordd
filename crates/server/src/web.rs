@@ -40,6 +40,7 @@ pub struct App {
     pub csp: String,
     pub state: crate::state::State,
     pub auth: crate::auth::Auth,
+    pub social: crate::social::Social,
 }
 
 impl App {
@@ -49,6 +50,7 @@ impl App {
         livekit_url: &str,
         state: crate::state::State,
         auth: crate::auth::Auth,
+        social: crate::social::Social,
     ) -> Self {
         let table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
         App {
@@ -58,6 +60,7 @@ impl App {
             csp: content_security_policy(livekit_url),
             state,
             auth,
+            social,
         }
     }
 }

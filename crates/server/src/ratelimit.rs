@@ -80,6 +80,108 @@ impl LoginRateLimiter {
     }
 }
 
+struct MessageBucket {
+    /// Send times inside the sliding window, oldest first.
+    times: Vec<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+impl MessageBucket {
+    fn prune(&mut self, now: Instant, window: Duration) {
+        let keep = self
+            .times
+            .iter()
+            .position(|t| now.saturating_duration_since(*t) < window)
+            .unwrap_or(self.times.len());
+        self.times.drain(..keep);
+    }
+}
+
+/// pkg/ratelimit.MessageRateLimiter: a sliding window per key with an
+/// optional cooldown once the window is full.
+pub struct MessageRateLimiter {
+    buckets: Mutex<HashMap<String, MessageBucket>>,
+    max: usize,
+    window: Duration,
+    cooldown: Duration,
+}
+
+impl MessageRateLimiter {
+    pub fn new(max: usize, window: Duration, cooldown: Duration) -> Self {
+        MessageRateLimiter {
+            buckets: Mutex::new(HashMap::new()),
+            max,
+            window,
+            cooldown,
+        }
+    }
+
+    pub fn allow(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = buckets.get_mut(key) else {
+            buckets.insert(
+                key.to_string(),
+                MessageBucket {
+                    times: vec![now],
+                    cooldown_until: None,
+                },
+            );
+            return true;
+        };
+        if let Some(until) = b.cooldown_until {
+            if now < until {
+                return false;
+            }
+            b.times.clear();
+            b.cooldown_until = None;
+        }
+        b.prune(now, self.window);
+        if b.times.len() >= self.max {
+            if !self.cooldown.is_zero() {
+                b.cooldown_until = Some(now + self.cooldown);
+            }
+            return false;
+        }
+        b.times.push(now);
+        true
+    }
+
+    /// CooldownSeconds: int(remaining.Seconds()) + 1, or 0.
+    pub fn cooldown_seconds(&self, key: &str) -> u64 {
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = buckets.get_mut(key) else {
+            return 0;
+        };
+        if let Some(until) = b.cooldown_until {
+            return match until.checked_duration_since(now) {
+                Some(d) if !d.is_zero() => d.as_secs() + 1,
+                _ => 0,
+            };
+        }
+        b.prune(now, self.window);
+        if b.times.len() < self.max {
+            return 0;
+        }
+        match (b.times[0] + self.window).checked_duration_since(now) {
+            Some(d) if !d.is_zero() => d.as_secs() + 1,
+            _ => 0,
+        }
+    }
+
+    /// The 30-second sweep of cleanupLoop.
+    pub fn cleanup(&self) {
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        buckets.retain(|_, b| {
+            b.prune(now, self.window);
+            let cooled = b.cooldown_until.is_none_or(|u| now > u);
+            !(b.times.is_empty() && cooled)
+        });
+    }
+}
+
 pub fn format_retry_message(seconds: u64) -> String {
     if seconds >= 60 {
         format!("{} minute(s)", seconds / 60)

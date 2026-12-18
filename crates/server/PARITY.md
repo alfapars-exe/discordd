@@ -48,7 +48,20 @@ enough to move the rate-limit windows the auth suite measures.
     and disable actions;
   - account status, deletion status, disable (with `reactivate` on login)
     and account deletion, which anonymizes the identity in one transaction
-    as Go does, including the music-queue requester names.
+    as Go does, including the music-queue requester names;
+  - friends and blocks (`src/social/`): the friend list, incoming and
+    outgoing requests, send (with the mutual auto-accept), accept, decline
+    or cancel, remove, block, unblock and the blocked list. Every database
+    write Go makes is made in the same order: the friendship rows with
+    `accepted_at` and `anniversary_day`, the `friend_request` inbox row and
+    its read marks, the friendship e-mail jobs (with the recipient's
+    verified address and `email_preferences` checks), the pending-DM
+    acceptance with its `dm_request` read marks, and the block transaction
+    under the same advisory lock key. The friend-request privacy rules read
+    the stored preferences as Go's struct decoding does (vectors from
+    `tools/social-policy-vectors.go`). The shared SocialAction limiter (20 a
+    minute, 30 s cooldown) runs inside the handlers, after the account
+    check, as in Go.
 - **The auth service behind them** (`src/auth/`):
   - registration in one transaction (user, logical session, refresh row), the
     e-mail ban check, the unique-index messages;
@@ -104,6 +117,15 @@ enough to move the rate-limit windows the auth suite measures.
   owner, admin and application refusals, and the rows a deletion leaves
   (identity, sessions, memberships, friendships, kept bans, the asset
   cleanup queue and the rewritten music queue).
+- **Friends and blocks, end to end** (2026-12-18, `contract/parity/friends.mjs`,
+  79 steps): identical responses and rows for bad bodies, quoted unknown
+  names, self requests, duplicates, the mutual accept, accept and decline by
+  the wrong user, sender cancel, removal, every block and unblock refusal,
+  the privacy rules (none, a bad type, a broken document, mixed-case keys,
+  mutual friends, shared servers with overrides and a default), the
+  pending-DM acceptance, the e-mail queue and the limiter. One difference is
+  normalized in the script: on Windows, Go's coarse clock can report a fresh
+  30-second cooldown as 31 seconds.
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -112,7 +134,7 @@ enough to move the rate-limit windows the auth suite measures.
   (database rows), `mfa-login.mjs` (Go enables MFA, the server under test
   serves it), `account.mjs` (the account-security scenario) and `reverse.mjs`
   (Rust writes, Go reads), `lifecycle.mjs` (account status, disable,
-  deletion). Run each against both servers and diff.
+  deletion), `friends.mjs` (friends and blocks). Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -163,6 +185,15 @@ These differences are not visible in the contract:
   ported.
 - **No WebSocket or voice disconnects** after a revocation (there is no hub
   yet); the revocation itself is the same transaction as Go's.
+- **WebSocket events are dropped** until `/ws` is ported, since no client
+  can be connected (`src/hub.rs` marks each call site): `friend_request_create`,
+  `friend_request_accept`, `friend_request_decline`, `friend_remove`,
+  `user_block`, `user_unblock`, `dm_request_accept`, `notification_create`
+  and `notification_read`, and the game-activity reconcile after a
+  relationship change.
+- **`%q` in "user … not found"** escapes what `unicode.IsPrint` rejects;
+  Rust's table covers controls, separators, format and private-use
+  characters but keeps unassigned code points, which Go escapes.
 
 A 501 is deliberate: an unported handler never answers with a guess.
 
@@ -170,4 +201,7 @@ A 501 is deliberate: an unported handler never answers with a guess.
 
 1. The rest of the account domain: e-mail verification (with the e-mail
    sender) and the WebSocket ticket together with `/ws`.
-2. Then the domains in plan order: users and friends, servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
+2. The rest of the user domain: profile update, profile showcase, user
+   notes, preferences, avatars and banners, and the other `/api/users/me`
+   routes.
+3. Then the domains in plan order: servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

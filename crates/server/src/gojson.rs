@@ -47,8 +47,9 @@ impl Field {
     }
 }
 
-/// A parsed JSON value; only what struct decoding needs.
-enum Value {
+/// A parsed JSON value; only what struct decoding needs. Object members keep
+/// their order and duplicates, as Go's decoder walks them.
+pub enum Value {
     Null,
     Bool(bool),
     Str(String),
@@ -73,6 +74,15 @@ pub fn decode_single(body: &[u8], spec: &[(&str, Kind)], strict: bool) -> (Vec<F
         .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
     let ok = d.result.is_ok() && rest_is_space && !(strict && d.unknown);
     (d.fields, ok)
+}
+
+/// json.Unmarshal's view of a whole document: one value and nothing but
+/// whitespace after it, else None.
+pub fn parse_document(body: &[u8]) -> Option<Value> {
+    let mut p = Parser { b: body, i: 0 };
+    let value = p.value(0)?;
+    p.ws();
+    (p.i == body.len()).then_some(value)
 }
 
 struct Decoded {
@@ -139,7 +149,7 @@ fn decode_full(body: &[u8], spec: &[(&str, Kind)]) -> Decoded {
 /// A key for strings.EqualFold against ASCII field names: ASCII lower case,
 /// plus the only two non-ASCII letters whose simple case-folding orbit holds
 /// an ASCII letter.
-fn fold(s: &str) -> String {
+pub fn fold(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             'ſ' => 's',

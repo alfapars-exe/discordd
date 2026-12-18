@@ -45,12 +45,48 @@ pub fn rfc3339_nano(micros: i64) -> String {
     s
 }
 
+/// time.Time.MarshalJSON content for a UTC wall time with nanoseconds, as
+/// a freshly taken time.Now().UTC() prints before it is stored.
+pub fn rfc3339_nanos(nanos: i128) -> String {
+    let micros = nanos.div_euclid(1000) as i64;
+    let base = rfc3339_nano(micros.div_euclid(1_000_000) * 1_000_000);
+    let frac = nanos.rem_euclid(1_000_000_000);
+    if frac == 0 {
+        return base;
+    }
+    let digits = format!("{frac:09}");
+    format!(
+        "{}.{}Z",
+        &base[..base.len() - 1],
+        digits.trim_end_matches('0')
+    )
+}
+
+/// Now as nanoseconds since the Unix epoch.
+pub fn now_nanos() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i128)
+}
+
 /// Go's zero time.Time, which a failed read-back leaves in place.
 pub const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nanos_like_go() {
+        assert_eq!(
+            rfc3339_nanos(1_797_514_748_123_456_700),
+            "2026-12-17T13:39:08.1234567Z"
+        );
+        assert_eq!(
+            rfc3339_nanos(1_797_514_748_000_000_000),
+            "2026-12-17T13:39:08Z"
+        );
+    }
 
     #[test]
     fn formats_like_go() {
