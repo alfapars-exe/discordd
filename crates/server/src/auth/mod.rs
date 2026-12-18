@@ -2,11 +2,11 @@
 //! of mfa_service.go that login and session actions use, and the request
 //! gate of middleware/auth.go.
 //!
-//! Not ported here (each answers 501 or is listed in PARITY.md): account
-//! reactivation on login, bot tokens, the app_logs audit rows, the 30-second
+//! Not ported here (each answers 501 or is listed in PARITY.md): bot tokens, the app_logs audit rows, the 30-second
 //! user cache, and the WebSocket/voice disconnects after a revocation.
 
 pub mod account;
+pub mod anonymize;
 pub mod handlers;
 pub mod repo;
 pub mod user;
@@ -36,6 +36,12 @@ pub enum AuthError {
     MfaRequired,
     MfaInvalid,
     MfaRateLimited,
+    /// repository.ErrDeletionOwnsServers.
+    DeletionOwnsServers,
+    /// repository.ErrDeletionOwnsBots.
+    DeletionOwnsBots,
+    /// repository.ErrDeletionAdmin.
+    DeletionAdmin,
     NotPorted(&'static str),
 }
 
@@ -358,7 +364,7 @@ impl Auth {
             );
             return Err(go(Sentinel::Forbidden, "account suspended"));
         }
-        let Some(disabled_at) = repo::lifecycle_disabled_at(&mut conn, &user.id).await? else {
+        let Some((disabled_at, version)) = repo::lifecycle(&mut conn, &user.id).await? else {
             return Err(bare(Sentinel::NotFound));
         };
         if disabled_at.is_some() && !reactivate {
@@ -367,7 +373,9 @@ impl Auth {
         drop(conn);
         self.mfa_check_login(&user.id, mfa_code).await?;
         if disabled_at.is_some() {
-            return Err(AuthError::NotPorted("account reactivation"));
+            user.token_version += 1;
+            user.status = "online".into();
+            return self.restore_tokens(meta, user, version).await;
         }
         user.status = "online".into();
         self.bound_tokens(meta, user).await
@@ -385,6 +393,43 @@ impl Auth {
         };
         let access_token = self.access_token(&user, &logical.id);
         if !repo::create_with_refresh(&self.pool, &logical, &mut refresh).await? {
+            return Err(bare(Sentinel::Unauthorized));
+        }
+        user.password_hash.clear();
+        Ok(Tokens {
+            access_token,
+            refresh_token: refresh.refresh_token,
+            user,
+            session_id: logical.id,
+        })
+    }
+
+    /// generateBoundTokens with a lifecycle to restore: RestoreWithSession.
+    async fn restore_tokens(
+        &self,
+        meta: &Meta,
+        mut user: User,
+        version: i64,
+    ) -> AuthResult<Tokens> {
+        let expires = now_unix() + self.refresh_exp;
+        let logical = self.new_auth_session(meta, &user.id, user.token_version, expires);
+        let mut refresh = RefreshSession {
+            user_id: user.id.clone(),
+            refresh_token: repo::random_hex(32),
+            expires_at: expires,
+            ..RefreshSession::default()
+        };
+        let access_token = self.access_token(&user, &logical.id);
+        if !repo::restore_with_session(
+            &self.pool,
+            &user.id,
+            version,
+            &user.password_hash,
+            &logical,
+            &mut refresh,
+        )
+        .await?
+        {
             return Err(bare(Sentinel::Unauthorized));
         }
         user.password_hash.clear();

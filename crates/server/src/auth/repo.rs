@@ -376,21 +376,6 @@ pub async fn rotate_refresh(
     Ok(true)
 }
 
-/// sqliteAccountLifecycleRepo.Get: None when the user does not exist,
-/// otherwise disabled_at.
-pub async fn lifecycle_disabled_at(
-    db: &mut PgConnection,
-    user_id: &str,
-) -> DbResult<Option<Option<i64>>> {
-    let row = sqlx::query(
-        "SELECT a.disabled_at,COALESCE(a.version,0) FROM users u LEFT JOIN account_lifecycle a ON a.user_id=u.id WHERE u.id=$1",
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await?;
-    row.map(|r| r.try_get::<Option<i64>, _>(0)).transpose()
-}
-
 /// sqliteMFARepo.Get, the enabled secret only ("" when MFA is off).
 pub async fn mfa_secret(db: &mut PgConnection, user_id: &str) -> DbResult<String> {
     let row = sqlx::query(
@@ -828,4 +813,250 @@ pub async fn mfa_disable(db: &mut PgConnection, user_id: &str, secret: &str) -> 
         db,
     )
     .await
+}
+
+// ---------------------------------------------------------------- account lifecycle
+
+/// sqliteAccountLifecycleRepo.Get: None when the user does not exist,
+/// otherwise (disabled_at, version).
+pub async fn lifecycle(
+    db: &mut PgConnection,
+    user_id: &str,
+) -> DbResult<Option<(Option<i64>, i64)>> {
+    let row = sqlx::query(
+        "SELECT a.disabled_at,COALESCE(a.version,0) FROM users u LEFT JOIN account_lifecycle a ON a.user_id=u.id WHERE u.id=$1",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    row.map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).transpose()
+}
+
+/// sqliteAccountLifecycleRepo.Disable: Ok(false) is Go's pkg.ErrUnauthorized.
+pub async fn disable_account(
+    pool: &PgPool,
+    owner: &str,
+    sid: &str,
+    expected_hash: &str,
+    now: i64,
+) -> DbResult<bool> {
+    let mut tx = pool.begin().await?;
+    let done = sqlx::query(
+        "UPDATE users SET status='offline',last_seen_at=CURRENT_TIMESTAMP,token_version=token_version+1 \
+         WHERE id=$1 AND password_hash=$2 AND is_bot=0 AND is_platform_banned=0 \
+         AND NOT EXISTS(SELECT 1 FROM account_lifecycle WHERE user_id=$3 AND disabled_at IS NOT NULL) \
+         AND EXISTS(SELECT 1 FROM auth_sessions WHERE id=$4 AND user_id=users.id AND token_version=users.token_version AND revoked_at IS NULL AND expires_at>$5)",
+    )
+    .bind(owner)
+    .bind(expected_hash)
+    .bind(owner)
+    .bind(sid)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO account_lifecycle(user_id,disabled_at,version) VALUES($1,$2,1) \
+         ON CONFLICT(user_id) DO UPDATE SET disabled_at=excluded.disabled_at,version=account_lifecycle.version+1",
+    )
+    .bind(owner)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,$1) WHERE user_id=$2")
+        .bind(now)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM sessions WHERE user_id=$1")
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// sqliteAccountLifecycleRepo.RestoreWithSession: Ok(false) is Go's
+/// pkg.ErrUnauthorized.
+pub async fn restore_with_session(
+    pool: &PgPool,
+    owner: &str,
+    version: i64,
+    expected_hash: &str,
+    logical: &AuthSession,
+    refresh: &mut RefreshSession,
+) -> DbResult<bool> {
+    let mut tx = pool.begin().await?;
+    let done = sqlx::query(
+        "UPDATE users SET token_version=token_version+1,status='online' WHERE id=$1 AND password_hash=$2 AND token_version=$3 \
+         AND is_bot=0 AND is_platform_banned=0 \
+         AND EXISTS(SELECT 1 FROM account_lifecycle WHERE user_id=$4 AND disabled_at IS NOT NULL AND version=$5)",
+    )
+    .bind(owner)
+    .bind(expected_hash)
+    .bind(logical.token_version - 1)
+    .bind(owner)
+    .bind(version)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE account_lifecycle SET disabled_at=NULL,version=version+1 WHERE user_id=$1 AND version=$2")
+        .bind(owner)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+    if !create_auth_session(&mut tx, logical).await? {
+        return Ok(false);
+    }
+    refresh.auth_session_id = logical.id.clone();
+    refresh.token_version = logical.token_version;
+    create_refresh_session(&mut tx, refresh).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// next_offset: null or the next page.
+fn next_offset_json(next: Option<i64>) -> String {
+    next.map_or_else(|| "null".to_string(), |n| n.to_string())
+}
+
+/// sqliteAccountStatusRepo.Get as JSON; None is pkg.ErrNotFound.
+pub async fn account_status(
+    db: &mut PgConnection,
+    owner: &str,
+    offset: i64,
+) -> DbResult<Option<String>> {
+    let rows = sqlx::query(
+        "WITH active AS (\n\
+SELECT 'ban' kind,b.server_id,s.name server_name,b.reason,CAST(EXTRACT(EPOCH FROM b.created_at) AS BIGINT) created_at,CAST(EXTRACT(EPOCH FROM b.expires_at) AS BIGINT) expires_at\n\
+FROM bans b JOIN servers s ON s.id=b.server_id WHERE b.user_id=$1 AND (b.expires_at IS NULL OR b.expires_at>CURRENT_TIMESTAMP)\n\
+UNION ALL\n\
+SELECT 'timeout',m.server_id,s.name,m.reason,CAST(EXTRACT(EPOCH FROM m.created_at) AS BIGINT),CAST(EXTRACT(EPOCH FROM m.expires_at) AS BIGINT)\n\
+FROM member_timeouts m JOIN servers s ON s.id=m.server_id WHERE m.user_id=$2 AND m.expires_at>CURRENT_TIMESTAMP\n\
+), page AS (SELECT * FROM active ORDER BY created_at DESC,kind,server_id LIMIT 51 OFFSET $3)\n\
+SELECT u.is_platform_banned,CASE WHEN u.is_platform_banned <> 0 THEN COALESCE(u.platform_ban_reason,'') ELSE '' END,CAST(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) AS BIGINT),p.kind,p.server_id,p.server_name,p.reason,p.created_at,p.expires_at\n\
+FROM users u LEFT JOIN page p ON 1=1 WHERE u.id=$4 ORDER BY p.created_at DESC,p.kind,p.server_id",
+    )
+    .bind(owner)
+    .bind(owner)
+    .bind(offset)
+    .bind(owner)
+    .fetch_all(db)
+    .await?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let banned = super::user::go_bool(first.try_get(0)?)?;
+    let reason: String = first.try_get(1)?;
+    let checked: i64 = first.try_get(2)?;
+    let mut items = Vec::new();
+    let mut next = None;
+    for r in &rows {
+        // Every row repeats the user columns; Go scans them each time.
+        super::user::go_bool(r.try_get(0)?)?;
+        let Some(kind) = r.try_get::<Option<String>, _>(3)? else {
+            continue;
+        };
+        if items.len() == 50 {
+            next = Some(offset + 50);
+            continue;
+        }
+        let expires: Option<i64> = r.try_get(8)?;
+        items.push(
+            crate::goresp::Obj::new()
+                .str("kind", &kind)
+                .str(
+                    "server_id",
+                    &r.try_get::<Option<String>, _>(4)?.unwrap_or_default(),
+                )
+                .str(
+                    "server_name",
+                    &r.try_get::<Option<String>, _>(5)?.unwrap_or_default(),
+                )
+                .str(
+                    "reason",
+                    &r.try_get::<Option<String>, _>(6)?.unwrap_or_default(),
+                )
+                .raw(
+                    "created_at",
+                    &r.try_get::<Option<i64>, _>(7)?.unwrap_or(0).to_string(),
+                )
+                .raw("expires_at", &next_offset_json(expires))
+                .finish(),
+        );
+    }
+    let mut obj = crate::goresp::Obj::new().bool("platform_banned", banned);
+    if !reason.is_empty() {
+        obj = obj.str("platform_reason", &reason);
+    }
+    Ok(Some(
+        obj.raw("checked_at", &checked.to_string())
+            .raw("restrictions", &format!("[{}]", items.join(",")))
+            .raw("next_offset", &next_offset_json(next))
+            .finish(),
+    ))
+}
+
+/// sqliteAccountDeletionStatusRepo.Get as JSON; None is pkg.ErrNotFound.
+pub async fn deletion_status(
+    db: &mut PgConnection,
+    owner: &str,
+    offset: i64,
+) -> DbResult<Option<String>> {
+    let rows = sqlx::query(
+        "WITH owned AS (\n\
+\t SELECT 'server' kind,id,name FROM servers WHERE owner_id=$1\n\
+\t UNION ALL SELECT 'application',id,COALESCE(NULLIF(display_name,''),username) FROM users WHERE owner_user_id=$1\n\
+\t), page AS (SELECT * FROM owned ORDER BY kind,id LIMIT 51 OFFSET $2)\n\
+\tSELECT u.is_platform_admin,(SELECT COUNT(*) FROM owned),CAST(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) AS BIGINT),p.kind,p.id,p.name\n\
+\tFROM users u LEFT JOIN page p ON 1=1 WHERE u.id=$1 AND u.deleted_at IS NULL ORDER BY p.kind,p.id",
+    )
+    .bind(owner)
+    .bind(offset)
+    .fetch_all(db)
+    .await?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let admin = super::user::go_bool(first.try_get(0)?)?;
+    let owned: i64 = first.try_get(1)?;
+    let checked: i64 = first.try_get(2)?;
+    let mut items = Vec::new();
+    let mut next = None;
+    for r in &rows {
+        super::user::go_bool(r.try_get(0)?)?;
+        let Some(kind) = r.try_get::<Option<String>, _>(3)? else {
+            continue;
+        };
+        if items.len() == 50 {
+            next = Some(offset + 50);
+            continue;
+        }
+        items.push(
+            crate::goresp::Obj::new()
+                .str("kind", &kind)
+                .str(
+                    "id",
+                    &r.try_get::<Option<String>, _>(4)?.unwrap_or_default(),
+                )
+                .str(
+                    "name",
+                    &r.try_get::<Option<String>, _>(5)?.unwrap_or_default(),
+                )
+                .finish(),
+        );
+    }
+    Ok(Some(
+        crate::goresp::Obj::new()
+            .bool("platform_admin", admin)
+            .raw("owned_count", &owned.to_string())
+            .raw("resources", &format!("[{}]", items.join(",")))
+            .raw("next_offset", &next_offset_json(next))
+            .raw("checked_at", &checked.to_string())
+            .finish(),
+    ))
 }

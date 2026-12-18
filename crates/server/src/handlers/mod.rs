@@ -30,5 +30,15 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Auth.ResetPassword", crate::auth::handlers::reset_password);
     map.insert("Auth.MFAStatus", crate::auth::handlers::mfa_status);
     map.insert("Auth.MFAAction", crate::auth::handlers::mfa_action);
+    map.insert("AccountStatus.Get", crate::auth::handlers::account_status);
+    map.insert(
+        "AccountDeletionStatus.Get",
+        crate::auth::handlers::deletion_status,
+    );
+    map.insert(
+        "Auth.DisableAccount",
+        crate::auth::handlers::disable_account,
+    );
+    map.insert("Auth.DeleteAccount", crate::auth::handlers::delete_account);
     map
 }

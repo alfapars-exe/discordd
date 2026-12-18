@@ -155,6 +155,21 @@ fn auth_error(err: AuthError, ctx: &Ctx) -> Response<Body> {
             ),
             300,
         ),
+        AuthError::DeletionOwnsServers => error_code(
+            StatusCode::CONFLICT,
+            "transfer owned servers first",
+            "ACCOUNT_OWNS_SERVERS",
+        ),
+        AuthError::DeletionOwnsBots => error_code(
+            StatusCode::CONFLICT,
+            "transfer or remove applications first",
+            "ACCOUNT_OWNS_APPLICATIONS",
+        ),
+        AuthError::DeletionAdmin => error_code(
+            StatusCode::CONFLICT,
+            "hand off platform administration first",
+            "ACCOUNT_IS_PLATFORM_ADMIN",
+        ),
         AuthError::NotPorted(what) => error_message(
             StatusCode::NOT_IMPLEMENTED,
             &format!("not implemented in the Rust server yet: {what}"),
@@ -840,6 +855,166 @@ pub fn mfa_action(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             Ok(json) => goresp::success(StatusCode::OK, &json),
             Err(e) => auth_error(e, &ctx),
         })
+    })
+}
+
+// ---------------------------------------------------------------- account lifecycle
+// handlers/account_status.go, account_deletion_status.go, account_lifecycle.go
+// and account_anonymization.go.
+
+/// strconv.Atoi: an optional sign, then decimal digits.
+fn go_atoi(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+/// The shared `offset` query rule: 0..=100000, else pkg.ErrBadRequest.
+fn status_offset(ctx: &Ctx) -> Result<i64, Response<Body>> {
+    let raw = query_get(ctx.request.uri().query(), "offset");
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    match go_atoi(&raw) {
+        Some(n) if (0..=100_000).contains(&n) => Ok(n),
+        _ => Err(go_error(ctx, goresp::Sentinel::BadRequest)),
+    }
+}
+
+pub fn account_status(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let Some(user) = ctx.user.as_ref() else {
+            return no_store(go_error(&ctx, goresp::Sentinel::Unauthorized));
+        };
+        if user.is_bot {
+            return no_store(go_error(&ctx, goresp::Sentinel::Forbidden));
+        }
+        let user_id = user.id.clone();
+        if expected_user_query(&ctx) != user_id {
+            return no_store(auth_error(AuthError::AccountMismatch, &ctx));
+        }
+        let offset = match status_offset(&ctx) {
+            Ok(n) => n,
+            Err(res) => return no_store(res),
+        };
+        no_store(match app.auth.account_status(&user_id, offset).await {
+            Ok(json) => goresp::success(StatusCode::OK, &json),
+            Err(e) => auth_error(e, &ctx),
+        })
+    })
+}
+
+pub fn deletion_status(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user_id = match session_actor(&ctx) {
+            Ok(id) => id,
+            Err(res) => return no_store(res),
+        };
+        if expected_user_query(&ctx) != user_id {
+            return no_store(auth_error(AuthError::AccountMismatch, &ctx));
+        }
+        let offset = match status_offset(&ctx) {
+            Ok(n) => n,
+            Err(res) => return no_store(res),
+        };
+        no_store(match app.auth.deletion_status(&user_id, offset).await {
+            Ok(json) => goresp::success(StatusCode::OK, &json),
+            Err(e) => auth_error(e, &ctx),
+        })
+    })
+}
+
+/// The confirmation body of disable and delete: MaxBytesReader(8192), one
+/// Decode, then a second Decode that must be io.EOF.
+async fn read_confirmation(
+    ctx: &mut Ctx,
+    spec: &[(&str, Kind)],
+    strict: bool,
+) -> Option<Vec<gojson::Field>> {
+    let limit = body_limit(ctx).min(MAX_SECURITY_BODY);
+    let body = read_body(ctx, limit.saturating_add(1)).await;
+    if body.len() > limit {
+        return None;
+    }
+    let (fields, ok) = gojson::decode_single(&body, spec, strict);
+    ok.then_some(fields)
+}
+
+pub fn disable_account(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user_id = match session_actor(&ctx) {
+            Ok(id) => id,
+            Err(res) => return no_store(res),
+        };
+        let spec = [
+            ("expected_user_id", Kind::Str),
+            ("password", Kind::Str),
+            ("code", Kind::Str),
+            ("confirm", Kind::Bool),
+        ];
+        let Some(f) = read_confirmation(&mut ctx, &spec, false).await else {
+            return no_store(go_error(&ctx, goresp::Sentinel::BadRequest));
+        };
+        if f[0].string() != user_id {
+            return no_store(auth_error(AuthError::AccountMismatch, &ctx));
+        }
+        let password = f[1].string();
+        if !f[3].boolean() || password.is_empty() {
+            return no_store(go_error(&ctx, goresp::Sentinel::BadRequest));
+        }
+        let sid = ctx.session_id.clone();
+        no_store(
+            match app
+                .auth
+                .disable_account(&user_id, &sid, &password, &f[2].string())
+                .await
+            {
+                Ok(()) => goresp::success(StatusCode::OK, "{\"disabled\":true}"),
+                Err(e) => auth_error(e, &ctx),
+            },
+        )
+    })
+}
+
+pub fn delete_account(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user_id = match session_actor(&ctx) {
+            Ok(id) => id,
+            Err(res) => return no_store(res),
+        };
+        let spec = [
+            ("expected_user_id", Kind::Str),
+            ("password", Kind::Str),
+            ("code", Kind::Str),
+            ("confirm", Kind::Bool),
+            ("confirm_text", Kind::Str),
+        ];
+        let Some(f) = read_confirmation(&mut ctx, &spec, true).await else {
+            return no_store(go_error(&ctx, goresp::Sentinel::BadRequest));
+        };
+        if f[0].string() != user_id {
+            return no_store(auth_error(AuthError::AccountMismatch, &ctx));
+        }
+        let password = f[1].string();
+        if !f[3].boolean() || f[4].string() != "DELETE" || password.is_empty() {
+            return no_store(go_error(&ctx, goresp::Sentinel::BadRequest));
+        }
+        let sid = ctx.session_id.clone();
+        no_store(
+            match app
+                .auth
+                .delete_account(&user_id, &sid, &password, &f[2].string())
+                .await
+            {
+                Ok(()) => goresp::success(
+                    StatusCode::OK,
+                    "{\"deleted\":true,\"personal_asset_cleanup\":\"queued\",\"shared_history\":\"retained\"}",
+                ),
+                Err(e) => auth_error(e, &ctx),
+            },
+        )
     })
 }
 

@@ -58,40 +58,82 @@ enum Value {
 
 /// Decodes `body` into the fields `spec` names, in Go's struct order.
 pub fn decode(body: &[u8], spec: &[(&str, Kind)]) -> (Vec<Field>, Result<(), DecodeError>) {
-    let mut out = vec![Field::Unset; spec.len()];
+    let d = decode_full(body, spec);
+    (d.fields, d.result)
+}
+
+/// The handlers that decode with DisallowUnknownFields (when `strict`) and
+/// then require a second Decode to return io.EOF: true only if both hold.
+/// `body` must be the whole body (a body cut at a MaxBytesReader limit never
+/// reaches io.EOF, so callers refuse it before calling this).
+pub fn decode_single(body: &[u8], spec: &[(&str, Kind)], strict: bool) -> (Vec<Field>, bool) {
+    let d = decode_full(body, spec);
+    let rest_is_space = body[d.end..]
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    let ok = d.result.is_ok() && rest_is_space && !(strict && d.unknown);
+    (d.fields, ok)
+}
+
+struct Decoded {
+    fields: Vec<Field>,
+    result: Result<(), DecodeError>,
+    /// Where the first value ended.
+    end: usize,
+    /// A key matched no field.
+    unknown: bool,
+}
+
+fn decode_full(body: &[u8], spec: &[(&str, Kind)]) -> Decoded {
+    let mut d = Decoded {
+        fields: vec![Field::Unset; spec.len()],
+        result: Ok(()),
+        end: body.len(),
+        unknown: false,
+    };
     let mut p = Parser { b: body, i: 0 };
     p.ws();
     if p.i >= body.len() {
-        return (out, Err(DecodeError::Eof));
+        d.result = Err(DecodeError::Eof);
+        return d;
     }
     let value = match p.value(0) {
         Some(v) => v,
-        None => return (out, Err(DecodeError::Syntax)),
+        None => {
+            d.result = Err(DecodeError::Syntax);
+            return d;
+        }
     };
+    d.end = p.i;
     let members = match value {
-        Value::Null => return (out, Ok(())),
+        Value::Null => return d,
         Value::Object(m) => m,
-        _ => return (out, Err(DecodeError::Type)),
+        _ => {
+            d.result = Err(DecodeError::Type);
+            return d;
+        }
     };
-    let mut result = Ok(());
     for (key, value) in members {
         let index = spec.iter().position(|(name, _)| *name == key).or_else(|| {
             let folded = fold(&key);
             spec.iter().position(|(name, _)| fold(name) == folded)
         });
-        let Some(index) = index else { continue };
+        let Some(index) = index else {
+            d.unknown = true;
+            continue;
+        };
         match (spec[index].1, value) {
             (_, Value::Null) => {}
-            (Kind::Str, Value::Str(s)) => out[index] = Field::Str(s),
-            (Kind::Bool, Value::Bool(b)) => out[index] = Field::Bool(b),
+            (Kind::Str, Value::Str(s)) => d.fields[index] = Field::Str(s),
+            (Kind::Bool, Value::Bool(b)) => d.fields[index] = Field::Bool(b),
             _ => {
-                if result.is_ok() {
-                    result = Err(DecodeError::Type);
+                if d.result.is_ok() {
+                    d.result = Err(DecodeError::Type);
                 }
             }
         }
     }
-    (out, result)
+    d
 }
 
 /// A key for strings.EqualFold against ASCII field names: ASCII lower case,

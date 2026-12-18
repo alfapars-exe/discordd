@@ -2,6 +2,7 @@
 //! services/auth_sessions.go, services/auth_password.go, and the MFA setup,
 //! recovery-code and disable paths of services/mfa_service.go.
 
+use super::anonymize::AnonymizeError;
 use super::repo::{self, MfaRecord, PasswordProof, UpdateEmailError};
 use super::{
     AuthError, AuthResult, BCRYPT_COST, bare, bcrypt_verify, go, mfa_account_key, now_unix,
@@ -310,6 +311,100 @@ impl super::Auth {
             return Err(bare(Sentinel::Unauthorized));
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------ account lifecycle
+
+    /// AccountStatusHandler's repository read; None body is pkg.ErrNotFound.
+    pub async fn account_status(&self, user_id: &str, offset: i64) -> AuthResult<String> {
+        let mut conn = self.pool.acquire().await?;
+        repo::account_status(&mut conn, user_id, offset)
+            .await?
+            .ok_or_else(|| bare(Sentinel::NotFound))
+    }
+
+    /// AccountDeletionStatusHandler's repository read.
+    pub async fn deletion_status(&self, user_id: &str, offset: i64) -> AuthResult<String> {
+        let mut conn = self.pool.acquire().await?;
+        repo::deletion_status(&mut conn, user_id, offset)
+            .await?
+            .ok_or_else(|| bare(Sentinel::NotFound))
+    }
+
+    /// DisableAccount.
+    pub async fn disable_account(
+        &self,
+        user_id: &str,
+        current: &str,
+        password: &str,
+        code: &str,
+    ) -> AuthResult<()> {
+        self.verify_session_action(user_id, current, password, code)
+            .await?;
+        let mut conn = self.pool.acquire().await?;
+        let Some(user) = repo::user_by_id(&mut conn, user_id).await? else {
+            return Err(bare(Sentinel::NotFound));
+        };
+        drop(conn);
+        if !bcrypt_verify(user.password_hash.clone(), password.to_string()).await {
+            return Err(bare(Sentinel::Unauthorized));
+        }
+        if !repo::disable_account(
+            &self.pool,
+            user_id,
+            current,
+            &user.password_hash,
+            now_unix(),
+        )
+        .await?
+        {
+            return Err(bare(Sentinel::Unauthorized));
+        }
+        Ok(())
+    }
+
+    /// DeleteAccount: the identity is retired, shared history is kept.
+    pub async fn delete_account(
+        &self,
+        user_id: &str,
+        current: &str,
+        password: &str,
+        code: &str,
+    ) -> AuthResult<()> {
+        let mut conn = self.pool.acquire().await?;
+        let security = repo::mfa_record(&mut conn, user_id).await?;
+        drop(conn);
+        self.verify_session_action(user_id, current, password, code)
+            .await?;
+        let mut conn = self.pool.acquire().await?;
+        let Some(user) = repo::user_by_id(&mut conn, user_id).await? else {
+            return Err(bare(Sentinel::NotFound));
+        };
+        drop(conn);
+        if !bcrypt_verify(user.password_hash.clone(), password.to_string()).await {
+            return Err(bare(Sentinel::Unauthorized));
+        }
+        let result = super::anonymize::anonymize(
+            &self.pool,
+            user_id,
+            current,
+            &user.password_hash,
+            &security.secret,
+            now_unix(),
+        )
+        .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(AnonymizeError::Unauthorized) => Err(bare(Sentinel::Unauthorized)),
+            Err(AnonymizeError::Admin) => Err(AuthError::DeletionAdmin),
+            Err(AnonymizeError::OwnsServers) => Err(AuthError::DeletionOwnsServers),
+            Err(AnonymizeError::OwnsBots) => Err(AuthError::DeletionOwnsBots),
+            Err(AnonymizeError::BadMusicQueue) => {
+                eprintln!("ERROR auth anonymize music requester metadata: bad queue JSON");
+                Err(bare(Sentinel::Internal))
+            }
+            Err(AnonymizeError::Db(e)) => Err(e.into()),
+        }
     }
 
     // ------------------------------------------------------------ MFA management

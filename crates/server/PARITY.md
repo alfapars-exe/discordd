@@ -45,7 +45,10 @@ enough to move the rate-limit windows the auth suite measures.
   - the session list and revocation (`/api/users/me/sessions`, one session or
     `others`), password and e-mail change, `forgot-password` (see below) and
     `reset-password`, MFA status and the setup, confirm, cancel, recovery-code
-    and disable actions.
+    and disable actions;
+  - account status, deletion status, disable (with `reactivate` on login)
+    and account deletion, which anonymizes the identity in one transaction
+    as Go does, including the music-queue requester names.
 - **The auth service behind them** (`src/auth/`):
   - registration in one transaction (user, logical session, refresh row), the
     e-mail ban check, the unique-index messages;
@@ -92,6 +95,15 @@ enough to move the rate-limit windows the auth suite measures.
   `sessions`, `auth_sessions`, `password_reset_tokens`, `account_mfa`). The
   only difference seen was the order of sessions active in the same second,
   which is by random id in both servers.
+- **Account lifecycle, end to end** (2026-12-18, `contract/parity/lifecycle.mjs`,
+  52 steps): identical responses and rows for account status with 56
+  restrictions over two pages and the `offset` parsing edge cases, deletion
+  status over 55 owned servers, disable with every body refusal (trailing
+  data, a second value, over 8 KiB, type errors), login while disabled and
+  with `reactivate`, deletion with unknown and case-folded fields, the
+  owner, admin and application refusals, and the rows a deletion leaves
+  (identity, sessions, memberships, friendships, kept bans, the asset
+  cleanup queue and the rewritten music queue).
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -99,7 +111,8 @@ enough to move the rate-limit windows the auth suite measures.
 - **The scripts behind these runs** are in `contract/parity/`: `rows.mjs`
   (database rows), `mfa-login.mjs` (Go enables MFA, the server under test
   serves it), `account.mjs` (the account-security scenario) and `reverse.mjs`
-  (Rust writes, Go reads). Run each against both servers and diff.
+  (Rust writes, Go reads), `lifecycle.mjs` (account status, disable,
+  deletion). Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -139,7 +152,6 @@ Surface suite: **626 / 638** exchanges match. Auth suite: **43 / 43**.
 | Public handlers: verify email, email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
 | Authenticated routes whose handler is not ported, and every route behind the server, permission or admin gates | handler | 501 after the auth gate | each domain's port |
 | Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
-| Login with `reactivate` on a disabled account | restored session | 501 | the account lifecycle port |
 
 These differences are not visible in the contract:
 
@@ -156,7 +168,6 @@ A 501 is deliberate: an unported handler never answers with a guess.
 
 ## Not done yet, in order
 
-1. The rest of the account domain: account status, disable, delete and
-   deletion status, e-mail verification (with the e-mail sender), and the
-   WebSocket ticket together with `/ws`.
+1. The rest of the account domain: e-mail verification (with the e-mail
+   sender) and the WebSocket ticket together with `/ws`.
 2. Then the domains in plan order: users and friends, servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
