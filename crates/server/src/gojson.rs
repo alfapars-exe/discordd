@@ -26,6 +26,9 @@ pub enum DecodeError {
 pub enum Kind {
     Str,
     Bool,
+    /// A `*int64` field: `null` resets it to nil, a number literal must
+    /// parse with strconv.ParseInt (no fraction, no exponent, in range).
+    OptInt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +36,7 @@ pub enum Field {
     Unset,
     Str(String),
     Bool(bool),
+    Int(i64),
 }
 
 impl Field {
@@ -44,6 +48,12 @@ impl Field {
     }
     pub fn boolean(&self) -> bool {
         matches!(self, Field::Bool(true))
+    }
+    pub fn int(&self) -> Option<i64> {
+        match self {
+            Field::Int(n) => Some(*n),
+            _ => None,
+        }
     }
 }
 
@@ -246,7 +256,16 @@ fn decode_full(body: &[u8], spec: &[(&str, Kind)]) -> Decoded {
             continue;
         };
         match (spec[index].1, value) {
+            (Kind::OptInt, Value::Null) => d.fields[index] = Field::Unset,
             (_, Value::Null) => {}
+            (Kind::OptInt, Value::Num(n)) => match n.parse::<i64>() {
+                Ok(v) => d.fields[index] = Field::Int(v),
+                Err(_) => {
+                    if d.result.is_ok() {
+                        d.result = Err(DecodeError::Type);
+                    }
+                }
+            },
             (Kind::Str, Value::Str(s)) => d.fields[index] = Field::Str(s),
             (Kind::Bool, Value::Bool(b)) => d.fields[index] = Field::Bool(b),
             _ => {
@@ -556,6 +575,7 @@ mod tests {
                     Kind::Bool => {
                         assert_eq!(fields[i].boolean(), f[3 + i] == "1", "{line} field {i}")
                     }
+                    Kind::OptInt => unreachable!("no *int64 in these structs"),
                 }
             }
             n += 1;

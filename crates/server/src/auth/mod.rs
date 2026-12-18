@@ -11,6 +11,8 @@ pub mod handlers;
 pub mod repo;
 pub mod user;
 pub mod validate;
+pub mod verification;
+pub mod ws_ticket;
 
 use crate::goresp::{GoError, Sentinel};
 use crate::jwt::{ISSUER, TokenClaims};
@@ -135,6 +137,9 @@ pub struct Auth {
     pub device_enum_limiter: LoginRateLimiter,
     pub forgot_password_limiter: LoginRateLimiter,
     pub reset_password_limiter: LoginRateLimiter,
+    pub verify_email_limiter: LoginRateLimiter,
+    pub ws_ticket_limiter: LoginRateLimiter,
+    pub ws_tickets: ws_ticket::WsTickets,
     pub trusted_proxies: Vec<Prefix>,
     email_configured: bool,
     dummy_hash: String,
@@ -187,6 +192,9 @@ impl Auth {
             device_enum_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
             forgot_password_limiter: LoginRateLimiter::new(3, Duration::from_secs(300)),
             reset_password_limiter: LoginRateLimiter::new(5, Duration::from_secs(300)),
+            verify_email_limiter: LoginRateLimiter::new(10, Duration::from_secs(300)),
+            ws_ticket_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            ws_tickets: ws_ticket::WsTickets::default(),
             email_configured: config.email_configured,
             trusted_proxies: config.trusted_proxies,
             dummy_hash,
@@ -201,6 +209,9 @@ impl Auth {
         self.device_enum_limiter.cleanup();
         self.forgot_password_limiter.cleanup();
         self.reset_password_limiter.cleanup();
+        self.verify_email_limiter.cleanup();
+        self.ws_ticket_limiter.cleanup();
+        self.ws_tickets.sweep();
         let now = Instant::now();
         self.used_refresh
             .lock()

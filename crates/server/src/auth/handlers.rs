@@ -1046,3 +1046,209 @@ mod tests {
         assert_eq!(extract_refresh_token(&h, "body".into()), "body");
     }
 }
+
+// ---------------------------------------------------------------- e-mail verification
+
+/// decodeVerificationBody's MaxBytesReader.
+const MAX_VERIFICATION_BODY: usize = 4096;
+
+/// decodeVerificationBody: one value under 4 KiB and nothing but whitespace
+/// after it, else pkg.ErrBadRequest.
+async fn verification_body(ctx: &mut Ctx, spec: &[(&str, Kind)]) -> Option<Vec<gojson::Field>> {
+    let body = read_body(ctx, MAX_VERIFICATION_BODY + 1).await;
+    decode_verification(&body, spec)
+}
+
+fn decode_verification(body: &[u8], spec: &[(&str, Kind)]) -> Option<Vec<gojson::Field>> {
+    if body.len() > MAX_VERIFICATION_BODY {
+        return None;
+    }
+    let (fields, ok) = gojson::decode_single(body, spec, false);
+    ok.then_some(fields)
+}
+
+/// emailVerificationOwner: the caller, never a bot.
+fn verification_owner(ctx: &Ctx) -> Result<String, Response<Body>> {
+    let Some(user) = &ctx.user else {
+        return Err(go_error(ctx, goresp::Sentinel::Unauthorized));
+    };
+    if user.is_bot {
+        return Err(go_error(ctx, goresp::Sentinel::Forbidden));
+    }
+    Ok(user.id.clone())
+}
+
+fn account_changed() -> Response<Body> {
+    error_code(StatusCode::CONFLICT, "account changed", "ACCOUNT_MISMATCH")
+}
+
+pub fn email_verification_status(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let owner = match verification_owner(&ctx) {
+            Ok(o) => o,
+            Err(res) => return no_store(res),
+        };
+        if query_get(ctx.request.uri().query(), "expected_user_id") != owner {
+            return no_store(account_changed());
+        }
+        no_store(match app.auth.verification_status(&owner).await {
+            Ok(status) => {
+                goresp::success(StatusCode::OK, &status.to_json(app.auth.email_configured()))
+            }
+            Err(e) => auth_error(e, &ctx),
+        })
+    })
+}
+
+pub fn email_verification_request(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        use super::verification::RequestRefusal;
+        let owner = match verification_owner(&ctx) {
+            Ok(o) => o,
+            Err(res) => return no_store(res),
+        };
+        let spec = [
+            ("expected_user_id", Kind::Str),
+            ("generation", Kind::OptInt),
+        ];
+        let Some(f) = verification_body(&mut ctx, &spec).await else {
+            return no_store(go_error(&ctx, goresp::Sentinel::BadRequest));
+        };
+        if f[0].string() != owner {
+            return no_store(account_changed());
+        }
+        let Some(generation) = f[1].int().filter(|g| *g >= 0) else {
+            return no_store(go_error(&ctx, goresp::Sentinel::BadRequest));
+        };
+        no_store(
+            match app.auth.request_verification(&owner, generation).await {
+                Ok(Ok(())) => auth_error(AuthError::NotPorted("verification e-mail"), &ctx),
+                Ok(Err(RequestRefusal::Unavailable)) => error_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "email delivery is not configured",
+                    "EMAIL_DELIVERY_UNAVAILABLE",
+                ),
+                Ok(Err(RequestRefusal::Cooldown)) => with_retry_after(
+                    error_code(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "wait before requesting another link",
+                        "EMAIL_VERIFICATION_COOLDOWN",
+                    ),
+                    60,
+                ),
+                Ok(Err(RequestRefusal::Changed)) => error_code(
+                    StatusCode::CONFLICT,
+                    "email state changed; refresh status",
+                    "EMAIL_STATE_CHANGED",
+                ),
+                Ok(Err(RequestRefusal::NothingToVerify)) => {
+                    go_error(&ctx, goresp::Sentinel::BadRequest)
+                }
+                Err(e) => auth_error(e, &ctx),
+            },
+        )
+    })
+}
+
+pub fn verify_email(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let ip = client_ip(&app, &ctx);
+        if !app.auth.verify_email_limiter.allow(&ip) {
+            return no_store(with_retry_after(
+                error_code(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many verification attempts",
+                    "EMAIL_VERIFICATION_RATE_LIMITED",
+                ),
+                300,
+            ));
+        }
+        let Some(f) = verification_body(&mut ctx, &[("token", Kind::Str)]).await else {
+            return no_store(go_error(&ctx, goresp::Sentinel::BadRequest));
+        };
+        no_store(match app.auth.verify_email(&f[0].string()).await {
+            Ok(true) => goresp::success(StatusCode::OK, "{\"verified\":true}"),
+            Ok(false) => error_code(
+                StatusCode::BAD_REQUEST,
+                "invalid or expired verification link",
+                "EMAIL_VERIFICATION_INVALID",
+            ),
+            Err(e) => auth_error(e, &ctx),
+        })
+    })
+}
+
+// ---------------------------------------------------------------- WebSocket tickets
+
+/// AuthHandler.WSTicket.
+pub fn ws_ticket(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let ip = client_ip(&app, &ctx);
+        if let Some(res) = limited_with(
+            &app.auth.ws_ticket_limiter,
+            &ip,
+            "too many ws-ticket requests, please try again in ",
+        ) {
+            return res;
+        }
+        let Some(user) = &ctx.user else {
+            return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
+        };
+        if user.is_bot {
+            return error_message(
+                StatusCode::FORBIDDEN,
+                "bots must connect via the bot gateway",
+            );
+        }
+        match app
+            .auth
+            .ws_tickets
+            .issue(&user.id, user.token_version, &ctx.session_id)
+        {
+            Some(ticket) => goresp::success(
+                StatusCode::OK,
+                &goresp::Obj::new().str("ticket", &ticket).finish(),
+            ),
+            // pkg.ErrorCtx with a 5xx: the caller's message, code INTERNAL.
+            None => goresp::write_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to issue ws ticket",
+                "INTERNAL",
+                &ctx.request_id,
+            ),
+        }
+    })
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+
+    /// tools/verification-vectors.go: decodeVerificationBody on both structs.
+    #[test]
+    fn verification_bodies_decode_like_go() {
+        let vectors = include_str!("../../tests/verification_go_vectors.txt");
+        let request = [
+            ("expected_user_id", Kind::Str),
+            ("generation", Kind::OptInt),
+        ];
+        let verify = [("token", Kind::Str)];
+        let mut n = 0;
+        for line in vectors.lines().filter(|l| !l.is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let body = hex::decode(f[1]).unwrap();
+            let spec: &[(&str, Kind)] = if f[0] == "request" { &request } else { &verify };
+            let got = decode_verification(&body, spec);
+            assert_eq!(got.is_some(), f[2] == "true", "{line}");
+            if let Some(fields) = got {
+                assert_eq!(hex::encode(fields[0].string()), f[3], "{line}");
+                if f[0] == "request" {
+                    let generation = fields[1].int().map_or("nil".to_string(), |g| g.to_string());
+                    assert_eq!(generation, f[4], "{line}");
+                }
+            }
+            n += 1;
+        }
+        assert_eq!(n, 82);
+    }
+}

@@ -14,6 +14,19 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Auth.Login", crate::auth::handlers::login);
     map.insert("Auth.Refresh", crate::auth::handlers::refresh);
     map.insert("Auth.Logout", crate::auth::handlers::logout);
+    map.insert("Auth.WSTicket", crate::auth::handlers::ws_ticket);
+    map.insert(
+        "EmailVerification.Status",
+        crate::auth::handlers::email_verification_status,
+    );
+    map.insert(
+        "EmailVerification.Request",
+        crate::auth::handlers::email_verification_request,
+    );
+    map.insert(
+        "EmailVerification.Verify",
+        crate::auth::handlers::verify_email,
+    );
     map.insert("Auth.LogoutAll", crate::auth::handlers::logout_all);
     map.insert("Auth.Me", crate::auth::handlers::me);
     map.insert("Auth.ListSessions", crate::auth::handlers::list_sessions);

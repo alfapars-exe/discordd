@@ -46,6 +46,10 @@ enough to move the rate-limit windows the auth suite measures.
     `others`), password and e-mail change, `forgot-password` (see below) and
     `reset-password`, MFA status and the setup, confirm, cancel, recovery-code
     and disable actions;
+  - e-mail verification: the status, the link request (every refusal; the
+    e-mail itself is listed below), the single-use link with its per-IP
+    limit, and `POST /api/auth/ws-ticket` (the ticket store is in
+    `auth/ws_ticket.rs`; `/ws` will consume it);
   - account status, deletion status, disable (with `reactivate` on login)
     and account deletion, which anonymizes the identity in one transaction
     as Go does, including the music-queue requester names;
@@ -167,6 +171,17 @@ enough to move the rate-limit windows the auth suite measures.
   discarded `avatar_url`, taken and case-only username changes) with the
   friends' notifications as the actor and the friend opt out, and the
   member's `last_seen_at`, hidden in invisible mode.
+- **E-mail verification and WebSocket tickets, end to end** (2026-12-18,
+  `contract/parity/verification.mjs`, 52 recorded results, no e-mail provider):
+  identical responses (with `Cache-Control: no-store`), token rows, user
+  columns and per-table row counts for the status (verified, a missing
+  address with a stale verification time, the cooldown, query parsing), the
+  link request's body rules (4 KiB limit, trailing data, `null`, fractional
+  and string generations, folded keys) and refusals, links written behind
+  the server's back (unknown, expired, stale generation, changed address,
+  upper-case hex, reuse), the verify limit, and ws-ticket issuing with the
+  bot refusal and the limit that runs before it. The body rules are also
+  checked against 82 vectors from Go (`tools/verification-vectors.go`).
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -176,8 +191,9 @@ enough to move the rate-limit windows the auth suite measures.
   serves it), `account.mjs` (the account-security scenario) and `reverse.mjs`
   (Rust writes, Go reads), `lifecycle.mjs` (account status, disable,
   deletion), `friends.mjs` (friends and blocks), `users.mjs` (notes,
-  preferences, prompt flags) and `profile.mjs` (showcase, audience, profile
-  update); the last two use the shared `harness.mjs`. Run each against both servers and diff.
+  preferences, prompt flags), `profile.mjs` (showcase, audience, profile
+  update) and `verification.mjs` (e-mail verification, ws tickets); the last
+  three use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -214,7 +230,8 @@ Surface suite: **626 / 638** exchanges match. Auth suite: **43 / 43**.
 |---|---|---|---|
 | `/api/health` `checks.account_asset_cleanup` | job status object | absent | the account asset cleanup job |
 | `forgot-password` with e-mail configured (`RESEND_API_KEY`, `RESEND_FROM`, `APP_URL`) | reset e-mail sent | 501 | the e-mail domain (Resend sender); without e-mail both answer 400 |
-| Public handlers: verify email, email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
+| E-mail verification request with e-mail configured, past every refusal | token row stored, link sent | 501, nothing stored | the e-mail domain; without e-mail both answer 503. The refusals that need a configured provider (stale generation, nothing to verify, cooldown) are ported but only unit-reviewed: the parity run has no provider |
+| Public handlers: email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
 | Authenticated routes whose handler is not ported, and every route behind the server, permission or admin gates | handler | 501 after the auth gate | each domain's port |
 | Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
 
@@ -261,8 +278,8 @@ A 501 is deliberate: an unported handler never answers with a guess.
 
 ## Not done yet, in order
 
-1. The rest of the account domain: e-mail verification (with the e-mail
-   sender) and the WebSocket ticket together with `/ws`.
+1. `/ws` consumes the tickets issued here; it is ported with the WebSocket
+   hub.
 2. The rest of the user domain goes with the other domains: avatars,
    banners and wallpapers with uploads;
    cosmetics, entrance sounds, notifications, reminders, saved messages,

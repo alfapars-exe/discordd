@@ -52,7 +52,7 @@ export async function open(exe, port) {
     const r = await fetch(base + path, { method, headers: { "Content-Type": "application/json", ...headers }, body });
     const text = await r.text();
     let json = null; try { json = JSON.parse(text); } catch {}
-    return { status: r.status, json, text, retry: r.headers.get("retry-after"), type: r.headers.get("content-type") };
+    return { status: r.status, json, text, retry: r.headers.get("retry-after"), type: r.headers.get("content-type"), cache: r.headers.get("cache-control") };
   };
   const users = {};
   let n = 0;
