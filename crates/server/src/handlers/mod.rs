@@ -67,5 +67,20 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Block.ListBlocked", crate::social::handlers::list_blocked);
     map.insert("Block.BlockUser", crate::social::handlers::block_user);
     map.insert("Block.UnblockUser", crate::social::handlers::unblock_user);
+    map.insert(
+        "DownloadPrompt.Dismiss",
+        crate::users::handlers::dismiss_download_prompt,
+    );
+    map.insert(
+        "DownloadPrompt.DismissWelcome",
+        crate::users::handlers::dismiss_welcome,
+    );
+    map.insert("UserNote.Get", crate::users::handlers::get_note);
+    map.insert("UserNote.Set", crate::users::handlers::set_note);
+    map.insert("Preferences.Get", crate::users::handlers::get_preferences);
+    map.insert(
+        "Preferences.Update",
+        crate::users::handlers::update_preferences,
+    );
     map
 }

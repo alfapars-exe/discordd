@@ -168,13 +168,14 @@ pub fn social_email_allowed(raw: Option<&str>) -> bool {
 }
 
 impl Value {
-    /// The scalar part of a value; containers become `Other`.
+    /// The scalar part of a value; containers become an empty array.
     fn shallow(&self) -> Value {
         match self {
             Value::Null => Value::Null,
             Value::Bool(b) => Value::Bool(*b),
             Value::Str(s) => Value::Str(s.clone()),
-            Value::Other | Value::Object(_) => Value::Other,
+            Value::Num(n) => Value::Num(n.clone()),
+            Value::Array(_) | Value::Object(_) => Value::Array(Vec::new()),
         }
     }
 }

@@ -41,6 +41,7 @@ pub struct App {
     pub state: crate::state::State,
     pub auth: crate::auth::Auth,
     pub social: crate::social::Social,
+    pub users: crate::users::Users,
 }
 
 impl App {
@@ -51,6 +52,7 @@ impl App {
         state: crate::state::State,
         auth: crate::auth::Auth,
         social: crate::social::Social,
+        users: crate::users::Users,
     ) -> Self {
         let table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
         App {
@@ -61,6 +63,7 @@ impl App {
             state,
             auth,
             social,
+            users,
         }
     }
 }

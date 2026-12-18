@@ -1,0 +1,73 @@
+// Shared setup for the parity scenarios: a fresh database from the e2e
+// fixture, one server binary on it, psql through the fixture container, and
+// response summaries that hide ids and timestamps.
+// Needs HICHAT_E2E_POSTGRES_DSN (contract/README.md) and
+// HICHAT_E2E_PG_CONTAINER, the fixture container's name.
+import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../..", import.meta.url));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function open(exe, port) {
+  const container = process.env.HICHAT_E2E_PG_CONTAINER;
+  if (!container) throw new Error("set HICHAT_E2E_PG_CONTAINER");
+  const runId = `run-${Math.floor(Date.now() / 1000)}-${process.pid}-${randomBytes(8).toString("hex")}`;
+  const runDir = join(root, "e2e", ".tmp", runId);
+  mkdirSync(join(runDir, "bin"), { recursive: true });
+  writeFileSync(join(runDir, "owner.json"), JSON.stringify({ pid: process.pid }));
+  const fixture = join(runDir, "bin", "fx.exe");
+  const fxEnv = { ...process.env, HICHAT_PG_CA_PEM: "", HICHAT_PG_CERT_PEM: "", HICHAT_PG_KEY_PEM: "" };
+  let server = null;
+  let created = false;
+  const stop = () => { if (server) spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" }); server = null; };
+  process.on("exit", () => { stop(); if (created) spawnSync(fixture, ["drop", runDir, runId], { env: fxEnv, stdio: "ignore" }); rmSync(runDir, { recursive: true, force: true }); });
+
+  if (spawnSync("go", ["build", "-o", fixture, join(root, "e2e", "scripts", "pg-fixture.go")], { cwd: join(root, "server"), env: { ...process.env, CGO_ENABLED: "0" } }).status !== 0) throw new Error("fixture build");
+  const c = spawnSync(fixture, ["create", runDir, runId], { env: fxEnv, encoding: "utf8" });
+  if (c.status !== 0) throw new Error(c.stderr);
+  created = true;
+  const url = JSON.parse(readFileSync(join(runDir, "hichat-e2e-postgres.json"), "utf8")).url;
+  const dbName = new URL(url.replace(/^postgres(ql)?:/, "http:")).pathname.slice(1);
+
+  server = spawn(resolve(exe), [], { cwd: runDir, env: { ...process.env, SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
+    JWT_SECRET: "hichat-playwright-e2e-secret-key-not-for-production-use", ENCRYPTION_KEY: "0123456789abcdef".repeat(4),
+    LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development" }, stdio: "ignore" });
+  server.on("error", (e) => { console.error(e); process.exit(2); });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; ; i++) {
+    try { if ((await fetch(`${base}/api/health`)).ok) break; } catch {}
+    if (i > 400) throw new Error("not healthy");
+    await sleep(500);
+  }
+
+  const q = (sql) => spawnSync("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-F", "|", "-v", "ON_ERROR_STOP=1"], { input: sql, encoding: "utf8" }).stdout.trim();
+  const ids = new Map();
+  const label = (v) => { if (!ids.has(v)) ids.set(v, `id${ids.size}`); return ids.get(v); };
+  const anon = (s) => typeof s === "string" ? s.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b[0-9a-f]{16}\b/g, label) : s;
+  const call = async (method, path, body, headers = {}) => {
+    const r = await fetch(base + path, { method, headers: { "Content-Type": "application/json", ...headers }, body });
+    const text = await r.text();
+    let json = null; try { json = JSON.parse(text); } catch {}
+    return { status: r.status, json, text, retry: r.headers.get("retry-after"), type: r.headers.get("content-type") };
+  };
+  const users = {};
+  let n = 0;
+  const register = async (names) => {
+    for (const u of names) {
+      const r = await call("POST", "/api/auth/register", JSON.stringify({ username: u, password: "password123", email: `${u}@x.io` }), { "X-Forwarded-For": `203.0.113.${++n}` });
+      users[u] = { id: r.json.data.user.id, token: r.json.data.access_token };
+      label(users[u].id);
+    }
+  };
+  const as = (u) => ({ Authorization: `Bearer ${users[u].token}` });
+  // Every table's row count but app_logs: Go also stores each 5xx "server
+  // error" log line there, which Rust does not yet (PARITY.md).
+  const tables = () => q(`SELECT string_agg(t.tablename || '=' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', t.schemaname, t.tablename), false, true, '')))[1]::text, ',' ORDER BY t.tablename) FROM pg_tables t WHERE t.schemaname='public' AND t.tablename <> 'app_logs'`);
+  // The child server keeps the event loop alive: end the run explicitly.
+  const done = (out) => { if (out !== undefined) console.log(JSON.stringify(out, null, 1)); process.exit(0); };
+  return { q, call, label, anon, users, register, as, tables, done };
+}

@@ -61,7 +61,17 @@ enough to move the rate-limit windows the auth suite measures.
     the stored preferences as Go's struct decoding does (vectors from
     `tools/social-policy-vectors.go`). The shared SocialAction limiter (20 a
     minute, 30 s cooldown) runs inside the handlers, after the account
-    check, as in Go.
+    check, as in Go;
+  - user notes (`/api/users/{userId}/note`), the download-prompt and
+    welcome flags, and preferences (`/api/users/me/preferences`, in
+    `src/users/`). Preferences follow Go's JSON byte for byte: the patch is
+    validated as `map[string]any`, the stored document is filtered and
+    re-marshalled at the top level and in `voice_settings` only on reads,
+    and fully (sorted keys, number literals kept, HTML escapes) on writes,
+    under the same `FOR UPDATE` transaction and the 64 KiB patch and
+    256 KiB stored limits. The two decoder reads over the MaxBytesReader
+    answer 413 or 400 where Go does (vectors from
+    `tools/preferences-vectors.go`).
 - **The auth service behind them** (`src/auth/`):
   - registration in one transaction (user, logical session, refresh row), the
     e-mail ban check, the unique-index messages;
@@ -126,6 +136,15 @@ enough to move the rate-limit windows the auth suite measures.
   pending-DM acceptance, the e-mail queue and the limiter. One difference is
   normalized in the script: on Windows, Go's coarse clock can report a fresh
   30-second cooldown as 31 seconds.
+- **Notes, preferences and the prompt flags, end to end** (2026-12-18,
+  `contract/parity/users.mjs`, 80 steps): identical responses (the raw
+  preference bytes included), stored documents and per-table row counts for
+  bad bodies, trailing data, oversized bodies and patches, every account
+  check, note normalization and its error order, duplicate and case-folded
+  keys, number literals, device-local filtering, stored documents written
+  behind the server's back (unsorted, unknown namespaces, a non-object
+  `voice_settings`, trailing data, `null`, invalid JSON, an array) and the
+  stored-size limit.
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -134,7 +153,8 @@ enough to move the rate-limit windows the auth suite measures.
   (database rows), `mfa-login.mjs` (Go enables MFA, the server under test
   serves it), `account.mjs` (the account-security scenario) and `reverse.mjs`
   (Rust writes, Go reads), `lifecycle.mjs` (account status, disable,
-  deletion), `friends.mjs` (friends and blocks). Run each against both servers and diff.
+  deletion), `friends.mjs` (friends and blocks), `users.mjs` (notes,
+  preferences, prompt flags; it uses the shared `harness.mjs`). Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -192,9 +212,15 @@ These differences are not visible in the contract:
 - **WebSocket events are dropped** until `/ws` is ported, since no client
   can be connected (`src/hub.rs` marks each call site): `friend_request_create`,
   `friend_request_accept`, `friend_request_decline`, `friend_remove`,
-  `user_block`, `user_unblock`, `dm_request_accept`, `notification_create`
-  and `notification_read`, and the game-activity reconcile after a
-  relationship change.
+  `user_block`, `user_unblock`, `dm_request_accept`, `notification_create`,
+  `notification_read`, `preferences_changed` and
+  `profile_audience_invalidated`, and the game-activity reconcile after a
+  relationship or preference change. Go's lookup of the viewers that
+  `profile_audience_invalidated` goes to only reads, so it is skipped; the
+  old and new audience are still parsed, and a bad stored audience fails
+  the update with a 500 as in Go.
+- **413 responses from MaxBytesReader** carry `Connection: close` in Go;
+  Rust keeps the connection.
 - **`%q` in "user … not found"** escapes what `unicode.IsPrint` rejects;
   Rust's table covers controls, separators, format and private-use
   characters but keeps unassigned code points, which Go escapes.
@@ -205,7 +231,8 @@ A 501 is deliberate: an unported handler never answers with a guess.
 
 1. The rest of the account domain: e-mail verification (with the e-mail
    sender) and the WebSocket ticket together with `/ws`.
-2. The rest of the user domain: profile update, profile showcase, user
-   notes, preferences, avatars and banners, and the other `/api/users/me`
-   routes.
+2. The rest of the user domain: profile update, public profile and the
+   profile showcase. Avatars, banners and wallpapers go with uploads;
+   cosmetics, entrance sounds, notifications, reminders, saved messages,
+   spam, media labels, exports, devices and badges go with their domains.
 3. Then the domains in plan order: servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

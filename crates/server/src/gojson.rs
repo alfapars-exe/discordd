@@ -47,13 +47,15 @@ impl Field {
     }
 }
 
-/// A parsed JSON value; only what struct decoding needs. Object members keep
-/// their order and duplicates, as Go's decoder walks them.
+/// A parsed JSON value. Object members keep their order and duplicates, as
+/// Go's decoder walks them; numbers keep their literal text (json.Number).
+#[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
     Bool(bool),
     Str(String),
-    Other,
+    Num(String),
+    Array(Vec<Value>),
     Object(Vec<(String, Value)>),
 }
 
@@ -83,6 +85,117 @@ pub fn parse_document(body: &[u8]) -> Option<Value> {
     let value = p.value(0)?;
     p.ws();
     (p.i == body.len()).then_some(value)
+}
+
+/// How far the first JSON value in `body` goes, as json.Decoder sees it
+/// while it still has input to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scan {
+    /// Only whitespace.
+    Empty,
+    /// A whole value ending at this offset.
+    Complete(usize),
+    /// A syntax error inside the input.
+    Syntax,
+    /// The input ended inside the value.
+    Incomplete,
+}
+
+/// The first value of `body` (whitespace before it skipped). A failure at the
+/// very end of the input is `Incomplete`: the decoder would read on.
+pub fn scan_first(body: &[u8]) -> Scan {
+    let mut p = Parser { b: body, i: 0 };
+    p.ws();
+    if p.i >= body.len() {
+        return Scan::Empty;
+    }
+    match p.value(0) {
+        Some(_) => Scan::Complete(p.i),
+        None if p.i >= body.len() => Scan::Incomplete,
+        None => Scan::Syntax,
+    }
+}
+
+/// The members of a top-level object document with each value's byte span,
+/// as json.Unmarshal into map[string]json.RawMessage reads them (keys
+/// unquoted, in document order, duplicates kept). None unless the whole
+/// document is one object (`null` included: the map stays nil).
+pub fn object_spans(body: &[u8]) -> Option<Vec<(String, std::ops::Range<usize>)>> {
+    parse_document(body)?;
+    let mut p = Parser { b: body, i: 0 };
+    p.ws();
+    if !p.eat(b'{') {
+        return None;
+    }
+    let mut out = Vec::new();
+    p.ws();
+    if p.eat(b'}') {
+        return Some(out);
+    }
+    loop {
+        p.ws();
+        let key = p.string()?;
+        p.ws();
+        p.eat(b':');
+        p.ws();
+        let start = p.i;
+        p.value(1)?;
+        out.push((key, start..p.i));
+        p.ws();
+        if p.eat(b',') {
+            continue;
+        }
+        p.eat(b'}');
+        return Some(out);
+    }
+}
+
+/// json.Compact with HTML escaping, as json.Marshal writes a RawMessage:
+/// whitespace outside strings goes, `<`, `>`, `&`, U+2028 and U+2029 are
+/// escaped, everything else is kept byte for byte.
+pub fn compact_html(raw: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut in_str = false;
+    let mut i = 0;
+    while i < raw.len() {
+        let c = raw[i];
+        if in_str {
+            match c {
+                b'\\' => {
+                    out.push(c);
+                    if let Some(n) = raw.get(i + 1) {
+                        out.push(*n);
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    in_str = false;
+                    out.push(c);
+                }
+                b'<' => out.extend_from_slice(b"\\u003c"),
+                b'>' => out.extend_from_slice(b"\\u003e"),
+                b'&' => out.extend_from_slice(b"\\u0026"),
+                0xE2 if raw.get(i + 1) == Some(&0x80)
+                    && matches!(raw.get(i + 2), Some(0xA8 | 0xA9)) =>
+                {
+                    out.extend_from_slice(if raw[i + 2] == 0xA8 {
+                        b"\\u2028"
+                    } else {
+                        b"\\u2029"
+                    });
+                    i += 2;
+                }
+                _ => out.push(c),
+            }
+        } else if c == b'"' {
+            in_str = true;
+            out.push(c);
+        } else if !matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+            out.push(c);
+        }
+        i += 1;
+    }
+    go_lossy(&out)
 }
 
 struct Decoded {
@@ -219,18 +332,19 @@ impl Parser<'_> {
             }
             b'[' => {
                 self.i += 1;
+                let mut items = Vec::new();
                 self.ws();
                 if self.eat(b']') {
-                    return Some(Value::Other);
+                    return Some(Value::Array(items));
                 }
                 loop {
-                    self.value(depth + 1)?;
+                    items.push(self.value(depth + 1)?);
                     self.ws();
                     if self.eat(b',') {
                         continue;
                     }
                     if self.eat(b']') {
-                        return Some(Value::Other);
+                        return Some(Value::Array(items));
                     }
                     return None;
                 }
@@ -239,7 +353,12 @@ impl Parser<'_> {
             b't' => self.literal(b"true").then_some(Value::Bool(true)),
             b'f' => self.literal(b"false").then_some(Value::Bool(false)),
             b'n' => self.literal(b"null").then_some(Value::Null),
-            b'-' | b'0'..=b'9' => self.number().then_some(Value::Other),
+            b'-' | b'0'..=b'9' => {
+                let start = self.i;
+                self.number().then(|| {
+                    Value::Num(String::from_utf8_lossy(&self.b[start..self.i]).into_owned())
+                })
+            }
             _ => None,
         }
     }

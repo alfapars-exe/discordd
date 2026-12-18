@@ -171,6 +171,9 @@ impl Sentinel {
 pub struct GoError {
     pub sentinel: Sentinel,
     pub detail: Option<String>,
+    /// The whole err.Error() text, for a chain that does not start with the
+    /// sentinel ("update preferences: …: bad request").
+    pub text: Option<String>,
 }
 
 impl GoError {
@@ -178,15 +181,29 @@ impl GoError {
         GoError {
             sentinel,
             detail: Some(detail.into()),
+            text: None,
         }
     }
     pub fn bare(sentinel: Sentinel) -> Self {
         GoError {
             sentinel,
             detail: None,
+            text: None,
+        }
+    }
+    /// An error whose message is `text` as a whole and whose chain holds
+    /// `sentinel` somewhere.
+    pub fn chain(sentinel: Sentinel, text: impl Into<String>) -> Self {
+        GoError {
+            sentinel,
+            detail: None,
+            text: Some(text.into()),
         }
     }
     pub fn message(&self) -> String {
+        if let Some(t) = &self.text {
+            return t.clone();
+        }
         match &self.detail {
             Some(d) => format!("{}: {d}", self.sentinel.text()),
             None => self.sentinel.text().to_string(),
