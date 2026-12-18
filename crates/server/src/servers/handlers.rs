@@ -373,3 +373,58 @@ pub fn reorder_roles(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         respond(&ctx.request_id, result)
     })
 }
+
+/// GET /api/servers/{serverId}/members.
+pub fn list_members(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let result = app.servers.members(&ctx.server_id, ctx.user.as_ref()).await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// GET /api/servers/{serverId}/members/{id}.
+pub fn get_member(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let id = ctx.path_value("id");
+        let result = app
+            .servers
+            .member(&ctx.server_id, &id, ctx.user.as_ref())
+            .await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// PATCH /api/servers/{serverId}/members/{id}/nickname.
+pub fn set_nickname(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let Some(actor) = ctx.user.clone() else {
+            return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
+        };
+        let target = ctx.path_value("id");
+        if target.is_empty() {
+            return error_message(StatusCode::BAD_REQUEST, "missing target user id");
+        }
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let (f, decoded) = gojson::decode(&body, &[("nickname", Kind::OptStr)]);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        let requested = match &f[0] {
+            gojson::Field::Str(s) => Some(s.clone()),
+            _ => None,
+        };
+        let Ok(nickname) = super::members::validate_nickname(requested) else {
+            return goresp::error_code(
+                StatusCode::BAD_REQUEST,
+                "invalid nickname",
+                "VALIDATION_FAILED",
+            );
+        };
+        let result = app
+            .servers
+            .set_nickname(&ctx.server_id, &actor, &target, &nickname)
+            .await;
+        respond(&ctx.request_id, result)
+    })
+}

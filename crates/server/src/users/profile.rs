@@ -193,27 +193,7 @@ fn time_json(micros: Option<i64>) -> String {
 
 /// json.Marshal(models.ToMemberWithRoles(user, nil)).
 fn member_json(u: &User) -> String {
-    let mut o = Obj::new()
-        .str("id", &u.id)
-        .str("username", &u.username)
-        .opt_str("display_name", u.display_name.as_deref())
-        .opt_str("avatar_url", u.avatar_url.as_deref())
-        .str("status", &u.status)
-        .opt_str("custom_status", u.custom_status.as_deref())
-        .str("created_at", &time_json(u.created_at))
-        .raw("roles", "[]")
-        .raw("effective_permissions", "0");
-    // Invisible mode hides the offline-transition time.
-    if let Some(seen) = u.last_seen_at.filter(|_| u.pref_status != "offline") {
-        o = o.str("last_seen_at", &rfc3339_nano(seen));
-    }
-    o.opt_str("avatar_animated_url", u.avatar_animated_url.as_deref())
-        .opt_str("banner_url", u.banner_url.as_deref())
-        .opt_str("banner_animated_url", u.banner_animated_url.as_deref())
-        .opt_str("bio", u.bio.as_deref())
-        .opt_str("pronouns", u.pronouns.as_deref())
-        .opt_str("accent_color", u.accent_color.as_deref())
-        .finish()
+    crate::servers::members::Member::from_user(u, Vec::new()).to_json()
 }
 
 /// json.Marshal(models.ToUserProfile(user)).
@@ -282,7 +262,7 @@ impl Users {
     // ------------------------------------------------------------ audience
 
     /// profileAudiencePolicy.CanView.
-    pub(super) async fn can_view(
+    pub(crate) async fn can_view(
         db: &mut PgConnection,
         viewer: &str,
         target: &str,

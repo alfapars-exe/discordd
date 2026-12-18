@@ -174,17 +174,22 @@ macro_rules! role_columns {
 
 impl Role {
     pub fn from_row(row: &PgRow) -> DbResult<Role> {
+        Self::from_row_at(row, 0)
+    }
+
+    /// The role columns starting at index `at`.
+    pub fn from_row_at(row: &PgRow, at: usize) -> DbResult<Role> {
         Ok(Role {
-            id: row.try_get(0)?,
-            server_id: required(row.try_get(1)?, "server_id")?,
-            name: row.try_get(2)?,
-            color: required(row.try_get(3)?, "color")?,
-            position: row.try_get(4)?,
-            permissions: row.try_get(5)?,
-            is_default: go_bool(row.try_get(6)?)?,
-            is_owner: go_bool(row.try_get(7)?)?,
-            mentionable: go_bool(row.try_get(8)?)?,
-            created_at: Some(required(row.try_get(9)?, "created_at")?),
+            id: row.try_get(at)?,
+            server_id: required(row.try_get(at + 1)?, "server_id")?,
+            name: row.try_get(at + 2)?,
+            color: required(row.try_get(at + 3)?, "color")?,
+            position: row.try_get(at + 4)?,
+            permissions: row.try_get(at + 5)?,
+            is_default: go_bool(row.try_get(at + 6)?)?,
+            is_owner: go_bool(row.try_get(at + 7)?)?,
+            mentionable: go_bool(row.try_get(at + 8)?)?,
+            created_at: Some(required(row.try_get(at + 9)?, "created_at")?),
         })
     }
 
