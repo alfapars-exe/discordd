@@ -58,10 +58,15 @@ try {
   out.loginLastSeen = login.data.user.last_seen_at;
   r = await post("/api/auth/logout-all", { expected_user_id: me.id, password: "wrong-password" }, { Authorization: `Bearer ${refreshed.data.access_token}` });
   out.logoutAllWrong = r.status;
-  const q = (sql) => spawnSync("docker", ["exec", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-F", "|", "-c", sql], { encoding: "utf8" }).stdout.trim();
+  const q = (sql) => {
+  // A failed statement throws: a scenario must not run on a setup that did not happen.
+  const r = spawnSync("docker", ["exec", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-F", "|", "-v", "ON_ERROR_STOP=1", "-c", sql], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`psql: ${r.stderr.trim()}`);
+  return r.stdout.trim();
+};
   out.users = q("SELECT username, display_name, email, status, pref_status, language, dm_privacy, token_version, length(id), last_seen_at IS NULL, is_platform_admin FROM users");
   out.sessions = q("SELECT length(id), refresh_token = refresh_token_hash, length(refresh_token_hash), extract(microseconds from expires_at)::bigint % 1000000, round(extract(epoch from expires_at - created_at)/86400), auth_session_id IS NOT NULL, token_version, device_id IS NULL FROM sessions ORDER BY created_at");
-  out.authSessions = q("SELECT length(id), client_type, user_agent, octet_length(user_agent), token_version, revoked_at IS NULL, round((expires_at - created_at)/86400.0), last_active_at >= created_at FROM auth_sessions ORDER BY created_at, client_type");
+  out.authSessions = q("SELECT length(id), client_type, user_agent, octet_length(user_agent), token_version, revoked_at IS NULL, round((expires_at - created_at)/86400.0), last_active_at >= created_at FROM auth_sessions ORDER BY client_type");
   out.mfa = q("SELECT attempt_count, attempt_window > 0, secret IS NULL, recovery_hashes, last_step FROM account_mfa");
   console.log(JSON.stringify(out, null, 1));
 } finally { cleanup(); }

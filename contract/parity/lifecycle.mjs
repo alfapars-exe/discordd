@@ -57,7 +57,12 @@ if (c.status !== 0) throw new Error(c.stderr);
 created = true;
 const url = JSON.parse(readFileSync(join(runDir, "hichat-e2e-postgres.json"), "utf8")).url;
 const dbName = new URL(url.replace(/^postgres(ql)?:/, "http:")).pathname.slice(1);
-const q = (sql) => spawnSync("docker", ["exec", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-F", "|", "-c", sql], { encoding: "utf8" }).stdout.trim();
+const q = (sql) => {
+  // A failed statement throws: a scenario must not run on a setup that did not happen.
+  const r = spawnSync("docker", ["exec", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-F", "|", "-v", "ON_ERROR_STOP=1", "-c", sql], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`psql: ${r.stderr.trim()}`);
+  return r.stdout.trim();
+};
 const base = `http://127.0.0.1:${PORT}`;
 const call = async (method, path, body, headers = {}) => {
   const r = await fetch(base + path, { method, headers: { "Content-Type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
@@ -177,7 +182,7 @@ try {
   q(`INSERT INTO channels(id,name,type,server_id) VALUES ('ch1','music','voice','srv1')`);
   q(`INSERT INTO music_sessions(channel_id,server_id,queue_json) VALUES ('ch1','srv1','[ {"requested_by_user_id":"${uid}","requested_by_name":"Life","title":"<a&b>","d":1.50}, {"requested_by_user_id":"${vid}","requested_by_name":"Owner"} ]')`);
   q(`INSERT INTO server_members(server_id,user_id) VALUES ('srv2','${uid}')`);
-  q(`INSERT INTO friendships(user_id,friend_id,status) VALUES ('${uid}','${vid}','accepted')`);
+  q(`INSERT INTO friendships(id,user_id,friend_id,status) VALUES ('fr1','${uid}','${vid}','accepted')`);
   out.delOk = sum(await del(tu, JSON.stringify(dgood(uid))));
   out.delRows = q(`SELECT username LIKE 'deleted_%', length(username), display_name, email IS NULL, password_hash, status, avatar_url IS NULL, bio IS NULL, deleted_at IS NOT NULL, token_version, created_at = '1970-01-01 00:00:00+00' FROM users WHERE id='${uid}'`);
   out.delOther = q(`SELECT (SELECT count(*) FROM auth_sessions WHERE user_id='${uid}'), (SELECT count(*) FROM sessions WHERE user_id='${uid}'), (SELECT count(*) FROM server_members WHERE user_id='${uid}'), (SELECT count(*) FROM friendships WHERE user_id='${uid}' OR friend_id='${uid}'), (SELECT count(*) FROM bans WHERE user_id='${uid}'), (SELECT string_agg(file_url, ',') FROM account_asset_cleanup), (SELECT disabled_at IS NOT NULL FROM account_lifecycle WHERE user_id='${uid}')`);

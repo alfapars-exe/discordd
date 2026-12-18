@@ -46,7 +46,12 @@ if (c.status !== 0) throw new Error(c.stderr);
 created = true;
 const url = JSON.parse(readFileSync(join(runDir, "hichat-e2e-postgres.json"), "utf8")).url;
 const dbName = new URL(url.replace(/^postgres(ql)?:/, "http:")).pathname.slice(1);
-const q = (sql) => spawnSync("docker", ["exec", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-F", "|", "-c", sql], { encoding: "utf8" }).stdout.trim();
+const q = (sql) => {
+  // A failed statement throws: a scenario must not run on a setup that did not happen.
+  const r = spawnSync("docker", ["exec", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-F", "|", "-v", "ON_ERROR_STOP=1", "-c", sql], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`psql: ${r.stderr.trim()}`);
+  return r.stdout.trim();
+};
 const base = `http://127.0.0.1:${PORT}`;
 const ids = new Map();
 const label = (v) => { if (!ids.has(v)) ids.set(v, `id${ids.size}`); return ids.get(v); };
