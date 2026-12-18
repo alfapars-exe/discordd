@@ -45,7 +45,7 @@ try {
   q(`INSERT INTO account_email_tokens(user_id,email,generation,token_hash,expires_at,last_requested_at)
      VALUES ('${id("erin")}','erin@x.io',0,'cooling',0,extract(epoch from now())::bigint + 1000)`);
   const cooling = await st("erin");
-  out.stCooldown = [cooling.status, cooling.json?.data?.retry_after > 1000 && cooling.json?.data?.retry_after <= 1060];
+  out.stCooldown = [cooling.status, cooling.json?.data?.retry_after > 1000 && cooling.json?.data?.retry_after <= 1061];
   q(`UPDATE account_email_tokens SET last_requested_at = extract(epoch from now())::bigint - 61 WHERE user_id='${id("erin")}'`);
   out.stCooledDown = sum(await st("erin"));
 

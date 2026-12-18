@@ -182,6 +182,11 @@ enough to move the rate-limit windows the auth suite measures.
   upper-case hex, reuse), the verify limit, and ws-ticket issuing with the
   bot refusal and the limit that runs before it. The body rules are also
   checked against 82 vectors from Go (`tools/verification-vectors.go`).
+  `verification-provider.mjs` repeats the link request with a dummy provider
+  configured (and outbound HTTPS pointed at a closed local port): the status
+  with `delivery_available`, stale generations, an address already verified,
+  no address and the cooldown answer identically, and no e-mail job is
+  queued. Nothing there passes every refusal, so nothing is sent.
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -192,8 +197,9 @@ enough to move the rate-limit windows the auth suite measures.
   (Rust writes, Go reads), `lifecycle.mjs` (account status, disable,
   deletion), `friends.mjs` (friends and blocks), `users.mjs` (notes,
   preferences, prompt flags), `profile.mjs` (showcase, audience, profile
-  update) and `verification.mjs` (e-mail verification, ws tickets); the last
-  three use the shared `harness.mjs`. Run each against both servers and diff.
+  update), `verification.mjs` (e-mail verification, ws tickets) and
+  `verification-provider.mjs` (the same with a dummy provider); the last
+  four use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -230,7 +236,7 @@ Surface suite: **626 / 638** exchanges match. Auth suite: **43 / 43**.
 |---|---|---|---|
 | `/api/health` `checks.account_asset_cleanup` | job status object | absent | the account asset cleanup job |
 | `forgot-password` with e-mail configured (`RESEND_API_KEY`, `RESEND_FROM`, `APP_URL`) | reset e-mail sent | 501 | the e-mail domain (Resend sender); without e-mail both answer 400 |
-| E-mail verification request with e-mail configured, past every refusal | token row stored, link sent | 501, nothing stored | the e-mail domain; without e-mail both answer 503. The refusals that need a configured provider (stale generation, nothing to verify, cooldown) are ported but only unit-reviewed: the parity run has no provider |
+| E-mail verification request with e-mail configured, past every refusal | token row stored, link sent | 501, nothing stored | the e-mail domain; without e-mail both answer 503, and every refusal before the send matches (`verification-provider.mjs`) |
 | Public handlers: email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
 | Authenticated routes whose handler is not ported, and every route behind the server, permission or admin gates | handler | 501 after the auth gate | each domain's port |
 | Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
@@ -268,8 +274,10 @@ These differences are not visible in the contract:
   entry goes. Rust reads the row each time, so it is never stale, at the
   cost of one primary-key read per request (weigh it in the Phase 2 latency
   gate). Through the API both servers show a profile change at once.
-- **413 responses from MaxBytesReader** carry `Connection: close` in Go;
-  Rust keeps the connection.
+- **A body past a MaxBytesReader limit** makes Go close the connection after
+  the reply (`Connection: close`), whatever the status: the 413s and, for
+  example, the 400 of an e-mail verification body over 4 KiB. Rust keeps the
+  connection.
 - **`%q` in "user … not found"** escapes what `unicode.IsPrint` rejects;
   Rust's table covers controls, separators, format and private-use
   characters but keeps unassigned code points, which Go escapes.
