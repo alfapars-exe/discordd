@@ -12,6 +12,22 @@ impl Hub {
     /// Hub.BroadcastToServer(server, ws.Event{Op: op, Data: data()}).
     pub fn to_server(&self, _server: &str, _op: &'static str, _data: impl FnOnce() -> String) {}
 
+    /// broadcastVisibleChannel: the online members of the channel's server
+    /// who may view it. With nobody online Go returns before any lookup.
+    pub fn channel_to_viewers(
+        &self,
+        _server: &str,
+        _channel: &str,
+        _op: &'static str,
+        _data: impl FnOnce() -> String,
+    ) {
+    }
+
+    /// VoiceChannelDeletionHandler.DeleteVoiceChannel: the in-memory voice
+    /// states, screen shares, force-move grants and music bots of the
+    /// channel. Voice is not ported, so there is no state to clear.
+    pub fn voice_channel_deleted(&self, _server: &str, _channel: &str) {}
+
     /// Hub.BroadcastToUser(user, ws.Event{Op: op, Data: data()}).
     pub fn to_user(&self, _user: &str, _op: &'static str, _data: impl FnOnce() -> String) {}
 

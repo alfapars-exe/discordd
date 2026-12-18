@@ -400,7 +400,8 @@ pub struct Channel {
     pub position: i64,
     pub user_limit: i64,
     pub bitrate: i64,
-    pub created_at: i64,
+    /// None is Go's zero time (a create whose read-back failed).
+    pub created_at: Option<i64>,
     pub parent_channel_id: Option<String>,
     pub starter_message_id: Option<String>,
     pub archived_at: Option<i64>,
@@ -420,7 +421,12 @@ impl Channel {
             .raw("position", &self.position.to_string())
             .raw("user_limit", &self.user_limit.to_string())
             .raw("bitrate", &self.bitrate.to_string())
-            .raw("created_at", &time_json(self.created_at));
+            .raw(
+                "created_at",
+                &self
+                    .created_at
+                    .map_or_else(|| "\"0001-01-01T00:00:00Z\"".to_string(), time_json),
+            );
         if let Some(p) = &self.parent_channel_id {
             o = o.raw("parent_channel_id", &json_string(p));
         }
@@ -447,23 +453,170 @@ pub async fn channels_by_server(db: &mut PgConnection, server_id: &str) -> DbRes
         " FROM channels WHERE server_id = $1 AND type <> 'thread' ORDER BY position ASC"
     );
     let rows = sqlx::query(sql).bind(server_id).fetch_all(db).await?;
-    rows.iter()
-        .map(|row| {
-            Ok(Channel {
-                id: row.try_get(0)?,
-                server_id: required(row.try_get(1)?, "server_id")?,
-                name: row.try_get(2)?,
-                kind: row.try_get(3)?,
-                category_id: row.try_get(4)?,
-                topic: row.try_get(5)?,
-                position: row.try_get(6)?,
-                user_limit: required(row.try_get(7)?, "user_limit")?,
-                bitrate: required(row.try_get(8)?, "bitrate")?,
-                created_at: required(row.try_get(9)?, "created_at")?,
-                parent_channel_id: row.try_get(10)?,
-                starter_message_id: row.try_get(11)?,
-                archived_at: row.try_get(12)?,
-            })
-        })
-        .collect()
+    rows.iter().map(channel_row).collect()
+}
+
+/// scanChannel.
+fn channel_row(row: &PgRow) -> DbResult<Channel> {
+    Ok(Channel {
+        id: row.try_get(0)?,
+        server_id: required(row.try_get(1)?, "server_id")?,
+        name: row.try_get(2)?,
+        kind: row.try_get(3)?,
+        category_id: row.try_get(4)?,
+        topic: row.try_get(5)?,
+        position: row.try_get(6)?,
+        user_limit: required(row.try_get(7)?, "user_limit")?,
+        bitrate: required(row.try_get(8)?, "bitrate")?,
+        created_at: Some(required(row.try_get(9)?, "created_at")?),
+        parent_channel_id: row.try_get(10)?,
+        starter_message_id: row.try_get(11)?,
+        archived_at: row.try_get(12)?,
+    })
+}
+
+/// sqliteChannelRepo.GetByID: None for no row.
+pub async fn channel_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<Channel>> {
+    let sql = concat!(
+        "SELECT id, server_id, name, type, category_id, topic, position, user_limit, bitrate, ",
+        epoch_micros!("created_at"),
+        ", parent_channel_id, starter_message_id, ",
+        epoch_micros!("archived_at"),
+        " FROM channels WHERE id = $1"
+    );
+    let row = sqlx::query(sql).bind(id).fetch_optional(db).await?;
+    row.as_ref().map(channel_row).transpose()
+}
+
+/// sqliteChannelRepo.GetMaxPosition: by category id, so "" (uncategorized)
+/// matches no row and gives -1.
+pub async fn channel_max_position(db: &mut PgConnection, category_id: &str) -> DbResult<i64> {
+    sqlx::query_scalar("SELECT COALESCE(MAX(position), -1) FROM channels WHERE category_id = $1")
+        .bind(category_id)
+        .fetch_one(db)
+        .await
+}
+
+/// sqliteChannelRepo.Create, with the best-effort created_at read-back.
+pub async fn create_channel(db: &mut PgConnection, channel: &mut Channel) -> DbResult<()> {
+    sqlx::query(concat!(
+        "INSERT INTO channels (id, server_id, name, type, category_id, topic, position, user_limit, ",
+        "bitrate, parent_channel_id, starter_message_id, archived_at) ",
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL)"
+    ))
+    .bind(&channel.id)
+    .bind(&channel.server_id)
+    .bind(&channel.name)
+    .bind(&channel.kind)
+    .bind(&channel.category_id)
+    .bind(&channel.topic)
+    .bind(channel.position)
+    .bind(channel.user_limit)
+    .bind(channel.bitrate)
+    .bind(&channel.parent_channel_id)
+    .bind(&channel.starter_message_id)
+    .execute(&mut *db)
+    .await?;
+    let sql = concat!(
+        "SELECT ",
+        epoch_micros!("created_at"),
+        " FROM channels WHERE id = $1"
+    );
+    channel.created_at = sqlx::query_scalar::<_, Option<i64>>(sql)
+        .bind(&channel.id)
+        .fetch_one(db)
+        .await
+        .ok()
+        .flatten();
+    Ok(())
+}
+
+/// sqliteChannelRepo.Update: name, topic and category only. false when no
+/// row changed.
+pub async fn update_channel(db: &mut PgConnection, channel: &Channel) -> DbResult<bool> {
+    let done =
+        sqlx::query("UPDATE channels SET name = $1, topic = $2, category_id = $3 WHERE id = $4")
+            .bind(&channel.name)
+            .bind(&channel.topic)
+            .bind(&channel.category_id)
+            .bind(&channel.id)
+            .execute(db)
+            .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// sqliteChannelRepo.GetFileURLsByChannelID.
+pub async fn channel_file_urls(db: &mut PgConnection, channel_id: &str) -> DbResult<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT file_url FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE channel_id = $1)",
+    )
+    .bind(channel_id)
+    .fetch_all(db)
+    .await
+}
+
+/// sqliteChannelRepo.Delete: saved references and the entrance switch
+/// first, then the row. false when no row went.
+pub async fn delete_channel(db: &mut PgConnection, id: &str) -> DbResult<bool> {
+    sqlx::query("DELETE FROM saved_messages WHERE message_id IN (SELECT id FROM messages WHERE channel_id = $1)")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("DELETE FROM channel_entrance_disabled WHERE channel_id = $1")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    let done = sqlx::query("DELETE FROM channels WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// sqliteNotificationRepo.DeleteByChannelID.
+pub async fn delete_channel_notifications(db: &mut PgConnection, channel_id: &str) -> DbResult<()> {
+    sqlx::query("DELETE FROM channel_message_notification_jobs WHERE channel_id = $1")
+        .bind(channel_id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("DELETE FROM notifications WHERE channel_id = $1")
+        .bind(channel_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// sqliteChannelRepo.UpdatePositions in one transaction; a category id
+/// moves the channel too ("" to uncategorized). The id of the first item
+/// that matched no row (everything rolled back), else None.
+pub async fn channel_positions(
+    db: &mut PgConnection,
+    items: &[super::positions::PositionUpdate],
+) -> DbResult<Option<String>> {
+    use sqlx::Connection;
+    let mut tx = db.begin().await?;
+    for item in items {
+        let done = match &item.category_id {
+            Some(cat) => {
+                sqlx::query("UPDATE channels SET position = $1, category_id = $2 WHERE id = $3")
+                    .bind(item.position)
+                    .bind((!cat.is_empty()).then_some(cat.as_str()))
+                    .bind(&item.id)
+                    .execute(&mut *tx)
+                    .await?
+            }
+            None => {
+                sqlx::query("UPDATE channels SET position = $1 WHERE id = $2")
+                    .bind(item.position)
+                    .bind(&item.id)
+                    .execute(&mut *tx)
+                    .await?
+            }
+        };
+        if done.rows_affected() == 0 {
+            return Ok(Some(item.id.clone()));
+        }
+    }
+    tx.commit().await?;
+    Ok(None)
 }

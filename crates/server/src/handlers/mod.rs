@@ -30,6 +30,13 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     );
     map.insert("Category.Delete", crate::servers::handlers::delete_category);
     map.insert("Channel.List", crate::servers::handlers::list_channels);
+    map.insert("Channel.Create", crate::servers::handlers::create_channel);
+    map.insert("Channel.Update", crate::servers::handlers::update_channel);
+    map.insert("Channel.Delete", crate::servers::handlers::delete_channel);
+    map.insert(
+        "Channel.Reorder",
+        crate::servers::handlers::reorder_channels,
+    );
     map.insert(
         "EmailVerification.Status",
         crate::auth::handlers::email_verification_status,

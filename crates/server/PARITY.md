@@ -59,7 +59,13 @@ enough to move the rate-limit windows the auth suite measures.
     categories for admins only), with database/sql's scan rules for bad
     rows; category create, rename, reorder and delete, including the reorder
     body's slice decoding (`src/servers/positions.rs`, 61 vectors from Go,
-    `tools/positions-vectors.go`);
+    `tools/positions-vectors.go`); channel create, update, delete and
+    reorder (`src/servers/channels.rs`), with the audit rows they leave
+    (`src/audit.rs`: the queued writer, user snapshots, the five-second
+    drain on shutdown), the redaction Go applies to validation text
+    (`src/redact.rs`, 53 vectors from Go, `tools/redact-vectors.go`) and the
+    removal of a deleted channel's upload files (`src/uploads.rs`,
+    pkg.SafeJoin);
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -218,6 +224,20 @@ enough to move the rate-limit windows the auth suite measures.
   servers' and missing categories, rows with a NULL server or time), reorder
   (empty, foreign, unknown and repeated items, out-of-range positions) and
   delete (the category's channels lose it), behind both gates.
+- **Channel writes, end to end** (2026-12-18,
+  `contract/parity/channels.mjs`, 68 recorded results, identical on two
+  runs): create (the next position per category, uncategorized channels
+  always at 0, the voice bitrate, the one-audit-channel rule and the list
+  error that skips it, category checks, refused names, types and topics,
+  bodies Go rejects), update (renames, topics, category moves, the voice
+  bitrate and user limit Go answers with but does not store, the audit
+  channel's rename lock), reorder (moves to and out of categories, empty,
+  negative, duplicate and redacted ids, foreign channels and categories)
+  and delete (the audit channel refused; messages, bookmarks, inbox rows,
+  queued notification jobs and the entrance switch; upload files removed
+  inside the upload directory and left outside it, an empty directory
+  removed), plus every audit row (event, metadata quoting, the actor
+  snapshot with HTML escapes).
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -230,8 +250,9 @@ enough to move the rate-limit windows the auth suite measures.
   preferences, prompt flags), `profile.mjs` (showcase, audience, profile
   update), `verification.mjs` (e-mail verification, ws tickets),
   `verification-provider.mjs` (the same with a dummy provider),
-  `servers.mjs` (server reads and gates) and `categories.mjs` (category
-  writes); the last six use the shared `harness.mjs`. Run each against both servers and diff.
+  `servers.mjs` (server reads and gates), `categories.mjs` (category
+  writes) and `channels.mjs` (channel writes, audit rows, upload cleanup);
+  the last seven use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -276,6 +297,13 @@ Surface suite: **626 / 638** exchanges match. Auth suite: **43 / 43**.
 
 These differences are not visible in the contract:
 
+- **A deleted voice channel's live state.** Go clears the channel's
+  in-memory voice states, screen shares, force-move grants and music bots
+  and evicts its LiveKit participants. Voice is not ported, so Rust has none
+  of that state to clear (`Hub::voice_channel_deleted` marks the call).
+- **Audit snapshots** read the user with the auth repository's column list,
+  which is narrower than Go's userRepo.GetByID; a user row with a NULL that
+  only Go scans would give Go no snapshot and Rust one.
 - **No 5-second permission cache.** Go's `PermissionMiddleware` keeps a
   member's effective permissions for up to five seconds (invalidated on
   role writes). Rust reads the roles on every gated request, so a role
@@ -299,7 +327,9 @@ These differences are not visible in the contract:
   `user_block`, `user_unblock`, `dm_request_accept`, `notification_create`,
   `notification_read`, `preferences_changed`,
   `profile_audience_invalidated`, `member_update`, `category_create`,
-  `category_update`, `category_reorder` and `category_delete`, the hub's cached user
+  `category_update`, `category_reorder`, `category_delete`,
+  `channel_create`, `channel_update` (Go's per-viewer channel event),
+  `channel_delete`, `channel_reorder` and `audit_event`, the hub's cached user
   info after a profile change, and the game-activity reconcile after a
   relationship or preference change. Go's lookup of the viewers that
   `profile_audience_invalidated` goes to only reads, so it is skipped (in
@@ -333,5 +363,6 @@ A 501 is deliberate: an unported handler never answers with a guess.
    spam, media labels, exports, devices and badges go with their domains.
 3. The rest of servers, roles and channels: create, join, update, delete,
    leave, reorder, members, bans, timeouts, nicknames, role and channel
-   writes, overrides, invites and mutes (category writes are done).
+   writes, overrides, invites and mutes (category and channel writes are
+   done).
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
