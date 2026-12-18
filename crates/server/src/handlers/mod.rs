@@ -1,0 +1,139 @@
+//! Ported handlers, registered under the Go handler name from routes_table.rs.
+
+pub mod health;
+
+use crate::web::Handler;
+use std::collections::HashMap;
+
+pub fn registry() -> HashMap<&'static str, Handler> {
+    let mut map: HashMap<&'static str, Handler> = HashMap::new();
+    map.insert("healthHandler", health::health);
+    map.insert("readyHandler", health::ready);
+    map.insert("inline", health::version); // GET /api/version is the only inline route
+    map.insert("Auth.Register", crate::auth::handlers::register);
+    map.insert("Auth.Login", crate::auth::handlers::login);
+    map.insert("Auth.Refresh", crate::auth::handlers::refresh);
+    map.insert("Auth.Logout", crate::auth::handlers::logout);
+    map.insert("Auth.WSTicket", crate::auth::handlers::ws_ticket);
+    map.insert(
+        "Server.ListMyServers",
+        crate::servers::handlers::list_my_servers,
+    );
+    map.insert("Server.GetServer", crate::servers::handlers::get_server);
+    map.insert("Role.List", crate::servers::handlers::list_roles);
+    map.insert("Role.Create", crate::servers::handlers::create_role);
+    map.insert("Role.Update", crate::servers::handlers::update_role);
+    map.insert("Role.Delete", crate::servers::handlers::delete_role);
+    map.insert("Role.Reorder", crate::servers::handlers::reorder_roles);
+    map.insert("Category.List", crate::servers::handlers::list_categories);
+    map.insert("Category.Create", crate::servers::handlers::create_category);
+    map.insert("Category.Update", crate::servers::handlers::update_category);
+    map.insert(
+        "Category.Reorder",
+        crate::servers::handlers::reorder_categories,
+    );
+    map.insert("Category.Delete", crate::servers::handlers::delete_category);
+    map.insert("Channel.List", crate::servers::handlers::list_channels);
+    map.insert("Channel.Create", crate::servers::handlers::create_channel);
+    map.insert("Channel.Update", crate::servers::handlers::update_channel);
+    map.insert("Channel.Delete", crate::servers::handlers::delete_channel);
+    map.insert(
+        "Channel.Reorder",
+        crate::servers::handlers::reorder_channels,
+    );
+    map.insert(
+        "EmailVerification.Status",
+        crate::auth::handlers::email_verification_status,
+    );
+    map.insert(
+        "EmailVerification.Request",
+        crate::auth::handlers::email_verification_request,
+    );
+    map.insert(
+        "EmailVerification.Verify",
+        crate::auth::handlers::verify_email,
+    );
+    map.insert("Auth.LogoutAll", crate::auth::handlers::logout_all);
+    map.insert("Auth.Me", crate::auth::handlers::me);
+    map.insert("Auth.ListSessions", crate::auth::handlers::list_sessions);
+    map.insert("Auth.RevokeSession", crate::auth::handlers::revoke_session);
+    map.insert(
+        "Auth.ChangePassword",
+        crate::auth::handlers::change_password,
+    );
+    map.insert("Auth.ChangeEmail", crate::auth::handlers::change_email);
+    map.insert(
+        "Auth.ForgotPassword",
+        crate::auth::handlers::forgot_password,
+    );
+    map.insert("Auth.ResetPassword", crate::auth::handlers::reset_password);
+    map.insert("Auth.MFAStatus", crate::auth::handlers::mfa_status);
+    map.insert("Auth.MFAAction", crate::auth::handlers::mfa_action);
+    map.insert("AccountStatus.Get", crate::auth::handlers::account_status);
+    map.insert(
+        "AccountDeletionStatus.Get",
+        crate::auth::handlers::deletion_status,
+    );
+    map.insert(
+        "Auth.DisableAccount",
+        crate::auth::handlers::disable_account,
+    );
+    map.insert("Auth.DeleteAccount", crate::auth::handlers::delete_account);
+    map.insert(
+        "Friendship.ListFriends",
+        crate::social::handlers::list_friends,
+    );
+    map.insert(
+        "Friendship.ListRequests",
+        crate::social::handlers::list_requests,
+    );
+    map.insert(
+        "Friendship.SendRequest",
+        crate::social::handlers::send_request,
+    );
+    map.insert(
+        "Friendship.AcceptRequest",
+        crate::social::handlers::accept_request,
+    );
+    map.insert(
+        "Friendship.DeclineRequest",
+        crate::social::handlers::decline_request,
+    );
+    map.insert(
+        "Friendship.RemoveFriend",
+        crate::social::handlers::remove_friend,
+    );
+    map.insert("Block.ListBlocked", crate::social::handlers::list_blocked);
+    map.insert("Block.BlockUser", crate::social::handlers::block_user);
+    map.insert("Block.UnblockUser", crate::social::handlers::unblock_user);
+    map.insert(
+        "DownloadPrompt.Dismiss",
+        crate::users::handlers::dismiss_download_prompt,
+    );
+    map.insert(
+        "DownloadPrompt.DismissWelcome",
+        crate::users::handlers::dismiss_welcome,
+    );
+    map.insert("ProfileShowcase.Get", crate::users::handlers::showcase_get);
+    map.insert("ProfileShowcase.Put", crate::users::handlers::showcase_put);
+    map.insert(
+        "ProfileShowcase.GetPublic",
+        crate::users::handlers::showcase_public,
+    );
+    map.insert(
+        "Member.UpdateProfile",
+        crate::users::handlers::update_profile,
+    );
+    map.insert(
+        "Member.GetUserProfile",
+        crate::users::handlers::get_user_profile,
+    );
+    map.insert("UserNote.Get", crate::users::handlers::get_note);
+    map.insert("UserNote.Set", crate::users::handlers::set_note);
+    map.insert("Preferences.Get", crate::users::handlers::get_preferences);
+    map.insert(
+        "Preferences.Update",
+        crate::users::handlers::update_preferences,
+    );
+    map
+}

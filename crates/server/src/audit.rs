@@ -1,0 +1,201 @@
+//! The write side of services/audit_log_service.go: Write enqueues without
+//! blocking (256 entries, a full queue drops the event), one writer task
+//! snapshots the actor and target users, inserts the audit_logs row and hands
+//! the event to the hub, and Stop drains what was accepted within five
+//! seconds. The audit_event broadcast goes to the hub seam, which has no
+//! connected viewers until `/ws` is ported.
+
+use crate::goresp::Obj;
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::task::JoinHandle;
+
+const QUEUE: usize = 256;
+const SHUTDOWN: Duration = Duration::from_secs(5);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// models.UserSnapshot.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_url: String,
+}
+
+impl Snapshot {
+    /// json.Marshal(UserSnapshot): the empty optional fields are omitted.
+    fn to_json(&self) -> String {
+        let mut o = Obj::new()
+            .str("id", &self.id)
+            .str("username", &self.username);
+        if !self.display_name.is_empty() {
+            o = o.str("display_name", &self.display_name);
+        }
+        if !self.avatar_url.is_empty() {
+            o = o.str("avatar_url", &self.avatar_url);
+        }
+        o.finish()
+    }
+}
+
+/// models.AuditLog as a caller hands it to Write.
+#[derive(Debug, Clone, Default)]
+pub struct Entry {
+    pub server_id: String,
+    pub actor_user_id: Option<String>,
+    pub target_user_id: Option<String>,
+    pub event_type: &'static str,
+    /// Raw JSON; empty becomes "{}".
+    pub metadata: String,
+    pub actor_snapshot: Option<Snapshot>,
+    pub target_snapshot: Option<Snapshot>,
+}
+
+struct Inner {
+    tx: mpsc::Sender<Entry>,
+    stopped: AtomicBool,
+    stop: Notify,
+    writer: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone)]
+pub struct Audit {
+    inner: Arc<Inner>,
+}
+
+impl Audit {
+    /// NewAuditLogService + Start.
+    pub fn start(pool: PgPool) -> Audit {
+        let (tx, rx) = mpsc::channel(QUEUE);
+        let inner = Arc::new(Inner {
+            tx,
+            stopped: AtomicBool::new(false),
+            stop: Notify::new(),
+            writer: Mutex::new(None),
+        });
+        let handle = tokio::spawn(writer(pool, rx, inner.clone()));
+        inner
+            .writer
+            .try_lock()
+            .expect("fresh audit writer")
+            .replace(handle);
+        Audit { inner }
+    }
+
+    /// auditLogService.Write.
+    pub fn write(&self, mut entry: Entry) {
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if entry.metadata.is_empty() {
+            entry.metadata = "{}".to_string();
+        }
+        if self.inner.tx.try_send(entry).is_err() {
+            eprintln!("WARN service.auditlog buffer full, dropping event");
+        }
+    }
+
+    /// auditLogService.Stop: no new events, then the accepted ones are
+    /// written for up to five seconds.
+    pub async fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::SeqCst);
+        self.inner.stop.notify_one();
+        if let Some(handle) = self.inner.writer.lock().await.take() {
+            let _ = handle.await;
+        }
+        eprintln!("INFO service.auditlog audit log service stopped");
+    }
+}
+
+async fn writer(pool: PgPool, mut rx: mpsc::Receiver<Entry>, inner: Arc<Inner>) {
+    loop {
+        tokio::select! {
+            biased;
+            () = inner.stop.notified() => break,
+            entry = rx.recv() => match entry {
+                Some(entry) => persist(&pool, entry).await,
+                None => return,
+            },
+        }
+    }
+    let drained = tokio::time::timeout(SHUTDOWN, async {
+        while let Ok(entry) = rx.try_recv() {
+            persist(&pool, entry).await;
+        }
+    })
+    .await;
+    if drained.is_err() {
+        let mut dropped = 0;
+        while rx.try_recv().is_ok() {
+            dropped += 1;
+        }
+        if dropped > 0 {
+            eprintln!(
+                "WARN service.auditlog audit shutdown deadline exceeded, dropping queued events count={dropped}"
+            );
+        }
+    }
+}
+
+/// userSnapshot: None when the user cannot be read.
+async fn snapshot(pool: &PgPool, user_id: &str) -> Option<Snapshot> {
+    let read = async {
+        let mut conn = pool.acquire().await.ok()?;
+        crate::auth::repo::user_by_id(&mut conn, user_id)
+            .await
+            .ok()
+            .flatten()
+    };
+    let user = tokio::time::timeout(SNAPSHOT_TIMEOUT, read).await.ok()??;
+    Some(Snapshot {
+        id: user.id,
+        username: user.username,
+        display_name: user.display_name.unwrap_or_default(),
+        avatar_url: user.avatar_url.unwrap_or_default(),
+    })
+}
+
+/// persistAndBroadcast.
+async fn persist(pool: &PgPool, mut entry: Entry) {
+    if entry.actor_snapshot.is_none()
+        && let Some(id) = &entry.actor_user_id
+    {
+        entry.actor_snapshot = snapshot(pool, id).await;
+    }
+    if entry.target_snapshot.is_none()
+        && let Some(id) = &entry.target_user_id
+    {
+        entry.target_snapshot = snapshot(pool, id).await;
+    }
+    let id = crate::auth::repo::random_hex(8);
+    let inserted = sqlx::query(concat!(
+        "INSERT INTO audit_logs (id, server_id, actor_user_id, target_user_id, ",
+        "event_type, metadata, actor_snapshot, target_snapshot) ",
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+    ))
+    .bind(&id)
+    .bind(&entry.server_id)
+    .bind(&entry.actor_user_id)
+    .bind(&entry.target_user_id)
+    .bind(entry.event_type)
+    .bind(&entry.metadata)
+    .bind(entry.actor_snapshot.as_ref().map(Snapshot::to_json))
+    .bind(entry.target_snapshot.as_ref().map(Snapshot::to_json))
+    .execute(pool)
+    .await;
+    if let Err(e) = inserted {
+        eprintln!(
+            "ERROR service.auditlog failed to insert audit entry err={} event_type={} server_id={}",
+            crate::redact::redact_secrets(&e.to_string()),
+            entry.event_type,
+            entry.server_id
+        );
+    }
+    // allowedViewers: the online members of the server who may view audit
+    // events. Nobody can be online before `/ws` is ported, so there is no
+    // role lookup and no audit_event broadcast, as in Go with no viewers.
+}

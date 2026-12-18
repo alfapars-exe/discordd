@@ -1,0 +1,34 @@
+name: Rust server
+on:
+  pull_request:
+    paths:
+      - 'crates/server/**'
+      - 'contract/**'
+      - 'server/*.go'
+      - 'server/testdata/routes.golden'
+      - 'server/database/postgres_migrations/**'
+      - 'server/pkg/crypto/**'
+      - '.github/workflows/rust-server.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.99.1
+      # The route table is generated from the Go registrations; a Go route
+      # added without regenerating fails here.
+      - run: node tools/gen-routes.mjs --check
+      - run: cargo fmt -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+# Unit and cross-implementation vector tests only. The HTTP contract against a
+# running server needs PostgreSQL: contract/with-rust-server.mjs.

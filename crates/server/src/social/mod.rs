@@ -1,0 +1,529 @@
+//! The friendship and block domain: services/friendship_service.go,
+//! block_service.go, friend_request_policy.go and the parts of the DM,
+//! notification and e-mail services a friendship touches.
+//!
+//! Every database write Go makes is made here in the same order. What Go
+//! sends over the WebSocket hub, and the in-memory game-activity reconcile,
+//! goes through `crate::hub::Hub`, which drops it until `/ws` is ported.
+
+pub mod handlers;
+pub mod policy;
+pub mod repo;
+
+use crate::auth::repo::{user_by_id, user_by_username};
+use crate::goresp::{GoError, Sentinel};
+use crate::gotime::{now_nanos, rfc3339_nano, rfc3339_nanos};
+use crate::hub::Hub;
+use crate::ratelimit::MessageRateLimiter;
+use repo::{BlockOutcome, FriendView, Friendship};
+use sqlx::{PgConnection, PgPool};
+use std::time::Duration;
+
+pub type SocialResult<T> = Result<T, GoError>;
+
+impl From<sqlx::Error> for GoError {
+    fn from(e: sqlx::Error) -> Self {
+        eprintln!("ERROR social database error: {e}");
+        GoError::bare(Sentinel::Internal)
+    }
+}
+
+fn err(sentinel: Sentinel, detail: impl Into<String>) -> GoError {
+    GoError::new(sentinel, detail)
+}
+
+/// strconv.Quote. Printable is unicode.IsPrint for the characters a name can
+/// hold; unassigned code points, which Go also escapes, are kept as they are.
+pub fn go_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{b}' => out.push_str("\\v"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c if is_go_print(c) => out.push(c),
+            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push_str(&format!("\\U{:08x}", c as u32)),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// unicode.IsPrint without the unassigned code points: not a control or
+/// format character, a separator other than U+0020, or private use.
+fn is_go_print(c: char) -> bool {
+    let u = c as u32;
+    !(c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(u, 0xA0 | 0x1680 | 0x2000..=0x200F | 0x2028..=0x202F | 0x205F..=0x206F | 0x3000)
+        || matches!(
+            u,
+            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890 | 0x891 | 0x8E2 | 0x180E
+        )
+        || matches!(u, 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F)
+        || matches!(u, 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+        || matches!(u, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD))
+}
+
+pub struct Social {
+    pool: PgPool,
+    /// RateLimiters.SocialAction: 20 a minute per user, then 30 s of
+    /// cooldown, shared by SendRequest and BlockUser.
+    pub limiter: MessageRateLimiter,
+    hub: Hub,
+}
+
+const REQUEST_EMAIL: (&str, &str, &str) = (
+    "request",
+    "New friend request",
+    "<p>You have a new friend request. Open HiChat to review and respond.</p>",
+);
+const ACCEPTED_EMAIL: (&str, &str, &str) = (
+    "accepted",
+    "Friend request accepted",
+    "<p>Your friend request was accepted. Open HiChat to start chatting.</p>",
+);
+
+impl Social {
+    pub fn new(pool: PgPool) -> Self {
+        Social {
+            pool,
+            limiter: MessageRateLimiter::new(20, Duration::from_secs(60), Duration::from_secs(30)),
+            hub: Hub,
+        }
+    }
+
+    async fn conn(&self) -> SocialResult<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        Ok(self.pool.acquire().await?)
+    }
+
+    // ------------------------------------------------------------ lists
+
+    pub async fn list_friends(&self, user: &str) -> SocialResult<String> {
+        let mut conn = self.conn().await?;
+        Ok(repo::list_json(&repo::list_friends(&mut conn, user).await?))
+    }
+
+    pub async fn list_requests(&self, user: &str) -> SocialResult<String> {
+        let mut conn = self.conn().await?;
+        let incoming = repo::list_by(&mut conn, user, "user_id", "friend_id", "pending").await?;
+        let outgoing = repo::list_by(&mut conn, user, "friend_id", "user_id", "pending").await?;
+        Ok(format!(
+            "{{\"incoming\":{},\"outgoing\":{}}}",
+            repo::list_json(&incoming),
+            repo::list_json(&outgoing)
+        ))
+    }
+
+    pub async fn list_blocked(&self, user: &str) -> SocialResult<String> {
+        let mut conn = self.conn().await?;
+        Ok(repo::list_json(
+            &repo::list_by(&mut conn, user, "friend_id", "user_id", "blocked").await?,
+        ))
+    }
+
+    // ------------------------------------------------------------ requests
+
+    /// SendRequest: the new request (201), or the accepted friendship when
+    /// the target had already asked.
+    pub async fn send_request(&self, sender_id: &str, username: &str) -> SocialResult<String> {
+        let username = username.trim();
+        if username.is_empty() {
+            return Err(err(Sentinel::BadRequest, "username is required"));
+        }
+        let mut conn = self.conn().await?;
+        let not_found = || {
+            err(
+                Sentinel::NotFound,
+                format!("user {} not found", go_quote(username)),
+            )
+        };
+        let Some(target) = user_by_username(&mut conn, username).await? else {
+            return Err(not_found());
+        };
+        if sender_id == target.id {
+            return Err(err(
+                Sentinel::BadRequest,
+                "cannot send friend request to yourself",
+            ));
+        }
+        if let Some(existing) = repo::by_pair(&mut conn, sender_id, &target.id).await? {
+            match existing.status.as_str() {
+                "accepted" => {
+                    return Err(err(
+                        Sentinel::AlreadyExists,
+                        format!("already friends with {username}"),
+                    ));
+                }
+                "pending" if existing.user_id == target.id => {
+                    drop(conn);
+                    return self.accept_existing(existing, sender_id).await;
+                }
+                "pending" => {
+                    return Err(err(
+                        Sentinel::AlreadyExists,
+                        format!("friend request already sent to {username}"),
+                    ));
+                }
+                "blocked" => return Err(not_found()),
+                _ => {}
+            }
+        }
+        self.check_request_policy(&mut conn, sender_id, &target.id)
+            .await?;
+        let now = now_nanos();
+        let friendship = Friendship {
+            id: repo::new_uuid(),
+            user_id: sender_id.to_string(),
+            friend_id: target.id.clone(),
+            status: "pending".into(),
+            created_at: 0,
+        };
+        repo::create(&mut conn, &friendship, (now / 1000) as i64).await?;
+        let Some(sender) = user_by_id(&mut conn, sender_id).await? else {
+            return Err(GoError::bare(Sentinel::NotFound));
+        };
+        self.enqueue_email(&mut conn, &target.id, &friendship.id, REQUEST_EMAIL)
+            .await;
+        let result = FriendView {
+            id: friendship.id.clone(),
+            status: "pending".into(),
+            created_at: rfc3339_nanos(now),
+            user_id: target.id.clone(),
+            username: target.username.clone(),
+            display_name: target.display_name.clone(),
+            avatar_url: target.avatar_url.clone(),
+            user_status: target.status.clone(),
+            user_custom_status: target.custom_status.clone(),
+        };
+        self.hub.to_user(&target.id, "friend_request_create", || {
+            user_view(&friendship.id, "pending", rfc3339_nanos(now), &sender).to_json()
+        });
+        match repo::create_friend_request_notification(
+            &mut conn,
+            &target.id,
+            &sender.id,
+            &friendship.id,
+        )
+        .await
+        {
+            Ok(()) => self
+                .hub
+                .to_user(&target.id, "notification_create", String::new),
+            Err(e) => eprintln!("ERROR failed to write friend_request notification: {e}"),
+        }
+        Ok(result.to_json())
+    }
+
+    /// checkRequestPolicy with RepositoryFriendRequestPolicy.CanSend.
+    async fn check_request_policy(
+        &self,
+        conn: &mut PgConnection,
+        sender: &str,
+        target: &str,
+    ) -> SocialResult<()> {
+        let invalid = |_| GoError::bare(Sentinel::Internal);
+        let raw = repo::preferences_raw(conn, target).await?;
+        let Some(rules) = policy::friend_request_rules(&raw).map_err(invalid)? else {
+            return Ok(());
+        };
+        if rules.everyone {
+            return Ok(());
+        }
+        if rules.mutual {
+            for friend in repo::list_friends(conn, target).await? {
+                if repo::by_pair(conn, sender, &friend.user_id)
+                    .await?
+                    .is_some_and(|f| f.status == "accepted")
+                {
+                    return Ok(());
+                }
+            }
+        }
+        if rules.server {
+            let prefs = policy::server_dm_prefs(&raw).map_err(invalid)?;
+            let sender_servers = repo::member_server_ids(conn, sender).await?;
+            let target_servers = repo::member_server_ids(conn, target).await?;
+            if policy::shared_allowed_server(&sender_servers, &target_servers, &prefs) {
+                return Ok(());
+            }
+        }
+        Err(err(
+            Sentinel::Forbidden,
+            "this user is not accepting friend requests from you",
+        ))
+    }
+
+    /// enqueueFriendshipEmail: failures are logged, never returned.
+    async fn enqueue_email(
+        &self,
+        conn: &mut PgConnection,
+        user: &str,
+        friendship_id: &str,
+        mail: (&str, &str, &str),
+    ) {
+        let (event, subject, body) = mail;
+        if let Err(e) =
+            repo::enqueue_friend_email(conn, user, friendship_id, event, subject, body).await
+        {
+            eprintln!("ERROR failed to enqueue friendship email event={event}: {e}");
+        }
+    }
+
+    /// The accept write shared by AcceptRequest and acceptExisting.
+    async fn mark_accepted(&self, conn: &mut PgConnection, id: &str) -> SocialResult<()> {
+        let now = now_nanos();
+        let micros = (now / 1000) as i64;
+        let day = &rfc3339_nano(micros)[5..10];
+        if !repo::update_status(conn, id, "accepted", micros, &rfc3339_nanos(now), day).await? {
+            return Err(err(Sentinel::NotFound, format!("friendship {id}")));
+        }
+        Ok(())
+    }
+
+    /// acceptExisting: a mutual request accepts the earlier one.
+    async fn accept_existing(
+        &self,
+        existing: Friendship,
+        acceptor_id: &str,
+    ) -> SocialResult<String> {
+        let mut conn = self.conn().await?;
+        self.mark_accepted(&mut conn, &existing.id).await?;
+        self.enqueue_email(&mut conn, &existing.user_id, &existing.id, ACCEPTED_EMAIL)
+            .await;
+        self.finish_accept(conn, &existing, acceptor_id).await
+    }
+
+    pub async fn accept_request(&self, user_id: &str, request_id: &str) -> SocialResult<String> {
+        let mut conn = self.conn().await?;
+        let Some(f) = repo::by_id(&mut conn, request_id).await? else {
+            return Err(err(Sentinel::NotFound, format!("friendship {request_id}")));
+        };
+        if f.friend_id != user_id {
+            return Err(err(
+                Sentinel::Forbidden,
+                "you can only accept requests sent to you",
+            ));
+        }
+        if f.status != "pending" {
+            return Err(err(Sentinel::BadRequest, "request is not pending"));
+        }
+        self.mark_accepted(&mut conn, request_id).await?;
+        self.hub.relationship_changed(&f.user_id, &f.friend_id);
+        self.enqueue_email(&mut conn, &f.user_id, &f.id, ACCEPTED_EMAIL)
+            .await;
+        self.finish_accept(conn, &f, user_id).await
+    }
+
+    /// The reads, events, DM acceptance and inbox settling after an accept.
+    async fn finish_accept(
+        &self,
+        mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        f: &Friendship,
+        acceptor_id: &str,
+    ) -> SocialResult<String> {
+        let Some(sender) = user_by_id(&mut conn, &f.user_id).await? else {
+            return Err(GoError::bare(Sentinel::NotFound));
+        };
+        let Some(acceptor) = user_by_id(&mut conn, acceptor_id).await? else {
+            return Err(GoError::bare(Sentinel::NotFound));
+        };
+        let created = rfc3339_nano(f.created_at);
+        self.hub.to_user(&f.user_id, "friend_request_accept", || {
+            user_view(&f.id, "accepted", created.clone(), &acceptor).to_json()
+        });
+        self.accept_pending_dm(&mut conn, &f.user_id, acceptor_id)
+            .await;
+        self.settle_friend_request(&mut conn, acceptor_id, &f.user_id)
+            .await;
+        Ok(user_view(&f.id, "accepted", created, &sender).to_json())
+    }
+
+    /// MarkFriendRequestRead + settleRequestNotifications.
+    async fn settle_friend_request(&self, conn: &mut PgConnection, user: &str, actor: &str) {
+        match repo::mark_request_read(conn, user, "friend_request", "actor_id", actor).await {
+            Ok(ids) if !ids.is_empty() => self.hub.to_user(user, "notification_read", String::new),
+            Ok(_) => {}
+            Err(e) => eprintln!("ERROR failed to mark request notifications as read: {e}"),
+        }
+    }
+
+    /// dmService.AcceptPendingChannels; its errors are ignored by the caller.
+    async fn accept_pending_dm(&self, conn: &mut PgConnection, a: &str, b: &str) {
+        let (u1, u2) = if a < b { (a, b) } else { (b, a) };
+        let Ok(Some((channel, c1, c2))) = repo::pending_dm(conn, u1, u2).await else {
+            return;
+        };
+        if !matches!(repo::is_blocked(conn, &c1, &c2).await, Ok(false)) {
+            return;
+        }
+        if !matches!(
+            repo::accept_pending_unblocked(conn, &channel).await,
+            Ok(true)
+        ) {
+            return;
+        }
+        self.hub.to_user(&c1, "dm_request_accept", String::new);
+        if c1 != c2 {
+            self.hub.to_user(&c2, "dm_request_accept", String::new);
+        }
+        for uid in [u1, u2] {
+            match repo::mark_request_read(conn, uid, "dm_request", "dm_channel_id", &channel).await
+            {
+                Ok(ids) if !ids.is_empty() => {
+                    self.hub.to_user(uid, "notification_read", String::new)
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("ERROR failed to mark request notifications as read: {e}"),
+            }
+        }
+    }
+
+    /// DeclineRequest: the recipient declines or the sender cancels.
+    pub async fn decline_request(&self, user_id: &str, request_id: &str) -> SocialResult<()> {
+        let mut conn = self.conn().await?;
+        let Some(f) = repo::by_id(&mut conn, request_id).await? else {
+            return Err(err(Sentinel::NotFound, format!("friendship {request_id}")));
+        };
+        if f.user_id != user_id && f.friend_id != user_id {
+            return Err(err(Sentinel::Forbidden, "not your friend request"));
+        }
+        if f.status != "pending" {
+            return Err(err(Sentinel::BadRequest, "request is not pending"));
+        }
+        if !repo::delete(&mut conn, request_id).await? {
+            return Err(err(Sentinel::NotFound, format!("friendship {request_id}")));
+        }
+        let other = if f.user_id == user_id {
+            &f.friend_id
+        } else {
+            &f.user_id
+        };
+        self.hub
+            .to_user(other, "friend_request_decline", String::new);
+        self.settle_friend_request(&mut conn, &f.friend_id, &f.user_id)
+            .await;
+        Ok(())
+    }
+
+    pub async fn remove_friend(&self, user_id: &str, target: &str) -> SocialResult<()> {
+        let mut conn = self.conn().await?;
+        let between = || {
+            err(
+                Sentinel::NotFound,
+                format!("friendship between {user_id} and {target}"),
+            )
+        };
+        let Some(f) = repo::by_pair(&mut conn, user_id, target).await? else {
+            return Err(between());
+        };
+        if f.status != "accepted" {
+            return Err(err(Sentinel::BadRequest, "not friends with this user"));
+        }
+        if !repo::delete_by_pair(&mut conn, user_id, target).await? {
+            return Err(between());
+        }
+        self.hub.relationship_changed(user_id, target);
+        self.hub.to_user(target, "friend_remove", String::new);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ blocks
+
+    pub async fn block(&self, blocker: &str, target: &str) -> SocialResult<()> {
+        if blocker == target {
+            return Err(err(Sentinel::BadRequest, "cannot block yourself"));
+        }
+        let mut conn = self.conn().await?;
+        if !matches!(user_by_id(&mut conn, target).await, Ok(Some(_))) {
+            return Err(err(Sentinel::NotFound, "user not found"));
+        }
+        let now = (now_nanos() / 1000) as i64;
+        match repo::create_block(&mut conn, &repo::new_uuid(), blocker, target, now).await? {
+            BlockOutcome::AlreadyBlocked => {
+                Err(err(Sentinel::AlreadyExists, "user already blocked"))
+            }
+            BlockOutcome::Blocked(removed) => {
+                if removed {
+                    self.hub.to_user(target, "friend_remove", String::new);
+                }
+                self.hub.to_user(blocker, "user_block", String::new);
+                self.hub.to_user(target, "user_block", String::new);
+                self.hub.relationship_changed(blocker, target);
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn unblock(&self, blocker: &str, target: &str) -> SocialResult<()> {
+        let mut conn = self.conn().await?;
+        let Some(f) = repo::by_pair(&mut conn, blocker, target).await? else {
+            return Err(err(
+                Sentinel::NotFound,
+                format!("friendship between {blocker} and {target}"),
+            ));
+        };
+        if f.status != "blocked" {
+            return Err(err(Sentinel::BadRequest, "user is not blocked"));
+        }
+        if f.user_id != blocker {
+            return Err(err(
+                Sentinel::Forbidden,
+                "you can only unblock users you blocked",
+            ));
+        }
+        if !repo::delete(&mut conn, &f.id).await? {
+            return Err(err(Sentinel::NotFound, format!("friendship {}", f.id)));
+        }
+        self.hub.to_user(blocker, "user_unblock", String::new);
+        self.hub.relationship_changed(blocker, target);
+        Ok(())
+    }
+}
+
+/// A FriendshipWithUser naming `user`.
+fn user_view(
+    id: &str,
+    status: &str,
+    created_at: String,
+    user: &crate::auth::user::User,
+) -> FriendView {
+    FriendView {
+        id: id.to_string(),
+        status: status.to_string(),
+        created_at,
+        user_id: user.id.clone(),
+        username: user.username.clone(),
+        display_name: user.display_name.clone(),
+        avatar_url: user.avatar_url.clone(),
+        user_status: user.status.clone(),
+        user_custom_status: user.custom_status.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_like_strconv() {
+        assert_eq!(go_quote("a\"b\\c"), r#""a\"b\\c""#);
+        assert_eq!(go_quote("x\ny\u{1}\u{7f}"), r#""x\ny\x01\x7f""#);
+        assert_eq!(go_quote("çağ 😀"), "\"çağ 😀\"");
+        assert_eq!(
+            go_quote("a\u{a0}b\u{200b}\u{feff}"),
+            "\"a\\u00a0b\\u200b\\ufeff\""
+        );
+        assert_eq!(go_quote("\u{e0001}\u{f0000}"), r#""\U000e0001\U000f0000""#);
+    }
+}

@@ -1,0 +1,655 @@
+//! The profile: services/profile_privacy.go (CanView),
+//! profile_showcase_service.go with its repository, and MemberService's
+//! UpdateProfile / GetPublicProfile with profile_update_notifier.go.
+//!
+//! UpdateProfile's hub work (UpdateUserInfo, member_update to the user's
+//! servers, profile_audience_invalidated to the current viewers) and the
+//! notification_create broadcast go through `crate::hub::Hub`, which drops
+//! them until `/ws` is ported; Go's lookup of those viewers only reads.
+
+use super::showcase::{self, Showcase};
+use super::{Users, UsersResult, bad_request, internal, prefs};
+use crate::auth::repo::{random_hex, user_by_id, user_by_username};
+use crate::auth::user::User;
+use crate::auth::validate::contains_steering_chars;
+use crate::gojson::{self, Value};
+use crate::goresp::{GoError, Obj, Sentinel};
+use crate::gotime::{ZERO_TIME, rfc3339_nano};
+use crate::social::repo as social;
+use sqlx::{PgConnection, Row};
+
+/// smallProfileAudienceServerMax.
+const SMALL_SERVER_MAX: i64 = 200;
+
+/// models.UpdateProfileRequest as the PATCH body decodes it: None is a nil
+/// pointer (absent or null).
+#[derive(Debug, Default, Clone)]
+pub struct ProfilePatch {
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub custom_status: Option<String>,
+    pub language: Option<String>,
+    pub dm_privacy: Option<String>,
+    pub bio: Option<String>,
+    pub pronouns: Option<String>,
+    pub accent_color: Option<String>,
+}
+
+const PATCH_FIELDS: [&str; 9] = [
+    "username",
+    "display_name",
+    "avatar_url",
+    "custom_status",
+    "language",
+    "dm_privacy",
+    "bio",
+    "pronouns",
+    "accent_color",
+];
+
+impl ProfilePatch {
+    /// json.NewDecoder(r.Body).Decode(&req): the first value, a struct of
+    /// *string fields. None where Go fails.
+    pub fn decode(body: &[u8]) -> Option<ProfilePatch> {
+        let gojson::Scan::Complete(end) = gojson::scan_first(body) else {
+            return None;
+        };
+        let mut p = ProfilePatch::default();
+        let members = match gojson::parse_document(&body[..end])? {
+            Value::Null => return Some(p),
+            Value::Object(m) => m,
+            _ => return None,
+        };
+        let mut ok = true;
+        for (key, value) in members {
+            let index = PATCH_FIELDS.iter().position(|f| *f == key).or_else(|| {
+                let folded = gojson::fold(&key);
+                PATCH_FIELDS.iter().position(|f| gojson::fold(f) == folded)
+            });
+            let Some(index) = index else { continue };
+            let slot = match index {
+                0 => &mut p.username,
+                1 => &mut p.display_name,
+                2 => &mut p.avatar_url,
+                3 => &mut p.custom_status,
+                4 => &mut p.language,
+                5 => &mut p.dm_privacy,
+                6 => &mut p.bio,
+                7 => &mut p.pronouns,
+                _ => &mut p.accent_color,
+            };
+            match value {
+                Value::Null => *slot = None,
+                Value::Str(s) => *slot = Some(s),
+                _ => ok = false,
+            }
+        }
+        ok.then_some(p)
+    }
+
+    /// UpdateProfileRequest.Validate: normalizes in place; the error text.
+    fn validate(&mut self) -> Result<(), String> {
+        let runes = |s: &str| s.chars().count();
+        let trim = |s: &str| s.trim_matches(char::is_whitespace).to_string();
+        if let Some(u) = &mut self.username {
+            *u = trim(u);
+            if !(3..=32).contains(&runes(u)) {
+                return Err("username must be between 3 and 32 characters".into());
+            }
+            if !u.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err("username can only contain letters, numbers, and underscores".into());
+            }
+        }
+        if let Some(d) = &self.display_name {
+            if runes(d) > 32 {
+                return Err("display name must be at most 32 characters".into());
+            }
+            if contains_steering_chars(d) {
+                return Err(
+                    "display name contains disallowed control or formatting characters".into(),
+                );
+            }
+        }
+        if let Some(c) = &self.custom_status {
+            if runes(c) > 128 {
+                return Err("custom status must be at most 128 characters".into());
+            }
+            if contains_steering_chars(c) {
+                return Err(
+                    "custom status contains disallowed control or formatting characters".into(),
+                );
+            }
+        }
+        if let Some(l) = &self.language
+            && l != "en"
+            && l != "tr"
+        {
+            return Err(format!("unsupported language: {l}"));
+        }
+        if let Some(d) = &self.dm_privacy
+            && !["everyone", "message_request", "friends_only"].contains(&d.as_str())
+        {
+            return Err(format!("unsupported dm_privacy value: {d}"));
+        }
+        if let Some(b) = &mut self.bio {
+            // NormalizeBio.
+            let s = trim(&b.replace('\r', ""));
+            if runes(&s) > 190 {
+                return Err("bio must be at most 190 characters".into());
+            }
+            if contains_steering_chars(&s.replace(['\n', '\t'], "")) {
+                return Err("bio contains disallowed control or formatting characters".into());
+            }
+            *b = s;
+        }
+        if let Some(p) = &mut self.pronouns {
+            // NormalizePronouns.
+            let s = trim(p);
+            if runes(&s) > 40 {
+                return Err("pronouns must be at most 40 characters".into());
+            }
+            if contains_steering_chars(&s) {
+                return Err("pronouns contain disallowed control or formatting characters".into());
+            }
+            *p = s;
+        }
+        if let Some(a) = &mut self.accent_color {
+            // NormalizeAccentColor: "" or ^#[0-9a-fA-F]{6}$, lower-cased.
+            let valid = a.is_empty()
+                || (a.len() == 7
+                    && a.starts_with('#')
+                    && a[1..].bytes().all(|c| c.is_ascii_hexdigit()));
+            if !valid {
+                return Err("accent_color must be a #rrggbb hex colour".into());
+            }
+            *a = a.to_ascii_lowercase();
+        }
+        Ok(())
+    }
+
+    /// hasShareableProfileChange (the media fields are always nil here).
+    fn shareable(&self) -> bool {
+        self.username.is_some()
+            || self.display_name.is_some()
+            || self.avatar_url.is_some()
+            || self.bio.is_some()
+            || self.pronouns.is_some()
+            || self.accent_color.is_some()
+            || self.custom_status.is_some()
+    }
+}
+
+/// applyClearableText: nil keeps, "" clears, anything else sets.
+fn clearable(current: &mut Option<String>, requested: &Option<String>) {
+    if let Some(r) = requested {
+        *current = (!r.is_empty()).then(|| r.clone());
+    }
+}
+
+fn time_json(micros: Option<i64>) -> String {
+    micros.map(rfc3339_nano).unwrap_or_else(|| ZERO_TIME.into())
+}
+
+/// json.Marshal(models.ToMemberWithRoles(user, nil)).
+fn member_json(u: &User) -> String {
+    let mut o = Obj::new()
+        .str("id", &u.id)
+        .str("username", &u.username)
+        .opt_str("display_name", u.display_name.as_deref())
+        .opt_str("avatar_url", u.avatar_url.as_deref())
+        .str("status", &u.status)
+        .opt_str("custom_status", u.custom_status.as_deref())
+        .str("created_at", &time_json(u.created_at))
+        .raw("roles", "[]")
+        .raw("effective_permissions", "0");
+    // Invisible mode hides the offline-transition time.
+    if let Some(seen) = u.last_seen_at.filter(|_| u.pref_status != "offline") {
+        o = o.str("last_seen_at", &rfc3339_nano(seen));
+    }
+    o.opt_str("avatar_animated_url", u.avatar_animated_url.as_deref())
+        .opt_str("banner_url", u.banner_url.as_deref())
+        .opt_str("banner_animated_url", u.banner_animated_url.as_deref())
+        .opt_str("bio", u.bio.as_deref())
+        .opt_str("pronouns", u.pronouns.as_deref())
+        .opt_str("accent_color", u.accent_color.as_deref())
+        .finish()
+}
+
+/// json.Marshal(models.ToUserProfile(user)).
+fn user_profile_json(u: &User) -> String {
+    Obj::new()
+        .str("id", &u.id)
+        .str("username", &u.username)
+        .opt_str("display_name", u.display_name.as_deref())
+        .opt_str("avatar_url", u.avatar_url.as_deref())
+        .opt_str("avatar_animated_url", u.avatar_animated_url.as_deref())
+        .opt_str("banner_url", u.banner_url.as_deref())
+        .opt_str("banner_animated_url", u.banner_animated_url.as_deref())
+        .opt_str("bio", u.bio.as_deref())
+        .opt_str("pronouns", u.pronouns.as_deref())
+        .opt_str("accent_color", u.accent_color.as_deref())
+        .opt_str("custom_status", u.custom_status.as_deref())
+        .bool("is_bot", u.is_bot)
+        .str("created_at", &time_json(u.created_at))
+        .finish()
+}
+
+/// json.Unmarshal(data, &struct{Outer struct{Inner *bool}}) after
+/// validPreferenceData: Err for an invalid document or a type error.
+fn preference_flag(data: &[u8], outer: &str, inner: &str) -> Result<Option<bool>, ()> {
+    let Some(Value::Object(members)) = gojson::parse_document(data) else {
+        return Err(());
+    };
+    let (outer, inner) = (gojson::fold(outer), gojson::fold(inner));
+    let (mut flag, mut ok) = (None, true);
+    for (key, value) in members {
+        if gojson::fold(&key) != outer {
+            continue;
+        }
+        match value {
+            Value::Null => {}
+            Value::Object(fields) => {
+                for (k, v) in fields {
+                    if gojson::fold(&k) != inner {
+                        continue;
+                    }
+                    match v {
+                        Value::Null => flag = None,
+                        Value::Bool(b) => flag = Some(b),
+                        _ => ok = false,
+                    }
+                }
+            }
+            _ => ok = false,
+        }
+    }
+    if ok { Ok(flag) } else { Err(()) }
+}
+
+async fn is_member(db: &mut PgConnection, server: &str, user: &str) -> UsersResult<bool> {
+    Ok(
+        sqlx::query("SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2 LIMIT 1")
+            .bind(server)
+            .bind(user)
+            .fetch_optional(db)
+            .await?
+            .is_some(),
+    )
+}
+
+impl Users {
+    // ------------------------------------------------------------ audience
+
+    /// profileAudiencePolicy.CanView.
+    pub(super) async fn can_view(
+        db: &mut PgConnection,
+        viewer: &str,
+        target: &str,
+    ) -> UsersResult<bool> {
+        if viewer.is_empty() || target.is_empty() {
+            return Err(internal());
+        }
+        if viewer == target {
+            return Ok(true);
+        }
+        if social::is_blocked(db, viewer, target).await? {
+            return Ok(false);
+        }
+        let (data, _) = Self::read_preferences(db, target).await?;
+        let audience = prefs::profile_audience(data.as_bytes()).ok_or_else(internal)?;
+        if let Some(f) = social::by_pair(db, viewer, target).await?
+            && f.status == "accepted"
+        {
+            return Ok(true);
+        }
+        if audience == "friends_only" {
+            return Ok(false);
+        }
+        let viewer_servers = social::member_server_ids(db, viewer).await?;
+        let target_servers = social::member_server_ids(db, target).await?;
+        for server in viewer_servers.iter().filter(|s| target_servers.contains(s)) {
+            if audience == "all_servers" {
+                return Ok(true);
+            }
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM server_members WHERE server_id = $1")
+                    .bind(server)
+                    .fetch_one(&mut *db)
+                    .await?;
+            if count <= SMALL_SERVER_MAX {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // ------------------------------------------------------------ showcase
+
+    /// sqliteProfileShowcaseRepo.Get.
+    async fn showcase_read(
+        db: &mut PgConnection,
+        user: &str,
+        scope: &str,
+    ) -> UsersResult<Showcase> {
+        let row = sqlx::query(
+            "SELECT document, version, CAST(updated_at AS TEXT) FROM profile_showcases \
+             WHERE user_id = $1 AND scope_server_id = $2",
+        )
+        .bind(user)
+        .bind(scope)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some(row) = row else {
+            let mut empty = Showcase {
+                scope_server_id: scope.into(),
+                ..Default::default()
+            };
+            showcase::normalize(&mut empty);
+            return Ok(empty);
+        };
+        let raw: String = row.try_get(0)?;
+        let mut out = showcase::unmarshal(raw.as_bytes()).ok_or_else(internal)?;
+        showcase::normalize(&mut out);
+        out.scope_server_id = scope.into();
+        out.version = row.try_get(1)?;
+        out.updated_at = row.try_get(2)?;
+        Ok(out)
+    }
+
+    /// authorizeScope: a scoped document needs membership of that server.
+    async fn authorize_scope(db: &mut PgConnection, user: &str, scope: &str) -> UsersResult<()> {
+        if !scope.is_empty() && !is_member(db, scope, user).await? {
+            return Err(GoError::bare(Sentinel::Forbidden));
+        }
+        Ok(())
+    }
+
+    pub async fn showcase_get(&self, user: &str, scope: &str) -> UsersResult<String> {
+        let mut conn = self.conn().await?;
+        Self::authorize_scope(&mut conn, user, scope).await?;
+        Ok(showcase::marshal(
+            &Self::showcase_read(&mut conn, user, scope).await?,
+        ))
+    }
+
+    /// profileShowcaseService.GetPublic: hidden and unshared profiles are 404.
+    pub async fn showcase_public(
+        &self,
+        viewer: &str,
+        target: &str,
+        scope: &str,
+    ) -> UsersResult<String> {
+        let mut conn = self.conn().await?;
+        if !Self::can_view(&mut conn, viewer, target).await? {
+            return Err(GoError::bare(Sentinel::NotFound));
+        }
+        if !scope.is_empty()
+            && !(is_member(&mut conn, scope, viewer).await?
+                && is_member(&mut conn, scope, target).await?)
+        {
+            return Err(GoError::bare(Sentinel::NotFound));
+        }
+        let mut out = Self::showcase_read(&mut conn, target, scope).await?;
+        if let Some(links) = &mut out.links {
+            links.retain(|l| l.visible);
+        }
+        Ok(showcase::marshal(&out))
+    }
+
+    /// profileShowcaseService.Put and the repository's optimistic write.
+    /// Ok(None) is pkg.ErrConflict.
+    pub async fn showcase_put(
+        &self,
+        user: &str,
+        scope: &str,
+        mut doc: Showcase,
+        expected: i64,
+    ) -> UsersResult<Option<String>> {
+        if expected < 0 {
+            return Err(GoError::bare(Sentinel::BadRequest));
+        }
+        let mut conn = self.conn().await?;
+        Self::authorize_scope(&mut conn, user, scope).await?;
+        doc.scope_server_id.clear();
+        doc.version = 0;
+        doc.updated_at.clear();
+        if !showcase::validate(&mut doc) {
+            return Err(GoError::bare(Sentinel::BadRequest));
+        }
+        let raw = showcase::marshal(&doc);
+        let written = if expected == 0 {
+            sqlx::query(
+                "INSERT INTO profile_showcases(user_id,scope_server_id,document,version,updated_at) \
+                 VALUES($1,$2,$3,1,CURRENT_TIMESTAMP) ON CONFLICT(user_id,scope_server_id) DO NOTHING",
+            )
+            .bind(user)
+            .bind(scope)
+            .bind(&raw)
+            .execute(&mut *conn)
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE profile_showcases SET document=$1,version=version+1,updated_at=CURRENT_TIMESTAMP \
+                 WHERE user_id=$2 AND scope_server_id=$3 AND version=$4",
+            )
+            .bind(&raw)
+            .bind(user)
+            .bind(scope)
+            .bind(expected)
+            .execute(&mut *conn)
+            .await?
+        };
+        if written.rows_affected() != 1 {
+            return Ok(None);
+        }
+        let out = Self::showcase_read(&mut conn, user, scope).await?;
+        Ok(Some(showcase::marshal(&out)))
+    }
+
+    // ------------------------------------------------------------ profile
+
+    /// MemberHandler.GetUserProfile after the viewer checks.
+    pub async fn public_profile(&self, viewer: &str, target: &str) -> UsersResult<String> {
+        let mut conn = self.conn().await?;
+        if !Self::can_view(&mut conn, viewer, target).await? {
+            return Err(GoError::bare(Sentinel::NotFound));
+        }
+        let user = user_by_id(&mut conn, target)
+            .await?
+            .ok_or_else(|| GoError::bare(Sentinel::NotFound))?;
+        Ok(user_profile_json(&user))
+    }
+
+    /// memberService.UpdateProfile; the response is the MemberWithRoles.
+    pub async fn update_profile(
+        &self,
+        user_id: &str,
+        mut req: ProfilePatch,
+    ) -> UsersResult<String> {
+        req.validate().map_err(|e| bad_request(&e))?;
+        let mut conn = self.conn().await?;
+        let mut user = user_by_id(&mut conn, user_id)
+            .await?
+            .ok_or_else(|| GoError::bare(Sentinel::NotFound))?;
+        if let Some(name) = &req.username
+            && !name.eq_ignore_ascii_case(&user.username)
+        {
+            if let Some(existing) = user_by_username(&mut conn, name).await?
+                && existing.id != user_id
+            {
+                return Err(GoError::new(
+                    Sentinel::AlreadyExists,
+                    "username is already taken",
+                ));
+            }
+            user.username = name.clone();
+        }
+        if let Some(d) = &req.display_name {
+            user.display_name = (!d.is_empty()).then(|| d.clone());
+        }
+        // avatar_url is always nil here: the handler discards it.
+        clearable(&mut user.bio, &req.bio);
+        clearable(&mut user.pronouns, &req.pronouns);
+        clearable(&mut user.accent_color, &req.accent_color);
+        if let Some(c) = &req.custom_status {
+            user.custom_status = (!c.is_empty()).then(|| c.clone());
+        }
+        if let Some(l) = &req.language {
+            user.language = l.clone();
+        }
+        if let Some(d) = &req.dm_privacy {
+            user.dm_privacy = d.clone();
+        }
+        let updated = sqlx::query(
+            "UPDATE users SET username = $1, display_name = $2, avatar_url = $3, custom_status = $4, \
+             language = $5, dm_privacy = $6, avatar_animated_url = $7, banner_url = $8, \
+             banner_animated_url = $9, bio = $10, pronouns = $11, accent_color = $12 WHERE id = $13",
+        )
+        .bind(&user.username)
+        .bind(&user.display_name)
+        .bind(&user.avatar_url)
+        .bind(&user.custom_status)
+        .bind(&user.language)
+        .bind(&user.dm_privacy)
+        .bind(&user.avatar_animated_url)
+        .bind(&user.banner_url)
+        .bind(&user.banner_animated_url)
+        .bind(&user.bio)
+        .bind(&user.pronouns)
+        .bind(&user.accent_color)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Err(GoError::chain(
+                Sentinel::NotFound,
+                "failed to update user profile: not found",
+            ));
+        }
+        self.hub.profile_updated(user_id, || member_json(&user));
+        if req.shareable() {
+            // Best effort: Go only logs a failure here.
+            let _ = self.notify_profile_updated(&mut conn, user_id).await;
+        }
+        Ok(member_json(&user))
+    }
+
+    /// profileUpdateNotifier.NotifyProfileUpdated: a system notification to
+    /// each friend, when the actor shares updates and the friend wants them.
+    async fn notify_profile_updated(&self, db: &mut PgConnection, actor: &str) -> Result<(), ()> {
+        let (data, _) = Self::read_preferences(db, actor).await.map_err(|_| ())?;
+        let share = preference_flag(data.as_bytes(), "privacy", "shareProfileUpdates")?;
+        if share == Some(false) {
+            return Ok(());
+        }
+        let friends = social::list_friends(db, actor).await.map_err(|_| ())?;
+        let mut failed = false;
+        for friend in friends {
+            let Ok((data, _)) = Self::read_preferences(db, &friend.user_id).await else {
+                failed = true;
+                continue;
+            };
+            let wanted = preference_flag(
+                data.as_bytes(),
+                "notifications",
+                "profileUpdateNotifications",
+            );
+            match wanted {
+                Err(()) => failed = true,
+                Ok(Some(false)) => {}
+                Ok(_) => {
+                    let created = sqlx::query(
+                        "INSERT INTO notifications (id, user_id, kind, actor_id, server_id, channel_id, message_id, dm_channel_id, payload) \
+                         VALUES ($1, $2, 'system', $3, NULL, NULL, NULL, NULL, '{\"action\":\"profile_update\"}')",
+                    )
+                    .bind(random_hex(8))
+                    .bind(&friend.user_id)
+                    .bind(actor)
+                    .execute(&mut *db)
+                    .await;
+                    failed |= created.is_err();
+                    if created.is_ok() {
+                        self.hub
+                            .to_user(&friend.user_id, "notification_create", String::new);
+                    }
+                }
+            }
+        }
+        if failed { Err(()) } else { Ok(()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_decodes_like_go() {
+        let p =
+            ProfilePatch::decode(br#"{"Username":"a","username":null,"BIO":"b","x":1} trailing"#)
+                .unwrap();
+        assert_eq!(p.username, None);
+        assert_eq!(p.bio.as_deref(), Some("b"));
+        assert!(ProfilePatch::decode(b"null").is_some());
+        assert!(ProfilePatch::decode(br#"{"avatar_url":1}"#).is_none());
+        assert!(ProfilePatch::decode(b"[]").is_none());
+        assert!(ProfilePatch::decode(b"").is_none());
+        assert!(ProfilePatch::decode(b"{").is_none());
+    }
+
+    #[test]
+    fn patch_validates_like_go() {
+        let mut p = ProfilePatch {
+            username: Some("  ab_9  ".into()),
+            accent_color: Some("#ABCDEF".into()),
+            pronouns: Some(" they ".into()),
+            bio: Some(" a\r\nb ".into()),
+            ..Default::default()
+        };
+        assert_eq!(p.validate(), Ok(()));
+        assert_eq!(p.username.as_deref(), Some("ab_9"));
+        assert_eq!(p.accent_color.as_deref(), Some("#abcdef"));
+        assert_eq!(p.pronouns.as_deref(), Some("they"));
+        assert_eq!(p.bio.as_deref(), Some("a\nb"));
+        let bad = |p: ProfilePatch| p.clone().validate().unwrap_err();
+        assert_eq!(
+            bad(ProfilePatch {
+                username: Some("ab".into()),
+                ..Default::default()
+            }),
+            "username must be between 3 and 32 characters"
+        );
+        assert_eq!(
+            bad(ProfilePatch {
+                language: Some("de".into()),
+                ..Default::default()
+            }),
+            "unsupported language: de"
+        );
+        assert_eq!(
+            bad(ProfilePatch {
+                accent_color: Some("#abc".into()),
+                ..Default::default()
+            }),
+            "accent_color must be a #rrggbb hex colour"
+        );
+    }
+
+    #[test]
+    fn preference_flags_like_go() {
+        let f = |d: &str| preference_flag(d.as_bytes(), "privacy", "shareProfileUpdates");
+        assert_eq!(f("{}"), Ok(None));
+        assert_eq!(
+            f(r#"{"privacy":{"shareProfileUpdates":false}}"#),
+            Ok(Some(false))
+        );
+        assert_eq!(
+            f(r#"{"PRIVACY":{"shareprofileupdates":true,"shareProfileUpdates":null}}"#),
+            Ok(None)
+        );
+        assert_eq!(f(r#"{"privacy":{"shareProfileUpdates":"no"}}"#), Err(()));
+        assert_eq!(f(r#"{"privacy":[]}"#), Err(()));
+        assert_eq!(f("null"), Err(()));
+    }
+}
