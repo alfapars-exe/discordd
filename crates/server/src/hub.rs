@@ -28,6 +28,13 @@ impl Hub {
     /// channel. Voice is not ported, so there is no state to clear.
     pub fn voice_channel_deleted(&self, _server: &str, _channel: &str) {}
 
+    /// MemberVoiceDisconnecter.DisconnectSanctionedMember: no voice state yet.
+    pub fn member_sanctioned(&self, _server: &str, _user: &str) {}
+
+    /// RemoveClientServerID and GameActivityService.MembershipRemoved: the
+    /// hub's subscriptions and grants, none of which exist yet.
+    pub fn membership_removed(&self, _server: &str, _user: &str) {}
+
     /// Hub.BroadcastToUser(user, ws.Event{Op: op, Data: data()}).
     pub fn to_user(&self, _user: &str, _op: &'static str, _data: impl FnOnce() -> String) {}
 

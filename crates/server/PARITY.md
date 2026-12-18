@@ -70,7 +70,9 @@ enough to move the rate-limit windows the auth suite measures.
     Go's NOWAIT row lock and wait-and-retry; the member roster, one member
     and nickname changes (`src/servers/members.rs`), with the server-scoped
     profile audience (CanViewInServer, CanViewInServerMany) that redacts
-    profile-card fields;
+    profile-card fields; kick, ban, unban, the ban list and timeouts
+    (`src/servers/moderation.rs`), expiries stored in whole seconds as Go
+    binds them;
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -229,6 +231,15 @@ enough to move the rate-limit windows the auth suite measures.
   servers' and missing categories, rows with a NULL server or time), reorder
   (empty, foreign, unknown and repeated items, out-of-range positions) and
   delete (the category's channels lose it), behind both gates.
+- **Moderation, end to end** (2026-12-19, `contract/parity/moderation.mjs`,
+  58 recorded results, identical on three runs): kick (membership, event
+  RSVPs and role assignments removed; a non-member and a missing user 404),
+  ban (temporary and permanent, re-bans, a non-member banned without a
+  membership, a missing user, the reason escaped twice in the audit
+  metadata), the ban list (expired bans hidden, a NULL reason failing it,
+  `null` when empty), unban (expired rows too), timeouts (apply, extend, a
+  non-member, a missing user's FK failure as 500, lift twice) and every
+  refusal, with the stored expiry checked to whole seconds.
 - **Member reads and nicknames, end to end** (2026-12-19,
   `contract/parity/members.mjs`): the roster and one member as five
   viewers (a friend, a friends_only target, a two-way block, a
@@ -272,8 +283,8 @@ enough to move the rate-limit windows the auth suite measures.
   `verification-provider.mjs` (the same with a dummy provider),
   `servers.mjs` (server reads and gates), `categories.mjs` (category
   writes), `channels.mjs` (channel writes, audit rows, upload cleanup) and
-  `roles.mjs` (role writes) and `members.mjs` (member reads, nicknames);
-  the last nine use the shared `harness.mjs`. Run each against both servers and diff.
+  `roles.mjs` (role writes), `members.mjs` (member reads, nicknames) and
+  `moderation.mjs` (kick, bans, timeouts); the last ten use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -322,6 +333,10 @@ These differences are not visible in the contract:
   in-memory voice states, screen shares, force-move grants and music bots
   and evicts its LiveKit participants. Voice is not ported, so Rust has none
   of that state to clear (`Hub::voice_channel_deleted` marks the call).
+- **A sanctioned member's live state.** Kick, ban and timeout disconnect
+  the member from voice, and kick and ban drop the hub's subscription and
+  game-activity grants; none of that state exists in Rust yet
+  (`Hub::member_sanctioned`, `Hub::membership_removed` mark the calls).
 - **Audit snapshots** read the user with the auth repository's column list,
   which is narrower than Go's userRepo.GetByID; a user row with a NULL that
   only Go scans would give Go no snapshot and Rust one.
@@ -351,8 +366,9 @@ These differences are not visible in the contract:
   `category_update`, `category_reorder`, `category_delete`,
   `channel_create`, `channel_update` (Go's per-viewer channel event),
   `channel_delete`, `channel_reorder`, `role_create`, `role_update`,
-  `role_delete`, `roles_reorder`, `member_update` and `audit_event`, the
-  hub's cached user
+  `role_delete`, `roles_reorder`, `member_update`, `member_leave`,
+  `server_delete` (to a removed member), `member_timeout`,
+  `member_timeout_remove` and `audit_event`, the hub's cached user
   info after a profile change, and the game-activity reconcile after a
   relationship or preference change. Go's lookup of the viewers that
   `profile_audience_invalidated` goes to only reads, so it is skipped (in

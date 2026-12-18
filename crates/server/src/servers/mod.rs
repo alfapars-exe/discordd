@@ -12,6 +12,7 @@ mod categories;
 pub mod channels;
 pub mod handlers;
 pub mod members;
+pub mod moderation;
 pub mod perm;
 pub mod positions;
 pub mod repo;

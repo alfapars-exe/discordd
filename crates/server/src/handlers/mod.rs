@@ -24,6 +24,15 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Member.List", crate::servers::handlers::list_members);
     map.insert("Member.Get", crate::servers::handlers::get_member);
     map.insert("Member.SetNickname", crate::servers::handlers::set_nickname);
+    map.insert("Member.Kick", crate::servers::handlers::kick_member);
+    map.insert("Member.Ban", crate::servers::handlers::ban_member);
+    map.insert("Member.Timeout", crate::servers::handlers::timeout_member);
+    map.insert(
+        "Member.RemoveTimeout",
+        crate::servers::handlers::remove_timeout,
+    );
+    map.insert("Member.GetBans", crate::servers::handlers::list_bans);
+    map.insert("Member.Unban", crate::servers::handlers::unban_member);
     map.insert("Role.Create", crate::servers::handlers::create_role);
     map.insert("Role.Update", crate::servers::handlers::update_role);
     map.insert("Role.Delete", crate::servers::handlers::delete_role);

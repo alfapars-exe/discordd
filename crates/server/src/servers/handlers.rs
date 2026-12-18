@@ -428,3 +428,151 @@ pub fn set_nickname(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         respond(&ctx.request_id, result)
     })
 }
+
+fn member_actor(ctx: &Ctx, text: &str) -> Result<String, Response<Body>> {
+    ctx.user
+        .as_ref()
+        .map(|u| u.id.clone())
+        .ok_or_else(|| error_message(StatusCode::UNAUTHORIZED, text))
+}
+
+fn message(text: &str) -> String {
+    goresp::Obj::new().str("message", text).finish()
+}
+
+/// DELETE /api/servers/{serverId}/members/{id}.
+pub fn kick_member(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let target = ctx.path_value("id");
+        let result = app
+            .servers
+            .kick(&ctx.server_id, &actor, &target)
+            .await
+            .map(|()| message("member kicked"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// POST /api/servers/{serverId}/members/{id}/ban.
+pub fn ban_member(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let target = ctx.path_value("id");
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let spec = [("reason", Kind::Str), ("duration_seconds", Kind::OptInt)];
+        let (f, decoded) = gojson::decode(&body, &spec);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        let reason = f[0].string();
+        let duration = f[1].int();
+        // BanRequest.Validate: 512 runes, a positive duration up to a year.
+        if reason.chars().count() > 512
+            || duration.is_some_and(|d| d <= 0 || d > 365 * 24 * 60 * 60)
+        {
+            return goresp::error_code(
+                StatusCode::BAD_REQUEST,
+                "invalid ban request: check reason length and duration",
+                "VALIDATION_FAILED",
+            );
+        }
+        let expires = duration.map(|d| super::moderation::now_unix().0 + d);
+        let result = app
+            .servers
+            .ban(&ctx.server_id, &actor, &target, &reason, expires)
+            .await
+            .map(|()| message("member banned"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// PUT /api/servers/{serverId}/members/{id}/timeout.
+pub fn timeout_member(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let target = ctx.path_value("id");
+        if target.is_empty() {
+            return error_message(StatusCode::BAD_REQUEST, "missing target user id");
+        }
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let spec = [("duration_seconds", Kind::Int), ("reason", Kind::Str)];
+        let (f, decoded) = gojson::decode(&body, &spec);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        let duration = f[0].int().unwrap_or(0);
+        let reason = f[1].string();
+        // TimeoutRequest.Validate: up to 28 days, 512 runes of reason.
+        if duration <= 0 || duration > 28 * 24 * 60 * 60 || reason.chars().count() > 512 {
+            return goresp::error_code(
+                StatusCode::BAD_REQUEST,
+                "invalid timeout request: check duration and reason",
+                "VALIDATION_FAILED",
+            );
+        }
+        let expires = super::moderation::now_unix().0 + duration;
+        let result = app
+            .servers
+            .timeout(&ctx.server_id, &actor, &target, expires, &reason)
+            .await
+            .map(|()| message("member timed out"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// DELETE /api/servers/{serverId}/members/{id}/timeout.
+pub fn remove_timeout(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let target = ctx.path_value("id");
+        if target.is_empty() {
+            return error_message(StatusCode::BAD_REQUEST, "missing target user id");
+        }
+        let result = app
+            .servers
+            .remove_timeout(&ctx.server_id, &actor, &target)
+            .await
+            .map(|()| message("timeout removed"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// GET /api/servers/{serverId}/bans.
+pub fn list_bans(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let result = app.servers.bans(&ctx.server_id).await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// DELETE /api/servers/{serverId}/bans/{id}.
+pub fn unban_member(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match member_actor(&ctx, "unauthorized") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let target = ctx.path_value("id");
+        let result = app
+            .servers
+            .unban(&ctx.server_id, &actor, &target)
+            .await
+            .map(|()| message("member unbanned"));
+        respond(&ctx.request_id, result)
+    })
+}
