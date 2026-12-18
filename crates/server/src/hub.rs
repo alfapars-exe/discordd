@@ -9,6 +9,9 @@
 pub struct Hub;
 
 impl Hub {
+    /// Hub.BroadcastToServer(server, ws.Event{Op: op, Data: data()}).
+    pub fn to_server(&self, _server: &str, _op: &'static str, _data: impl FnOnce() -> String) {}
+
     /// Hub.BroadcastToUser(user, ws.Event{Op: op, Data: data()}).
     pub fn to_user(&self, _user: &str, _op: &'static str, _data: impl FnOnce() -> String) {}
 

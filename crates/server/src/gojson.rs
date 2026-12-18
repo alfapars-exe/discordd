@@ -29,6 +29,8 @@ pub enum Kind {
     /// A `*int64` field: `null` resets it to nil, a number literal must
     /// parse with strconv.ParseInt (no fraction, no exponent, in range).
     OptInt,
+    /// A `*string` field: `null` resets it to nil.
+    OptStr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +69,33 @@ pub enum Value {
     Num(String),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),
+}
+
+/// The first JSON value of `body` as json.Decoder.Decode reads it: io.EOF for
+/// an empty body, a syntax error anywhere in the value, and whatever follows
+/// the value ignored.
+pub fn first_value(body: &[u8]) -> Result<Value, DecodeError> {
+    let mut p = Parser { b: body, i: 0 };
+    p.ws();
+    if p.i >= body.len() {
+        return Err(DecodeError::Eof);
+    }
+    p.value(0).ok_or(DecodeError::Syntax)
+}
+
+/// The struct field a JSON key fills: the exact name first, then the first
+/// field equal under simple case folding.
+pub fn field_index(names: &[&str], key: &str) -> Option<usize> {
+    names.iter().position(|name| *name == key).or_else(|| {
+        let folded = fold(key);
+        names.iter().position(|name| fold(name) == folded)
+    })
+}
+
+/// A JSON number literal into a Go int (strconv.ParseInt): no fraction, no
+/// exponent, in range.
+pub fn go_int(literal: &str) -> Option<i64> {
+    literal.parse::<i64>().ok()
 }
 
 /// Decodes `body` into the fields `spec` names, in Go's struct order.
@@ -247,16 +276,14 @@ fn decode_full(body: &[u8], spec: &[(&str, Kind)]) -> Decoded {
         }
     };
     for (key, value) in members {
-        let index = spec.iter().position(|(name, _)| *name == key).or_else(|| {
-            let folded = fold(&key);
-            spec.iter().position(|(name, _)| fold(name) == folded)
-        });
+        let names: Vec<&str> = spec.iter().map(|(name, _)| *name).collect();
+        let index = field_index(&names, &key);
         let Some(index) = index else {
             d.unknown = true;
             continue;
         };
         match (spec[index].1, value) {
-            (Kind::OptInt, Value::Null) => d.fields[index] = Field::Unset,
+            (Kind::OptInt | Kind::OptStr, Value::Null) => d.fields[index] = Field::Unset,
             (_, Value::Null) => {}
             (Kind::OptInt, Value::Num(n)) => match n.parse::<i64>() {
                 Ok(v) => d.fields[index] = Field::Int(v),
@@ -266,7 +293,7 @@ fn decode_full(body: &[u8], spec: &[(&str, Kind)]) -> Decoded {
                     }
                 }
             },
-            (Kind::Str, Value::Str(s)) => d.fields[index] = Field::Str(s),
+            (Kind::Str | Kind::OptStr, Value::Str(s)) => d.fields[index] = Field::Str(s),
             (Kind::Bool, Value::Bool(b)) => d.fields[index] = Field::Bool(b),
             _ => {
                 if d.result.is_ok() {
@@ -575,7 +602,7 @@ mod tests {
                     Kind::Bool => {
                         assert_eq!(fields[i].boolean(), f[3 + i] == "1", "{line} field {i}")
                     }
-                    Kind::OptInt => unreachable!("no *int64 in these structs"),
+                    Kind::OptInt | Kind::OptStr => unreachable!("no pointers in these structs"),
                 }
             }
             n += 1;

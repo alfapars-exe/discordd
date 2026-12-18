@@ -291,17 +291,101 @@ pub async fn categories_by_server(
         " FROM categories WHERE server_id = $1 ORDER BY position ASC"
     );
     let rows = sqlx::query(sql).bind(server_id).fetch_all(db).await?;
-    rows.iter()
-        .map(|row| {
-            Ok(Category {
-                id: row.try_get(0)?,
-                server_id: required(row.try_get(1)?, "server_id")?,
-                name: row.try_get(2)?,
-                position: row.try_get(3)?,
-                created_at: Some(required(row.try_get(4)?, "created_at")?),
-            })
-        })
-        .collect()
+    rows.iter().map(category_row).collect()
+}
+
+fn category_row(row: &PgRow) -> DbResult<Category> {
+    Ok(Category {
+        id: row.try_get(0)?,
+        server_id: required(row.try_get(1)?, "server_id")?,
+        name: row.try_get(2)?,
+        position: row.try_get(3)?,
+        created_at: Some(required(row.try_get(4)?, "created_at")?),
+    })
+}
+
+/// sqliteCategoryRepo.GetByID: None for no row.
+pub async fn category_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<Category>> {
+    let sql = concat!(
+        "SELECT id, server_id, name, position, ",
+        epoch_micros!("created_at"),
+        " FROM categories WHERE id = $1"
+    );
+    let row = sqlx::query(sql).bind(id).fetch_optional(db).await?;
+    row.as_ref().map(category_row).transpose()
+}
+
+/// sqliteCategoryRepo.GetMaxPosition.
+pub async fn category_max_position(db: &mut PgConnection, server_id: &str) -> DbResult<i64> {
+    sqlx::query_scalar("SELECT COALESCE(MAX(position), -1) FROM categories WHERE server_id = $1")
+        .bind(server_id)
+        .fetch_one(db)
+        .await
+}
+
+/// sqliteCategoryRepo.Create, with its best-effort read-back of the
+/// database's created_at (a failed read leaves Go's zero time).
+pub async fn create_category(db: &mut PgConnection, category: &mut Category) -> DbResult<()> {
+    sqlx::query("INSERT INTO categories (id, server_id, name, position) VALUES ($1, $2, $3, $4)")
+        .bind(&category.id)
+        .bind(&category.server_id)
+        .bind(&category.name)
+        .bind(category.position)
+        .execute(&mut *db)
+        .await?;
+    let sql = concat!(
+        "SELECT ",
+        epoch_micros!("created_at"),
+        " FROM categories WHERE id = $1"
+    );
+    category.created_at = sqlx::query_scalar::<_, Option<i64>>(sql)
+        .bind(&category.id)
+        .fetch_one(db)
+        .await
+        .ok()
+        .flatten();
+    Ok(())
+}
+
+/// sqliteCategoryRepo.Update: false when no row changed.
+pub async fn rename_category(db: &mut PgConnection, id: &str, name: &str) -> DbResult<bool> {
+    let done = sqlx::query("UPDATE categories SET name = $1 WHERE id = $2")
+        .bind(name)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// sqliteCategoryRepo.Delete: false when no row went.
+pub async fn delete_category(db: &mut PgConnection, id: &str) -> DbResult<bool> {
+    let done = sqlx::query("DELETE FROM categories WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// sqliteCategoryRepo.UpdatePositions in one transaction: the id of the
+/// first item that matched no row (everything rolled back), else None.
+pub async fn category_positions(
+    db: &mut PgConnection,
+    items: &[super::positions::PositionUpdate],
+) -> DbResult<Option<String>> {
+    use sqlx::Connection;
+    let mut tx = db.begin().await?;
+    for item in items {
+        let done = sqlx::query("UPDATE categories SET position = $1 WHERE id = $2")
+            .bind(item.position)
+            .bind(&item.id)
+            .execute(&mut *tx)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Ok(Some(item.id.clone()));
+        }
+    }
+    tx.commit().await?;
+    Ok(None)
 }
 
 /// models.Channel.

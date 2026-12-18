@@ -3,26 +3,31 @@
 //! channel_service.go, channel_permission_service.go) and the membership and
 //! permission gates of middleware/server_membership.go and permission.go.
 //!
-//! Ported so far: the two gates and the read endpoints. Go's 5-second
+//! Ported so far: the two gates, the read endpoints and the category
+//! writes. Go's 5-second
 //! effective-permission cache is not reproduced: every request reads the
 //! member's roles, so a role change applies at once (PARITY.md).
 
+mod categories;
 pub mod handlers;
 pub mod perm;
+pub mod positions;
 pub mod repo;
 
 use crate::goresp::{GoError, Sentinel};
+use crate::hub::Hub;
 use sqlx::PgPool;
 
 pub type ServersResult<T> = Result<T, GoError>;
 
 pub struct Servers {
     pool: PgPool,
+    hub: Hub,
 }
 
 impl Servers {
     pub fn new(pool: PgPool) -> Servers {
-        Servers { pool }
+        Servers { pool, hub: Hub }
     }
 }
 

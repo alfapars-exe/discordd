@@ -57,7 +57,9 @@ enough to move the rate-limit windows the auth suite measures.
     lists, and the channel list grouped by category with the member's
     effective channel permissions (role overrides, admin bypass, empty
     categories for admins only), with database/sql's scan rules for bad
-    rows;
+    rows; category create, rename, reorder and delete, including the reorder
+    body's slice decoding (`src/servers/positions.rs`, 61 vectors from Go,
+    `tools/positions-vectors.go`);
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -208,6 +210,14 @@ enough to move the rate-limit windows the auth suite measures.
   both allows and denies, orphaned channels and threads left out, rows Go
   cannot scan (a BIGINT bool of 2, a NULL `user_limit`), and both gates'
   refusals on routes whose handlers are not ported yet.
+- **Category writes, end to end** (2026-12-18,
+  `contract/parity/categories.mjs`, 58 recorded results): identical
+  responses and rows for create (the next position, a position that wraps
+  past the int64 maximum, trimmed names, length and steering-character
+  refusals, bodies Go rejects or reads past), update (a `null` name, other
+  servers' and missing categories, rows with a NULL server or time), reorder
+  (empty, foreign, unknown and repeated items, out-of-range positions) and
+  delete (the category's channels lose it), behind both gates.
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -219,8 +229,9 @@ enough to move the rate-limit windows the auth suite measures.
   deletion), `friends.mjs` (friends and blocks), `users.mjs` (notes,
   preferences, prompt flags), `profile.mjs` (showcase, audience, profile
   update), `verification.mjs` (e-mail verification, ws tickets),
-  `verification-provider.mjs` (the same with a dummy provider) and
-  `servers.mjs` (server reads and gates); the last five use the shared `harness.mjs`. Run each against both servers and diff.
+  `verification-provider.mjs` (the same with a dummy provider),
+  `servers.mjs` (server reads and gates) and `categories.mjs` (category
+  writes); the last six use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -287,7 +298,8 @@ These differences are not visible in the contract:
   `friend_request_accept`, `friend_request_decline`, `friend_remove`,
   `user_block`, `user_unblock`, `dm_request_accept`, `notification_create`,
   `notification_read`, `preferences_changed`,
-  `profile_audience_invalidated` and `member_update`, the hub's cached user
+  `profile_audience_invalidated`, `member_update`, `category_create`,
+  `category_update`, `category_reorder` and `category_delete`, the hub's cached user
   info after a profile change, and the game-activity reconcile after a
   relationship or preference change. Go's lookup of the viewers that
   `profile_audience_invalidated` goes to only reads, so it is skipped (in
@@ -321,5 +333,5 @@ A 501 is deliberate: an unported handler never answers with a guess.
    spam, media labels, exports, devices and badges go with their domains.
 3. The rest of servers, roles and channels: create, join, update, delete,
    leave, reorder, members, bans, timeouts, nicknames, role and channel
-   writes, overrides, invites and mutes.
+   writes, overrides, invites and mutes (category writes are done).
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
