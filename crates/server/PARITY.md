@@ -157,7 +157,7 @@ enough to move the rate-limit windows the auth suite measures.
   `voice_settings`, trailing data, `null`, invalid JSON, an array) and the
   stored-size limit.
 - **The profile, end to end** (2026-12-18, `contract/parity/profile.mjs`,
-  126 steps): identical responses, stored documents, notification rows and
+  130 steps): identical responses, stored documents, notification rows and
   per-table row counts for the showcase (versions and conflicts, scopes,
   strict and case-folded decoding, trailing data, the 64 KiB limits, every
   Validate rule tried, documents written behind the server's back), the
@@ -165,7 +165,8 @@ enough to move the rate-limit windows the auth suite measures.
   unknown one and `null` preferences, blocks, scopes, missing users and bot
   viewers, and the profile PATCH (every validation error, clearing, the
   discarded `avatar_url`, taken and case-only username changes) with the
-  friends' notifications as the actor and the friend opt out.
+  friends' notifications as the actor and the friend opt out, and the
+  member's `last_seen_at`, hidden in invisible mode.
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -244,6 +245,12 @@ These differences are not visible in the contract:
   lookup fails; Rust cannot fail there); the old and new audience of a
   preferences update are still parsed, and a bad stored audience fails it
   with a 500 as in Go.
+- **The authenticated user is read per request.** Go's auth middleware
+  caches the user and drops the entry on a profile update; a change written
+  behind its back (`is_bot`, a ban flag set in SQL) shows only once the
+  entry goes. Rust reads the row each time, so it is never stale, at the
+  cost of one primary-key read per request (weigh it in the Phase 2 latency
+  gate). Through the API both servers show a profile change at once.
 - **413 responses from MaxBytesReader** carry `Connection: close` in Go;
   Rust keeps the connection.
 - **`%q` in "user … not found"** escapes what `unicode.IsPrint` rejects;

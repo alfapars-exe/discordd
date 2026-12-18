@@ -12,6 +12,11 @@ impl Hub {
     /// Hub.BroadcastToUser(user, ws.Event{Op: op, Data: data()}).
     pub fn to_user(&self, _user: &str, _op: &'static str, _data: impl FnOnce() -> String) {}
 
+    /// The hub side of memberService.UpdateProfile: Hub.UpdateUserInfo, the
+    /// redacted member_update to each of the user's servers, and
+    /// profile_audience_invalidated to the viewers the audience admits.
+    pub fn profile_updated(&self, _user: &str, _member: impl FnOnce() -> String) {}
+
     /// GameActivityService.RelationshipChanged.
     pub fn relationship_changed(&self, _a: &str, _b: &str) {}
 }

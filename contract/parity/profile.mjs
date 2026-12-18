@@ -27,15 +27,18 @@ const shape = (d) => {
   return o;
 };
 // The raw response bytes after the timestamps: key order and escapes.
-const raw = (text) => anon(text.replace(/"(updated_at|created_at|last_seen_at)":"[^"]*"/g, '"$1":"T"'));
+const raw = (text) => anon(text.replace(/"(updated_at|created_at)":"[^"]*"/g, '"$1":"T"'));
 const sum = (r) => [r.status, anon(r.json?.error ?? null), r.json?.code ?? null, r.json?.correlation_id ? "cid" : null, r.retry,
   r.json === null ? r.text : (r.json?.data === undefined ? null : shape(r.json.data)), raw(r.text)];
 
 const out = {};
 try {
-  await h.register(["alice", "bob", "carol", "dave", "erin", "frank", "gus"]);
-  // gus is a bot from before its first request: Go caches the auth user.
+  await h.register(["alice", "bob", "carol", "dave", "erin", "frank", "gus", "hana", "ivo"]);
+  // Changes to the auth user go in before its first request: Go caches it.
+  // gus is a bot; hana and ivo have been seen before, ivo is invisible.
   q(`UPDATE users SET is_bot=1 WHERE username='gus'`);
+  q(`UPDATE users SET last_seen_at = TIMESTAMPTZ '2026-01-02 03:04:05.123456+00' WHERE username IN ('hana','ivo')`);
+  q(`UPDATE users SET pref_status='offline' WHERE username='ivo'`);
   const get = (path, u = "alice") => call("GET", path, undefined, as(u));
   const put = (body, u = "alice", query = "", headers = {}) =>
     call("PUT", `/api/users/me/profile-showcase${query}`, typeof body === "string" ? body : JSON.stringify(body), { ...as(u), ...headers });
@@ -86,7 +89,8 @@ try {
   out.putUnknown = sum(await put({ expected_version: 2, showcase: {}, extra: 1 }));
   out.putUnknownNested = sum(await put({ expected_version: 2, showcase: { theme: { tertiary: "#000000" } } }));
   out.putTypeError = sum(await put({ expected_version: "2", showcase: {} }));
-  out.putFloat = sum(await put({ expected_version: 2.0, showcase: {} }));
+  out.putFloat = sum(await put(`{"expected_version":2.0,"showcase":{}}`));
+  out.putInt = sum(await put({ expected_version: 2, showcase: {} }));
   out.putEmpty = sum(await put(""));
   out.putNull = sum(await put("null"));
   out.putTrailing = sum(await put(`{"expected_version":2,"showcase":{"watching":"three"}} trailing {`));
@@ -175,6 +179,9 @@ try {
   out.pBioTab = sum(await patch({ bio: "a\tb\nc" }));
   out.pPronounsNewline = sum(await patch({ pronouns: "a\nb" }));
   out.pMismatch = sum(await patch({ bio: "x" }, "alice", "?expected_user_id=nope"));
+  out.pMe = sum(await get("/api/users/me"));
+  out.pSeen = sum(await patch({ bio: "seen" }, "hana"));
+  out.pSeenInvisible = sum(await patch({ bio: "seen" }, "ivo"));
   out.aliceRow = row("alice");
   out.pNotesAll = notes();
   // The friend opts out, then the actor stops sharing.

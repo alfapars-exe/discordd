@@ -527,16 +527,17 @@ impl Users {
                 "failed to update user profile: not found",
             ));
         }
+        self.hub.profile_updated(user_id, || member_json(&user));
         if req.shareable() {
             // Best effort: Go only logs a failure here.
-            let _ = Self::notify_profile_updated(&mut conn, user_id).await;
+            let _ = self.notify_profile_updated(&mut conn, user_id).await;
         }
         Ok(member_json(&user))
     }
 
     /// profileUpdateNotifier.NotifyProfileUpdated: a system notification to
     /// each friend, when the actor shares updates and the friend wants them.
-    async fn notify_profile_updated(db: &mut PgConnection, actor: &str) -> Result<(), ()> {
+    async fn notify_profile_updated(&self, db: &mut PgConnection, actor: &str) -> Result<(), ()> {
         let (data, _) = Self::read_preferences(db, actor).await.map_err(|_| ())?;
         let share = preference_flag(data.as_bytes(), "privacy", "shareProfileUpdates")?;
         if share == Some(false) {
@@ -568,6 +569,10 @@ impl Users {
                     .execute(&mut *db)
                     .await;
                     failed |= created.is_err();
+                    if created.is_ok() {
+                        self.hub
+                            .to_user(&friend.user_id, "notification_create", String::new);
+                    }
                 }
             }
         }
