@@ -1,0 +1,385 @@
+//! The reads of repository/sqlite_server.go, sqlite_role.go,
+//! sqlite_category.go, sqlite_channel.go and sqlite_channel_permission.go,
+//! with database/sql's scan rules: a NULL into a string, int or time.Time is
+//! an error, and a BIGINT becomes a bool only from 0 or 1.
+
+use crate::auth::user::go_bool;
+use crate::epoch_micros;
+use crate::goresp::{Obj, json_string};
+use crate::gotime::rfc3339_nano;
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, Row};
+
+type DbResult<T> = Result<T, sqlx::Error>;
+
+/// A NULL where Go scans into a plain value.
+fn required<T>(v: Option<T>, what: &str) -> DbResult<T> {
+    v.ok_or_else(|| sqlx::Error::Decode(format!("converting NULL {what} is unsupported").into()))
+}
+
+fn time_json(micros: i64) -> String {
+    format!("\"{}\"", rfc3339_nano(micros))
+}
+
+fn opt_time_json(micros: Option<i64>) -> String {
+    micros.map_or_else(|| "null".to_string(), time_json)
+}
+
+// ---------------------------------------------------------------- servers
+
+/// models.Server.
+#[derive(Debug, Clone)]
+pub struct Server {
+    pub id: String,
+    pub name: String,
+    pub icon_url: Option<String>,
+    pub owner_id: String,
+    pub invite_required: bool,
+    pub is_community: bool,
+    pub e2ee_enabled: bool,
+    pub livekit_instance_id: Option<String>,
+    pub afk_timeout_minutes: i64,
+    pub created_at: i64,
+}
+
+impl Server {
+    pub fn to_json(&self) -> String {
+        let mut o = Obj::new()
+            .str("id", &self.id)
+            .str("name", &self.name)
+            .opt_str("icon_url", self.icon_url.as_deref())
+            .str("owner_id", &self.owner_id)
+            .bool("invite_required", self.invite_required)
+            .bool("is_community", self.is_community)
+            .bool("e2ee_enabled", self.e2ee_enabled);
+        if let Some(id) = &self.livekit_instance_id {
+            o = o.str("livekit_instance_id", id);
+        }
+        o.raw("afk_timeout_minutes", &self.afk_timeout_minutes.to_string())
+            .raw("created_at", &time_json(self.created_at))
+            .finish()
+    }
+}
+
+/// sqliteServerRepo.GetByID: None is pkg.ErrNotFound.
+pub async fn server_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<Server>> {
+    let sql = concat!(
+        "SELECT id, name, icon_url, owner_id, invite_required, e2ee_enabled, livekit_instance_id, ",
+        "afk_timeout_minutes, ",
+        epoch_micros!("created_at"),
+        ", is_community FROM servers WHERE id = $1"
+    );
+    let Some(row) = sqlx::query(sql).bind(id).fetch_optional(db).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Server {
+        id: row.try_get(0)?,
+        name: row.try_get(1)?,
+        icon_url: row.try_get(2)?,
+        owner_id: row.try_get(3)?,
+        invite_required: go_bool(row.try_get(4)?)?,
+        e2ee_enabled: go_bool(row.try_get(5)?)?,
+        livekit_instance_id: row.try_get(6)?,
+        afk_timeout_minutes: row.try_get(7)?,
+        created_at: row.try_get(8)?,
+        is_community: go_bool(i64::from(row.try_get::<i32, _>(9)?))?,
+    }))
+}
+
+/// models.ServerListItem, as json.Marshal writes it.
+pub fn server_list_item_json(row: &PgRow) -> DbResult<String> {
+    let id: String = row.try_get(0)?;
+    let name: String = row.try_get(1)?;
+    let icon: Option<String> = row.try_get(2)?;
+    let audience: i32 = row.try_get(3)?;
+    let mut o = Obj::new()
+        .str("id", &id)
+        .str("name", &name)
+        .opt_str("icon_url", icon.as_deref());
+    if audience == 1 {
+        o = o.bool("game_activity_audience", true);
+    }
+    Ok(o.finish())
+}
+
+/// sqliteServerRepo.GetUserServers as JSON items, in its order.
+pub async fn user_servers(db: &mut PgConnection, user_id: &str) -> DbResult<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT s.id, s.name, s.icon_url, COALESCE(sm.game_activity_audience, 0) \
+         FROM servers s INNER JOIN server_members sm ON s.id = sm.server_id \
+         WHERE sm.user_id = $1 ORDER BY sm.position ASC, sm.joined_at ASC",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?;
+    rows.iter().map(server_list_item_json).collect()
+}
+
+/// sqliteServerRepo.IsMember.
+pub async fn is_member(db: &mut PgConnection, server_id: &str, user_id: &str) -> DbResult<bool> {
+    let row =
+        sqlx::query("SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2 LIMIT 1")
+            .bind(server_id)
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(row.is_some())
+}
+
+// ---------------------------------------------------------------- roles
+
+/// models.Role.
+#[derive(Debug, Clone)]
+pub struct Role {
+    pub id: String,
+    pub server_id: String,
+    pub name: String,
+    pub color: String,
+    pub position: i64,
+    pub permissions: i64,
+    pub is_default: bool,
+    pub is_owner: bool,
+    pub mentionable: bool,
+    pub created_at: i64,
+}
+
+macro_rules! role_columns {
+    ($prefix:literal) => {
+        concat!(
+            $prefix,
+            "id, ",
+            $prefix,
+            "server_id, ",
+            $prefix,
+            "name, ",
+            $prefix,
+            "color, ",
+            $prefix,
+            "position, ",
+            $prefix,
+            "permissions, ",
+            $prefix,
+            "is_default, ",
+            $prefix,
+            "is_owner, ",
+            $prefix,
+            "mentionable, ",
+            "(EXTRACT(EPOCH FROM ",
+            $prefix,
+            "created_at) * 1000000)::bigint"
+        )
+    };
+}
+
+impl Role {
+    fn from_row(row: &PgRow) -> DbResult<Role> {
+        Ok(Role {
+            id: row.try_get(0)?,
+            server_id: required(row.try_get(1)?, "server_id")?,
+            name: row.try_get(2)?,
+            color: required(row.try_get(3)?, "color")?,
+            position: row.try_get(4)?,
+            permissions: row.try_get(5)?,
+            is_default: go_bool(row.try_get(6)?)?,
+            is_owner: go_bool(row.try_get(7)?)?,
+            mentionable: go_bool(row.try_get(8)?)?,
+            created_at: required(row.try_get(9)?, "created_at")?,
+        })
+    }
+
+    pub fn to_json(&self) -> String {
+        Obj::new()
+            .str("id", &self.id)
+            .str("server_id", &self.server_id)
+            .str("name", &self.name)
+            .str("color", &self.color)
+            .raw("position", &self.position.to_string())
+            .raw("permissions", &self.permissions.to_string())
+            .bool("is_default", self.is_default)
+            .bool("is_owner", self.is_owner)
+            .bool("mentionable", self.mentionable)
+            .raw("created_at", &time_json(self.created_at))
+            .finish()
+    }
+}
+
+/// sqliteRoleRepo.GetAllByServer.
+pub async fn roles_by_server(db: &mut PgConnection, server_id: &str) -> DbResult<Vec<Role>> {
+    let sql = concat!(
+        "SELECT ",
+        role_columns!(""),
+        " FROM roles WHERE server_id = $1 ORDER BY position DESC"
+    );
+    let rows = sqlx::query(sql).bind(server_id).fetch_all(db).await?;
+    rows.iter().map(Role::from_row).collect()
+}
+
+/// sqliteRoleRepo.GetByUserIDAndServer.
+pub async fn member_roles(
+    db: &mut PgConnection,
+    user_id: &str,
+    server_id: &str,
+) -> DbResult<Vec<Role>> {
+    let sql = concat!(
+        "SELECT ",
+        role_columns!("r."),
+        " FROM roles r INNER JOIN user_roles ur ON r.id = ur.role_id \
+         WHERE ur.user_id = $1 AND ur.server_id = $2 ORDER BY r.position DESC"
+    );
+    let rows = sqlx::query(sql)
+        .bind(user_id)
+        .bind(server_id)
+        .fetch_all(db)
+        .await?;
+    rows.iter().map(Role::from_row).collect()
+}
+
+/// One row of sqliteChannelPermRepo.GetByRoles: (channel, allow, deny).
+pub async fn overrides_by_roles(
+    db: &mut PgConnection,
+    role_ids: &[String],
+) -> DbResult<Vec<(String, i64, i64)>> {
+    if role_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT channel_id, allow, deny FROM channel_permissions WHERE role_id = ANY($1)",
+    )
+    .bind(role_ids)
+    .fetch_all(db)
+    .await
+}
+
+// ---------------------------------------------------------------- categories and channels
+
+/// models.Category.
+#[derive(Debug, Clone)]
+pub struct Category {
+    pub id: String,
+    pub server_id: String,
+    pub name: String,
+    pub position: i64,
+    /// None is Go's zero time (the uncategorized group).
+    pub created_at: Option<i64>,
+}
+
+impl Category {
+    pub fn to_json(&self) -> String {
+        Obj::new()
+            .str("id", &self.id)
+            .str("server_id", &self.server_id)
+            .str("name", &self.name)
+            .raw("position", &self.position.to_string())
+            .raw(
+                "created_at",
+                &self
+                    .created_at
+                    .map_or_else(|| "\"0001-01-01T00:00:00Z\"".to_string(), time_json),
+            )
+            .finish()
+    }
+}
+
+/// sqliteCategoryRepo.GetAllByServer.
+pub async fn categories_by_server(
+    db: &mut PgConnection,
+    server_id: &str,
+) -> DbResult<Vec<Category>> {
+    let sql = concat!(
+        "SELECT id, server_id, name, position, ",
+        epoch_micros!("created_at"),
+        " FROM categories WHERE server_id = $1 ORDER BY position ASC"
+    );
+    let rows = sqlx::query(sql).bind(server_id).fetch_all(db).await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Category {
+                id: row.try_get(0)?,
+                server_id: required(row.try_get(1)?, "server_id")?,
+                name: row.try_get(2)?,
+                position: row.try_get(3)?,
+                created_at: Some(required(row.try_get(4)?, "created_at")?),
+            })
+        })
+        .collect()
+}
+
+/// models.Channel.
+#[derive(Debug, Clone)]
+pub struct Channel {
+    pub id: String,
+    pub server_id: String,
+    pub name: String,
+    pub kind: String,
+    pub category_id: Option<String>,
+    pub topic: Option<String>,
+    pub position: i64,
+    pub user_limit: i64,
+    pub bitrate: i64,
+    pub created_at: i64,
+    pub parent_channel_id: Option<String>,
+    pub starter_message_id: Option<String>,
+    pub archived_at: Option<i64>,
+}
+
+impl Channel {
+    /// json.Marshal with the request-scoped EffectivePermissions (omitempty
+    /// pointer) and ReplyCount, which the list query reads as 0 (omitted).
+    pub fn to_json(&self, effective_permissions: Option<i64>) -> String {
+        let mut o = Obj::new()
+            .str("id", &self.id)
+            .str("server_id", &self.server_id)
+            .str("name", &self.name)
+            .str("type", &self.kind)
+            .opt_str("category_id", self.category_id.as_deref())
+            .opt_str("topic", self.topic.as_deref())
+            .raw("position", &self.position.to_string())
+            .raw("user_limit", &self.user_limit.to_string())
+            .raw("bitrate", &self.bitrate.to_string())
+            .raw("created_at", &time_json(self.created_at));
+        if let Some(p) = &self.parent_channel_id {
+            o = o.raw("parent_channel_id", &json_string(p));
+        }
+        if let Some(m) = &self.starter_message_id {
+            o = o.raw("starter_message_id", &json_string(m));
+        }
+        if self.archived_at.is_some() {
+            o = o.raw("archived_at", &opt_time_json(self.archived_at));
+        }
+        if let Some(p) = effective_permissions {
+            o = o.raw("effective_permissions", &p.to_string());
+        }
+        o.finish()
+    }
+}
+
+/// sqliteChannelRepo.GetAllByServer (threads excluded).
+pub async fn channels_by_server(db: &mut PgConnection, server_id: &str) -> DbResult<Vec<Channel>> {
+    let sql = concat!(
+        "SELECT id, server_id, name, type, category_id, topic, position, user_limit, bitrate, ",
+        epoch_micros!("created_at"),
+        ", parent_channel_id, starter_message_id, ",
+        epoch_micros!("archived_at"),
+        " FROM channels WHERE server_id = $1 AND type <> 'thread' ORDER BY position ASC"
+    );
+    let rows = sqlx::query(sql).bind(server_id).fetch_all(db).await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Channel {
+                id: row.try_get(0)?,
+                server_id: required(row.try_get(1)?, "server_id")?,
+                name: row.try_get(2)?,
+                kind: row.try_get(3)?,
+                category_id: row.try_get(4)?,
+                topic: row.try_get(5)?,
+                position: row.try_get(6)?,
+                user_limit: required(row.try_get(7)?, "user_limit")?,
+                bitrate: required(row.try_get(8)?, "bitrate")?,
+                created_at: required(row.try_get(9)?, "created_at")?,
+                parent_channel_id: row.try_get(10)?,
+                starter_message_id: row.try_get(11)?,
+                archived_at: row.try_get(12)?,
+            })
+        })
+        .collect()
+}

@@ -34,8 +34,15 @@ enough to move the rate-limit windows the auth suite measures.
   - `ValidateSession`, including the `last_active_at` touch after a minute;
   - the user row, `token_version` and the platform ban.
   
-  Routes with the server-member, permission or platform-admin gates pass the
-  auth part and then answer 501 until those domains are ported.
+  Routes with the platform-admin gate pass the auth part and then answer 501
+  until that domain is ported.
+- **The server gates** (`src/web.rs`, `src/servers/perm.rs`):
+  `ServerMembershipMiddleware` (`{serverId}`, 403 for a non-member, 500
+  "failed to check server membership") and `PermissionMiddleware.Require`
+  (the OR of the member's role bits, admin passing every check, 403
+  "insufficient permissions", 500 "failed to get user roles" when a role row
+  does not scan). A gated route whose handler is not ported answers 501
+  after both gates.
 - **These endpoints are ported:**
   - `GET /api/health` (see the gap below);
   - `GET /api/ready`;
@@ -46,6 +53,11 @@ enough to move the rate-limit windows the auth suite measures.
     `others`), password and e-mail change, `forgot-password` (see below) and
     `reset-password`, MFA status and the setup, confirm, cancel, recovery-code
     and disable actions;
+  - servers (`src/servers/`): my servers, one server, the role and category
+    lists, and the channel list grouped by category with the member's
+    effective channel permissions (role overrides, admin bypass, empty
+    categories for admins only), with database/sql's scan rules for bad
+    rows;
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -187,6 +199,15 @@ enough to move the rate-limit windows the auth suite measures.
   with `delivery_available`, stale generations, an address already verified,
   no address and the cooldown answer identically, and no e-mail job is
   queued. Nothing there passes every refusal, so nothing is sent.
+- **Servers, roles, categories and channels, end to end** (2026-12-18,
+  `contract/parity/servers.mjs`, 33 recorded results): identical responses
+  for the server list (order, game-activity audience, none is `null`), one
+  server (HTML escapes, optional LiveKit instance), roles and categories
+  (empty lists are `null`), the channel list for an owner, a moderator, a
+  plain member, a member granted view on one channel and one whose override
+  both allows and denies, orphaned channels and threads left out, rows Go
+  cannot scan (a BIGINT bool of 2, a NULL `user_limit`), and both gates'
+  refusals on routes whose handlers are not ported yet.
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -197,9 +218,9 @@ enough to move the rate-limit windows the auth suite measures.
   (Rust writes, Go reads), `lifecycle.mjs` (account status, disable,
   deletion), `friends.mjs` (friends and blocks), `users.mjs` (notes,
   preferences, prompt flags), `profile.mjs` (showcase, audience, profile
-  update), `verification.mjs` (e-mail verification, ws tickets) and
-  `verification-provider.mjs` (the same with a dummy provider); the last
-  four use the shared `harness.mjs`. Run each against both servers and diff.
+  update), `verification.mjs` (e-mail verification, ws tickets),
+  `verification-provider.mjs` (the same with a dummy provider) and
+  `servers.mjs` (server reads and gates); the last five use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -238,11 +259,17 @@ Surface suite: **626 / 638** exchanges match. Auth suite: **43 / 43**.
 | `forgot-password` with e-mail configured (`RESEND_API_KEY`, `RESEND_FROM`, `APP_URL`) | reset e-mail sent | 501 | the e-mail domain (Resend sender); without e-mail both answer 400 |
 | E-mail verification request with e-mail configured, past every refusal | token row stored, link sent | 501, nothing stored | the e-mail domain; without e-mail both answer 503, and every refusal before the send matches (`verification-provider.mjs`) |
 | Public handlers: email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
-| Authenticated routes whose handler is not ported, and every route behind the server, permission or admin gates | handler | 501 after the auth gate | each domain's port |
+| Authenticated routes whose handler is not ported | handler | 501 after the auth, membership and permission gates | each domain's port |
+| Routes behind the platform-admin gate | handler | 501 after the auth gate | the admin domain |
 | Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
 
 These differences are not visible in the contract:
 
+- **No 5-second permission cache.** Go's `PermissionMiddleware` keeps a
+  member's effective permissions for up to five seconds (invalidated on
+  role writes). Rust reads the roles on every gated request, so a role
+  change made outside the server applies at once; the parity scenarios make
+  their role changes before the first gated request.
 - **No 30-second user cache in the gate.** Rust reads the user row on every
   request, so it is never staler than Go; Go can serve a user record up to
   30 seconds old.
@@ -292,4 +319,7 @@ A 501 is deliberate: an unported handler never answers with a guess.
    banners and wallpapers with uploads;
    cosmetics, entrance sounds, notifications, reminders, saved messages,
    spam, media labels, exports, devices and badges go with their domains.
-3. Then the domains in plan order: servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
+3. The rest of servers, roles and channels: create, join, update, delete,
+   leave, reorder, members, bans, timeouts, nicknames, role and channel
+   writes, overrides, invites and mutes.
+4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

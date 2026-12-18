@@ -44,7 +44,13 @@ export async function open(exe, port) {
     await sleep(500);
   }
 
-  const q = (sql) => spawnSync("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-F", "|", "-v", "ON_ERROR_STOP=1"], { input: sql, encoding: "utf8" }).stdout.trim();
+  // A failed statement throws: a scenario must not run on a setup that did
+  // not happen.
+  const q = (sql) => {
+    const r = spawnSync("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-F", "|", "-v", "ON_ERROR_STOP=1"], { input: sql, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(`psql: ${r.stderr.trim()}`);
+    return r.stdout.trim();
+  };
   const ids = new Map();
   const label = (v) => { if (!ids.has(v)) ids.set(v, `id${ids.size}`); return ids.get(v); };
   const anon = (s) => typeof s === "string" ? s.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b[0-9a-f]{16}\b/g, label) : s;

@@ -31,6 +31,21 @@ pub struct Ctx {
     pub user: Option<User>,
     /// The bound auth session id from the access token's `sid` claim.
     pub session_id: String,
+    /// The `{serverId}` the membership gate checked (ServerIDContextKey).
+    pub server_id: String,
+}
+
+impl Ctx {
+    /// r.PathValue(name): the wildcard's value, "" if the pattern has none.
+    pub fn path_value(&self, name: &str) -> String {
+        self.route
+            .pattern
+            .split('/')
+            .filter(|seg| seg.starts_with('{'))
+            .position(|seg| seg.trim_matches(['{', '}']).trim_end_matches("...") == name)
+            .and_then(|i| self.params.get(i).cloned())
+            .unwrap_or_default()
+    }
 }
 
 pub struct App {
@@ -42,6 +57,15 @@ pub struct App {
     pub auth: crate::auth::Auth,
     pub social: crate::social::Social,
     pub users: crate::users::Users,
+    pub servers: crate::servers::Servers,
+}
+
+/// The domain services the handlers call.
+pub struct Domains {
+    pub auth: crate::auth::Auth,
+    pub social: crate::social::Social,
+    pub users: crate::users::Users,
+    pub servers: crate::servers::Servers,
 }
 
 impl App {
@@ -50,9 +74,7 @@ impl App {
         cors: Cors,
         livekit_url: &str,
         state: crate::state::State,
-        auth: crate::auth::Auth,
-        social: crate::social::Social,
-        users: crate::users::Users,
+        domains: Domains,
     ) -> Self {
         let table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
         App {
@@ -61,9 +83,10 @@ impl App {
             cors,
             csp: content_security_policy(livekit_url),
             state,
-            auth,
-            social,
-            users,
+            auth: domains.auth,
+            social: domains.social,
+            users: domains.users,
+            servers: domains.servers,
         }
     }
 }
@@ -475,6 +498,7 @@ async fn route(app: Arc<App>, request: Request, request_id: String) -> Response<
                 route,
                 user: None,
                 session_id: String::new(),
+                server_id: String::new(),
             };
             gate(app, ctx).await
         }
@@ -504,8 +528,23 @@ async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
         }
         match ctx.route.gate {
             Gate::Auth => {}
-            Gate::AuthServer | Gate::AuthServerPerm(_) => {
-                return not_ported(&ctx, "server membership checks");
+            Gate::AuthServer => {
+                if let Err(res) = require_member(&app, &mut ctx).await {
+                    return res;
+                }
+            }
+            Gate::AuthServerPerm(name) => {
+                if let Err(res) = require_member(&app, &mut ctx).await {
+                    return res;
+                }
+                let (user_id, server_id, request_id, bit) = match permission_check(&ctx, name) {
+                    Ok(v) => v,
+                    Err(res) => return res,
+                };
+                if let Err(res) = check_permission(&app, user_id, server_id, request_id, bit).await
+                {
+                    return res;
+                }
             }
             Gate::AuthAdmin => return not_ported(&ctx, "platform admin checks"),
             Gate::Public => unreachable!(),
@@ -515,6 +554,90 @@ async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
         Some(handler) => handler(app.clone(), ctx).await,
         None => not_ported(&ctx, ctx.route.handler),
     }
+}
+
+/// ServerMembershipMiddleware.Require.
+async fn require_member(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> {
+    let Some(user_id) = ctx.user.as_ref().map(|u| u.id.clone()) else {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "user not found in context",
+        ));
+    };
+    let server_id = ctx.path_value("serverId");
+    if server_id.is_empty() {
+        return Err(goresp::error_message(
+            StatusCode::BAD_REQUEST,
+            "serverId is required",
+        ));
+    }
+    match app.servers.is_member(&server_id, &user_id).await {
+        Ok(true) => {
+            ctx.server_id = server_id;
+            Ok(())
+        }
+        Ok(false) => Err(goresp::error_message(
+            StatusCode::FORBIDDEN,
+            "you are not a member of this server",
+        )),
+        Err(e) => Err(error_ctx_500(
+            &ctx.request_id,
+            "failed to check server membership",
+            &e,
+        )),
+    }
+}
+
+/// What check_permission needs, taken out of the request first, or the
+/// refusal.
+fn permission_check(
+    ctx: &Ctx,
+    name: &str,
+) -> Result<(String, String, String, i64), Response<Body>> {
+    let Some(user_id) = ctx.user.as_ref().map(|u| u.id.clone()) else {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "user not found in context",
+        ));
+    };
+    let Some(bit) = crate::servers::perm::bit(name) else {
+        return Err(not_ported(ctx, name));
+    };
+    Ok((user_id, ctx.server_id.clone(), ctx.request_id.clone(), bit))
+}
+
+/// PermissionMiddleware.Require(perm), reading the member's roles on every
+/// request (Go keeps them for up to five seconds).
+async fn check_permission(
+    app: &App,
+    user_id: String,
+    server_id: String,
+    request_id: String,
+    bit: i64,
+) -> Result<(), Response<Body>> {
+    match app
+        .servers
+        .effective_permissions(&user_id, &server_id)
+        .await
+    {
+        Ok(p) if crate::servers::perm::has(p, bit) => Ok(()),
+        Ok(_) => Err(goresp::error_message(
+            StatusCode::FORBIDDEN,
+            "insufficient permissions",
+        )),
+        Err(e) => Err(error_ctx_500(&request_id, "failed to get user roles", &e)),
+    }
+}
+
+/// pkg.ErrorCtx with a 5xx status: the given message, code INTERNAL.
+fn error_ctx_500(request_id: &str, message: &str, err: &sqlx::Error) -> Response<Body> {
+    eprintln!("ERROR {message} request_id={request_id} err={err}");
+    goresp::write_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        message,
+        "INTERNAL",
+        request_id,
+    )
 }
 
 /// middleware.AuthMiddleware.Require, without the 30-second user cache (every
