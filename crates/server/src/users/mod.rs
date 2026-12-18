@@ -9,6 +9,8 @@
 
 pub mod handlers;
 pub mod prefs;
+pub mod profile;
+pub mod showcase;
 
 use crate::auth::validate::contains_steering_chars;
 use crate::epoch_micros;

@@ -72,6 +72,17 @@ enough to move the rate-limit windows the auth suite measures.
     256 KiB stored limits. The two decoder reads over the MaxBytesReader
     answer 413 or 400 where Go does (vectors from
     `tools/preferences-vectors.go`).
+  - the profile (`src/users/profile.rs`, `showcase.rs`): the showcase
+    document (`/api/users/me/profile-showcase`, its scoped copies and the
+    public one), `PATCH /api/users/me/profile` and the public profile
+    (`/api/users/{userId}/profile`), both behind the profile-audience rule
+    (blocks, friends, shared servers and the 200-member small-server bound).
+    The showcase follows Go's struct decoding (strict fields, case-folded
+    keys, slices reused element by element), its encoding and Validate, with
+    net/url's parser as Go 1.27.5 runs it (strict host colons); vectors from
+    `tools/showcase-vectors.go`. A profile change writes the same
+    `profile_update` notifications to the friends who want them, and a
+    failure there is ignored as Go only logs it.
 - **The auth service behind them** (`src/auth/`):
   - registration in one transaction (user, logical session, refresh row), the
     e-mail ban check, the unique-index messages;
@@ -145,6 +156,16 @@ enough to move the rate-limit windows the auth suite measures.
   behind the server's back (unsorted, unknown namespaces, a non-object
   `voice_settings`, trailing data, `null`, invalid JSON, an array) and the
   stored-size limit.
+- **The profile, end to end** (2026-12-18, `contract/parity/profile.mjs`,
+  126 steps): identical responses, stored documents, notification rows and
+  per-table row counts for the showcase (versions and conflicts, scopes,
+  strict and case-folded decoding, trailing data, the 64 KiB limits, every
+  Validate rule tried, documents written behind the server's back), the
+  audience of the public showcase and profile under all three audiences, an
+  unknown one and `null` preferences, blocks, scopes, missing users and bot
+  viewers, and the profile PATCH (every validation error, clearing, the
+  discarded `avatar_url`, taken and case-only username changes) with the
+  friends' notifications as the actor and the friend opt out.
 - **Rollback direction:** state written by Rust is accepted by Go on the same
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
@@ -154,7 +175,8 @@ enough to move the rate-limit windows the auth suite measures.
   serves it), `account.mjs` (the account-security scenario) and `reverse.mjs`
   (Rust writes, Go reads), `lifecycle.mjs` (account status, disable,
   deletion), `friends.mjs` (friends and blocks), `users.mjs` (notes,
-  preferences, prompt flags; it uses the shared `harness.mjs`). Run each against both servers and diff.
+  preferences, prompt flags) and `profile.mjs` (showcase, audience, profile
+  update); the last two use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -213,12 +235,15 @@ These differences are not visible in the contract:
   can be connected (`src/hub.rs` marks each call site): `friend_request_create`,
   `friend_request_accept`, `friend_request_decline`, `friend_remove`,
   `user_block`, `user_unblock`, `dm_request_accept`, `notification_create`,
-  `notification_read`, `preferences_changed` and
-  `profile_audience_invalidated`, and the game-activity reconcile after a
+  `notification_read`, `preferences_changed`,
+  `profile_audience_invalidated` and `member_update`, the hub's cached user
+  info after a profile change, and the game-activity reconcile after a
   relationship or preference change. Go's lookup of the viewers that
-  `profile_audience_invalidated` goes to only reads, so it is skipped; the
-  old and new audience are still parsed, and a bad stored audience fails
-  the update with a 500 as in Go.
+  `profile_audience_invalidated` goes to only reads, so it is skipped (in
+  the profile update too, where Go fails the update with a 500 when that
+  lookup fails; Rust cannot fail there); the old and new audience of a
+  preferences update are still parsed, and a bad stored audience fails it
+  with a 500 as in Go.
 - **413 responses from MaxBytesReader** carry `Connection: close` in Go;
   Rust keeps the connection.
 - **`%q` in "user … not found"** escapes what `unicode.IsPrint` rejects;
@@ -231,8 +256,8 @@ A 501 is deliberate: an unported handler never answers with a guess.
 
 1. The rest of the account domain: e-mail verification (with the e-mail
    sender) and the WebSocket ticket together with `/ws`.
-2. The rest of the user domain: profile update, public profile and the
-   profile showcase. Avatars, banners and wallpapers go with uploads;
+2. The rest of the user domain goes with the other domains: avatars,
+   banners and wallpapers with uploads;
    cosmetics, entrance sounds, notifications, reminders, saved messages,
    spam, media labels, exports, devices and badges go with their domains.
 3. Then the domains in plan order: servers, roles and channels, messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

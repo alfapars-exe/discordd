@@ -75,6 +75,20 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "DownloadPrompt.DismissWelcome",
         crate::users::handlers::dismiss_welcome,
     );
+    map.insert("ProfileShowcase.Get", crate::users::handlers::showcase_get);
+    map.insert("ProfileShowcase.Put", crate::users::handlers::showcase_put);
+    map.insert(
+        "ProfileShowcase.GetPublic",
+        crate::users::handlers::showcase_public,
+    );
+    map.insert(
+        "Member.UpdateProfile",
+        crate::users::handlers::update_profile,
+    );
+    map.insert(
+        "Member.GetUserProfile",
+        crate::users::handlers::get_user_profile,
+    );
     map.insert("UserNote.Get", crate::users::handlers::get_note);
     map.insert("UserNote.Set", crate::users::handlers::set_note);
     map.insert("Preferences.Get", crate::users::handlers::get_preferences);

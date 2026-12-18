@@ -1,12 +1,15 @@
-//! handlers/user_note.go, preferences.go and download_prompt.go.
+//! handlers/user_note.go, preferences.go, download_prompt.go,
+//! profile_showcase.go, profile_account_guard.go and MemberHandler's
+//! UpdateProfile / GetUserProfile.
 
-use super::{UsersResult, prefs};
+use super::profile::ProfilePatch;
+use super::{UsersResult, prefs, showcase};
 use crate::auth::handlers::{body_limit, query_get, read_body};
 use crate::gojson::{self, Kind, Scan};
-use crate::goresp::{self, error_code, error_message};
+use crate::goresp::{self, GoError, Sentinel, error_code, error_message};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
-use axum::http::{Response, StatusCode};
+use axum::http::{HeaderValue, Response, StatusCode, header};
 use std::sync::Arc;
 
 macro_rules! tri {
@@ -174,6 +177,134 @@ pub fn update_preferences(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             );
         }
         let result = app.users.update_preferences(&user, &data).await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+// ---------------------------------------------------------------- profile
+
+/// profileAccountUser: the auth user, and the client's expected account.
+fn profile_account(ctx: &Ctx) -> Result<String, Response<Body>> {
+    let user = actor(ctx)?;
+    let expected = query_get(ctx.request.uri().query(), "expected_user_id");
+    if !expected.is_empty() && expected != user {
+        return Err(error_code(
+            StatusCode::CONFLICT,
+            "profile account changed",
+            "PROFILE_ACCOUNT_MISMATCH",
+        ));
+    }
+    Ok(user)
+}
+
+/// showcaseScope: the trimmed server_id query, at most 128 bytes.
+fn showcase_scope(ctx: &Ctx) -> Result<String, Response<Body>> {
+    let scope = query_get(ctx.request.uri().query(), "server_id");
+    let scope = scope.trim_matches(char::is_whitespace);
+    if scope.len() > 128 {
+        return Err(goresp::error(
+            &GoError::bare(Sentinel::BadRequest),
+            &ctx.request_id,
+        ));
+    }
+    Ok(scope.to_string())
+}
+
+/// The showcase PUT body limit (MaxBytesReader and the Content-Length check).
+const SHOWCASE_BODY_LIMIT: usize = 64 << 10;
+
+pub fn showcase_get(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = tri!(profile_account(&ctx));
+        let scope = tri!(showcase_scope(&ctx));
+        let result = app.users.showcase_get(&user, &scope).await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+pub fn showcase_public(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let target = path_param(&ctx);
+        let Some(viewer) = ctx.user.as_ref().map(|u| u.id.clone()) else {
+            return error_code(
+                StatusCode::UNAUTHORIZED,
+                "Authentication required",
+                "UNAUTHORIZED",
+            );
+        };
+        let scope = tri!(showcase_scope(&ctx));
+        let result = app.users.showcase_public(&viewer, &target, &scope).await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+pub fn showcase_put(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = tri!(profile_account(&ctx));
+        let scope = tri!(showcase_scope(&ctx));
+        let declared = ctx
+            .request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        if declared.is_some_and(|n| n > SHOWCASE_BODY_LIMIT as u64) {
+            return error_code(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Profile document is too large",
+                "PAYLOAD_TOO_LARGE",
+            );
+        }
+        // The decoder sees at most the limit; a value that needs more fails.
+        let body = read_body(&mut ctx, SHOWCASE_BODY_LIMIT).await;
+        let Some((expected, doc)) = showcase::decode_put(&body) else {
+            return error_code(
+                StatusCode::BAD_REQUEST,
+                "Invalid profile document",
+                "INVALID_BODY",
+            );
+        };
+        match app.users.showcase_put(&user, &scope, doc, expected).await {
+            Ok(Some(json)) => goresp::success(StatusCode::OK, &json),
+            Ok(None) => {
+                let mut res = error_code(
+                    StatusCode::CONFLICT,
+                    "Profile changed on another client",
+                    "VERSION_CONFLICT",
+                );
+                res.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("0"));
+                res
+            }
+            Err(e) => goresp::error(&e, &ctx.request_id),
+        }
+    })
+}
+
+pub fn update_profile(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = tri!(profile_account(&ctx));
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let Some(mut req) = ProfilePatch::decode(&body) else {
+            return error_message(StatusCode::BAD_REQUEST, "invalid request body");
+        };
+        // Only the avatar upload sets avatar_url; the JSON value is dropped.
+        req.avatar_url = None;
+        let result = app.users.update_profile(&user, req).await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+pub fn get_user_profile(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let target = path_param(&ctx);
+        let viewer = match &ctx.user {
+            Some(u) if !u.is_bot => u.id.clone(),
+            _ => {
+                return goresp::error(&GoError::bare(Sentinel::Unauthorized), &ctx.request_id);
+            }
+        };
+        let result = app.users.public_profile(&viewer, &target).await;
         respond(&ctx.request_id, result)
     })
 }
