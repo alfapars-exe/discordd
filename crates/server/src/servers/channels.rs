@@ -131,7 +131,7 @@ async fn own_channel(conn: &mut PgConnection, server_id: &str, id: &str) -> Serv
 }
 
 impl Servers {
-    fn audit_event(
+    pub(super) fn audit_event(
         &self,
         server_id: &str,
         actor: &str,

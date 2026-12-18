@@ -31,6 +31,10 @@ pub enum Kind {
     OptInt,
     /// A `*string` field: `null` resets it to nil.
     OptStr,
+    /// An `int64` field: `null` leaves it, a number must parse as for OptInt.
+    Int,
+    /// A `*bool` field: `null` resets it to nil.
+    OptBool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,9 +287,11 @@ fn decode_full(body: &[u8], spec: &[(&str, Kind)]) -> Decoded {
             continue;
         };
         match (spec[index].1, value) {
-            (Kind::OptInt | Kind::OptStr, Value::Null) => d.fields[index] = Field::Unset,
+            (Kind::OptInt | Kind::OptStr | Kind::OptBool, Value::Null) => {
+                d.fields[index] = Field::Unset
+            }
             (_, Value::Null) => {}
-            (Kind::OptInt, Value::Num(n)) => match n.parse::<i64>() {
+            (Kind::OptInt | Kind::Int, Value::Num(n)) => match n.parse::<i64>() {
                 Ok(v) => d.fields[index] = Field::Int(v),
                 Err(_) => {
                     if d.result.is_ok() {
@@ -294,7 +300,7 @@ fn decode_full(body: &[u8], spec: &[(&str, Kind)]) -> Decoded {
                 }
             },
             (Kind::Str | Kind::OptStr, Value::Str(s)) => d.fields[index] = Field::Str(s),
-            (Kind::Bool, Value::Bool(b)) => d.fields[index] = Field::Bool(b),
+            (Kind::Bool | Kind::OptBool, Value::Bool(b)) => d.fields[index] = Field::Bool(b),
             _ => {
                 if d.result.is_ok() {
                     d.result = Err(DecodeError::Type);
@@ -602,7 +608,9 @@ mod tests {
                     Kind::Bool => {
                         assert_eq!(fields[i].boolean(), f[3 + i] == "1", "{line} field {i}")
                     }
-                    Kind::OptInt | Kind::OptStr => unreachable!("no pointers in these structs"),
+                    Kind::OptInt | Kind::OptStr | Kind::Int | Kind::OptBool => {
+                        unreachable!("no pointers or ints in these structs")
+                    }
                 }
             }
             n += 1;

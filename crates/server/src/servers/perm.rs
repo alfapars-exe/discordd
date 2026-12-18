@@ -1,5 +1,6 @@
 //! models/role.go: the permission bits and how they combine.
 
+pub const MANAGE_ROLES: i64 = 1 << 1;
 pub const ADMIN: i64 = 1 << 9;
 pub const VIEW_CHANNEL: i64 = 1 << 12;
 /// PermAll: every one of the 24 bits.

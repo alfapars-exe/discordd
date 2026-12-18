@@ -65,7 +65,9 @@ enough to move the rate-limit windows the auth suite measures.
     drain on shutdown), the redaction Go applies to validation text
     (`src/redact.rs`, 53 vectors from Go, `tools/redact-vectors.go`) and the
     removal of a deleted channel's upload files (`src/uploads.rs`,
-    pkg.SafeJoin);
+    pkg.SafeJoin); role create, update, delete and reorder
+    (`src/servers/roles.rs`), the update inside the server's ACL fence with
+    Go's NOWAIT row lock and wait-and-retry;
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -224,6 +226,13 @@ enough to move the rate-limit windows the auth suite measures.
   servers' and missing categories, rows with a NULL server or time), reorder
   (empty, foreign, unknown and repeated items, out-of-range positions) and
   delete (the category's channels lose it), behind both gates.
+- **Role writes, end to end** (2026-12-19, `contract/parity/roles.mjs`, 68
+  recorded results, identical on two runs): create (the shift of every
+  non-default role to make room at position 2, escalation, names, colors,
+  permission ranges, bodies Go rejects), update (hierarchy, escalation, the
+  Owner role's locks, ADMIN counting as MANAGE_ROLES, the default role),
+  reorder (Owner and default roles refused, the actor's ceiling, an owner
+  moving anything) and delete, with the audit rows and final role table.
 - **Channel writes, end to end** (2026-12-18,
   `contract/parity/channels.mjs`, 68 recorded results, identical on two
   runs): create (the next position per category, uncategorized channels
@@ -251,8 +260,8 @@ enough to move the rate-limit windows the auth suite measures.
   update), `verification.mjs` (e-mail verification, ws tickets),
   `verification-provider.mjs` (the same with a dummy provider),
   `servers.mjs` (server reads and gates), `categories.mjs` (category
-  writes) and `channels.mjs` (channel writes, audit rows, upload cleanup);
-  the last seven use the shared `harness.mjs`. Run each against both servers and diff.
+  writes), `channels.mjs` (channel writes, audit rows, upload cleanup) and
+  `roles.mjs` (role writes); the last eight use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -329,7 +338,8 @@ These differences are not visible in the contract:
   `profile_audience_invalidated`, `member_update`, `category_create`,
   `category_update`, `category_reorder`, `category_delete`,
   `channel_create`, `channel_update` (Go's per-viewer channel event),
-  `channel_delete`, `channel_reorder` and `audit_event`, the hub's cached user
+  `channel_delete`, `channel_reorder`, `role_create`, `role_update`,
+  `role_delete`, `roles_reorder` and `audit_event`, the hub's cached user
   info after a profile change, and the game-activity reconcile after a
   relationship or preference change. Go's lookup of the viewers that
   `profile_audience_invalidated` goes to only reads, so it is skipped (in
@@ -363,6 +373,7 @@ A 501 is deliberate: an unported handler never answers with a guess.
    spam, media labels, exports, devices and badges go with their domains.
 3. The rest of servers, roles and channels: create, join, update, delete,
    leave, reorder, members, bans, timeouts, nicknames, role and channel
-   writes, overrides, invites and mutes (category and channel writes are
-   done).
+   writes, overrides, invites and mutes (category, channel and role writes
+   are done). Role-row lock contention (the NOWAIT retry) is ported but not
+   exercised by a parity script.
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

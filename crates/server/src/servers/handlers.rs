@@ -252,3 +252,124 @@ pub fn reorder_channels(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         respond(&ctx.request_id, result)
     })
 }
+
+/// RoleHandler's actor check.
+fn role_actor(ctx: &Ctx) -> Result<String, Response<Body>> {
+    ctx.user
+        .as_ref()
+        .map(|u| u.id.clone())
+        .ok_or_else(|| error_message(StatusCode::UNAUTHORIZED, "user not found in context"))
+}
+
+/// POST /api/servers/{serverId}/roles.
+pub fn create_role(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match role_actor(&ctx) {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let spec = [
+            ("name", Kind::Str),
+            ("color", Kind::Str),
+            ("permissions", Kind::Int),
+            ("mentionable", Kind::OptBool),
+        ];
+        let (f, decoded) = gojson::decode(&body, &spec);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        let req = super::roles::CreateRole {
+            name: f[0].string(),
+            color: f[1].string(),
+            permissions: f[2].int().unwrap_or(0),
+            mentionable: match f[3] {
+                gojson::Field::Bool(b) => Some(b),
+                _ => None,
+            },
+        };
+        match app.servers.create_role(&ctx.server_id, &actor, req).await {
+            Ok(json) => goresp::success(StatusCode::CREATED, &json),
+            Err(e) => goresp::error(&e, &ctx.request_id),
+        }
+    })
+}
+
+/// PATCH /api/servers/{serverId}/roles/{id}.
+pub fn update_role(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match role_actor(&ctx) {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let id = ctx.path_value("id");
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let spec = [
+            ("name", Kind::OptStr),
+            ("color", Kind::OptStr),
+            ("permissions", Kind::OptInt),
+            ("mentionable", Kind::OptBool),
+        ];
+        let (f, decoded) = gojson::decode(&body, &spec);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        let opt = |field: &gojson::Field| match field {
+            gojson::Field::Str(s) => Some(s.clone()),
+            _ => None,
+        };
+        let patch = super::repo::RolePatch {
+            name: opt(&f[0]),
+            color: opt(&f[1]),
+            permissions: f[2].int(),
+            mentionable: match f[3] {
+                gojson::Field::Bool(b) => Some(b),
+                _ => None,
+            },
+        };
+        let result = app
+            .servers
+            .update_role(&ctx.server_id, &actor, &id, patch)
+            .await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// DELETE /api/servers/{serverId}/roles/{id}.
+pub fn delete_role(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match role_actor(&ctx) {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let id = ctx.path_value("id");
+        let result = app
+            .servers
+            .delete_role(&ctx.server_id, &actor, &id)
+            .await
+            .map(|()| r#"{"message":"role deleted"}"#.to_string());
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// PATCH /api/servers/{serverId}/roles/reorder.
+pub fn reorder_roles(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match role_actor(&ctx) {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let Some(items) = positions::decode(&body) else {
+            return invalid_body();
+        };
+        let result = app
+            .servers
+            .reorder_roles(&ctx.server_id, &actor, &items)
+            .await;
+        respond(&ctx.request_id, result)
+    })
+}

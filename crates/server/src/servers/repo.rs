@@ -140,7 +140,8 @@ pub struct Role {
     pub is_default: bool,
     pub is_owner: bool,
     pub mentionable: bool,
-    pub created_at: i64,
+    /// None is Go's zero time (a create whose read-back failed).
+    pub created_at: Option<i64>,
 }
 
 macro_rules! role_columns {
@@ -172,7 +173,7 @@ macro_rules! role_columns {
 }
 
 impl Role {
-    fn from_row(row: &PgRow) -> DbResult<Role> {
+    pub fn from_row(row: &PgRow) -> DbResult<Role> {
         Ok(Role {
             id: row.try_get(0)?,
             server_id: required(row.try_get(1)?, "server_id")?,
@@ -183,7 +184,7 @@ impl Role {
             is_default: go_bool(row.try_get(6)?)?,
             is_owner: go_bool(row.try_get(7)?)?,
             mentionable: go_bool(row.try_get(8)?)?,
-            created_at: required(row.try_get(9)?, "created_at")?,
+            created_at: Some(required(row.try_get(9)?, "created_at")?),
         })
     }
 
@@ -198,7 +199,12 @@ impl Role {
             .bool("is_default", self.is_default)
             .bool("is_owner", self.is_owner)
             .bool("mentionable", self.mentionable)
-            .raw("created_at", &time_json(self.created_at))
+            .raw(
+                "created_at",
+                &self
+                    .created_at
+                    .map_or_else(|| "\"0001-01-01T00:00:00Z\"".to_string(), time_json),
+            )
             .finish()
     }
 }
@@ -619,4 +625,110 @@ pub async fn channel_positions(
     }
     tx.commit().await?;
     Ok(None)
+}
+
+// ---------------------------------------------------------------- role writes
+
+/// sqliteRoleRepo.GetByID (readRole): None for no row.
+pub async fn role_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<Role>> {
+    let sql = concat!("SELECT ", role_columns!(""), " FROM roles WHERE id = $1");
+    let row = sqlx::query(sql).bind(id).fetch_optional(db).await?;
+    row.as_ref().map(Role::from_row).transpose()
+}
+
+/// sqliteRoleRepo.Create, with the best-effort created_at read-back.
+pub async fn create_role(db: &mut PgConnection, role: &mut Role) -> DbResult<()> {
+    sqlx::query(concat!(
+        "INSERT INTO roles (id, server_id, name, color, position, permissions, is_default, is_owner, mentionable) ",
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+    ))
+    .bind(&role.id)
+    .bind(&role.server_id)
+    .bind(&role.name)
+    .bind(&role.color)
+    .bind(role.position)
+    .bind(role.permissions)
+    .bind(i64::from(role.is_default))
+    .bind(i64::from(role.is_owner))
+    .bind(i64::from(role.mentionable))
+    .execute(&mut *db)
+    .await?;
+    let sql = concat!(
+        "SELECT ",
+        epoch_micros!("created_at"),
+        " FROM roles WHERE id = $1"
+    );
+    role.created_at = sqlx::query_scalar::<_, Option<i64>>(sql)
+        .bind(&role.id)
+        .fetch_one(db)
+        .await
+        .ok()
+        .flatten();
+    Ok(())
+}
+
+/// sqliteRoleRepo.Delete (never the default role): false when no row went.
+pub async fn delete_role(db: &mut PgConnection, id: &str) -> DbResult<bool> {
+    let done = sqlx::query("DELETE FROM roles WHERE id = $1 AND is_default = 0")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// sqliteRoleRepo.UpdatePositions in one transaction: the id of the first
+/// item that matched no row (everything rolled back), else None.
+pub async fn role_positions(
+    db: &mut PgConnection,
+    items: &[super::positions::PositionUpdate],
+) -> DbResult<Option<String>> {
+    use sqlx::Connection;
+    let mut tx = db.begin().await?;
+    for item in items {
+        let done = sqlx::query("UPDATE roles SET position = $1 WHERE id = $2")
+            .bind(item.position)
+            .bind(&item.id)
+            .execute(&mut *tx)
+            .await?;
+        if done.rows_affected() == 0 {
+            return Ok(Some(item.id.clone()));
+        }
+    }
+    tx.commit().await?;
+    Ok(None)
+}
+
+/// The fields models.UpdateRoleRequest may set.
+#[derive(Debug, Clone, Default)]
+pub struct RolePatch {
+    pub name: Option<String>,
+    pub color: Option<String>,
+    pub permissions: Option<i64>,
+    pub mentionable: Option<bool>,
+}
+
+/// sqliteRoleRepo.Patch inside the role transaction: None when no row
+/// matched (the role went away).
+pub async fn patch_role(
+    db: &mut PgConnection,
+    server_id: &str,
+    role_id: &str,
+    patch: &RolePatch,
+) -> DbResult<Option<Role>> {
+    let sql = concat!(
+        "UPDATE roles SET name = COALESCE($1, name), color = COALESCE($2, color), ",
+        "permissions = COALESCE($3, permissions), mentionable = COALESCE($4, mentionable) ",
+        "WHERE server_id = $5 AND id = $6 RETURNING ",
+        role_columns!("")
+    );
+    let row = sqlx::query(sql)
+        .bind(&patch.name)
+        .bind(&patch.color)
+        .bind(patch.permissions)
+        .bind(patch.mentionable.map(i64::from))
+        .bind(server_id)
+        .bind(role_id)
+        .fetch_optional(db)
+        .await?;
+    row.as_ref().map(Role::from_row).transpose()
 }

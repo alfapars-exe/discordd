@@ -14,6 +14,7 @@ pub mod handlers;
 pub mod perm;
 pub mod positions;
 pub mod repo;
+mod roles;
 
 use crate::goresp::{GoError, Sentinel};
 use crate::hub::Hub;
