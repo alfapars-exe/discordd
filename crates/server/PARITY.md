@@ -72,7 +72,9 @@ enough to move the rate-limit windows the auth suite measures.
     profile audience (CanViewInServer, CanViewInServerMany) that redacts
     profile-card fields; kick, ban, unban, the ban list and timeouts
     (`src/servers/moderation.rs`), expiries stored in whole seconds as Go
-    binds them;
+    binds them; role assignment (`src/servers/member_roles.rs`) inside the
+    ACL fence, replaying whichever row lock (user, role or assignment) was
+    found held;
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -231,6 +233,14 @@ enough to move the rate-limit windows the auth suite measures.
   servers' and missing categories, rows with a NULL server or time), reorder
   (empty, foreign, unknown and repeated items, out-of-range positions) and
   delete (the category's channels lose it), behind both gates.
+- **Role assignment, end to end** (2026-12-19,
+  `contract/parity/member-roles.mjs`, identical on two runs): adds, removes,
+  duplicates and the default role kept; a refused list writing nothing;
+  foreign, unknown and empty role ids; positions, permissions the actor
+  lacks and ADMIN actors; the owner, equals, self, non-members and a missing
+  user; empty, `null` and malformed lists and the repeated-key slice reuse
+  (decoder checked against Go vectors, `tools/roleids-vectors.go`); the
+  audit rows, a role name with `"` and `\` among them.
 - **Moderation, end to end** (2026-12-19, `contract/parity/moderation.mjs`,
   58 recorded results, identical on three runs): kick (membership, event
   RSVPs and role assignments removed; a non-member and a missing user 404),
@@ -283,8 +293,9 @@ enough to move the rate-limit windows the auth suite measures.
   `verification-provider.mjs` (the same with a dummy provider),
   `servers.mjs` (server reads and gates), `categories.mjs` (category
   writes), `channels.mjs` (channel writes, audit rows, upload cleanup) and
-  `roles.mjs` (role writes), `members.mjs` (member reads, nicknames) and
-  `moderation.mjs` (kick, bans, timeouts); the last ten use the shared `harness.mjs`. Run each against both servers and diff.
+  `roles.mjs` (role writes), `members.mjs` (member reads, nicknames),
+  `moderation.mjs` (kick, bans, timeouts) and `member-roles.mjs` (role
+  assignment); the last eleven use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -401,8 +412,8 @@ A 501 is deliberate: an unported handler never answers with a guess.
    cosmetics, entrance sounds, notifications, reminders, saved messages,
    spam, media labels, exports, devices and badges go with their domains.
 3. The rest of servers, roles and channels: create, join, update, delete,
-   leave, reorder, members, bans, timeouts, nicknames, role and channel
-   writes, overrides, invites and mutes (category, channel and role writes
-   are done). Role-row lock contention (the NOWAIT retry) is ported but not
-   exercised by a parity script.
+   leave, reorder, overrides, invites and mutes (category, channel and role
+   writes, members, nicknames, kicks, bans, timeouts and role assignment
+   are done). Row-lock contention (the NOWAIT retry in role update and role
+   assignment) is ported but not exercised by a parity script.
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

@@ -20,17 +20,46 @@ pub struct PositionUpdate {
 /// The decoded items, or None when Decode returned an error (the handlers
 /// answer "invalid request body").
 pub fn decode(body: &[u8]) -> Option<Vec<PositionUpdate>> {
+    slice_field(body, "items", element_into)
+}
+
+/// `{"role_ids": []string}`, models.RoleModifyRequest, with the same slice
+/// rules: a `null` element keeps what the backing array held at its index.
+/// Vectors from Go itself: tools/roleids-vectors.go.
+pub fn decode_role_ids(body: &[u8]) -> Option<Vec<String>> {
+    slice_field(
+        body,
+        "role_ids",
+        |slot: &mut String, element| match element {
+            Value::Null => true,
+            Value::Str(s) => {
+                *slot = s;
+                true
+            }
+            _ => false,
+        },
+    )
+}
+
+/// A body that is one object with one slice field, decoded as encoding/json
+/// v1 decodes it into a struct: `element` fills one existing element and
+/// reports a type error with false.
+fn slice_field<T: Default>(
+    body: &[u8],
+    name: &str,
+    mut element: impl FnMut(&mut T, Value) -> bool,
+) -> Option<Vec<T>> {
     let value = gojson::first_value(body).ok()?;
     let mut ok = true;
     // The slice's backing array as far as it was ever written, and its
     // length.
-    let mut backing: Vec<PositionUpdate> = Vec::new();
+    let mut backing: Vec<T> = Vec::new();
     let mut len = 0;
     match value {
         Value::Null => {}
         Value::Object(members) => {
             for (key, value) in members {
-                if field_index(&["items"], &key).is_none() {
+                if field_index(&[name], &key).is_none() {
                     continue;
                 }
                 match value {
@@ -43,11 +72,11 @@ pub fn decode(body: &[u8]) -> Option<Vec<PositionUpdate>> {
                             backing.clear();
                         }
                         len = 0;
-                        for element in elements {
+                        for value in elements {
                             if len >= backing.len() {
-                                backing.push(PositionUpdate::default());
+                                backing.push(T::default());
                             }
-                            ok &= element_into(&mut backing[len], element);
+                            ok &= element(&mut backing[len], value);
                             len += 1;
                         }
                     }
@@ -116,6 +145,26 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(shown.join(","), f.get(2).copied().unwrap_or(""), "{line}");
+            }
+            n += 1;
+        }
+        assert!(n > 40, "{n}");
+    }
+
+    /// tools/roleids-vectors.go: ModifyRoles' Decode.
+    #[test]
+    fn role_ids_decode_like_go() {
+        let vectors = include_str!("../../tests/roleids_go_vectors.txt");
+        let mut n = 0;
+        for line in vectors.lines().filter(|l| !l.is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let body = hex::decode(f[0]).unwrap();
+            let got = decode_role_ids(&body);
+            assert_eq!(got.is_some(), f[1] == "ok", "{line}");
+            if let Some(ids) = got {
+                assert_eq!(ids.len().to_string(), f[2], "{line}");
+                let shown: Vec<String> = ids.iter().map(hex::encode).collect();
+                assert_eq!(shown.join(","), f.get(3).copied().unwrap_or(""), "{line}");
             }
             n += 1;
         }

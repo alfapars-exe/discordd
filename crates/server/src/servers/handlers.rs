@@ -576,3 +576,31 @@ pub fn unban_member(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         respond(&ctx.request_id, result)
     })
 }
+
+/// PATCH /api/servers/{serverId}/members/{id}/roles.
+pub fn modify_member_roles(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let Some(actor) = ctx.user.clone() else {
+            return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
+        };
+        let target = ctx.path_value("id");
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let Some(role_ids) = super::positions::decode_role_ids(&body) else {
+            return invalid_body();
+        };
+        // RoleModifyRequest.Validate.
+        if role_ids.is_empty() {
+            return goresp::error_code(
+                StatusCode::BAD_REQUEST,
+                "at least one role is required",
+                "VALIDATION_FAILED",
+            );
+        }
+        let result = app
+            .servers
+            .modify_roles(&ctx.server_id, &actor, &target, &role_ids)
+            .await;
+        respond(&ctx.request_id, result)
+    })
+}
