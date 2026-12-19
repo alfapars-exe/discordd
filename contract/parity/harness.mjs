@@ -5,7 +5,7 @@
 // HICHAT_E2E_PG_CONTAINER, the fixture container's name.
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -33,16 +33,27 @@ export async function open(exe, port) {
   const url = JSON.parse(readFileSync(join(runDir, "hichat-e2e-postgres.json"), "utf8")).url;
   const dbName = new URL(url.replace(/^postgres(ql)?:/, "http:")).pathname.slice(1);
 
-  server = spawn(resolve(exe), [], { cwd: runDir, env: { ...process.env, SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
-    JWT_SECRET: "hichat-playwright-e2e-secret-key-not-for-production-use", ENCRYPTION_KEY: "0123456789abcdef".repeat(4),
-    LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development" }, stdio: "ignore" });
-  server.on("error", (e) => { console.error(e); process.exit(2); });
+  // Both output streams of every run go to one log file (`log()`).
+  const logFile = join(runDir, "server.log");
   const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; ; i++) {
-    try { if ((await fetch(`${base}/api/health`)).ok) break; } catch {}
-    if (i > 400) throw new Error("not healthy");
-    await sleep(500);
-  }
+  const launch = async () => {
+    const fd = openSync(logFile, "a");
+    server = spawn(resolve(exe), [], { cwd: runDir, env: { ...process.env, SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
+      JWT_SECRET: "hichat-playwright-e2e-secret-key-not-for-production-use", ENCRYPTION_KEY: "0123456789abcdef".repeat(4),
+      LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development" }, stdio: ["ignore", fd, fd] });
+    closeSync(fd);
+    server.on("error", (e) => { console.error(e); process.exit(2); });
+    for (let i = 0; ; i++) {
+      try { if ((await fetch(`${base}/api/health`)).ok) break; } catch {}
+      if (i > 400) throw new Error("not healthy");
+      await sleep(500);
+    }
+  };
+  await launch();
+  // Stops the server and boots it again on the same database, for work
+  // that happens at startup (the maintenance sweep).
+  const restart = async () => { stop(); await sleep(1000); await launch(); };
+  const log = () => readFileSync(logFile, "utf8");
 
   // A failed statement throws: a scenario must not run on a setup that did
   // not happen.
@@ -75,5 +86,5 @@ export async function open(exe, port) {
   const tables = () => q(`SELECT string_agg(t.tablename || '=' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', t.schemaname, t.tablename), false, true, '')))[1]::text, ',' ORDER BY t.tablename) FROM pg_tables t WHERE t.schemaname='public' AND t.tablename <> 'app_logs'`);
   // The child server keeps the event loop alive: end the run explicitly.
   const done = (out) => { if (out !== undefined) console.log(JSON.stringify(out, null, 1)); process.exit(0); };
-  return { q, call, label, anon, users, register, as, tables, done };
+  return { q, call, label, anon, users, register, as, tables, done, restart, log };
 }

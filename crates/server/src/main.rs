@@ -30,6 +30,7 @@ mod gotime;
 mod handlers;
 mod hub;
 mod jwt;
+mod maintenance;
 mod migrate;
 mod mux;
 mod owner;
@@ -167,6 +168,8 @@ async fn main() {
     let social = social::Social::new(pool.clone());
     let users = users::Users::new(pool.clone());
     let audit = audit::Audit::start(pool.clone());
+    // startMaintenanceSweeper: once now, then hourly.
+    maintenance::start(pool.clone());
     let servers = servers::Servers::new(
         pool.clone(),
         audit.clone(),
