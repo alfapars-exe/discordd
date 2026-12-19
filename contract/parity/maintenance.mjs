@@ -1,11 +1,9 @@
 // The maintenance sweep at startup: expired refresh-token sessions and
 // link-preview cache rows older than a week are deleted. Rows are seeded,
 // then the server is restarted so its boot sweep sees them. The orphan
-// census logs nothing on a consistent database; orphans cannot be seeded
-// to compare it, because Go's startup repair (repairOrphanedServerData,
-// not yet in Rust) deletes them before the sweep runs. Log formats differ
-// between the servers, so only census facts (table and count) would be
-// compared. Run once per server and diff.
+// census logs nothing on a consistent database, and seeded orphans never
+// reach it: both servers' startup repair (startup.mjs) deletes them before
+// the sweep runs. Run once per server and diff.
 // Usage: node contract/parity/maintenance.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { open } from "./harness.mjs";

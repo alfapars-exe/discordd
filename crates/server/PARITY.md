@@ -407,7 +407,7 @@ enough to move the rate-limit windows the auth suite measures.
   `moderation.mjs` (kick, bans, timeouts), `member-roles.mjs` (role
   assignment), `overrides.mjs` (channel overrides), `invites.mjs`,
   `mutes.mjs`, `server-core.mjs`, `server-update.mjs`,
-  `server-create.mjs`, `server-join.mjs`, `server-events.mjs`, `path-ids.mjs` and `maintenance.mjs`; the last twenty-one use the shared `harness.mjs`. Run each against both servers and diff.
+  `server-create.mjs`, `server-join.mjs`, `server-events.mjs`, `path-ids.mjs`, `maintenance.mjs` and `startup.mjs`; the last twenty-two use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -417,11 +417,25 @@ enough to move the rate-limit windows the auth suite measures.
     `contract/parity/maintenance.mjs`, identical): at boot and hourly,
     expired refresh-token sessions and link-preview rows older than a week
     (cut to the second, as Go binds it) are deleted, and the read-only
-    orphan census logs each table with orphaned rows. Seeded orphans in
-    channels, categories, invites, roles, bans and messages were reported
-    with their counts; the census cannot be compared with Go's yet, since
-    Go's startup repair deletes those rows first (below). Go's data-export
-    purge in the same sweep goes with the export domain.
+    orphan census logs each table with orphaned rows. Seeded orphans
+    never reach the census on either server, since the startup repair
+    (next item) deletes them first. Go's data-export purge in the same
+    sweep goes with the export domain;
+  - Go's startup steps (`src/startup.rs`, 2026-12-19,
+    `contract/parity/startup.mjs`, identical over three restarts), in
+    Go's order before anything is served: `repairCorruptIDs`,
+    `repairOrphanedServerData` (all 29 statements), the orphaned
+    soundboard, entrance and cosmetic clean-up with their upload files
+    (same URL-shape rules, so a foreign prefix or an unexpected name
+    keeps its file), `resetStalePresence`, `purgeExpiredNotifications`
+    (90 days, bound to the microsecond as pgx does), `seedPlatformLiveKit`
+    (create with Go's zero values, `auto_switch_enabled=0`; later boots
+    keep the credentials, or re-encrypt the rotated one and sync the
+    URL; servers without an instance are linked) and
+    `bootstrapPlatformAdmin` (never a bot, never once an admin exists).
+    Each statement runs on its own and a failure only logs, as in Go.
+    Go's data-export purge and archive restart, between the notification
+    purge and the LiveKit seed, go with the export domain.
 
 - **Formats verified against vectors from Go's own code**
   (`tools/*-vectors.go`, in `cargo test`):
@@ -544,15 +558,10 @@ A 501 is deliberate: an unported handler never answers with a guess.
    channel overrides, invites, mutes, server create, join, reorder, leave,
    delete, update, the LiveKit settings and server events. Row-lock contention (the NOWAIT retry in role update and role
    assignment) is ported but not exercised by a parity script.
-   Go's startup `seedPlatformLiveKit` (create the platform LiveKit
-   instance from `LIVEKIT_URL`/`KEY`/`SECRET`, or re-sync its URL and
-   encrypted credentials) is not ported: until it is, Rust on a fresh
-   database has no platform instance, so managed servers are created
-   without voice. It goes with voice, before any cutover.
 4. Go's background jobs. Rust runs the backend ownership watch, the
    audit writer, the readiness check and the in-memory limiter sweeps.
-   Not yet: the maintenance sweep's data-export purge and archive
-   restart, the account asset cleanup, the runtime stats
+   Not yet: the data-export purge and archive restart (in the
+   maintenance sweep and at startup), the account asset cleanup, the runtime stats
    logger and telemetry rollup, the app log writer and purge, the backup
    service, the LiveKit metrics collector, the queue waker, channel and
    DM delivery, the DM upload cleanup, message reminders, channel
@@ -560,12 +569,4 @@ A 501 is deliberate: an unported handler never answers with a guess.
    e-mail delivery, the voice usage and activity writers, the game
    activity tracker, the music worker bridge and the WebSocket hub. Each
    goes with its domain; none may be dropped at cutover.
-   Go's startup steps (`startup_repair.go`, run before serving) are not
-   ported either: `repairCorruptIDs`, `repairOrphanedServerData` (deletes
-   rows of deleted servers in messages, channels, roles, categories,
-   invites and bans), `repairOrphanedSoundboard`,
-   `repairOrphanedEntranceSounds` and `repairOrphanedCosmetics` (with
-   their upload files), `resetStalePresence`, `purgeExpiredNotifications`,
-   `seedPlatformLiveKit` and `bootstrapPlatformAdmin`
-   (`PLATFORM_ADMIN_USERNAME`).
 5. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

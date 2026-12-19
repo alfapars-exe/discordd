@@ -36,11 +36,11 @@ export async function open(exe, port) {
   // Both output streams of every run go to one log file (`log()`).
   const logFile = join(runDir, "server.log");
   const base = `http://127.0.0.1:${port}`;
-  const launch = async () => {
+  const launch = async (extraEnv = {}) => {
     const fd = openSync(logFile, "a");
     server = spawn(resolve(exe), [], { cwd: runDir, env: { ...process.env, SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
       JWT_SECRET: "hichat-playwright-e2e-secret-key-not-for-production-use", ENCRYPTION_KEY: "0123456789abcdef".repeat(4),
-      LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development" }, stdio: ["ignore", fd, fd] });
+      LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development", ...extraEnv }, stdio: ["ignore", fd, fd] });
     closeSync(fd);
     server.on("error", (e) => { console.error(e); process.exit(2); });
     for (let i = 0; ; i++) {
@@ -51,8 +51,8 @@ export async function open(exe, port) {
   };
   await launch();
   // Stops the server and boots it again on the same database, for work
-  // that happens at startup (the maintenance sweep).
-  const restart = async () => { stop(); await sleep(1000); await launch(); };
+  // that happens at startup, with extra environment for the new run.
+  const restart = async (extraEnv) => { stop(); await sleep(1000); await launch(extraEnv); };
   const log = () => readFileSync(logFile, "utf8");
 
   // A failed statement throws: a scenario must not run on a setup that did
@@ -86,5 +86,5 @@ export async function open(exe, port) {
   const tables = () => q(`SELECT string_agg(t.tablename || '=' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', t.schemaname, t.tablename), false, true, '')))[1]::text, ',' ORDER BY t.tablename) FROM pg_tables t WHERE t.schemaname='public' AND t.tablename <> 'app_logs'`);
   // The child server keeps the event loop alive: end the run explicitly.
   const done = (out) => { if (out !== undefined) console.log(JSON.stringify(out, null, 1)); process.exit(0); };
-  return { q, call, label, anon, users, register, as, tables, done, restart, log };
+  return { q, call, label, anon, users, register, as, tables, done, restart, log, runDir };
 }
