@@ -14,6 +14,7 @@ pub mod handlers;
 pub mod member_roles;
 pub mod members;
 pub mod moderation;
+pub mod overrides;
 pub mod perm;
 pub mod positions;
 pub mod repo;

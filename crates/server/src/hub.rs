@@ -31,6 +31,10 @@ impl Hub {
     /// MemberVoiceDisconnecter.DisconnectSanctionedMember: no voice state yet.
     pub fn member_sanctioned(&self, _server: &str, _user: &str) {}
 
+    /// cachingPermResolver.invalidateChannelCache and the voice recheck it
+    /// triggers: no permission cache or voice state yet.
+    pub fn channel_permissions_changed(&self, _channel: &str) {}
+
     /// RemoveClientServerID and GameActivityService.MembershipRemoved: the
     /// hub's subscriptions and grants, none of which exist yet.
     pub fn membership_removed(&self, _server: &str, _user: &str) {}

@@ -74,7 +74,9 @@ enough to move the rate-limit windows the auth suite measures.
     (`src/servers/moderation.rs`), expiries stored in whole seconds as Go
     binds them; role assignment (`src/servers/member_roles.rs`) inside the
     ACL fence, replaying whichever row lock (user, role or assignment) was
-    found held;
+    found held; channel permission overrides (`src/servers/overrides.rs`)
+    with the hierarchy and channel-scoped escalation checks, a thread
+    resolved through its parent;
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -233,6 +235,14 @@ enough to move the rate-limit windows the auth suite measures.
   servers' and missing categories, rows with a NULL server or time), reorder
   (empty, foreign, unknown and repeated items, out-of-range positions) and
   delete (the category's channels lose it), behind both gates.
+- **Channel permission overrides, end to end** (2026-12-19,
+  `contract/parity/overrides.mjs`, 41 recorded results): the list (`[]`
+  when empty, foreign and missing channels), upserts, allow=0 and deny=0 as
+  a delete, overlapping, non-overridable and negative bits (Go's 500),
+  hierarchy for managers, ADMIN actors and the owner, escalation checked
+  against the actor's own channel permissions (an override reducing them,
+  a thread taking its parent's), foreign and missing roles, malformed
+  bodies, and deletes with a missing row as 404.
 - **Role assignment, end to end** (2026-12-19,
   `contract/parity/member-roles.mjs`, identical on two runs): adds, removes,
   duplicates and the default role kept; a refused list writing nothing;
@@ -294,8 +304,8 @@ enough to move the rate-limit windows the auth suite measures.
   `servers.mjs` (server reads and gates), `categories.mjs` (category
   writes), `channels.mjs` (channel writes, audit rows, upload cleanup) and
   `roles.mjs` (role writes), `members.mjs` (member reads, nicknames),
-  `moderation.mjs` (kick, bans, timeouts) and `member-roles.mjs` (role
-  assignment); the last eleven use the shared `harness.mjs`. Run each against both servers and diff.
+  `moderation.mjs` (kick, bans, timeouts), `member-roles.mjs` (role
+  assignment) and `overrides.mjs` (channel overrides); the last twelve use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -344,6 +354,10 @@ These differences are not visible in the contract:
   in-memory voice states, screen shares, force-move grants and music bots
   and evicts its LiveKit participants. Voice is not ported, so Rust has none
   of that state to clear (`Hub::voice_channel_deleted` marks the call).
+- **No permission cache.** An override change invalidates Go's channel
+  permission cache and, through it, rechecks who may stay in a voice
+  channel; Rust has neither (`Hub::channel_permissions_changed` marks the
+  call).
 - **A sanctioned member's live state.** Kick, ban and timeout disconnect
   the member from voice, and kick and ban drop the hub's subscription and
   game-activity grants; none of that state exists in Rust yet
@@ -379,7 +393,8 @@ These differences are not visible in the contract:
   `channel_delete`, `channel_reorder`, `role_create`, `role_update`,
   `role_delete`, `roles_reorder`, `member_update`, `member_leave`,
   `server_delete` (to a removed member), `member_timeout`,
-  `member_timeout_remove` and `audit_event`, the hub's cached user
+  `member_timeout_remove`, `channel_permission_update`,
+  `channel_permission_delete` and `audit_event`, the hub's cached user
   info after a profile change, and the game-activity reconcile after a
   relationship or preference change. Go's lookup of the viewers that
   `profile_audience_invalidated` goes to only reads, so it is skipped (in
@@ -412,8 +427,8 @@ A 501 is deliberate: an unported handler never answers with a guess.
    cosmetics, entrance sounds, notifications, reminders, saved messages,
    spam, media labels, exports, devices and badges go with their domains.
 3. The rest of servers, roles and channels: create, join, update, delete,
-   leave, reorder, overrides, invites and mutes (category, channel and role
-   writes, members, nicknames, kicks, bans, timeouts and role assignment
-   are done). Row-lock contention (the NOWAIT retry in role update and role
+   leave, reorder, invites, mutes and events (category, channel and role
+   writes, members, nicknames, kicks, bans, timeouts, role assignment and
+   channel overrides are done). Row-lock contention (the NOWAIT retry in role update and role
    assignment) is ported but not exercised by a parity script.
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

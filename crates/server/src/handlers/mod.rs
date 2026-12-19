@@ -25,6 +25,18 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Member.Get", crate::servers::handlers::get_member);
     map.insert("Member.SetNickname", crate::servers::handlers::set_nickname);
     map.insert(
+        "ChannelPermission.ListOverrides",
+        crate::servers::handlers::list_overrides,
+    );
+    map.insert(
+        "ChannelPermission.SetOverride",
+        crate::servers::handlers::set_override,
+    );
+    map.insert(
+        "ChannelPermission.DeleteOverride",
+        crate::servers::handlers::delete_override,
+    );
+    map.insert(
         "Member.ModifyRoles",
         crate::servers::handlers::modify_member_roles,
     );

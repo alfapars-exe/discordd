@@ -604,3 +604,56 @@ pub fn modify_member_roles(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         respond(&ctx.request_id, result)
     })
 }
+
+/// GET /api/servers/{serverId}/channels/{id}/permissions.
+pub fn list_overrides(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let channel = ctx.path_value("id");
+        let result = app.servers.overrides(&ctx.server_id, &channel).await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// PUT /api/servers/{serverId}/channels/{channelId}/permissions/{roleId}.
+pub fn set_override(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let channel = ctx.path_value("channelId");
+        let role = ctx.path_value("roleId");
+        let actor = match member_actor(&ctx, "unauthorized") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let spec = [("allow", Kind::Int), ("deny", Kind::Int)];
+        let (f, decoded) = gojson::decode(&body, &spec);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        let (allow, deny) = (f[0].int().unwrap_or(0), f[1].int().unwrap_or(0));
+        let result = app
+            .servers
+            .set_override(&ctx.server_id, &channel, &role, &actor, allow, deny)
+            .await
+            .map(|()| message("override updated"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// DELETE /api/servers/{serverId}/channels/{channelId}/permissions/{roleId}.
+pub fn delete_override(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let channel = ctx.path_value("channelId");
+        let role = ctx.path_value("roleId");
+        let actor = match member_actor(&ctx, "unauthorized") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let result = app
+            .servers
+            .delete_override(&ctx.server_id, &channel, &role, &actor)
+            .await
+            .map(|()| message("override deleted"));
+        respond(&ctx.request_id, result)
+    })
+}
