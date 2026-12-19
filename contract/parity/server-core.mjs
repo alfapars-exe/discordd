@@ -31,6 +31,12 @@ try {
     q(`INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${id("owner")}','o${s}','${s}'),('${id("owner")}','e${s}','${s}'),('${id("alice")}','e${s}','${s}')`);
   }
   q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${id("bob")}')`);
+  // An upcoming event in each server with an RSVP from every member: kicks,
+  // bans, leaves and deletes must take the RSVPs with them, as in Go.
+  for (const s of ["s1", "s3"]) {
+    q(`INSERT INTO server_events(id,server_id,creator_id,name,starts_at) VALUES ('ev_${s}','${s}','${id("owner")}','E',TIMESTAMPTZ '2027-06-01 00:00:00+00')`);
+    q(`INSERT INTO server_event_rsvps(event_id,user_id) SELECT 'ev_${s}', user_id FROM server_members WHERE server_id='${s}'`);
+  }
   q(`INSERT INTO categories(id,server_id,name,position,created_at) VALUES ('k1','s2','Cat',0,${T})`);
   q(`INSERT INTO channels(id,server_id,name,type,category_id,position,created_at) VALUES ('c1','s2','general','text','k1',0,${T}), ('c9','s1','general','text',NULL,0,${T})`);
   q(`INSERT INTO messages(id,channel_id,user_id,content,created_at) VALUES ('m1','c1','${id("owner")}','hi',${T}), ('m9','c9','${id("owner")}','keep',${T})`);
@@ -77,6 +83,7 @@ try {
     UNION ALL SELECT 'role', id FROM roles UNION ALL SELECT 'ch', id FROM channels UNION ALL SELECT 'srv', id FROM servers ORDER BY 1,2`);
   await new Promise((r) => setTimeout(r, 1500));
   out.audit = anon(q(`SELECT server_id, event_type, actor_user_id = target_user_id, (SELECT username FROM users WHERE id = target_user_id), metadata FROM audit_logs ORDER BY 1,2,4`));
+  out.rsvps = q(`SELECT r.event_id, u.username FROM server_event_rsvps r JOIN users u ON u.id = r.user_id ORDER BY 1, 2`);
   out.tables = h.tables();
 } catch (e) {
   out.crash = String(e.stack);

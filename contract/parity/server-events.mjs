@@ -144,6 +144,9 @@ try {
   out.gOtherServer = await get("ev2");
   out.gLong = await get("a".repeat(129));
   out.gBlank = await get("%20");
+  // An escaped id is unescaped before the lookup. (An id that unescapes to
+  // invalid UTF-8 differs: Go 500, Rust 404; see PARITY.md.)
+  out.gEscaped = await get("%61b");
 
   // ---- update
   const patch = async (eid, body, u = "owner") => sum(await call("PATCH", `${ev}/${eid}`, typeof body === "string" ? body : JSON.stringify(body), as(u)));

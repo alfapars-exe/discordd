@@ -288,7 +288,7 @@ enough to move the rate-limit windows the auth suite measures.
   The response carries `afk_timeout_minutes: 0` though the row holds the
   default 60, as in Go.
 - **Server events, end to end** (2026-12-19,
-  `contract/parity/server-events.mjs`, identical over 111 recorded
+  `contract/parity/server-events.mjs`, identical over 112 recorded
   results and the stored rows): create with every field limit, the
   one-year window, Go's lenient RFC 3339 forms (a one-digit hour, a comma
   before the fraction, a `+24:00` offset), an end that PostgreSQL rounds
@@ -437,6 +437,7 @@ Surface suite: **628 / 638** exchanges match. Auth suite: **43 / 43**.
 | Authenticated routes whose handler is not ported | handler | 501 after the auth, membership and permission gates | each domain's port |
 | Routes behind the platform-admin gate | handler | 501 after the auth gate | the admin domain |
 | Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
+| A path id that unescapes to invalid UTF-8 (`/api/servers/s1/events/%FF`) | the raw bytes reach PostgreSQL, which refuses them: 500 (seen on events get, cancel and RSVP) | the router keeps the segment escaped (`%FF`), so the lookup finds nothing: 404 | path values carrying raw bytes, with each ported handler's own id checks re-verified; it affects every route with a path id, the server gate included |
 
 These differences are not visible in the contract:
 
@@ -528,4 +529,16 @@ A 501 is deliberate: an unported handler never answers with a guess.
    encrypted credentials) is not ported: until it is, Rust on a fresh
    database has no platform instance, so managed servers are created
    without voice. It goes with voice, before any cutover.
-4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
+4. Go's background jobs. Rust runs the backend ownership watch, the
+   audit writer, the readiness check and the in-memory limiter sweeps.
+   Not yet: the hourly maintenance sweep (expired sessions, link-preview
+   cache, the orphan census; sessions are an auth table, so this one
+   should come first), the account asset cleanup, the runtime stats
+   logger and telemetry rollup, the app log writer and purge, the backup
+   service, the LiveKit metrics collector, the queue waker, channel and
+   DM delivery, the DM upload cleanup, message reminders, channel
+   notifications, server event notifications, friend anniversaries,
+   e-mail delivery, the voice usage and activity writers, the game
+   activity tracker, the music worker bridge and the WebSocket hub. Each
+   goes with its domain; none may be dropped at cutover.
+5. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
