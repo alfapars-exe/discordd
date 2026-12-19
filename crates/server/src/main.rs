@@ -167,8 +167,12 @@ async fn main() {
     let social = social::Social::new(pool.clone());
     let users = users::Users::new(pool.clone());
     let audit = audit::Audit::start(pool.clone());
-    let servers =
-        servers::Servers::new(pool.clone(), audit.clone(), uploads::upload_dir_from_env());
+    let servers = servers::Servers::new(
+        pool.clone(),
+        audit.clone(),
+        uploads::upload_dir_from_env(),
+        encryption_key,
+    );
     let auth = auth::Auth::new(
         pool,
         auth::Config {

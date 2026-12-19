@@ -899,3 +899,47 @@ pub fn livekit_settings(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         )
     })
 }
+
+/// PATCH /api/servers/{serverId}.
+pub fn update_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let spec = [
+            ("is_community", Kind::OptBool),
+            ("name", Kind::OptStr),
+            ("invite_required", Kind::OptBool),
+            ("e2ee_enabled", Kind::OptBool),
+            ("afk_timeout_minutes", Kind::OptInt),
+            ("livekit_url", Kind::OptStr),
+            ("livekit_key", Kind::OptStr),
+            ("livekit_secret", Kind::OptStr),
+        ];
+        let (f, decoded) = gojson::decode(&body, &spec);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        let opt_bool = |i: usize| match f[i] {
+            gojson::Field::Bool(b) => Some(b),
+            _ => None,
+        };
+        let opt_str = |i: usize| match &f[i] {
+            gojson::Field::Str(s) => Some(s.clone()),
+            _ => None,
+        };
+        let req = super::lifecycle::UpdateServer {
+            is_community: opt_bool(0),
+            name: opt_str(1),
+            invite_required: opt_bool(2),
+            e2ee_enabled: opt_bool(3),
+            afk_timeout_minutes: f[4].int(),
+            livekit_url: opt_str(5),
+            livekit_key: opt_str(6),
+            livekit_secret: opt_str(7),
+        };
+        respond(
+            &ctx.request_id,
+            app.servers.update_server(&ctx.server_id, req).await,
+        )
+    })
+}

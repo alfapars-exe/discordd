@@ -35,15 +35,23 @@ pub struct Servers {
     audit: crate::audit::Audit,
     /// cfg.Upload.Dir; empty turns the upload cleanup off.
     upload_dir: String,
+    /// cfg.EncryptionKey, for the LiveKit credentials.
+    encryption_key: [u8; 32],
 }
 
 impl Servers {
-    pub fn new(pool: PgPool, audit: crate::audit::Audit, upload_dir: String) -> Servers {
+    pub fn new(
+        pool: PgPool,
+        audit: crate::audit::Audit,
+        upload_dir: String,
+        encryption_key: [u8; 32],
+    ) -> Servers {
         Servers {
             pool,
             hub: Hub,
             audit,
             upload_dir,
+            encryption_key,
         }
     }
 }

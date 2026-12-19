@@ -409,6 +409,174 @@ impl Servers {
     }
 }
 
+/// models.UpdateServerRequest: None is a field the body left out or set
+/// to `null`.
+#[derive(Debug, Default)]
+pub struct UpdateServer {
+    pub is_community: Option<bool>,
+    pub name: Option<String>,
+    pub invite_required: Option<bool>,
+    pub e2ee_enabled: Option<bool>,
+    pub afk_timeout_minutes: Option<i64>,
+    pub livekit_url: Option<String>,
+    pub livekit_key: Option<String>,
+    pub livekit_secret: Option<String>,
+}
+
+/// strings.TrimSpace(s) == "" for a set field.
+fn blank(v: &Option<String>) -> bool {
+    v.as_deref()
+        .is_none_or(|s| s.trim_matches(char::is_whitespace).is_empty())
+}
+
+impl UpdateServer {
+    fn has_livekit_update(&self) -> bool {
+        self.livekit_url.is_some() || self.livekit_key.is_some() || self.livekit_secret.is_some()
+    }
+
+    /// UpdateServerRequest.Validate.
+    fn validate(&self) -> Result<(), GoError> {
+        if let Some(name) = &self.name {
+            let len = name.chars().count();
+            if !(1..=100).contains(&len) {
+                return Err(bad_request(
+                    "server name must be between 1 and 100 characters",
+                ));
+            }
+            if crate::auth::validate::contains_steering_chars(name) {
+                return Err(bad_request(
+                    "server name contains disallowed control or formatting characters",
+                ));
+            }
+        }
+        if let Some(v) = self.afk_timeout_minutes
+            && ![15, 30, 45, 60].contains(&v)
+        {
+            return Err(bad_request("afk_timeout_minutes must be 15, 30, 45, or 60"));
+        }
+        if self.has_livekit_update() {
+            if blank(&self.livekit_url) {
+                return Err(bad_request(
+                    "livekit_url is required when updating LiveKit settings",
+                ));
+            }
+            if blank(&self.livekit_key) {
+                return Err(bad_request(
+                    "livekit_key is required when updating LiveKit settings",
+                ));
+            }
+            if blank(&self.livekit_secret) {
+                return Err(bad_request(
+                    "livekit_secret is required when updating LiveKit settings",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Servers {
+    /// ServerService.UpdateServer. The server row is written before the
+    /// LiveKit checks, so a refused credential change still keeps the
+    /// other fields, as in Go.
+    pub async fn update_server(&self, server: &str, req: UpdateServer) -> ServersResult<String> {
+        req.validate()?;
+        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        let mut row = Self::server_row(&mut conn, server).await?;
+        if let Some(v) = &req.name {
+            row.name = v.clone();
+        }
+        if let Some(v) = req.invite_required {
+            row.invite_required = v;
+        }
+        if let Some(v) = req.is_community {
+            row.is_community = v;
+        }
+        if let Some(v) = req.e2ee_enabled {
+            row.e2ee_enabled = v;
+        }
+        if let Some(v) = req.afk_timeout_minutes {
+            row.afk_timeout_minutes = v;
+        }
+        let done = sqlx::query(
+            "UPDATE servers SET name = $1, icon_url = $2, invite_required = $3, e2ee_enabled = $4, \
+             livekit_instance_id = $5, afk_timeout_minutes = $6, is_community = $7 WHERE id = $8",
+        )
+        .bind(&row.name)
+        .bind(&row.icon_url)
+        .bind(i64::from(row.invite_required))
+        .bind(i64::from(row.e2ee_enabled))
+        .bind(&row.livekit_instance_id)
+        .bind(row.afk_timeout_minutes)
+        .bind(i32::from(row.is_community))
+        .bind(&row.id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            fail(format!(
+                "failed to update server: failed to update server: {e}"
+            ))
+        })?;
+        if done.rows_affected() == 0 {
+            return Err(GoError::chain(
+                Sentinel::NotFound,
+                "failed to update server: not found",
+            ));
+        }
+        if req.has_livekit_update() {
+            let Some(instance_id) = &row.livekit_instance_id else {
+                return Err(bad_request("this server has no LiveKit instance"));
+            };
+            let found = livekit_instance(&mut conn, instance_id)
+                .await
+                .map_err(|e| fail(format!("failed to get livekit instance: {e}")))?;
+            let Some(instance) = found else {
+                return Err(GoError::chain(
+                    Sentinel::NotFound,
+                    "failed to get livekit instance: not found",
+                ));
+            };
+            if instance.is_platform_managed {
+                return Err(GoError::new(
+                    Sentinel::Forbidden,
+                    "cannot modify platform-managed LiveKit instance",
+                ));
+            }
+            let key = crate::gocrypto::encrypt(
+                req.livekit_key.as_deref().unwrap_or_default(),
+                &self.encryption_key,
+            );
+            let secret = crate::gocrypto::encrypt(
+                req.livekit_secret.as_deref().unwrap_or_default(),
+                &self.encryption_key,
+            );
+            let done = sqlx::query(
+                "UPDATE livekit_instances SET url = $1, api_key = $2, api_secret = $3 WHERE id = $4",
+            )
+            .bind(req.livekit_url.as_deref().unwrap_or_default())
+            .bind(&key)
+            .bind(&secret)
+            .bind(instance_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                fail(format!(
+                    "failed to update livekit instance: failed to update livekit instance: {e}"
+                ))
+            })?;
+            if done.rows_affected() == 0 {
+                return Err(GoError::chain(
+                    Sentinel::NotFound,
+                    "failed to update livekit instance: not found",
+                ));
+            }
+        }
+        let json = row.to_json();
+        self.hub.to_server(server, "server_update", || json.clone());
+        Ok(json)
+    }
+}
+
 /// The models.LiveKitInstance fields the server endpoints use.
 pub(super) struct LiveKitInstance {
     pub url: String,
