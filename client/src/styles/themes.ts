@@ -549,7 +549,8 @@ export function isOfferedTheme(id: string): id is ThemeId {
   return (THEME_ORDER as string[]).includes(id);
 }
 
-export const DEFAULT_THEME: ThemeId = "midnight";
+/** Redesign builds start on Graphite; shipping builds keep Midnight. */
+export const DEFAULT_THEME: ThemeId = UI_REDESIGN ? "graphite" : "midnight";
 
 if (UI_SHELL_V2) {
   midnight.swatches = ["#121214", "#5865F2", "#202024"];

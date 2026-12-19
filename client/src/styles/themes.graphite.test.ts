@@ -13,7 +13,7 @@ describe("Graphite theme", () => {
     vi.stubEnv("VITE_UI_REDESIGN", "true");
     const on = await import("./themes");
     expect(on.THEME_ORDER[on.THEME_ORDER.length - 1]).toBe("graphite");
-    expect(on.DEFAULT_THEME).toBe("midnight");
+    expect(on.DEFAULT_THEME).toBe("graphite");
   });
 
   it("sets dark on-accent text and resets it when another theme is applied", async () => {
