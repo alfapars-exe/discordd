@@ -20,6 +20,19 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         crate::servers::handlers::list_my_servers,
     );
     map.insert("Server.GetServer", crate::servers::handlers::get_server);
+    map.insert(
+        "Server.ReorderServers",
+        crate::servers::handlers::reorder_servers,
+    );
+    map.insert("Server.LeaveServer", crate::servers::handlers::leave_server);
+    map.insert(
+        "Server.DeleteServer",
+        crate::servers::handlers::delete_server,
+    );
+    map.insert(
+        "Server.GetLiveKitSettings",
+        crate::servers::handlers::livekit_settings,
+    );
     map.insert("Role.List", crate::servers::handlers::list_roles);
     map.insert("Member.List", crate::servers::handlers::list_members);
     map.insert("Member.Get", crate::servers::handlers::get_member);

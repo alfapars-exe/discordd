@@ -78,7 +78,11 @@ enough to move the rate-limit windows the auth suite measures.
     with the hierarchy and channel-scoped escalation checks, a thread
     resolved through its parent; invites (`src/servers/invites.rs`): list,
     create, delete and the public preview with its cache header; server
-    and channel mutes (`src/servers/mutes.rs`);
+    and channel mutes (`src/servers/mutes.rs`); reordering the server list,
+    leaving, deleting (Go's cascade statement by statement under the same
+    advisory locks, then the LiveKit release: a managed instance's count
+    goes down, an unshared private one is removed) and the LiveKit settings
+    read (`src/servers/lifecycle.rs`);
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -243,6 +247,14 @@ enough to move the rate-limit windows the auth suite measures.
   server stored as Go stores it and a missing one failing on its foreign
   key, unmuting with and without a row, and both lists with expired mutes
   hidden.
+- **Server core, end to end** (2026-12-19, `contract/parity/server-core.mjs`,
+  identical): reorder (valid, foreign and unknown ids, empty, `null`,
+  missing id, negative, repeated and malformed items), the LiveKit settings
+  of a managed, a private and no instance and for a non-admin, leaving (the
+  owner refused, a member, again behind the gate) and deleting (a member
+  refused; a server with messages, attachments, reactions, overrides,
+  invites, bans and emojis; a managed, an unshared private and a shared
+  private instance), with every table's row count after.
 - **Invites, end to end** (2026-12-19, `contract/parity/invites.mjs`, 34
   recorded results): create with defaults, limits, an expiry and a wrapped
   `time.Duration` (minutes past ~292 years wrap as Go's int64 does), a
@@ -323,8 +335,8 @@ enough to move the rate-limit windows the auth suite measures.
   writes), `channels.mjs` (channel writes, audit rows, upload cleanup) and
   `roles.mjs` (role writes), `members.mjs` (member reads, nicknames),
   `moderation.mjs` (kick, bans, timeouts), `member-roles.mjs` (role
-  assignment), `overrides.mjs` (channel overrides), `invites.mjs` and
-  `mutes.mjs`; the last fourteen use the shared `harness.mjs`. Run each against both servers and diff.
+  assignment), `overrides.mjs` (channel overrides), `invites.mjs`,
+  `mutes.mjs` and `server-core.mjs`; the last fifteen use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -411,7 +423,8 @@ These differences are not visible in the contract:
   `channel_create`, `channel_update` (Go's per-viewer channel event),
   `channel_delete`, `channel_reorder`, `role_create`, `role_update`,
   `role_delete`, `roles_reorder`, `member_update`, `member_leave`,
-  `server_delete` (to a removed member), `member_timeout`,
+  `server_delete` (to a removed or leaving member and to a deleted
+  server's members), `member_timeout`,
   `member_timeout_remove`, `channel_permission_update`,
   `channel_permission_delete` and `audit_event`, the hub's cached user
   info after a profile change, and the game-activity reconcile after a
@@ -445,9 +458,9 @@ A 501 is deliberate: an unported handler never answers with a guess.
    banners and wallpapers with uploads;
    cosmetics, entrance sounds, notifications, reminders, saved messages,
    spam, media labels, exports, devices and badges go with their domains.
-3. The rest of servers, roles and channels: create, join, update, delete,
-   leave, reorder and events (category, channel and role writes, members,
-   nicknames, kicks, bans, timeouts, role assignment, channel overrides,
-   invites and mutes are done; joining by invite comes with join). Row-lock contention (the NOWAIT retry in role update and role
+3. The rest of servers, roles and channels: create, join, update and
+   events (category, channel and role writes, members, nicknames, kicks,
+   bans, timeouts, role assignment, channel overrides, invites, mutes,
+   server reorder, leave, delete and the LiveKit settings are done; joining by invite comes with join). Row-lock contention (the NOWAIT retry in role update and role
    assignment) is ported but not exercised by a parity script.
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

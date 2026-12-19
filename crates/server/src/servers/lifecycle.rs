@@ -1,0 +1,469 @@
+//! The server lifecycle of services/server_service_crud.go,
+//! server_service_membership.go and server_service_livekit.go: reorder,
+//! leave, delete and the LiveKit settings read, with the delete cascade of
+//! repository/server_cascade.go.
+
+use super::positions::PositionUpdate;
+use super::{Servers, ServersResult, internal, json_array, repo};
+use crate::auth::user::go_bool;
+use crate::goresp::{GoError, Obj, Sentinel};
+use sqlx::{Acquire, PgConnection, Row};
+
+fn fail(text: String) -> GoError {
+    eprintln!("ERROR service.server {text}");
+    GoError::bare(Sentinel::Internal)
+}
+
+fn bad_request(detail: &str) -> GoError {
+    GoError::new(Sentinel::BadRequest, detail)
+}
+
+/// ReorderServersRequest.Validate.
+fn validate_reorder(items: &[PositionUpdate]) -> Result<(), GoError> {
+    if items.is_empty() {
+        return Err(bad_request("items cannot be empty"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        if item.id.is_empty() {
+            return Err(bad_request("item id cannot be empty"));
+        }
+        if item.position < 0 {
+            return Err(bad_request("position cannot be negative"));
+        }
+        if !seen.insert(item.id.as_str()) {
+            return Err(bad_request(&format!("duplicate server id: {}", item.id)));
+        }
+    }
+    Ok(())
+}
+
+/// deleteServerCascadeStmts, in order; `$1` is the server id.
+const CASCADE: &[&str] = &[
+    "DELETE FROM channel_message_notification_jobs WHERE server_id = $1",
+    "DELETE FROM music_operation_receipts WHERE channel_id IN (SELECT channel_id FROM music_control_heads WHERE server_id = $1)",
+    "DELETE FROM music_sessions WHERE server_id = $1",
+    "DELETE FROM music_control_heads WHERE server_id = $1",
+    "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1))",
+    "DELETE FROM reactions WHERE message_id IN (SELECT id FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1))",
+    "DELETE FROM message_mentions WHERE message_id IN (SELECT id FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1))",
+    "DELETE FROM message_role_mentions WHERE message_id IN (SELECT id FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1)) OR role_id IN (SELECT id FROM roles WHERE server_id = $1)",
+    "DELETE FROM pinned_messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1)",
+    "DELETE FROM saved_messages WHERE message_id IN (SELECT id FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1))",
+    "DELETE FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1)",
+    "DELETE FROM channel_permissions WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1) OR role_id IN (SELECT id FROM roles WHERE server_id = $1)",
+    "DELETE FROM channel_reads WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1)",
+    "DELETE FROM channel_group_sessions WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1)",
+    "DELETE FROM channel_sender_key_envelopes WHERE channel_id IN (SELECT id FROM channels WHERE server_id = $1)",
+    "DELETE FROM channels WHERE server_id = $1",
+    "DELETE FROM user_roles WHERE server_id = $1",
+    "DELETE FROM roles WHERE server_id = $1",
+    "DELETE FROM categories WHERE server_id = $1",
+    "DELETE FROM invites WHERE server_id = $1",
+    "DELETE FROM bans WHERE server_id = $1",
+    "DELETE FROM notifications WHERE server_id = $1",
+    "DELETE FROM server_event_deliveries WHERE event_id IN (SELECT id FROM server_events WHERE server_id = $1)",
+    "DELETE FROM server_event_rsvps WHERE event_id IN (SELECT id FROM server_events WHERE server_id = $1)",
+    "DELETE FROM server_events WHERE server_id = $1",
+    "DELETE FROM server_emojis WHERE server_id = $1",
+    "DELETE FROM server_stickers WHERE server_id = $1",
+    "DELETE FROM soundboard_sounds WHERE server_id = $1",
+    "DELETE FROM user_entrance_selection WHERE scope_server_id = $1",
+    "DELETE FROM channel_entrance_disabled WHERE server_id = $1",
+    "DELETE FROM server_entrance_mutes WHERE server_id = $1",
+    "DELETE FROM server_entrance_settings WHERE server_id = $1",
+    "DELETE FROM user_equipped WHERE scope_server_id = $1",
+    "DELETE FROM user_equipped WHERE item_id IN (SELECT id FROM cosmetic_items WHERE server_id = $1)",
+    "DELETE FROM user_cosmetics WHERE server_id = $1",
+    "DELETE FROM user_cosmetic_plain_servers WHERE server_id = $1",
+    "DELETE FROM cosmetic_items WHERE server_id = $1",
+];
+
+/// Why a cascade failed: the server row was already gone, or a statement
+/// failed (the text Go wraps).
+enum CascadeError {
+    NotFound,
+    Failed(String),
+}
+
+/// deleteServerCascadeWithDialect on PostgreSQL, inside the caller's
+/// transaction.
+async fn delete_cascade(db: &mut PgConnection, server: &str) -> Result<(), CascadeError> {
+    let failed = |what: &str, e: sqlx::Error| CascadeError::Failed(format!("{what}: {e}"));
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(7341982002)")
+        .execute(&mut *db)
+        .await
+        .map_err(|e| failed("failed to acquire server cascade barrier", e))?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(server)
+        .execute(&mut *db)
+        .await
+        .map_err(|e| failed("failed to acquire server cascade fence", e))?;
+    sqlx::query(
+        "UPDATE channels SET starter_message_id = NULL \
+         WHERE server_id = $1 AND starter_message_id IS NOT NULL",
+    )
+    .bind(server)
+    .execute(&mut *db)
+    .await
+    .map_err(|e| failed("clear thread starter links", e))?;
+    for stmt in CASCADE {
+        sqlx::query(*stmt)
+            .bind(server)
+            .execute(&mut *db)
+            .await
+            .map_err(|e| failed("server cascade delete failed", e))?;
+    }
+    let row = sqlx::query("DELETE FROM servers WHERE id=$1 RETURNING livekit_instance_id")
+        .bind(server)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(|e| failed("delete server", e))?;
+    let Some(row) = row else {
+        return Err(CascadeError::NotFound);
+    };
+    let instance: Option<String> = row.try_get(0).map_err(|e| failed("delete server", e))?;
+    let Some(instance) = instance else {
+        return Ok(());
+    };
+    sqlx::query("SELECT id FROM livekit_instances WHERE id=$1 FOR UPDATE")
+        .bind(&instance)
+        .execute(&mut *db)
+        .await
+        .map_err(|e| failed("lock media assignment", e))?;
+    sqlx::query(
+        "UPDATE livekit_instances SET server_count=CASE WHEN server_count>0 THEN server_count-1 ELSE 0 END \
+         WHERE id=$1 AND is_platform_managed=1",
+    )
+    .bind(&instance)
+    .execute(&mut *db)
+    .await
+    .map_err(|e| failed("release managed media assignment", e))?;
+    sqlx::query(
+        "DELETE FROM livekit_instances WHERE id=$1 AND is_platform_managed=0 \
+         AND NOT EXISTS(SELECT 1 FROM servers WHERE livekit_instance_id=$1)",
+    )
+    .bind(&instance)
+    .execute(&mut *db)
+    .await
+    .map_err(|e| failed("release private media assignment", e))?;
+    Ok(())
+}
+
+/// serverFileURLs.
+async fn server_file_urls(db: &mut PgConnection, server: &str) -> sqlx::Result<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT file_url FROM attachments WHERE message_id IN ( \
+           SELECT id FROM messages WHERE channel_id IN ( \
+             SELECT id FROM channels WHERE server_id = $1)) \
+         UNION ALL SELECT file_url FROM server_emojis WHERE server_id = $1 \
+         UNION ALL SELECT animated_url FROM server_emojis WHERE server_id = $1 AND animated_url IS NOT NULL \
+         UNION ALL SELECT file_url FROM server_stickers WHERE server_id = $1 \
+         UNION ALL SELECT animated_url FROM server_stickers WHERE server_id = $1 AND animated_url IS NOT NULL \
+         UNION ALL SELECT file_url FROM soundboard_sounds WHERE server_id = $1",
+    )
+    .bind(server)
+    .fetch_all(db)
+    .await?;
+    rows.iter().map(|r| r.try_get::<String, _>(0)).collect()
+}
+
+/// Why a voluntary leave failed inside its transaction.
+enum LeaveError {
+    NotFound,
+    Owner,
+    Db(sqlx::Error),
+    Wrapped(String),
+}
+
+/// sqliteServerRepo.LeaveMember: lock the membership, re-check ownership,
+/// then the membership, its event RSVPs and its role assignments.
+async fn leave_member(db: &mut PgConnection, server: &str, user: &str) -> Result<(), LeaveError> {
+    let mut tx = db.begin().await.map_err(LeaveError::Db)?;
+    let locked =
+        sqlx::query("UPDATE server_members SET user_id=user_id WHERE server_id=$1 AND user_id=$2")
+            .bind(server)
+            .bind(user)
+            .execute(&mut *tx)
+            .await
+            .map_err(LeaveError::Db)?;
+    if locked.rows_affected() == 0 {
+        return Err(LeaveError::NotFound);
+    }
+    let owner: String = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id=$1")
+        .bind(server)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(LeaveError::Db)?;
+    if owner == user {
+        return Err(LeaveError::Owner);
+    }
+    let done = sqlx::query("DELETE FROM server_members WHERE server_id = $1 AND user_id = $2")
+        .bind(server)
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| LeaveError::Wrapped(format!("failed to remove server member: {e}")))?;
+    if done.rows_affected() == 0 {
+        return Err(LeaveError::NotFound);
+    }
+    sqlx::query(
+        "DELETE FROM server_event_rsvps WHERE user_id=$1 AND event_id IN \
+         (SELECT id FROM server_events WHERE server_id=$2)",
+    )
+    .bind(user)
+    .bind(server)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        LeaveError::Wrapped(format!(
+            "failed to clean up event RSVPs on member removal: {e}"
+        ))
+    })?;
+    sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND server_id = $2")
+        .bind(user)
+        .bind(server)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            LeaveError::Wrapped(format!(
+                "failed to clean up user roles on member removal: {e}"
+            ))
+        })?;
+    tx.commit().await.map_err(LeaveError::Db)?;
+    Ok(())
+}
+
+impl Servers {
+    /// sqliteServerRepo.GetByID as the services use it: a missing row is
+    /// the bare pkg.ErrNotFound.
+    pub(super) async fn server_row(
+        db: &mut PgConnection,
+        server_id: &str,
+    ) -> ServersResult<repo::Server> {
+        repo::server_by_id(db, server_id)
+            .await
+            .map_err(|e| fail(format!("failed to get server: {e}")))?
+            .ok_or_else(|| GoError::bare(Sentinel::NotFound))
+    }
+
+    /// ServerService.ReorderServers.
+    pub async fn reorder_servers(
+        &self,
+        user: &str,
+        items: &[PositionUpdate],
+    ) -> ServersResult<String> {
+        validate_reorder(items)?;
+        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        let mut tx = conn
+            .begin()
+            .await
+            .map_err(|e| fail(format!("failed to update server positions: {e}")))?;
+        for item in items {
+            sqlx::query(
+                "UPDATE server_members SET position = $1 WHERE server_id = $2 AND user_id = $3",
+            )
+            .bind(item.position)
+            .bind(&item.id)
+            .bind(user)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                fail(format!(
+                    "failed to update position for server {}: {e}",
+                    item.id
+                ))
+            })?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| fail(format!("failed to commit position update: {e}")))?;
+        let list = repo::user_servers(&mut conn, user)
+            .await
+            .map_err(|e| fail(format!("failed to reload servers after reorder: {e}")))?;
+        Ok(json_array(list))
+    }
+
+    /// ServerService.LeaveServer.
+    pub async fn leave_server(&self, server: &str, user: &str) -> ServersResult<()> {
+        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        let row = Self::server_row(&mut conn, server).await?;
+        let owner_msg = "server owner cannot leave; transfer ownership first";
+        if row.owner_id == user {
+            return Err(GoError::new(Sentinel::Forbidden, owner_msg));
+        }
+        match leave_member(&mut conn, server, user).await {
+            Ok(()) => {}
+            Err(LeaveError::NotFound) => {
+                return Err(GoError::chain(
+                    Sentinel::NotFound,
+                    "failed to remove member: not found",
+                ));
+            }
+            Err(LeaveError::Owner) => {
+                return Err(GoError::chain(
+                    Sentinel::Forbidden,
+                    format!("failed to remove member: forbidden: {owner_msg}"),
+                ));
+            }
+            Err(LeaveError::Db(e)) => return Err(fail(format!("failed to remove member: {e}"))),
+            Err(LeaveError::Wrapped(t)) => {
+                return Err(fail(format!("failed to remove member: {t}")));
+            }
+        }
+        self.hub.membership_voice_cleanup(server, user);
+        self.hub.to_server(server, "member_leave", || {
+            Obj::new()
+                .str("server_id", server)
+                .str("user_id", user)
+                .finish()
+        });
+        self.hub.to_user(user, "server_delete", || {
+            Obj::new().str("id", server).finish()
+        });
+        self.hub.membership_removed(server, user);
+        self.audit.write(crate::audit::Entry {
+            server_id: server.to_string(),
+            actor_user_id: Some(user.to_string()),
+            target_user_id: Some(user.to_string()),
+            event_type: "member_leave",
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    /// ServerService.DeleteServer.
+    pub async fn delete_server(&self, server: &str, user: &str) -> ServersResult<()> {
+        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        let row = Self::server_row(&mut conn, server).await?;
+        if row.owner_id != user {
+            return Err(GoError::new(
+                Sentinel::Forbidden,
+                "only the server owner can delete the server",
+            ));
+        }
+        let file_urls = match server_file_urls(&mut conn, server).await {
+            Ok(urls) => urls,
+            Err(e) => {
+                eprintln!(
+                    "ERROR service.server failed to fetch file urls before server delete: {e}"
+                );
+                Vec::new()
+            }
+        };
+        let mut tx = conn.begin().await.map_err(|e| {
+            fail(format!(
+                "failed to delete server: failed to begin transaction: {e}"
+            ))
+        })?;
+        match delete_cascade(&mut tx, server).await {
+            Ok(()) => {}
+            Err(CascadeError::NotFound) => {
+                return Err(GoError::chain(
+                    Sentinel::NotFound,
+                    "failed to delete server: failed to delete server: not found",
+                ));
+            }
+            Err(CascadeError::Failed(t)) => {
+                return Err(fail(format!(
+                    "failed to delete server: failed to delete server: {t}"
+                )));
+            }
+        }
+        tx.commit().await.map_err(|e| {
+            fail(format!(
+                "failed to delete server: failed to commit transaction: {e}"
+            ))
+        })?;
+        self.hub.to_server(server, "server_delete", || {
+            Obj::new().str("id", server).finish()
+        });
+        self.hub.server_deleted(server);
+        crate::uploads::remove_files_by_url(&self.upload_dir, &file_urls);
+        Ok(())
+    }
+
+    /// ServerService.GetLiveKitSettings.
+    pub async fn livekit_settings(&self, server: &str) -> ServersResult<String> {
+        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        let row = Self::server_row(&mut conn, server).await?;
+        let Some(instance) = row.livekit_instance_id else {
+            return Err(GoError::new(
+                Sentinel::NotFound,
+                "this server has no LiveKit instance",
+            ));
+        };
+        let found = livekit_instance(&mut conn, &instance)
+            .await
+            .map_err(|e| fail(format!("failed to get livekit instance: {e}")))?;
+        let Some(inst) = found else {
+            return Err(GoError::chain(
+                Sentinel::NotFound,
+                "failed to get livekit instance: not found",
+            ));
+        };
+        Ok(Obj::new()
+            .str("url", &inst.url)
+            .bool("is_platform_managed", inst.is_platform_managed)
+            .finish())
+    }
+}
+
+/// The models.LiveKitInstance fields the server endpoints use.
+pub(super) struct LiveKitInstance {
+    pub url: String,
+    pub is_platform_managed: bool,
+}
+
+/// sqliteLiveKitRepo.GetByID: every column scanned as scanInstance does,
+/// so a value Go cannot scan is an error here too.
+pub(super) async fn livekit_instance(
+    db: &mut PgConnection,
+    id: &str,
+) -> sqlx::Result<Option<LiveKitInstance>> {
+    let row = sqlx::query(
+        "SELECT url, is_platform_managed, auto_switch_enabled \
+         FROM livekit_instances WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    // auto_switch_enabled is scanned into a bool as well.
+    go_bool(row.try_get(2)?)?;
+    Ok(Some(LiveKitInstance {
+        url: row.try_get(0)?,
+        is_platform_managed: go_bool(row.try_get(1)?)?,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, position: i64) -> PositionUpdate {
+        PositionUpdate {
+            id: id.to_string(),
+            position,
+            category_id: None,
+        }
+    }
+
+    #[test]
+    fn reorder_validation_matches_go() {
+        let msg = |items: &[PositionUpdate]| validate_reorder(items).unwrap_err().message();
+        assert_eq!(msg(&[]), "bad request: items cannot be empty");
+        assert_eq!(msg(&[item("", 0)]), "bad request: item id cannot be empty");
+        assert_eq!(
+            msg(&[item("a", -1)]),
+            "bad request: position cannot be negative"
+        );
+        assert_eq!(
+            msg(&[item("a", 0), item("a", 1)]),
+            "bad request: duplicate server id: a"
+        );
+        assert!(validate_reorder(&[item("a", 0), item("b", 0)]).is_ok());
+    }
+}

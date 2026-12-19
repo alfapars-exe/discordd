@@ -838,3 +838,64 @@ pub fn muted_channels(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         respond(&ctx.request_id, app.servers.muted_channels(&user).await)
     })
 }
+
+/// PATCH /api/servers/reorder.
+pub fn reorder_servers(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let Some(items) = positions::decode(&body) else {
+            return invalid_body();
+        };
+        respond(
+            &ctx.request_id,
+            app.servers.reorder_servers(&user, &items).await,
+        )
+    })
+}
+
+/// POST /api/servers/{serverId}/leave.
+pub fn leave_server(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let result = app
+            .servers
+            .leave_server(&ctx.server_id, &user)
+            .await
+            .map(|()| message("left server"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// DELETE /api/servers/{serverId}.
+pub fn delete_server(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let result = app
+            .servers
+            .delete_server(&ctx.server_id, &user)
+            .await
+            .map(|()| message("server deleted"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// GET /api/servers/{serverId}/livekit.
+pub fn livekit_settings(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        respond(
+            &ctx.request_id,
+            app.servers.livekit_settings(&ctx.server_id).await,
+        )
+    })
+}

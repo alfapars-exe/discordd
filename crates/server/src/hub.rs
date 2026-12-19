@@ -39,6 +39,13 @@ impl Hub {
     /// hub's subscriptions and grants, none of which exist yet.
     pub fn membership_removed(&self, _server: &str, _user: &str) {}
 
+    /// serverService.membershipVoiceCleanup on a voluntary leave: no voice
+    /// state yet.
+    pub fn membership_voice_cleanup(&self, _server: &str, _user: &str) {}
+
+    /// GameActivityService.ServerDeleted: no activity grants yet.
+    pub fn server_deleted(&self, _server: &str) {}
+
     /// Hub.BroadcastToUser(user, ws.Event{Op: op, Data: data()}).
     pub fn to_user(&self, _user: &str, _op: &'static str, _data: impl FnOnce() -> String) {}
 
