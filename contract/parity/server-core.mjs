@@ -3,7 +3,7 @@
 // settings read (none, platform-managed, private, non-admin), leaving
 // (owner refused, member, again) and deleting (non-owner refused, then the
 // owner with rows in the cascade's tables and both kinds of LiveKit
-// instance). Run once per server and diff.
+// instance), with the audit rows after. Run once per server and diff.
 // Usage: node contract/parity/server-core.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { open } from "./harness.mjs";
@@ -75,6 +75,8 @@ try {
   out.left = anon(q(`SELECT server_id, user_id FROM server_members ORDER BY 1,2`));
   out.remaining = q(`SELECT 'msg', id FROM messages UNION ALL SELECT 'att', id FROM attachments UNION ALL SELECT 'inv', code FROM invites
     UNION ALL SELECT 'role', id FROM roles UNION ALL SELECT 'ch', id FROM channels UNION ALL SELECT 'srv', id FROM servers ORDER BY 1,2`);
+  await new Promise((r) => setTimeout(r, 1500));
+  out.audit = anon(q(`SELECT server_id, event_type, actor_user_id = target_user_id, (SELECT username FROM users WHERE id = target_user_id), metadata FROM audit_logs ORDER BY 1,2,4`));
   out.tables = h.tables();
 } catch (e) {
   out.crash = String(e.stack);

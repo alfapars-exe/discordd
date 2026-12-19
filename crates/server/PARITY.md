@@ -500,4 +500,9 @@ A 501 is deliberate: an unported handler never answers with a guess.
    server create, join, reorder, leave, delete, update and the LiveKit
    settings are done). Row-lock contention (the NOWAIT retry in role update and role
    assignment) is ported but not exercised by a parity script.
+   Go's startup `seedPlatformLiveKit` (create the platform LiveKit
+   instance from `LIVEKIT_URL`/`KEY`/`SECRET`, or re-sync its URL and
+   encrypted credentials) is not ported: until it is, Rust on a fresh
+   database has no platform instance, so managed servers are created
+   without voice. It goes with voice, before any cutover.
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
