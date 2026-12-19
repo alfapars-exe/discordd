@@ -976,3 +976,23 @@ pub fn create_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         }
     })
 }
+
+/// POST /api/servers/join.
+pub fn join_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let (f, decoded) = gojson::decode(&body, &[("invite_code", Kind::Str)]);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        respond(
+            &ctx.request_id,
+            app.servers.join_server(&user, &f[0].string()).await,
+        )
+    })
+}

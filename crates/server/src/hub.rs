@@ -47,6 +47,10 @@ impl Hub {
     /// subscriptions or grants yet.
     pub fn membership_added(&self, _server: &str, _user: &str) {}
 
+    /// broadcastJoinedServerMember: the redacted member_join to the
+    /// server. Go reads the user and roles for it only when it broadcasts.
+    pub fn member_joined(&self, _server: &str, _user: &str) {}
+
     /// GameActivityService.ServerDeleted: no activity grants yet.
     pub fn server_deleted(&self, _server: &str) {}
 

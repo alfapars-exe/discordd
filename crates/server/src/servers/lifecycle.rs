@@ -987,6 +987,178 @@ impl Servers {
     }
 }
 
+/// joinServerTx: the server row lock and member count that fix the
+/// activity snapshot, the membership and the default role, in one
+/// transaction. Err(None) is the lock finding no server.
+async fn join_tx(
+    db: &mut PgConnection,
+    server: &str,
+    user: &str,
+    default_role: Option<&str>,
+    audience: &str,
+) -> Result<(), Option<String>> {
+    let mut tx = db.begin().await.map_err(|e| Some(e.to_string()))?;
+    let locked = sqlx::query("UPDATE servers SET id=id WHERE id=$1")
+        .bind(server)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Some(e.to_string()))?;
+    if locked.rows_affected() == 0 {
+        return Err(None);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM server_members WHERE server_id=$1")
+        .bind(server)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| Some(e.to_string()))?;
+    let allowed = match audience {
+        "all" => true,
+        "small" => count < 200,
+        _ => false,
+    };
+    sqlx::query(
+        "INSERT INTO server_members (server_id,user_id,position,game_activity_audience) \
+         VALUES ($1,$2,COALESCE((SELECT MAX(position) FROM server_members WHERE user_id=$2),-1)+1,$3) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(server)
+    .bind(user)
+    .bind(i32::from(allowed))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| Some(format!("failed to add member: {e}")))?;
+    if let Some(role) = default_role {
+        sqlx::query(
+            "INSERT INTO user_roles (user_id, role_id, server_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(user)
+        .bind(role)
+        .bind(server)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Some(format!("failed to assign default role: {e}")))?;
+    }
+    tx.commit().await.map_err(|e| Some(e.to_string()))?;
+    Ok(())
+}
+
+impl Servers {
+    /// ServerService.JoinServer.
+    pub async fn join_server(&self, user: &str, code: &str) -> ServersResult<String> {
+        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        let invalid = || GoError::new(Sentinel::BadRequest, "invalid invite code");
+        let invite = match super::invites::invite_by_code(&mut conn, code).await {
+            Ok(Some(i)) => i,
+            _ => return Err(invalid()),
+        };
+        let now = crate::gotime::now_nanos() / 1000;
+        if invite.expires_at.is_some_and(|e| now > i128::from(e)) {
+            return Err(bad_request("invite code has expired"));
+        }
+        if invite.max_uses > 0 && invite.uses >= invite.max_uses {
+            return Err(bad_request("invite code has reached max uses"));
+        }
+        let server = invite.server_id;
+        if repo::is_member(&mut conn, &server, user)
+            .await
+            .map_err(|e| fail(format!("failed to check membership: {e}")))?
+        {
+            return Err(bad_request("already a member of this server"));
+        }
+        let banned = sqlx::query(
+            "SELECT 1 FROM bans WHERE server_id = $1 AND user_id = $2 \
+             AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP) LIMIT 1",
+        )
+        .bind(&server)
+        .bind(user)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| fail(format!("failed to check ban status: {e}")))?;
+        if banned.is_some() {
+            return Err(GoError::new(
+                Sentinel::Forbidden,
+                "you are banned from this server",
+            ));
+        }
+        // A missing or unreadable default role is logged and the join goes on
+        // without a role, as in Go.
+        let default_role = match sqlx::query(
+            "SELECT id, server_id, name, color, position, permissions, is_default, is_owner, mentionable, \
+             (EXTRACT(EPOCH FROM created_at) * 1000000)::bigint \
+             FROM roles WHERE server_id = $1 AND is_default = 1 LIMIT 1",
+        )
+        .bind(&server)
+        .fetch_optional(&mut *conn)
+        .await
+        .map(|row| row.map(|r| repo::Role::from_row(&r)))
+        {
+            Ok(Some(Ok(role))) => Some(role.id),
+            other => {
+                let why = match other {
+                    Ok(None) => "not found".to_string(),
+                    Ok(Some(Err(e))) | Err(e) => e.to_string(),
+                    Ok(Some(Ok(_))) => unreachable!(),
+                };
+                eprintln!("ERROR service.server failed to get default role for server {server}: {why}");
+                None
+            }
+        };
+        let audience = new_server_audience(&mut conn, user).await;
+        match join_tx(&mut conn, &server, user, default_role.as_deref(), audience).await {
+            Ok(()) => {}
+            Err(None) => {
+                return Err(GoError::chain(
+                    Sentinel::NotFound,
+                    "failed to lock server for game activity audience snapshot: not found",
+                ));
+            }
+            Err(Some(t)) => return Err(fail(t)),
+        }
+        self.hub.membership_added(&server, user);
+        if let Err(e) = sqlx::query("UPDATE invites SET uses = uses + 1 WHERE code = $1")
+            .bind(code)
+            .execute(&mut *conn)
+            .await
+        {
+            eprintln!("ERROR service.server failed to mark invite used: {e}");
+        }
+        let row = match repo::server_by_id(&mut conn, &server).await {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return Err(GoError::chain(
+                    Sentinel::NotFound,
+                    "failed to get server: not found",
+                ));
+            }
+            Err(e) => return Err(fail(format!("failed to get server: {e}"))),
+        };
+        let snapshot: Option<Option<i32>> = sqlx::query_scalar(
+            "SELECT game_activity_audience FROM server_members WHERE server_id=$1 AND user_id=$2",
+        )
+        .bind(&server)
+        .bind(user)
+        .fetch_optional(&mut *conn)
+        .await
+        .unwrap_or(None);
+        let audience_snapshot = snapshot.flatten() == Some(1);
+        self.hub.to_user(user, "preferences_changed", || {
+            Obj::new().str("user_id", user).finish()
+        });
+        self.hub.to_user(user, "server_create", || {
+            server_list_item(&row, audience_snapshot)
+        });
+        self.hub.member_joined(&server, user);
+        self.audit.write(crate::audit::Entry {
+            server_id: server.clone(),
+            actor_user_id: Some(user.to_string()),
+            target_user_id: Some(user.to_string()),
+            event_type: "member_join",
+            ..Default::default()
+        });
+        Ok(row.to_json())
+    }
+}
+
 /// models.ServerListItem as json.Marshal writes it.
 pub(super) fn server_list_item(server: &repo::Server, audience: bool) -> String {
     let mut o = Obj::new()

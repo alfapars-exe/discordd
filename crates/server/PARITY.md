@@ -87,7 +87,10 @@ enough to move the rate-limit windows the auth suite measures.
     instance (Go's least-loaded query kept whole, see below), the owner's
     new-server activity audience read from preferences
     (`users::prefs::game_activity_audience`) and every default row in one
-    transaction;
+    transaction; and joining by invite: the invite checks, membership and
+    ban refusals, the default role and activity snapshot in one transaction
+    under the server row lock, and the invite's use counted only after the
+    join lands;
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -280,6 +283,13 @@ enough to move the rate-limit windows the auth suite measures.
   lowers); Rust runs the same SQL, so the choice and its tie order match.
   The response carries `afk_timeout_minutes: 0` though the row holds the
   default 60, as in Go.
+- **Joining by invite, end to end** (2026-12-19,
+  `contract/parity/server-join.mjs`, identical): unknown, empty, untrimmed
+  (not trimmed, as in Go), expired and used-up codes, a limited invite
+  running out, already a member, an active and a lapsed ban, a server
+  without a default role (joined without a role), malformed bodies, the
+  `all`, `small` and unknown activity audiences, and the members, role
+  assignments, invite counts and `member_join` audit rows after.
 - **Invites, end to end** (2026-12-19, `contract/parity/invites.mjs`, 34
   recorded results): create with defaults, limits, an expiry and a wrapped
   `time.Duration` (minutes past ~292 years wrap as Go's int64 does), a
@@ -361,8 +371,8 @@ enough to move the rate-limit windows the auth suite measures.
   `roles.mjs` (role writes), `members.mjs` (member reads, nicknames),
   `moderation.mjs` (kick, bans, timeouts), `member-roles.mjs` (role
   assignment), `overrides.mjs` (channel overrides), `invites.mjs`,
-  `mutes.mjs`, `server-core.mjs`, `server-update.mjs` and
-  `server-create.mjs`; the last seventeen use the shared `harness.mjs`. Run each against both servers and diff.
+  `mutes.mjs`, `server-core.mjs`, `server-update.mjs`,
+  `server-create.mjs` and `server-join.mjs`; the last eighteen use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -450,7 +460,8 @@ These differences are not visible in the contract:
   `channel_delete`, `channel_reorder`, `role_create`, `role_update`,
   `role_delete`, `roles_reorder`, `member_update`, `member_leave`,
   `server_delete` (to a removed or leaving member and to a deleted
-  server's members), `server_update`, `server_create` (to the owner), `member_timeout`,
+  server's members), `server_update`, `server_create` (to the owner or
+  joiner), `member_join`, `member_timeout`,
   `member_timeout_remove`, `channel_permission_update`,
   `channel_permission_delete` and `audit_event`, the hub's cached user
   info after a profile change, and the game-activity reconcile after a
@@ -484,9 +495,9 @@ A 501 is deliberate: an unported handler never answers with a guess.
    banners and wallpapers with uploads;
    cosmetics, entrance sounds, notifications, reminders, saved messages,
    spam, media labels, exports, devices and badges go with their domains.
-3. The rest of servers, roles and channels: join and events (category, channel and role writes, members, nicknames, kicks,
+3. The rest of servers, roles and channels: server events (category, channel and role writes, members, nicknames, kicks,
    bans, timeouts, role assignment, channel overrides, invites, mutes,
-   server create, reorder, leave, delete, update and the LiveKit settings
-   are done; joining by invite comes with join). Row-lock contention (the NOWAIT retry in role update and role
+   server create, join, reorder, leave, delete, update and the LiveKit
+   settings are done). Row-lock contention (the NOWAIT retry in role update and role
    assignment) is ported but not exercised by a parity script.
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
