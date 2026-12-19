@@ -288,7 +288,7 @@ enough to move the rate-limit windows the auth suite measures.
   The response carries `afk_timeout_minutes: 0` though the row holds the
   default 60, as in Go.
 - **Server events, end to end** (2026-12-19,
-  `contract/parity/server-events.mjs`, identical over 112 recorded
+  `contract/parity/server-events.mjs`, identical over 115 recorded
   results and the stored rows): create with every field limit, the
   one-year window, Go's lenient RFC 3339 forms (a one-digit hour, a comma
   before the fraction, a `+24:00` offset), an end that PostgreSQL rounds
@@ -306,6 +306,18 @@ enough to move the rate-limit windows the auth suite measures.
   `updated_at`, not the stored microsecond values, as in Go. The upcoming
   event notifications (`services/server_event_worker.go`) are not ported;
   they go with notifications.
+- **Path ids that unescape to invalid UTF-8, end to end** (2026-12-19,
+  `contract/parity/path-ids.mjs`, identical over 246 requests): every
+  ported route with a path wildcard, called with each wildcard set to
+  `%FF`, `ab%C3` and `%E2%82%20`, and, inside a server, with a real
+  server and the other wildcards invalid. Go hands its handlers the raw
+  bytes; a Rust String cannot hold them, so the router turns each byte of
+  an invalid sequence into a NUL (`mux::path_unescape`). That keeps the
+  byte length, rune count, trimming and inequality Go's handlers see, and
+  PostgreSQL refuses a NUL in text as it refuses invalid UTF-8, so the
+  gates and handlers that reach a query fail with 500 as in Go. The
+  script reads the route table and the handler registry, so each newly
+  ported route is covered without editing it.
 - **Joining by invite, end to end** (2026-12-19,
   `contract/parity/server-join.mjs`, identical): unknown, empty, untrimmed
   (not trimmed, as in Go), expired and used-up codes, a limited invite
@@ -395,7 +407,7 @@ enough to move the rate-limit windows the auth suite measures.
   `moderation.mjs` (kick, bans, timeouts), `member-roles.mjs` (role
   assignment), `overrides.mjs` (channel overrides), `invites.mjs`,
   `mutes.mjs`, `server-core.mjs`, `server-update.mjs`,
-  `server-create.mjs`, `server-join.mjs` and `server-events.mjs`; the last nineteen use the shared `harness.mjs`. Run each against both servers and diff.
+  `server-create.mjs`, `server-join.mjs`, `server-events.mjs` and `path-ids.mjs`; the last twenty use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -437,7 +449,6 @@ Surface suite: **628 / 638** exchanges match. Auth suite: **43 / 43**.
 | Authenticated routes whose handler is not ported | handler | 501 after the auth, membership and permission gates | each domain's port |
 | Routes behind the platform-admin gate | handler | 501 after the auth gate | the admin domain |
 | Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
-| A path id that unescapes to invalid UTF-8 (`/api/servers/s1/events/%FF`) | the raw bytes reach PostgreSQL, which refuses them: 500 (seen on events get, cancel and RSVP) | the router keeps the segment escaped (`%FF`), so the lookup finds nothing: 404 | path values carrying raw bytes, with each ported handler's own id checks re-verified; it affects every route with a path id, the server gate included |
 
 These differences are not visible in the contract:
 

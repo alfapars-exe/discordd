@@ -144,9 +144,10 @@ try {
   out.gOtherServer = await get("ev2");
   out.gLong = await get("a".repeat(129));
   out.gBlank = await get("%20");
-  // An escaped id is unescaped before the lookup. (An id that unescapes to
-  // invalid UTF-8 differs: Go 500, Rust 404; see PARITY.md.)
+  // An escaped id is unescaped before the lookup; one that unescapes to
+  // invalid UTF-8 reaches PostgreSQL, which refuses it.
   out.gEscaped = await get("%61b");
+  out.gBadUtf8 = await get("%FF");
 
   // ---- update
   const patch = async (eid, body, u = "owner") => sum(await call("PATCH", `${ev}/${eid}`, typeof body === "string" ? body : JSON.stringify(body), as(u)));
@@ -195,6 +196,8 @@ try {
   out.rPastNo = await rsvp("past1", { interested: false });
   out.rMissing = await rsvp("nope", { interested: true });
   out.rOtherServer = await rsvp("ev2", { interested: true });
+  out.rBadUtf8 = await rsvp("%FF", { interested: true });
+  out.kBadUtf8 = await cancel("%FF", { expected_version: 1 });
   out.rOutsider = await rsvp(byName.Mgr, { interested: true }, "bob");
 
   out.events = anon(q(`SELECT name, length(description), 't' || (extract(epoch from starts_at)*1000000)::bigint, coalesce('t' || (extract(epoch from ends_at)*1000000)::bigint,'NULL'),

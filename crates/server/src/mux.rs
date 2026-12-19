@@ -139,7 +139,15 @@ fn first_segment(path: &str) -> (String, &str) {
     (path_unescape(&p[..i]), &p[i..])
 }
 
-/// url.PathUnescape, returning the input unchanged when it is not valid.
+/// url.PathUnescape, returning the input unchanged when an escape is
+/// malformed.
+///
+/// Go's result is raw bytes and may not be UTF-8; a Rust String cannot hold
+/// that, so each byte of an invalid sequence becomes a NUL. That keeps what
+/// Go's handlers observe: the byte length and rune count, TrimSpace (neither
+/// is a space), and inequality with every real id; and PostgreSQL refuses a
+/// NUL in text exactly as it refuses invalid UTF-8 (SQLSTATE 22021), so a
+/// handler that reaches the database fails as Go's does.
 pub fn path_unescape(s: &str) -> String {
     if !s.contains('%') {
         return s.to_string();
@@ -165,7 +173,17 @@ pub fn path_unescape(s: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    bytes_with_nul(&out)
+}
+
+/// `bytes` as a String, each byte of an invalid UTF-8 sequence a NUL.
+fn bytes_with_nul(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(std::iter::repeat_n('\0', chunk.invalid().len()));
+    }
+    out
 }
 
 /// Go path.Clean.
@@ -332,6 +350,20 @@ impl Mux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unescape_keeps_go_bytes() {
+        assert_eq!(path_unescape("a%20b"), "a b");
+        // A malformed escape leaves the segment as it is.
+        assert_eq!(path_unescape("a%zzb"), "a%zzb");
+        // Each byte of an invalid sequence is one NUL: Go's length and rune
+        // count stay the same, and PostgreSQL refuses it as it refuses the
+        // raw bytes.
+        assert_eq!(path_unescape("%FF"), "\0");
+        assert_eq!(path_unescape("ab%C3"), "ab\0");
+        assert_eq!(path_unescape("%E2%82%20"), "\0\0 ");
+        assert_eq!(path_unescape("%C3%A9"), "\u{e9}");
+    }
 
     fn mux() -> Mux {
         Mux::new(&[
