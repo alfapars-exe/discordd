@@ -26,6 +26,18 @@ const seed = (sql) => q(`SET session_replication_role = replica;\n${sql}`);
 // A dead port: never the developer's LiveKit on 7880.
 const LK = { LIVEKIT_URL: "ws://127.0.0.1:1", LIVEKIT_API_KEY: "key-one", LIVEKIT_API_SECRET: "secret-one" };
 
+// The startup warnings and errors of the server's latest run, as
+// level|message|table: a statement that fails leaves the rows as they
+// were, which the row comparison alone cannot tell from "nothing to do".
+let logMark = 0;
+const mark = () => { logMark = h.log().length; };
+const problems = () => h.log().slice(logMark).split(/\r?\n/).map((l) => {
+  let m = l.match(/level=(WARN|ERROR) msg="([^"]*)" component=startup(?:.*? table=(\S+))?/);
+  if (m) return `${m[1]}|${m[2]}|${m[3] ?? ""}`;
+  m = l.match(/^(WARN|ERROR) startup (.*?)(?= (?:table|id|err|username|user_id)=|$)(?:.*? table=(\S+))?/);
+  return m ? `${m[1]}|${m[2]}|${m[3] ?? ""}` : null;
+}).filter(Boolean).sort();
+
 const out = {};
 try {
   await h.register(["owner", "admin1", "botadm", "idleu", "dndu"]);
@@ -88,8 +100,9 @@ try {
   const linked = () => q(`SELECT (s.livekit_instance_id = l.id)::text FROM servers s, livekit_instances l WHERE s.id = '${realId}' AND l.is_platform_managed = 1`);
 
   // Run 1: LiveKit configured, a bot carries the admin name.
+  mark();
   await h.restart({ ...LK, PLATFORM_ADMIN_USERNAME: "botadm" });
-  out.run1 = { tables: h.tables(), files: files(), lk: lk(), linked: linked(), admins: admins(),
+  out.run1 = { problems: problems(), tables: h.tables(), files: files(), lk: lk(), linked: linked(), admins: admins(),
     status: q(`SELECT username || '=' || status || '=' || (last_seen_at IS NOT NULL) FROM users ORDER BY username`),
     emptyIds: q(`SELECT 'lk=' || count(*) FROM livekit_instances WHERE id = '' UNION ALL SELECT 'srv=' || count(*) FROM servers WHERE id = ''`),
     notifications: q(`SELECT id FROM notifications ORDER BY id`),
@@ -97,14 +110,16 @@ try {
   const c1 = creds();
 
   // Run 2: same LiveKit settings (credentials stay); a real user named.
+  mark();
   await h.restart({ ...LK, PLATFORM_ADMIN_USERNAME: "admin1" });
   const c2 = creds();
-  out.run2 = { lk: lk(), admins: admins(), credsKept: c1 === c2 };
+  out.run2 = { problems: problems(), lk: lk(), admins: admins(), credsKept: c1 === c2 };
 
   // Run 3: key and URL rotated; an admin exists, so no one else is promoted.
+  mark();
   await h.restart({ ...LK, LIVEKIT_URL: "ws://127.0.0.1:2", LIVEKIT_API_KEY: "key-two", PLATFORM_ADMIN_USERNAME: "owner" });
   const c3 = creds();
-  out.run3 = { lk: lk(), admins: admins(),
+  out.run3 = { problems: problems(), lk: lk(), admins: admins(),
     keyChanged: c1.split(" ")[0] !== c3.split(" ")[0], secretKept: c1.split(" ")[1] === c3.split(" ")[1] };
   out.tables = h.tables();
 } catch (e) {
