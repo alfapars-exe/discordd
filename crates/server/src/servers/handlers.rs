@@ -729,3 +729,112 @@ pub fn invite_preview(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         }
     })
 }
+
+/// The `{"duration": ...}` body of both mute endpoints; None answers
+/// "invalid request body".
+async fn mute_duration(ctx: &mut Ctx) -> Option<String> {
+    let limit = body_limit(ctx);
+    let body = read_body(ctx, limit).await;
+    let (f, decoded) = gojson::decode(&body, &[("duration", Kind::Str)]);
+    decoded.ok().map(|_| f[0].string())
+}
+
+/// POST /api/servers/{serverId}/mute.
+pub fn mute_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let Some(duration) = mute_duration(&mut ctx).await else {
+            return invalid_body();
+        };
+        let result = app
+            .servers
+            .mute_server(&user, &ctx.server_id, &duration)
+            .await
+            .map(|()| message("server muted"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// DELETE /api/servers/{serverId}/mute.
+pub fn unmute_server(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let result = app
+            .servers
+            .unmute_server(&user, &ctx.server_id)
+            .await
+            .map(|()| message("server unmuted"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// GET /api/servers/mutes.
+pub fn muted_servers(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        respond(&ctx.request_id, app.servers.muted_servers(&user).await)
+    })
+}
+
+/// POST /api/servers/{serverId}/channels/{id}/mute.
+pub fn mute_channel(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let channel = ctx.path_value("id");
+        if channel.is_empty() {
+            return error_message(StatusCode::BAD_REQUEST, "channel id required");
+        }
+        let Some(duration) = mute_duration(&mut ctx).await else {
+            return invalid_body();
+        };
+        let result = app
+            .servers
+            .mute_channel(&user, &channel, &ctx.server_id, &duration)
+            .await
+            .map(|()| message("channel muted"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// DELETE /api/servers/{serverId}/channels/{id}/mute.
+pub fn unmute_channel(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let channel = ctx.path_value("id");
+        if channel.is_empty() {
+            return error_message(StatusCode::BAD_REQUEST, "channel id required");
+        }
+        let result = app
+            .servers
+            .unmute_channel(&user, &channel)
+            .await
+            .map(|()| message("channel unmuted"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// GET /api/channels/mutes.
+pub fn muted_channels(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        respond(&ctx.request_id, app.servers.muted_channels(&user).await)
+    })
+}

@@ -77,7 +77,8 @@ enough to move the rate-limit windows the auth suite measures.
     found held; channel permission overrides (`src/servers/overrides.rs`)
     with the hierarchy and channel-scoped escalation checks, a thread
     resolved through its parent; invites (`src/servers/invites.rs`): list,
-    create, delete and the public preview with its cache header;
+    create, delete and the public preview with its cache header; server
+    and channel mutes (`src/servers/mutes.rs`);
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -236,6 +237,12 @@ enough to move the rate-limit windows the auth suite measures.
   servers' and missing categories, rows with a NULL server or time), reorder
   (empty, foreign, unknown and repeated items, out-of-range positions) and
   delete (the category's channels lose it), behind both gates.
+- **Mutes, end to end** (2026-12-19, `contract/parity/mutes.mjs`, identical
+  on two runs): each duration and re-muting, unknown and missing durations
+  (a plain error in Go, so 500), malformed bodies, a channel of another
+  server stored as Go stores it and a missing one failing on its foreign
+  key, unmuting with and without a row, and both lists with expired mutes
+  hidden.
 - **Invites, end to end** (2026-12-19, `contract/parity/invites.mjs`, 34
   recorded results): create with defaults, limits, an expiry and a wrapped
   `time.Duration` (minutes past ~292 years wrap as Go's int64 does), a
@@ -316,8 +323,8 @@ enough to move the rate-limit windows the auth suite measures.
   writes), `channels.mjs` (channel writes, audit rows, upload cleanup) and
   `roles.mjs` (role writes), `members.mjs` (member reads, nicknames),
   `moderation.mjs` (kick, bans, timeouts), `member-roles.mjs` (role
-  assignment), `overrides.mjs` (channel overrides) and `invites.mjs`; the
-  last thirteen use the shared `harness.mjs`. Run each against both servers and diff.
+  assignment), `overrides.mjs` (channel overrides), `invites.mjs` and
+  `mutes.mjs`; the last fourteen use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -439,8 +446,8 @@ A 501 is deliberate: an unported handler never answers with a guess.
    cosmetics, entrance sounds, notifications, reminders, saved messages,
    spam, media labels, exports, devices and badges go with their domains.
 3. The rest of servers, roles and channels: create, join, update, delete,
-   leave, reorder, mutes and events (category, channel and role writes,
-   members, nicknames, kicks, bans, timeouts, role assignment, channel
-   overrides and invites are done; joining by invite comes with join). Row-lock contention (the NOWAIT retry in role update and role
+   leave, reorder and events (category, channel and role writes, members,
+   nicknames, kicks, bans, timeouts, role assignment, channel overrides,
+   invites and mutes are done; joining by invite comes with join). Row-lock contention (the NOWAIT retry in role update and role
    assignment) is ported but not exercised by a parity script.
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

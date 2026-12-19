@@ -24,6 +24,21 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Member.List", crate::servers::handlers::list_members);
     map.insert("Member.Get", crate::servers::handlers::get_member);
     map.insert("Member.SetNickname", crate::servers::handlers::set_nickname);
+    map.insert("ServerMute.Mute", crate::servers::handlers::mute_server);
+    map.insert("ServerMute.Unmute", crate::servers::handlers::unmute_server);
+    map.insert(
+        "ServerMute.ListMuted",
+        crate::servers::handlers::muted_servers,
+    );
+    map.insert("ChannelMute.Mute", crate::servers::handlers::mute_channel);
+    map.insert(
+        "ChannelMute.Unmute",
+        crate::servers::handlers::unmute_channel,
+    );
+    map.insert(
+        "ChannelMute.ListMuted",
+        crate::servers::handlers::muted_channels,
+    );
     map.insert("Invite.List", crate::servers::handlers::list_invites);
     map.insert("Invite.Create", crate::servers::handlers::create_invite);
     map.insert("Invite.Delete", crate::servers::handlers::delete_invite);

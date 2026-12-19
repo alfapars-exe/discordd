@@ -29,7 +29,7 @@ pub fn now_unix() -> (i64, u32) {
 }
 
 /// The "2006-01-02 15:04:05" form the ban and timeout repositories bind.
-fn sql_seconds(secs: i64) -> String {
+pub(super) fn sql_seconds(secs: i64) -> String {
     rfc3339_nano(secs * 1_000_000)
         .trim_end_matches('Z')
         .replacen('T', " ", 1)
