@@ -76,7 +76,8 @@ enough to move the rate-limit windows the auth suite measures.
     ACL fence, replaying whichever row lock (user, role or assignment) was
     found held; channel permission overrides (`src/servers/overrides.rs`)
     with the hierarchy and channel-scoped escalation checks, a thread
-    resolved through its parent;
+    resolved through its parent; invites (`src/servers/invites.rs`): list,
+    create, delete and the public preview with its cache header;
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -235,6 +236,16 @@ enough to move the rate-limit windows the auth suite measures.
   servers' and missing categories, rows with a NULL server or time), reorder
   (empty, foreign, unknown and repeated items, out-of-range positions) and
   delete (the category's channels lose it), behind both gates.
+- **Invites, end to end** (2026-12-19, `contract/parity/invites.mjs`, 34
+  recorded results): create with defaults, limits, an expiry and a wrapped
+  `time.Duration` (minutes past ~292 years wrap as Go's int64 does), a
+  channel trimmed and scoped in the INSERT (threads, foreign and missing
+  channels refused), negative values and malformed bodies; the list newest
+  first with creator names, a NULL creator or limit failing it as Go's scan
+  does, `[]` when empty; the preview of expired, used-up and unreadable
+  invites and of a missing server; and delete. Delete takes the code alone,
+  as in Go: a member who may manage invites anywhere can delete another
+  server's invite. Kept for parity; worth fixing on both sides.
 - **Channel permission overrides, end to end** (2026-12-19,
   `contract/parity/overrides.mjs`, 41 recorded results): the list (`[]`
   when empty, foreign and missing channels), upserts, allow=0 and deny=0 as
@@ -305,7 +316,8 @@ enough to move the rate-limit windows the auth suite measures.
   writes), `channels.mjs` (channel writes, audit rows, upload cleanup) and
   `roles.mjs` (role writes), `members.mjs` (member reads, nicknames),
   `moderation.mjs` (kick, bans, timeouts), `member-roles.mjs` (role
-  assignment) and `overrides.mjs` (channel overrides); the last twelve use the shared `harness.mjs`. Run each against both servers and diff.
+  assignment), `overrides.mjs` (channel overrides) and `invites.mjs`; the
+  last thirteen use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -334,7 +346,7 @@ enough to move the rate-limit windows the auth suite measures.
   `POSTGRES_MAX_IDLE_CONNS` is validated like Go but not applied, because sqlx
   has no idle-count cap.
 
-Surface suite: **626 / 638** exchanges match. Auth suite: **43 / 43**.
+Surface suite: **628 / 638** exchanges match. Auth suite: **43 / 43**.
 
 ## Known differences (not yet ported)
 
@@ -343,7 +355,7 @@ Surface suite: **626 / 638** exchanges match. Auth suite: **43 / 43**.
 | `/api/health` `checks.account_asset_cleanup` | job status object | absent | the account asset cleanup job |
 | `forgot-password` with e-mail configured (`RESEND_API_KEY`, `RESEND_FROM`, `APP_URL`) | reset e-mail sent | 501 | the e-mail domain (Resend sender); without e-mail both answer 400 |
 | E-mail verification request with e-mail configured, past every refusal | token row stored, link sent | 501, nothing stored | the e-mail domain; without e-mail both answer 503, and every refusal before the send matches (`verification-provider.mjs`) |
-| Public handlers: email unsubscribe, uploads, LiveKit webhook, stats, invite preview, `/ws`, bot gateway | real responses | 501 | each domain's port |
+| Public handlers: email unsubscribe, uploads, LiveKit webhook, stats, `/ws`, bot gateway | real responses | 501 | each domain's port |
 | Authenticated routes whose handler is not ported | handler | 501 after the auth, membership and permission gates | each domain's port |
 | Routes behind the platform-admin gate | handler | 501 after the auth gate | the admin domain |
 | Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
@@ -427,8 +439,8 @@ A 501 is deliberate: an unported handler never answers with a guess.
    cosmetics, entrance sounds, notifications, reminders, saved messages,
    spam, media labels, exports, devices and badges go with their domains.
 3. The rest of servers, roles and channels: create, join, update, delete,
-   leave, reorder, invites, mutes and events (category, channel and role
-   writes, members, nicknames, kicks, bans, timeouts, role assignment and
-   channel overrides are done). Row-lock contention (the NOWAIT retry in role update and role
+   leave, reorder, mutes and events (category, channel and role writes,
+   members, nicknames, kicks, bans, timeouts, role assignment, channel
+   overrides and invites are done; joining by invite comes with join). Row-lock contention (the NOWAIT retry in role update and role
    assignment) is ported but not exercised by a parity script.
 4. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

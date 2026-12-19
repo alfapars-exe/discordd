@@ -657,3 +657,75 @@ pub fn delete_override(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         respond(&ctx.request_id, result)
     })
 }
+
+/// GET /api/servers/{serverId}/invites.
+pub fn list_invites(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move { respond(&ctx.request_id, app.servers.invites(&ctx.server_id).await) })
+}
+
+/// POST /api/servers/{serverId}/invites: 201 with the invite.
+pub fn create_invite(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let actor = match member_actor(&ctx, "user not found in context") {
+            Ok(a) => a,
+            Err(res) => return res,
+        };
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let spec = [
+            ("max_uses", Kind::Int),
+            ("expires_in", Kind::Int),
+            ("channel_id", Kind::Str),
+        ];
+        let (f, decoded) = gojson::decode(&body, &spec);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        let req = super::invites::CreateInvite {
+            max_uses: f[0].int().unwrap_or(0),
+            expires_in: f[1].int().unwrap_or(0),
+            channel_id: f[2].string().trim_matches(char::is_whitespace).to_string(),
+        };
+        match app.servers.create_invite(&ctx.server_id, &actor, req).await {
+            Ok(json) => goresp::success(StatusCode::CREATED, &json),
+            Err(e) => goresp::error(&e, &ctx.request_id),
+        }
+    })
+}
+
+/// DELETE /api/servers/{serverId}/invites/{code}.
+pub fn delete_invite(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let code = ctx.path_value("code");
+        if code.is_empty() {
+            return error_message(StatusCode::BAD_REQUEST, "invite code is required");
+        }
+        let result = app
+            .servers
+            .delete_invite(&code)
+            .await
+            .map(|()| message("invite deleted"));
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// GET /api/invites/{code}/preview: public, cached for a minute.
+pub fn invite_preview(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let code = ctx.path_value("code");
+        if code.is_empty() {
+            return error_message(StatusCode::BAD_REQUEST, "invite code is required");
+        }
+        match app.servers.invite_preview(&code).await {
+            Ok(json) => {
+                let mut res = goresp::success(StatusCode::OK, &json);
+                res.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("public, max-age=60"),
+                );
+                res
+            }
+            Err(e) => goresp::error(&e, &ctx.request_id),
+        }
+    })
+}

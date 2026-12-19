@@ -11,6 +11,7 @@
 mod categories;
 pub mod channels;
 pub mod handlers;
+pub mod invites;
 pub mod member_roles;
 pub mod members;
 pub mod moderation;
