@@ -943,3 +943,36 @@ pub fn update_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         )
     })
 }
+
+/// POST /api/servers.
+pub fn create_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let Some(user) = ctx.user.clone() else {
+            return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
+        };
+        let limit = body_limit(&ctx);
+        let body = read_body(&mut ctx, limit).await;
+        let spec = [
+            ("name", Kind::Str),
+            ("host_type", Kind::Str),
+            ("livekit_url", Kind::Str),
+            ("livekit_key", Kind::Str),
+            ("livekit_secret", Kind::Str),
+        ];
+        let (f, decoded) = gojson::decode(&body, &spec);
+        if decoded.is_err() {
+            return invalid_body();
+        }
+        let req = super::lifecycle::CreateServer {
+            name: f[0].string(),
+            host_type: f[1].string(),
+            livekit_url: f[2].string(),
+            livekit_key: f[3].string(),
+            livekit_secret: f[4].string(),
+        };
+        match app.servers.create_server(&user, req).await {
+            Ok(json) => goresp::success(StatusCode::CREATED, &json),
+            Err(e) => goresp::error(&e, &ctx.request_id),
+        }
+    })
+}

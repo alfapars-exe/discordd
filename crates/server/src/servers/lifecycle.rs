@@ -577,6 +577,428 @@ impl Servers {
     }
 }
 
+/// models.CreateServerRequest.
+#[derive(Debug, Default)]
+pub struct CreateServer {
+    pub name: String,
+    pub host_type: String,
+    pub livekit_url: String,
+    pub livekit_key: String,
+    pub livekit_secret: String,
+}
+
+/// strings.TrimSpace.
+fn trim(s: &str) -> String {
+    s.trim_matches(char::is_whitespace).to_string()
+}
+
+impl CreateServer {
+    /// CreateServerRequest.Validate, trimming as it does.
+    fn validate(&mut self) -> Result<(), GoError> {
+        self.name = trim(&self.name);
+        let len = self.name.chars().count();
+        if !(1..=100).contains(&len) {
+            return Err(bad_request(
+                "server name must be between 1 and 100 characters",
+            ));
+        }
+        if crate::auth::validate::contains_steering_chars(&self.name) {
+            return Err(bad_request(
+                "server name contains disallowed control or formatting characters",
+            ));
+        }
+        if self.host_type != "mqvi_hosted" && self.host_type != "self_hosted" {
+            return Err(bad_request(
+                "host_type must be 'mqvi_hosted' or 'self_hosted'",
+            ));
+        }
+        if self.host_type == "self_hosted" {
+            self.livekit_url = trim(&self.livekit_url);
+            self.livekit_key = trim(&self.livekit_key);
+            self.livekit_secret = trim(&self.livekit_secret);
+            if self.livekit_url.is_empty() {
+                return Err(bad_request(
+                    "livekit_url is required for self-hosted servers",
+                ));
+            }
+            if self.livekit_key.is_empty() {
+                return Err(bad_request(
+                    "livekit_key is required for self-hosted servers",
+                ));
+            }
+            if self.livekit_secret.is_empty() {
+                return Err(bad_request(
+                    "livekit_secret is required for self-hosted servers",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// generateID: eight random bytes in hex.
+fn generate_id() -> String {
+    crate::auth::repo::random_hex(8)
+}
+
+/// Go's zero time.Time in Unix microseconds, which a failed created_at
+/// read-back leaves in place.
+const ZERO_MICROS: i64 = -62_135_596_800_000_000;
+
+/// The everyone role's permissions: view, read, send, connect, speak,
+/// soundboard and entrance sound.
+const DEFAULT_PERMISSIONS: i64 =
+    (1 << 12) | (1 << 11) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 16) | (1 << 21);
+
+/// gameActivityMembershipAudience: the user's new-server audience, "none"
+/// when the preferences cannot be read.
+pub(super) async fn new_server_audience(db: &mut PgConnection, user: &str) -> &'static str {
+    let row: sqlx::Result<Option<Option<String>>> =
+        sqlx::query_scalar("SELECT data FROM user_preferences WHERE user_id = $1")
+            .bind(user)
+            .fetch_optional(db)
+            .await;
+    let data = match row {
+        Ok(None) => "{}".to_string(),
+        Ok(Some(Some(d))) => d,
+        _ => return "none",
+    };
+    crate::users::prefs::filter(data.as_bytes())
+        .and_then(|f| crate::users::prefs::game_activity_audience(f.as_bytes()))
+        .unwrap_or("none")
+}
+
+/// sqliteLiveKitRepo.GetLeastLoadedPlatformInstance: None for no row or a
+/// row Go cannot scan. Its query is kept whole: `ORDER BY server_count`
+/// sorts by the column alias, the live count of servers on the instance,
+/// not the stored counter, and ties fall in the table's physical order.
+async fn least_loaded_platform_instance(db: &mut PgConnection) -> Option<String> {
+    let row = sqlx::query(
+        "SELECT livekit_instances.id, livekit_instances.url, livekit_instances.api_key, livekit_instances.api_secret, livekit_instances.is_platform_managed, \
+         (SELECT COUNT(*) FROM servers WHERE livekit_instance_id = livekit_instances.id) AS server_count, \
+         livekit_instances.max_servers, livekit_instances.hetzner_server_id, livekit_instances.created_at, \
+         livekit_instances.priority, livekit_instances.monthly_quota_minutes, livekit_instances.quota_reset_day, livekit_instances.auto_switch_enabled, livekit_instances.switch_threshold_minutes \
+         FROM livekit_instances \
+         WHERE is_platform_managed = 1 \
+           AND (max_servers = 0 OR (SELECT COUNT(*) FROM servers WHERE livekit_instance_id = livekit_instances.id) < max_servers) \
+         ORDER BY server_count ASC \
+         LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()??;
+    go_bool(row.try_get(4).ok()?).ok()?;
+    go_bool(row.try_get(12).ok()?).ok()?;
+    row.try_get(0).ok()
+}
+
+/// The rows of a new server, inside the caller's transaction:
+/// sqliteServerRepo.Create (with its created_at read back), the owner's
+/// membership, the two roles and their assignment, the default categories
+/// and channels and the audit channel.
+async fn insert_server(
+    db: &mut PgConnection,
+    server: &mut repo::Server,
+    audience: bool,
+) -> Result<(), String> {
+    let e = |what: &'static str| move |err: sqlx::Error| format!("{what}: {err}");
+    sqlx::query(
+        "INSERT INTO servers (id, name, icon_url, owner_id, invite_required, e2ee_enabled, livekit_instance_id, is_community) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(&server.id)
+    .bind(&server.name)
+    .bind(&server.icon_url)
+    .bind(&server.owner_id)
+    .bind(0_i64)
+    .bind(0_i64)
+    .bind(&server.livekit_instance_id)
+    .bind(0_i32)
+    .execute(&mut *db)
+    .await
+    .map_err(e("failed to create server: failed to create server"))?;
+    let created: sqlx::Result<i64> = sqlx::query_scalar(concat!(
+        "SELECT ",
+        crate::epoch_micros!("created_at"),
+        " FROM servers WHERE id = $1"
+    ))
+    .bind(&server.id)
+    .fetch_one(&mut *db)
+    .await;
+    if let Ok(c) = created {
+        server.created_at = c;
+    }
+    let owner = server.owner_id.clone();
+    let id = server.id.clone();
+    sqlx::query(
+        "INSERT INTO server_members (server_id,user_id,position,game_activity_audience) \
+         VALUES ($1,$2,COALESCE((SELECT MAX(position) FROM server_members WHERE user_id=$2),-1)+1,$3) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&id)
+    .bind(&owner)
+    .bind(i32::from(audience))
+    .execute(&mut *db)
+    .await
+    .map_err(e("failed to add owner as member: failed to add server member with activity snapshot"))?;
+    let everyone = generate_id();
+    let owner_role = generate_id();
+    for (role, name, color, position, perms, is_default, is_owner, mentionable, what) in [
+        (
+            &everyone,
+            "everyone",
+            "#99AAB5",
+            1_i64,
+            DEFAULT_PERMISSIONS,
+            1_i64,
+            0_i64,
+            1_i64,
+            "failed to create default role: failed to create role",
+        ),
+        (
+            &owner_role,
+            "Owner",
+            "#E74C3C",
+            100,
+            super::perm::ALL,
+            0,
+            1,
+            0,
+            "failed to create owner role: failed to create role",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO roles (id, server_id, name, color, position, permissions, is_default, is_owner, mentionable) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(role)
+        .bind(&id)
+        .bind(name)
+        .bind(color)
+        .bind(position)
+        .bind(perms)
+        .bind(is_default)
+        .bind(is_owner)
+        .bind(mentionable)
+        .execute(&mut *db)
+        .await
+        .map_err(e(what))?;
+    }
+    for (role, what) in [
+        (
+            &everyone,
+            "failed to assign default role to owner: failed to assign role to user",
+        ),
+        (
+            &owner_role,
+            "failed to assign owner role: failed to assign role to user",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO user_roles (user_id, role_id, server_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(&owner)
+        .bind(role)
+        .bind(&id)
+        .execute(&mut *db)
+        .await
+        .map_err(e(what))?;
+    }
+    let text_category = generate_id();
+    let voice_category = generate_id();
+    for (cat, name, position, what) in [
+        (
+            &text_category,
+            "Text Channels",
+            0_i64,
+            "failed to create text category: failed to create category",
+        ),
+        (
+            &voice_category,
+            "Voice Channels",
+            1,
+            "failed to create voice category: failed to create category",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO categories (id, server_id, name, position) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(cat)
+        .bind(&id)
+        .bind(name)
+        .bind(position)
+        .execute(&mut *db)
+        .await
+        .map_err(e(what))?;
+    }
+    for (name, kind, category, position, bitrate, what) in [
+        (
+            "general",
+            "text",
+            Some(&text_category),
+            0_i64,
+            0_i64,
+            "failed to create default text channel: failed to create channel",
+        ),
+        (
+            "General",
+            "voice",
+            Some(&voice_category),
+            0,
+            384_000,
+            "failed to create default voice channel: failed to create channel",
+        ),
+        (
+            "denetim",
+            "audit",
+            None,
+            9999,
+            0,
+            "failed to create audit channel: failed to create channel",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO channels (id, server_id, name, type, category_id, topic, position, user_limit, bitrate, parent_channel_id, starter_message_id, archived_at) \
+             VALUES ($1, $2, $3, $4, $5, NULL, $6, 0, $7, NULL, NULL, NULL)",
+        )
+        .bind(generate_id())
+        .bind(&id)
+        .bind(name)
+        .bind(kind)
+        .bind(category)
+        .bind(position)
+        .bind(bitrate)
+        .execute(&mut *db)
+        .await
+        .map_err(e(what))?;
+    }
+    Ok(())
+}
+
+impl Servers {
+    /// ServerService.CreateServer.
+    pub async fn create_server(
+        &self,
+        owner: &crate::auth::user::User,
+        mut req: CreateServer,
+    ) -> ServersResult<String> {
+        req.validate()?;
+        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        if req.host_type == "mqvi_hosted" && !owner.is_platform_admin {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM servers s JOIN livekit_instances li ON s.livekit_instance_id = li.id \
+                 WHERE s.owner_id = $1 AND li.is_platform_managed = 1",
+            )
+            .bind(&owner.id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| fail(format!("failed to count owned servers: {e}")))?;
+            if count >= 1 {
+                return Err(bad_request(
+                    "you can only own 1 mqvi-hosted server, you can create unlimited self-hosted servers",
+                ));
+            }
+        }
+        let mut instance = None;
+        if req.host_type == "self_hosted" {
+            let id = generate_id();
+            let key = crate::gocrypto::encrypt(&req.livekit_key, &self.encryption_key);
+            let secret = crate::gocrypto::encrypt(&req.livekit_secret, &self.encryption_key);
+            sqlx::query(
+                "INSERT INTO livekit_instances (id, url, api_key, api_secret, is_platform_managed, \
+                 server_count, max_servers, hetzner_server_id, priority, monthly_quota_minutes, quota_reset_day, \
+                 auto_switch_enabled, switch_threshold_minutes) \
+                 VALUES ($1, $2, $3, $4, 0, 1, 0, '', 100, 5000, 1, 0, 20)",
+            )
+            .bind(&id)
+            .bind(&req.livekit_url)
+            .bind(&key)
+            .bind(&secret)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| fail(format!("failed to create livekit instance: {e}")))?;
+            sqlx::query("SELECT created_at FROM livekit_instances WHERE id = $1")
+                .bind(&id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| fail(format!("failed to create livekit instance: {e}")))?;
+            instance = Some(id);
+        } else {
+            match least_loaded_platform_instance(&mut conn).await {
+                None => eprintln!(
+                    "WARN service.server no platform livekit instance available, creating server without voice"
+                ),
+                Some(id) => {
+                    let done = sqlx::query(
+                        "UPDATE livekit_instances SET server_count = server_count + 1 WHERE id = $1",
+                    )
+                    .bind(&id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| fail(format!("failed to increment server count: {e}")))?;
+                    if done.rows_affected() == 0 {
+                        return Err(GoError::chain(
+                            Sentinel::NotFound,
+                            "failed to increment server count: not found",
+                        ));
+                    }
+                    instance = Some(id);
+                }
+            }
+        }
+        // gameActivityMembershipAllowed with one member after the create.
+        let audience = matches!(
+            new_server_audience(&mut conn, &owner.id).await,
+            "all" | "small"
+        );
+        let mut server = repo::Server {
+            id: generate_id(),
+            name: req.name,
+            icon_url: None,
+            owner_id: owner.id.clone(),
+            invite_required: false,
+            is_community: false,
+            e2ee_enabled: false,
+            livekit_instance_id: instance,
+            afk_timeout_minutes: 0,
+            created_at: ZERO_MICROS,
+        };
+        let mut tx = conn.begin().await.map_err(|e| {
+            fail(format!(
+                "failed to create server (transaction): failed to begin transaction: {e}"
+            ))
+        })?;
+        if let Err(t) = insert_server(&mut tx, &mut server, audience).await {
+            return Err(fail(format!("failed to create server (transaction): {t}")));
+        }
+        tx.commit().await.map_err(|e| {
+            fail(format!(
+                "failed to create server (transaction): failed to commit transaction: {e}"
+            ))
+        })?;
+        self.hub.membership_added(&server.id, &owner.id);
+        self.hub.to_user(&owner.id, "preferences_changed", || {
+            Obj::new().str("user_id", &owner.id).finish()
+        });
+        self.hub.to_user(&owner.id, "server_create", || {
+            server_list_item(&server, audience)
+        });
+        Ok(server.to_json())
+    }
+}
+
+/// models.ServerListItem as json.Marshal writes it.
+pub(super) fn server_list_item(server: &repo::Server, audience: bool) -> String {
+    let mut o = Obj::new()
+        .str("id", &server.id)
+        .str("name", &server.name)
+        .opt_str("icon_url", server.icon_url.as_deref());
+    if audience {
+        o = o.bool("game_activity_audience", true);
+    }
+    o.finish()
+}
+
 /// The models.LiveKitInstance fields the server endpoints use.
 pub(super) struct LiveKitInstance {
     pub url: String,

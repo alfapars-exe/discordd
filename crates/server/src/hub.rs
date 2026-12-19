@@ -43,6 +43,10 @@ impl Hub {
     /// state yet.
     pub fn membership_voice_cleanup(&self, _server: &str, _user: &str) {}
 
+    /// AddClientServerID and GameActivityService.MembershipAdded: no
+    /// subscriptions or grants yet.
+    pub fn membership_added(&self, _server: &str, _user: &str) {}
+
     /// GameActivityService.ServerDeleted: no activity grants yet.
     pub fn server_deleted(&self, _server: &str) {}
 

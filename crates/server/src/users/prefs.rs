@@ -229,6 +229,94 @@ pub fn profile_audience(data: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// gameActivityMembershipAudience after readSettings: the new-server
+/// audience ("all", "small" or "none"), or None for any of its errors (a
+/// type error anywhere in its fields, an unknown audience, too many or
+/// invalid server override keys). `data` is the filtered document.
+pub fn game_activity_audience(data: &[u8]) -> Option<&'static str> {
+    #[derive(Default)]
+    struct Privacy {
+        audience: Option<String>,
+        overrides: Option<BTreeMap<String, bool>>,
+    }
+    if data.is_empty() {
+        return Some("none");
+    }
+    let Some(Value::Object(members)) = gojson::parse_document(data) else {
+        return None;
+    };
+    // json.Unmarshal into struct{Privacy *struct{...}}: keys match
+    // case-insensitively, null resets a pointer or map, a repeated object
+    // merges into what the earlier one left, a type error fails the read.
+    let mut ok = true;
+    let mut privacy: Option<Privacy> = None;
+    for (key, value) in members {
+        if gojson::fold(&key) != "privacy" {
+            continue;
+        }
+        match value {
+            Value::Null => privacy = None,
+            Value::Object(inner) => {
+                let p = privacy.get_or_insert_with(Privacy::default);
+                for (k, v) in inner {
+                    match (gojson::fold(&k).as_str(), v) {
+                        ("sharegameactivity", Value::Null | Value::Bool(_)) => {}
+                        ("gameactivitynewserveraudience", Value::Null) => p.audience = None,
+                        ("gameactivitynewserveraudience", Value::Str(s)) => p.audience = Some(s),
+                        ("gameactivityserveroverrides", Value::Null) => p.overrides = None,
+                        ("gameactivityserveroverrides", Value::Object(entries)) => {
+                            let map = p.overrides.get_or_insert_with(BTreeMap::new);
+                            for (id, flag) in entries {
+                                match flag {
+                                    Value::Bool(b) => {
+                                        map.insert(id, b);
+                                    }
+                                    Value::Null => {
+                                        map.insert(id, false);
+                                    }
+                                    _ => ok = false,
+                                }
+                            }
+                        }
+                        (
+                            "sharegameactivity"
+                            | "gameactivitynewserveraudience"
+                            | "gameactivityserveroverrides",
+                            _,
+                        ) => ok = false,
+                        _ => {}
+                    }
+                }
+            }
+            _ => ok = false,
+        }
+    }
+    if !ok {
+        return None;
+    }
+    let Some(p) = privacy else {
+        return Some("none");
+    };
+    let audience = match p.audience.as_deref() {
+        None | Some("none") => "none",
+        Some("all") => "all",
+        Some("small") => "small",
+        Some(_) => return None,
+    };
+    let overrides = p.overrides.unwrap_or_default();
+    if overrides.len() > 1024 {
+        return None;
+    }
+    if overrides.keys().any(|id| {
+        id.is_empty()
+            || id.len() > 256
+            || ["__proto__", "constructor", "prototype"].contains(&id.as_str())
+    }) {
+        return None;
+    }
+    Some(audience)
+}
+
 // ---- UpdatePreferencesRequest.Validate ----
 
 enum V {
@@ -630,5 +718,53 @@ mod tests {
             n += 1;
         }
         assert!(n > 50, "{n} vectors");
+    }
+}
+
+#[cfg(test)]
+mod game_activity_tests {
+    use super::game_activity_audience as a;
+
+    #[test]
+    fn reads_like_go() {
+        assert_eq!(a(b""), Some("none"));
+        assert_eq!(a(b"{}"), Some("none"));
+        assert_eq!(a(br#"{"privacy":null}"#), Some("none"));
+        assert_eq!(
+            a(br#"{"privacy":{"gameActivityNewServerAudience":"all"}}"#),
+            Some("all")
+        );
+        assert_eq!(
+            a(br#"{"PRIVACY":{"GameActivityNewServerAudience":"small"}}"#),
+            Some("small")
+        );
+        assert_eq!(
+            a(br#"{"privacy":{"gameActivityNewServerAudience":"all"},"privacy":{}}"#),
+            Some("all")
+        );
+        assert_eq!(
+            a(br#"{"privacy":{"gameActivityNewServerAudience":"all"},"privacy":null}"#),
+            Some("none")
+        );
+        assert_eq!(a(br#"{"privacy":{"gameActivityNewServerAudience":"all","gameActivityNewServerAudience":null}}"#), Some("none"));
+        assert_eq!(
+            a(br#"{"privacy":{"gameActivityNewServerAudience":"friends"}}"#),
+            None
+        );
+        assert_eq!(a(br#"{"privacy":{"shareGameActivity":"yes"}}"#), None);
+        assert_eq!(a(br#"{"privacy":"x"}"#), None);
+        assert_eq!(
+            a(br#"{"privacy":{"gameActivityServerOverrides":{"":true}}}"#),
+            None
+        );
+        assert_eq!(
+            a(br#"{"privacy":{"gameActivityServerOverrides":{"constructor":false}}}"#),
+            None
+        );
+        assert_eq!(
+            a(br#"{"privacy":{"gameActivityServerOverrides":{"s1":1}}}"#),
+            None
+        );
+        assert_eq!(a(br#"{"privacy":{"gameActivityServerOverrides":{"s1":null},"gameActivityNewServerAudience":"all"}}"#), Some("all"));
     }
 }
