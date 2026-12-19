@@ -120,7 +120,6 @@ impl Obj {
 
 /// The sentinel errors of server/pkg/errors.go with their status and code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(dead_code, reason = "used as the auth and domain handlers are ported")]
 pub enum Sentinel {
     NotFound,
     Unauthorized,

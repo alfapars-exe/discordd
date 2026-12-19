@@ -72,6 +72,139 @@ pub fn now_nanos() -> i128 {
 /// Go's zero time.Time, which a failed read-back leaves in place.
 pub const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
+/// Days since 1970-01-01 of a civil date (the inverse of `civil`); a day
+/// past the month's end rolls over as Go's time.Date normalizes it.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(m);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_in(month: u32, year: i64) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+const NANOS: i128 = 1_000_000_000;
+
+/// `time.Parse(time.RFC3339Nano, s)` as nanoseconds since the epoch.
+///
+/// Go tries a strict RFC 3339 reader first and falls back to its general
+/// layout parser; the fallback accepts everything the strict one does, with
+/// the same result, and also a one-digit hour, a comma before the fraction
+/// and a zone offset of up to 24 hours or 60 minutes. That fallback is what
+/// this reads. Fraction digits past the ninth are dropped, not rounded.
+pub fn parse_rfc3339(s: &str) -> Option<i128> {
+    let b = s.as_bytes();
+    let digit = |k: usize| b.get(k).is_some_and(u8::is_ascii_digit);
+    let two = |k: usize| -> Option<u32> {
+        (digit(k) && digit(k + 1)).then(|| u32::from(b[k] - b'0') * 10 + u32::from(b[k + 1] - b'0'))
+    };
+    let lit = |k: usize, c: u8| b.get(k) == Some(&c);
+    if !(digit(0) && digit(1) && digit(2) && digit(3)) {
+        return None;
+    }
+    let year = i64::from(two(0)? * 100 + two(2)?);
+    if !lit(4, b'-') {
+        return None;
+    }
+    let month = two(5)?;
+    if !(1..=12).contains(&month) || !lit(7, b'-') {
+        return None;
+    }
+    let day = two(8)?;
+    if !lit(10, b'T') || !digit(11) {
+        return None;
+    }
+    let (hour, mut i) = if digit(12) {
+        (two(11)?, 13)
+    } else {
+        (u32::from(b[11] - b'0'), 12)
+    };
+    if hour >= 24 || !lit(i, b':') {
+        return None;
+    }
+    let min = two(i + 1)?;
+    if min >= 60 || !lit(i + 3, b':') {
+        return None;
+    }
+    let sec = two(i + 4)?;
+    if sec >= 60 {
+        return None;
+    }
+    i += 6;
+    let mut nsec: i128 = 0;
+    if (lit(i, b'.') || lit(i, b',')) && digit(i + 1) {
+        let mut j = i + 1;
+        while digit(j) {
+            j += 1;
+        }
+        let kept = &s[i + 1..j.min(i + 10)];
+        nsec = kept.parse::<i128>().ok()? * 10i128.pow(9 - kept.len() as u32);
+        i = j;
+    }
+    let offset: i64 = if lit(i, b'Z') {
+        i += 1;
+        0
+    } else {
+        if b.len() < i + 6 || !lit(i + 3, b':') {
+            return None;
+        }
+        let (hr, mm) = (two(i + 1)?, two(i + 4)?);
+        if hr > 24 || mm > 60 {
+            return None;
+        }
+        let off = i64::from(hr * 60 + mm) * 60;
+        let off = match b[i] {
+            b'+' => off,
+            b'-' => -off,
+            _ => return None,
+        };
+        i += 6;
+        off
+    };
+    if i != b.len() || day < 1 || day > days_in(month, year) {
+        return None;
+    }
+    let secs = days_from_civil(year, month, day) * 86_400 + i64::from(hour * 3600 + min * 60 + sec)
+        - offset;
+    Some(i128::from(secs) * NANOS + nsec)
+}
+
+/// The UTC year of a time, as Go's Format prints it.
+pub fn utc_year(nanos: i128) -> i64 {
+    let secs = nanos.div_euclid(NANOS) as i64;
+    civil(secs.div_euclid(86_400)).0
+}
+
+/// `t.UTC().Format("2006-01-02T15:04:05.000000000Z")`: nine fraction digits
+/// always.
+pub fn fixed_nanos(nanos: i128) -> String {
+    let secs = nanos.div_euclid(NANOS) as i64;
+    let base = rfc3339_nano(secs * 1_000_000);
+    format!(
+        "{}.{:09}Z",
+        &base[..base.len() - 1],
+        nanos.rem_euclid(NANOS)
+    )
+}
+
+/// `t.AddDate(1, 0, 0)` for a UTC time: 29 February becomes 1 March.
+pub fn add_year(nanos: i128) -> i128 {
+    let secs = nanos.div_euclid(NANOS) as i64;
+    let (y, m, d) = civil(secs.div_euclid(86_400));
+    let days = days_from_civil(y + 1, m, 1) + i64::from(d) - 1;
+    i128::from(days * 86_400 + secs.rem_euclid(86_400)) * NANOS + nanos.rem_euclid(NANOS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,7 @@
 
 mod categories;
 pub mod channels;
+pub mod events;
 pub mod handlers;
 pub mod invites;
 pub mod lifecycle;

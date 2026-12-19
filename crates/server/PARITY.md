@@ -90,7 +90,11 @@ enough to move the rate-limit windows the auth suite measures.
     transaction; and joining by invite: the invite checks, membership and
     ban refusals, the default role and activity snapshot in one transaction
     under the server row lock, and the invite's use counted only after the
-    join lands;
+    join lands; server events (`src/servers/events.rs`): list, get, create,
+    update, cancel and RSVP, with Go's time parsing and formats
+    (`gotime::parse_rfc3339`), the compare-and-swap version, the linked
+    channel hidden from a viewer who cannot read it, and the membership
+    re-checked under a key-share lock in the RSVP write;
   - e-mail verification: the status, the link request (every refusal; the
     e-mail itself is listed below), the single-use link with its per-IP
     limit, and `POST /api/auth/ws-ticket` (the ticket store is in
@@ -283,6 +287,25 @@ enough to move the rate-limit windows the auth suite measures.
   lowers); Rust runs the same SQL, so the choice and its tie order match.
   The response carries `afk_timeout_minutes: 0` though the row holds the
   default 60, as in Go.
+- **Server events, end to end** (2026-12-19,
+  `contract/parity/server-events.mjs`, identical over 111 recorded
+  results and the stored rows): create with every field limit, the
+  one-year window, Go's lenient RFC 3339 forms (a one-digit hour, a comma
+  before the fraction, a `+24:00` offset), an end that PostgreSQL rounds
+  onto the start (500 from the CHECK, as in Go) and one pushed past year
+  9999 (500); linked channels in another server, missing, blank and
+  private (refused for a manager who cannot read it); strict bodies
+  (unknown fields, trailing data, case-insensitive keys) and the 16 KiB
+  limit with a declared length and chunked (413 while the first value is
+  unfinished, 400 once it is; a number ending at the limit is unfinished,
+  a string or literal is not, checked against Go's decoder); the list's
+  limit and `before_id` paging (invalid UTF-8 reaches PostgreSQL and fails
+  with 500, as in Go); update and cancel version conflicts; and RSVPs on
+  scheduled, cancelled, past and foreign events. The update response
+  carries the request's times at full nanosecond precision and Go's fresh
+  `updated_at`, not the stored microsecond values, as in Go. The upcoming
+  event notifications (`services/server_event_worker.go`) are not ported;
+  they go with notifications.
 - **Joining by invite, end to end** (2026-12-19,
   `contract/parity/server-join.mjs`, identical): unknown, empty, untrimmed
   (not trimmed, as in Go), expired and used-up codes, a limited invite
@@ -372,7 +395,7 @@ enough to move the rate-limit windows the auth suite measures.
   `moderation.mjs` (kick, bans, timeouts), `member-roles.mjs` (role
   assignment), `overrides.mjs` (channel overrides), `invites.mjs`,
   `mutes.mjs`, `server-core.mjs`, `server-update.mjs`,
-  `server-create.mjs` and `server-join.mjs`; the last eighteen use the shared `harness.mjs`. Run each against both servers and diff.
+  `server-create.mjs`, `server-join.mjs` and `server-events.mjs`; the last nineteen use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -495,10 +518,10 @@ A 501 is deliberate: an unported handler never answers with a guess.
    banners and wallpapers with uploads;
    cosmetics, entrance sounds, notifications, reminders, saved messages,
    spam, media labels, exports, devices and badges go with their domains.
-3. The rest of servers, roles and channels: server events (category, channel and role writes, members, nicknames, kicks,
-   bans, timeouts, role assignment, channel overrides, invites, mutes,
-   server create, join, reorder, leave, delete, update and the LiveKit
-   settings are done). Row-lock contention (the NOWAIT retry in role update and role
+3. Servers, roles and channels are done: category, channel and role
+   writes, members, nicknames, kicks, bans, timeouts, role assignment,
+   channel overrides, invites, mutes, server create, join, reorder, leave,
+   delete, update, the LiveKit settings and server events. Row-lock contention (the NOWAIT retry in role update and role
    assignment) is ported but not exercised by a parity script.
    Go's startup `seedPlatformLiveKit` (create the platform LiveKit
    instance from `LIVEKIT_URL`/`KEY`/`SECRET`, or re-sync its URL and

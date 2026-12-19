@@ -497,6 +497,24 @@ fn query_unescape(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// r.URL.Query()[key]: every value of `key`, as raw bytes, in order.
+pub(crate) fn query_all(raw: Option<&str>, key: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for pair in raw.unwrap_or("").split('&') {
+        if pair.contains(';') || pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let (Some(k), Some(v)) = (query_unescape(k), query_unescape(v)) else {
+            continue;
+        };
+        if k == key.as_bytes() {
+            out.push(v);
+        }
+    }
+    out
+}
+
 /// r.URL.Query().Get(key): url.ParseQuery skips pairs with ';' or a bad
 /// escape and keeps the rest; the first value wins.
 pub(crate) fn query_get(raw: Option<&str>, key: &str) -> String {
@@ -863,7 +881,7 @@ pub fn mfa_action(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
 // and account_anonymization.go.
 
 /// strconv.Atoi: an optional sign, then decimal digits.
-fn go_atoi(s: &str) -> Option<i64> {
+pub(crate) fn go_atoi(s: &str) -> Option<i64> {
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;

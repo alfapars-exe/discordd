@@ -2,7 +2,7 @@
 //! endpoints and the category writes so far.
 
 use super::{ServersResult, positions};
-use crate::auth::handlers::{body_limit, read_body};
+use crate::auth::handlers::{body_limit, go_atoi, query_all, read_body};
 use crate::gojson::{self, Kind};
 use crate::goresp::{self, error_message};
 use crate::web::{App, Ctx, HandlerFuture};
@@ -994,5 +994,292 @@ pub fn join_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             &ctx.request_id,
             app.servers.join_server(&user, &f[0].string()).await,
         )
+    })
+}
+
+// ---------------------------------------------------------------- server events
+// handlers/server_event.go.
+
+/// serverEventBodyMaxBytes.
+const EVENT_BODY_MAX: usize = 16 << 10;
+
+fn event_bad_request(ctx: &Ctx) -> Response<Body> {
+    goresp::error(
+        &goresp::GoError::bare(goresp::Sentinel::BadRequest),
+        &ctx.request_id,
+    )
+}
+
+fn event_too_large() -> Response<Body> {
+    goresp::error_code(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "event request is too large",
+        "PAYLOAD_TOO_LARGE",
+    )
+}
+
+/// requestActor: the caller, and an `expected_user_id` query (at most one,
+/// at most 128 bytes) that must name them.
+fn event_actor(ctx: &Ctx) -> Result<String, Response<Body>> {
+    let Some(user) = &ctx.user else {
+        return Err(goresp::error(
+            &goresp::GoError::bare(goresp::Sentinel::Unauthorized),
+            &ctx.request_id,
+        ));
+    };
+    if user.id.trim().is_empty() {
+        return Err(goresp::error(
+            &goresp::GoError::bare(goresp::Sentinel::Unauthorized),
+            &ctx.request_id,
+        ));
+    }
+    let values = query_all(ctx.request.uri().query(), "expected_user_id");
+    if values.len() > 1
+        || values
+            .first()
+            .is_some_and(|v| v.len() > 128 || v.as_slice() != user.id.as_bytes())
+    {
+        return Err(goresp::error_code(
+            StatusCode::CONFLICT,
+            "account changed; reload before continuing",
+            "SERVER_EVENT_ACCOUNT_MISMATCH",
+        ));
+    }
+    Ok(user.id.clone())
+}
+
+/// The trimmed `{eventId}`: 1–128 bytes, else pkg.ErrBadRequest.
+fn event_id(ctx: &Ctx) -> Result<String, Response<Body>> {
+    let id = ctx.path_value("eventId").trim().to_string();
+    if id.is_empty() || id.len() > 128 {
+        return Err(event_bad_request(ctx));
+    }
+    Ok(id)
+}
+
+/// strings.TrimSpace on bytes that may not be UTF-8: whitespace runes go,
+/// and an invalid byte stops the trim as a non-space rune would.
+fn go_trim_bytes(b: &[u8]) -> &[u8] {
+    let chunks: Vec<_> = b.utf8_chunks().collect();
+    let mut start = 0;
+    'lead: for chunk in &chunks {
+        for c in chunk.valid().chars() {
+            if !c.is_whitespace() {
+                break 'lead;
+            }
+            start += c.len_utf8();
+        }
+        if !chunk.invalid().is_empty() {
+            break;
+        }
+    }
+    let mut end = b.len();
+    'trail: for chunk in chunks.iter().rev() {
+        if !chunk.invalid().is_empty() {
+            break;
+        }
+        for c in chunk.valid().chars().rev() {
+            if !c.is_whitespace() {
+                break 'trail;
+            }
+            end -= c.len_utf8();
+        }
+    }
+    if start >= end { &[] } else { &b[start..end] }
+}
+
+/// decodeServerEventBody: a declared length over 16 KiB is refused at
+/// once; then one value, decoded with DisallowUnknownFields, and nothing
+/// but whitespace after it. A body that runs past the limit is 413 when the
+/// decoder still needed more input for its first value, else 400.
+async fn event_body(
+    ctx: &mut Ctx,
+    spec: &[(&str, Kind)],
+) -> Result<Vec<gojson::Field>, Response<Body>> {
+    let declared = ctx
+        .request
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > EVENT_BODY_MAX as u64) {
+        return Err(event_too_large());
+    }
+    let body = read_body(ctx, EVENT_BODY_MAX + 1).await;
+    if body.len() > EVENT_BODY_MAX {
+        let seen = &body[..EVENT_BODY_MAX];
+        let number = seen
+            .iter()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            .is_some_and(|b| *b == b'-' || b.is_ascii_digit());
+        return Err(match gojson::scan_first(seen) {
+            gojson::Scan::Empty | gojson::Scan::Incomplete => event_too_large(),
+            // Only a number at the very end needs one more byte before the
+            // decoder knows it is complete; a string or literal does not
+            // (checked against Go's decoder).
+            gojson::Scan::Complete(end) if end == seen.len() && number => event_too_large(),
+            _ => event_bad_request(ctx),
+        });
+    }
+    let (fields, ok) = gojson::decode_single(&body, spec, true);
+    if ok {
+        Ok(fields)
+    } else {
+        Err(event_bad_request(ctx))
+    }
+}
+
+macro_rules! tri {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(res) => return res,
+        }
+    };
+}
+
+fn opt_field(f: &gojson::Field) -> Option<String> {
+    match f {
+        gojson::Field::Str(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+const EVENT_FIELDS: [(&str, Kind); 5] = [
+    ("name", Kind::Str),
+    ("description", Kind::Str),
+    ("starts_at", Kind::Str),
+    ("ends_at", Kind::OptStr),
+    ("channel_id", Kind::OptStr),
+];
+
+fn event_fields(f: &[gojson::Field]) -> super::events::EventFields {
+    super::events::EventFields {
+        name: f[0].string(),
+        description: f[1].string(),
+        starts_at: f[2].string(),
+        ends_at: opt_field(&f[3]),
+        channel_id: opt_field(&f[4]),
+    }
+}
+
+/// GET /api/servers/{serverId}/events.
+pub fn list_events(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = tri!(event_actor(&ctx));
+        let query = ctx.request.uri().query();
+        let mut limit = 50;
+        let values = query_all(query, "limit");
+        if !values.is_empty() {
+            let parsed = (values.len() == 1)
+                .then(|| std::str::from_utf8(&values[0]).ok().and_then(go_atoi))
+                .flatten();
+            match parsed {
+                Some(n) if (1..=100).contains(&n) => limit = n,
+                _ => return event_bad_request(&ctx),
+            }
+        }
+        let before = query_all(query, "before_id")
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let before = go_trim_bytes(&before);
+        if before.len() > 128 {
+            return event_bad_request(&ctx);
+        }
+        // Go hands invalid UTF-8 to PostgreSQL, which refuses it.
+        let Ok(before) = std::str::from_utf8(before) else {
+            eprintln!("ERROR server events: before_id is not valid UTF-8");
+            return goresp::error(
+                &goresp::GoError::bare(goresp::Sentinel::Internal),
+                &ctx.request_id,
+            );
+        };
+        let result = app
+            .servers
+            .list_events(&ctx.server_id, &user, limit, before)
+            .await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// GET /api/servers/{serverId}/events/{eventId}.
+pub fn get_event(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = tri!(event_actor(&ctx));
+        let id = tri!(event_id(&ctx));
+        let result = app.servers.get_event(&ctx.server_id, &id, &user).await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// POST /api/servers/{serverId}/events.
+pub fn create_event(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = tri!(event_actor(&ctx));
+        let f = tri!(event_body(&mut ctx, &EVENT_FIELDS).await);
+        match app
+            .servers
+            .create_event(&ctx.server_id, &user, &event_fields(&f))
+            .await
+        {
+            Ok(json) => goresp::success(StatusCode::CREATED, &json),
+            Err(e) => goresp::error(&e, &ctx.request_id),
+        }
+    })
+}
+
+/// PATCH /api/servers/{serverId}/events/{eventId}.
+pub fn update_event(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = tri!(event_actor(&ctx));
+        let id = tri!(event_id(&ctx));
+        let mut spec = EVENT_FIELDS.to_vec();
+        spec.push(("expected_version", Kind::Int));
+        let f = tri!(event_body(&mut ctx, &spec).await);
+        let expected = f[5].int().unwrap_or(0);
+        let result = app
+            .servers
+            .update_event(&ctx.server_id, &id, &user, &event_fields(&f), expected)
+            .await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// POST /api/servers/{serverId}/events/{eventId}/cancel.
+pub fn cancel_event(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = tri!(event_actor(&ctx));
+        let id = tri!(event_id(&ctx));
+        let f = tri!(event_body(&mut ctx, &[("expected_version", Kind::Int)]).await);
+        let expected = f[0].int().unwrap_or(0);
+        if expected < 1 {
+            return event_bad_request(&ctx);
+        }
+        let result = app
+            .servers
+            .cancel_event(&ctx.server_id, &id, &user, expected)
+            .await;
+        respond(&ctx.request_id, result)
+    })
+}
+
+/// PUT /api/servers/{serverId}/events/{eventId}/rsvp.
+pub fn event_rsvp(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = tri!(event_actor(&ctx));
+        let id = tri!(event_id(&ctx));
+        let f = tri!(event_body(&mut ctx, &[("interested", Kind::OptBool)]).await);
+        let interested = match f[0] {
+            gojson::Field::Bool(b) => b,
+            _ => return event_bad_request(&ctx),
+        };
+        match app
+            .servers
+            .set_event_interest(&ctx.server_id, &id, &user, interested)
+            .await
+        {
+            Ok(()) => goresp::success(StatusCode::OK, &format!("{{\"interested\":{interested}}}")),
+            Err(e) => goresp::error(&e, &ctx.request_id),
+        }
     })
 }

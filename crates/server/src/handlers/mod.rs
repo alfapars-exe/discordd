@@ -26,6 +26,12 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     );
     map.insert("Server.LeaveServer", crate::servers::handlers::leave_server);
     map.insert("Server.JoinServer", crate::servers::handlers::join_server);
+    map.insert("ServerEvent.List", crate::servers::handlers::list_events);
+    map.insert("ServerEvent.Get", crate::servers::handlers::get_event);
+    map.insert("ServerEvent.Create", crate::servers::handlers::create_event);
+    map.insert("ServerEvent.Update", crate::servers::handlers::update_event);
+    map.insert("ServerEvent.Cancel", crate::servers::handlers::cancel_event);
+    map.insert("ServerEvent.RSVP", crate::servers::handlers::event_rsvp);
     map.insert(
         "Server.CreateServer",
         crate::servers::handlers::create_server,
