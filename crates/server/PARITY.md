@@ -306,6 +306,31 @@ enough to move the rate-limit windows the auth suite measures.
   `updated_at`, not the stored microsecond values, as in Go. The upcoming
   event notifications (`services/server_event_worker.go`) are not ported;
   they go with notifications.
+- **Channel messages, slice 1** (`src/messages/`, 2026-12-20,
+  `contract/parity/messages.mjs`, identical): list (the before, around and
+  after cursors, the limit rules, unknown anchors), send, edit and delete,
+  the event replay (`message-events`) and the delivery worker.
+  - Send covers user and role mentions (unknown users, unmentionable and
+    foreign roles, repeats), replies (another channel, missing target),
+    E2EE sends (the metadata's mention ids as `json.Unmarshal` reads them,
+    a malformed list giving none), the 999-rune limit, every refusal
+    (archived thread, timeout, missing send or read permission, another
+    server's channel), and `client_message_id` replays (200), conflicts
+    (409) and `request_hash`, which is the SHA-256 of Go's `json.Marshal`
+    of the request, so a reordered body replays.
+  - The message limiter (10 per 5 seconds) runs before the body is read,
+    with `Retry-After`.
+  - Mention and reply inbox rows carry Go's unescaped payload. A moderated
+    delete writes the `message_delete` audit row.
+  - The PostgreSQL triggers fill `channel_delivery_outbox`. The worker
+    claims, acknowledges and retries each row with Go's SQL: per-row
+    sequence, op, recipient, ready, published and attempts all match. It
+    also recovers abandoned preparations every 10 seconds and deletes rows
+    published more than 7 days ago every 5 minutes. Events replay the
+    message as stored at that event, plus hydrated inbox rows.
+  - The delivery health route (`GET /api/admin/channel-delivery/health`)
+    is wired but sits behind the platform-admin gate, which returns 501
+    until the admin domain is ported.
 - **Path ids that unescape to invalid UTF-8, end to end** (2026-12-19,
   `contract/parity/path-ids.mjs`, identical over 246 requests): every
   ported route with a path wildcard, called with each wildcard set to
@@ -407,7 +432,7 @@ enough to move the rate-limit windows the auth suite measures.
   `moderation.mjs` (kick, bans, timeouts), `member-roles.mjs` (role
   assignment), `overrides.mjs` (channel overrides), `invites.mjs`,
   `mutes.mjs`, `server-core.mjs`, `server-update.mjs`,
-  `server-create.mjs`, `server-join.mjs`, `server-events.mjs`, `path-ids.mjs`, `maintenance.mjs` and `startup.mjs`; the last twenty-two use the shared `harness.mjs`. Run each against both servers and diff.
+  `server-create.mjs`, `server-join.mjs`, `server-events.mjs`, `path-ids.mjs`, `maintenance.mjs`, `startup.mjs` and `messages.mjs`; the last twenty-three use the shared `harness.mjs`. Run each against both servers and diff.
 - **Limiter order:** the device-enumeration and refresh limiters run before
   the auth gate, as Go wraps the gated handler with them.
 - **Startup matches Go:**
@@ -472,6 +497,7 @@ Surface suite: **628 / 638** exchanges match. Auth suite: **43 / 43**.
 | Authenticated routes whose handler is not ported | handler | 501 after the auth, membership and permission gates | each domain's port |
 | Routes behind the platform-admin gate | handler | 501 after the auth gate | the admin domain |
 | Bot tokens (`hb_…`) | bot user | 501 | the bot domain |
+| Multipart message sends (attachments) | message with files | 501 after the message and upload limiters | the uploads domain |
 
 These differences are not visible in the contract:
 
@@ -495,6 +521,16 @@ These differences are not visible in the contract:
   role writes). Rust reads the roles on every gated request, so a role
   change made outside the server applies at once; the parity scenarios make
   their role changes before the first gated request.
+- **A message edit's `edited_at` in the response** is Go's in-memory
+  `time.Now()`, printed in the process's local time zone with nanoseconds.
+  Rust prints the same instant in UTC (`Z`). The stored value, and every
+  later read, are identical. The Docker image runs in UTC, where the two
+  forms are the same.
+- **No live publication of message events yet.** The delivery worker drains
+  the outbox exactly as Go does, but with no WebSocket hub there are no
+  viewers to send to. Go's queue waker (PostgreSQL `LISTEN`) is not ported
+  either: the worker finds committed work by its 0.5 to 2 second poll, or
+  at once for sends made by this process.
 - **No 30-second user cache in the gate.** Rust reads the user row on every
   request, so it is never staler than Go; Go can serve a user record up to
   30 seconds old.
@@ -563,10 +599,12 @@ A 501 is deliberate: an unported handler never answers with a guess.
    Not yet: the data-export purge and archive restart (in the
    maintenance sweep and at startup), the account asset cleanup, the runtime stats
    logger and telemetry rollup, the app log writer and purge, the backup
-   service, the LiveKit metrics collector, the queue waker, channel and
-   DM delivery, the DM upload cleanup, message reminders, channel
-   notifications, server event notifications, friend anniversaries,
+   service, the LiveKit metrics collector, the queue waker, DM delivery
+   (channel delivery is ported), the DM upload cleanup, message reminders, channel
+   message notifications (next), server event notifications, friend anniversaries,
    e-mail delivery, the voice usage and activity writers, the game
    activity tracker, the music worker bridge and the WebSocket hub. Each
    goes with its domain; none may be dropped at cutover.
-5. Then the domains in plan order: messages, DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.
+5. Then the domains in plan order: the rest of messages (the channel
+   notification worker, reactions, pins and read state, saved messages,
+   reminders, search and threads, link previews), DMs, groups and E2EE, the WebSocket hub, uploads, email, notifications, export, admin, bots, voice, music.

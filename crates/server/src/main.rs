@@ -31,6 +31,7 @@ mod handlers;
 mod hub;
 mod jwt;
 mod maintenance;
+mod messages;
 mod migrate;
 mod mux;
 mod owner;
@@ -190,6 +191,12 @@ async fn main() {
         uploads::upload_dir_from_env(),
         encryption_key,
     );
+    let messages =
+        messages::Messages::new(pool.clone(), audit.clone(), uploads::upload_dir_from_env());
+    // StartChannelDelivery: the preparation recovery, then the worker.
+    let (delivery_pool, delivery_wake) = messages.delivery_handle();
+    messages::delivery::recover(&delivery_pool).await;
+    messages::delivery::start(delivery_pool, delivery_wake);
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -215,6 +222,7 @@ async fn main() {
             social,
             users,
             servers,
+            messages,
         },
     ));
     let poller = app.clone();
@@ -232,6 +240,7 @@ async fn main() {
             ticker.tick().await;
             sweeper.auth.sweep();
             sweeper.social.limiter.cleanup();
+            sweeper.messages.sweep();
         }
     });
 

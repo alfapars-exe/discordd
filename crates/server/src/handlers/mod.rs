@@ -109,6 +109,15 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     );
     map.insert("Category.Delete", crate::servers::handlers::delete_category);
     map.insert("Channel.List", crate::servers::handlers::list_channels);
+    map.insert("Message.List", crate::messages::handlers::list);
+    map.insert("Message.Events", crate::messages::handlers::events);
+    map.insert("Message.Create", crate::messages::handlers::create);
+    map.insert("Message.Update", crate::messages::handlers::update);
+    map.insert("Message.Delete", crate::messages::handlers::delete);
+    map.insert(
+        "Message.DeliveryHealth",
+        crate::messages::handlers::delivery_health,
+    );
     map.insert("Channel.Create", crate::servers::handlers::create_channel);
     map.insert("Channel.Update", crate::servers::handlers::update_channel);
     map.insert("Channel.Delete", crate::servers::handlers::delete_channel);
