@@ -328,9 +328,15 @@ enough to move the rate-limit windows the auth suite measures.
     also recovers abandoned preparations every 10 seconds and deletes rows
     published more than 7 days ago every 5 minutes. Events replay the
     message as stored at that event, plus hydrated inbox rows.
+  - History seeded in SQL is listed and replayed, with exact time strings
+    (fractions ending in zeros, a whole second), attachments with and
+    without their optional columns, preparation slots (ready, failed,
+    interrupted), reactions, a reply whose target is gone, and a delete
+    that removes the bookmark, the upload file and the queued notification
+    job. Live times are compared by zone and fraction form.
   - The delivery health route (`GET /api/admin/channel-delivery/health`)
-    is wired but sits behind the platform-admin gate, which returns 501
-    until the admin domain is ported.
+    is wired but untested: it sits behind the platform-admin gate, which
+    returns 501 until the admin domain is ported.
 - **Path ids that unescape to invalid UTF-8, end to end** (2026-12-19,
   `contract/parity/path-ids.mjs`, identical over 246 requests): every
   ported route with a path wildcard, called with each wildcard set to
