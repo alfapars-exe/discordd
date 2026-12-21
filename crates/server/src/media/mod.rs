@@ -6,9 +6,8 @@
 //! and their handlers and repositories).
 //!
 //! Soundboard play and clip recording read the voice state (voice/); the
-//! entrance play hook is voice/entrance.rs. The game-join offers come from
-//! the WebSocket game activity channel, which is not ported, so those
-//! routes answer as Go does with no offer (`// HUB:` in game_join.rs).
+//! entrance play hook is voice/entrance.rs. The game-join routes read the
+//! offers and tickets of the game join service (game/join.rs).
 
 pub mod clips;
 pub mod cosmetics;

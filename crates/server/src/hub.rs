@@ -129,6 +129,8 @@ pub(crate) struct Client {
     kicked: Notify,
     unregister_queued: AtomicBool,
     removed: AtomicBool,
+    /// Client.activitySeq: the sequence of this connection's game updates.
+    activity_seq: AtomicU64,
 }
 
 impl Client {
@@ -148,6 +150,7 @@ impl Client {
             kicked: Notify::new(),
             unregister_queued: AtomicBool::new(false),
             removed: AtomicBool::new(false),
+            activity_seq: AtomicU64::new(0),
         });
         (client, rx)
     }
@@ -178,9 +181,10 @@ impl Client {
             return;
         }
         if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(frame.into()) {
-            eprintln!(
-                "WARN ws.dispatch send buffer full, dropping connection user_id={}",
-                self.user_id
+            crate::logx::warn(
+                "ws.dispatch",
+                "send buffer full, dropping connection",
+                &[("user_id", &self.user_id)],
             );
             queue_unregister(self);
         }
@@ -324,6 +328,9 @@ pub(crate) fn add_client(
             presence::manual_update(user.clone(), aggregate, true),
         );
     }
+    // OnGameActivityConnect, after the presence callback (same order).
+    HUB.serial
+        .submit(&user, crate::game::hub_connect(user.clone(), client.id));
     true
 }
 
@@ -354,6 +361,9 @@ pub(crate) fn remove_client(client: &Arc<Client>) {
             presence::manual_update(user.clone(), aggregate, true),
         );
     }
+    // OnGameActivityDisconnect, after the presence callback.
+    HUB.serial
+        .submit(&user, crate::game::hub_disconnect(user.clone(), client.id));
     drop(st);
     client.kick(Kick::Drop);
 }
@@ -392,6 +402,13 @@ pub(crate) fn client_presence(client: &Client, status: &str, is_auto: bool) {
         &user,
         presence::manual_update(user.clone(), aggregate, is_auto),
     );
+    drop(st);
+    // onGameActivityPresenceChange (`go cb(userID)`) on any offline update.
+    if status == "offline" {
+        crate::game::spawn(async move {
+            crate::game::policy_changed(&user, crate::game::Cx::callback()).await
+        });
+    }
 }
 
 /// Hub.CommitPresenceVisibility: applied only while every connection still
@@ -419,6 +436,12 @@ fn commit_presence_visibility(user: &str, status: &str) -> bool {
     } else {
         st.invisible.remove(user);
     }
+    drop(st);
+    // onGameActivityPresenceChange after a committed visibility change.
+    let user = user.to_string();
+    crate::game::spawn(async move {
+        crate::game::policy_changed(&user, crate::game::Cx::callback()).await
+    });
     true
 }
 
@@ -439,6 +462,45 @@ pub(crate) fn cached_user_info(user: &str) -> UserInfo {
 /// voiceService.voiceEpoch.
 pub(crate) fn voice_epoch() -> &'static str {
     &HUB.voice_epoch
+}
+
+/// Hub.GameActivityEpoch.
+pub(crate) fn game_activity_epoch() -> &'static str {
+    &HUB.game_activity_epoch
+}
+
+/// A registered connection of `user` with this physical id (none while
+/// shutting down).
+fn game_connection(st: &State, user: &str, id: u64) -> Option<Arc<Client>> {
+    if st.shutting_down {
+        return None;
+    }
+    st.clients.get(user)?.get(&id).map(|s| s.client.clone())
+}
+
+/// Hub.HasGameActivityConnection.
+pub(crate) fn game_connection_has(user: &str, id: u64) -> bool {
+    game_connection(&lock(), user, id).is_some()
+}
+
+/// ValidateGameActivityConnection's hub half: the connection's auth
+/// session, for a human connection bound to one (the caller validates it
+/// after the lock is released).
+pub(crate) fn game_connection_session(user: &str, id: u64) -> Option<String> {
+    let c = game_connection(&lock(), user, id)?;
+    (!c.is_bot && !c.session_id.is_empty()).then(|| c.session_id.clone())
+}
+
+/// Hub.WithGameActivityConnection: `commit` runs under the hub lock while
+/// the connection is registered (None when it is not).
+pub(crate) fn game_connection_with<T>(
+    user: &str,
+    id: u64,
+    commit: impl FnOnce() -> T,
+) -> Option<T> {
+    let st = lock();
+    game_connection(&st, user, id)?;
+    Some(commit())
 }
 
 /// Shutdown: closes admission and every connection.
@@ -944,9 +1006,12 @@ impl Hub {
         tokio::spawn(async move { v.recheck_access("", &channel).await });
     }
 
-    /// RemoveClientServerID (GameActivityService.MembershipRemoved is not
-    /// ported).
+    /// GameActivityService.MembershipRemoved and RemoveClientServerID.
     pub fn membership_removed(&self, server: &str, user: &str) {
+        crate::game::spawn(crate::game::membership_removed(
+            server.to_string(),
+            user.to_string(),
+        ));
         let (server, user) = (server.to_string(), user.to_string());
         server_ordered(&server.clone(), move || {
             publish::remove_client_server_id(&user, &server);
@@ -960,12 +1025,14 @@ impl Hub {
         }
     }
 
-    /// AddClientServerID (GameActivityService.MembershipAdded is not ported).
+    /// AddClientServerID, then GameActivityService.MembershipAdded.
     pub fn membership_added(&self, server: &str, user: &str) {
         let (server, user) = (server.to_string(), user.to_string());
+        let (s, u) = (server.clone(), user.clone());
         server_ordered(&server.clone(), move || {
             publish::add_client_server_id(&user, &server);
         });
+        crate::game::spawn(crate::game::membership_added(s, u));
     }
 
     /// broadcastJoinedServerMember: the user's member view with their roles,
@@ -1005,8 +1072,10 @@ impl Hub {
         });
     }
 
-    /// GameActivityService.ServerDeleted: game activity is not ported.
-    pub fn server_deleted(&self, _server: &str) {}
+    /// GameActivityService.ServerDeleted.
+    pub fn server_deleted(&self, server: &str) {
+        crate::game::spawn(crate::game::server_deleted(server.to_string()));
+    }
 
     /// Hub.BroadcastToUser(user, ws.Event{Op: op, Data: data()}).
     pub fn to_user(&self, user: &str, op: &'static str, data: impl FnOnce() -> String) {
@@ -1078,8 +1147,13 @@ impl Hub {
         });
     }
 
-    /// GameActivityService.RelationshipChanged: game activity is not ported.
-    pub fn relationship_changed(&self, _a: &str, _b: &str) {}
+    /// GameActivityService.RelationshipChanged.
+    pub fn relationship_changed(&self, a: &str, b: &str) {
+        crate::game::spawn(crate::game::relationship_changed(
+            a.to_string(),
+            b.to_string(),
+        ));
+    }
 }
 
 /// MemberWithRoles.RedactProfileFields on a marshalled member: the six

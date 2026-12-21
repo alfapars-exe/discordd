@@ -195,6 +195,8 @@ impl Users {
             viewers = Self::audience_viewers(&mut conn, user, &[old, new]).await?;
         }
         let (data, updated) = Self::upsert_preferences(&mut conn, user, partial).await?;
+        // GameActivityService.PolicyChanged, before the broadcasts.
+        crate::game::policy_changed(user, crate::game::Cx::request()).await;
         let changed = Obj::new().str("user_id", user).finish();
         self.hub
             .to_user(user, "preferences_changed", || changed.clone());

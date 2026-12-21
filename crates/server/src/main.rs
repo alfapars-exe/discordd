@@ -32,6 +32,7 @@ mod duration;
 mod e2ee;
 mod email;
 mod export;
+mod game;
 mod gocrypto;
 mod gojson;
 mod goresp;
@@ -40,6 +41,7 @@ mod groups;
 mod handlers;
 mod hub;
 mod jwt;
+mod logx;
 mod maintenance;
 mod media;
 mod messages;
@@ -196,6 +198,8 @@ async fn main() {
     // svcs.AppLog.Start(): the app log writer and its purge.
     let app_log = admin::applog::AppLog::start(pool.clone());
     let admin = admin::Admin::new(pool.clone(), app_log.clone());
+    // logx.SetAppSink(svcs.AppLog.ConsumeRecord).
+    logx::set_app_sink(app_log.clone());
     // Go's startup hooks, before anything is served.
     startup::run(
         &pool,
@@ -290,6 +294,7 @@ async fn main() {
         app_log.clone(),
     ));
     let pool_e2ee = pool.clone();
+    let pool_game = pool.clone();
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -334,6 +339,8 @@ async fn main() {
     ));
     // metricsCollector.Start.
     voice::collector::start(app.clone());
+    // The game activity service (its hub callbacks and 10 s worker).
+    game::start(pool_game, app.clone());
     // svcs.AccountAssetCleanup.Start, before serving.
     uploads::cleanup::start(app.clone());
     let poller = app.clone();
