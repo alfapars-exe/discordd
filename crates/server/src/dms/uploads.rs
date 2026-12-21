@@ -11,7 +11,7 @@ use crate::uploads::multipart::FilePart;
 use crate::uploads::{safe_join, sniff};
 use sha2::{Digest as _, Sha256};
 use sqlx::PgConnection;
-use tokio::io::AsyncWriteExt;
+use std::io::Write as _;
 
 /// time.Time{} in microseconds since the Unix epoch.
 const GO_ZERO_MICROS: i64 = -62_135_596_800_000_000;
@@ -65,6 +65,57 @@ pub fn failure_text(e: &GoError) -> String {
     "upload failed".into()
 }
 
+/// The step of a staged write that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageStep {
+    /// os.OpenFile with O_EXCL.
+    Create,
+    /// io.Copy or Sync.
+    Save,
+}
+
+/// The staged file's exclusive create, write, fsync and close as one unit
+/// on the blocking pool: std::fs reports a failed write (a tokio File only
+/// buffers it), and a request dropped while this runs cannot leave a file
+/// half-written. Errors carry Go's texts.
+async fn write_staged(dest: std::path::PathBuf, data: Vec<u8>) -> DmsResult<()> {
+    let job = tokio::task::spawn_blocking(move || {
+        stage_blocking(&dest, |f| f.write_all(&data).and_then(|()| f.sync_all()))
+    });
+    let done = match job.await {
+        Ok(done) => done,
+        Err(e) => Err((StageStep::Save, std::io::Error::other(e))),
+    };
+    done.map_err(|(step, e)| {
+        let what = match step {
+            StageStep::Create => "create",
+            StageStep::Save => "save",
+        };
+        GoError::chain(Sentinel::Internal, format!("failed to {what} file: {e}"))
+    })
+}
+
+/// write_staged's steps; `write` fills the new file. A file whose write
+/// failed is closed and then removed (Windows refuses to remove an open
+/// one); a name that could not be created is left alone.
+fn stage_blocking(
+    dest: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), (StageStep, std::io::Error)> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| (StageStep::Create, e))?;
+    let written = write(&mut file);
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(dest);
+        return Err((StageStep::Save, e));
+    }
+    Ok(())
+}
+
 impl Dms {
     /// Stage: the size cap, the recorded type, the exclusive write and its
     /// digest. Errors are Go's.
@@ -89,26 +140,7 @@ impl Dms {
                 "invalid upload destination",
             ));
         };
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .await
-            .map_err(|e| {
-                GoError::chain(Sentinel::Internal, format!("failed to create file: {e}"))
-            })?;
-        let written = match file.write_all(&part.data).await {
-            Ok(()) => file.sync_all().await,
-            Err(e) => Err(e),
-        };
-        drop(file);
-        if let Err(e) = written {
-            let _ = tokio::fs::remove_file(&dest).await;
-            return Err(GoError::chain(
-                Sentinel::Internal,
-                format!("failed to save file: {e}"),
-            ));
-        }
+        write_staged(dest, part.data.clone()).await?;
         let sha: String = Sha256::digest(&part.data)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -240,4 +272,74 @@ pub async fn create_attachment(db: &mut PgConnection, a: &mut Attachment) -> Res
 pub fn manifest_json(manifest: &[Digest]) -> String {
     let items: Vec<String> = manifest.iter().map(Digest::to_json).collect();
     format!("[{}]", items.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hichat-dmstage-{}",
+            crate::auth::repo::random_hex(8)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn count(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[tokio::test]
+    async fn staged_write_reports_a_file_it_cannot_create() {
+        let dir = scratch();
+        let dest = dir.join("dmstage_00_a.txt");
+        write_staged(dest.clone(), b"first".to_vec()).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+
+        // O_EXCL: the name exists, so nothing is written and the file that
+        // owns the name is neither changed nor removed.
+        let e = write_staged(dest.clone(), b"second".to_vec())
+            .await
+            .unwrap_err();
+        assert_eq!(e.sentinel, Sentinel::Internal);
+        assert!(e.message().starts_with("failed to create file: "), "{e:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+
+        // The upload directory is gone.
+        let e = write_staged(dir.join("gone").join("dmstage_00_b.txt"), b"x".to_vec())
+            .await
+            .unwrap_err();
+        assert!(e.message().starts_with("failed to create file: "), "{e:?}");
+        assert_eq!(count(&dir), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_and_its_file_removed() {
+        let dir = scratch();
+        let dest = dir.join("dmstage_00_c.bin");
+        let (step, e) = stage_blocking(&dest, |f| {
+            f.write_all(b"half")?;
+            Err(std::io::Error::other("no space left on device"))
+        })
+        .unwrap_err();
+        assert_eq!(step, StageStep::Save);
+        assert_eq!(e.to_string(), "no space left on device");
+        assert_eq!(count(&dir), 0);
+
+        // A failed fsync counts as a failed write, as Go's Sync does.
+        let (step, _) = stage_blocking(&dest, |f| {
+            f.write_all(b"whole")
+                .and_then(|()| Err(std::io::Error::other("sync")))
+        })
+        .unwrap_err();
+        assert_eq!(step, StageStep::Save);
+        assert_eq!(count(&dir), 0);
+
+        stage_blocking(&dest, |f| f.write_all(b"whole")).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"whole");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
