@@ -338,7 +338,7 @@ enough to move the rate-limit windows the auth suite measures.
     is wired but untested: it sits behind the platform-admin gate, which
     returns 501 until the admin domain is ported.
 - **Path ids that unescape to invalid UTF-8, end to end** (2026-12-19,
-  `contract/parity/path-ids.mjs`, identical over 246 requests): every
+  `contract/parity/path-ids.mjs`, identical over 229 routes with path wildcards, bot and E2EE handlers included since 2026-12-21, apart from the 30-vs-31-second clock quirk): every
   ported route with a path wildcard, called with each wildcard set to
   `%FF`, `ab%C3` and `%E2%82%20`, and, inside a server, with a real
   server and the other wildcards invalid. Go hands its handlers the raw
