@@ -62,7 +62,7 @@ The waker holds one LISTEN connection, the same count as Go (`ws.mjs` checks `pg
 ### Inbound ops
 
 `heartbeat`, `presence_update` (manual or `is_auto`, invisible as `offline`), `typing` and `dm_typing_start` are handled as in Go:
-- `typing` goes to the other online readers of the channel, and only if the sender may read it.
+- `typing` goes to the other online readers of the channel, and only if the sender may read it. A permission lookup that fails drops the event and logs what Go logs (component `server`, `area=typing`): `typing bulk permission resolve failed` with `channel_id` and `err`, or, for a sender who is not in the bulk answer, `typing sender permission resolve failed` with `channel_id`, `user_id` and `err`.
 - `dm_typing_start` goes to the other DM member.
 
 The voice ops go to the voice module (`parity-notes/voice.md`). The P2P and game-activity ops are known, rate-limited and dropped; those domains are not ported.

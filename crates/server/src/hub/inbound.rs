@@ -397,11 +397,17 @@ fn typing(client: &Client, data: &Option<String>) {
                         return None;
                     }
                 };
+            // A sender missing from the bulk answer (not in the server's
+            // online set at that instant) is resolved alone.
             let sender_perms = match perms.get(&sender) {
                 Some(p) => *p,
-                None => crate::permcache::channel(&mut conn, &sender, &channel)
-                    .await
-                    .ok()?,
+                None => match crate::permcache::channel(&mut conn, &sender, &channel).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        sender_resolve_failed(&channel, &sender, &crate::logx::err_text(&e));
+                        return None;
+                    }
+                },
             };
             if !super::can_read(sender_perms) {
                 return None;
@@ -426,6 +432,29 @@ fn typing(client: &Client, data: &Option<String>) {
         };
         let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
     });
+}
+
+/// init_callbacks.go's "typing sender permission resolve failed": the
+/// attributes of hubLogger.Error in Go's order (area, channel_id, user_id,
+/// err), logged with the background context.
+fn sender_resolve_failure(channel: &str, sender: &str, err: &str) -> [(&'static str, String); 4] {
+    [
+        ("area", "typing".to_string()),
+        ("channel_id", channel.to_string()),
+        ("user_id", sender.to_string()),
+        ("err", crate::redact::redact_secrets(err)),
+    ]
+}
+
+fn sender_resolve_failed(channel: &str, sender: &str, err: &str) {
+    let attrs = sender_resolve_failure(channel, sender, err);
+    eprintln!(
+        "ERROR server typing sender permission resolve failed area=typing channel_id={channel} user_id={sender} err={err}"
+    );
+    let attrs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    crate::logx::Rec::error("server", "typing sender permission resolve failed")
+        .strs(&attrs)
+        .forward();
 }
 
 /// handleDMTyping and dmTypingCallback: to the conversation's other member.
@@ -506,6 +535,18 @@ mod tests {
         assert!(f[1].boolean());
         assert!(decode_data(&Some(r#"{"status":1}"#.into()), &[("status", Kind::Str)]).is_none());
         assert!(decode_data(&Some(r#""x""#.into()), &[("status", Kind::Str)]).is_none());
+    }
+
+    #[test]
+    fn typing_sender_failure_record_has_gos_attributes() {
+        let attrs = sender_resolve_failure("c1", "u1", "pq: boom password=hunter2");
+        let keys: Vec<&str> = attrs.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["area", "channel_id", "user_id", "err"]);
+        assert_eq!(attrs[0].1, "typing");
+        assert_eq!(attrs[1].1, "c1");
+        assert_eq!(attrs[2].1, "u1");
+        // pkg.ErrText: the redacted text.
+        assert_eq!(attrs[3].1, "pq: boom password=***");
     }
 
     #[test]
