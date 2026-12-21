@@ -700,6 +700,51 @@ mod tests {
         ));
     }
 
+    fn oembed(reply: &str) -> fetch::FetchResult<Preview> {
+        let port = serve(vec![reply.as_bytes().to_vec()]);
+        let base = format!("http://127.0.0.1:{port}/oembed");
+        fetch_youtube_oembed(
+            Client {
+                allow_private: true,
+            },
+            base.as_bytes(),
+            b"https://youtu.be/x?a=1&b=2",
+            Instant::now() + Duration::from_secs(8),
+        )
+    }
+
+    #[test]
+    fn youtube_oembed() {
+        let body = r#"{"title":"T <1>","author_name":"A","thumbnail_url":"https://i/x.jpg","title":"last <wins>"}"#;
+        let p = oembed(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .unwrap();
+        assert_eq!(p.url, b"https://youtu.be/x?a=1&b=2");
+        // encoding/json keeps the last of a repeated key.
+        assert_eq!(p.title.as_deref(), Some(&b"last <wins>"[..]));
+        assert_eq!(p.description.as_deref(), Some(&b"A"[..]));
+        assert_eq!(p.image_url.as_deref(), Some(&b"https://i/x.jpg"[..]));
+        assert_eq!(p.site_name.as_deref(), Some(&b"YouTube"[..]));
+        let empty = r#"{"title":"","author_name":"A"}"#;
+        assert!(matches!(
+            oembed(&format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{empty}",
+                empty.len()
+            )),
+            Err(FetchErr::Upstream(_))
+        ));
+        assert!(matches!(
+            oembed("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+            Err(FetchErr::Upstream(_))
+        ));
+        assert!(matches!(
+            oembed("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nnope!"),
+            Err(FetchErr::Upstream(_))
+        ));
+    }
+
     #[test]
     fn times_out() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
