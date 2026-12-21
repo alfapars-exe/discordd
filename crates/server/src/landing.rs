@@ -430,9 +430,8 @@ fn dir_list(ctx: &Ctx, dir: &Path, modtime: Option<i64>) -> Response<Body> {
         } else {
             Body::from(body)
         })
-    } else if head {
-        Response::new(Body::empty())
     } else {
+        // A HEAD answer carries neither the length nor the body.
         let chunk: Result<_, std::io::Error> = Ok(axum::body::Bytes::from(body));
         Response::new(Body::from_stream(futures_stream_once(chunk)))
     };
@@ -795,8 +794,10 @@ mod registry {
                 break None;
             }
             let units: Vec<u16> = buf[..len as usize]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             break Some(from_wide(&units));
         };

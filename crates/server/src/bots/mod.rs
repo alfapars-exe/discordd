@@ -3,7 +3,10 @@
 //! RequestTransfer, ListIncomingTransfers and ResolveTransfer.
 //!
 //! The application registry (manifests, installs, actions, invocations)
-//! and the game grants are not ported and still answer 501.
+//! is in `apps`, the game identities and grants in `games`.
+
+pub mod apps;
+pub mod games;
 
 use crate::admin::bots::{BOT_TOKEN_PREFIX, hash_bot_token};
 use crate::auth::repo::random_hex;

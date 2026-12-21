@@ -8,7 +8,7 @@
 // Usage: node contract/parity/landing.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import http from "node:http";
-import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { open } from "./harness.mjs";
@@ -185,8 +185,12 @@ try {
   out.withIndexIMS = await get("/static/landing/", { "If-Modified-Since": LM });
   out.withIndexDirIMS = await get("/static/landing/", { "If-Modified-Since": "Sat, 20 Dec 2025 08:30:00 GMT" });
   out.indexStill = await get("/static/landing/index.html");
-  // A directory named index.html is not an index.
-  put("sub/index.html", "x");
+  // A listing longer than net/http's 2048-byte buffer goes out chunked.
+  rmSync(join(dir, "index.html"));
+  for (let i = 0; i < 60; i++) put(`a-rather-long-landing-file-name-${String(i).padStart(2, "0")}.txt`, "x");
+  utimesSync(dir, DIR_MTIME, DIR_MTIME);
+  out.longListing = await get("/static/landing/");
+  out.longListingHead = await get("/static/landing/", {}, "HEAD");
 } catch (e) {
   out.error = String(e.stack || e);
 }
