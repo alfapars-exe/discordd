@@ -848,8 +848,7 @@ impl Dms {
         if !ids.is_empty() {
             // HUB: notification_read {ids, unread counts} to the caller.
         }
-        // HUB: dm_read {dm_channel_id, user_id, last_read_message_id,
-        // unread_count} to the caller (the outbox dm_read row is per user too).
+        // HUB: dm_read is durable (outbox, per-user row), not broadcast here.
         Ok(())
     }
 
@@ -866,8 +865,7 @@ impl Dms {
             Ok(count)
         }
         .await;
-        // HUB: dm_read {dm_channel_id, user_id, last_read_message_id,
-        // unread_count} to the caller.
+        // HUB: dm_read is durable (outbox, per-user row), not broadcast here.
         result.map_err(|f| f.bare("mark DM unread"))
     }
 
