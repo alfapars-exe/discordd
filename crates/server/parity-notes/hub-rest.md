@@ -45,7 +45,20 @@ recovery codes), change e-mail, admin unban and set-admin.
 
 ## Parity result
 
-`hub-rest.mjs`: identical against Go (see the end of this file for the run).
+`hub-rest.mjs`: identical against Go (ports 9210/9211). Frames that carry
+`dm_sequence` (the durable DM outbox: the trigger-written
+`dm_channel_status_change` and the dm_request `notification_create` that
+accepting a friend with a pending DM produces) are filtered out: Go sends
+them from its DM delivery worker, and the Rust DM worker does not publish yet
+(the dms domain's own HUB TODO in `dms/delivery.rs`).
+
+Other scripts run on the same build: friends, users, profile, notifications,
+account, mfa-login, lifecycle, admin-badges-users, admin, uploads-expressions,
+server-events and ws are identical. uploads-avatar (Go's cached user leaves an
+old wallpaper file, uploads.md) and email (`Accept-Encoding: gzip`,
+email-notify-export.md) show only their documented differences. path-ids
+differs only on group-DM routes (rate-limit wording and a 500 where Go
+answers 429), which this change does not touch.
 
 Covered: friend request create/accept (with a pending DM and both settles),
 decline, cancel, remove; block (with and without a friendship) and unblock;
