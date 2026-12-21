@@ -9,6 +9,7 @@ pub mod audit_list;
 pub mod badges;
 pub mod bots;
 pub mod clientlog;
+pub mod feedback;
 pub mod livekit;
 pub mod logs;
 pub mod reports;
@@ -24,6 +25,9 @@ pub struct Admin {
     pub pool: PgPool,
     pub app_log: applog::AppLog,
     pub client_log_buckets: clientlog::Buckets,
+    /// limiters.Feedback: 2 a minute, then a 30 s cooldown.
+    pub feedback_limiter: crate::ratelimit::MessageRateLimiter,
+    pub upload_dir: String,
 }
 
 impl Admin {
@@ -32,7 +36,18 @@ impl Admin {
             pool,
             app_log,
             client_log_buckets: clientlog::Buckets::new(),
+            feedback_limiter: crate::ratelimit::MessageRateLimiter::new(
+                2,
+                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(30),
+            ),
+            upload_dir: crate::uploads::upload_dir_from_env(),
         }
+    }
+
+    /// The periodic sweep of the limiter buckets.
+    pub fn sweep(&self) {
+        self.feedback_limiter.cleanup();
     }
 }
 

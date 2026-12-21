@@ -243,6 +243,21 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "Admin.MigrateServerInstance",
         crate::admin::livekit::migrate_server,
     );
+    map.insert("Feedback.CreateTicket", crate::admin::feedback::create);
+    map.insert("Feedback.ListMyTickets", crate::admin::feedback::list_mine);
+    map.insert("Feedback.GetTicket", crate::admin::feedback::get);
+    map.insert("Feedback.AddReply", crate::admin::feedback::add_reply);
+    map.insert("Feedback.DeleteTicket", crate::admin::feedback::delete);
+    map.insert(
+        "Feedback.AdminListTickets",
+        crate::admin::feedback::admin_list,
+    );
+    map.insert("Feedback.AdminGetTicket", crate::admin::feedback::admin_get);
+    map.insert("Feedback.AdminReply", crate::admin::feedback::admin_reply);
+    map.insert(
+        "Feedback.AdminUpdateStatus",
+        crate::admin::feedback::admin_status,
+    );
     map.insert("Report.CreateReport", crate::admin::reports::create);
     map.insert("Admin.ListReports", crate::admin::reports::list);
     map.insert(

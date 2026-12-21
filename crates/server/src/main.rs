@@ -246,6 +246,7 @@ async fn main() {
             sweeper.auth.sweep();
             sweeper.social.limiter.cleanup();
             sweeper.messages.sweep();
+            sweeper.admin.sweep();
         }
     });
 
