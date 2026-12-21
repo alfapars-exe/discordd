@@ -7,10 +7,11 @@
 // the 32 KB read limit, and the bot gateway (refusals, read-only delivery,
 // inbound ops ignored), the queue waker (its LISTEN connection and a
 // psql-written message delivered through NOTIFY), the close handshake (the
-// Close frame the server echoes) and, after a restart, the enabled legacy
-// ?token= path. Run once per server and diff.
-// HICHAT_WS_KNOWN_DIFFERENCES=1 adds `knownDifferences`: the Close frames
-// whose echo the Rust server cannot make equal (crates/server/parity-notes/hub.md).
+// Close frame the server echoes) and its answers to malformed frames (Close
+// 1002 with gorilla's text) and, after a restart, the enabled legacy ?token=
+// path. Run once per server and diff.
+// HICHAT_WS_KNOWN_DIFFERENCES=1 adds `knownDifferences`: the frames whose
+// answer the Rust server cannot make equal (crates/server/parity-notes/hub.md).
 // Every client speaks raw RFC 6455 over node:http, so the refusals' status,
 // headers and body are visible and frames are read exactly as sent. Frames
 // are compared per client and per step as a sorted set (presence callbacks
@@ -286,7 +287,7 @@ try {
   out.notifyDeliveryLate = await step(all, 2500);
   out.wakerErrors = h.log().split("\n").filter((l) => /listen|queue.?wake/i.test(l) && /error|fail/i.test(l)).length;
 
-  // ---- the close handshake. Each case is its own
+  // ---- the close handshake and malformed frames. Each case is its own
   // connection of a user nobody shares a server with; the tickets come from
   // another address so they do not use up the ws-ticket limit.
   const probe = async (send, settle = 1500) => {
@@ -302,17 +303,52 @@ try {
     c.socket.destroy();
     return r;
   };
+  const text = (v, o = {}) => rawFrame({ op: 1, payload: typeof v === "string" ? v : JSON.stringify(v), ...o });
+  const hb = JSON.stringify({ op: "heartbeat" });
+  // `{"op":"heartbeat","x":"<0xFF>"}`: not UTF-8.
+  const notUtf8 = Buffer.concat([Buffer.from('{"op":"heartbeat","x":"'), Buffer.from([0xff]), Buffer.from('"}')]);
   out.closeHandshake = {
     // The client waits for the echo, as a browser does.
     noStatus: await probe(rawFrame({ op: 8 })),
     normal: await probe(rawFrame({ op: 8, payload: closePayload(1000) })),
     goingAway: await probe(rawFrame({ op: 8, payload: closePayload(1001) })),
     application: await probe(rawFrame({ op: 8, payload: closePayload(4000) })),
+    // A one-byte payload has no status: the echo is empty.
+    oneByte: await probe(rawFrame({ op: 8, payload: Buffer.from([0x03]) })),
+  };
+  out.frames = {
+    // Accepted: a fragmented message, a ping between its fragments, a
+    // binary message.
+    fragmented: await probe([text(hb.slice(0, 5), { fin: false }), rawFrame({ op: 9, payload: "p" }), rawFrame({ op: 0, payload: hb.slice(5) })], 600),
+    binary: await probe(rawFrame({ op: 2, payload: hb }), 600),
+    binaryNotUtf8: await probe(rawFrame({ op: 2, payload: notUtf8 }), 600),
+    // Refused with Close 1002 and gorilla's text.
+    unmasked: await probe(text(hb, { masked: false })),
+    rsv1: await probe(text(hb, { rsv: 0x40 })),
+    reservedData: await probe(rawFrame({ op: 3, payload: "x" })),
+    reservedControl: await probe(rawFrame({ op: 11, payload: "x" })),
+    reservedControlNoFin: await probe(rawFrame({ op: 11, fin: false, payload: "x" })),
+    bigControl: await probe(rawFrame({ op: 9, payload: "p".repeat(126) })),
+    fragmentedControl: await probe(rawFrame({ op: 9, fin: false, payload: "p" })),
+    strayContinuation: await probe(rawFrame({ op: 0, payload: "x" })),
+    dataBeforeFin: await probe([text("{", { fin: false }), text(hb)]),
+    reservedInsideFragments: await probe([text("{", { fin: false }), rawFrame({ op: 5, payload: "x" })]),
+    // The read limit counts the fragments of one message together.
+    bigFragments: await probe([text("x".repeat(20000), { fin: false }), rawFrame({ op: 0, payload: "x".repeat(20000) })]),
   };
   if (process.env.HICHAT_WS_KNOWN_DIFFERENCES === "1") {
     out.knownDifferences = {
       closeReason: await probe(rawFrame({ op: 8, payload: closePayload(1000, "bye") })),
       closeBadCode: await probe(rawFrame({ op: 8, payload: closePayload(1005) })),
+      closeNotUtf8: await probe(rawFrame({ op: 8, payload: Buffer.concat([closePayload(1000), Buffer.from([0xff])]) })),
+      rsv2: await probe(text(hb, { rsv: 0x20 })),
+      rsv3: await probe(text(hb, { rsv: 0x10 })),
+      twoViolations: await probe(text(hb, { rsv: 0x40, masked: false })),
+      bigControlNoFin: await probe(rawFrame({ op: 9, fin: false, payload: "p".repeat(126) })),
+      // The same bytes as `binaryNotUtf8`, as a text message.
+      textNotUtf8: await probe(rawFrame({ op: 1, payload: notUtf8 }), 600),
+      // gorilla answers on the two header bytes; the payload never comes.
+      headerOnly: await probe(Buffer.from([0x81, 0x05])),
     };
   }
 

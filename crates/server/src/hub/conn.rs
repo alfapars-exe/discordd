@@ -29,7 +29,7 @@ use tokio::time::Instant;
 /// client.go writeWait.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 /// gorilla conn.go writeWait: the deadline of the control frames gorilla
-/// writes from inside a read (the close echo).
+/// writes from inside a read (the close echo, 1002 and 1009).
 const CONTROL_WAIT: Duration = Duration::from_secs(1);
 /// client.go pongWait.
 const PONG_WAIT: Duration = Duration::from_secs(90);
@@ -715,7 +715,7 @@ impl Validator {
     }
 }
 
-async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> bool {
+async fn close(socket: &mut WebSocket, code: u16, reason: &str) -> bool {
     let frame = Message::Close(Some(CloseFrame {
         code,
         reason: reason.into(),
@@ -724,6 +724,17 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> bool 
         tokio::time::timeout(WRITE_WAIT, socket.send(frame)).await,
         Ok(Ok(()))
     )
+}
+
+/// A Close frame gorilla writes by itself while reading (WriteControl with
+/// its own one-second deadline). `None` is the empty frame
+/// FormatCloseMessage gives for "no status received".
+async fn control_close(socket: &mut WebSocket, frame: Option<(u16, &str)>) {
+    let frame = Message::Close(frame.map(|(code, reason)| CloseFrame {
+        code,
+        reason: reason.into(),
+    }));
+    let _ = tokio::time::timeout(CONTROL_WAIT, socket.send(frame)).await;
 }
 
 /// Runs `step` unless the hub retires the connection first (None).
@@ -739,6 +750,74 @@ async fn unless_dropped<T>(client: &Client, step: impl Future<Output = T>) -> Op
         biased;
         () = client.dropped() => None,
         v = step => Some(v),
+    }
+}
+
+/// What gorilla does about a read that tungstenite failed.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadFailure {
+    /// handleProtocolError: Close 1002 with this text, then the read fails.
+    Protocol(String),
+    /// A close payload of one byte: gorilla takes it as a Close without a
+    /// status, and its close handler echoes an empty Close frame.
+    EmptyClose,
+    /// SetReadLimit: Close 1009 with no text.
+    TooBig,
+    /// EOF inside the stream: close 1006 "unexpected EOF", only logged.
+    Eof,
+    /// Nothing is written (a network error; and invalid UTF-8, where
+    /// tungstenite cannot tell a text message, which gorilla does not
+    /// check, from a close reason; see parity-notes/hub.md).
+    Silent,
+}
+
+/// Maps the error of `WebSocket::recv` to gorilla's answer, by its text:
+/// tungstenite is not a direct dependency, so its error type cannot be
+/// named here. The texts are tungstenite 0.29's (error.rs); gorilla's are
+/// advanceFrame's (conn.go).
+fn read_failure(text: &str) -> ReadFailure {
+    if text.contains("Message too long") {
+        return ReadFailure::TooBig;
+    }
+    let Some(protocol) = text.strip_prefix("WebSocket protocol error: ") else {
+        return ReadFailure::Silent;
+    };
+    let opcode = |n: &str| ReadFailure::Protocol(format!("bad opcode {n}"));
+    let fixed = |s: &str| ReadFailure::Protocol(s.to_string());
+    if protocol == "Connection reset without closing handshake" {
+        ReadFailure::Eof
+    } else if protocol == "Invalid close sequence" {
+        ReadFailure::EmptyClose
+    } else if protocol == "Received an unmasked frame from client" {
+        fixed("bad MASK")
+    } else if let Some(n) = protocol
+        // A reserved opcode fails on the frame header, as in gorilla; the
+        // two "Unknown" texts are what the later checks would say.
+        .strip_prefix("Encountered invalid opcode: ")
+        .or_else(|| protocol.strip_prefix("Unknown control frame type: "))
+        .or_else(|| protocol.strip_prefix("Unknown data frame type: "))
+    {
+        opcode(n)
+    } else if protocol.starts_with("Control frame too big") {
+        fixed("len > 125 for control")
+    } else if protocol == "Fragmented control frame" {
+        fixed("FIN not set on control")
+    } else if protocol == "Continue frame but nothing to continue" {
+        fixed("continuation after FIN")
+    } else if let Some(kind) = protocol.strip_prefix("While waiting for more fragments received: ")
+    {
+        // A reserved data opcode in the middle of a fragmented message is
+        // still gorilla's "bad opcode".
+        match kind.strip_prefix("RESERVED_DATA_") {
+            Some(n) => opcode(n),
+            None => fixed("data before FIN"),
+        }
+    } else if protocol == "Reserved bits are non-zero" {
+        // tungstenite does not say which bit. RSV1 is the one a client
+        // sets in practice (a compressed frame nobody negotiated).
+        fixed("RSV1 set")
+    } else {
+        ReadFailure::Silent
     }
 }
 
@@ -853,13 +932,21 @@ async fn pump(
                         return;
                     }
                     Some(Err(e)) => {
-                        // SetReadLimit: gorilla answers 1009 before failing.
-                        let text = e.to_string();
-                        if text.contains("Message too long") {
-                            let _ = close(&mut socket, 1009, "").await;
-                        } else if text.contains("reset without closing handshake") {
-                            // gorilla: EOF inside the stream is close 1006.
-                            unexpected_close(client, 1006, "unexpected EOF");
+                        // The stream has ended for tungstenite, but it
+                        // still writes: gorilla's Close goes out first.
+                        let answer = match read_failure(&e.to_string()) {
+                            ReadFailure::Protocol(text) => Some(Some((1002, text))),
+                            ReadFailure::TooBig => Some(Some((1009, String::new()))),
+                            ReadFailure::EmptyClose => Some(None),
+                            ReadFailure::Eof => {
+                                unexpected_close(client, 1006, "unexpected EOF");
+                                None
+                            }
+                            ReadFailure::Silent => None,
+                        };
+                        if let Some(frame) = answer {
+                            let frame = frame.as_ref().map(|(code, text)| (*code, text.as_str()));
+                            let _ = unless_dropped(client, control_close(&mut socket, frame)).await;
                         }
                         return;
                     }
@@ -915,6 +1002,63 @@ mod tests {
         let mut listed = OK.to_vec();
         listed.push(("origin", "capacitor://localhost"));
         assert_eq!(status(&listed), None);
+    }
+
+    #[test]
+    fn read_failures_get_gorillas_answer() {
+        let protocol = |tungstenite: &str, gorilla: &str| {
+            assert_eq!(
+                read_failure(&format!("WebSocket protocol error: {tungstenite}")),
+                ReadFailure::Protocol(gorilla.to_string()),
+                "{tungstenite}"
+            );
+        };
+        protocol("Received an unmasked frame from client", "bad MASK");
+        protocol("Encountered invalid opcode: 11", "bad opcode 11");
+        protocol("Encountered invalid opcode: 3", "bad opcode 3");
+        protocol("Unknown control frame type: 11", "bad opcode 11");
+        protocol("Unknown data frame type: 3", "bad opcode 3");
+        protocol(
+            "Control frame too big (payload must be 125 bytes or less)",
+            "len > 125 for control",
+        );
+        protocol("Fragmented control frame", "FIN not set on control");
+        protocol(
+            "Continue frame but nothing to continue",
+            "continuation after FIN",
+        );
+        protocol(
+            "While waiting for more fragments received: TEXT",
+            "data before FIN",
+        );
+        protocol(
+            "While waiting for more fragments received: BINARY",
+            "data before FIN",
+        );
+        protocol(
+            "While waiting for more fragments received: RESERVED_DATA_5",
+            "bad opcode 5",
+        );
+        protocol("Reserved bits are non-zero", "RSV1 set");
+        assert_eq!(
+            read_failure("WebSocket protocol error: Invalid close sequence"),
+            ReadFailure::EmptyClose
+        );
+        assert_eq!(
+            read_failure("WebSocket protocol error: Connection reset without closing handshake"),
+            ReadFailure::Eof
+        );
+        assert_eq!(
+            read_failure("Space limit exceeded: Message too long: 40000 > 32768"),
+            ReadFailure::TooBig
+        );
+        for silent in [
+            "UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 26",
+            "IO error: connection reset",
+            "WebSocket protocol error: Remote sent after having closed",
+        ] {
+            assert_eq!(read_failure(silent), ReadFailure::Silent, "{silent}");
+        }
     }
 
     // removeClient closes the socket under a blocked write; a Close kick
