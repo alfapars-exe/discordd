@@ -569,5 +569,20 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("EmailCampaign.CreateDraft", crate::campaign::create_draft);
     map.insert("EmailCampaign.Preview", crate::campaign::preview);
     map.insert("EmailCampaign.Publish", crate::campaign::publish);
+    map.insert("d.botHandler.Create", crate::bots::create);
+    map.insert("d.botHandler.List", crate::bots::list);
+    map.insert("d.botHandler.Revoke", crate::bots::revoke);
+    map.insert(
+        "d.botHandler.RequestTransfer",
+        crate::bots::request_transfer,
+    );
+    map.insert(
+        "d.botHandler.ListIncomingTransfers",
+        crate::bots::list_incoming_transfers,
+    );
+    map.insert(
+        "d.botHandler.ResolveTransfer",
+        crate::bots::resolve_transfer,
+    );
     map
 }
