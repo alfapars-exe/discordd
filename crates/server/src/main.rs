@@ -37,6 +37,7 @@ mod handlers;
 mod hub;
 mod jwt;
 mod maintenance;
+mod media;
 mod messages;
 mod migrate;
 mod msgextras;
@@ -248,6 +249,13 @@ async fn main() {
         env("LIVEKIT_API_KEY").unwrap_or_default(),
         env("LIVEKIT_API_SECRET").unwrap_or_default(),
     );
+    let media = media::Media::new(
+        pool.clone(),
+        uploads::upload_dir_from_env(),
+        media::max_upload_from_env().unwrap_or_else(|| fatal("invalid UPLOAD_MAX_SIZE")),
+    );
+    // StartVoiceUsageDelivery.
+    media::voice_usage::start(pool.clone());
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -282,6 +290,7 @@ async fn main() {
             dms,
             devices,
             groups,
+            media,
         },
     ));
     let poller = app.clone();
@@ -304,6 +313,7 @@ async fn main() {
             sweeper.email.sweep();
             sweeper.dms.sweep();
             sweeper.groups.sweep();
+            sweeper.media.sweep();
         }
     });
 

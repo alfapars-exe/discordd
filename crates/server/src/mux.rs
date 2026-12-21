@@ -177,7 +177,7 @@ pub fn path_unescape(s: &str) -> String {
 }
 
 /// `bytes` as a String, each byte of an invalid UTF-8 sequence a NUL.
-fn bytes_with_nul(bytes: &[u8]) -> String {
+pub(crate) fn bytes_with_nul(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());

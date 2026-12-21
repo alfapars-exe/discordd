@@ -456,5 +456,50 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "GroupDMDeviceRoster.Get",
         crate::groups::handlers::device_roster,
     );
+    map.insert("MediaLabel.Get", crate::media::media_label::get);
+    map.insert("MediaLabel.Set", crate::media::media_label::set);
+    map.insert("MediaLabel.Delete", crate::media::media_label::delete);
+    map.insert("Cosmetic.GetMine", crate::media::cosmetics::get_mine);
+    map.insert("Cosmetic.Equip", crate::media::cosmetics::equip);
+    map.insert(
+        "Cosmetic.SetPlainServer",
+        crate::media::cosmetics::set_plain_server,
+    );
+    map.insert(
+        "Cosmetic.LookupGlobal",
+        crate::media::cosmetics::lookup_global,
+    );
+    map.insert(
+        "Cosmetic.ServerCosmetics",
+        crate::media::cosmetics::server_cosmetics,
+    );
+    map.insert("GameJoin.Targets", crate::media::game_join::targets);
+    map.insert("GameJoin.Mint", crate::media::game_join::mint);
+    map.insert("GameJoin.Consume", crate::media::game_join::consume);
+    map.insert("ClipRecording.Consent", crate::media::clips::consent);
+    map.insert("ClipRecording.Start", crate::media::clips::start);
+    map.insert("ClipRecording.Stop", crate::media::clips::stop);
+    map.insert("Entrance.ListMine", crate::media::entrance::list_mine);
+    map.insert("Entrance.Upload", crate::media::entrance::upload);
+    map.insert("Entrance.Rename", crate::media::entrance::rename);
+    map.insert("Entrance.Delete", crate::media::entrance::delete);
+    map.insert(
+        "Entrance.PutSelection",
+        crate::media::entrance::put_selection,
+    );
+    map.insert("Entrance.GetSettings", crate::media::entrance::get_settings);
+    map.insert(
+        "Entrance.PatchSettings",
+        crate::media::entrance::patch_settings,
+    );
+    map.insert("Entrance.SetChannel", crate::media::entrance::set_channel);
+    map.insert("Entrance.ListMutes", crate::media::entrance::list_mutes);
+    map.insert("Entrance.Mute", crate::media::entrance::mute);
+    map.insert("Entrance.Unmute", crate::media::entrance::unmute);
+    map.insert("Soundboard.List", crate::media::soundboard::list);
+    map.insert("Soundboard.Create", crate::media::soundboard::create);
+    map.insert("Soundboard.Update", crate::media::soundboard::update);
+    map.insert("Soundboard.Delete", crate::media::soundboard::delete);
+    map.insert("Soundboard.Play", crate::media::soundboard::play);
     map
 }
