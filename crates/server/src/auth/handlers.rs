@@ -763,6 +763,12 @@ pub fn forgot_password(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     eprintln!(
                         "ERROR auth AUTH_RECOVERY_FAILED password recovery attempt could not complete"
                     );
+                    crate::logx::diagnostic_error(
+                        200,
+                        "AUTH_RECOVERY_FAILED",
+                        "internal",
+                        "password recovery attempt could not complete",
+                    );
                 }
                 goresp::success(
                     StatusCode::OK,

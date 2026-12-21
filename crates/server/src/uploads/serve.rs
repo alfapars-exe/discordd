@@ -65,6 +65,12 @@ pub fn serve(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                     "ERROR media access lookup failed request_id={} err={e}",
                     ctx.request_id
                 );
+                crate::logx::diagnostic_error(
+                    500,
+                    "HTTP_INTERNAL",
+                    "internal",
+                    &crate::logx::err_text(&e),
+                );
                 return goresp::write_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "media access lookup failed",

@@ -93,31 +93,64 @@ async fn sweep(pool: &PgPool) {
         eprintln!(
             "ERROR maintenance expired session sweep failed: failed to delete expired sessions: {e}"
         );
+        maintenance_error(
+            "expired session sweep failed",
+            &format!(
+                "failed to delete expired sessions: {}",
+                crate::logx::db_err_text(&e)
+            ),
+        );
     }
     if let Err(e) = crate::export::purge_expired(pool).await {
         eprintln!("ERROR maintenance expired data export cleanup failed: {e}");
+        maintenance_error("expired data export cleanup failed", &e);
     }
     match sqlx::query("DELETE FROM link_previews WHERE fetched_at < $1::timestamptz")
         .bind(link_preview_cutoff(gotime::now_nanos()))
         .execute(pool)
         .await
     {
-        Err(e) => eprintln!("ERROR maintenance link preview sweep failed: {e}"),
+        Err(e) => {
+            eprintln!("ERROR maintenance link preview sweep failed: {e}");
+            maintenance_error("link preview sweep failed", &crate::logx::db_err_text(&e));
+        }
         Ok(r) if r.rows_affected() > 0 => eprintln!(
             "INFO maintenance link preview sweep deleted_rows={}",
             r.rows_affected()
         ),
         Ok(_) => {}
     }
+    // censusOrphans: the failed checks join into one error.
+    let mut errs = Vec::new();
     for (table, reason, sql) in ORPHAN_CHECKS {
         match sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await {
-            Err(e) => eprintln!("ERROR maintenance orphan census failed: {table}: {e}"),
-            Ok(n) if n > 0 => eprintln!(
-                "WARN maintenance orphaned rows detected table={table} orphan_rows={n} reason=\"{reason}\""
-            ),
+            Err(e) => {
+                eprintln!("ERROR maintenance orphan census failed: {table}: {e}");
+                errs.push(format!("{table}: {}", crate::logx::db_err_text(&e)));
+            }
+            Ok(n) if n > 0 => {
+                eprintln!(
+                    "WARN maintenance orphaned rows detected table={table} orphan_rows={n} reason=\"{reason}\""
+                );
+                crate::logx::Rec::warn("maintenance", "orphaned rows detected")
+                    .str("table", table)
+                    .raw("orphan_rows", n)
+                    .str("reason", reason)
+                    .forward();
+            }
             Ok(_) => {}
         }
     }
+    if !errs.is_empty() {
+        maintenance_error("orphan census failed", &errs.join("\n"));
+    }
+}
+
+/// The maintenance logger's Error with its `err`.
+fn maintenance_error(message: &str, err: &str) {
+    crate::logx::Rec::error("maintenance", message)
+        .err("err", err)
+        .forward();
 }
 
 #[cfg(test)]

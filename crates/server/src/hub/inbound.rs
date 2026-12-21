@@ -389,6 +389,11 @@ fn typing(client: &Client, data: &Option<String>) {
                         eprintln!(
                             "ERROR server typing bulk permission resolve failed area=typing channel_id={channel} err={e}"
                         );
+                        crate::logx::Rec::error("server", "typing bulk permission resolve failed")
+                            .str("area", "typing")
+                            .str("channel_id", &channel)
+                            .err("err", &crate::logx::err_text(&e))
+                            .forward();
                         return None;
                     }
                 };

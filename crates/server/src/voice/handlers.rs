@@ -231,6 +231,7 @@ pub fn voice_states(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                     "ERROR failed to resolve voice state visibility request_id={} err={e:?}",
                     ctx.request_id
                 );
+                crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &e);
                 error_message(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "failed to resolve voice state visibility",
@@ -262,6 +263,13 @@ pub(crate) async fn states_sync(viewer: &str, servers: &[String]) -> String {
                 eprintln!(
                     "ERROR ws.handler voice state snapshot visibility filtering failed user_id={viewer} err={e:?}"
                 );
+                crate::logx::Rec::error(
+                    "ws.handler",
+                    "voice state snapshot visibility filtering failed",
+                )
+                .str("user_id", viewer)
+                .err("err", &e)
+                .forward();
             }
             list
         }
@@ -269,6 +277,13 @@ pub(crate) async fn states_sync(viewer: &str, servers: &[String]) -> String {
             eprintln!(
                 "ERROR ws.handler voice state snapshot visibility filtering failed user_id={viewer} err=\"context deadline exceeded\""
             );
+            crate::logx::Rec::error(
+                "ws.handler",
+                "voice state snapshot visibility filtering failed",
+            )
+            .str("user_id", viewer)
+            .err("err", "context deadline exceeded")
+            .forward();
             Vec::new()
         }
     };

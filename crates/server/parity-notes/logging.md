@@ -1,4 +1,4 @@
-# Warn/error log records copied into app_logs (branch `server/w3-game`)
+# Warn/error log records copied into app_logs (branches `server/w3-game`, `server/w4-logs`)
 
 Module: `crates/server/src/logx.rs`.
 
@@ -9,64 +9,173 @@ Go's `pkg/logx` pipeline with `logx.SetAppSink(svcs.AppLog.ConsumeRecord)`
 its `event_kind` is `http_access`, it carries `skip_app_log=true`, or its
 component starts with `service.applog` / `app_log.`.
 
-- The record: `component` first (logx.Component), then its attributes.
-  The message is bounded to 1024 bytes, string attributes to 4096, secret
+- The record (`logx::Rec`): `component` first (logx.Component; none for
+  the default logger, `Rec::bare`), then its attributes, string or raw
+  (numbers and booleans, budgeted unquoted as Go's JSON does). The
+  message is bounded to 1024 bytes, string attributes to 4096, secret
   keys become `***`, and attributes are kept within a 6500-byte JSON
   budget (minus the message), as `pipelineHandler.Handle` does.
+- The request context: `web::entry` runs every non-WebSocket request
+  inside a task-local `logx::Request` (RequestLogger's context: request
+  id, method, `diagnosticPath` path with invite codes masked, start time,
+  the `ClaimRequestError` flag and the matched route
+  `"METHOD /pattern"`). A record built with `.ctx()` (Go's `*Context` /
+  `LogAttrs(ctx, …)`) gets `request_id` appended when it has none, and
+  the row's request id, as the pipeline and `enqueue` do. Records logged
+  with `context.Background()` in Go are built without `.ctx()`.
 - `AppLogService.ConsumeRecord`: metadata = every attribute; level warn or
   error; category from the component (`voice`/`p2p` → voice, `auth` →
   auth, prefix `ws` → ws, `livekit` → livekit, else general), overridden
   by a `category` attribute; `user_id` / `server_id` from the attributes;
-  then the existing `AppLog::log` (its 48-key / 4600-byte bounds, event
-  code, component, error kind, the queue and the batched writer).
-- `logx.EmitAppEvent` (`logx::app_event`): `category`, `event_code`
-  (`event_code`, else `event`, else `APP_<LEVEL>`), `user_id`, then the
-  other metadata.
-- The sink is bound in `main.rs` right after `AppLog::start`; each record
-  is also printed to stderr.
+  then `AppLog::log` (48-key / 4600-byte bounds, event code, component,
+  error kind, the queue and the batched writer).
+- `logx.EmitAppEvent` (`logx::app_event`, `logx::app_event_ctx`):
+  `category`, `event_code` (`event_code`, else `event`, else
+  `APP_<LEVEL>`), with a request context `operation`, `path`,
+  `duration_ms`, then `user_id`, then the other metadata.
+- `Rec::log` prints and forwards; `Rec::forward` only forwards, so every
+  existing `eprintln!` line keeps its format and the copy is added next
+  to it.
+- `logx::db_err_text` / `err_text`: the text Go's driver gives an error
+  (`ERROR: <message> (SQLSTATE <code>)` for a PostgreSQL error, `sql: no
+  rows in result set`), for `err` attributes.
 
-Callers switched (the records a parity script reads):
+### HTTP diagnostics (pkg.DiagnosticError, RequestLogger, Recover)
 
-| Go | Rust |
-| --- | --- |
-| `ws.dispatch`: invalid message, bot inbound op rejected, rate limit exceeded, unknown op, invalid presence status, send buffer full | `hub/inbound.rs`, `hub.rs` |
-| `ws.handler`: origin not allowed, websocket upgrade failed (gorilla's handshake error texts), user info fetch failed | `hub/conn.rs` |
-| `Hub.logEvent` warn/error (`ws.hub`): WS connect invalid ticket, legacy `?token=` rejected, invalid token, scoped token, user lookup failed, token revoked, account suspended, bot on human gateway | `hub/conn.rs` |
+- `HTTP_INTERNAL` (`server error`, component `http`, error kind
+  `internal`, level error; attributes `event_code`, `error_kind`,
+  `status`, `request_id`, `method`, `path`, `err`, `operation`,
+  `duration_ms`): written by `goresp::error` for every 5xx (pkg.Error →
+  ErrorCtxErr inside the request logger), by `web::error_ctx_500`
+  (ErrorCtx), by `bots::internal` with the driver's error text, and by a
+  few handlers that answer a hand-written 500 where Go uses ErrorCtx
+  (uploads serve, badge icon, voice states, music, export).
+  `ErrorCtxCode`'s upstream/timeout kinds are written at Warn (music's
+  502/504 with `component=music`, `operation`).
+- `HTTP_UNREPORTED`: `web::entry` writes it for a 5xx that no handler
+  reported (`err` empty, plus `route` and a second `duration_ms`), e.g.
+  `ErrorWithMessage(503, …)`.
+- `HTTP_PANIC` (`panic recovered in HTTP handler`) for a caught panic.
+- `AUTH_RECOVERY_FAILED` (status 200) for a forgot-password attempt
+  that could not complete.
+- WebSocket and music-worker paths have no request context, as in Go;
+  there `goresp::error` logs pkg.Error's bare record (`server error`,
+  `status`, `err`, no component).
+- The link preview claims cached failures (no record) and writes
+  ErrorCtxCode's record with `component=link_preview`, `host` and its
+  own `duration_ms` (Warn for upstream/timeout).
+- `path` is `r.URL.Path`: escapes decoded, invalid UTF-8 as one U+FFFD
+  per run (pkg.SafeLogString).
 
-`hub/inbound.rs` now also decodes a `null` message as Go does (the zero
-Event: op `""`, so it is rate-limited and logged as an unknown op instead
-of an invalid message). `hub/conn.rs`'s handshake checks return gorilla's
-error text (`handshake_error`); the shared `upgrade()` keeps calling them
-unchanged.
+### Records routed
 
-Other `eprintln!` warn/error lines in the server are not routed yet; Go
-copies those records too (see "Known differences").
+- Hub (`ws.dispatch`, `ws.handler`, `ws.hub`): the inbound frame
+  warnings, refused connections, mute check failures, voice op field and
+  permission warnings (see `applog-copy.mjs`), and `WebSocket unexpected
+  close` for close codes 1006 (EOF without a close frame), 1011 and 1012
+  with gorilla's CloseError text. The other unexpected codes are an info
+  event in Go and are not written.
+- `service.member` `failed to notify profile update` with Go's err text
+  (errors.Join of the recipients' failures, encoding/json's
+  UnmarshalTypeError for a non-bool flag).
+- Auth (`auth`, category auth, request context): `Login failed: invalid
+  password`, `Login blocked: account suspended`, `password change
+  attempted with wrong current password`, `Refresh token reuse detected —
+  all sessions invalidated` (error, claims the request error, event code
+  `token_compromise_detected`), plus the reset-token and session
+  revocation warnings.
+- Services, with Go's component, message and attribute keys:
+  `service.message` (channel outbox/preparation, attachment fetch,
+  mention permission), the default logger's message attachment and send
+  completion records, `service.reaction`, `service.notification`,
+  `service.channel_message_notification`, `service.group_dm`,
+  `service.dm` (outbox, unread e-mail with category communication,
+  attachment and notification cleanup, staging cleanup),
+  `service.link_preview`, `service.saved`, `service.search`,
+  `message_reminders`, `server_event_notifications`,
+  `friend_anniversary_notifications`, `service.email_delivery`,
+  `service.channel`, `service.server`, `service.member`,
+  `service.friendship`, `service.upload_cleanup`,
+  `account_asset_cleanup`, `service.expression_clone`, `service.device`,
+  `service.auditlog`, `service.admin_user`, `service.admin_server`,
+  `service.musicbot` (sessions, queue caps, requester privacy, publisher
+  reconnects, playback persistence, yt-dlp diagnostics),
+  `handler.livekit_webhook` (all nine records), `voice` (fanout,
+  credits, moderation on join, permission recheck, the `voiceLogger`
+  records paired with each lifecycle `logError` row), `server` with
+  `area=voice|typing|presence`, `service.cosmetic`, `boot`,
+  `maintenance` (sweeps, orphan census), `service.e2ee`.
+- `music playback failed` and the AdminUpdateState / AdminDisconnectUser
+  permission failures are AppLogger rows in Go (not pipeline records)
+  and are written the same way.
 
-## Parity script
+## Parity scripts
 
-`contract/parity/applog-copy.mjs`: on a fresh database, a WebSocket
-client sends a JSON string, an array, `null`, an unknown op, a bad
-presence status and five `game_join_offer` frames (two over the limit);
-then refused connections (bad ticket, legacy token, foreign origin with a
-valid ticket, and a revoked token version and a suspended account, which
-both servers refuse at session validation before the gates that log, so
-they write no row). Rows written after a marker
-are compared (level, category, user, server, message, metadata, request
-id, event code, component, error kind, occurrence count) with ids and the
-peer port masked.
+- `contract/parity/applog-copy.mjs`: the hub records (unchanged).
+- `contract/parity/applog-http.mjs` (new): requests carry a fixed
+  `X-Request-Id`; rows written after a marker are compared with ids,
+  times and durations masked. It provokes: `HTTP_INTERNAL` from
+  CompleteInvocation (the statement PostgreSQL cannot prepare, err
+  `ERROR: could not determine data type of parameter $8 (SQLSTATE
+  42P18)`), `HTTP_UNREPORTED` from the GIF 503, the LiveKit webhook's
+  `failed to load keys` and its `HTTP_UNREPORTED` 500, `service.server`'s
+  missing platform LiveKit warning, `service.search`'s allow-list cap
+  (501 readable channels), the auth events above (login failures,
+  suspension, wrong current password, refresh-token reuse after the 5 s
+  grace).
 
-Result: Go (9270) and Rust (9271) outputs are identical.
+Result: Go and Rust outputs are identical for both scripts.
+
+Wider check (not committed): with a temporary harness change that
+appended every script's grouped `app_logs` rows to its output, the whole
+suite was run on both servers. Every warn/error row matches in level,
+category, event code, component, error kind, message, metadata keys and
+path; the remaining differences are `err` texts (listed below), info rows
+(`user fully disconnected`, LiveKit joins, which are direct AppLogger
+info rows), the diagnostics e-mail `bytes` count (timing) and the music
+bot's `connectBotToRoom: livekit dial failed` (media connection not
+ported). Every other
+parity script was also re-run on both servers (ports 9504/9512) after
+this change. All are identical except the three known, pre-existing
+differences: `path-ids` (the Windows 31/30-second cooldown lines),
+`uploads-avatar` (the wallpaper stale-user cache, parity-notes/uploads.md)
+and `voice-gaps` (its "rtc dials (Go only)" stderr line; stdout is
+identical).
+
+## Cannot be provoked from outside
+
+Background workers and failures that need a broken database, a full
+queue or an external service: outbox/claim/retention failures,
+notification and e-mail workers, music (yt-dlp, LiveKit publisher),
+voice lifecycle calls into LiveKit, upload cleanup, audit buffer
+overflow, maintenance sweep failures, e2ee backup tampering (possible
+with SQL but not covered), panics.
 
 ## Known differences
 
-- `invalid message from client`: Go's `err` is encoding/json's text. Rust
-  reproduces it when the document is not an object (`json: cannot
-  unmarshal <kind> into Go value of type ws.Event`); for syntax errors
-  and field type errors it writes `invalid message`.
-- `WS connect: invalid token` (legacy path, opt-in only) writes `invalid
-  token` as its error rather than the JWT library's text.
-- Warn/error records elsewhere (services, HTTP 5xx "server error"
-  diagnostics with their error text, voice, music, etc.) are still only
-  printed by the Rust server; the ones that already wrote `app_logs`
-  directly keep doing so. Route them through `crate::logx` as their
-  domains need it.
+- Invalid UTF-8 path ids: Rust's mux sends NUL instead of the bytes, so
+  PostgreSQL's refusal says `0x00` where Go's names the bytes (`0xff`,
+  `0xc3`, `0xe2 0x82 0x20`); Go's repository wrappers (`failed to delete
+  device: …`) are mostly not reproduced.
+- `err` texts: where the Rust code holds only a `GoError` (most domain
+  `internal(...)` helpers), the 5xx record's `err` is that error's text
+  (often `internal error`) rather than Go's wrapped driver text; sqlx
+  error texts that are not PostgreSQL errors keep their own wording;
+  Rust I/O errors add `(os error N)`; e-mail errors use Rust's text;
+  JWT/protojson verification texts in the webhook are not reproduced
+  (only a missing secret is told apart).
+- `invalid message from client` and the legacy `WS connect: invalid
+  token` write Rust's error text for syntax/field-type errors (as
+  before).
+- Go `path` is the decoded `r.URL.Path`; Rust uses the raw path (differs
+  only for `%xx` paths). `HTTP_PANIC`'s `panic_type`/`stack` are not Go's.
+- Not routed (no Rust code path, or Go logs before `SetAppSink` / after
+  it is cleared): startup repair and dependency warnings, owner-wait,
+  directory creation, p2p calls, JoinChannel cleanup and MoveUser
+  `logError` rows, hub marshal errors, the preview worker panic, DM
+  outbox completion, the channel notification actor lookup, the ban
+  notification e-mail, `handler.auth` media token failure (the Rust signer cannot
+  fail), `connectBotToRoom` (media connection not ported).
+- `voice state fanout online recipient limit exceeded` can be written
+  once per channel run rather than once per batch; yt-dlp search reports
+  `validation_ms` 0; the e-mail batch timeout logs `delivered=0`.

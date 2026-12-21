@@ -19,6 +19,7 @@ fn fail(e: CreateError, ctx: &Ctx) -> Response<Body> {
         CreateError::Go(g) => goresp::error(&g, &ctx.request_id),
         CreateError::Internal(msg) => {
             eprintln!("ERROR server error status=500 err={msg}");
+            crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &msg);
             goresp::error(&GoError::bare(Sentinel::Internal), &ctx.request_id)
         }
     }

@@ -356,6 +356,13 @@ impl Servers {
                 eprintln!(
                     "ERROR service.server failed to fetch file urls before server delete: {e}"
                 );
+                crate::logx::Rec::error(
+                    "service.server",
+                    "failed to fetch file urls before server delete",
+                )
+                .str("server_id", server)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
                 Vec::new()
             }
         };
@@ -933,9 +940,17 @@ impl Servers {
             instance = Some(id);
         } else {
             match least_loaded_platform_instance(&mut conn).await {
-                None => eprintln!(
-                    "WARN service.server no platform livekit instance available, creating server without voice"
-                ),
+                None => {
+                    eprintln!(
+                        "WARN service.server no platform livekit instance available, creating server without voice"
+                    );
+                    crate::logx::Rec::warn(
+                        "service.server",
+                        "no platform livekit instance available, creating server without voice",
+                    )
+                    .err("err", "not found")
+                    .forward();
+                }
                 Some(id) => {
                     let done = sqlx::query(
                         "UPDATE livekit_instances SET server_count = server_count + 1 WHERE id = $1",
@@ -1108,6 +1123,10 @@ impl Servers {
                     Ok(Some(Ok(_))) => unreachable!(),
                 };
                 eprintln!("ERROR service.server failed to get default role for server {server}: {why}");
+                crate::logx::Rec::error("service.server", "failed to get default role for server")
+                    .str("server_id", &server)
+                    .err("err", &why)
+                    .forward();
                 None
             }
         };
@@ -1131,6 +1150,10 @@ impl Servers {
             .await
         {
             eprintln!("ERROR service.server failed to mark invite used: {e}");
+            crate::logx::Rec::error("service.server", "failed to mark invite used")
+                .str("server_id", &server)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
         }
         let row = match repo::server_by_id(&mut conn, &server).await {
             Ok(Some(r)) => r,

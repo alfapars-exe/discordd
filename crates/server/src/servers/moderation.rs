@@ -237,12 +237,18 @@ impl Servers {
         .map_err(|e| fail(format!("failed to create ban: failed to create ban: {e}")))?;
         match remove_member(&mut conn, server, target).await {
             Ok(true) => {}
-            Ok(false) => eprintln!(
-                "ERROR service.member failed to remove member after ban server_id={server} target_id={target} err=not found"
-            ),
-            Err(e) => eprintln!(
-                "ERROR service.member failed to remove member after ban server_id={server} target_id={target} err={e}"
-            ),
+            Ok(false) => {
+                eprintln!(
+                    "ERROR service.member failed to remove member after ban server_id={server} target_id={target} err=not found"
+                );
+                ban_remove_failed(server, target, "not found");
+            }
+            Err(e) => {
+                eprintln!(
+                    "ERROR service.member failed to remove member after ban server_id={server} target_id={target} err={e}"
+                );
+                ban_remove_failed(server, target, &crate::logx::err_text(&e));
+            }
         }
         // invalidateUserPerms: the voice access recheck.
         crate::voice::permissions_invalidated(target).await;
@@ -383,6 +389,15 @@ impl Servers {
         );
         Ok(())
     }
+}
+
+/// memberLogger.Error("failed to remove member after ban", …).
+fn ban_remove_failed(server: &str, target: &str, err: &str) {
+    crate::logx::Rec::error("service.member", "failed to remove member after ban")
+        .str("server_id", server)
+        .str("target_id", target)
+        .err("err", err)
+        .forward();
 }
 
 #[cfg(test)]

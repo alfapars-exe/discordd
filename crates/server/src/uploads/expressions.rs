@@ -1275,15 +1275,28 @@ async fn clone_expr(
             "upload directory not configured",
         )));
     }
-    let static_png = read_own_file(upload_dir, &src.url, b"\x89PNG\r\n\x1a\n")?;
-    let animated = if src.animated {
-        let Some(url) = &src.animated_url else {
-            return Err(ExprError::NotFound);
+    // readSourceFiles: a missing file is logged once with the source id.
+    let files = (|| -> Result<_, ExprError> {
+        let static_png = read_own_file(upload_dir, &src.url, b"\x89PNG\r\n\x1a\n")?;
+        let animated = if src.animated {
+            let Some(url) = &src.animated_url else {
+                return Err(ExprError::NotFound);
+            };
+            Some(read_own_file(upload_dir, url, b"GIF8")?)
+        } else {
+            None
         };
-        Some(read_own_file(upload_dir, url, b"GIF8")?)
-    } else {
-        None
-    };
+        Ok((static_png, animated))
+    })();
+    if matches!(files, Err(ExprError::NotFound)) {
+        crate::logx::Rec::warn(
+            "service.expression_clone",
+            "clone source file missing on disk",
+        )
+        .str("source_id", &src.id)
+        .forward();
+    }
+    let (static_png, animated) = files?;
     create(
         app,
         &mut c,

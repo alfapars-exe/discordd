@@ -283,6 +283,10 @@ impl Messages {
                 "ERROR service.reaction bulk permission resolve failed channel_id={}",
                 message.channel_id
             );
+            crate::logx::Rec::error("service.reaction", "bulk permission resolve failed")
+                .str("channel_id", &message.channel_id)
+                .err("err", "")
+                .forward();
             return Ok(());
         };
         super::hubcast::to_users(&allowed, "reaction_update", &data);
@@ -324,6 +328,9 @@ impl Messages {
         let data = match row {
             Err(e) => {
                 eprintln!("WARN service.reaction reaction preference lookup failed err={e}");
+                crate::logx::Rec::warn("service.reaction", "reaction preference lookup failed")
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
                 return;
             }
             Ok(None) => "{}".to_string(),
@@ -336,6 +343,12 @@ impl Messages {
                         eprintln!(
                             "WARN service.reaction reaction preference lookup failed err=read preferences"
                         );
+                        crate::logx::Rec::warn(
+                            "service.reaction",
+                            "reaction preference lookup failed",
+                        )
+                        .err("err", "read preferences")
+                        .forward();
                         return;
                     }
                 }
@@ -376,6 +389,15 @@ impl Messages {
                 eprintln!(
                     "WARN service.reaction reaction notification create failed err=notification create reaction: {e}"
                 );
+                crate::logx::Rec::warn("service.reaction", "reaction notification create failed")
+                    .err(
+                        "err",
+                        &format!(
+                            "notification create reaction: {}",
+                            crate::logx::err_text(&e)
+                        ),
+                    )
+                    .forward();
             }
             Ok(d) if d.rows_affected() > 0 => {
                 super::hubcast::notification_create(conn, &message.user_id, &id).await;

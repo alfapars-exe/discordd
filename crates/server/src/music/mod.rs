@@ -435,6 +435,18 @@ impl MusicErr {
     }
 }
 
+impl MusicErr {
+    /// The error text Go logs (pkg.ErrText); database errors keep sqlx's text.
+    pub fn text(&self) -> String {
+        match self {
+            MusicErr::Go(e) => e.message(),
+            MusicErr::Playback { message, .. } => message.clone(),
+            MusicErr::Internal(m) => m.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+}
+
 impl From<sqlx::Error> for MusicErr {
     fn from(e: sqlx::Error) -> Self {
         MusicErr::Internal(e.to_string())

@@ -478,12 +478,24 @@ pub fn start(pool: PgPool, wake: std::sync::Arc<tokio::sync::Notify>) {
                     eprintln!(
                         "ERROR service.channel_message_notification channel notification batch failed err={e}"
                     );
+                    crate::logx::Rec::error(
+                        "service.channel_message_notification",
+                        "channel notification batch failed",
+                    )
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
                     false
                 }
                 Err(_) => {
                     eprintln!(
                         "ERROR service.channel_message_notification channel notification batch failed err=context deadline exceeded"
                     );
+                    crate::logx::Rec::error(
+                        "service.channel_message_notification",
+                        "channel notification batch failed",
+                    )
+                    .err("err", "context deadline exceeded")
+                    .forward();
                     false
                 }
             };

@@ -368,12 +368,22 @@ impl Auth {
         };
         if !bcrypt_verify(user.password_hash.clone(), password.to_string()).await {
             eprintln!("WARN Login failed: invalid password (user_id {})", user.id);
+            auth_warn(
+                &user.id,
+                "Login failed: invalid password",
+                &[("username", username)],
+            );
             return Err(go(Sentinel::Unauthorized, "invalid username or password"));
         }
         if user.is_platform_banned {
             eprintln!(
                 "WARN Login blocked: account suspended (user_id {})",
                 user.id
+            );
+            auth_warn(
+                &user.id,
+                "Login blocked: account suspended",
+                &[("username", username)],
             );
             return Err(go(Sentinel::Forbidden, "account suspended"));
         }
@@ -504,9 +514,45 @@ impl Auth {
                 eprintln!(
                     "ERROR Refresh token reuse detected; all sessions invalidated (user_id {user_id})"
                 );
+                // logError: claims the request's error, then EmitAppEvent.
+                if crate::logx::claim_request_error() {
+                    let now = std::time::SystemTime::now();
+                    let stamp = |t: std::time::SystemTime| {
+                        let secs = t
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        crate::gotime::rfc3339_nano(secs * 1_000_000)
+                    };
+                    let reuse = stamp(now);
+                    let original = stamp(now - since);
+                    crate::logx::app_event_ctx(
+                        "auth",
+                        crate::admin::applog::Level::Error,
+                        "auth",
+                        Some(&user_id),
+                        "Refresh token reuse detected — all sessions invalidated",
+                        &[
+                            ("event", "token_compromise_detected"),
+                            ("severity", "critical"),
+                            (
+                                "action_taken",
+                                "all_sessions_invalidated,token_version_incremented",
+                            ),
+                            ("reuse_window_at", &reuse),
+                            ("original_used", &original),
+                        ],
+                    )
+                    .forward();
+                }
                 match repo::revoke_all(&self.pool, &user_id, now_unix()).await {
                     Ok(()) => crate::hub::publish::disconnect_user(&user_id),
-                    Err(e) => eprintln!("WARN failed to revoke logical sessions: {e}"),
+                    Err(e) => {
+                        eprintln!("WARN failed to revoke logical sessions: {e}");
+                        crate::logx::Rec::warn("auth", "failed to revoke logical sessions")
+                            .str("user_id", &user_id)
+                            .forward();
+                    }
                 }
                 return Err(go(
                     Sentinel::Unauthorized,
@@ -775,6 +821,19 @@ fn recovery_hash(user_id: &str, code: &str) -> String {
         .collect();
     let sum = Sha256::digest(format!("hichat-recovery-v1:{user_id}:{normalized}").as_bytes());
     repo::hex_lower(&sum)
+}
+
+/// authService.logWarn: an auth app event with the request's context.
+pub(crate) fn auth_warn(user_id: &str, message: &str, metadata: &[(&str, &str)]) {
+    crate::logx::app_event_ctx(
+        "auth",
+        crate::admin::applog::Level::Warn,
+        "auth",
+        Some(user_id),
+        message,
+        metadata,
+    )
+    .forward();
 }
 
 #[cfg(test)]

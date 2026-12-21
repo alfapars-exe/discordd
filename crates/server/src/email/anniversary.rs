@@ -342,12 +342,28 @@ pub fn start(pool: PgPool) {
         loop {
             ticker.tick().await;
             match tokio::time::timeout(TIMEOUT, drain(&pool, &mut cursor)).await {
-                Ok(Err(e)) => eprintln!(
-                    "WARN friend_anniversary_notifications friend anniversary delivery failed err={e}"
-                ),
-                Err(_) => eprintln!(
-                    "WARN friend_anniversary_notifications friend anniversary delivery failed err=context deadline exceeded"
-                ),
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "WARN friend_anniversary_notifications friend anniversary delivery failed err={e}"
+                    );
+                    crate::logx::Rec::warn(
+                        "friend_anniversary_notifications",
+                        "friend anniversary delivery failed",
+                    )
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
+                }
+                Err(_) => {
+                    eprintln!(
+                        "WARN friend_anniversary_notifications friend anniversary delivery failed err=context deadline exceeded"
+                    );
+                    crate::logx::Rec::warn(
+                        "friend_anniversary_notifications",
+                        "friend anniversary delivery failed",
+                    )
+                    .err("err", "context deadline exceeded")
+                    .forward();
+                }
                 Ok(Ok(())) => {}
             }
         }

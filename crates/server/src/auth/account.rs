@@ -217,6 +217,11 @@ impl super::Auth {
             eprintln!(
                 "WARN auth password change attempted with wrong current password user_id={user_id}"
             );
+            super::auth_warn(
+                user_id,
+                "password change attempted with wrong current password",
+                &[],
+            );
             return Err(go(Sentinel::Unauthorized, "current password is incorrect"));
         }
         let new_hash = bcrypt_hash(new_password).await?;
@@ -301,6 +306,10 @@ impl super::Auth {
                     "WARN auth failed to delete expired reset token token_id={} err={e}",
                     reset.id
                 );
+                crate::logx::Rec::warn("auth", "failed to delete expired reset token")
+                    .str("token_id", &reset.id)
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
             }
             return Err(go(Sentinel::BadRequest, "reset token has expired"));
         }

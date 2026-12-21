@@ -94,8 +94,15 @@ impl Audit {
         if entry.metadata.is_empty() {
             entry.metadata = "{}".to_string();
         }
-        if self.inner.tx.try_send(entry).is_err() {
+        if let Err(e) = self.inner.tx.try_send(entry) {
             eprintln!("WARN service.auditlog buffer full, dropping event");
+            let event_type = match &e {
+                tokio::sync::mpsc::error::TrySendError::Full(en)
+                | tokio::sync::mpsc::error::TrySendError::Closed(en) => en.event_type,
+            };
+            crate::logx::Rec::warn("service.auditlog", "buffer full, dropping event")
+                .str("event_type", event_type)
+                .forward();
         }
     }
 
@@ -137,6 +144,12 @@ async fn writer(pool: PgPool, mut rx: mpsc::Receiver<Entry>, inner: Arc<Inner>) 
             eprintln!(
                 "WARN service.auditlog audit shutdown deadline exceeded, dropping queued events count={dropped}"
             );
+            crate::logx::Rec::warn(
+                "service.auditlog",
+                "audit shutdown deadline exceeded, dropping queued events",
+            )
+            .raw("count", dropped)
+            .forward();
         }
     }
 }
@@ -194,6 +207,14 @@ async fn persist(pool: &PgPool, mut entry: Entry) {
             entry.event_type,
             entry.server_id
         );
+        crate::logx::Rec::error("service.auditlog", "failed to insert audit entry")
+            .err(
+                "err",
+                &format!("insert audit log: {}", crate::logx::db_err_text(&e)),
+            )
+            .str("event_type", entry.event_type)
+            .str("server_id", &entry.server_id)
+            .forward();
         return;
     }
     // The best-effort created_at read-back; a failed read falls back to now.
@@ -275,6 +296,10 @@ async fn allowed_viewers(pool: &PgPool, server: &str) -> Vec<String> {
                 "ERROR service.auditlog bulk role resolve failed server_id={server} err={}",
                 crate::redact::redact_secrets(&e.to_string())
             );
+            crate::logx::Rec::error("service.auditlog", "bulk role resolve failed")
+                .str("server_id", server)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
             return Vec::new();
         }
     };

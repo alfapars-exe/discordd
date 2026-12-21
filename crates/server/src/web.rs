@@ -398,12 +398,49 @@ pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Bo
     };
     let csp = app.csp.clone();
     let rid = request_id.clone();
-    let mut response = match AssertUnwindSafe(dispatch(app, request, request_id))
-        .catch_unwind()
+    let mut response = if socket {
+        match AssertUnwindSafe(dispatch(app, request, request_id))
+            .catch_unwind()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                goresp::error_message(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            }
+        }
+    } else {
+        // RequestLogger's context: the request id, method, diagnostic path,
+        // start time and the "error reported" state.
+        let req = crate::logx::Request::new(
+            request_id.clone(),
+            request.method().as_str(),
+            request.uri().path(),
+        );
+        crate::logx::scope(req, async move {
+            let res = match AssertUnwindSafe(dispatch(app, request, request_id))
+                .catch_unwind()
+                .await
+            {
+                Ok(r) => r,
+                Err(p) => {
+                    let kind = if p.is::<&str>() || p.is::<String>() {
+                        "string"
+                    } else {
+                        "unknown"
+                    };
+                    crate::logx::panic_recovered(kind);
+                    goresp::error_message(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal server error",
+                    )
+                }
+            };
+            if res.status().is_server_error() {
+                crate::logx::unreported(res.status().as_u16());
+            }
+            res
+        })
         .await
-    {
-        Ok(r) => r,
-        Err(_) => goresp::error_message(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
     };
     // A WebSocket upgrade is hijacked in Go: gorilla writes the 101 itself,
     // without the headers the middleware set.
@@ -549,6 +586,7 @@ async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Respo
         }
         Outcome::Route(index, params) => {
             let route = &ROUTES[index];
+            crate::logx::set_route(route.method, route.pattern);
             let ctx = Ctx {
                 request,
                 params,
@@ -759,6 +797,12 @@ async fn check_permission(
 /// pkg.ErrorCtx with a 5xx status: the given message, code INTERNAL.
 pub(crate) fn error_ctx_500(request_id: &str, message: &str, err: &sqlx::Error) -> Response<Body> {
     eprintln!("ERROR {message} request_id={request_id} err={err}");
+    crate::logx::diagnostic_error(
+        500,
+        "HTTP_INTERNAL",
+        "internal",
+        &crate::logx::db_err_text(err),
+    );
     goresp::write_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         message,

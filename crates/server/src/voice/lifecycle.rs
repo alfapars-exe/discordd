@@ -27,6 +27,24 @@ fn log(v: &Voice, level: Level, user: &str, message: &str, m: &BTreeMap<String, 
 
 // ---------------------------------------------------------------- usage
 
+/// voiceLogger.Error(msg, attrs…, "err", err): the pipeline record Go
+/// writes next to each logError row.
+fn voice_error(msg: &str, attrs: &[(&str, &str)], err: &str) {
+    crate::logx::Rec::error("voice", msg)
+        .strs(attrs)
+        .err("err", err)
+        .forward();
+}
+
+/// voiceLogger.Error("credit usage failed", …).
+fn credit_failed(instance: &str, seconds: i64, err: &str) {
+    crate::logx::Rec::error("voice", "credit usage failed")
+        .str("instance_id", instance)
+        .raw("seconds", seconds)
+        .err("err", err)
+        .forward();
+}
+
 /// creditUsageSession through the durable credit (enqueue, then record).
 pub async fn credit(
     v: &Voice,
@@ -59,12 +77,18 @@ pub async fn credit(
     };
     match tokio::time::timeout(Duration::from_secs(10), run).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!(
-            "ERROR service.voice credit usage failed instance_id={instance} seconds={seconds} err={e}"
-        ),
-        Err(_) => eprintln!(
-            "ERROR service.voice credit usage failed instance_id={instance} seconds={seconds} err=context deadline exceeded"
-        ),
+        Ok(Err(e)) => {
+            eprintln!(
+                "ERROR service.voice credit usage failed instance_id={instance} seconds={seconds} err={e}"
+            );
+            credit_failed(instance, seconds, &e);
+        }
+        Err(_) => {
+            eprintln!(
+                "ERROR service.voice credit usage failed instance_id={instance} seconds={seconds} err=context deadline exceeded"
+            );
+            credit_failed(instance, seconds, "context deadline exceeded");
+        }
     }
 }
 
@@ -159,6 +183,11 @@ async fn client_for(
                 Err(e) => format!("failed to get livekit instance by server: {e}"),
                 _ => "not found".to_string(),
             };
+            voice_error(
+                &format!("{prefix}: livekit instance lookup failed"),
+                &[("server_id", server)],
+                &err,
+            );
             log(
                 v,
                 Level::Error,
@@ -177,6 +206,11 @@ async fn client_for(
     match key {
         Ok((k, s)) => Some(RoomClient::new(&inst.url, &k, &s)),
         Err(e) => {
+            voice_error(
+                &format!("{prefix}: api key decrypt failed"),
+                &[("channel_id", channel)],
+                &e,
+            );
             log(
                 v,
                 Level::Error,
@@ -216,6 +250,11 @@ pub async fn remove_in_server(
                 &m,
             );
         } else {
+            voice_error(
+                "removeParticipant: LiveKit API call failed",
+                &[("user_id", identity), ("room", &room)],
+                &text,
+            );
             log(
                 v,
                 Level::Error,
@@ -236,6 +275,11 @@ pub async fn remove(v: &Voice, channel: &str, identity: &str) {
                 Err(e) => format!("failed to get channel: {e}"),
                 _ => "not found".to_string(),
             };
+            voice_error(
+                "removeParticipant: channel lookup failed",
+                &[("channel_id", channel)],
+                &err,
+            );
             log(
                 v,
                 Level::Error,
@@ -287,6 +331,11 @@ pub async fn apply_server_mute(v: &Arc<Voice>, channel: &str, user: &str) {
                 Err(e) => format!("failed to get channel: {e}"),
                 _ => "not found".to_string(),
             };
+            voice_error(
+                "applyServerMute: channel lookup failed",
+                &[("channel_id", channel)],
+                &err,
+            );
             log(
                 v,
                 Level::Error,
@@ -326,6 +375,15 @@ pub async fn apply_server_mute(v: &Arc<Voice>, channel: &str, user: &str) {
         };
         tokio::time::sleep(Duration::from_secs(*wait)).await;
     }
+    crate::logx::Rec::error(
+        "voice",
+        "applyServerMute: unmute failed after retries, evicting to force a reconnect",
+    )
+    .str("user_id", user)
+    .str("room", &room)
+    .raw("attempts", UNMUTE_BACKOFFS.len() + 1)
+    .err("err", &last)
+    .forward();
     log(
         v,
         Level::Error,
@@ -366,6 +424,11 @@ async fn attempt_mute(
                 );
                 return Ok(());
             }
+            voice_error(
+                "applyServerMute: GetParticipant failed",
+                &[("user_id", user), ("room", room)],
+                &text,
+            );
             log(
                 v,
                 Level::Error,
@@ -414,6 +477,11 @@ async fn attempt_mute(
             );
             return Ok(());
         }
+        voice_error(
+            "applyServerMute: UpdateParticipant failed",
+            &[("user_id", user), ("room", room)],
+            &text,
+        );
         log(
             v,
             Level::Error,
@@ -433,6 +501,11 @@ async fn attempt_mute(
         .find(|t| t.source == source_number(super::livekit::MICROPHONE))
         && let Err(e) = client.mute_published_track(room, user, &track.sid).await
     {
+        voice_error(
+            "applyServerMute: MutePublishedTrack failed",
+            &[("user_id", user), ("room", room), ("track_sid", &track.sid)],
+            &e.to_string(),
+        );
         log(
             v,
             Level::Error,
@@ -458,6 +531,21 @@ pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: 
     .await;
     let valid = matches!(&ch, Ok(Ok(Some((s, kind, _)))) if s == server && kind == "voice");
     if !valid {
+        let err = match &ch {
+            Ok(Err(e)) => crate::logx::db_err_text(e),
+            Ok(Ok(None)) => "not found".to_string(),
+            Err(_) => "context deadline exceeded".to_string(),
+            _ => String::new(),
+        };
+        crate::logx::Rec::warn(
+            "voice",
+            "EnforceModerationOnJoin: evicting participant from missing or mismatched voice channel",
+        )
+        .str("server_id", server)
+        .str("channel_id", channel)
+        .str("user_id", user)
+        .err("err", &err)
+        .log();
         for identity in [user.to_string(), format!("{user}_ss")] {
             let (v, s, c) = (v.clone(), server.to_string(), channel.to_string());
             tokio::spawn(async move {
@@ -477,11 +565,25 @@ pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: 
             Err(_) => true,
         };
     }
-    if let Ok(true) = super::repo::timed_out(&v.pool, server, user).await {
-        moderated = true;
+    match super::repo::timed_out(&v.pool, server, user).await {
+        Ok(true) => moderated = true,
+        Ok(false) => {}
+        Err(e) => crate::logx::Rec::error("voice", "EnforceModerationOnJoin: timeout check failed")
+            .str("server_id", server)
+            .str("user_id", user)
+            .err("err", &crate::logx::err_text(&e))
+            .log(),
     }
-    if !moderated && let Ok(true) = super::repo::banned(&v.pool, server, user).await {
-        moderated = true;
+    if !moderated {
+        match super::repo::banned(&v.pool, server, user).await {
+            Ok(true) => moderated = true,
+            Ok(false) => {}
+            Err(e) => crate::logx::Rec::error("voice", "EnforceModerationOnJoin: ban check failed")
+                .str("server_id", server)
+                .str("user_id", user)
+                .err("err", &crate::logx::err_text(&e))
+                .log(),
+        }
     }
     if moderated {
         let (v, c, u) = (v.clone(), channel.to_string(), user.to_string());

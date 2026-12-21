@@ -483,7 +483,12 @@ impl Service {
                     }
                 }
             }
-            Err(e) => eprintln!("ERROR service.musicbot load paused music sessions err={e:?}"),
+            Err(e) => {
+                eprintln!("ERROR service.musicbot load paused music sessions err={e:?}");
+                crate::logx::Rec::error("service.musicbot", "load paused music sessions")
+                    .err("err", &e.text())
+                    .forward();
+            }
         }
         Arc::new_cyclic(|me| Service {
             pool,
@@ -1111,6 +1116,12 @@ impl Service {
             eprintln!(
                 "WARN service.musicbot enqueue: extraction backpressure, all slots busy channel_id={channel_id}"
             );
+            crate::logx::Rec::warn(
+                "service.musicbot",
+                "enqueue: extraction backpressure, all slots busy",
+            )
+            .str("channel_id", channel_id)
+            .forward();
             return Err(errf(
                 Sentinel::BadRequest,
                 "music extraction is busy, try again shortly",
@@ -1211,6 +1222,15 @@ impl Service {
                 tracks.len(),
                 accepted.len()
             );
+            crate::logx::Rec::warn(
+                "service.musicbot",
+                "enqueue: queue cap reached, extra tracks dropped",
+            )
+            .str("channel_id", channel_id)
+            .raw("requested", tracks.len())
+            .raw("accepted", accepted.len())
+            .raw("max_queue_len", MAX_QUEUE_LEN)
+            .forward();
         }
         eprintln!(
             "INFO service.musicbot enqueue: appended to queue channel_id={channel_id} queue_len={queue_len} started_loop={start_loop}"
@@ -1574,6 +1594,10 @@ impl Service {
                 eprintln!(
                     "ERROR service.musicbot persist paused music session channel_id={channel_id} err={e:?}"
                 );
+                crate::logx::Rec::error("service.musicbot", "persist paused music session")
+                    .str("channel_id", channel_id)
+                    .err("err", &e.text())
+                    .forward();
             }
         }
         bot.explicit_stop.store(true, Ordering::SeqCst);
@@ -1687,6 +1711,9 @@ impl Service {
             Ok(None) => return,
             Err(e) => {
                 eprintln!("ERROR service.musicbot refresh music requester privacy err={e:?}");
+                crate::logx::Rec::error("service.musicbot", "refresh music requester privacy")
+                    .err("err", &e.text())
+                    .forward();
                 return;
             }
         };
@@ -1751,6 +1778,9 @@ impl Service {
                 Ok(None) => continue,
                 Err(e) => {
                     eprintln!("ERROR service.musicbot publish retired music requester err={e:?}");
+                    crate::logx::Rec::error("service.musicbot", "publish retired music requester")
+                        .err("err", &e.text())
+                        .forward();
                     continue;
                 }
             };
@@ -1767,6 +1797,12 @@ impl Service {
                     eprintln!(
                         "ERROR service.musicbot sanitize retired music publication err={e:?}"
                     );
+                    crate::logx::Rec::error(
+                        "service.musicbot",
+                        "sanitize retired music publication",
+                    )
+                    .err("err", &e.text())
+                    .forward();
                     continue;
                 }
             };
@@ -1873,15 +1909,30 @@ impl Service {
                     );
                     return;
                 }
-                other => eprintln!(
-                    "WARN service.musicbot music publisher reconnect failed channel_id={channel_id} attempt={} err={other:?}",
-                    attempt + 1
-                ),
+                other => {
+                    eprintln!(
+                        "WARN service.musicbot music publisher reconnect failed channel_id={channel_id} attempt={} err={other:?}",
+                        attempt + 1
+                    );
+                    let err = match &other {
+                        Ok(Err(e)) => e.text(),
+                        _ => "context deadline exceeded".to_string(),
+                    };
+                    crate::logx::Rec::warn("service.musicbot", "music publisher reconnect failed")
+                        .str("channel_id", &channel_id)
+                        .raw("attempt", attempt + 1)
+                        .err("err", &err)
+                        .forward();
+                }
             }
         }
         eprintln!(
             "ERROR service.musicbot music publisher reconnect exhausted channel_id={channel_id}"
         );
+        crate::logx::Rec::error("service.musicbot", "music publisher reconnect exhausted")
+            .str("channel_id", &channel_id)
+            .raw("attempts", self.reconnect_delays.len())
+            .forward();
     }
 
     // ------------------------------------------------------------ sessions
@@ -2233,6 +2284,9 @@ impl Service {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("ERROR service.musicbot read music snapshot privacy err={e:?}");
+                crate::logx::Rec::error("service.musicbot", "read music snapshot privacy")
+                    .err("err", &e.text())
+                    .forward();
                 return;
             }
         };
@@ -2432,6 +2486,27 @@ impl Service {
                 failure.reason.as_str(),
                 failure.message
             );
+            // logErr: AppLogger.Log directly (category voice, no component).
+            if let Some(v) = crate::voice::get() {
+                let mut meta = std::collections::BTreeMap::new();
+                meta.insert("video_id".to_string(), next.video_id.clone());
+                meta.insert(
+                    "error".to_string(),
+                    crate::redact::redact_secrets(&failure.message),
+                );
+                meta.insert("reason".to_string(), failure.reason.as_str().to_string());
+                meta.insert("consecutive_failures".to_string(), failures.to_string());
+                meta.insert("channel_id".to_string(), bot.channel_id.clone());
+                v.app_log.log(
+                    crate::admin::applog::Level::Error,
+                    "voice",
+                    None,
+                    None,
+                    "music playback failed",
+                    &meta,
+                    "",
+                );
+            }
             self.broadcast_playback_error(&bot, &next, failure.reason, failures, false)
                 .await;
             if failures >= MAX_TRACK_FAILURES {
@@ -2533,6 +2608,10 @@ impl Service {
                 "ERROR service.musicbot persist music playback transition channel_id={} err={e:?}",
                 bot.channel_id
             );
+            crate::logx::Rec::error("service.musicbot", "persist music playback transition")
+                .str("channel_id", &bot.channel_id)
+                .err("err", &e.text())
+                .forward();
             return (Track::default(), Step::Retry);
         }
         let next = {
@@ -2599,6 +2678,10 @@ impl Service {
                 "ERROR service.musicbot persist repeated track channel_id={} err={e:?}",
                 bot.channel_id
             );
+            crate::logx::Rec::error("service.musicbot", "persist repeated track")
+                .str("channel_id", &bot.channel_id)
+                .err("err", &e.text())
+                .forward();
             let mut st = bot.st();
             st.queue = previous.0;
             st.revision = previous.1;

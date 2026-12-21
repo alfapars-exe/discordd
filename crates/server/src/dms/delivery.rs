@@ -104,6 +104,7 @@ async fn recover_preparations(pool: &PgPool) {
         Ok(Ok(_))
     ) {
         eprintln!("ERROR service.dm DM outbox preparation recovery failed");
+        crate::logx::Rec::error("service.dm", "DM outbox preparation recovery failed").forward();
     }
 }
 
@@ -117,6 +118,7 @@ async fn clean(pool: &PgPool) {
         Ok(Ok(_))
     ) {
         eprintln!("ERROR service.dm DM outbox retention failed");
+        crate::logx::Rec::error("service.dm", "DM outbox retention failed").forward();
     }
 }
 
@@ -139,6 +141,7 @@ async fn deliver_next(pool: &PgPool) -> bool {
         Ok(None) => return false,
         Err(_) => {
             eprintln!("ERROR service.dm DM outbox claim failed");
+            crate::logx::Rec::error("service.dm", "DM outbox claim failed").forward();
             return false;
         }
     };
@@ -157,6 +160,7 @@ async fn deliver_next(pool: &PgPool) -> bool {
     })();
     let Ok((event, channel)) = parsed else {
         eprintln!("ERROR service.dm DM outbox claim failed");
+        crate::logx::Rec::error("service.dm", "DM outbox claim failed").forward();
         return false;
     };
     if publish(pool, &channel, &event).await.is_err() {
@@ -168,6 +172,7 @@ async fn deliver_next(pool: &PgPool) -> bool {
         .await;
         if retry.is_err() {
             eprintln!("ERROR service.dm DM outbox retry scheduling failed");
+            crate::logx::Rec::error("service.dm", "DM outbox retry scheduling failed").forward();
         }
         return true;
     }
@@ -179,6 +184,7 @@ async fn deliver_next(pool: &PgPool) -> bool {
     .await;
     if ack.is_err() {
         eprintln!("ERROR service.dm DM outbox acknowledgement failed");
+        crate::logx::Rec::error("service.dm", "DM outbox acknowledgement failed").forward();
     }
     true
 }

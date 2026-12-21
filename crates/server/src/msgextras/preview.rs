@@ -327,6 +327,13 @@ impl LinkPreviews {
                 "WARN service.link_preview preview cache write failed event_code=PREVIEW_CACHE_WRITE error_kind=database host={} err=invalid byte sequence for encoding \"UTF8\"",
                 String::from_utf8_lossy(host)
             );
+            crate::logx::Rec::warn("service.link_preview", "preview cache write failed")
+                .str("event_code", "PREVIEW_CACHE_WRITE")
+                .str("error_kind", "database")
+                .str("host", &String::from_utf8_lossy(host))
+                .err("err", "invalid byte sequence for encoding \"UTF8\"")
+                .ctx()
+                .forward();
             return;
         };
         let write = sqlx::query(
@@ -359,6 +366,13 @@ impl LinkPreviews {
             "WARN service.link_preview preview cache write failed event_code=PREVIEW_CACHE_WRITE error_kind=database host={} err={err}",
             String::from_utf8_lossy(host)
         );
+        crate::logx::Rec::warn("service.link_preview", "preview cache write failed")
+            .str("event_code", "PREVIEW_CACHE_WRITE")
+            .str("error_kind", "database")
+            .str("host", &String::from_utf8_lossy(host))
+            .err("err", &err)
+            .ctx()
+            .forward();
     }
 
     /// loadPreview.

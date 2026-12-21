@@ -267,6 +267,7 @@ pub async fn recover(pool: &PgPool) {
     .await;
     if result.is_err() {
         eprintln!("ERROR service.message channel preparation recovery failed");
+        crate::logx::Rec::error("service.message", "channel preparation recovery failed").forward();
     }
 }
 
@@ -354,6 +355,7 @@ async fn clean(pool: &PgPool) {
         Ok(Ok(_))
     ) {
         eprintln!("WARN service.message channel outbox retention failed");
+        crate::logx::Rec::warn("service.message", "channel outbox retention failed").forward();
     }
 }
 
@@ -371,11 +373,17 @@ async fn deliver_next(pool: &PgPool) -> bool {
             Ok(e) => e,
             Err(err) => {
                 eprintln!("ERROR service.message channel outbox claim failed err={err}");
+                crate::logx::Rec::error("service.message", "channel outbox claim failed")
+                    .err("err", &crate::logx::err_text(&err))
+                    .forward();
                 return false;
             }
         },
         Err(err) => {
             eprintln!("ERROR service.message channel outbox claim failed err={err}");
+            crate::logx::Rec::error("service.message", "channel outbox claim failed")
+                .err("err", &crate::logx::err_text(&err))
+                .forward();
             return false;
         }
     };
@@ -388,6 +396,7 @@ async fn deliver_next(pool: &PgPool) -> bool {
             .is_err()
         {
             eprintln!("ERROR service.message channel outbox retry scheduling failed");
+            crate::logx::Rec::error("service.message", "channel outbox retry scheduling failed").forward();
         }
         return true;
     }
@@ -398,6 +407,7 @@ async fn deliver_next(pool: &PgPool) -> bool {
         .is_err()
     {
         eprintln!("ERROR service.message channel outbox acknowledgement failed");
+        crate::logx::Rec::error("service.message", "channel outbox acknowledgement failed").forward();
     }
     true
 }

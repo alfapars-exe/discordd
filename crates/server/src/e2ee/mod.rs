@@ -285,6 +285,12 @@ impl E2ee {
             eprintln!(
                 "ERROR service.e2ee SECURITY: key backup HMAC mismatch, refusing tampered blob user_id={user}"
             );
+            crate::logx::Rec::error(
+                "service.e2ee",
+                "SECURITY: key backup HMAC mismatch, refusing tampered blob",
+            )
+            .str("user_id", user)
+            .forward();
             return Err(GoError::new(
                 Sentinel::Internal,
                 "key backup failed integrity check",

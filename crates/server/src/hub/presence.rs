@@ -138,10 +138,19 @@ pub(super) async fn first_connect(user: String, _status: String) {
     let run = async {
         let pref = match user_statuses(&pool, &user).await {
             Ok(Some(p)) => p,
-            Ok(None) | Err(_) => {
+            other => {
                 eprintln!(
                     "ERROR server failed to get user for first-connect presence area=presence user_id={user}"
                 );
+                let err = match &other {
+                    Err(e) => crate::logx::db_err_text(e),
+                    _ => "not found".to_string(),
+                };
+                crate::logx::Rec::error("server", "failed to get user for first-connect presence")
+                    .str("area", "presence")
+                    .str("user_id", &user)
+                    .err("err", &err)
+                    .forward();
                 return;
             }
         };
@@ -156,10 +165,19 @@ pub(super) async fn first_connect(user: String, _status: String) {
         }
         match update_status(&pool, &user, &target).await {
             Ok(true) => {}
-            _ => {
+            other => {
                 eprintln!(
                     "ERROR server failed to update status on first connect area=presence user_id={user}"
                 );
+                let err = match &other {
+                    Err(e) => crate::logx::db_err_text(e),
+                    _ => "not found".to_string(),
+                };
+                crate::logx::Rec::error("server", "failed to update status on first connect")
+                    .str("area", "presence")
+                    .str("user_id", &user)
+                    .err("err", &err)
+                    .forward();
                 return;
             }
         }
@@ -181,6 +199,11 @@ pub(super) async fn fully_disconnected(user: String) {
             "ERROR ws.hub failed to clear streaming on disconnect area=voice user_id={user} err={:?}",
             e.message()
         );
+        crate::logx::Rec::error("server", "failed to clear streaming on disconnect")
+            .str("area", "voice")
+            .str("user_id", &user)
+            .err("err", &e.message())
+            .forward();
     }
 }
 
@@ -214,10 +237,22 @@ pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
             match user_statuses(&pool, &user).await {
                 Ok(Some(p)) if p.is_empty() || p == "online" => {}
                 Ok(Some(_)) => return false,
-                _ => {
+                other => {
                     eprintln!(
                         "ERROR server failed to load preferred status for auto presence area=presence user_id={user}"
                     );
+                    let err = match &other {
+                        Err(e) => crate::logx::db_err_text(e),
+                        _ => "not found".to_string(),
+                    };
+                    crate::logx::Rec::error(
+                        "server",
+                        "failed to load preferred status for auto presence",
+                    )
+                    .str("area", "presence")
+                    .str("user_id", &user)
+                    .err("err", &err)
+                    .forward();
                     return false;
                 }
             }

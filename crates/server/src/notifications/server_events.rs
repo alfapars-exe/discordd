@@ -379,12 +379,28 @@ pub fn start(pool: PgPool) {
         loop {
             ticker.tick().await;
             match tokio::time::timeout(TIMEOUT, drain(&pool, &mut cursors)).await {
-                Ok(Err(e)) => eprintln!(
-                    "WARN server_event_notifications event notification delivery failed err={e}"
-                ),
-                Err(_) => eprintln!(
-                    "WARN server_event_notifications event notification delivery failed err=context deadline exceeded"
-                ),
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "WARN server_event_notifications event notification delivery failed err={e}"
+                    );
+                    crate::logx::Rec::warn(
+                        "server_event_notifications",
+                        "event notification delivery failed",
+                    )
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
+                }
+                Err(_) => {
+                    eprintln!(
+                        "WARN server_event_notifications event notification delivery failed err=context deadline exceeded"
+                    );
+                    crate::logx::Rec::warn(
+                        "server_event_notifications",
+                        "event notification delivery failed",
+                    )
+                    .err("err", "context deadline exceeded")
+                    .forward();
+                }
                 Ok(Ok(())) => {}
             }
         }

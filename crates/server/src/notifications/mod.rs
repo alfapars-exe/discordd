@@ -135,9 +135,18 @@ impl Notifications {
             Ok((unread, badge)) => {
                 push::read(user_id, &[id.to_string()], false, unread, Some(badge))
             }
-            Err(_) => eprintln!(
-                "ERROR service.notification failed to count unread after mark-read user_id={user_id}"
-            ),
+            Err(e) => {
+                eprintln!(
+                    "ERROR service.notification failed to count unread after mark-read user_id={user_id}"
+                );
+                crate::logx::Rec::error(
+                    "service.notification",
+                    "failed to count unread after mark-read",
+                )
+                .str("user_id", user_id)
+                .err("err", &e.message())
+                .forward();
+            }
         }
         Ok(())
     }

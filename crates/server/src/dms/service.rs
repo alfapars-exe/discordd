@@ -854,6 +854,13 @@ impl Dms {
                 eprintln!(
                     "ERROR service.dm failed to fetch DM attachments before message delete: {e}"
                 );
+                crate::logx::Rec::error(
+                    "service.dm",
+                    "failed to fetch DM attachments before message delete",
+                )
+                .str("message_id", id)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
                 HashMap::new()
             }
         };
@@ -866,6 +873,13 @@ impl Dms {
         }
         if let Err(e) = repo::delete_notifications_by_message(&mut c, id).await {
             eprintln!("ERROR service.dm failed to delete notifications for DM message: {e}");
+            crate::logx::Rec::error(
+                "service.dm",
+                "failed to delete notifications for DM message",
+            )
+            .str("message_id", id)
+            .err("err", &crate::logx::err_text(&e))
+            .forward();
         }
         // dm_message_delete is durable: the delivery worker publishes it.
         Ok(Obj::new()
@@ -967,7 +981,16 @@ impl Dms {
             .await
         {
             Ok(ids) => hubcast::settle_read(&self.pool, user, &ids).await,
-            Err(e) => eprintln!("ERROR service.dm mark DM request read: {e}"),
+            Err(e) => {
+                eprintln!("ERROR service.dm mark DM request read: {e}");
+                crate::logx::Rec::error(
+                    "service.notification",
+                    "failed to mark request notifications as read",
+                )
+                .str("user_id", user)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
+            }
         }
         Ok(())
     }
@@ -1080,6 +1103,9 @@ impl Dms {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("WARN service.reaction reaction preference lookup failed: {e}");
+                crate::logx::Rec::warn("service.reaction", "reaction preference lookup failed")
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
                 return;
             }
         };
@@ -1105,7 +1131,12 @@ impl Dms {
         {
             // The row's notification_create goes out through the DM outbox.
             Ok(_) => {}
-            Err(e) => eprintln!("WARN service.reaction reaction notification create failed: {e}"),
+            Err(e) => {
+                eprintln!("WARN service.reaction reaction notification create failed: {e}");
+                crate::logx::Rec::warn("service.reaction", "reaction notification create failed")
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
+            }
         }
     }
 
@@ -1260,6 +1291,9 @@ async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &st
     .await;
     if result.is_err() {
         eprintln!("ERROR service.dm unread DM email enqueue failed category=communication");
+        crate::logx::Rec::error("service.dm", "unread DM email enqueue failed")
+            .str("category", "communication")
+            .forward();
     }
 }
 
