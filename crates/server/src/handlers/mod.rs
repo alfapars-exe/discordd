@@ -219,5 +219,28 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "Preferences.Update",
         crate::users::handlers::update_preferences,
     );
+    map.insert("Device.Register", crate::devices::handlers::register);
+    map.insert("Device.List", crate::devices::handlers::list);
+    map.insert("Device.Delete", crate::devices::handlers::delete);
+    map.insert(
+        "Device.UploadPrekeys",
+        crate::devices::handlers::upload_prekeys,
+    );
+    map.insert(
+        "Device.UpdateSignedPrekey",
+        crate::devices::handlers::update_signed_prekey,
+    );
+    map.insert(
+        "Device.GetPrekeyCount",
+        crate::devices::handlers::prekey_count,
+    );
+    map.insert(
+        "Device.ListPublicDevices",
+        crate::devices::handlers::list_public,
+    );
+    map.insert(
+        "Device.GetPrekeyBundles",
+        crate::devices::handlers::prekey_bundles,
+    );
     map
 }

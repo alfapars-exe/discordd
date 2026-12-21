@@ -22,6 +22,8 @@ mod bcrypt;
 mod blowfish_tables;
 mod cookies;
 mod db;
+#[allow(dead_code)] // TEMP: the roster helpers are used by groups next
+mod devices;
 mod duration;
 mod gocrypto;
 mod gojson;
@@ -197,6 +199,7 @@ async fn main() {
     let (delivery_pool, delivery_wake) = messages.delivery_handle();
     messages::delivery::recover(&delivery_pool).await;
     messages::delivery::start(delivery_pool, delivery_wake);
+    let devices = devices::Devices::new(pool.clone());
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -223,6 +226,7 @@ async fn main() {
             users,
             servers,
             messages,
+            devices,
         },
     ));
     let poller = app.clone();
