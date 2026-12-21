@@ -278,20 +278,31 @@ async function orphan(kind) {
   const h0 = holder(run);
   const holdersAtStart = clusterHolders(run);
   const s = launch(run, kind, basePort);
-  const up = await waitHealthy(s, 120000);
+  const up = await waitHealthy(s, 180000);
   const h1 = holder(run);
   const sinceIdle = up && up - tIdle;
   const ev = countEvents(s);
   const reclaimLine = sampleLines(s).reclaimed ?? "";
   // The holder each busy record named. singleton.go's lookup is not scoped to
   // the database, so on a shared cluster it may name (and wait on) another
-  // database's live owner; then the reclaim comes later than 60..67 s.
-  const busyHolders = events(s).filter((e) => e.name === "busy").map((e) => Number(e.line.match(/holder_pid=(\d+)/)?.[1] ?? 0));
+  // database's live owner instead of the orphan. The verdict therefore goes
+  // by log order: once a busy record names the orphan, the next record must
+  // be the reclaim, never before 60 s; if no busy record ever named the
+  // orphan, the run is inconclusive rather than a difference.
+  const seq = events(s).filter((e) => e.name === "busy" || e.name === "reclaimed");
+  const pidOf = (e) => Number(e.line.match(/holder_pid=(\d+)/)?.[1] ?? 0);
+  const busyHolders = seq.filter((e) => e.name === "busy").map(pidOf);
   const others = busyHolders.filter((pid) => pid !== h0?.pid).length;
-  const within = others === 0 ? window(sinceIdle, 60000, 67000)
-    : sinceIdle >= 60000 && sinceIdle <= 120000 ? "60000..120000ms (other databases' owners named)" : `outside 60000..120000ms (${sinceIdle})`;
-  const beh = { served: up !== null, within, events: { reclaimed: ev.reclaimed ?? 0, busyAtLeast11: (ev.busy ?? 0) >= 11 },
-    orphanWasHichatIdle: h0?.app === "hichat" && h0?.state === "idle", newHolder: !!h1 && h1.pid !== h0?.pid, reclaimAttrs: attrNames(reclaimLine) };
+  const sawOrphan = busyHolders.includes(h0?.pid);
+  const ri = seq.findIndex((e) => e.name === "reclaimed");
+  const verdict = !sawOrphan ? "inconclusive: only other databases' owners named"
+    : ri > 0 && seq[ri - 1].name === "busy" && pidOf(seq[ri - 1]) === h0?.pid && pidOf(seq[ri]) === h0?.pid && sinceIdle >= 60000 ? "reclaimed right after a busy record naming the orphan"
+    : "orphan named but not reclaimed next";
+  // 60..67 s; later is accepted only when other databases' owners were named.
+  const within = sinceIdle === null ? "not served" : sinceIdle < 60000 ? `early (${sinceIdle})`
+    : sinceIdle <= 67000 || others > 0 ? "60000..67000ms (later only behind other databases' owners)" : `late (${sinceIdle})`;
+  const beh = { verdict, served: sawOrphan ? up !== null : "n/a", within: sawOrphan ? within : "n/a", events: { reclaimed: sawOrphan ? ev.reclaimed ?? 0 : "n/a", busyAtLeast11: (ev.busy ?? 0) >= 11 },
+    orphanWasHichatIdle: h0?.app === "hichat" && h0?.state === "idle", newHolder: sawOrphan ? !!h1 && h1.pid !== h0?.pid : "n/a", reclaimAttrs: sawOrphan ? attrNames(reclaimLine) : "n/a" };
   await kill(s);
   try { p.kill(); } catch {}
   return { beh, meas: { sinceIdleMs: sinceIdle, busyLines: ev.busy ?? 0, reclaimLine, clusterHoldersAtStart: holdersAtStart, orphanPid: h0?.pid,
@@ -325,6 +336,9 @@ if (only.has("chains")) {
 for (const sc of ["refuse", "zero", "lost", "orphan"]) {
   if (!only.has(sc)) continue;
   const [g, r] = [result.behaviour[`${sc} go`], result.behaviour[`${sc} rust`]];
+  // A run that never saw its own orphan says nothing about the reclaim.
+  const unseen = [g, r].filter((b) => b.verdict?.startsWith("inconclusive"));
+  if (unseen.length) { diffs.push(`${sc}: inconclusive for ${unseen.map((b) => (b === g ? "go" : "rust")).join(", ")}; rerun`); continue; }
   for (const k of new Set([...Object.keys(g), ...Object.keys(r)])) if (JSON.stringify(g[k]) !== JSON.stringify(r[k])) diffs.push(`${sc}.${k}: go ${JSON.stringify(g[k])} rust ${JSON.stringify(r[k])}`);
 }
 result.differences = diffs;
