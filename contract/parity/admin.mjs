@@ -28,7 +28,7 @@ const sha = (s) => createHash("sha256").update(s).digest("hex");
 
 const out = {};
 try {
-  await h.register(["root", "alice", "bob", "carol", "botowner", "bot1", "bot2", "bot3"]);
+  await h.register(["root", "alice", "bob", "carol", "botowner", "bot1", "bot2", "bot3", "bot4"]);
   const id = (u) => users[u].id;
   const T = `TIMESTAMPTZ '2025-03-04 10:11:12.345678+00'`;
   // Go caches users for 30 s: every flag is set before the user's first
@@ -41,6 +41,10 @@ try {
      ('bt2','${id("bot2")}','${sha("hb_revoked")}',NULL),
      ('bt3','${id("bot3")}','${sha("hb_banned")}',NULL)`);
   q(`UPDATE bot_tokens SET revoked_at=${T} WHERE id='bt2'`);
+  // A token whose user stopped being a bot after it was issued.
+  q(`UPDATE users SET is_bot=1 WHERE id='${id("bot4")}'`);
+  q(`INSERT INTO bot_tokens(id,bot_user_id,token_hash,name) VALUES ('bt5','${id("bot4")}','${sha("hb_human")}',NULL)`);
+  q(`UPDATE users SET is_bot=0 WHERE id='${id("bot4")}'`);
 
   // ---- gates
   const bot = (t) => ({ Authorization: `Bearer ${t}` });
@@ -51,6 +55,7 @@ try {
     botAdmin: sum(await call("GET", "/api/admin/logs/health", undefined, bot("hb_good"))),
     botRevoked: sum(await call("GET", "/api/users/me", undefined, bot("hb_revoked"))),
     botBanned: sum(await call("GET", "/api/users/me", undefined, bot("hb_banned"))),
+    botHuman: sum(await call("GET", "/api/users/me", undefined, bot("hb_human"))),
     botUnknown: sum(await call("GET", "/api/users/me", undefined, bot("hb_nope"))),
     botPrefixOnly: sum(await call("GET", "/api/users/me", undefined, bot("hb_"))),
   };

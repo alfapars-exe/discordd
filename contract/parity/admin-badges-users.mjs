@@ -117,6 +117,39 @@ try {
   };
   out.userRows = q(`SELECT username, is_platform_admin, is_platform_banned, platform_ban_reason, platform_banned_by IS NOT NULL AND platform_banned_by <> '', platform_banned_at IS NOT NULL, token_version FROM users ORDER BY username`);
   out.messageRows = q(`SELECT id FROM messages ORDER BY id`);
+
+  // ---- LiveKit instances (database only)
+  q(`INSERT INTO livekit_instances(id,url,api_key,api_secret,is_platform_managed,max_servers,hetzner_server_id,priority,created_at) VALUES
+     ('lk2','wss://self','k','s',0,0,'',50,${T("2025-04-01 00:00:00.25+00")}),
+     ('lk3','wss://full','k','s',1,1,'h1',100,${T("2025-04-02 00:00:00+00")}),
+     ('lk4','wss://empty','k','s',1,0,'',100,${T("2025-04-03 00:00:00+00")})`);
+  q(`UPDATE livekit_instances SET created_at=${T("2025-04-04 00:00:00+00")}, priority=100 WHERE id='lk1'`);
+  q(`UPDATE servers SET livekit_instance_id='lk3' WHERE id='s3'`);
+  const lk = async (m, p, body) => sum(await call(m, p, body === undefined ? undefined : json(body), R));
+  out.livekit = {
+    list: await lk("GET", "/api/admin/livekit-instances"),
+    get: await lk("GET", "/api/admin/livekit-instances/lk3"),
+    getMissing: await lk("GET", "/api/admin/livekit-instances/nope"),
+    member: sum(await call("GET", "/api/admin/livekit-instances", undefined, as("carol"))),
+    migrateBody: await lk("PATCH", "/api/admin/servers/s1/instance", "{"),
+    migrateEmpty: await lk("PATCH", "/api/admin/servers/s1/instance", { livekit_instance_id: "  " }),
+    migrateNoServer: await lk("PATCH", "/api/admin/servers/nope/instance", { livekit_instance_id: "lk1" }),
+    migrateSame: await lk("PATCH", "/api/admin/servers/s2/instance", { livekit_instance_id: " lk1 " }),
+    migrateNoTarget: await lk("PATCH", "/api/admin/servers/s1/instance", { livekit_instance_id: "nope" }),
+    migrateFull: await lk("PATCH", "/api/admin/servers/s1/instance", { livekit_instance_id: "lk3" }),
+    migrate: await lk("PATCH", "/api/admin/servers/s1/instance", { livekit_instance_id: "lk4" }),
+    migrate2: await lk("PATCH", "/api/admin/servers/s2/instance", { livekit_instance_id: "lk2" }),
+    deleteMissing: await lk("DELETE", "/api/admin/livekit-instances/nope"),
+    deleteSelf: await lk("DELETE", "/api/admin/livekit-instances/lk2"),
+    deleteNoTarget: await lk("DELETE", "/api/admin/livekit-instances/lk3"),
+    deleteSameTarget: await lk("DELETE", "/api/admin/livekit-instances/lk3?migrate_to=lk3"),
+    deleteBadTarget: await lk("DELETE", "/api/admin/livekit-instances/lk3?migrate_to=nope"),
+    deleteMigrate: await lk("DELETE", "/api/admin/livekit-instances/lk3?migrate_to=lk4"),
+    deleteEmpty: await lk("DELETE", "/api/admin/livekit-instances/lk1"),
+    after: await lk("GET", "/api/admin/livekit-instances"),
+  };
+  out.livekitRows = q(`SELECT id, server_count FROM livekit_instances ORDER BY id`);
+  out.serverInstances = q(`SELECT id, livekit_instance_id FROM servers ORDER BY id`);
   out.tables = h.tables();
 } catch (e) {
   out.error = String(e.stack || e);

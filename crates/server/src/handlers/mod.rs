@@ -236,6 +236,13 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Admin.PlatformBanUser", crate::admin::users::ban);
     map.insert("Admin.PlatformUnbanUser", crate::admin::users::unban);
     map.insert("Admin.SetUserPlatformAdmin", crate::admin::users::set_admin);
+    map.insert("Admin.ListLiveKitInstances", crate::admin::livekit::list);
+    map.insert("Admin.GetLiveKitInstance", crate::admin::livekit::get);
+    map.insert("Admin.DeleteLiveKitInstance", crate::admin::livekit::delete);
+    map.insert(
+        "Admin.MigrateServerInstance",
+        crate::admin::livekit::migrate_server,
+    );
     map.insert("Report.CreateReport", crate::admin::reports::create);
     map.insert("Admin.ListReports", crate::admin::reports::list);
     map.insert(

@@ -9,6 +9,7 @@ pub mod audit_list;
 pub mod badges;
 pub mod bots;
 pub mod clientlog;
+pub mod livekit;
 pub mod logs;
 pub mod reports;
 pub mod stats;
