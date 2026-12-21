@@ -78,7 +78,7 @@ try {
   out.deleteShared = await send("DELETE", "/api/servers/s4", undefined, "owner");
   out.listAfter = await send("GET", "/api/servers");
   out.instances = q(`SELECT id, server_count FROM livekit_instances ORDER BY id`);
-  out.left = anon(q(`SELECT server_id, user_id FROM server_members ORDER BY 1,2`));
+  out.left = anon(q(`SELECT server_id, user_id FROM server_members ORDER BY 1,2`)).split("\n").sort().join("\n");
   out.remaining = q(`SELECT 'msg', id FROM messages UNION ALL SELECT 'att', id FROM attachments UNION ALL SELECT 'inv', code FROM invites
     UNION ALL SELECT 'role', id FROM roles UNION ALL SELECT 'ch', id FROM channels UNION ALL SELECT 'srv', id FROM servers ORDER BY 1,2`);
   await new Promise((r) => setTimeout(r, 1500));
