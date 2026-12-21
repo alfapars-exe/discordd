@@ -48,20 +48,13 @@ There are none to port. Go has no group or device worker. Delivery is a
 hub broadcast after commit, and the inbox rows of a group message are
 written inside the send transaction, which is ported.
 
-The following reads exist only to feed the hub. They are skipped because Go
-only logs their failures:
-- `DeliverCommittedGroupNotifications`;
-- the inbox refresh (`NotificationUnreadSummary`);
-- `broadcastReadStates`;
-- the device service's server list and prekey levels.
-
-`broadcastGroup` is different, because its read failures fail the request.
-Its reads are kept: the group, the members, and each member's read state.
+The reads that only feed the hub (`DeliverCommittedGroupNotifications`,
+the inbox refresh, `broadcastReadStates`, the device service's server list
+and prekey levels) are ported with the hub calls (wave 2); their failures
+are only logged, as in Go.
 
 ## Not ported (501)
 
-- **Multipart group sends** (files) answer 501 after the message and upload
-  limiters. They wait for the uploads domain.
 - **`GroupDM.CallToken`** ports every refusal Go makes before the token:
   - membership (404);
   - LiveKit not configured (500, "group calls are not configured");
@@ -86,9 +79,11 @@ Its reads are kept: the group, the members, and each member's read state.
 
 ## Parity
 
-- `contract/parity/devices.mjs`: identical.
-- `contract/parity/groups.mjs`: identical. It runs every handler above
-  except multipart sends. It seeds friendships, preferences, devices,
+- `contract/parity/devices.mjs`: identical, with the hub frames of each
+  socket (wave 2).
+- `contract/parity/groups.mjs`: identical, with the hub frames of each
+  member's socket (wave 2). It runs every handler above except multipart
+  sends (`multipart-sends.mjs`). It seeds friendships, preferences, devices,
   attachments (which only multipart sends create) and committed send
   operations, then checks the 50-pin and 10-member caps and the database
   rows the run leaves.

@@ -323,6 +323,45 @@ pub async fn create(
     Ok(())
 }
 
+/// DeliverCommittedGroupNotifications: under the group lock, the unread
+/// incoming-message inbox rows of one message (members only), each with its
+/// actor; `deliver` runs on each before the commit.
+pub async fn committed_notifications(
+    c: &mut PgConnection,
+    group: &str,
+    message: &str,
+) -> GroupResult<Vec<(String, String)>> {
+    use sqlx::Connection;
+    let mut tx = c.begin().await.map_err(db)?;
+    lock_group(&mut tx, group).await?;
+    let sql = concat!(
+        "SELECT n.id,n.user_id,n.kind,n.actor_id,n.server_id,n.channel_id,n.message_id,n.dm_channel_id,n.payload,",
+        crate::epoch_micros!("n.read_at"),
+        ",",
+        crate::epoch_micros!("n.created_at"),
+        ",n.group_dm_channel_id,u.id,u.username,u.display_name,u.avatar_url,u.status,u.custom_status,",
+        crate::epoch_micros!("u.created_at"),
+        " FROM notifications n JOIN group_dm_members gm ON gm.group_id=n.group_dm_channel_id AND gm.user_id=n.user_id \
+         JOIN group_dm_messages src ON src.group_id=gm.group_id AND src.id=n.message_id AND src.user_id=n.actor_id \
+         LEFT JOIN users u ON u.id=n.actor_id \
+         WHERE n.group_dm_channel_id=$1 AND n.message_id=$2 AND n.kind='system' AND n.payload=$3 AND n.read_at IS NULL"
+    );
+    let rows = sqlx::query(sql)
+        .bind(group)
+        .bind(message)
+        .bind(INCOMING_PAYLOAD)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let user: String = row.try_get(1).map_err(db)?;
+        out.push((user, crate::notifications::scan_row(row).map_err(db)?));
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(out)
+}
+
 /// lockGroupDM: 404 for a missing group.
 async fn lock_group(c: &mut PgConnection, id: &str) -> GroupResult<()> {
     let n = sqlx::query("UPDATE group_dm_channels SET key_epoch=key_epoch WHERE id=$1")
@@ -1051,7 +1090,7 @@ pub async fn create_reaction_notification(
     message: &str,
     emoji: &str,
     payload: &str,
-) -> GroupResult<bool> {
+) -> GroupResult<Option<String>> {
     use crate::goresp::json_string;
     let identity = format!(
         "[{},{},{},{}]",
@@ -1083,10 +1122,11 @@ pub async fn create_reaction_notification(
         .execute(c)
         .await;
     match n {
-        Ok(r) => Ok(r.rows_affected() > 0),
+        Ok(r) if r.rows_affected() > 0 => Ok(Some(id)),
+        Ok(_) => Ok(None),
         Err(e) => {
             eprintln!("WARN service.reaction reaction notification create failed: {e}");
-            Ok(false)
+            Ok(None)
         }
     }
 }

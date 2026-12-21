@@ -90,6 +90,8 @@ pub struct CreateRequest {
     pub e2ee_metadata: Option<String>,
     pub request_hash: String,
     pub has_files: bool,
+    /// The raw names of the multipart files, one attachment slot each.
+    pub file_names: Vec<String>,
 }
 
 impl CreateRequest {
@@ -683,6 +685,17 @@ impl Messages {
                 .await
                 .map_err(|e| internal("record send operation", e))?;
         }
+        for (index, name) in req.file_names.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO channel_attachment_jobs(message_id,file_index,filename) VALUES($1,$2,$3)",
+            )
+            .bind(&message.id)
+            .bind(index as i32)
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| internal("insert attachment job", e))?;
+        }
         let seq: Option<i64> =
             sqlx::query_scalar("SELECT source_sequence FROM messages WHERE id=$1")
                 .bind(&message.id)
@@ -723,6 +736,128 @@ impl Messages {
         if result.is_err() {
             eprintln!("ERROR channel send completion deferred to recovery");
         }
+    }
+
+    /// UploadService.Upload for a channel send: the file through
+    /// uploads::storage, then its attachments row with the slot index.
+    /// Err is the failure text the response and the slot carry.
+    pub async fn store_attachment(
+        &self,
+        message_id: &str,
+        index: usize,
+        part: &crate::uploads::multipart::FilePart,
+        encrypted: bool,
+    ) -> Result<super::Attachment, String> {
+        let stored = match crate::uploads::storage::store(
+            &self.upload_dir,
+            part,
+            self.max_upload,
+            encrypted,
+        ) {
+            Ok(s) => s,
+            Err(e) if e.sentinel == Sentinel::BadRequest => return Err(e.message()),
+            Err(e) => {
+                eprintln!("WARN message attachment upload failed err={}", e.message());
+                return Err("upload failed".into());
+            }
+        };
+        let id = crate::auth::repo::random_hex(8);
+        let row: Result<i64, sqlx::Error> = async {
+            let mut conn = self.pool.acquire().await?;
+            sqlx::query(
+                "INSERT INTO attachments(id,message_id,filename,file_url,file_size,mime_type,channel_file_index) VALUES($1,$2,$3,$4,$5,$6,$7)",
+            )
+            .bind(&id)
+            .bind(message_id)
+            .bind(&stored.filename)
+            .bind(&stored.file_url)
+            .bind(stored.file_size)
+            .bind(&stored.mime_type)
+            .bind(index as i32)
+            .execute(&mut *conn)
+            .await?;
+            // Go ignores this read's error and keeps the zero time.
+            Ok(sqlx::query_scalar::<_, i64>(concat!(
+                "SELECT ",
+                crate::epoch_micros!("created_at"),
+                " FROM attachments WHERE id=$1"
+            ))
+            .bind(&id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap_or(GO_ZERO_MICROS))
+        }
+        .await;
+        match row {
+            Ok(created_at) => Ok(super::Attachment {
+                preparation_index: Some(index as i32),
+                id,
+                message_id: message_id.to_string(),
+                filename: stored.filename,
+                file_url: stored.file_url,
+                file_size: Some(stored.file_size),
+                mime_type: Some(stored.mime_type),
+                created_at,
+            }),
+            Err(e) => {
+                crate::uploads::storage::discard(&self.upload_dir, &stored);
+                eprintln!(
+                    "WARN message attachment upload failed err=failed to create attachment record: {e}"
+                );
+                Err("upload failed".into())
+            }
+        }
+    }
+
+    /// AttachmentOutcome: the slot becomes ready (with its row) or failed.
+    /// Errors are only logged.
+    pub async fn attachment_outcome(
+        &self,
+        id: &str,
+        index: usize,
+        attachment: Option<&super::Attachment>,
+        failure: &str,
+    ) {
+        let status = if attachment.is_some() {
+            "ready"
+        } else {
+            "failed"
+        };
+        let result = sqlx::query("UPDATE channel_attachment_jobs SET status=$1,attachment_id=$2,error=$3,updated_at=CURRENT_TIMESTAMP WHERE message_id=$4 AND file_index=$5 AND status='preparing'")
+            .bind(status)
+            .bind(attachment.map(|a| a.id.as_str()))
+            .bind(failure)
+            .bind(id)
+            .bind(index as i32)
+            .execute(&self.pool)
+            .await;
+        if result.is_err() {
+            eprintln!("ERROR channel attachment state persistence failed");
+        }
+    }
+
+    /// KeepChannelSendAlive: refreshes the preparing slots every 10 seconds
+    /// until the returned guard drops.
+    pub fn keep_send_alive(&self, id: &str) -> SendAlive {
+        let pool = self.pool.clone();
+        let id = id.to_string();
+        SendAlive(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let refresh = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    sqlx::query("UPDATE channel_attachment_jobs SET updated_at=CURRENT_TIMESTAMP WHERE message_id=$1 AND status='preparing'")
+                        .bind(&id)
+                        .execute(&pool),
+                )
+                .await;
+                if !matches!(refresh, Ok(Ok(_))) {
+                    eprintln!("WARN channel preparation heartbeat failed");
+                }
+            }
+        }))
     }
 
     /// messageService.Update.
@@ -1104,6 +1239,18 @@ pub async fn hydrate_one_payload(
     m.server_id = server;
     Ok(Some(m.to_json()))
 }
+
+/// The heartbeat of KeepChannelSendAlive; dropping it stops the worker.
+pub struct SendAlive(tokio::task::JoinHandle<()>);
+
+impl Drop for SendAlive {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// time.Time{} in microseconds since the Unix epoch (0001-01-01T00:00:00Z).
+const GO_ZERO_MICROS: i64 = -62_135_596_800_000_000;
 
 #[cfg(test)]
 mod tests {

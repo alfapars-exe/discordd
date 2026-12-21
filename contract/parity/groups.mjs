@@ -12,6 +12,7 @@
 // Usage: node contract/parity/groups.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { open } from "./harness.mjs";
+import { wsClients } from "./wsclient.mjs";
 
 const [exe, port] = process.argv.slice(2);
 const h = await open(exe, port);
@@ -153,7 +154,7 @@ try {
   const s4 = await call("POST", M, JSON.stringify(msg({ ciphertext: "fourth", client_request_id: "req-four-0123456789" })), as("cat"));
   const m4 = s4.json?.data?.id;
   out.send4 = sum(s4);
-  // Attachments come only from multipart sends (501 in Rust): seeded.
+  // Attachments come only from multipart sends (multipart-sends.mjs): seeded.
   q(`INSERT INTO group_dm_attachments(id,group_message_id,filename,file_url,file_size,mime_type,created_at,file_key_index) VALUES
     ('att1','${m1}','a<1>&.txt','/uploads/group/x1',NULL,NULL,TIMESTAMPTZ '2025-03-04 10:11:13+00',NULL),
     ('att2','${m4}','b.bin','/uploads/group/x2',42,'application/octet-stream',TIMESTAMPTZ '2025-03-04 10:11:14.5+00',0),
@@ -307,7 +308,61 @@ try {
     ops: dump(`SELECT request_id,(SELECT username FROM users WHERE id=user_id),request_hash,message_id,file_count,phase,failed_indices,cancelled_at IS NOT NULL FROM group_dm_send_operations ORDER BY request_id`),
     notifications: dump(`SELECT id,(SELECT username FROM users WHERE id=user_id),kind,(SELECT username FROM users WHERE id=actor_id),coalesce(message_id,'NULL'),coalesce(group_dm_channel_id,'NULL'),payload,read_at IS NOT NULL FROM notifications ORDER BY 2,created_at,payload`),
   };
-  out.tables = h.tables();
+  // ---- hub frames: every member's socket (and the outsider's) through a
+  // group's life: create, send, reaction, pin, read, mute, rename, a member
+  // added and removed (with the rekeys), edit, delete and a leave.
+  {
+    await sleep(5200);
+    // Members joined in one transaction tie on joined_at and then go by
+    // their random ids (see norm above): frames list them sorted by name.
+    const byId = (v) => {
+      if (Array.isArray(v)) return v.map(byId);
+      if (v === null || typeof v !== "object") return v;
+      const o = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, byId(x)]));
+      if (Array.isArray(o.members)) o.members.sort((a, b) => String(a.username ?? nameOf(a.id ?? a.user_id)).localeCompare(String(b.username ?? nameOf(b.id ?? b.user_id))));
+      return o;
+    };
+    const ws = wsClients(h, port, { fix: byId });
+    const c = {};
+    for (const u of ["own", "ali", "bob", "cat", "stu"]) c[u] = await ws.open(u);
+    await ws.drain(c);
+    const created = await call("POST", G, JSON.stringify({ name: "ws <g>", user_ids: [id("ali"), id("bob")] }), as("own"));
+    const wg = created.json?.data?.id;
+    out.wsCreate = mask(await ws.step(c));
+    const ep = () => Number(q(`SELECT key_epoch FROM group_dm_channels WHERE id='${wg}'`));
+    const WM = `${G}/${wg}/messages`;
+    const sent = await call("POST", WM, JSON.stringify({ ciphertext: "w<1>", sender_device_id: "aa", e2ee_metadata: "{}", key_epoch: ep() }), as("ali"));
+    const wm = sent.json?.data?.id;
+    out.wsSend = mask(await ws.step(c));
+    await send("POST", `${WM}/${wm}/reactions`, { emoji: "👍" }, "bob");
+    out.wsReact = mask(await ws.step(c));
+    await send("POST", `${WM}/${wm}/reactions`, { emoji: "👍" }, "bob");
+    out.wsUnreact = mask(await ws.step(c));
+    await send("POST", `${WM}/${wm}/pin`, undefined, "own");
+    out.wsPin = mask(await ws.step(c));
+    await send("POST", `${G}/${wg}/read`, { message_id: wm, key_epoch: ep() }, "bob");
+    out.wsRead = mask(await ws.step(c));
+    await send("POST", `${G}/${wg}/unread`, { message_id: wm, key_epoch: ep() }, "bob");
+    out.wsUnread = mask(await ws.step(c));
+    await send("PATCH", `${G}/${wg}/settings`, { is_muted: true, key_epoch: ep() }, "bob");
+    out.wsMute = mask(await ws.step(c));
+    await send("PATCH", `${G}/${wg}`, { name: "renamed" }, "own");
+    out.wsRename = mask(await ws.step(c));
+    await send("POST", `${G}/${wg}/members`, { user_id: id("cat") }, "own");
+    out.wsAdd = mask(await ws.step(c));
+    await send("PATCH", `${WM}/${wm}`, { ciphertext: "w<2>", sender_device_id: "aa", key_epoch: ep() }, "ali");
+    out.wsEdit = mask(await ws.step(c));
+    await send("DELETE", `${WM}/${wm}`, undefined, "ali");
+    out.wsDelete = mask(await ws.step(c));
+    await send("DELETE", `${G}/${wg}/members/${id("cat")}`, undefined, "own");
+    out.wsRemove = mask(await ws.step(c));
+    await send("POST", `${G}/${wg}/leave`, undefined, "bob");
+    out.wsLeave = mask(await ws.step(c));
+    await send("POST", `${G}/${wg}/leave`, undefined, "own");
+    out.wsOwnerLeave = mask(await ws.step(c));
+    ws.closeAll();
+  }
+  out.tables = h.tables().replace(/runtime_telemetry=\d+/, "runtime_telemetry=*");
 } catch (e) {
   out.error = String(e.stack ?? e);
 }

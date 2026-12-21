@@ -3,9 +3,8 @@
 // the message limiter), edit, delete (own and moderated, with its audit row),
 // the three history cursors, the outbox the triggers fill and the worker
 // drains and the event replay. Run once per server and diff. Multipart sends
-// are left out (the Rust server answers 501 until the uploads domain is
-// ported), and so is the delivery health, behind the platform-admin gate of
-// the admin domain.
+// are covered by multipart-sends.mjs; the delivery health is left out,
+// behind the platform-admin gate of the admin domain.
 // Usage: node contract/parity/messages.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { createHash } from "node:crypto";

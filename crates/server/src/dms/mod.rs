@@ -7,9 +7,10 @@
 //!
 //! PostgreSQL is the only backend, so this is Go's `deliveryDB != nil` path:
 //! the migration-052 triggers write the outbox and nothing the outbox
-//! carries is broadcast directly. The hub has no clients yet; every place Go
-//! broadcasts carries a `// HUB:` note. Multipart sends (attachments) wait
-//! for the uploads domain and answer 501.
+//! carries is broadcast directly: the delivery worker publishes it as
+//! `{event_id:"dm:<id>", dm_sequence, op, d}`. The rest (channel creation,
+//! requests, settings, inbox reads) goes over the hub as Go sends it.
+//! Multipart sends stage their files as `dmstage_*` (uploads.rs).
 
 pub mod cleanup;
 pub mod delivery;
@@ -18,14 +19,13 @@ mod repo;
 mod roster;
 mod service;
 mod settings;
+mod uploads;
 
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime::rfc3339_nano;
 use crate::messages::PublicUser;
-use crate::ratelimit::MessageRateLimiter;
 use sqlx::PgPool;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::Notify;
 
 pub type DmsResult<T> = Result<T, GoError>;
@@ -36,9 +36,6 @@ pub struct Dms {
     upload_dir: String,
     /// cfg.Upload.MaxSize, reported by SendCapabilities.
     max_upload: i64,
-    /// RateLimiters.DMMessage: 10 per trailing 5 seconds, no cooldown.
-    /// Go shares it with group DM sends (not ported here).
-    pub limiter: MessageRateLimiter,
     /// Wakes the delivery worker once a send's outbox rows are ready
     /// (Go's queue waker LISTENs instead; the idle poll covers the rest).
     wake: Arc<Notify>,
@@ -50,7 +47,6 @@ impl Dms {
             pool,
             upload_dir,
             max_upload: upload_max_size(std::env::var("UPLOAD_MAX_SIZE").ok().as_deref()),
-            limiter: MessageRateLimiter::new(10, Duration::from_secs(5), Duration::ZERO),
             wake: Arc::new(Notify::new()),
         }
     }
@@ -60,13 +56,18 @@ impl Dms {
         (self.pool.clone(), self.wake.clone())
     }
 
+    /// cfg.Upload.MaxSize.
+    pub fn max_upload(&self) -> i64 {
+        self.max_upload
+    }
+
     pub fn upload_dir(&self) -> String {
         self.upload_dir.clone()
     }
 
-    pub fn sweep(&self) {
-        self.limiter.cleanup();
-    }
+    /// Nothing to sweep: RateLimiters.DMMessage is `groups.message_limiter`,
+    /// which the groups domain sweeps.
+    pub fn sweep(&self) {}
 }
 
 /// UPLOAD_MAX_SIZE as config.Load reads it (strconv.ParseInt, default

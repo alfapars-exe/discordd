@@ -9,6 +9,7 @@
 // Usage: node contract/parity/devices.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { open } from "./harness.mjs";
+import { wsClients } from "./wsclient.mjs";
 
 const [exe, port] = process.argv.slice(2);
 const h = await open(exe, port);
@@ -88,7 +89,31 @@ try {
   };
   out.rows = anon(q(`SELECT user_id, device_id, coalesce(display_name,'NULL'), identity_key, coalesce(signing_key,'NULL'), signed_prekey, signed_prekey_id, signed_prekey_signature, registration_id, last_seen_at >= created_at FROM user_devices ORDER BY device_id, identity_key`));
   out.prekeys = anon(q(`SELECT user_id, device_id, prekey_id, public_key FROM device_one_time_prekeys ORDER BY device_id, prekey_id`));
-  out.tables = h.tables();
+  // ---- hub frames: device_list_update to the owner and each server they
+  // share (bob shares s1 with alice, carol shares nothing), the key change
+  // and prekey_low after a bundle read.
+  {
+    const T0 = `TIMESTAMPTZ '2025-03-04 10:11:12+00'`;
+    q(`INSERT INTO servers(id,name,owner_id,created_at) VALUES ('s1','Main','${id("alice")}',${T0}), ('s2','Two','${id("alice")}',${T0})`);
+    q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${id("alice")}'),('s1','${id("bob")}'),('s2','${id("alice")}')`);
+    const ws = wsClients(h, port);
+    const c = { alice: await ws.open("alice"), bob: await ws.open("bob"), carol: await ws.open("carol") };
+    await ws.drain(c);
+    await send("POST", "/api/devices", { device_id: "wsdev", identity_key: "i", signed_prekey: "s", signed_prekey_signature: "g", one_time_prekeys: [{ prekey_id: 1, public_key: "p" }] });
+    out.wsRegister = await ws.step(c);
+    await send("POST", "/api/devices", { device_id: "wsdev", identity_key: "i2", signed_prekey: "s", signed_prekey_signature: "g" });
+    out.wsReRegister = await ws.step(c);
+    await send("PUT", "/api/devices/wsdev/signed-prekey", { signed_prekey: "n", signed_prekey_id: 2, signed_prekey_signature: "g" });
+    out.wsKeyChange = await ws.step(c);
+    await send("GET", `/api/users/${id("alice")}/prekey-bundles`, undefined, "bob");
+    out.wsPrekeyLow = await ws.step(c);
+    await send("DELETE", "/api/devices/wsdev");
+    out.wsDelete = await ws.step(c);
+    await send("DELETE", "/api/devices/wsdev");
+    out.wsDeleteAgain = await ws.step(c);
+    ws.closeAll();
+  }
+  out.tables = h.tables().replace(/runtime_telemetry=\d+/, "runtime_telemetry=*");
 } catch (e) {
   out.error = String(e.stack ?? e);
 }

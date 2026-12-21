@@ -137,9 +137,10 @@ impl Messages {
         create_channel(&mut conn, &mut thread)
             .await
             .map_err(|e| internal("failed to create channel", e))?;
-        // HUB: channel_create (the thread) to the server's online members
-        // who can see it (broadcastVisibleChannel).
-        Ok(channel_json(&thread, 0))
+        let json = channel_json(&thread, 0);
+        // broadcastVisibleChannel.
+        crate::hub::Hub.channel_to_viewers(server, &thread.id, "channel_create", || json.clone());
+        Ok(json)
     }
 
     /// threadService.List: newest first, archived ones only on request.
@@ -279,9 +280,11 @@ impl Messages {
         }
         match channel_by_id(&mut conn, id).await {
             Ok(Some(c)) => {
-                // HUB: channel_update (the thread) to the server's online
-                // members who can see it (broadcastVisibleChannel).
-                Ok(channel_json(&c, 0))
+                let json = channel_json(&c, 0);
+                // broadcastVisibleChannel.
+                crate::hub::Hub
+                    .channel_to_viewers(&c.server_id, &c.id, "channel_update", || json.clone());
+                Ok(json)
             }
             Ok(None) => Err(not_found()),
             Err(e) => Err(internal("failed to get channel by id", e)),

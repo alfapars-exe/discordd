@@ -452,8 +452,9 @@ impl IdlePoll {
 }
 
 /// ChannelMessageNotificationWorker.Start: one batch per tick, each within
-/// 15 seconds.
-pub fn start(pool: PgPool) {
+/// 15 seconds. `wake` is the queue waker's hint for
+/// channel_message_notification_jobs; it resets the idle poll.
+pub fn start(pool: PgPool, wake: std::sync::Arc<tokio::sync::Notify>) {
     tokio::spawn(async move {
         let mut poll = IdlePoll {
             base: Duration::from_millis(200),
@@ -462,7 +463,10 @@ pub fn start(pool: PgPool) {
         };
         let mut delay = poll.base;
         loop {
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = wake.notified() => { poll.cur = poll.base; }
+            }
             let worked = match tokio::time::timeout(
                 Duration::from_secs(15),
                 process_next_batch(&pool),

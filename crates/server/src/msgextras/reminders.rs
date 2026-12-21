@@ -379,6 +379,9 @@ fn payload(reminder_id: &str) -> String {
 /// DeliverDue: up to `limit` due reminders become system notifications in
 /// one transaction. Returns how many were delivered.
 async fn deliver_due(pool: &PgPool, now: i128, limit: i64) -> Result<usize, sqlx::Error> {
+    // now.UTC().Format(time.RFC3339): whole seconds.
+    let created = rfc3339_nano((now.div_euclid(1_000_000_000) * 1_000_000) as i64);
+    let mut out: Vec<(String, String)> = Vec::new();
     let now_text = db_time(now);
     let mut tx = pool.begin().await?;
     let rows = sqlx::query(concat!(
@@ -411,6 +414,21 @@ async fn deliver_due(pool: &PgPool, now: i128, limit: i64) -> Result<usize, sqlx
         } else {
             (None, None, Some(m.channel_id.clone()))
         };
+        // The in-memory models.Notification the worker broadcasts.
+        let json = Obj::new()
+            .str("id", &nid)
+            .str("user_id", &m.user_id)
+            .str("kind", "system")
+            .raw("actor_id", "null")
+            .raw("actor", "null")
+            .opt_str("server_id", server.as_deref())
+            .opt_str("channel_id", channel.as_deref())
+            .str("message_id", &m.message_id)
+            .opt_str("dm_channel_id", dm.as_deref())
+            .raw("payload", &payload(&m.id))
+            .raw("read_at", "null")
+            .str("created_at", &created)
+            .finish();
         sqlx::query(
             "INSERT INTO notifications(id,user_id,kind,server_id,channel_id,message_id,dm_channel_id,payload,created_at) \
              VALUES($1,$2,'system',$3,$4,$5,$6,$7,$8::timestamptz)",
@@ -431,11 +449,14 @@ async fn deliver_due(pool: &PgPool, now: i128, limit: i64) -> Result<usize, sqlx
             .execute(&mut *tx)
             .await?;
         delivered += 1;
+        out.push((m.user_id.clone(), json));
     }
     tx.commit().await?;
-    // HUB: notification_create (the delivered notifications, created_at in
-    // RFC 3339 seconds) to each reminder's user, after the commit
-    // (MessageReminderWorker.runOnce, broadcastNotificationCreate).
+    // MessageReminderWorker.runOnce: broadcastNotificationCreate after the
+    // commit.
+    for (user, json) in &out {
+        crate::messages::hubcast::to_user(user, "notification_create", json);
+    }
     Ok(delivered)
 }
 

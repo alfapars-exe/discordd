@@ -358,19 +358,17 @@ fn send(app: Arc<App>, mut ctx: Ctx, require_receipt: bool) -> HandlerFuture {
             Err(res) => return res,
         };
         let d = &app.dms;
-        if !d.limiter.allow(&user) {
-            return too_many("messages", d.limiter.cooldown_seconds(&user));
+        // limiters.DMMessage, shared with group DM sends.
+        let limiter = &app.groups.message_limiter;
+        if !limiter.allow(&user) {
+            return too_many("messages", limiter.cooldown_seconds(&user));
         }
         if is_multipart(&ctx) {
             let uploads = &app.messages.upload_limiter;
             if !uploads.allow(&user) {
                 return too_many("uploads", uploads.cooldown_seconds(&user));
             }
-            // Attachments are stored by the uploads domain, not ported yet.
-            return error_message(
-                StatusCode::NOT_IMPLEMENTED,
-                "not implemented in the Rust server yet: multipart DM sends",
-            );
+            return send_multipart(&app, &mut ctx, &channel, &user, require_receipt).await;
         }
         let limit = body_limit(&ctx);
         let body = read_body(&mut ctx, limit).await;
@@ -401,6 +399,7 @@ fn send(app: Arc<App>, mut ctx: Ctx, require_receipt: bool) -> HandlerFuture {
             ciphertext: opt(&f[4]),
             sender_device_id: opt(&f[5]),
             e2ee_metadata: opt(&f[6]),
+            ..Default::default()
         };
         if require_receipt && !super::service::valid_send_key(&req.client_message_id) {
             return error_message(StatusCode::BAD_REQUEST, "client_message_id is required");
@@ -417,6 +416,123 @@ fn send(app: Arc<App>, mut ctx: Ctx, require_receipt: bool) -> HandlerFuture {
         let _ = msg.replayed;
         goresp::success(StatusCode::CREATED, &msg.to_json())
     })
+}
+
+/// The multipart half of sendMessage: parseDMSend, then either the staged
+/// (idempotent) send or the legacy send with its files added afterwards.
+async fn send_multipart(
+    app: &App,
+    ctx: &mut Ctx,
+    channel: &str,
+    user: &str,
+    require_receipt: bool,
+) -> axum::response::Response {
+    let d = &app.dms;
+    let Ok(form) = crate::uploads::multipart::parse_limited_n(ctx, d.max_upload(), 10).await else {
+        return error_message(StatusCode::BAD_REQUEST, "failed to parse multipart form");
+    };
+    let field = |k: &str| {
+        let v = form.value(k);
+        (!v.is_empty()).then(|| v.to_string())
+    };
+    let mut req = SendRequest {
+        client_message_id: form.value("client_message_id").to_string(),
+        content: form.value("content").to_string(),
+        reply_to_id: field("reply_to_id"),
+        ..Default::default()
+    };
+    if form.value("encryption_version") == "1" {
+        req.encryption_version = 1;
+        req.ciphertext = field("ciphertext");
+        req.sender_device_id = field("sender_device_id");
+        req.e2ee_metadata = field("e2ee_metadata");
+    }
+    let files = form.files.get("files").map(Vec::as_slice).unwrap_or(&[]);
+    req.has_files = !files.is_empty();
+    // The legacy multipart endpoint ignores this field.
+    if !require_receipt {
+        req.client_message_id.clear();
+    }
+    if require_receipt && !super::service::valid_send_key(&req.client_message_id) {
+        return error_message(StatusCode::BAD_REQUEST, "client_message_id is required");
+    }
+    let encrypted = req.encryption_version == 1;
+    if require_receipt {
+        // stageDMSendFiles.
+        if form
+            .files
+            .iter()
+            .any(|(k, v)| k != "files" && !v.is_empty())
+        {
+            return goresp::error(
+                &GoError::new(Sentinel::BadRequest, "unsupported upload field"),
+                &ctx.request_id,
+            );
+        }
+        if let Err(e) = d
+            .history(
+                user,
+                channel,
+                super::service::Cursor::Before(String::new()),
+                1,
+            )
+            .await
+        {
+            return goresp::error(&e, &ctx.request_id);
+        }
+        for (index, part) in files.iter().enumerate() {
+            match d.stage(part, encrypted) {
+                Ok((mut a, digest)) => {
+                    a.upload_index = Some(index as i32);
+                    req.staged.push(a);
+                    req.manifest.push(digest);
+                }
+                Err(e) => {
+                    for a in &req.staged {
+                        d.discard(a).await;
+                    }
+                    return goresp::error(&e, &ctx.request_id);
+                }
+            }
+        }
+    }
+    let staged = req.staged.clone();
+    // A failed send leaves staged bytes to the aged cleanup: its commit
+    // may have landed.
+    let mut msg = match d.send(user, channel, req).await {
+        Ok(m) => m,
+        Err(e) => return goresp::error(&e, &ctx.request_id),
+    };
+    for a in &staged {
+        d.discard(a).await;
+    }
+    let mut failures = Vec::new();
+    if !require_receipt {
+        for part in files {
+            match d.upload(&msg.id, part, encrypted).await {
+                Ok(a) => msg.attachments.get_or_insert_with(Vec::new).push(a),
+                Err(e) => failures.push(
+                    goresp::Obj::new()
+                        .str("filename", &part.filename)
+                        .str("error", &super::uploads::failure_text(&e))
+                        .finish(),
+                ),
+            }
+        }
+    }
+    if let Err(e) = d.finalize(&msg.id).await {
+        return goresp::error(&e, &ctx.request_id);
+    }
+    if !failures.is_empty() {
+        return goresp::success(
+            StatusCode::MULTI_STATUS,
+            &goresp::Obj::new()
+                .raw("message", &msg.to_json())
+                .raw("upload_failures", &format!("[{}]", failures.join(",")))
+                .finish(),
+        );
+    }
+    goresp::success(StatusCode::CREATED, &msg.to_json())
 }
 
 /// POST /api/dms/{channelId}/messages.

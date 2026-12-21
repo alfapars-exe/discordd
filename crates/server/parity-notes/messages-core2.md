@@ -62,20 +62,15 @@ All of it is in `src/messages/`, in new files. `delivery.rs`, `service.rs`, `rep
 
 ## Known differences
 
-- **No queue waker.** Go also wakes the worker from PostgreSQL `LISTEN` (`channel_message_notification_jobs_wake`). Rust relies on the idle poll alone, so a job can wait up to 5 s after an idle stretch.
+- **Queue waker (wave 2).** The notification worker now subscribes to the queue waker's `channel_message_notification_jobs` wake, as Go's `queueWake` does; a wake resets the idle poll.
 - **No permission cache.** Go caches channel permissions for 5 s; Rust resolves them on every request (as elsewhere in the crate).
 - **No FailBatch scenario.** The parity script does not force a FailBatch. The backoff SQL is Go's verbatim.
 
-## HUB TODOs (nothing is called)
+## Hub calls
 
-| Location | Event | Audience |
-|---|---|---|
-| `src/messages/pins.rs:260` | `message_pin` (the pin with its message) | the server's online members who can read the channel |
-| `src/messages/pins.rs:291` | `message_unpin` `{message_id, channel_id}` | the same |
-| `src/messages/reactions.rs:251` | `reaction_update` `{message_id, channel_id, reactions, actor_id, message_author_id, added}` | the server's online members who can read the channel |
-| `src/messages/reactions.rs:346` | `notification_create` (the row with its actor) | the message author |
-| `src/messages/threads.rs:140` | `channel_create` (the thread) | `broadcastVisibleChannel` viewers |
-| `src/messages/threads.rs:282` | `channel_update` (the thread) | `broadcastVisibleChannel` viewers |
+Done in wave 2 (message_pin, message_unpin, reaction_update, the reaction
+notification_create, the thread channel_create / channel_update), with Go's
+audiences; `messages-core2.mjs` compares each socket's frames.
 
 ## Still 501
 

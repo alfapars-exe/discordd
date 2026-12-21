@@ -6,10 +6,12 @@
 //! PostgreSQL is the only backend, so this is Go's `deliveryDB != nil` path:
 //! the migration-049 triggers number messages and write the outbox, unread
 //! counts are not bumped here, and nothing is broadcast directly. Multipart
-//! sends (attachments) wait for the uploads domain and answer 501.
+//! sends store their files through `uploads::storage` and track each slot
+//! in channel_attachment_jobs.
 
 pub mod delivery;
 pub mod handlers;
+pub(crate) mod hubcast;
 pub mod notify_worker;
 pub mod pins;
 mod prefs_decode;
@@ -35,6 +37,8 @@ pub struct Messages {
     audit: crate::audit::Audit,
     /// cfg.Upload.Dir; empty turns the upload cleanup off.
     upload_dir: String,
+    /// cfg.Upload.MaxSize, the per-file cap of multipart sends.
+    pub max_upload: i64,
     /// The channel-message budget: 10 per trailing 5 seconds, no cooldown.
     pub limiter: MessageRateLimiter,
     /// Multipart sends only: 20 per minute, then a 30-second cooldown.
@@ -49,6 +53,7 @@ impl Messages {
             pool,
             audit,
             upload_dir,
+            max_upload: crate::uploads::storage::max_size_from_env().unwrap_or(26_214_400),
             limiter: MessageRateLimiter::new(10, Duration::from_secs(5), Duration::ZERO),
             upload_limiter: MessageRateLimiter::new(
                 20,
