@@ -215,8 +215,7 @@ impl GoError {
 pub fn error(err: &GoError, request_id: &str) -> Response<Body> {
     let status = err.sentinel.status();
     let message = if status.is_server_error() {
-        // DiagnosticError(ctx, status, "HTTP_INTERNAL", "internal", err).
-        crate::logx::diagnostic_error(status.as_u16(), "HTTP_INTERNAL", "internal", &err.message());
+        crate::logx::pkg_error(status.as_u16(), &err.message());
         "internal server error".to_string()
     } else {
         err.message()

@@ -50,7 +50,7 @@ impl Request {
         Arc::new(Request {
             request_id,
             method: method.to_string(),
-            path: diagnostic_path(raw_path),
+            path: diagnostic_path(&unescape_path(raw_path)),
             started: Instant::now(),
             reported: AtomicBool::new(false),
             route: OnceLock::new(),
@@ -98,6 +98,41 @@ pub fn claim_request_error() -> bool {
         Some(r) => !r.reported.swap(true, Ordering::SeqCst),
         None => true,
     }
+}
+
+/// r.URL.Path: the request path with its %XX escapes decoded; invalid
+/// UTF-8 becomes U+FFFD as pkg.SafeLogString makes it.
+fn unescape_path(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    // strings.ToValidUTF8(s, "\uFFFD"): one replacement per invalid run.
+    let mut text = String::with_capacity(out.len());
+    let mut in_run = false;
+    for chunk in out.utf8_chunks() {
+        if !chunk.valid().is_empty() {
+            text.push_str(chunk.valid());
+            in_run = false;
+        }
+        if !chunk.invalid().is_empty() && !in_run {
+            text.push('\u{fffd}');
+            in_run = true;
+        }
+    }
+    text
 }
 
 /// middleware.diagnosticPath: invite codes are credentials.
@@ -375,15 +410,46 @@ fn app_event_rec(
     rec
 }
 
+/// pkg.Error for a 5xx: inside the request logger it is ErrorCtxErr's
+/// diagnostic (HTTP_INTERNAL); without a request context (the WebSocket
+/// and music-worker paths) it logs the bare record with `status` and `err`.
+pub fn pkg_error(status: u16, err: &str) {
+    if current().is_some() {
+        diagnostic_error(status, "HTTP_INTERNAL", "internal", err);
+    } else {
+        Rec::bare(Level::Error, "server error")
+            .raw("status", status)
+            .err("err", err)
+            .log();
+    }
+}
+
 /// pkg.DiagnosticError: the request's single "server error" record.
 pub fn diagnostic_error(status: u16, code: &str, kind: &str, err: &str) {
     diagnostic(status, code, kind, err, false);
+}
+
+/// pkg.DiagnosticError with extra attributes (ErrorCtxCode's `extra`):
+/// the record to append them to, or None when the request's error was
+/// already reported. Finish it with `.log()`.
+pub fn diagnostic_rec(status: u16, code: &str, kind: &str, err: &str) -> Option<Rec> {
+    claim_request_error().then(|| diagnostic_base(status, code, kind, err))
 }
 
 fn diagnostic(status: u16, code: &str, kind: &str, err: &str, unreported: bool) {
     if !claim_request_error() {
         return;
     }
+    let mut rec = diagnostic_base(status, code, kind, err);
+    if unreported && let Some(r) = current() {
+        rec = rec
+            .str("route", r.route())
+            .raw("duration_ms", r.elapsed_ms());
+    }
+    rec.log();
+}
+
+fn diagnostic_base(status: u16, code: &str, kind: &str, err: &str) -> Rec {
     let level = if kind == "upstream" || kind == "timeout" {
         Level::Warn
     } else {
@@ -399,7 +465,7 @@ fn diagnostic(status: u16, code: &str, kind: &str, err: &str, unreported: bool) 
         ),
         None => ("", "", "", 0),
     };
-    let mut rec = Rec::new(level, "http", "server error")
+    Rec::new(level, "http", "server error")
         .str("event_code", code)
         .str("error_kind", kind)
         .raw("status", status)
@@ -409,13 +475,7 @@ fn diagnostic(status: u16, code: &str, kind: &str, err: &str, unreported: bool) 
         .err("err", err)
         .str("operation", method)
         .raw("duration_ms", elapsed)
-        .ctx();
-    if unreported && let Some(r) = &r {
-        rec = rec
-            .str("route", r.route())
-            .raw("duration_ms", r.elapsed_ms());
-    }
-    rec.log();
+        .ctx()
 }
 
 /// RequestLogger's fallback for a 5xx no handler reported (HTTP_UNREPORTED).
@@ -521,5 +581,8 @@ mod tests {
         );
         assert_eq!(diagnostic_path("/invite/xyz"), "/invite/{code}");
         assert_eq!(diagnostic_path("/api/servers/1"), "/api/servers/1");
+        assert_eq!(unescape_path("/a/%FF/b%20c"), "/a/\u{fffd}/b c");
+        assert_eq!(unescape_path("/a%2"), "/a%2");
+        assert_eq!(unescape_path("/%FF%FE/x"), "/\u{fffd}/x");
     }
 }

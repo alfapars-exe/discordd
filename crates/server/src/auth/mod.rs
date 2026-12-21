@@ -543,7 +543,7 @@ impl Auth {
                             ("original_used", &original),
                         ],
                     )
-                    .log();
+                    .forward();
                 }
                 match repo::revoke_all(&self.pool, &user_id, now_unix()).await {
                     Ok(()) => crate::hub::publish::disconnect_user(&user_id),

@@ -336,19 +336,46 @@ pub fn link_preview(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             return error_message(StatusCode::BAD_REQUEST, "url parameter is required");
         }
         const MSG: &str = "failed to fetch link preview";
+        let start = std::time::Instant::now();
         match app.msgextras.previews.get(&raw).await {
             Ok(p) => ok(&p.to_json()),
-            Err(PreviewErr::Canceled) => error_code(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "preview service stopping",
-                "PREVIEW_STOPPING",
-            ),
+            Err(PreviewErr::Canceled) => {
+                crate::logx::claim_request_error();
+                error_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "preview service stopping",
+                    "PREVIEW_STOPPING",
+                )
+            }
             Err(PreviewErr::Failure { status, code, kind }) => {
                 let status =
                     StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 if kind == "cached" {
+                    crate::logx::claim_request_error();
                     error_code(status, MSG, code)
                 } else {
+                    // ErrorCtxCode with the handler's extras. The upstream
+                    // cause's text is not kept (only the timeout's is fixed).
+                    if status.is_server_error()
+                        && let Some(rec) = crate::logx::diagnostic_rec(
+                            status.as_u16(),
+                            code,
+                            kind,
+                            &if kind == "timeout" {
+                                format!("{code}: preview upstream timed out")
+                            } else {
+                                format!("{code}: ")
+                            },
+                        )
+                    {
+                        let host = super::gourl::parse(&raw)
+                            .map(|u| String::from_utf8_lossy(&u.hostname()).into_owned())
+                            .unwrap_or_default();
+                        rec.str("component", "link_preview")
+                            .str("host", &host)
+                            .raw("duration_ms", start.elapsed().as_millis())
+                            .log();
+                    }
                     write_error(status, MSG, code, &ctx.request_id)
                 }
             }
