@@ -5,7 +5,9 @@
 // presence with the rows they write, the debounced offline transition, the
 // outbox delivery of message_create to the channel's readers, channel events,
 // the 32 KB read limit, and the bot gateway (refusals, read-only delivery,
-// inbound ops ignored). Run once per server and diff.
+// inbound ops ignored), the queue waker (its LISTEN connection and a
+// psql-written message delivered through NOTIFY) and, after a restart, the
+// enabled legacy ?token= path. Run once per server and diff.
 // Every client speaks raw RFC 6455 over node:http, so the refusals' status,
 // headers and body are visible and frames are read exactly as sent. Frames
 // are compared per client and per step as a sorted set (presence callbacks
@@ -252,6 +254,29 @@ try {
   out.carolOffline = await step(all, 9000);
   out.carolAfterGrace = q(`SELECT status, last_seen_at IS NOT NULL FROM users WHERE id='${id("carol")}'`);
   out.tables = h.tables();
+
+  // ---- the queue waker: one LISTEN connection, and a row written outside
+  // the server reaches the readers through NOTIFY well before the idle poll.
+  out.listening = q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND query ILIKE 'listen%'`);
+  // A message written by hand waits unready for the 10 s preparation sweep;
+  // marking it ready fires the wake trigger.
+  q(`INSERT INTO messages(id,channel_id,user_id,content,created_at) VALUES ('ext1','t1','${id("owner")}','from psql',${T}); UPDATE channel_delivery_outbox SET ready=TRUE WHERE message_id='ext1'`);
+  out.notifyDelivery = await step(all, 300);
+  out.notifyDeliveryLate = await step(all, 2500);
+  out.wakerErrors = h.log().split("\n").filter((l) => /listen|queue.?wake/i.test(l) && /error|fail/i.test(l)).length;
+
+  // ---- the legacy token path, enabled
+  for (const c of Object.values(all)) c.socket.destroy();
+  await h.restart({ HICHAT_ALLOW_LEGACY_WS_TOKEN: "1" });
+  const legacy = {};
+  const lg = await connect(`/ws?token=${users.alice.token}`);
+  legacy.valid = { status: lg.status, frames: (await step({ lg })).lg.map((f) => f.replace(/"online_user_ids":\[[^\]]*\]/, "\"online_user_ids\":\"masked\"")) };
+  lg.socket.destroy();
+  legacy.garbage = await connect("/ws?token=garbage");
+  legacy.badTicketWins = await connect(`/ws?ticket=nope&token=${users.alice.token}`);
+  legacy.bot = await connect(`/ws?token=${users.botty.token}`);
+  legacy.suspended = await connect(`/ws?token=${users.erin.token}`);
+  out.legacy = Object.fromEntries(Object.entries(legacy).map(([k, v]) => [k, v.socket ? { status: v.status } : v]));
 } catch (e) {
   out.error = String(e?.stack ?? e);
 }

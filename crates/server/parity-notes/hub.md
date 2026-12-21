@@ -16,6 +16,8 @@ and diff the two outputs.
 | `publishDelivery` / `allowedViewers` (`channel_delivery.go`) | `messages::delivery::publish` with `hub::publish::channel_readers` |
 | `database.QueueWaker` (LISTEN `hichat_queue_wake`) | `hub::waker::QueueWaker`, which wakes the channel delivery worker |
 
+The waker holds one LISTEN connection, the same count as Go (`ws.mjs` checks `pg_stat_activity`). A row marked ready by hand reaches the clients through NOTIFY within the 300 ms step on both servers. In a separate latency run, publication followed the NOTIFY by 12 to 22 ms on both, where the idle poll would take up to 2 s.
+
 ### Handshake, in Go's order
 
 1. Ticket (`?ticket=`): a missing ticket gives 401 `missing ticket` and an unknown or reused one gives 401 `invalid ticket`. With `HICHAT_ALLOW_LEGACY_WS_TOKEN=1` the legacy `?token=` access token is accepted. Without it the response is 401 `legacy token path disabled — use /api/auth/ws-ticket`.
