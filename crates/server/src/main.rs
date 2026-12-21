@@ -42,6 +42,7 @@ mod handlers;
 mod hub;
 mod jwt;
 mod landing;
+mod linger;
 mod logx;
 mod maintenance;
 mod media;
@@ -376,6 +377,8 @@ async fn main() {
         .await
         .unwrap_or_else(|_| fatal("could not bind SERVER_HOST:SERVER_PORT"));
     eprintln!("INFO listening on http://{host}:{port}");
+    // tap_io gives the wrapped listener axum's ConnectInfo<SocketAddr>.
+    let listener = axum::serve::ListenerExt::tap_io(linger::LingerListener(listener), |_| {});
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
