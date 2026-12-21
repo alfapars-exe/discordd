@@ -288,7 +288,15 @@ try {
   out.searchNotMember = await find("?q=edited", "carol");
 
   // E2EE and the device roster
-  const roster = async (u, ch = AB) => { const r = await send("GET", `/api/dms/${ch}/device-roster`, null, u); return [...sum(r), r.cache]; };
+  // Members come as [user1, user2] (one for the self channel); the JSON sorts
+  // them, so the order is checked here against the stored pair.
+  const roster = async (u, ch = AB) => {
+    const r = await send("GET", `/api/dms/${ch}/device-roster`, null, u);
+    const got = r.json?.data?.members?.map((m) => m.user_id);
+    const pair = q(`SELECT user1_id || ',' || user2_id FROM dm_channels WHERE id='${ch}'`).split(",");
+    const want = pair[0] === pair[1] ? [pair[0]] : pair;
+    return [...sum(r), r.cache, got ? JSON.stringify(got) === JSON.stringify(want) : null];
+  };
   out.rosterOff = await roster("alice");
   out.e2eeBot = await S("PATCH", `/api/dms/channels/${BB}/e2ee`, { enabled: true }, "bot");
   out.e2eeBadJson = await S("PATCH", `/api/dms/channels/${AB}/e2ee`, "{", "alice");
@@ -365,6 +373,12 @@ try {
   out.channels = rows(`SELECT string_agg(concat_ws(' ', id, user1_id < user2_id OR user1_id = user2_id, status, coalesce(initiated_by,'-'), e2ee_enabled, last_message_at IS NOT NULL), E'\n' ORDER BY created_at) FROM dm_channels`);
   out.reactionRows = sortedRows(`SELECT string_agg(concat_ws(' ', dm_message_id, user_id, emoji), E'\n') FROM dm_reactions`);
   out.notifications = rows(`SELECT string_agg(concat_ws(' ', id, user_id, kind, coalesce(actor_id,'-'), coalesce(server_id,'-'), coalesce(channel_id,'-'), coalesce(message_id,'-'), coalesce(dm_channel_id,'-'), payload, read_at IS NULL), E'\n' ORDER BY created_at) FROM notifications`);
+  // Derived inbox ids: sha256 of Go's json.Marshal of the identity.
+  const hashId = (prefix, v) => prefix + createHash("sha256").update(goJson(v)).digest("hex");
+  out.notificationIds = JSON.parse(q(`SELECT coalesce(json_agg(json_build_array(id,user_id,actor_id,message_id,dm_channel_id,payload) ORDER BY created_at),'[]') FROM notifications WHERE id LIKE 'dm-message-%' OR id LIKE 'reaction-%'`))
+    .map(([nid, user, actor, message, channel, payload]) => (nid.startsWith("reaction-")
+      ? nid === hashId("reaction-", [user, actor, message, JSON.parse(payload).emoji])
+      : nid === hashId("dm-message-", ["dm", user, channel, message])));
   out.emails = rows(`SELECT string_agg(concat_ws(' ', user_id, category, dedupe_key, subject, body_html, coalesce(dm_message_id,'-'), round(extract(epoch FROM expires_at - next_attempt_at) / 60), next_attempt_at > now() + interval '9 minutes'), E'\n' ORDER BY created_at) FROM email_delivery_jobs`);
 
   // A restart runs the startup recovery and the staged-upload cleanup.

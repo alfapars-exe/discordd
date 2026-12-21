@@ -62,10 +62,12 @@ jobs, settings), the startup recovery and the staged-upload cleanup.
   multipart DM sends" after the DM and upload limiters (the shared
   `messages.upload_limiter`). Go parses the form. Needs the uploads domain.
   The script's `sendMultipart` is the only line of the diff.
-- Go's queue waker (LISTEN on the DM delivery channel) is not ported; the
+- Go's queue waker (LISTEN on the DM delivery channel) is not ported (as in
+  the channel port, messages/delivery.rs); the
   worker is woken by `finalize` after a send and otherwise by its idle poll.
 - `UPLOAD_MAX_SIZE` that does not parse: Go refuses to start, Rust keeps the
-  25 MiB default (SendCapabilities `max_upload_file_bytes`).
+  25 MiB default (SendCapabilities `max_upload_file_bytes`). It is shared
+  config (config.go), left to the uploads port.
 - Group DMs, `Device.*` and attachment staging are out of scope.
 
 ## HUB TODOs (no hub clients yet)
