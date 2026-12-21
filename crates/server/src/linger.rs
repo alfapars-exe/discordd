@@ -29,6 +29,8 @@ impl Listener for LingerListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (stream, addr) = Listener::accept(&mut self.0).await;
+        // net's newTCPConn turns TCP_NODELAY on for every accepted socket.
+        let _ = stream.set_nodelay(true);
         (
             LingerStream {
                 inner: stream,
