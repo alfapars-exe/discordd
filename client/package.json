@@ -58,6 +58,9 @@
     "@emoji-mart/react": {
       "react": "$react",
       "react-dom": "$react-dom"
+    },
+    "@capacitor/cli": {
+      "tar": "^8.1.12"
     }
   },
   "devDependencies": {
