@@ -56,6 +56,10 @@ impl Metrics {
         parse_float(&self.data.get(name)?.first()?.value)
     }
 
+    pub fn float64(&self, name: &str) -> f64 {
+        self.first(name).unwrap_or(0.0)
+    }
+
     pub fn int(&self, name: &str) -> i64 {
         self.first(name).map(to_i64).unwrap_or(0)
     }
@@ -170,33 +174,30 @@ pub struct InstanceMetrics {
     pub available: bool,
 }
 
+/// GET {url}/metrics with `timeout`: the parsed first 5 MB of a 200
+/// answer, or None.
+pub async fn scrape(url: &str, timeout: std::time::Duration) -> Option<Metrics> {
+    let full = metrics_url(url);
+    // The path is everything after the authority; http() splits it again.
+    let t = super::livekit::target(&full, "").ok()?;
+    let base = format!("{}://{}", if t.tls { "https" } else { "http" }, t.authority);
+    let (status, _, body) = super::livekit::http("GET", &base, &t.path, &[], Vec::new(), timeout)
+        .await
+        .ok()?;
+    if status != 200 {
+        return None;
+    }
+    let body = &body[..body.len().min(5 << 20)];
+    Some(Metrics::parse(&String::from_utf8_lossy(body)))
+}
+
 /// The /metrics half of GetInstanceMetrics: a 5 s GET; any failure leaves
 /// the zero metrics with available false.
 pub async fn fetch(url: &str) -> InstanceMetrics {
     let mut out = InstanceMetrics::default();
-    let full = metrics_url(url);
-    // The path is everything after the authority; http() splits it again.
-    let Ok(t) = super::livekit::target(&full, "") else {
+    let Some(m) = scrape(url, std::time::Duration::from_secs(5)).await else {
         return out;
     };
-    let base = format!("{}://{}", if t.tls { "https" } else { "http" }, t.authority);
-    let Ok((status, _, body)) = super::livekit::http(
-        "GET",
-        &base,
-        &t.path,
-        &[],
-        Vec::new(),
-        std::time::Duration::from_secs(5),
-    )
-    .await
-    else {
-        return out;
-    };
-    if status != 200 {
-        return out;
-    }
-    let body = &body[..body.len().min(5 << 20)];
-    let m = Metrics::parse(&String::from_utf8_lossy(body));
     out.goroutines = m.int("go_goroutines");
     out.memory_used = m.uint64("process_resident_memory_bytes");
     out.room_count = m.int("livekit_room_total");

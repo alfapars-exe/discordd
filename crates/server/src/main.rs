@@ -310,6 +310,8 @@ async fn main() {
             uploads: uploads::Uploads::new(uploads::upload_dir_from_env()),
         },
     ));
+    // metricsCollector.Start.
+    voice::collector::start(app.clone());
     // svcs.AccountAssetCleanup.Start, before serving.
     uploads::cleanup::start(app.clone());
     let poller = app.clone();
@@ -351,6 +353,7 @@ async fn main() {
     .await
     .unwrap_or_else(|_| fatal("server error"));
     hub::shutdown();
+    voice::shutdown().await;
     app_log.stop().await;
     audit.stop().await;
 }

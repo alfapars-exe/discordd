@@ -244,7 +244,7 @@ impl Media {
         match self.sound(&id).await {
             Ok(created) => {
                 let json = created.to_json();
-                to_server(server, "soundboard_create", &json);
+                to_server(server, "soundboard_sound_create", &json);
                 Ok(json)
             }
             // The record exists but its read-back failed: Go answers with
@@ -299,7 +299,7 @@ impl Media {
             .map_err(db("update sound"))?;
         let updated = self.sound(id).await.unwrap_or(sound);
         let json = updated.to_json();
-        to_server(&updated.server_id, "soundboard_update", &json);
+        to_server(&updated.server_id, "soundboard_sound_update", &json);
         Ok(json)
     }
 
@@ -322,7 +322,7 @@ impl Media {
             .map_err(db("delete sound"))?;
         to_server(
             &sound.server_id,
-            "soundboard_delete",
+            "soundboard_sound_delete",
             &Obj::new()
                 .str("id", id)
                 .str("server_id", &sound.server_id)

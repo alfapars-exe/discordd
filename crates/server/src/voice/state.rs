@@ -1501,71 +1501,118 @@ impl Voice {
             return;
         }
         let ended = SystemTime::now();
-        let mut removed = Vec::new();
-        {
-            let mut l = self.lock();
-            l.st.delete_epoch += 1;
-            let ids: Vec<String> =
-                l.st.states
-                    .iter()
-                    .filter(|(_, s)| s.channel_id == channel && s.server_id == server)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-            let mut changed = false;
-            for id in &ids {
-                let s = l.st.states.remove(id).expect("listed");
-                l.st.offline_since.remove(id);
-                l.close_out_screen_share(id, channel, server, s.is_streaming);
-                changed = true;
-                removed.push(s);
-            }
-            l.st.grants.retain(|_, (c, _)| c != channel);
-            let gone: HashSet<&String> = ids.iter().collect();
-            let mut pruned = false;
-            let streamers: Vec<String> = l.st.viewers.keys().cloned().collect();
-            for streamer in streamers {
-                if gone.contains(&streamer) {
-                    l.st.viewers.remove(&streamer);
-                    pruned = true;
-                    continue;
-                }
-                let v = l.st.viewers.get_mut(&streamer).expect("listed");
-                let before = v.len();
-                v.retain(|u| !gone.contains(u));
-                if v.len() != before {
-                    pruned = true;
-                    if v.is_empty() {
-                        l.st.viewers.remove(&streamer);
-                    }
-                }
-            }
-            if changed || pruned {
-                l.bump();
-            }
-            l.cleanup_passphrase_if_empty(channel);
-        }
+        let removed = self.detach_channel(server, channel);
         let v = self.clone();
         let channel = channel.to_string();
         tokio::spawn(async move {
             for s in &removed {
-                lifecycle::credit(
-                    &v,
-                    &s.usage_session_id,
-                    &s.livekit_instance_id,
-                    s.livekit_is_cloud,
-                    s.joined_at,
-                    ended,
-                )
-                .await;
+                v.credit_detached(s, ended).await;
             }
-            super::music_stop_all_for_channel(&channel);
-            for s in &removed {
-                for identity in [s.user_id.clone(), format!("{}_ss", s.user_id)] {
-                    lifecycle::remove_in_server(&v, &s.server_id, &s.channel_id, &identity, None)
-                        .await;
+            v.finish_detached(&channel, &removed).await;
+        });
+    }
+
+    /// detachVoiceChannel: fences joins and takes the channel's sessions.
+    fn detach_channel(&self, server: &str, channel: &str) -> Vec<VoiceState> {
+        let mut removed = Vec::new();
+        let mut l = self.lock();
+        l.st.delete_epoch += 1;
+        let ids: Vec<String> =
+            l.st.states
+                .iter()
+                .filter(|(_, s)| s.channel_id == channel && s.server_id == server)
+                .map(|(k, _)| k.clone())
+                .collect();
+        let mut changed = false;
+        for id in &ids {
+            let s = l.st.states.remove(id).expect("listed");
+            l.st.offline_since.remove(id);
+            l.close_out_screen_share(id, channel, server, s.is_streaming);
+            changed = true;
+            removed.push(s);
+        }
+        l.st.grants.retain(|_, (c, _)| c != channel);
+        let gone: HashSet<&String> = ids.iter().collect();
+        let mut pruned = false;
+        let streamers: Vec<String> = l.st.viewers.keys().cloned().collect();
+        for streamer in streamers {
+            if gone.contains(&streamer) {
+                l.st.viewers.remove(&streamer);
+                pruned = true;
+                continue;
+            }
+            let v = l.st.viewers.get_mut(&streamer).expect("listed");
+            let before = v.len();
+            v.retain(|u| !gone.contains(u));
+            if v.len() != before {
+                pruned = true;
+                if v.is_empty() {
+                    l.st.viewers.remove(&streamer);
                 }
             }
-        });
+        }
+        if changed || pruned {
+            l.bump();
+        }
+        l.cleanup_passphrase_if_empty(channel);
+        removed
+    }
+
+    async fn credit_detached(self: &Arc<Self>, s: &VoiceState, ended: SystemTime) {
+        lifecycle::credit(
+            self,
+            &s.usage_session_id,
+            &s.livekit_instance_id,
+            s.livekit_is_cloud,
+            s.joined_at,
+            ended,
+        )
+        .await;
+    }
+
+    /// The media half: stop the music bot, evict both identities.
+    async fn finish_detached(self: &Arc<Self>, channel: &str, removed: &[VoiceState]) {
+        super::music_stop_all_for_channel(channel);
+        for s in removed {
+            for identity in [s.user_id.clone(), format!("{}_ss", s.user_id)] {
+                lifecycle::remove_in_server(self, &s.server_id, &s.channel_id, &identity, None)
+                    .await;
+            }
+        }
+    }
+
+    /// ShutdownVoiceSessions: every remaining session is credited, then
+    /// evicted, and the room metadata is forgotten.
+    pub async fn shutdown(self: &Arc<Self>) {
+        let channels: std::collections::BTreeSet<(String, String)> = self
+            .lock()
+            .st
+            .states
+            .values()
+            .map(|s| (s.server_id.clone(), s.channel_id.clone()))
+            .collect();
+        let ended = SystemTime::now();
+        let mut detached = Vec::new();
+        for (server, channel) in channels {
+            let removed = self.detach_channel(&server, &channel);
+            for s in &removed {
+                self.credit_detached(s, ended).await;
+            }
+            detached.push((channel, removed));
+        }
+        for (channel, removed) in &detached {
+            self.finish_detached(channel, removed).await;
+        }
+        let mut l = self.lock();
+        if !l.st.viewers.is_empty() {
+            l.bump();
+        }
+        l.st.passphrases.clear();
+        l.st.key_contexts.clear();
+        l.st.key_versions.clear();
+        l.st.viewers.clear();
+        l.st.grants.clear();
+        l.st.offline_since.clear();
     }
 
     /// The orphan sweep's locked half: the sessions offline past the grace.

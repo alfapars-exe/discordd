@@ -2,6 +2,7 @@
 //! LiveKit tokens and RoomService calls, the WebSocket voice ops, the
 //! LiveKit webhook and the background voice jobs.
 
+pub mod collector;
 pub mod entrance;
 pub mod fanout;
 pub mod handlers;
@@ -74,6 +75,13 @@ pub fn init(voice: Voice) -> Arc<Voice> {
         lifecycle::start_afk_checker(v.clone());
     }
     v
+}
+
+/// ShutdownVoiceSessions, on a graceful stop.
+pub async fn shutdown() {
+    if let Some(v) = get() {
+        v.shutdown().await;
+    }
 }
 
 /// GetScreenShareStats: (streamers, viewers).

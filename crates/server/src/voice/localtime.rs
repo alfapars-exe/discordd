@@ -74,6 +74,33 @@ pub fn days_until_reset(today: (i64, u32, u32), reset_day: i64) -> i64 {
     crate::gotime::days_from_civil(ty, tm, reset as u32) - crate::gotime::days_from_civil(y, m, d)
 }
 
+/// Unix seconds now.
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// t.Format("2006-01-02 15:04:05") of a Unix time, in the local zone
+/// (`local`) or in UTC.
+pub fn sql_text(unix: i64, local: bool) -> String {
+    let t = if local { unix + offset_seconds() } else { unix };
+    let (y, m, d) = crate::gotime::civil(t.div_euclid(86_400));
+    let sod = t.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        sod / 3600,
+        sod / 60 % 60,
+        sod % 60
+    )
+}
+
+/// time.Now().Add(-secs) formatted as sql_text in the local zone.
+pub fn local_text_ago(secs: i64) -> String {
+    sql_text(now_unix() - secs, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +111,10 @@ mod tests {
         assert_eq!(days_until_reset((2026, 3, 5), 1), 27);
         assert_eq!(days_until_reset((2026, 1, 31), 1), 29);
         assert_eq!(days_until_reset((2026, 12, 20), 40), 8);
+    }
+
+    #[test]
+    fn sql_text_formats_utc() {
+        assert_eq!(sql_text(86_400 + 3661, false), "1970-01-02 01:01:01");
     }
 }

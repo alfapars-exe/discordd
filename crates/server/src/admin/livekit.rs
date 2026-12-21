@@ -1,7 +1,9 @@
 //! The database-only LiveKit admin routes of handlers/admin.go over
 //! livekit_admin_service.go and repository/sqlite_livekit_*.go:
 //! ListLiveKitInstances, GetLiveKitInstance, DeleteLiveKitInstance and
-//! MigrateServerInstance.
+//! MigrateServerInstance, plus the voice-service routes: Create, Update,
+//! the quota report and settings, and the metrics (live, history and time
+//! series).
 
 use super::internal;
 use crate::auth::handlers::{body_limit, query_get, read_body};
@@ -761,6 +763,173 @@ pub fn metrics(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             .str("fetched_at", &fetched_at)
             .bool("available", m.available)
             .finish();
+        goresp::success(StatusCode::OK, &json)
+    })
+}
+
+/// metricsHistoryService's period check, then the instance lookup.
+async fn history_period(pool: &PgPool, id: &str, raw: String) -> Result<(String, String), GoError> {
+    let mut period = raw;
+    if period.is_empty() {
+        period = "24h".into();
+    }
+    let days = match period.as_str() {
+        "24h" => 1,
+        "7d" => 7,
+        "30d" => 30,
+        _ => {
+            return Err(bad_request(&format!(
+                "invalid period {} (expected 24h, 7d, or 30d)",
+                crate::voice::state::go_quote(&period)
+            )));
+        }
+    };
+    by_id(pool, id).await?;
+    // periodCutoff: time.Now() in the local zone, read back as UTC.
+    Ok((
+        period,
+        crate::voice::localtime::local_text_ago(days * 86_400),
+    ))
+}
+
+/// GET /api/admin/livekit-instances/{id}/metrics/history.
+pub fn metrics_history(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let id = match instance_id(&ctx) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        let v = voice();
+        let raw = query_get(ctx.request.uri().query(), "period");
+        let (period, cutoff) = match history_period(&v.pool, &id, raw).await {
+            Ok(p) => p,
+            Err(e) => return goresp::error(&e, &ctx.request_id),
+        };
+        let row = sqlx::query(
+            "SELECT
+			COUNT(*),
+			COALESCE(MAX(participant_count), 0),
+			COALESCE(AVG(participant_count), 0)::float8,
+			COALESCE(MAX(room_count), 0),
+			COALESCE(AVG(room_count), 0)::float8,
+			COALESCE(MAX(memory_bytes), 0),
+			COALESCE(AVG(memory_bytes), 0)::float8,
+			COALESCE(MAX(cpu_pct), 0)::float8,
+			COALESCE(AVG(cpu_pct), 0)::float8,
+			COALESCE(MAX(bandwidth_in_bps), 0)::float8,
+			COALESCE(AVG(bandwidth_in_bps), 0)::float8,
+			COALESCE(MAX(bandwidth_out_bps), 0)::float8,
+			COALESCE(AVG(bandwidth_out_bps), 0)::float8,
+			COALESCE(MAX(goroutines), 0),
+			COALESCE(AVG(goroutines), 0)::float8
+		FROM livekit_metrics_history
+		WHERE instance_id = $1
+		  AND available = 1
+		  AND collected_at >= $2::text::timestamptz",
+        )
+        .bind(&id)
+        .bind(&cutoff)
+        .fetch_one(&v.pool)
+        .await;
+        let row = match row {
+            Ok(r) => r,
+            Err(e) => {
+                let e = internal("failed to get metrics history summary", e);
+                return goresp::error(&e, &ctx.request_id);
+            }
+        };
+        let f = |i: usize| crate::messages::delivery::go_float(row.get::<f64, _>(i));
+        let n = |i: usize| row.get::<i64, _>(i).to_string();
+        let json = Obj::new()
+            .str("period", &period)
+            .raw("sample_count", &n(0))
+            .raw("peak_participants", &n(1))
+            .raw("avg_participants", &f(2))
+            .raw("peak_rooms", &n(3))
+            .raw("avg_rooms", &f(4))
+            .raw("peak_memory_bytes", &n(5))
+            .raw(
+                "avg_memory_bytes",
+                &(row.get::<f64, _>(6) as u64).to_string(),
+            )
+            .raw("peak_cpu_pct", &f(7))
+            .raw("avg_cpu_pct", &f(8))
+            .raw("peak_bandwidth_in_bps", &f(9))
+            .raw("avg_bandwidth_in_bps", &f(10))
+            .raw("peak_bandwidth_out_bps", &f(11))
+            .raw("avg_bandwidth_out_bps", &f(12))
+            .raw("peak_goroutines", &n(13))
+            .raw("avg_goroutines", &f(14))
+            .finish();
+        goresp::success(StatusCode::OK, &json)
+    })
+}
+
+/// GET /api/admin/livekit-instances/{id}/metrics/timeseries: raw samples
+/// for 24h, hourly averages for 7d and 6-hour averages for 30d.
+pub fn metrics_timeseries(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let id = match instance_id(&ctx) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        let v = voice();
+        let raw = query_get(ctx.request.uri().query(), "period");
+        let (period, cutoff) = match history_period(&v.pool, &id, raw).await {
+            Ok(p) => p,
+            Err(e) => return goresp::error(&e, &ctx.request_id),
+        };
+        let bucket = match period.as_str() {
+            "24h" => "collected_at",
+            "7d" => "date_trunc('hour',collected_at)",
+            _ => "date_bin(INTERVAL '6 hours',collected_at,TIMESTAMPTZ '2000-01-01 00:00:00+00')",
+        };
+        let sql = if period == "24h" {
+            format!(
+                "SELECT {}, cpu_pct, bandwidth_in_bps, bandwidth_out_bps,
+				participant_count, memory_bytes, screen_share_count
+			FROM livekit_metrics_history
+			WHERE instance_id = $1 AND available = 1 AND collected_at >= $2::text::timestamptz
+			ORDER BY collected_at ASC",
+                epoch_micros!("collected_at")
+            )
+        } else {
+            format!(
+                "SELECT (EXTRACT(EPOCH FROM {bucket}) * 1000000)::bigint,AVG(cpu_pct),AVG(bandwidth_in_bps),AVG(bandwidth_out_bps),CAST(AVG(participant_count) AS INTEGER)::bigint,CAST(AVG(memory_bytes) AS BIGINT),CAST(AVG(screen_share_count) AS INTEGER)::bigint FROM livekit_metrics_history WHERE instance_id=$1 AND available=1 AND collected_at>=$2::text::timestamptz GROUP BY 1 ORDER BY 1"
+            )
+        };
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&id)
+            .bind(&cutoff)
+            .fetch_all(&v.pool)
+            .await;
+        let rows = match rows {
+            Ok(r) => r,
+            Err(e) => {
+                let e = internal("failed to get metrics time series", e);
+                return goresp::error(&e, &ctx.request_id);
+            }
+        };
+        let mut points = Vec::new();
+        for r in &rows {
+            let f = |i: usize| crate::messages::delivery::go_float(r.get::<f64, _>(i));
+            points.push(
+                Obj::new()
+                    .str("ts", &gotime::rfc3339_nano(r.get(0)))
+                    .raw("cpu_pct", &f(1))
+                    .raw("bw_in", &f(2))
+                    .raw("bw_out", &f(3))
+                    .raw("participants", &r.get::<i64, _>(4).to_string())
+                    .raw("memory_bytes", &r.get::<i64, _>(5).to_string())
+                    .raw("screen_shares", &r.get::<i64, _>(6).to_string())
+                    .finish(),
+            );
+        }
+        let json = if points.is_empty() {
+            "null".to_string()
+        } else {
+            format!("[{}]", points.join(","))
+        };
         goresp::success(StatusCode::OK, &json)
     })
 }

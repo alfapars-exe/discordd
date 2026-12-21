@@ -342,6 +342,14 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "Admin.GetLiveKitInstanceMetrics",
         crate::admin::livekit::metrics,
     );
+    map.insert(
+        "Admin.GetLiveKitInstanceMetricsHistory",
+        crate::admin::livekit::metrics_history,
+    );
+    map.insert(
+        "Admin.GetLiveKitInstanceMetricsTimeSeries",
+        crate::admin::livekit::metrics_timeseries,
+    );
     map.insert("Voice.Token", crate::voice::handlers::token);
     map.insert(
         "Voice.ScreenShareToken",
