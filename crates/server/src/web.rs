@@ -69,6 +69,9 @@ pub struct App {
     pub groups: crate::groups::Groups,
     pub media: crate::media::Media,
     pub uploads: crate::uploads::Uploads,
+    pub e2ee: crate::e2ee::E2ee,
+    pub spam: crate::spam::Spam,
+    pub diagnostics: crate::diagnostics::Diagnostics,
 }
 
 /// The domain services the handlers call.
@@ -88,6 +91,9 @@ pub struct Domains {
     pub groups: crate::groups::Groups,
     pub media: crate::media::Media,
     pub uploads: crate::uploads::Uploads,
+    pub e2ee: crate::e2ee::E2ee,
+    pub spam: crate::spam::Spam,
+    pub diagnostics: crate::diagnostics::Diagnostics,
 }
 
 impl App {
@@ -120,6 +126,9 @@ impl App {
             groups: domains.groups,
             media: domains.media,
             uploads: domains.uploads,
+            e2ee: domains.e2ee,
+            spam: domains.spam,
+            diagnostics: domains.diagnostics,
         }
     }
 }
@@ -516,19 +525,24 @@ async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Respon
     res
 }
 
-async fn route(app: Arc<App>, request: Request, request_id: String) -> Response<Body> {
+async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Response<Body> {
     let method = request.method().as_str().to_string();
     let raw_path = request.uri().path().to_string();
     let raw_query = request.uri().query().map(str::to_string);
     match app.mux.find(&method, &raw_path, raw_query.as_deref()) {
-        Outcome::Redirect(location) => goresp::redirect_307(&method, &location),
-        Outcome::NotFound => goresp::http_error(StatusCode::NOT_FOUND, "404 page not found"),
+        Outcome::Redirect(location) => {
+            finish_unread(&mut request, goresp::redirect_307(&method, &location)).await
+        }
+        Outcome::NotFound => {
+            let res = goresp::http_error(StatusCode::NOT_FOUND, "404 page not found");
+            finish_unread(&mut request, res).await
+        }
         Outcome::MethodNotAllowed(allow) => {
             let mut res = goresp::http_error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
             if let Ok(v) = HeaderValue::from_str(&allow) {
                 res.headers_mut().insert(header::ALLOW, v);
             }
-            res
+            finish_unread(&mut request, res).await
         }
         Outcome::Route(index, params) => {
             let route = &ROUTES[index];
@@ -549,6 +563,64 @@ async fn route(app: Arc<App>, request: Request, request_id: String) -> Response<
 // ---------------------------------------------------------------- gates
 
 async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
+    if let Some(refusal) = refuse(&app, &mut ctx).await {
+        return finish_unread(&mut ctx.request, refusal).await;
+    }
+    match app.handlers.get(ctx.route.handler).copied() {
+        Some(handler) => handler(app.clone(), ctx).await,
+        None => not_ported(&ctx, ctx.route.handler),
+    }
+}
+
+/// net/http's maxPostHandlerReadBytes: what the server reads of a body the
+/// handler left unread before it answers, to keep the connection usable.
+const MAX_POST_HANDLER_READ: usize = 256 << 10;
+
+/// What Go's response writer does with a request body nobody read
+/// (chunkWriter.writeHeader): up to 256 KiB more is read and discarded, so
+/// the client sees the answer instead of a reset connection; a longer body,
+/// or one still waiting for `100 Continue`, closes the connection after the
+/// answer (`Connection: close`).
+pub(crate) async fn finish_unread(
+    request: &mut Request,
+    mut res: Response<Body>,
+) -> Response<Body> {
+    use futures_util::StreamExt;
+    let expects_continue = request
+        .headers()
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let close = if expects_continue {
+        true
+    } else {
+        let body = std::mem::replace(request.body_mut(), Body::empty());
+        let mut stream = body.into_data_stream();
+        let mut read = 0usize;
+        let mut too_big = false;
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else {
+                too_big = true;
+                break;
+            };
+            read += chunk.len();
+            if read > MAX_POST_HANDLER_READ {
+                too_big = true;
+                break;
+            }
+        }
+        too_big
+    };
+    if close {
+        res.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    res
+}
+
+/// The gates in front of the handler: the per-IP limiter, authentication,
+/// membership, permission and platform-admin checks. A refusal is the
+/// response to send.
+async fn refuse(app: &Arc<App>, ctx: &mut Ctx) -> Option<Response<Body>> {
     // The per-IP limiters wrap the gated handler (init_routes.go deviceEnum,
     // refresh), so they count requests before authentication.
     if let Some(kind) = ctx.route.rate_limit {
@@ -556,49 +628,48 @@ async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
             RateLimit::Refresh => &app.auth.refresh_limiter,
             RateLimit::DeviceEnum => &app.auth.device_enum_limiter,
         };
-        let ip = crate::auth::handlers::client_ip(&app, &ctx);
+        let ip = crate::auth::handlers::client_ip(app, ctx);
         if let Some(res) = crate::auth::handlers::rate_limit_by_ip(limiter, &ip) {
-            return res;
+            return Some(res);
         }
     }
     if ctx.route.gate != Gate::Public {
-        if let Err(res) = require_auth(&app, &mut ctx).await {
-            return res;
+        if let Err(res) = require_auth(app, ctx).await {
+            return Some(res);
         }
         match ctx.route.gate {
             Gate::Auth => {}
             Gate::AuthServer => {
-                if let Err(res) = require_member(&app, &mut ctx).await {
-                    return res;
+                if let Err(res) = require_member(app, ctx).await {
+                    return Some(res);
                 }
             }
             Gate::AuthServerPerm(name) => {
-                if let Err(res) = require_member(&app, &mut ctx).await {
-                    return res;
+                if let Err(res) = require_member(app, ctx).await {
+                    return Some(res);
                 }
-                let (user_id, server_id, request_id, bit) = match permission_check(&ctx, name) {
+                let (user_id, server_id, request_id, bit) = match permission_check(ctx, name) {
                     Ok(v) => v,
-                    Err(res) => return res,
+                    Err(res) => return Some(res),
                 };
-                if let Err(res) = check_permission(&app, user_id, server_id, request_id, bit).await
-                {
-                    return res;
+                if let Err(res) = check_permission(app, user_id, server_id, request_id, bit).await {
+                    return Some(res);
                 }
             }
             Gate::AuthAdmin => {
                 // PlatformAdminMiddleware.Require.
                 match ctx.user.as_ref() {
                     None => {
-                        return goresp::error_message(
+                        return Some(goresp::error_message(
                             StatusCode::UNAUTHORIZED,
                             "user not found in context",
-                        );
+                        ));
                     }
                     Some(u) if !u.is_platform_admin => {
-                        return goresp::error_message(
+                        return Some(goresp::error_message(
                             StatusCode::FORBIDDEN,
                             "platform admin access required",
-                        );
+                        ));
                     }
                     Some(_) => {}
                 }
@@ -606,10 +677,7 @@ async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
             Gate::Public => unreachable!(),
         }
     }
-    match app.handlers.get(ctx.route.handler).copied() {
-        Some(handler) => handler(app.clone(), ctx).await,
-        None => not_ported(&ctx, ctx.route.handler),
-    }
+    None
 }
 
 /// ServerMembershipMiddleware.Require.

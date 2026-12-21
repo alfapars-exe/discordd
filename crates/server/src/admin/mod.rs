@@ -6,10 +6,12 @@
 
 pub mod applog;
 pub mod audit_list;
+pub mod badge_icon;
 pub mod badges;
 pub mod bots;
 pub mod clientlog;
 pub mod feedback;
+pub mod hard_delete;
 pub mod livekit;
 pub mod logs;
 pub mod reports;

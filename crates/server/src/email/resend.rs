@@ -6,9 +6,10 @@
 //!
 //! RESEND_BASE_URL is read once at start, as resend-go reads it into a
 //! package variable (default `https://api.resend.com/`). HTTP/1.1 is spoken
-//! directly, over rustls for https; differences from Go's net/http client
-//! (no `Accept-Encoding: gzip`, no redirects followed, one connection per
-//! request) are listed in the parity notes.
+//! directly, over rustls for https, with `Accept-Encoding: gzip` and a gzip
+//! answer unzipped as Go's Transport does; differences from Go's net/http
+//! client (no redirects followed, one connection per request) are listed in
+//! the parity notes.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -125,7 +126,8 @@ impl Client {
         if let Some(k) = idempotency_key.filter(|k| !k.is_empty()) {
             head.push_str(&format!("Idempotency-Key: {k}\r\n"));
         }
-        head.push_str("Connection: close\r\n\r\n");
+        // net/http's Transport asks for gzip itself and unzips the answer.
+        head.push_str("Accept-Encoding: gzip\r\nConnection: close\r\n\r\n");
         let mut request = head.into_bytes();
         request.extend_from_slice(body.as_bytes());
         let timeout = timeout.min(CLIENT_TIMEOUT);
@@ -366,7 +368,40 @@ fn exchange(
         tcp.write_all(request).map_err(|e| e.to_string())?;
         read_all(&mut tcp, &mut raw, deadline)?;
     }
-    parse_response(&raw, true)
+    let (status, content_type, body) = parse_response(&raw, true)?;
+    if gzip_encoded(&raw) && !body.is_empty() {
+        return Ok((status, content_type, gunzip(&body)?));
+    }
+    Ok((status, content_type, body))
+}
+
+/// The answer's Content-Encoding is gzip (compared as net/http does,
+/// ASCII case-insensitively): the Transport that asked for it unzips it.
+fn gzip_encoded(raw: &[u8]) -> bool {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut value = None;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-encoding")
+            && value.is_none()
+        {
+            value = Some(v.trim().to_string());
+        }
+    }
+    value.is_some_and(|v| v.eq_ignore_ascii_case("gzip"))
+}
+
+/// gzip.Reader over the whole body (multistream, as Go reads it).
+fn gunzip(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    flate2::read::MultiGzDecoder::new(body)
+        .take(16 << 20)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("gzip: {e}"))?;
+    Ok(out)
 }
 
 fn read_all(r: &mut impl Read, out: &mut Vec<u8>, deadline: Instant) -> Result<(), String> {

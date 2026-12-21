@@ -528,5 +528,43 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         map.insert("ExpressionClone.CloneEmoji", x::clone_emoji);
         map.insert("ExpressionClone.CloneSticker", x::clone_sticker);
     }
+    {
+        use crate::e2ee::handlers as e;
+        map.insert("E2EE.UpsertKeyBackup", e::upsert_key_backup);
+        map.insert("E2EE.GetKeyBackup", e::get_key_backup);
+        map.insert("E2EE.DeleteKeyBackup", e::delete_key_backup);
+        map.insert("E2EE.CreateGroupSession", e::create_group_session);
+        map.insert("E2EE.GetGroupSessions", e::get_group_sessions);
+        map.insert("E2EE.GetSenderKeyRecipients", e::get_sender_key_recipients);
+    }
+    {
+        use crate::spam::handlers as s;
+        map.insert("SpamInbox.List", s::list);
+        map.insert("SpamInbox.Decisions", s::decisions);
+        map.insert("SpamInbox.Record", s::record);
+        map.insert("SpamInbox.Restore", s::restore);
+        map.insert("SpamInbox.Dismiss", s::dismiss);
+    }
+    map.insert(
+        "Admin.HardDeleteUser",
+        crate::admin::hard_delete::hard_delete_user,
+    );
+    map.insert(
+        "Admin.AdminDeleteServer",
+        crate::admin::hard_delete::admin_delete_server,
+    );
+    map.insert(
+        "Badge.UploadBadgeIcon",
+        crate::admin::badge_icon::upload_badge_icon,
+    );
+    map.insert(
+        "Auth.RemoveApplication",
+        crate::ownership::remove_application,
+    );
+    map.insert(
+        "Auth.TransferServerOwnership",
+        crate::ownership::transfer_server_ownership,
+    );
+    map.insert("Diagnostics.Report", crate::diagnostics::report);
     map
 }

@@ -6,13 +6,6 @@
 //! - E2EE backup HMAC: HKDF-SHA256 key, length-prefixed fields, base64;
 //! - TOTP: RFC 6238 HMAC-SHA1 over an unpadded base32 secret of at least 20 bytes,
 //!   accepting the current, previous and next 30-second step.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used as the auth, MFA, voice and E2EE backup handlers are ported"
-    )
-)]
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Nonce};

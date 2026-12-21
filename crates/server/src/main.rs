@@ -24,8 +24,10 @@ mod blowfish_tables;
 mod cookies;
 mod db;
 mod devices;
+mod diagnostics;
 mod dms;
 mod duration;
+mod e2ee;
 mod email;
 mod export;
 mod gocrypto;
@@ -44,6 +46,7 @@ mod msgextras;
 mod mux;
 mod notifications;
 mod owner;
+mod ownership;
 mod ratelimit;
 mod redact;
 mod routes;
@@ -52,6 +55,7 @@ mod startup;
 mod routes_table;
 mod servers;
 mod social;
+mod spam;
 mod state;
 mod uploads;
 mod users;
@@ -259,6 +263,7 @@ async fn main() {
     );
     // StartVoiceUsageDelivery.
     media::voice_usage::start(pool.clone());
+    let pool_e2ee = pool.clone();
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -295,6 +300,11 @@ async fn main() {
             groups,
             media,
             uploads: uploads::Uploads::new(uploads::upload_dir_from_env()),
+            e2ee: e2ee::E2ee::new(pool_e2ee.clone(), encryption_key),
+            spam: spam::Spam::new(pool_e2ee),
+            diagnostics: diagnostics::Diagnostics::new(
+                media::max_upload_from_env().unwrap_or_else(|| fatal("invalid UPLOAD_MAX_SIZE")),
+            ),
         },
     ));
     // svcs.AccountAssetCleanup.Start, before serving.
@@ -320,6 +330,7 @@ async fn main() {
             sweeper.dms.sweep();
             sweeper.groups.sweep();
             sweeper.media.sweep();
+            sweeper.e2ee.sweep();
         }
     });
 

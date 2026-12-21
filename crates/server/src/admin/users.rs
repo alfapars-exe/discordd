@@ -202,7 +202,7 @@ pub fn list_servers(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
 }
 
 /// The common head of the three user routes: the admin and the target id.
-fn head(ctx: &Ctx) -> Result<(String, String), axum::response::Response> {
+pub(crate) fn head(ctx: &Ctx) -> Result<(String, String), axum::response::Response> {
     let Some(admin) = ctx.user.as_ref() else {
         return Err(error_message(StatusCode::UNAUTHORIZED, "unauthorized"));
     };
@@ -216,7 +216,7 @@ fn head(ctx: &Ctx) -> Result<(String, String), axum::response::Response> {
     Ok((admin.id.clone(), target))
 }
 
-async fn target(app: &App, id: &str) -> Result<crate::auth::user::User, GoError> {
+pub(crate) async fn target(app: &App, id: &str) -> Result<crate::auth::user::User, GoError> {
     let mut conn = app
         .admin
         .pool
