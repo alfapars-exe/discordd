@@ -88,13 +88,8 @@ What `voice.mjs` leaves out, and why:
 
 ## Known differences
 
-- **Stream-start notifications are not sent.** Go's webhook handles a fresh
-  (at most 2 minutes old) screen-share `track_published` event by checking
-  the track against LiveKit (`VerifyCurrentScreenShare`), writing up to 200
-  `notifications` rows through `stream_start_deliveries`, broadcasting
-  `notification_create` and answering 503 "temporarily unavailable" on a
-  failure. Rust acknowledges the event with 200 and logs it like any other
-  event (`voice/webhook.rs:431`). Everything else in the webhook is ported.
+- **Stream-start notifications** are ported (`voice/stream.rs`, wave 3);
+  see `parity-notes/voice-gaps.md`.
 - **Go's logx sink rows**: Go copies every warn and error log record into
   `app_logs` (for example "verification failed: invalid issuer token" or
   "rejected webhook room-instance binding"). Rust writes only the explicit
@@ -115,7 +110,6 @@ What `voice.mjs` leaves out, and why:
 
 | Where | Event | Audience |
 | --- | --- | --- |
-| no Rust seam yet; Go: `member_service.go:93`, `server_service_membership.go:111/187` (`InvalidateUser`), `role_service.go:38`, `auth_server_ownership.go:50` (`InvalidateAll`) | `recheckVoiceAccess(user, "")` / `("", "")` after role, member-role or ownership changes: sessions that lost Connect are disconnected (`voice_force_disconnect` and the leave fanout) | the affected users. Rust rechecks only on channel override changes (`servers/overrides.rs:199/279` → `Hub::channel_permissions_changed`). The servers code needs to call a hub seam that runs `Voice::recheck_access`. |
 | `src/media/game_join.rs:227`, `:297`, `:329` | game-join targets, offers and tickets | read the in-memory offers of the WebSocket game activity channel, which is not ported; they answer as Go does when empty. |
 
 ## Left at 501

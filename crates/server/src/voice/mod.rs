@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod ops;
 pub mod repo;
 pub mod state;
+pub mod stream;
 pub mod token;
 pub mod webhook;
 
@@ -96,7 +97,6 @@ type ChannelHook = Box<dyn Fn(&str) + Send + Sync>;
 static MUSIC_STOP: OnceLock<ChannelHook> = OnceLock::new();
 
 /// Installs the music bot's StopAllForChannel (the music port owns it).
-#[allow(dead_code, reason = "the music bot port installs it")]
 pub fn set_music_stop_hook(hook: ChannelHook) {
     let _ = MUSIC_STOP.set(hook);
 }
@@ -105,6 +105,17 @@ pub fn set_music_stop_hook(hook: ChannelHook) {
 pub fn music_stop_all_for_channel(channel: &str) {
     if let Some(hook) = MUSIC_STOP.get() {
         hook(channel);
+    }
+}
+
+/// The channel permission cache's afterInvalidation hook
+/// (cachingPermResolver.InvalidateUser / InvalidateAll ->
+/// recheckVoiceAccess): Go runs it synchronously inside the request that
+/// changed roles, membership or ownership. An empty user rechecks every
+/// session.
+pub async fn permissions_invalidated(user: &str) {
+    if let Some(v) = get() {
+        v.recheck_access(user, "").await;
     }
 }
 

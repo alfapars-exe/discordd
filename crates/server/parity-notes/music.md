@@ -44,14 +44,15 @@ The two parts that need code outside this build sit behind traits in `music/mod.
   - In this build it is `NoMedia`: every connect fails. The bot is removed, `get_or_create_bot` returns "livekit connect failed: …", and Play answers 500 "failed to queue track" with code INTERNAL. That is Go's answer when the bot cannot join.
   - `PlaybackCtl::write_sample` holds Go's sample clock (`musicSampleController`): the pause gate, the 20 ms pacing, StartedAt on the first sample (with one state broadcast), and Elapsed. A media implementation calls it for every frame.
   - `metadata::play_args` gives the yt-dlp arguments.
-- **`MusicVoice`.** This is the in-memory voice state. Voice is not ported, so it is `NoVoice`: nobody is in any channel.
+- **`MusicVoice`.** This is the in-memory voice state: `LiveVoice` reads the voice port (`crate::voice::get()`) on every call, so the Speak/voice checks, `broadcast_audience` and `access_context` see the real sessions. `NoMedia::connect` first creates the room key (`Voice::music_room_key`) and looks up the server's LiveKit instance as Go's `connectBotToRoom` does, then fails with "livekit connect: WebRTC publishing is not available in this build". The voice port's music stop hook (`voice::set_music_stop_hook`) stops the channel's bot when its last listener leaves.
 
 ## What plays audio end to end
 
 **Rust: nothing.** No bot ever joins LiveKit or publishes a track:
 
-- Every Speak-gated command (Play, Search, Skip, Pause, Resume, Seek, Restore, AdoptControl and the queue edits) stops at the voice check with 403. Go answers the same for a caller who is not in the voice channel.
-- Even with voice ported, `NoMedia` would fail the connect.
+- A caller in the voice channel passes the voice check (`contract/parity/voice-gaps.mjs`: state, the legacy and protocol 2 commands, AdoptControl, Search, Restore and Stop; the protocol 2 edits broadcast `music_bot_state` to the voice audience only). A caller outside it gets 403 as in Go.
+- Restore of a stored queue reaches the bot join and fails there with 500 INTERNAL, as Go does when its join fails against the fake LiveKit. Go's lksdk dials the fake's `/rtc` and `/rtc/validate` first; Rust fails without dialing (no WebRTC stack).
+- Play is not run by a test: both servers resolve the YouTube host (`validate_url_network`, Go's `validateMusicURLNetwork`) before yt-dlp, which is a DNS lookup outside the machine. With the lookup passing, Play reaches the same failed join as Restore and answers 500 "failed to queue track" / INTERNAL.
 
 **Go:** the full chain plays: yt-dlp, then ffmpeg, then Ogg/Opus, then E2EE frames, then a pion track published to LiveKit.
 

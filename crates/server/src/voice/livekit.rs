@@ -310,6 +310,7 @@ pub fn source_number(name: &str) -> u64 {
 /// A TrackInfo of ParticipantInfo.tracks: sid (1), type (2), source (9).
 pub struct Track {
     pub sid: String,
+    pub kind: u64,
     pub source: u64,
 }
 
@@ -329,6 +330,7 @@ impl Participant {
                 .into_iter()
                 .map(|t| Track {
                     sid: t.string(1),
+                    kind: t.varint(2),
                     source: t.varint(9),
                 })
                 .collect(),

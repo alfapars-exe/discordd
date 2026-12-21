@@ -459,7 +459,6 @@ impl Voice {
     }
 
     /// MusicRoomKey (for the music bot).
-    #[allow(dead_code, reason = "the music bot port calls it")]
     pub fn music_room_key(&self, room: &str) -> (String, u32) {
         let (p, v, _) = self.lock().room_media_key(room);
         (p, v)

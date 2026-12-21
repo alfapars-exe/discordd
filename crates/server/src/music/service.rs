@@ -543,7 +543,7 @@ impl Service {
     }
 
     /// launchMusicWorker.
-    fn launch<F>(&self, work: F)
+    pub(crate) fn launch<F>(&self, work: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -2321,8 +2321,7 @@ impl Service {
         if ch.0 != server_id || ch.1 != "voice" {
             return false;
         }
-        // VOICE: GetChannelParticipants is empty until voice is ported, so
-        // no music_bot_state / music_bot_error frame is ever sent.
+        // GetChannelParticipants (the voice service through LiveVoice).
         let candidates = self.voice.channel_participants(channel_id);
         let mut seen: Vec<String> = Vec::new();
         let mut sent = false;

@@ -50,7 +50,7 @@ impl Groups {
         Groups {
             pool,
             upload_dir,
-            max_upload: crate::uploads::storage::max_size_from_env().unwrap_or(26_214_400),
+            max_upload: crate::media::limits::upload_max_size(),
             message_limiter: MessageRateLimiter::new(10, Duration::from_secs(5), Duration::ZERO),
             livekit_url,
             livekit_key,

@@ -22,8 +22,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const DEFAULT_MAX_ARCHIVE_BYTES: i64 = 512 << 20;
-const DEFAULT_MAX_TOTAL_BYTES: i64 = 2 << 30;
 const MAX_ATTACHMENTS: usize = 10_000;
 const LEASE: Duration = Duration::from_secs(120);
 const WORK_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -42,17 +40,6 @@ pub struct Archive {
 
 static ARCHIVE: std::sync::OnceLock<Arc<Archive>> = std::sync::OnceLock::new();
 
-/// DATA_EXPORT_MAX_ARCHIVE_BYTES / DATA_EXPORT_MAX_TOTAL_ARCHIVE_BYTES
-/// (positive byte counts; anything else keeps the default here, where Go
-/// refuses to start).
-fn env_bytes(key: &str, default: i64) -> i64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(default)
-}
-
 /// The worker for this process, made once.
 pub fn install(pool: PgPool, upload_dir: &str, archive_dir: &str) -> Arc<Archive> {
     ARCHIVE
@@ -61,11 +48,8 @@ pub fn install(pool: PgPool, upload_dir: &str, archive_dir: &str) -> Arc<Archive
                 pool,
                 upload_dir: upload_dir.to_string(),
                 archive_dir: archive_dir.to_string(),
-                max_bytes: env_bytes("DATA_EXPORT_MAX_ARCHIVE_BYTES", DEFAULT_MAX_ARCHIVE_BYTES),
-                max_total: env_bytes(
-                    "DATA_EXPORT_MAX_TOTAL_ARCHIVE_BYTES",
-                    DEFAULT_MAX_TOTAL_BYTES,
-                ),
+                max_bytes: crate::media::limits::get().export_max_archive_bytes,
+                max_total: crate::media::limits::get().export_max_total_archive_bytes,
                 running: Mutex::new(false),
             })
         })

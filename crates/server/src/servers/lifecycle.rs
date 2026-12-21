@@ -317,6 +317,8 @@ impl Servers {
                 return Err(fail(format!("failed to remove member: {t}")));
             }
         }
+        // permInvalidator.InvalidateUser: the voice access recheck.
+        crate::voice::permissions_invalidated(user).await;
         self.hub.membership_voice_cleanup(server, user);
         self.hub.to_server(server, "member_leave", || {
             Obj::new()
@@ -1120,6 +1122,8 @@ impl Servers {
             }
             Err(Some(t)) => return Err(fail(t)),
         }
+        // permInvalidator.InvalidateUser: the voice access recheck.
+        crate::voice::permissions_invalidated(user).await;
         self.hub.membership_added(&server, user);
         if let Err(e) = sqlx::query("UPDATE invites SET uses = uses + 1 WHERE code = $1")
             .bind(code)

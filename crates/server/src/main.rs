@@ -126,6 +126,9 @@ async fn main() {
     };
     let access_minutes = int_env("JWT_ACCESS_EXPIRY_MINUTES", "1440");
     let refresh_days = int_env("JWT_REFRESH_EXPIRY_DAYS", "7");
+    // config.Load: UPLOAD_MAX_SIZE and the export archive caps, fatal on a
+    // bad value before anything connects.
+    media::limits::load().unwrap_or_else(|e| fatal(&format!("failed to load config: {e}")));
     let encryption_hex = env("ENCRYPTION_KEY").unwrap_or_default();
     if encryption_hex.is_empty() {
         fatal(
@@ -268,7 +271,7 @@ async fn main() {
     let media = media::Media::new(
         pool.clone(),
         uploads::upload_dir_from_env(),
-        media::max_upload_from_env().unwrap_or_else(|| fatal("invalid UPLOAD_MAX_SIZE")),
+        media::max_upload_from_env(),
     );
     // NewMusicBotService: loads the paused durable queues.
     let music = music::Music::new(pool.clone()).await;
@@ -326,9 +329,7 @@ async fn main() {
             uploads: uploads::Uploads::new(uploads::upload_dir_from_env()),
             e2ee: e2ee::E2ee::new(pool_e2ee.clone(), encryption_key),
             spam: spam::Spam::new(pool_e2ee),
-            diagnostics: diagnostics::Diagnostics::new(
-                media::max_upload_from_env().unwrap_or_else(|| fatal("invalid UPLOAD_MAX_SIZE")),
-            ),
+            diagnostics: diagnostics::Diagnostics::new(media::max_upload_from_env()),
         },
     ));
     // metricsCollector.Start.

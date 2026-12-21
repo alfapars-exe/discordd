@@ -427,9 +427,22 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 }
             }
         }
-        // The stream-start notification of a fresh screen-share
-        // track_published (StreamStartNotifier) is not ported: see
-        // parity-notes/voice.md.
+        if event.event == "track_published" {
+            let publication = super::stream::Publication {
+                room: event.room.as_deref(),
+                identity: event.participant.as_ref().map(|p| p.0.as_str()),
+                track: event.track.as_ref().map(|t| (t.0.as_str(), t.1, t.2)),
+                created_at: event.created_at,
+            };
+            if let Err(e) =
+                super::stream::notify_screen_share_start(&v, &publication, &issuer).await
+            {
+                eprintln!(
+                    "ERROR handler.livekit_webhook failed to process stream start notification err={e:?}"
+                );
+                return error_message(StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable");
+            }
+        }
         log_event(&v, &ctx.request_id, &event).await;
         let mut res = Response::new(Body::empty());
         *res.status_mut() = StatusCode::OK;
