@@ -576,6 +576,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",
@@ -584,6 +585,7 @@ dependencies = [
  "subtle",
  "tokio",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

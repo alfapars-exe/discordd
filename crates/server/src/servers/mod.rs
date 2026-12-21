@@ -73,15 +73,15 @@ fn json_array(items: impl IntoIterator<Item = String>) -> String {
 }
 
 /// services.UserChannelPermissions.
-struct ChannelPermissions {
-    is_admin: bool,
+pub(crate) struct ChannelPermissions {
+    pub(crate) is_admin: bool,
     base: i64,
     overrides: std::collections::HashMap<String, i64>,
 }
 
 impl ChannelPermissions {
     /// UserChannelPermissions.Effective.
-    fn effective(&self, channel_id: &str) -> i64 {
+    pub(crate) fn effective(&self, channel_id: &str) -> i64 {
         if self.is_admin {
             return perm::ALL;
         }
@@ -148,7 +148,7 @@ impl Servers {
     }
 
     /// channelPermService.ResolveUserChannelPermissions.
-    async fn channel_permissions(
+    pub(crate) async fn channel_permissions(
         conn: &mut sqlx::PgConnection,
         user_id: &str,
         server_id: &str,
