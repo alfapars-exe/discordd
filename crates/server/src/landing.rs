@@ -8,13 +8,14 @@
 //! - serveFile: the `/index.html` redirect to `./`, the directory redirect
 //!   to `<base>/`, index.html for a directory, the directory listing with
 //!   If-Modified-Since, and serveError dropping the cache headers;
-//! - serveContent (shared with uploads::serve): the type from
-//!   mime.TypeByExtension (the built-in table, then the Windows registry or
-//!   the Unix globs2 / mime.types files, as Go's mime package loads them),
-//!   else DetectContentType; Last-Modified, the preconditions, ranges, HEAD.
+//! - serveContent (crate::servecontent, shared with uploads::serve,
+//!   streaming from disk): the type from mime.TypeByExtension (the built-in
+//!   table, then the Windows registry or the Unix globs2 / mime.types files,
+//!   as Go's mime package loads them), else DetectContentType;
+//!   Last-Modified, the preconditions, ranges, HEAD.
 
 use crate::goresp;
-use crate::uploads::serve::{http_date, parse_http_time, serve_content};
+use crate::servecontent::{Req, http_date, parse_http_time, serve_content};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
@@ -80,9 +81,9 @@ fn serve_error(text: &str, status: StatusCode) -> Response<Body> {
 }
 
 /// localRedirect: 301 with a relative Location and the raw query kept.
-fn local_redirect(ctx: &Ctx, new_path: &str) -> Response<Body> {
+fn local_redirect(req: Req, new_path: &str) -> Response<Body> {
     let mut location = new_path.to_string();
-    if let Some(q) = ctx.request.uri().query()
+    if let Some(q) = req.query
         && !q.is_empty()
     {
         location.push('?');
@@ -110,7 +111,7 @@ pub fn serve(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         // http.FileServer: r.URL.Path gains its leading slash.
         let upath = format!("/{name}");
         let clean = crate::mux::path_clean(&upath);
-        serve_file(&ctx, &dir, &upath, &clean)
+        serve_file(Req::of(&ctx), &dir, &upath, &clean).await
     })
 }
 
@@ -217,9 +218,8 @@ fn mod_secs(meta: &std::fs::Metadata) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
-fn header_get<'a>(ctx: &'a Ctx, name: &str) -> &'a str {
-    ctx.request
-        .headers()
+fn header_get<'a>(req: Req<'a>, name: &str) -> &'a str {
+    req.headers
         .get(name)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
@@ -238,9 +238,9 @@ fn path_base(p: &str) -> String {
 }
 
 /// serveFile(w, r, fs, path.Clean(upath), redirect=true).
-fn serve_file(ctx: &Ctx, dir: &Path, url: &str, name: &str) -> Response<Body> {
+async fn serve_file(req: Req<'_>, dir: &Path, url: &str, name: &str) -> Response<Body> {
     if url.ends_with("/index.html") {
-        return local_redirect(ctx, "./");
+        return local_redirect(req, "./");
     }
     let (mut full, mut meta) = match dir_open(dir, name) {
         Ok(x) => x,
@@ -248,14 +248,14 @@ fn serve_file(ctx: &Ctx, dir: &Path, url: &str, name: &str) -> Response<Body> {
     };
     if meta.is_dir() {
         if !url.ends_with('/') {
-            return local_redirect(ctx, &format!("{}/", path_base(url)));
+            return local_redirect(req, &format!("{}/", path_base(url)));
         }
     } else if url.ends_with('/') {
         let mut base = path_base(url);
         if base == "/" || base == "." {
             base.clear();
         }
-        return local_redirect(ctx, &format!("../{base}"));
+        return local_redirect(req, &format!("../{base}"));
     }
     if meta.is_dir() {
         let index = format!("{}/index.html", name.trim_end_matches('/'));
@@ -267,19 +267,24 @@ fn serve_file(ctx: &Ctx, dir: &Path, url: &str, name: &str) -> Response<Body> {
     if meta.is_dir() {
         let modtime = mod_secs(&meta).filter(|s| *s != 0);
         if let Some(m) = modtime
-            && matches!(ctx.request.method().as_str(), "GET" | "HEAD")
-            && let Some(t) = parse_http_time(header_get(ctx, "if-modified-since"))
+            && matches!(req.method, "GET" | "HEAD")
+            && let Some(t) = parse_http_time(header_get(req, "if-modified-since"))
             && m <= t
         {
             // writeNotModified.
-            let mut res = Response::new(Body::empty());
+            let mut res = Response::new(crate::servecontent::no_body(req.method));
             *res.status_mut() = StatusCode::NOT_MODIFIED;
             return with_cache(res);
         }
-        return dir_list(ctx, &full, modtime);
+        return dir_list(req, &full, modtime);
     }
-    let content = match std::fs::read(&full) {
-        Ok(c) => c,
+    // Dir.Open, then f.Stat on the open file.
+    let file = match tokio::fs::File::open(&full).await {
+        Ok(f) => f,
+        Err(e) => return map_open_error(&e, &full).response(),
+    };
+    let meta = match file.metadata().await {
+        Ok(m) => m,
         Err(e) => return map_open_error(&e, &full).response(),
     };
     // d.Name(): the base name of the opened file.
@@ -287,22 +292,10 @@ fn serve_file(ctx: &Ctx, dir: &Path, url: &str, name: &str) -> Response<Body> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut ctype = type_by_extension(ext(&file_name));
-    if ctype.is_empty() {
-        let n = content.len().min(512);
-        ctype = crate::uploads::sniff::detect_content_type(&content[..n]).to_string();
-    }
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(CACHE));
-    if let Ok(v) = HeaderValue::from_str(&ctype) {
-        headers.insert(header::CONTENT_TYPE, v);
-    }
-    let mut res = serve_content(ctx, headers, mod_secs(&meta), &content);
-    // Go sets Content-Type after the preconditions: a 412 carries none.
-    if res.status() == StatusCode::PRECONDITION_FAILED {
-        res.headers_mut().remove(header::CONTENT_TYPE);
-    }
-    res
+    let ext_type = type_by_extension(ext(&file_name));
+    serve_content(req, headers, &ext_type, mod_secs(&meta), file, meta.len()).await
 }
 
 /// filepath.Ext.
@@ -369,7 +362,7 @@ fn url_path_string(name: &str) -> String {
 }
 
 /// dirList, with the Last-Modified setLastModified wrote first.
-fn dir_list(ctx: &Ctx, dir: &Path, modtime: Option<i64>) -> Response<Body> {
+fn dir_list(req: Req, dir: &Path, modtime: Option<i64>) -> Response<Body> {
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd.collect::<Result<Vec<_>, _>>(),
         Err(e) => Err(e),
@@ -420,7 +413,7 @@ fn dir_list(ctx: &Ctx, dir: &Path, modtime: Option<i64>) -> Response<Body> {
     // net/http knows the length only of a body that fits its 2048-byte
     // buffer; a longer listing goes out chunked.
     let len = body.len();
-    let head = ctx.request.method() == "HEAD";
+    let head = req.method == "HEAD";
     let mut res = if len <= 2048 {
         if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
             headers.insert(header::CONTENT_LENGTH, v);

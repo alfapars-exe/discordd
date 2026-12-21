@@ -12,7 +12,9 @@ import { open } from "./harness.mjs";
 const [exe, port] = process.argv.slice(2);
 const src = new URL("../../crates/server/src/", import.meta.url);
 const table = readFileSync(new URL("routes_table.rs", src), "utf8");
-const registry = new Set(readFileSync(new URL("handlers/mod.rs", src), "utf8").match(/"[A-Z][A-Za-z]*\.[A-Za-z]+"/g).map((s) => s.slice(1, -1)));
+// Every name handed to map.insert, on one line or split over several, so
+// lower-case Go receivers such as "d.botHandler.Create" are covered too.
+const registry = new Set([...readFileSync(new URL("handlers/mod.rs", src), "utf8").matchAll(/map\.insert\(\s*"([^"]+)"/g)].map((m) => m[1]));
 const routes = [...table.matchAll(/method: "([A-Z]+)", pattern: "([^"]+)",.*?handler: "([^"]+)"/g)]
   .map(([, method, pattern, handler]) => ({ method, pattern, handler }))
   .filter((r) => registry.has(r.handler) && /\{[A-Za-z]+(\.\.\.)?\}/.test(r.pattern));
