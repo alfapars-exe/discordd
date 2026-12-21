@@ -219,5 +219,14 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "Preferences.Update",
         crate::users::handlers::update_preferences,
     );
+    map.insert("Stats.GetPublicStats", crate::admin::stats::public_stats);
+    map.insert(
+        "AuditLog.ListServerAudit",
+        crate::admin::audit_list::list_server_audit,
+    );
+    map.insert("ClientLog.Log", crate::admin::clientlog::log);
+    map.insert("Admin.ListAppLogs", crate::admin::logs::list);
+    map.insert("Admin.AppLogHealth", crate::admin::logs::health);
+    map.insert("Admin.ClearAppLogs", crate::admin::logs::clear);
     map
 }
