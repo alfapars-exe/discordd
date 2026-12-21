@@ -217,6 +217,11 @@ impl super::Auth {
             eprintln!(
                 "WARN auth password change attempted with wrong current password user_id={user_id}"
             );
+            super::auth_warn(
+                user_id,
+                "password change attempted with wrong current password",
+                &[],
+            );
             return Err(go(Sentinel::Unauthorized, "current password is incorrect"));
         }
         let new_hash = bcrypt_hash(new_password).await?;

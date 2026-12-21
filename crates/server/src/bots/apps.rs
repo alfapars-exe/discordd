@@ -664,7 +664,7 @@ fn resolve_error(ctx: &Ctx, e: &str) -> Response<Body> {
             ),
         )
     } else {
-        internal(ctx, "resolve channel permissions", e)
+        internal(ctx, "resolve channel permissions", e.to_string())
     }
 }
 

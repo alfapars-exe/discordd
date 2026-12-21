@@ -27,8 +27,10 @@ fn go_err(ctx: &Ctx, e: GoError) -> Response<Body> {
     goresp::error(&e, &ctx.request_id)
 }
 
-fn internal(ctx: &Ctx, what: &str, e: impl std::fmt::Display) -> Response<Body> {
+fn internal(ctx: &Ctx, what: &str, e: impl std::fmt::Display + 'static) -> Response<Body> {
     eprintln!("ERROR {what}: {e}");
+    // pkg.Error(w, err): Go's repository returns the driver error unwrapped.
+    crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &crate::logx::err_text(&e));
     go_err(ctx, GoError::bare(Sentinel::Internal))
 }
 
