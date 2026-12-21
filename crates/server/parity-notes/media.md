@@ -126,63 +126,34 @@ probably has its own copies of these, and the lead can merge them.
   - The quoted-printable decoder is a smaller version of
     `mime/quotedprintable`; only the common case in the parity script is
     proven.
-- **Game join, clip recording and soundboard play return Go's answers for
-  empty voice or WebSocket state**, not 501. In Rust nobody can be in
-  voice and no client can publish a game offer, so Go's in-memory state
-  would be empty and its answers are fixed:
-  - targets are never joinable;
-  - mint finds no offer and returns 404;
-  - consume finds no ticket and returns 404;
-  - clip consent and start return 403 "recorder is not in this voice
-    channel";
-  - clip stop returns 404 "recording session not found";
-  - play returns 400 "you must be in a voice channel to play sounds".
-
-  These spots are marked `// VOICE:` or `// HUB:` and must change when
-  voice or the hub land.
+- **Game join returns Go's answers for empty WebSocket state**, not 501:
+  the offers come from the WebSocket game activity channel, which is not
+  ported, so targets are never joinable and mint and consume return 404.
+  Clip recording and soundboard play now read the voice state of the voice
+  port (`parity-notes/voice.md`).
 - **Windows file names**: a soundboard file name holding `<` or `>` (after
   sanitizing) fails to save on Windows, with a 500 on both servers. On
   Linux both servers accept it.
 - Internal errors are logged with `eprintln!`. Go also stores 5xx log lines
   in `app_logs`, which is a general Rust difference (PARITY.md).
 
-## HUB TODOs (broadcasts Go makes; Rust calls nothing)
+## HUB TODOs
 
-| File:line | Event | Audience |
-| --- | --- | --- |
-| `src/media/media_label.rs:323` | `media_label_changed` (set) | the label's owner (BroadcastToUser) |
-| `src/media/media_label.rs:364` | `media_label_changed` (delete) | the label's owner |
-| `src/media/cosmetics.rs:734` | `user_cosmetics_update` (equip) | the server, for a server scope; for the global scope, the user and then each of the user's servers |
-| `src/media/cosmetics.rs:837` | `user_cosmetics_update` (plain server) | the server |
-| `src/media/soundboard.rs:247` | `soundboard_create` | the server |
-| `src/media/soundboard.rs:301` | `soundboard_update` | the server |
-| `src/media/soundboard.rs:322` | `soundboard_delete` `{id, server_id}` | the server |
-
-These are reads of in-memory hub or voice state, which currently answer
-as if empty:
-- `src/media/game_join.rs:227` (offers), `:297` (current offer) and `:329`
-  (tickets);
-- `src/media/clips.rs:41`, `:58` and `:86`;
-- `src/media/soundboard.rs:442`. With voice ported, play also broadcasts
-  `soundboard_play` to the channel's participants.
+The media broadcasts (`media_label_changed`, `user_cosmetics_update`,
+`soundboard_sound_create/update/delete`, `soundboard_play`) are made since
+the voice port; `contract/parity/voice.mjs` compares them. What still reads
+an empty in-memory state: `src/media/game_join.rs` (offers, current offer
+and tickets).
 
 ## Not ported (left out, not 501: no route depends on them)
 
-- `EntranceService.OnVoiceJoined`: the entrance play broadcast, triggered
-  by a voice join. It is part of the voice port.
 - The game activity service (`services/game_activity_service.go`): its
   leases and tickers run on WebSocket game-activity messages, so it is
   hub-bound and belongs to the hub port.
-- Writing voice usage credits happens in the voice paths. Only the pure-DB
-  delivery worker is ported.
-- The voice activity writer (`server/voice_activity_writer.go`): a queue
-  that the hub's voice callbacks fill (a voice join or a `voice_activity`
-  WS op). It stamps `users.last_voice_activity` and
-  `servers.last_voice_activity`. It is not a standalone DB job, and with no
-  voice or WS nothing would feed it, so it belongs to the voice/hub port.
-- The other jobs main.go starts are outside this scope: voice orphan
-  cleanup, the AFK checker, auth maintenance, channel and DM delivery, DM
-  upload cleanup, and data-export archives.
+- Voice usage credits, the voice activity writer, the orphan sweep and the
+  AFK checker are in the voice port (`parity-notes/voice.md`). Auth
+  maintenance, channel and DM delivery, DM upload cleanup and data-export
+  archives are outside this scope.
 
 No route in this scope is left at 501.
 

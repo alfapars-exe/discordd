@@ -320,8 +320,7 @@ impl Media {
         if done.rows_affected() == 0 {
             return Err(GoError::bare(Sentinel::Conflict));
         }
-        // HUB: media_label_changed {user_id, source_kind, channel_id,
-        // message_id, revision, fingerprint} to the owner (BroadcastToUser).
+        label_changed(user, e);
         Ok(())
     }
 
@@ -361,10 +360,29 @@ impl Media {
                 return Err(GoError::bare(Sentinel::Conflict));
             }
         }
-        // HUB: media_label_changed {user_id, source_kind, channel_id,
-        // message_id, revision, fingerprint} to the owner (BroadcastToUser).
+        label_changed(user, e);
         Ok(())
     }
+}
+
+/// MediaLabelService.changed: the owner's sessions re-read the label.
+fn label_changed(user: &str, e: &MediaLabel) {
+    let data = goresp::Obj::new()
+        .str("channel_id", &e.channel_id)
+        .str("fingerprint", &e.fingerprint)
+        .str("message_id", &e.message_id)
+        .str("revision", &e.revision)
+        .str("source_kind", &e.source_kind)
+        .str("user_id", user)
+        .finish();
+    crate::hub::publish::to_user(
+        user,
+        crate::hub::Frame {
+            op: "media_label_changed",
+            data: &data,
+            ..crate::hub::Frame::default()
+        },
+    );
 }
 
 /// messageRepo.GetByID's scan of the columns this needs: a NULL author

@@ -1,13 +1,13 @@
 //! client_dispatch.go, rate_limit.go and client_presence.go: what a client
 //! may send, and the per-connection rate limits.
 //!
-//! Ported ops: heartbeat, typing, dm_typing_start, presence_update. The voice
-//! ops (voice_join, voice_leave, voice_state_update_request,
+//! Ported ops: heartbeat, typing, dm_typing_start, presence_update and the
+//! voice ops (voice_join, voice_leave, voice_state_update_request,
 //! voice_admin_state_update, voice_move_user, voice_disconnect_user,
-//! screen_share_watch, voice_activity), the P2P call ops (p2p_call_*,
-//! p2p_signal), game_activity_update and game_join_offer are accepted and
-//! rate-limited as Go does, then dropped: voice, P2P calls and game activity
-//! are not ported.
+//! screen_share_watch, voice_activity; see voice/ops.rs). The P2P call ops
+//! (p2p_call_*, p2p_signal), game_activity_update and game_join_offer are
+//! accepted and rate-limited as Go does, then dropped: P2P calls and game
+//! activity are not ported.
 
 use super::{Client, Frame, HUB, cached_username, client_presence, pool, publish};
 use crate::gojson::{self, Kind, Value};
@@ -207,9 +207,62 @@ pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]
         "presence_update" => presence_update(client, &data),
         "typing" => typing(client, &data),
         "dm_typing_start" => dm_typing(client, &data),
+        "voice_join"
+        | "voice_leave"
+        | "voice_activity"
+        | "voice_state_update_request"
+        | "voice_admin_state_update"
+        | "voice_move_user"
+        | "voice_disconnect_user"
+        | "screen_share_watch" => voice_op(client, &op, &data),
         _ => {}
     }
     After::Nothing
+}
+
+/// The handleVoice* handlers: decode, then the callback in the user's
+/// ordered dispatch.
+fn voice_op(client: &Client, op: &str, data: &Option<String>) {
+    use crate::voice::ops::Op;
+    let spec: &[(&str, Kind)] = match op {
+        "voice_join" => &[
+            ("channel_id", Kind::Str),
+            ("is_muted", Kind::Bool),
+            ("is_deafened", Kind::Bool),
+        ],
+        "voice_state_update_request" => &[
+            ("is_muted", Kind::OptBool),
+            ("is_deafened", Kind::OptBool),
+            ("is_streaming", Kind::OptBool),
+        ],
+        "voice_admin_state_update" => &[
+            ("target_user_id", Kind::Str),
+            ("is_server_muted", Kind::OptBool),
+            ("is_server_deafened", Kind::OptBool),
+        ],
+        "voice_move_user" => &[
+            ("target_user_id", Kind::Str),
+            ("target_channel_id", Kind::Str),
+        ],
+        "voice_disconnect_user" => &[("target_user_id", Kind::Str)],
+        "screen_share_watch" => &[("streamer_user_id", Kind::Str), ("watching", Kind::Bool)],
+        _ => &[],
+    };
+    let user = client.user_id.clone();
+    let parsed = match op {
+        "voice_leave" => Some(Op::Leave),
+        "voice_activity" => Some(Op::Activity),
+        _ => {
+            let Some(f) = decode_data(data, spec) else {
+                return;
+            };
+            Op::from_fields(op, &user, &f)
+        }
+    };
+    let Some(parsed) = parsed else { return };
+    let info = super::cached_user_info(&user);
+    HUB.serial
+        .submit(&user.clone(), crate::voice::ops::run(user, info, parsed));
 }
 
 /// handlePresenceUpdate.

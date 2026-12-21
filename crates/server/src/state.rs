@@ -58,6 +58,12 @@ impl State {
         *self.readiness.read().expect("readiness lock")
     }
 
+    /// readinessCache.ReportLiveKitReachable(true): only a positive
+    /// report is kept.
+    pub fn report_livekit_reachable(&self) {
+        *self.livekit_reachable.write().expect("livekit lock") = true;
+    }
+
     pub fn livekit_reachable(&self) -> bool {
         *self.livekit_reachable.read().expect("livekit lock")
     }

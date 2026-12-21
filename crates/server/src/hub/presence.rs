@@ -2,8 +2,8 @@
 //!
 //! Not ported: the online-friend inbox notification (onlineFriendNotifier,
 //! the notifications domain) that Go sends after a visible online
-//! transition, and the voice/P2P cleanup of the full-disconnect callback
-//! (voice and P2P calls are not ported).
+//! transition, and the P2P cleanup of the full-disconnect callback (P2P
+//! calls are not ported).
 
 use super::{Frame, HUB, pool, presence_json, publish};
 use sqlx::PgPool;
@@ -168,9 +168,20 @@ pub(super) async fn first_connect(user: String, _status: String) {
     let _ = tokio::time::timeout(BROADCAST_TIMEOUT, run).await;
 }
 
-/// userFullyDisconnectedCallback: the debounced offline transition.
+/// userFullyDisconnectedCallback: the debounced offline transition, and a
+/// stream that ends with its socket (the voice session itself stays until
+/// voice_leave or the orphan sweep).
 pub(super) async fn fully_disconnected(user: String) {
     HUB.debouncer.schedule(&user);
+    if let Some(v) = crate::voice::get()
+        && v.user_state(&user).is_some_and(|s| s.is_streaming)
+        && let Err(e) = v.update_state(&user, None, None, Some(false)).await
+    {
+        eprintln!(
+            "ERROR ws.hub failed to clear streaming on disconnect area=voice user_id={user} err={:?}",
+            e.message()
+        );
+    }
 }
 
 /// offlinePresenceTransition.

@@ -1,0 +1,125 @@
+//! The voice service of services/voice_*.go: in-memory voice sessions, the
+//! LiveKit tokens and RoomService calls, the WebSocket voice ops, the
+//! LiveKit webhook and the background voice jobs.
+
+pub mod collector;
+pub mod entrance;
+pub mod fanout;
+pub mod handlers;
+pub mod lifecycle;
+pub mod livekit;
+pub mod localtime;
+pub mod metrics;
+pub mod ops;
+pub mod repo;
+pub mod state;
+pub mod token;
+pub mod webhook;
+
+use sqlx::PgPool;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// The process-wide configuration and handles of the voice service.
+pub struct Voice {
+    pub pool: PgPool,
+    pub key: [u8; 32],
+    /// cfg.LiveKit (the group-call LiveKit).
+    pub livekit_url: String,
+    pub livekit_key: String,
+    pub livekit_secret: String,
+    /// cfg.AllowLiveKitInstanceCreation.
+    pub allow_instance_creation: bool,
+    pub audit: crate::audit::Audit,
+    pub app_log: crate::admin::applog::AppLog,
+    /// voiceService.mu and what it guards.
+    st: Mutex<state::State>,
+}
+
+impl Voice {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pool: PgPool,
+        key: [u8; 32],
+        livekit_url: String,
+        livekit_key: String,
+        livekit_secret: String,
+        allow_instance_creation: bool,
+        audit: crate::audit::Audit,
+        app_log: crate::admin::applog::AppLog,
+    ) -> Voice {
+        Voice {
+            pool,
+            key,
+            livekit_url,
+            livekit_key,
+            livekit_secret,
+            allow_instance_creation,
+            audit,
+            app_log,
+            st: Mutex::new(state::State::default()),
+        }
+    }
+}
+
+static VOICE: OnceLock<Arc<Voice>> = OnceLock::new();
+
+/// Installs the voice service (once, at startup) and starts its workers:
+/// the state fanout, the activity writer, the orphan sweep (5 s) and the
+/// AFK checker (30 s).
+pub fn init(voice: Voice) -> Arc<Voice> {
+    let v = Arc::new(voice);
+    if VOICE.set(v.clone()).is_ok() {
+        fanout::start(v.pool.clone());
+        ops::start_activity_writer(v.clone());
+        lifecycle::start_orphan_sweep(v.clone());
+        lifecycle::start_afk_checker(v.clone());
+    }
+    v
+}
+
+/// ShutdownVoiceSessions, on a graceful stop.
+pub async fn shutdown() {
+    if let Some(v) = get() {
+        v.shutdown().await;
+    }
+}
+
+/// GetScreenShareStats: (streamers, viewers).
+pub fn screen_share_stats() -> (usize, usize) {
+    get().map(|v| v.screen_share_stats()).unwrap_or((0, 0))
+}
+
+/// The music bot's identity in LiveKit rooms (musicBotIdentity).
+pub const MUSIC_BOT_USER_ID: &str = "__music_bot__";
+
+type ChannelHook = Box<dyn Fn(&str) + Send + Sync>;
+static MUSIC_STOP: OnceLock<ChannelHook> = OnceLock::new();
+
+/// Installs the music bot's StopAllForChannel (the music port owns it).
+#[allow(dead_code, reason = "the music bot port installs it")]
+pub fn set_music_stop_hook(hook: ChannelHook) {
+    let _ = MUSIC_STOP.set(hook);
+}
+
+/// musicStopper.StopAllForChannel when the last listener leaves.
+pub fn music_stop_all_for_channel(channel: &str) {
+    if let Some(hook) = MUSIC_STOP.get() {
+        hook(channel);
+    }
+}
+
+/// The voice service, when started.
+pub fn get() -> Option<Arc<Voice>> {
+    VOICE.get().cloned()
+}
+
+/// strconv.ParseBool after TrimSpace, with the fallback for an empty or
+/// invalid value (getBoolEnv).
+pub fn env_bool(raw: Option<String>, fallback: bool) -> bool {
+    let Some(raw) = raw else { return fallback };
+    match raw.trim() {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => true,
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => false,
+        _ => fallback,
+    }
+}

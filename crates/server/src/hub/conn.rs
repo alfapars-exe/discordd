@@ -353,6 +353,7 @@ async fn run_human(
         display_name: user.display_name.clone().unwrap_or_default(),
         avatar_url: user.avatar_url.clone().unwrap_or_default(),
     };
+    let sync_servers = server_ids.clone();
     if !add_client(&client, server_ids, &user.pref_status, Some(profile)) {
         return;
     }
@@ -401,15 +402,12 @@ async fn run_human(
         }
         .to_json(),
     );
-    // sendVoiceStatesSync: voice is not ported, so the filtered snapshot is
-    // always empty at revision 0.
+    // sendVoiceStatesSync: the filtered snapshot at its revision.
+    let sync = crate::voice::handlers::states_sync(&user.id, &sync_servers).await;
     client.send_event(
         Frame {
             op: "voice_states_sync",
-            data: &Obj::new()
-                .raw("states", "[]")
-                .str("voice_epoch", &HUB.voice_epoch)
-                .finish(),
+            data: &sync,
             ..Frame::default()
         }
         .to_json(),

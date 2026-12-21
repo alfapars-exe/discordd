@@ -65,7 +65,7 @@ The waker holds one LISTEN connection, the same count as Go (`ws.mjs` checks `pg
 - `typing` goes to the other online readers of the channel, and only if the sender may read it.
 - `dm_typing_start` goes to the other DM member.
 
-The voice, P2P and game-activity ops are known, rate-limited and dropped. Those domains are not ported.
+The voice ops go to the voice module (`parity-notes/voice.md`). The P2P and game-activity ops are known, rate-limited and dropped; those domains are not ported.
 
 ### Presence
 
@@ -91,7 +91,7 @@ Other domains call these free functions. Each one is Go's hub method of the same
 - `channel_readers(pool, channel)` is allowedViewers: the online users who may read the channel. A lookup failure returns `None`.
 - `in_server_order(server, job)` runs a job behind the server's pending broadcast jobs. It matches the ordered dispatch of Go's broadcastVisibleChannel.
 
-The `Hub` seam methods that the servers, social and users domains already call (`to_server`, `channel_to_viewers`, `member_joined`, `membership_added`/`removed`, `to_user`, `profile_updated`) now deliver. The voice and game-activity seams stay no-ops.
+The `Hub` seam methods that the servers, social and users domains already call (`to_server`, `channel_to_viewers`, `member_joined`, `membership_added`/`removed`, `to_user`, `profile_updated`) now deliver. The voice seams call the voice module (`parity-notes/voice.md`); the game-activity seams stay no-ops.
 
 ## Known differences
 
@@ -99,7 +99,7 @@ The `Hub` seam methods that the servers, social and users domains already call (
 - `app_logs` rows (`hub.logEvent`) are not written.
 - The presence dispatcher is an ordered per-user task chain. Go uses 8 workers with a 256-ticket queue. The order per user is the same.
 - The online-friend notifier (inbox notifications when a friend comes online) is not ported.
-- Voice, P2P and game activity are not ported. Their ops are dropped, and `voice_states_sync` is always empty.
+- P2P and game activity are not ported, and their ops are dropped. Voice is ported (`parity-notes/voice.md`); `voice_states_sync` carries the live states.
 - `profile_audience_invalidated` is not sent.
 - Permissions for `channel_to_viewers` and `channel_readers` are resolved fresh for each user. Go uses a cached bulk resolver. The audience is the same.
 

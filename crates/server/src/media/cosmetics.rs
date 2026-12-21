@@ -2,9 +2,8 @@
 //! cosmetic_entitlements.go, repository/sqlite_cosmetic.go and the asset
 //! rules of models/cosmetics.go and cosmetic_contrast.go.
 //!
-//! The `user_cosmetics_update` broadcasts are marked `// HUB:`. Go's reads
-//! that feed them (ListEquipped, GetUserServers, SlotsForUserInServer) only
-//! log a failure, so leaving them out changes no response.
+//! A committed change broadcasts `user_cosmetics_update` (broadcastEquip,
+//! broadcastServer); the reads that feed it only log a failure.
 
 use super::{Media, MediaResult, internal};
 use crate::epoch_micros;
@@ -731,10 +730,7 @@ impl Media {
             .await
             .map_err(db("apply equip"))?;
         if changed {
-            // HUB: user_cosmetics_update {user_id, server_id, slots, plain}:
-            // for a server scope to that server (broadcastServer); for the
-            // global scope to the user and then to each of the user's
-            // servers (broadcastEquip).
+            broadcast_equip(&mut conn, user, &scope).await;
         }
         drop(conn);
         Ok(self.cosmetics_mine(user).await?)
@@ -834,8 +830,7 @@ impl Media {
         }
         .map_err(db("set plain server"))?;
         if done.rows_affected() > 0 {
-            // HUB: user_cosmetics_update {user_id, server_id, slots, plain}
-            // to the server (broadcastServer).
+            broadcast_server(&mut conn, user, server).await;
         }
         Ok(())
     }
@@ -905,6 +900,96 @@ impl Media {
             .raw("users", &resolve_by_user(rows, server))
             .finish())
     }
+}
+
+/// models.CosmeticsUpdateEvent.
+fn update_event(user: &str, server: Option<&str>, slots: &Slots, plain: bool) -> String {
+    let mut o = Obj::new().str("user_id", user);
+    o = match server {
+        Some(s) => o.str("server_id", s),
+        None => o.raw("server_id", "null"),
+    };
+    o.raw("slots", &slots_json(slots))
+        .bool("plain", plain)
+        .finish()
+}
+
+/// cosmeticService.broadcastEquip: a server scope goes to that server; a
+/// global change to the user, then to each of their servers.
+async fn broadcast_equip(conn: &mut PgConnection, user: &str, scope: &str) {
+    if !scope.is_empty() {
+        broadcast_server(conn, user, scope).await;
+        return;
+    }
+    let Ok(rows) = list_equipped(conn, user).await else {
+        eprintln!("WARN service.cosmetic cosmetics broadcast: list equipped failed user_id={user}");
+        return;
+    };
+    crate::hub::publish::to_user(
+        user,
+        crate::hub::Frame {
+            op: "user_cosmetics_update",
+            data: &update_event(user, None, &scope_slots(&rows, ""), false),
+            ..crate::hub::Frame::default()
+        },
+    );
+    let servers: Result<Vec<String>, _> = sqlx::query_scalar(
+        "SELECT s.id FROM servers s INNER JOIN server_members sm ON s.id = sm.server_id \
+         WHERE sm.user_id = $1 ORDER BY sm.position ASC, sm.joined_at ASC",
+    )
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await;
+    let Ok(servers) = servers else {
+        eprintln!("WARN service.cosmetic cosmetics broadcast: list servers failed user_id={user}");
+        return;
+    };
+    for server in servers {
+        broadcast_server(conn, user, &server).await;
+    }
+}
+
+/// cosmeticService.broadcastServer: the user's slots resolved for the
+/// server (none when plain there), to the server.
+async fn broadcast_server(conn: &mut PgConnection, user: &str, server: &str) {
+    let plain: Result<bool, _> = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_cosmetic_plain_servers WHERE user_id = $1 AND server_id = $2)",
+    )
+    .bind(user)
+    .bind(server)
+    .fetch_one(&mut *conn)
+    .await;
+    let slots = match plain {
+        Ok(true) => Ok((Slots::new(), true)),
+        Ok(false) => sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {EQUIPPED_COLUMNS} FROM user_equipped ue JOIN cosmetic_items ci ON ci.id = ue.item_id \
+             WHERE ue.user_id = $1 AND ue.scope_server_id IN ('', $2) \
+               AND (ci.server_id IS NULL OR ci.server_id = $3) \
+             ORDER BY ue.scope_server_id, ue.type"
+        )))
+        .bind(user)
+        .bind(server)
+        .bind(server)
+        .fetch_all(&mut *conn)
+        .await
+        .and_then(|rows| rows.iter().map(scan_equipped).collect::<Result<Vec<_>, _>>())
+        .map(|rows| (resolve_slots(&rows, server), false)),
+        Err(e) => Err(e),
+    };
+    let Ok((slots, plain)) = slots else {
+        eprintln!(
+            "WARN service.cosmetic cosmetics broadcast: resolve slots failed user_id={user} server_id={server}"
+        );
+        return;
+    };
+    crate::hub::publish::to_server(
+        server,
+        crate::hub::Frame {
+            op: "user_cosmetics_update",
+            data: &update_event(user, Some(server), &slots, plain),
+            ..crate::hub::Frame::default()
+        },
+    );
 }
 
 async fn list_equipped(conn: &mut PgConnection, user: &str) -> MediaResult<Vec<Equipped>> {
