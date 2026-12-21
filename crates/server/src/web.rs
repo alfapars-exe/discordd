@@ -60,6 +60,7 @@ pub struct App {
     pub servers: crate::servers::Servers,
     pub messages: crate::messages::Messages,
     pub devices: crate::devices::Devices,
+    pub groups: crate::groups::Groups,
 }
 
 /// The domain services the handlers call.
@@ -70,6 +71,7 @@ pub struct Domains {
     pub servers: crate::servers::Servers,
     pub messages: crate::messages::Messages,
     pub devices: crate::devices::Devices,
+    pub groups: crate::groups::Groups,
 }
 
 impl App {
@@ -93,6 +95,7 @@ impl App {
             servers: domains.servers,
             messages: domains.messages,
             devices: domains.devices,
+            groups: domains.groups,
         }
     }
 }

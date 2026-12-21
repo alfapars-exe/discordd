@@ -22,13 +22,13 @@ mod bcrypt;
 mod blowfish_tables;
 mod cookies;
 mod db;
-#[allow(dead_code)] // TEMP: the roster helpers are used by groups next
 mod devices;
 mod duration;
 mod gocrypto;
 mod gojson;
 mod goresp;
 mod gotime;
+mod groups;
 mod handlers;
 mod hub;
 mod jwt;
@@ -200,6 +200,13 @@ async fn main() {
     messages::delivery::recover(&delivery_pool).await;
     messages::delivery::start(delivery_pool, delivery_wake);
     let devices = devices::Devices::new(pool.clone());
+    let groups = groups::Groups::new(
+        pool.clone(),
+        uploads::upload_dir_from_env(),
+        livekit_url.clone(),
+        env("LIVEKIT_API_KEY").unwrap_or_default(),
+        env("LIVEKIT_API_SECRET").unwrap_or_default(),
+    );
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -227,6 +234,7 @@ async fn main() {
             servers,
             messages,
             devices,
+            groups,
         },
     ));
     let poller = app.clone();
@@ -245,6 +253,7 @@ async fn main() {
             sweeper.auth.sweep();
             sweeper.social.limiter.cleanup();
             sweeper.messages.sweep();
+            sweeper.groups.sweep();
         }
     });
 
