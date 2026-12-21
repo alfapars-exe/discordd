@@ -153,6 +153,11 @@ try {
   const s4 = await call("POST", M, JSON.stringify(msg({ ciphertext: "fourth", client_request_id: "req-four-0123456789" })), as("cat"));
   const m4 = s4.json?.data?.id;
   out.send4 = sum(s4);
+  // Attachments come only from multipart sends (501 in Rust): seeded.
+  q(`INSERT INTO group_dm_attachments(id,group_message_id,filename,file_url,file_size,mime_type,created_at,file_key_index) VALUES
+    ('att1','${m1}','a<1>&.txt','/uploads/group/x1',NULL,NULL,TIMESTAMPTZ '2025-03-04 10:11:13+00',NULL),
+    ('att2','${m4}','b.bin','/uploads/group/x2',42,'application/octet-stream',TIMESTAMPTZ '2025-03-04 10:11:14.5+00',0),
+    ('att0','${m1}','c.png','/uploads/group/x0',7,'image/png',TIMESTAMPTZ '2025-03-04 10:11:13+00',3)`);
   out.sendG3 = await send("POST", `${G}/${g3}/messages`, msg({ key_epoch: 1, ciphertext: "g3" }), "ali");
 
   out.history = {
@@ -277,6 +282,19 @@ try {
   out.afterLeave = await send("GET", `${G}/${g1}`, undefined, "ali");
   out.listAfter = await send("GET", G, undefined, "cat");
 
+  // Go's two caps: 50 pins (seeded in Ed's group) and 10 members.
+  await h.register(["gus"]);
+  const g3members = ["own", "bob", "cat", "dee", "stu", "blk", "fox", "gus"];
+  q(`INSERT INTO group_dm_members(group_id,user_id) VALUES ${g3members.map((u) => `('${g3}','${id(u)}')`).join(",")}`);
+  q(`INSERT INTO group_dm_reads(group_id,user_id) VALUES ${g3members.map((u) => `('${g3}','${id(u)}')`).join(",")}`);
+  q(`INSERT INTO group_dm_messages(id,group_id,user_id,ciphertext,sender_device_id,key_epoch) SELECT 'pin'||n,'${g3}','${id("edd")}','p','d',1 FROM generate_series(1,50) n`);
+  q(`INSERT INTO group_dm_pins(group_id,message_id,pinned_by) SELECT '${g3}','pin'||n,'${id("edd")}' FROM generate_series(1,50) n`);
+  const g3m = q(`SELECT id FROM group_dm_messages WHERE group_id='${g3}' AND ciphertext='g3'`);
+  out.caps = {
+    pins: await send("POST", `${G}/${g3}/messages/${g3m}/pin`, undefined, "ali"),
+    pinnedAgain: await send("POST", `${G}/${g3}/messages/pin1/pin`, undefined, "ali"),
+    members: await send("POST", `${G}/${g3}/members`, { user_id: id("ali") }, "edd"),
+  };
   const dump = (sql) => live(ids(anon(q(sql))));
   out.rows = {
     channels: dump(`SELECT id,CASE WHEN owner_id='${next}' THEN 'next-member' ELSE owner_id END,name,coalesce(icon_url,'NULL'),key_epoch,last_source_sequence FROM group_dm_channels ORDER BY name`),
@@ -284,7 +302,8 @@ try {
     reads: dump(`SELECT g.name,(SELECT username FROM users WHERE id=r.user_id),coalesce(r.last_read_message_id,'NULL'),r.unread_count,r.revision,r.last_read_source_sequence FROM group_dm_reads r JOIN group_dm_channels g ON g.id=r.group_id ORDER BY 1,2`),
     messages: dump(`SELECT id,(SELECT username FROM users WHERE id=user_id),coalesce(content,'NULL'),encryption_version,coalesce(ciphertext,'NULL'),coalesce(sender_device_id,'NULL'),coalesce(e2ee_metadata,'NULL'),key_epoch,coalesce(reply_to_id,'NULL'),edited_at IS NOT NULL,source_sequence FROM group_dm_messages ORDER BY (SELECT name FROM group_dm_channels WHERE id=group_id),source_sequence`),
     reactions: dump(`SELECT group_message_id,(SELECT username FROM users WHERE id=user_id),emoji FROM group_dm_reactions r ORDER BY (SELECT ciphertext FROM group_dm_messages WHERE id=r.group_message_id),2,3`),
-    pins: dump(`SELECT (SELECT username FROM users WHERE id=pinned_by),message_id FROM group_dm_pins ORDER BY 2`),
+    attachments: dump(`SELECT filename,group_message_id,file_url,coalesce(file_size::text,'NULL'),coalesce(file_key_index::text,'NULL') FROM group_dm_attachments ORDER BY filename`),
+    pins: dump(`SELECT (SELECT username FROM users WHERE id=pinned_by),message_id FROM group_dm_pins WHERE message_id NOT LIKE 'pin%' ORDER BY 2`),
     ops: dump(`SELECT request_id,(SELECT username FROM users WHERE id=user_id),request_hash,message_id,file_count,phase,failed_indices,cancelled_at IS NOT NULL FROM group_dm_send_operations ORDER BY request_id`),
     notifications: dump(`SELECT id,(SELECT username FROM users WHERE id=user_id),kind,(SELECT username FROM users WHERE id=actor_id),coalesce(message_id,'NULL'),coalesce(group_dm_channel_id,'NULL'),payload,read_at IS NOT NULL FROM notifications ORDER BY 2,created_at,payload`),
   };

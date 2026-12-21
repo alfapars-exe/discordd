@@ -88,5 +88,7 @@ Its reads are kept: the group, the members, and each member's read state.
 
 - `contract/parity/devices.mjs`: identical.
 - `contract/parity/groups.mjs`: identical. It runs every handler above
-  except multipart sends, against seeded friendships, preferences and
-  devices, plus the database rows the run leaves.
+  except multipart sends. It seeds friendships, preferences, devices,
+  attachments (which only multipart sends create) and committed send
+  operations, then checks the 50-pin and 10-member caps and the database
+  rows the run leaves.
