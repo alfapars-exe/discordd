@@ -608,8 +608,35 @@ async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
         return finish_unread(&mut ctx.request, refusal).await;
     }
     match app.handlers.get(ctx.route.handler).copied() {
-        Some(handler) => handler(app.clone(), ctx).await,
+        Some(handler) => detached(handler(app, ctx)).await,
         None => not_ported(&ctx, ctx.route.handler),
+    }
+}
+
+/// Runs a handler the way net/http runs one: in its own task, to its end,
+/// whether or not the client is still there. hyper drops the request future
+/// when the client closes the connection mid-request; a handler polled
+/// inside that future would stop at whatever await it had reached, between
+/// a file write and its row, or between a committed delete and its event,
+/// audit row or cache invalidation. A Go handler goroutine keeps running
+/// (parity-notes/w6-conn.md has what its cancelled request context changes).
+///
+/// The task keeps the request's logx scope, and a panic is raised again
+/// here, so `entry`'s catch_unwind answers 500 and records it as before.
+async fn detached(work: HandlerFuture) -> Response<Body> {
+    let task = match crate::logx::current() {
+        Some(req) => tokio::spawn(crate::logx::scope(req, work)),
+        None => tokio::spawn(work),
+    };
+    match task.await {
+        Ok(res) => res,
+        Err(e) => match e.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            // Cancelled: only when the runtime is shutting down.
+            Err(_) => {
+                goresp::error_message(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            }
+        },
     }
 }
 
@@ -986,5 +1013,69 @@ mod tests {
         assert!(safe_request_id("contract-req.1:a_b"));
         assert!(!safe_request_id("bad id!"));
         assert!(!safe_request_id(&"a".repeat(129)));
+    }
+
+    #[tokio::test]
+    async fn a_handler_runs_to_its_end_when_its_request_is_dropped() {
+        // hyper drops the request future when the client goes away.
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let work: HandlerFuture = Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let _ = done.send("row written, event sent");
+            Response::new(Body::empty())
+        });
+        let request = detached(work);
+        tokio::select! {
+            _ = request => panic!("the handler cannot be done yet"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        assert_eq!(finished.await, Ok("row written, event sent"));
+    }
+
+    #[tokio::test]
+    async fn a_detached_handler_keeps_the_request_scope() {
+        let req = crate::logx::Request::new("rid-1".into(), "GET", "/api/x");
+        let res = crate::logx::scope(
+            req.clone(),
+            detached(Box::pin(async {
+                // A handler's own awaits stay inside the scope.
+                tokio::task::yield_now().await;
+                let seen = crate::logx::current().expect("request scope");
+                crate::logx::set_route("GET", "/api/x");
+                assert!(crate::logx::claim_request_error());
+                let mut res = Response::new(Body::empty());
+                *res.status_mut() = if Arc::ptr_eq(&seen, &crate::logx::current().unwrap()) {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::IM_A_TEAPOT
+                };
+                res
+            })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        // What the handler recorded is on the request the logger reads.
+        assert_eq!(req.route(), "GET /api/x");
+        assert!(req.error_reported());
+        // Outside a request (the WebSocket paths) there is no scope to keep.
+        let res = detached(Box::pin(async {
+            assert!(crate::logx::current().is_none());
+            Response::new(Body::empty())
+        }))
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_detached_handler_panic_reaches_the_recover_layer() {
+        let caught = AssertUnwindSafe(detached(Box::pin(async {
+            tokio::task::yield_now().await;
+            panic!("handler bug");
+        })))
+        .catch_unwind()
+        .await;
+        let payload = caught.expect_err("the panic is raised again");
+        // The payload entry's recover layer classifies ("string").
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"handler bug"));
     }
 }
