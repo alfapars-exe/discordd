@@ -636,5 +636,53 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "d.botHandler.ResolveTransfer",
         crate::bots::resolve_transfer,
     );
+    map.insert("landingHandler", crate::landing::serve);
+    map.insert("d.botHandler.PutManifest", crate::bots::apps::put_manifest);
+    map.insert(
+        "d.botHandler.ListManifests",
+        crate::bots::apps::list_manifests,
+    );
+    map.insert("d.botHandler.Install", crate::bots::apps::install);
+    map.insert(
+        "d.botHandler.ListInstallations",
+        crate::bots::apps::list_installations,
+    );
+    map.insert(
+        "d.botHandler.ListAvailableActions",
+        crate::bots::apps::list_available_actions,
+    );
+    map.insert(
+        "d.botHandler.RevokeInstallation",
+        crate::bots::apps::revoke_installation,
+    );
+    map.insert(
+        "d.botHandler.InvokeAction",
+        crate::bots::apps::invoke_action,
+    );
+    map.insert("d.botHandler.InvokeTest", crate::bots::apps::invoke_test);
+    map.insert(
+        "d.botHandler.CompleteInvocation",
+        crate::bots::apps::complete_invocation,
+    );
+    map.insert(
+        "d.botHandler.GetInvocation",
+        crate::bots::apps::get_invocation,
+    );
+    map.insert(
+        "d.botHandler.RegisterGameIdentity",
+        crate::bots::games::register_game_identity,
+    );
+    map.insert(
+        "d.botHandler.ListGameGrants",
+        crate::bots::games::list_game_grants,
+    );
+    map.insert(
+        "d.botHandler.PutGameGrant",
+        crate::bots::games::put_game_grant,
+    );
+    map.insert(
+        "d.botHandler.RevokeGameGrant",
+        crate::bots::games::revoke_game_grant,
+    );
     map
 }

@@ -566,7 +566,7 @@ fn serve_error(mut headers: HeaderMap, text: &str, status: StatusCode) -> Respon
     respond(status, headers, format!("{text}\n").into_bytes())
 }
 
-fn serve_content(
+pub(crate) fn serve_content(
     ctx: &Ctx,
     mut headers: HeaderMap,
     mod_secs: Option<i64>,

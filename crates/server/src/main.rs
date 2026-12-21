@@ -40,6 +40,7 @@ mod groups;
 mod handlers;
 mod hub;
 mod jwt;
+mod landing;
 mod maintenance;
 mod media;
 mod messages;
