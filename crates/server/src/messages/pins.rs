@@ -134,6 +134,24 @@ async fn pins_by_channel(conn: &mut PgConnection, channel: &str) -> Result<Vec<P
     rows.iter().map(scan_pin).collect()
 }
 
+/// pinService.allowedViewers: nobody when the audience cannot be resolved.
+/// A failed permission read is the record Go writes; a failed channel fetch
+/// is silent, as in Go.
+async fn pin_viewers(conn: &mut PgConnection, channel: &str) -> Vec<String> {
+    use crate::hub::publish::ViewersError;
+    match crate::hub::publish::channel_readers_on(conn, channel).await {
+        Ok(viewers) => viewers,
+        Err(ViewersError::Resolve(text)) => {
+            crate::logx::Rec::error("service.pin", "bulk permission resolve failed")
+                .str("channel_id", channel)
+                .err("err", &text)
+                .log();
+            Vec::new()
+        }
+        Err(ViewersError::ChannelFetch(_)) => Vec::new(),
+    }
+}
+
 impl Messages {
     /// requireManageMessages.
     async fn require_manage(
@@ -259,9 +277,7 @@ impl Messages {
         };
         let json = pin.to_json();
         // pinService.allowedViewers: the online members who can read it.
-        let viewers = crate::hub::publish::channel_readers(&self.pool, channel)
-            .await
-            .unwrap_or_default();
+        let viewers = pin_viewers(&mut conn, channel).await;
         crate::hub::publish::to_users(
             &viewers,
             crate::hub::Frame {
@@ -304,9 +320,7 @@ impl Messages {
             .str("channel_id", channel)
             .str("message_id", message)
             .finish();
-        let viewers = crate::hub::publish::channel_readers(&self.pool, channel)
-            .await
-            .unwrap_or_default();
+        let viewers = pin_viewers(&mut conn, channel).await;
         crate::hub::publish::to_users(
             &viewers,
             crate::hub::Frame {

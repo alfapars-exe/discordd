@@ -292,10 +292,14 @@ fn access_context(app: &App, ctx: &Ctx, channel_id: &str, required: i64) -> Resu
                 return Err(MusicErr::bare(Sentinel::Forbidden));
             }
             let mut conn = pool.acquire().await?;
-            let effective =
-                crate::servers::overrides::resolve_channel(&mut conn, &user_id, &channel_id)
-                    .await
-                    .map_err(MusicErr::Internal)?;
+            // ResolveChannelPermissionsFresh: the check returns the error
+            // as it is, so the fence giving up is the bare ErrForbidden.
+            let effective = crate::permcache::channel_fresh(&mut conn, &user_id, &channel_id)
+                .await
+                .map_err(|e| match e {
+                    crate::permcache::FreshError::Superseded => MusicErr::bare(Sentinel::Forbidden),
+                    crate::permcache::FreshError::Read(text) => MusicErr::Internal(text),
+                })?;
             if !perm::has(effective, required) || !perm::has(effective, PERM_VIEW_CHANNEL) {
                 return Err(MusicErr::bare(Sentinel::Forbidden));
             }

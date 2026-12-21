@@ -2418,12 +2418,10 @@ impl Service {
         {
             return false;
         }
-        let Ok(p) = crate::servers::overrides::resolve_channel(
-            &mut conn,
-            &expected.user_id,
-            &expected.channel_id,
-        )
-        .await
+        // ResolveChannelPermissionsFresh; any error drops the recipient.
+        let Ok(p) =
+            crate::permcache::channel_fresh(&mut conn, &expected.user_id, &expected.channel_id)
+                .await
         else {
             return false;
         };
