@@ -10,6 +10,7 @@
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { createHash } from "node:crypto";
 import { open } from "./harness.mjs";
+import { wsClients } from "./wsclient.mjs";
 
 const [exe, port] = process.argv.slice(2);
 const h = await open(exe, port);
@@ -218,6 +219,39 @@ try {
   }).join("\n"));
   out.outbox = sorted(q(`SELECT string_agg(concat_ws(' ', channel_id, op, coalesce(recipient_id,'-'), published_at IS NOT NULL), E'\n') FROM channel_delivery_outbox WHERE op='notification_create'`));
   out.tables = h.tables();
+
+  // ---- hub frames: each online member's view of pins, reactions (with the
+  // author's reaction inbox row) and thread events; dave reads but cannot
+  // see t2, erin's reactionMode is direct.
+  const ws = wsClients(h, port);
+  const c = {};
+  for (const u of ["owner", "alice", "bob", "dave", "erin"]) c[u] = await ws.open(u);
+  await ws.drain(c);
+  const wm = await msg("owner", "t1", "ws <b>&");
+  const we = await msg("erin", "t1", "by erin");
+  // Rust's notification worker has no queue waker (up to 5 s idle poll):
+  // wait for the jobs and the outbox to drain before reading the frames.
+  for (let i = 0; i < 80 && q("SELECT count(*) FROM channel_message_notification_jobs") !== "0"; i++) await sleep(250);
+  for (let i = 0; i < 80 && q("SELECT count(*) FROM channel_delivery_outbox WHERE published_at IS NULL") !== "0"; i++) await sleep(250);
+  out.wsSend = await ws.step(c, 1000);
+  await send("POST", P("t1", wm), null, "alice");
+  out.wsPin = await ws.step(c);
+  await send("DELETE", P("t1", wm), null, "alice");
+  out.wsUnpin = await ws.step(c);
+  await send("POST", R(wm), { emoji: "\u{1F44D}" }, "bob");
+  out.wsReact = await ws.step(c);
+  await send("POST", R(wm), { emoji: "<a&b>" }, "dave");
+  out.wsReactSecond = await ws.step(c);
+  await send("POST", R(wm), { emoji: "\u{1F44D}" }, "bob");
+  await send("POST", R(wm), { emoji: "<a&b>" }, "dave");
+  out.wsUnreact = await ws.step(c);
+  await send("POST", R(we), { emoji: "\u{1F44D}" }, "bob");
+  out.wsReactDirect = await ws.step(c);
+  const wt = await send("POST", th(), { name: "ws thread", message_id: wm }, "bob");
+  out.wsThread = await ws.step(c);
+  await send("PATCH", `${S}/threads/${wt.json?.data?.id}`, { archived: true }, "owner");
+  out.wsThreadArchive = await ws.step(c);
+  ws.closeAll();
 } catch (e) {
   out.crash = String(e.stack);
 }

@@ -73,6 +73,9 @@ export function wsClients(h, port) {
     const g = structuredClone(f);
     if (typeof g.seq === "number") g.seq = "N";
     if (typeof g.dm_sequence === "string") g.dm_sequence = "N";
+    // Outbox numbering follows the workers' commit order, which is timing.
+    if (typeof g.channel_sequence === "number") g.channel_sequence = "N";
+    if (typeof g.event_id === "string") g.event_id = g.event_id.replace(/\d+$/, "N");
     return maskTimes(h.anon(JSON.stringify(g))).replace(/\b[0-9a-f]{16}\b/g, "HEX16").replace(/\b[0-9a-f]{64}\b/g, "HEX64");
   };
   const api = {
