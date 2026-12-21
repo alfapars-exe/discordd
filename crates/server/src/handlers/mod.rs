@@ -308,5 +308,34 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Admin.ListAppLogs", crate::admin::logs::list);
     map.insert("Admin.AppLogHealth", crate::admin::logs::health);
     map.insert("Admin.ClearAppLogs", crate::admin::logs::clear);
+    map.insert("Notification.List", crate::notifications::handlers::list);
+    map.insert("Notification.Count", crate::notifications::handlers::count);
+    map.insert(
+        "Notification.MarkAllRead",
+        crate::notifications::handlers::mark_all_read,
+    );
+    map.insert(
+        "Notification.MarkRead",
+        crate::notifications::handlers::mark_read,
+    );
+    map.insert(
+        "Personalization.Recommendations",
+        crate::notifications::personalization::handler,
+    );
+    map.insert(
+        "EmailUnsubscribe.Confirm",
+        crate::email::unsubscribe::confirm,
+    );
+    map.insert(
+        "EmailUnsubscribe.Unsubscribe",
+        crate::email::unsubscribe::unsubscribe,
+    );
+    map.insert("DataExport.Create", crate::export::handlers::create);
+    map.insert("DataExport.Get", crate::export::handlers::get);
+    map.insert("DataExport.Download", crate::export::handlers::download);
+    map.insert(
+        "DataExport.DownloadAttachments",
+        crate::export::handlers::download_attachments,
+    );
     map
 }

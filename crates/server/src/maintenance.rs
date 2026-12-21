@@ -94,6 +94,9 @@ async fn sweep(pool: &PgPool) {
             "ERROR maintenance expired session sweep failed: failed to delete expired sessions: {e}"
         );
     }
+    if let Err(e) = crate::export::purge_expired(pool).await {
+        eprintln!("ERROR maintenance expired data export cleanup failed: {e}");
+    }
     match sqlx::query("DELETE FROM link_previews WHERE fetched_at < $1::timestamptz")
         .bind(link_preview_cutoff(gotime::now_nanos()))
         .execute(pool)

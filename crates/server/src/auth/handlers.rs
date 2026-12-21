@@ -544,7 +544,7 @@ fn go_error(ctx: &Ctx, sentinel: goresp::Sentinel) -> Response<Body> {
 }
 
 /// sessionActor: the user, or the refusal.
-fn session_actor(ctx: &Ctx) -> Result<String, Response<Body>> {
+pub(crate) fn session_actor(ctx: &Ctx) -> Result<String, Response<Body>> {
     let Some(user) = &ctx.user else {
         return Err(go_error(ctx, goresp::Sentinel::Unauthorized));
     };
@@ -756,6 +756,19 @@ pub fn forgot_password(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 StatusCode::OK,
                 "{\"message\":\"if the account exists, a reset link has been sent\"}",
             ),
+            // The provider is configured: the rest of ForgotPassword
+            // (src/email/recovery.rs); its failures still answer 200.
+            Err(AuthError::NotPorted(_)) => {
+                if app.email.forgot_password(&f[0].string()).await.is_err() {
+                    eprintln!(
+                        "ERROR auth AUTH_RECOVERY_FAILED password recovery attempt could not complete"
+                    );
+                }
+                goresp::success(
+                    StatusCode::OK,
+                    "{\"message\":\"if the account exists, a reset link has been sent\"}",
+                )
+            }
             Err(e) => auth_error(e, &ctx),
         }
     })
@@ -1140,7 +1153,35 @@ pub fn email_verification_request(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture 
         };
         no_store(
             match app.auth.request_verification(&owner, generation).await {
-                Ok(Ok(())) => auth_error(AuthError::NotPorted("verification e-mail"), &ctx),
+                Ok(Ok(())) => {
+                    // The reservation and the link (src/email/recovery.rs).
+                    let address = match app.auth.verification_status(&owner).await {
+                        Ok(s) => s.email.unwrap_or_default(),
+                        Err(e) => return no_store(auth_error(e, &ctx)),
+                    };
+                    use crate::email::recovery::VerificationSend;
+                    match app
+                        .email
+                        .send_verification(&owner, generation, &address)
+                        .await
+                    {
+                        Ok(()) => goresp::success(StatusCode::OK, "{\"accepted\":true}"),
+                        Err(VerificationSend::Changed) => error_code(
+                            StatusCode::CONFLICT,
+                            "email state changed; refresh status",
+                            "EMAIL_STATE_CHANGED",
+                        ),
+                        Err(VerificationSend::Delivery) => error_code(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "email delivery was not confirmed; refresh status before retrying",
+                            "EMAIL_DELIVERY_FAILED",
+                        ),
+                        Err(VerificationSend::Internal(e)) => {
+                            eprintln!("ERROR email verification reserve failed: {e}");
+                            go_error(&ctx, goresp::Sentinel::Internal)
+                        }
+                    }
+                }
                 Ok(Err(RequestRefusal::Unavailable)) => error_code(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "email delivery is not configured",
