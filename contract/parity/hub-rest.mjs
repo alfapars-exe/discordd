@@ -120,7 +120,7 @@ const socket = async (hdr) => connect(`/ws?ticket=${await ticketFor(hdr)}`);
 
 const out = {};
 try {
-  await h.register(["owner", "alice", "bob", "carol", "admin", "dave", "erin", "frank", "gina", "hank", "ivan"]);
+  await h.register(["owner", "alice", "bob", "carol", "admin", "dave", "erin", "frank", "gina", "hank", "ivan", "jack"]);
   const id = (u) => users[u].id;
   q(`UPDATE users SET is_platform_admin=1 WHERE id='${id("admin")}'`);
   const T = `TIMESTAMPTZ '2025-03-04 10:11:12.345678+00'`;
@@ -292,6 +292,17 @@ try {
   await sleep(800); sh.take();
   out.disable = sum(await J("POST", "/api/users/me/disable", { expected_user_id: id("hank"), password: "password123", confirm: true }, "hank"));
   out.disableSocket = await closedSoon(sh);
+
+  // Refresh-token reuse after the 5 s grace: RevokeAll, then DisconnectUser.
+  const lj = await fetch(base + "/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.200" }, body: JSON.stringify({ username: "jack", password: "password123" }) });
+  const rtJ = lj.headers.getSetCookie().find((x) => x.startsWith("hichat_refresh=")).split(";")[0].split("=")[1];
+  const atJ = (await lj.json()).data.access_token;
+  const rotJ = await call("POST", "/api/auth/refresh", JSON.stringify({ refresh_token: rtJ }));
+  out.reuseRotate = rotJ.status;
+  const sj = await socket(bearer(rotJ.json?.data?.access_token ?? atJ));
+  await sleep(6000); sj.take();
+  out.reuse = sum(await call("POST", "/api/auth/refresh", JSON.stringify({ refresh_token: rtJ })));
+  out.reuseSocket = await closedSoon(sj);
 
   const sg = await socket(as("gina"));
   await sleep(800); sg.take(); out.stray = [...(out.stray ?? []), await stepNoPresence(all)];

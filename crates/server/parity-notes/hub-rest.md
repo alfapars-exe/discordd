@@ -40,8 +40,17 @@ frame is the stored row read back inside the same connection or transaction:
 `read_at` is null, `created_at` is the stored time in UTC RFC3339Nano, and the
 actor is joined only where Go sets `Actor`.
 
-Checked and found to have no hub call in Go: the MFA paths (enable, disable,
-recovery codes), change e-mail, admin unban and set-admin.
+Checked: every `hub.Broadcast*`, `hub.DisconnectUser`, `DisconnectSession`,
+`disconnecter.` and `broadcastNotification*` call under server/services and
+server/handlers was mapped to its route. The ones whose Rust code lives in
+these directories are all in the table above. The MFA paths, change e-mail,
+admin unban and set-admin, feedback and report status, user notes and the
+profile showcase have none. Calls whose routes are elsewhere or not ported:
+devices (`devices/mod.rs` HUB TODOs, not in this task), reminders
+(msgextras), media labels (media), the spam inbox and server ownership
+transfer (not ported, 501), admin server delete and admin user delete (501),
+bot removal (501), the online-friend notifier (driven by the hub's presence,
+not ported), and `UpdatePresence` (no caller in Go).
 
 ## Parity result
 
@@ -58,7 +67,8 @@ server-events and ws are identical. uploads-avatar (Go's cached user leaves an
 old wallpaper file, uploads.md) and email (`Accept-Encoding: gzip`,
 email-notify-export.md) show only their documented differences. path-ids
 differs only on group-DM routes (rate-limit wording and a 500 where Go
-answers 429), which this change does not touch.
+answers 429). No file of that domain changed here; this was not compared
+against a build of the base commit.
 
 Covered: friend request create/accept (with a pending DM and both settles),
 decline, cancel, remove; block (with and without a friendship) and unblock;
@@ -73,10 +83,12 @@ disable, delete (with group_dm_refresh to everyone) and platform ban. Presence
 frames in the revocation section are compared as one sorted set after the
 8 s offline debounce.
 
+The refresh-token reuse path is covered too: after the 5 s grace a second use of
+the rotated token revokes everything, and the user's socket closes.
+
 Not covered by the script: the friend-anniversary worker (it drains at startup
-and then every 15 minutes, before a test socket can connect), the refresh-token
-reuse path (it needs a 5 s wait between uses) and more than 512 settled ids.
-They follow the same helpers as the covered paths.
+and then every 15 minutes, before a test socket can connect) and more than 512
+settled ids. Both use the same helpers as the covered paths.
 
 ## Known differences
 
