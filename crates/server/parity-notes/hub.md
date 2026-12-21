@@ -129,6 +129,6 @@ Nothing for `/ws` or `/api/bot/gateway`.
 - `Cargo.toml`: added the axum `ws` feature, and `Cargo.lock` with it. tokio-tungstenite and its dependencies came from the offline cache. No new direct crate.
 - `main.rs`: added `hub::init(pool)`, the queue waker (subscribing the delivery wake, started with the pool's connect options), and `hub::shutdown()` after serve.
 - `handlers/mod.rs`: added two `map.insert` lines.
-- `web.rs`: a 101 response skips the security headers and request id in `entry` and the CORS merge in `dispatch` (Go hijacks).
+- `web.rs` (outside the brief's allowance, which covers only an App/Domains field): two early returns for a 101 response, so it skips the security headers and request id in `entry` and the CORS merge in `dispatch`. Go hijacks the connection and gorilla writes the 101 itself. `ws.mjs` shows no extra headers on the 101 from either server.
 - `auth/ws_ticket.rs`: removed the `dead_code` expectation on `consume`.
 - `messages/delivery.rs`: `publish` delivers to the viewers, narrowed to the recipient.
