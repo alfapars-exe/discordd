@@ -1584,7 +1584,7 @@
    "30 s auth user cache, 5 s server permission cache, 30 s channel permission cache with Go's keys and invalidation sites"
   ],
   "roundTripsPerRequest": {
-   "note": "statements per request with log_statement=all on the run own database; pings are Sync round trips invisible to the log, counted from pool checkouts. Go pings only after >1 s idle. sqlx 0.9.0 pings every connection on release (Floating::return_to_pool) with no option to disable it.",
+   "note": "statements per request with log_statement=all on the run own database; pings are Sync round trips invisible to the log, counted from pool checkouts. Go pings only after >1 s idle. sqlx 0.9.0 pings every connection on release (Floating::return_to_pool) with no option to disable it. The release ping is the one structural difference per checkout left; its share of the remaining HTTP gap was not isolated (other candidates: connection hold between statements, FIFO vs random waiter handoff).",
    "GET /api/servers": {
     "go": "2",
     "rustBefore": "3 + 3 checkout pings + 3 release pings",
@@ -1606,7 +1606,7 @@
     "rustAfter": "1 + 1 release ping"
    }
   },
-  "noise": "other agents ran parity scripts on the same PostgreSQL and machine during every run; runs alternated Go and Rust",
+  "noise": "other agents used the shared PostgreSQL and machine during this session (28 connections on 3 run databases sampled during go-w5-2, 38 on 4 other databases just after rust-w5-2); load was not sampled during every run. Go and Rust runs alternated.",
   "runs": [
    "go-w5-1",
    "rust-w5-1",
@@ -1646,6 +1646,7 @@
   },
   "notes": [
    "Rust wsErrors=100 in every fan-out run (also before w5): an error event per socket after the client close at the end of the run; Go reports 0. Pre-existing close-handshake difference."
-  ]
+  ],
+  "contract": "contract/with-rust-server.mjs on 5c6f6b63: surface 638/638, auth 43/43"
  }
 }

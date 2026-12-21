@@ -114,7 +114,12 @@ answers 500 `failed to get user roles`, and the channel resolver returns a
 Pings are Sync/ReadyForQuery exchanges that the statement log cannot see, so
 they are counted from the checkouts. Go pings only after more than 1 s idle,
 which never happens under load. Rust's statements now match Go's on these
-paths. The release ping is the one round trip per checkout that is left.
+paths.
+
+The release ping is the one structural difference per checkout that is left.
+The checkouts per request are: session validation, `is_member` where gated,
+and the handler's `acquire()`. How much of the remaining HTTP gap under load
+the release ping accounts for was not isolated (see the load doc).
 
 ## Unit tests
 
@@ -140,9 +145,10 @@ paths. The release ping is the one round trip per checkout that is left.
   changes permissions invalidates both ways, so the results differ only for a
   change made outside the API (for example raw SQL) within 30 s.
 - **Channel resolver giving up.** After three superseded reads Go's channel
-  resolver returns `pkg.ErrForbidden`, and some Go callers map that to 403.
-  Rust's resolver returns an error string that its callers treat as a database
-  failure (500). This needs three invalidations to land inside one read, and no
+  resolver returns `pkg.ErrForbidden`, which Go callers that check
+  `errors.Is(err, ErrForbidden)` may answer as 403. Rust's resolver returns an
+  error string that its callers treat as a database failure (500). The caller
+  mappings were not compared site by site. This needs three invalidations to land inside one read, and no
   parity script can reach it. The server-permission gate answers 500 in both.
 - **Shared pointer.** Go hands every request the same cached `*models.User`
   pointer, so a handler that mutates the context user also changes the cached
@@ -155,7 +161,8 @@ Every script in `contract/parity` was compared Go against Rust. The first batch
 moderation, admin*, lifecycle, devices, ws, hub-rest, messages* and dms) ran on
 a build of 5c6f6b63 made before `cargo fmt` and the two warning fixes. The
 second batch, and `mfa-login`, `reverse` (both directions), `lock-handover`
-and `verification-provider`, ran on 5c6f6b63. All are identical except
-`path-ids`. Its four differing lines are the rate-limit countdown ("please wait
+and `verification-provider`, ran on 5c6f6b63. The contract suites
+(`contract/with-rust-server.mjs`: surface 638/638, auth 43/43) also match the
+Go-recorded snapshots on 5c6f6b63. All are identical except `path-ids`. Its four differing lines are the rate-limit countdown ("please wait
 31 second(s)" in Go against 30 in Rust for group actions and replies). The base
 commit 62296d8f shows the same lines, so this predates the branch.
