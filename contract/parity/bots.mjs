@@ -86,6 +86,7 @@ try {
   out.listBob = sum(await call("GET", "/api/bots", undefined, as("bob")));
 
   // Revoke.
+  out.revokeAsBot = sum(await call("POST", `/api/bots/${gameId}/revoke`, "", bearer(acc.json?.data?.token)));
   out.revokeNotOwner = sum(await call("POST", `/api/bots/${botId}/revoke`, "", as("alice")));
   out.revokeMissing = sum(await call("POST", `/api/bots/nobot/revoke`, "", as("bob")));
   out.revoke = sum(await call("POST", `/api/bots/${botId}/revoke`, "", as("bob")));
