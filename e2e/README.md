@@ -14,6 +14,14 @@ root. It prints the control URL file path and container name. Export the DSN
 from that file in the shell that will run Playwright. For GitHub Actions the
 script writes the environment variables to `GITHUB_ENV`.
 
+`HICHAT_E2E_SERVER=rust` runs the same suite against the Rust server: the
+launcher copies the release build of `crates/server` (`cargo build --release`
+there first, or point `HICHAT_E2E_RUST_BIN` at a binary) instead of running
+`go build`; the fixture and queue probe are still built with Go. The default
+`go` leaves CI unchanged. When 9090 or 3030 are taken, `HICHAT_E2E_API_PORT`
+and `HICHAT_E2E_CLIENT_PORT` move the API and the client; specs that pin the
+`http://localhost:3030` origin (data export archive, recovery mail) then fail.
+
 For a voice test, start a disposable LiveKit development server and set
 `HICHAT_E2E_LIVEKIT_PORT` to its published loopback signaling port before
 starting Playwright. The API then issues tokens for `ws://127.0.0.1:<port>`
