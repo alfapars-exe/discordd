@@ -1,0 +1,131 @@
+//! voice_state_fanout.go: voice_state_update and screen_share_viewer_update
+//! events go, in order, to the server's online members who can view the
+//! channel. One queue of 256; a full queue drops the event.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use tokio::sync::mpsc;
+
+pub struct Item {
+    server: String,
+    channel: String,
+    op: &'static str,
+    data: String,
+    revision: u64,
+}
+
+static QUEUE: OnceLock<mpsc::Sender<Item>> = OnceLock::new();
+
+const QUEUE_LIMIT: usize = 256;
+const MAX_ONLINE: usize = 4096;
+const BATCH: usize = 16;
+
+/// voiceStateFanout.submit, with the epoch and revision already chosen.
+pub fn submit(server: &str, channel: &str, op: &'static str, data: String, revision: u64) {
+    if server.is_empty() || channel.is_empty() {
+        return;
+    }
+    let Some(tx) = QUEUE.get() else { return };
+    if tx
+        .try_send(Item {
+            server: server.to_string(),
+            channel: channel.to_string(),
+            op,
+            data,
+            revision,
+        })
+        .is_err()
+    {
+        eprintln!(
+            "WARN service.voice voice state fanout queue full; event dropped server_id={server} channel_id={channel} op={op}"
+        );
+    }
+}
+
+/// Starts the delivery worker.
+pub fn start(pool: sqlx::PgPool) {
+    let (tx, mut rx) = mpsc::channel::<Item>(QUEUE_LIMIT);
+    if QUEUE.set(tx).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        while let Some(first) = rx.recv().await {
+            let mut batch = vec![first];
+            while batch.len() < BATCH {
+                match rx.try_recv() {
+                    Ok(item) => batch.push(item),
+                    Err(_) => break,
+                }
+            }
+            // Runs of one server, then runs of one channel, as Go groups them.
+            let mut i = 0;
+            while i < batch.len() {
+                let mut end = i + 1;
+                while end < batch.len() && batch[end].server == batch[i].server {
+                    end += 1;
+                }
+                deliver_server(&pool, &batch[i..end]).await;
+                i = end;
+            }
+        }
+    });
+}
+
+async fn deliver_server(pool: &sqlx::PgPool, run: &[Item]) {
+    let server = &run[0].server;
+    let mut channels: Vec<String> = Vec::new();
+    for item in run {
+        if !channels.contains(&item.channel) {
+            channels.push(item.channel.clone());
+        }
+    }
+    let mut visible: Option<HashMap<String, Vec<String>>> = None;
+    let mut i = 0;
+    while i < run.len() {
+        let mut end = i + 1;
+        while end < run.len() && run[end].channel == run[i].channel {
+            end += 1;
+        }
+        let online = crate::hub::publish::online_user_ids_for_server(server);
+        if online.len() > MAX_ONLINE || online.is_empty() {
+            i = end;
+            continue;
+        }
+        if visible.is_none() {
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                super::repo::visible_users_by_channel(pool, server, &channels, &online),
+            )
+            .await;
+            match read {
+                Ok(Ok(v)) => visible = Some(v),
+                _ => {
+                    eprintln!("WARN service.voice voice visibility query failed");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let users = visible
+            .as_ref()
+            .and_then(|v| v.get(&run[i].channel))
+            .cloned()
+            .unwrap_or_default();
+        if !users.is_empty() {
+            for item in &run[i..end] {
+                crate::hub::publish::to_users(
+                    &users,
+                    crate::hub::Frame {
+                        op: item.op,
+                        data: &item.data,
+                        server_id: &item.server,
+                        voice_epoch: crate::hub::voice_epoch(),
+                        voice_revision: item.revision,
+                        ..crate::hub::Frame::default()
+                    },
+                );
+            }
+        }
+        i = end;
+    }
+}

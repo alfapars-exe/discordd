@@ -1,6 +1,6 @@
 //! Entrance sounds: handlers/entrance.go, services/entrance_service.go,
 //! repository/sqlite_entrance.go and models/entrance.go. The play hook
-//! (OnVoiceJoined, fired by the voice join) is not ported with voice.
+//! (OnVoiceJoined, fired by the voice join) lives in voice/entrance.rs.
 
 use super::cosmetics::now_text;
 use super::soundboard::validate_sound_upload;
@@ -161,7 +161,7 @@ fn preset_json(v: i64, theme: &str, waveform: &str, pitch: i64, duration: i64) -
 }
 
 /// ValidateEntrancePreset: the canonical JSON, or None.
-fn validate_preset(raw: &[u8]) -> Option<String> {
+pub(crate) fn validate_preset(raw: &[u8]) -> Option<String> {
     if raw.is_empty() || raw.len() > 256 {
         return None;
     }

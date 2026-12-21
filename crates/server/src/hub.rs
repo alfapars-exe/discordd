@@ -45,8 +45,7 @@ struct Inner {
     connection_seq: AtomicU64,
     durable_channel_sends: AtomicBool,
     game_activity_epoch: String,
-    /// voiceService.voiceEpoch: one UUID per process. Voice is not ported, so
-    /// the state it names is always empty (revision 0).
+    /// voiceService.voiceEpoch: one UUID per process.
     voice_epoch: String,
     serial: Serial,
     debouncer: presence::Debouncer,
@@ -73,10 +72,6 @@ struct Slot {
     status: String,
 }
 
-#[allow(
-    dead_code,
-    reason = "display_name and avatar_url feed the voice broadcasts, not ported"
-)]
 #[derive(Clone, Default)]
 pub(crate) struct UserInfo {
     pub username: String,
@@ -436,6 +431,16 @@ pub(crate) fn cached_username(user: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The cached profile of a connected user (the voice ops read it).
+pub(crate) fn cached_user_info(user: &str) -> UserInfo {
+    lock().infos.get(user).cloned().unwrap_or_default()
+}
+
+/// voiceService.voiceEpoch.
+pub(crate) fn voice_epoch() -> &'static str {
+    &HUB.voice_epoch
+}
+
 /// Shutdown: closes admission and every connection.
 pub fn shutdown() {
     let clients: Vec<Arc<Client>> = {
@@ -470,6 +475,8 @@ pub struct Frame<'a> {
     pub data: &'a str,
     pub seq: i64,
     pub server_id: &'a str,
+    pub voice_epoch: &'a str,
+    pub voice_revision: u64,
 }
 
 impl Frame<'_> {
@@ -493,6 +500,12 @@ impl Frame<'_> {
         }
         if !self.server_id.is_empty() {
             o = o.str("server_id", self.server_id);
+        }
+        if !self.voice_epoch.is_empty() {
+            o = o.str("voice_epoch", self.voice_epoch);
+        }
+        if self.voice_revision != 0 {
+            o = o.raw("voice_revision", &self.voice_revision.to_string());
         }
         o.finish()
     }
@@ -668,9 +681,17 @@ pub mod publish {
         }
     }
 
-    /// DisconnectUser: close 4001 session_revoked on every connection.
+    /// DisconnectUser: close 4001 session_revoked on every connection. Go
+    /// pairs every hub.DisconnectUser with voiceService.DisconnectUser
+    /// (sessions revoked, platform ban, account deletion), so it runs here.
     pub fn disconnect_user(user: &str) {
         disconnect(user, None);
+        if let Some(v) = crate::voice::get()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let user = user.to_string();
+            tokio::spawn(async move { v.disconnect_user(&user).await });
+        }
     }
 
     /// DisconnectSession: only the connections of one auth session.
@@ -894,16 +915,34 @@ impl Hub {
         });
     }
 
-    /// VoiceChannelDeletionHandler.DeleteVoiceChannel: voice is not ported,
-    /// so there is no in-memory voice state to clear.
-    pub fn voice_channel_deleted(&self, _server: &str, _channel: &str) {}
+    /// VoiceChannelDeletionHandler.DeleteVoiceChannel.
+    pub fn voice_channel_deleted(&self, server: &str, channel: &str) {
+        if let Some(v) = crate::voice::get() {
+            v.delete_voice_channel(server, channel);
+        }
+    }
 
-    /// MemberVoiceDisconnecter.DisconnectSanctionedMember: no voice state.
-    pub fn member_sanctioned(&self, _server: &str, _user: &str) {}
+    /// MemberVoiceDisconnecter.DisconnectSanctionedMember.
+    pub fn member_sanctioned(&self, server: &str, user: &str) {
+        let Some(v) = crate::voice::get() else { return };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let (server, user) = (server.to_string(), user.to_string());
+        v.mark_sanctioned(&server, &user);
+        tokio::spawn(async move { v.disconnect_sanctioned(&server, &user).await });
+    }
 
-    /// cachingPermResolver.invalidateChannelCache and its voice recheck:
-    /// Rust resolves permissions fresh and has no voice state.
-    pub fn channel_permissions_changed(&self, _channel: &str) {}
+    /// cachingPermResolver.invalidateChannelCache: Rust resolves
+    /// permissions fresh, so only the voice recheck remains.
+    pub fn channel_permissions_changed(&self, channel: &str) {
+        let Some(v) = crate::voice::get() else { return };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let channel = channel.to_string();
+        tokio::spawn(async move { v.recheck_access("", &channel).await });
+    }
 
     /// RemoveClientServerID (GameActivityService.MembershipRemoved is not
     /// ported).
@@ -914,8 +953,12 @@ impl Hub {
         });
     }
 
-    /// serverService.membershipVoiceCleanup: no voice state.
-    pub fn membership_voice_cleanup(&self, _server: &str, _user: &str) {}
+    /// serverService.membershipVoiceCleanup: DisconnectServerMember.
+    pub fn membership_voice_cleanup(&self, server: &str, user: &str) {
+        if let Some(v) = crate::voice::get() {
+            v.disconnect_server_member(server, user);
+        }
+    }
 
     /// AddClientServerID (GameActivityService.MembershipAdded is not ported).
     pub fn membership_added(&self, server: &str, user: &str) {
@@ -1148,6 +1191,7 @@ mod tests {
                 data: r#"{"a":1}"#,
                 seq: 9,
                 server_id: "s<1>",
+                ..Frame::default()
             }
             .to_json(),
             r#"{"dm_sequence":"7","event_id":"12","channel_sequence":3,"op":"message_create","d":{"a":1},"seq":9,"server_id":"s\u003c1\u003e"}"#

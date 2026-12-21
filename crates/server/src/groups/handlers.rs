@@ -640,8 +640,8 @@ pub fn device_roster(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     })
 }
 
-/// POST /api/group-dms/{groupId}/call-token: every refusal Go makes before
-/// the LiveKit token; minting one waits for the voice port.
+/// POST /api/group-dms/{groupId}/call-token: the refusals, then the token
+/// the voice module mints.
 pub fn call_token(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
         let user = check!(user_of(&ctx));
@@ -650,10 +650,12 @@ pub fn call_token(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             .call_token(&ctx.path_value("groupId"), &user)
             .await
         {
-            Ok(()) => error_message(
-                StatusCode::NOT_IMPLEMENTED,
-                "not implemented in the Rust server yet: group call tokens",
-            ),
+            Ok(()) => {
+                match crate::voice::token::group_call_for(&ctx.path_value("groupId"), &user).await {
+                    Ok(json) => ok(StatusCode::OK, &json),
+                    Err(e) => fail(&ctx, &e),
+                }
+            }
             Err(e) => fail(&ctx, &e),
         }
     })

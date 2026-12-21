@@ -1,7 +1,6 @@
 //! Server soundboards: handlers/soundboard.go, services/soundboard_service.go
-//! and repository/sqlite_soundboard.go. The play route needs the voice
-//! state, which is not ported: nobody can be in a voice channel here, so it
-//! answers Go's refusal for a caller outside voice (`// VOICE:`).
+//! and repository/sqlite_soundboard.go. The play route reads the voice
+//! state (voice/state.rs).
 
 use super::{
     Media, MediaResult, form_value, internal, join_upload, parse_multipart, random_hex, sniff,
@@ -244,8 +243,9 @@ impl Media {
         }
         match self.sound(&id).await {
             Ok(created) => {
-                // HUB: soundboard_create {sound} to the server.
-                Ok(created.to_json())
+                let json = created.to_json();
+                to_server(server, "soundboard_create", &json);
+                Ok(json)
             }
             // The record exists but its read-back failed: Go answers with
             // what it inserted.
@@ -298,8 +298,9 @@ impl Media {
             .await
             .map_err(db("update sound"))?;
         let updated = self.sound(id).await.unwrap_or(sound);
-        // HUB: soundboard_update {sound} to the server.
-        Ok(updated.to_json())
+        let json = updated.to_json();
+        to_server(&updated.server_id, "soundboard_update", &json);
+        Ok(json)
     }
 
     async fn delete_sound(&self, server: &str, id: &str) -> MediaResult<()> {
@@ -319,9 +320,28 @@ impl Media {
             .execute(&self.pool)
             .await
             .map_err(db("delete sound"))?;
-        // HUB: soundboard_delete {"id", "server_id"} to the server.
+        to_server(
+            &sound.server_id,
+            "soundboard_delete",
+            &Obj::new()
+                .str("id", id)
+                .str("server_id", &sound.server_id)
+                .finish(),
+        );
         Ok(())
     }
+}
+
+/// Hub.BroadcastToServer.
+fn to_server(server: &str, op: &'static str, data: &str) {
+    crate::hub::publish::to_server(
+        server,
+        crate::hub::Frame {
+            op,
+            data,
+            ..crate::hub::Frame::default()
+        },
+    );
 }
 
 fn server_required() -> axum::response::Response {
@@ -428,26 +448,93 @@ pub fn delete(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
 }
 
 /// POST /api/servers/{serverId}/soundboard/sounds/{soundId}/play.
-pub fn play(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+pub fn play(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
-        if ctx.user.is_none() {
+        let Some(user) = ctx.user.as_ref() else {
             return goresp::error_message(StatusCode::UNAUTHORIZED, "unauthorized");
-        }
+        };
         if ctx.server_id.is_empty() {
             return server_required();
         }
-        if ctx.path_value("soundId").is_empty() {
+        let id = ctx.path_value("soundId");
+        if id.is_empty() {
             return goresp::error_message(StatusCode::BAD_REQUEST, "sound id required");
         }
-        // VOICE: soundboardService.Play reads the caller's voice state first
-        // (then broadcasts soundboard_play to the channel's participants);
-        // with voice unported there is none.
-        goresp::error(
-            &GoError::new(
+        match app
+            .media
+            .play_sound(&ctx.server_id, &id, &user.id, &user.username)
+            .await
+        {
+            Ok(()) => super::no_content(),
+            Err(e) => goresp::error(&e, &ctx.request_id),
+        }
+    })
+}
+
+impl Media {
+    /// soundboardService.Play: soundboard_play to everyone in the caller's
+    /// voice channel.
+    async fn play_sound(
+        &self,
+        server: &str,
+        id: &str,
+        user: &str,
+        username: &str,
+    ) -> MediaResult<()> {
+        let voice = crate::voice::get();
+        let Some(state) = voice.as_ref().and_then(|v| v.user_state(user)) else {
+            return Err(GoError::new(
                 Sentinel::BadRequest,
                 "you must be in a voice channel to play sounds",
-            ),
-            &ctx.request_id,
-        )
-    })
+            ));
+        };
+        if state.server_id != server || state.channel_id.is_empty() {
+            return Err(GoError::new(
+                Sentinel::Forbidden,
+                "soundboard must target the connected voice server",
+            ));
+        }
+        let sound = self.sound(id).await?;
+        if sound.server_id != server {
+            return Err(GoError::new(
+                Sentinel::BadRequest,
+                "sound does not belong to this server",
+            ));
+        }
+        let v = voice.expect("checked above");
+        let same = v.user_state(user).is_some_and(|l| {
+            l.server_id == server
+                && l.channel_id == state.channel_id
+                && l.joined_at == state.joined_at
+        });
+        if !same {
+            return Err(GoError::new(
+                Sentinel::Forbidden,
+                "voice session changed before soundboard playback",
+            ));
+        }
+        let users: Vec<String> = v
+            .channel_participants(&state.channel_id)
+            .into_iter()
+            .map(|p| p.user_id)
+            .collect();
+        let data = Obj::new()
+            .str("sound_id", &sound.id)
+            .str("sound_name", &sound.name)
+            .str("sound_url", &sound.file_url)
+            .str("user_id", user)
+            .str("username", username)
+            .str("server_id", server)
+            .str("channel_id", &state.channel_id)
+            .finish();
+        crate::hub::publish::to_users(
+            &users,
+            crate::hub::Frame {
+                op: "soundboard_play",
+                data: &data,
+                ..crate::hub::Frame::default()
+            },
+        );
+        Ok(())
+    }
 }

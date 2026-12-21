@@ -5,11 +5,10 @@
 //! clip_recording_service.go, game_join_service.go, voice_usage_delivery.go
 //! and their handlers and repositories).
 //!
-//! What needs the in-memory voice state (soundboard play, clip recording,
-//! game-join offers) runs Go's checks up to that point and then answers as
-//! Go does when that state is empty (`// VOICE:`); the broadcasts Go makes
-//! are marked `// HUB:` where they happen. The entrance play hook fires on
-//! a voice join and is not ported.
+//! Soundboard play and clip recording read the voice state (voice/); the
+//! entrance play hook is voice/entrance.rs. The game-join offers come from
+//! the WebSocket game activity channel, which is not ported, so those
+//! routes answer as Go does with no offer (`// HUB:` in game_join.rs).
 
 pub mod clips;
 pub mod cosmetics;

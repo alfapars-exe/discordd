@@ -29,13 +29,13 @@ pub enum SendError {
 }
 
 #[derive(Debug, Clone)]
-struct Target {
-    tls: bool,
-    host: String,
-    port: u16,
+pub(crate) struct Target {
+    pub(crate) tls: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     /// The Host header: the authority as written.
-    authority: String,
-    path: String,
+    pub(crate) authority: String,
+    pub(crate) path: String,
 }
 
 /// url.Parse(base).Parse("emails") for the http(s) forms the SDK can use.
@@ -336,7 +336,7 @@ fn tunnel(tcp: &mut TcpStream, target: &Target) -> Result<(), String> {
     Ok(())
 }
 
-fn exchange(
+pub(crate) fn exchange(
     target: &Target,
     proxy: Option<&(String, u16)>,
     request: &[u8],

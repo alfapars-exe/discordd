@@ -328,6 +328,30 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Admin.ListLiveKitInstances", crate::admin::livekit::list);
     map.insert("Admin.GetLiveKitInstance", crate::admin::livekit::get);
     map.insert("Admin.DeleteLiveKitInstance", crate::admin::livekit::delete);
+    map.insert("Admin.CreateLiveKitInstance", crate::admin::livekit::create);
+    map.insert("Admin.UpdateLiveKitInstance", crate::admin::livekit::update);
+    map.insert(
+        "Admin.GetLiveKitQuotaReport",
+        crate::admin::livekit::quota_report,
+    );
+    map.insert(
+        "Admin.UpdateLiveKitQuotaSettings",
+        crate::admin::livekit::quota_settings,
+    );
+    map.insert(
+        "Admin.GetLiveKitInstanceMetrics",
+        crate::admin::livekit::metrics,
+    );
+    map.insert("Voice.Token", crate::voice::handlers::token);
+    map.insert(
+        "Voice.ScreenShareToken",
+        crate::voice::handlers::screen_share_token,
+    );
+    map.insert("Voice.VoiceStates", crate::voice::handlers::voice_states);
+    map.insert(
+        "LiveKitWebhook.HandleWebhook",
+        crate::voice::webhook::handle,
+    );
     map.insert(
         "Admin.MigrateServerInstance",
         crate::admin::livekit::migrate_server,
