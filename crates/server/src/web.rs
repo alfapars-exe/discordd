@@ -68,6 +68,7 @@ pub struct App {
     pub devices: crate::devices::Devices,
     pub groups: crate::groups::Groups,
     pub media: crate::media::Media,
+    pub music: crate::music::Music,
     pub uploads: crate::uploads::Uploads,
 }
 
@@ -87,6 +88,7 @@ pub struct Domains {
     pub devices: crate::devices::Devices,
     pub groups: crate::groups::Groups,
     pub media: crate::media::Media,
+    pub music: crate::music::Music,
     pub uploads: crate::uploads::Uploads,
 }
 
@@ -119,6 +121,7 @@ impl App {
             devices: domains.devices,
             groups: domains.groups,
             media: domains.media,
+            music: domains.music,
             uploads: domains.uploads,
         }
     }

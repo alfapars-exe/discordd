@@ -1,0 +1,942 @@
+//! services/music_bot_metadata.go, music_bot_errors.go and
+//! music_url_guard.go: yt-dlp metadata extraction and search, the playback
+//! failure reason codes, and the SSRF guard in front of every yt-dlp call.
+
+use super::{MAX_QUEUE_LEN, MusicErr, Track};
+use crate::gojson::{self, Value};
+use crate::goresp::Sentinel;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+const MAX_METADATA_BYTES: usize = 4 << 20;
+/// ytDlpStderrTailBytes.
+const YTDLP_TAIL: usize = 8 << 10;
+
+/// musicBotErrorReason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    Forbidden,
+    BotCheck,
+    Unavailable,
+    AgeRestricted,
+    GeoBlocked,
+    RateLimited,
+    Network,
+    Stalled,
+    ToolMissing,
+    Unknown,
+}
+
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::Forbidden => "forbidden",
+            Reason::BotCheck => "bot_check",
+            Reason::Unavailable => "unavailable",
+            Reason::AgeRestricted => "age_restricted",
+            Reason::GeoBlocked => "geo_blocked",
+            Reason::RateLimited => "rate_limited",
+            Reason::Network => "network",
+            Reason::Stalled => "stalled",
+            Reason::ToolMissing => "tool_missing",
+            Reason::Unknown => "unknown",
+        }
+    }
+    fn from_code(code: &str) -> Option<Reason> {
+        Some(match code {
+            "forbidden" => Reason::Forbidden,
+            "bot_check" => Reason::BotCheck,
+            "unavailable" => Reason::Unavailable,
+            "age_restricted" => Reason::AgeRestricted,
+            "geo_blocked" => Reason::GeoBlocked,
+            "rate_limited" => Reason::RateLimited,
+            "network" => Reason::Network,
+            "stalled" => Reason::Stalled,
+            "tool_missing" => Reason::ToolMissing,
+            "unknown" => Reason::Unknown,
+            _ => return None,
+        })
+    }
+    /// MusicErrorCode for a classified failure.
+    pub fn code(self) -> String {
+        format!("MUSIC_{}", self.as_str().to_uppercase())
+    }
+}
+
+/// A failed track or metadata call (trackPlaybackError).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    pub reason: Reason,
+    pub deadline: bool,
+    pub message: String,
+}
+
+impl From<Failure> for MusicErr {
+    fn from(f: Failure) -> Self {
+        MusicErr::Playback {
+            reason: f.reason,
+            deadline: f.deadline,
+            message: f.message,
+        }
+    }
+}
+
+const TEXT_RULES: &[(Reason, &[&str])] = &[
+    (
+        Reason::BotCheck,
+        &[
+            "not a bot",
+            "confirm you\u{2019}re",
+            "confirm you're",
+            "confirm you are",
+        ],
+    ),
+    (
+        Reason::AgeRestricted,
+        &[
+            "confirm your age",
+            "age-restricted",
+            "age restricted",
+            "inappropriate for some users",
+        ],
+    ),
+    (
+        Reason::GeoBlocked,
+        &[
+            "available in your country",
+            "geo restrict",
+            "geo-restrict",
+            "from your location",
+        ],
+    ),
+    (
+        Reason::RateLimited,
+        &["http error 429", "too many requests"],
+    ),
+    (Reason::Forbidden, &["http error 403", "403: forbidden"]),
+    (
+        Reason::Unavailable,
+        &[
+            "video unavailable",
+            "private video",
+            "this video has been removed",
+            "requested format is not available",
+        ],
+    ),
+    (
+        Reason::Network,
+        &[
+            "unable to download webpage",
+            "timed out",
+            "connection reset",
+            "temporary failure in name resolution",
+            "name or service not known",
+            "network is unreachable",
+            "connection refused",
+        ],
+    ),
+];
+
+/// classifyPlaybackFailure over an error's text and flags plus yt-dlp's
+/// stderr tail.
+pub fn classify(
+    err_text: &str,
+    tool_missing: bool,
+    stalled: bool,
+    deadline: bool,
+    tail: &str,
+) -> Reason {
+    if tool_missing {
+        return Reason::ToolMissing;
+    }
+    if stalled {
+        return Reason::Stalled;
+    }
+    let last = last_error_line(tail);
+    if let Some(code) = last.strip_prefix("ERROR: HICHAT_MUSIC_ERROR:")
+        && let Some(r) = Reason::from_code(code)
+    {
+        return r;
+    }
+    for src in [last, tail, err_text] {
+        if src.is_empty() {
+            continue;
+        }
+        let text = src.to_lowercase();
+        for (reason, patterns) in TEXT_RULES {
+            if patterns.iter().any(|p| text.contains(p)) {
+                return *reason;
+            }
+        }
+    }
+    if deadline {
+        return Reason::Network;
+    }
+    Reason::Unknown
+}
+
+/// lastYtDlpErrorLine.
+pub fn last_error_line(tail: &str) -> &str {
+    tail.split('\n')
+        .rev()
+        .map(|l| l.trim_matches(char::is_whitespace))
+        .find(|l| l.starts_with("ERROR:"))
+        .unwrap_or("")
+}
+
+/// truncateRunes.
+fn truncate_runes(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// exec.LookPath: a name with a separator is checked as is; otherwise each
+/// PATH directory, with PATHEXT's extensions on Windows.
+pub fn look_path(name: &str) -> Option<PathBuf> {
+    let exts: Vec<String> = if cfg!(windows) {
+        let has_ext = std::path::Path::new(name).extension().is_some();
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".com;.exe;.bat;.cmd".into());
+        let mut v: Vec<String> = pathext
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(|e| e.to_lowercase())
+            .collect();
+        if has_ext {
+            v.insert(0, String::new());
+        }
+        v
+    } else {
+        vec![String::new()]
+    };
+    let is_exec = |p: &std::path::Path| {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    if name.contains('/') || (cfg!(windows) && name.contains('\\')) {
+        return exts
+            .iter()
+            .map(|e| PathBuf::from(format!("{name}{e}")))
+            .find(|p| is_exec(p));
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() || dir.is_relative() {
+            continue;
+        }
+        for e in &exts {
+            let p = dir.join(format!("{name}{e}"));
+            if is_exec(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// ytDlpPath: resolved once for the process.
+pub fn ytdlp_path() -> Option<PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| look_path("yt-dlp")).clone()
+}
+
+/// ffmpegPath: resolved once for the process.
+pub fn ffmpeg_path() -> Option<PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| look_path("ffmpeg")).clone()
+}
+
+/// extractTracksArgs.
+pub fn extract_args(url: &str) -> Vec<String> {
+    [
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-remote-components",
+        "--no-playlist",
+        "--flat-playlist",
+        "--lazy-playlist",
+        "--playlist-end",
+        &(MAX_QUEUE_LEN + 1).to_string(),
+        "--skip-download",
+        "--print",
+        "%(.{id,title,uploader,channel,duration,thumbnail})j",
+        "--ignore-errors",
+        "--socket-timeout",
+        "10",
+        "--extractor-retries",
+        "1",
+        "--use-extractors",
+        "Youtube.*",
+        "--",
+        url,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// searchMusicArgs.
+pub fn search_args(query: &str) -> Vec<String> {
+    [
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-remote-components",
+        "--flat-playlist",
+        "--playlist-end",
+        "5",
+        "--skip-download",
+        "--print",
+        "%(.{id,title,uploader,channel,duration,thumbnail})j",
+        "--socket-timeout",
+        "10",
+        "--extractor-retries",
+        "1",
+        "--use-extractors",
+        "Youtube.*",
+        "--",
+        &format!("ytsearch5:{query}"),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// playTrackYtdlpArgs (for a MusicMedia implementation).
+// The yt-dlp half of playTrack's pipeline, for a MusicMedia.
+#[allow(dead_code)]
+pub fn play_args(url: &str, seek_seconds: u64) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--no-remote-components",
+        "--no-playlist",
+        "--no-progress",
+        "-f",
+        "bestaudio/best",
+        "--use-extractors",
+        "Youtube.*",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if seek_seconds > 0 {
+        args.push("--download-sections".into());
+        args.push(format!("*{seek_seconds}-inf"));
+    }
+    args.extend(["-o".into(), "-".into(), "--".into(), url.to_string()]);
+    args
+}
+
+/// What one bounded metadata subprocess produced.
+struct Run {
+    stdout: Vec<u8>,
+    overflow: bool,
+    stderr: String,
+    /// The partial-diagnostic flag of musicMetadataStderr.
+    saw_error: bool,
+    /// cmd.Run's error text ("exit status 1"), None for a clean exit.
+    run_err: Option<String>,
+    timed_out: bool,
+}
+
+/// musicMetadataPartialDiagnostic.
+fn partial_diagnostic(line: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(line).trim().to_lowercase();
+    if text.starts_with("error:") {
+        return true;
+    }
+    text.starts_with("warning: [youtube:tab] youtube said:")
+        && text.contains("unavailable video")
+        && text.contains("hidden")
+}
+
+/// cmd.Run with a deadline, the 4 MiB stdout buffer and the stderr tail.
+fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
+    let child = Command::new(&bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            return Run {
+                stdout: Vec::new(),
+                overflow: false,
+                stderr: String::new(),
+                saw_error: false,
+                run_err: Some(format!("exec: {e}")),
+                timed_out: false,
+            };
+        }
+    };
+    let mut out = child.stdout.take().expect("stdout");
+    let mut err = child.stderr.take().expect("stderr");
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 16 << 10];
+        let mut overflow = false;
+        loop {
+            match out.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if overflow || n > MAX_METADATA_BYTES - buf.len() {
+                        overflow = true;
+                        continue;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+        (buf, overflow)
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut tail: Vec<u8> = Vec::new();
+        let mut line: Vec<u8> = Vec::new();
+        let mut saw = false;
+        let mut chunk = [0u8; 8 << 10];
+        loop {
+            match err.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    tail.extend_from_slice(&chunk[..n]);
+                    if tail.len() > YTDLP_TAIL {
+                        tail.drain(..tail.len() - YTDLP_TAIL);
+                    }
+                    for &b in &chunk[..n] {
+                        if b == b'\n' {
+                            saw |= partial_diagnostic(&line);
+                            line.clear();
+                        } else if line.len() < 512 {
+                            line.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        saw |= partial_diagnostic(&line);
+        (String::from_utf8_lossy(&tail).into_owned(), saw)
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break None,
+        }
+    };
+    let (stdout, overflow) = out_thread.join().unwrap_or_default();
+    let (stderr, saw_error) = err_thread.join().unwrap_or_default();
+    let run_err = match status {
+        Some(s) if s.success() && !overflow => None,
+        Some(s) if !s.success() => Some(match s.code() {
+            Some(c) => format!("exit status {c}"),
+            None => "signal: killed".into(),
+        }),
+        Some(_) => Some("short write".into()),
+        None => Some("wait failed".into()),
+    };
+    Run {
+        stdout,
+        overflow,
+        stderr,
+        saw_error,
+        run_err,
+        timed_out,
+    }
+}
+
+/// musicMetadataInterruptedError for a deadline.
+fn interrupted(operation: &str) -> MusicErr {
+    MusicErr::Playback {
+        reason: Reason::Network,
+        deadline: true,
+        message: format!("music {operation} interrupted: context deadline exceeded"),
+    }
+}
+
+/// The parsed metadata lines (parseMusicMetadataDetailed).
+pub struct Parsed {
+    pub tracks: Vec<Track>,
+    pub saw_skipped: bool,
+}
+
+/// parseMusicMetadataDetailed: one JSON object per line, invalid or
+/// non-video lines skipped, at most maxQueueLen+1 tracks. A line over
+/// 256 KiB is bufio.ErrTooLong.
+pub fn parse_metadata(
+    out: &[u8],
+    requester_id: &str,
+    requester_name: &str,
+) -> Result<Parsed, MusicErr> {
+    let mut parsed = Parsed {
+        tracks: Vec::new(),
+        saw_skipped: false,
+    };
+    let mut rest = out;
+    while !rest.is_empty() {
+        let (mut line, next) = match rest.iter().position(|b| *b == b'\n') {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, &rest[rest.len()..]),
+        };
+        if line.len() > 256 << 10 {
+            return Err(MusicErr::Internal("bufio.Scanner: token too long".into()));
+        }
+        rest = next;
+        if let Some(stripped) = line.strip_suffix(b"\r") {
+            line = stripped;
+        }
+        let Some(entry) = gojson::parse_document(line).and_then(|v| entry_of(&v)) else {
+            parsed.saw_skipped = true;
+            continue;
+        };
+        let track = entry.to_track(requester_id, requester_name);
+        if track.video_id.is_empty() {
+            parsed.saw_skipped = true;
+            continue;
+        }
+        parsed.tracks.push(track);
+        if parsed.tracks.len() == MAX_QUEUE_LEN + 1 {
+            break;
+        }
+    }
+    Ok(parsed)
+}
+
+#[derive(Default)]
+struct Entry {
+    id: String,
+    title: String,
+    uploader: String,
+    channel: String,
+    duration: f64,
+}
+
+/// json.Unmarshal into ytdlpEntry: None on any type error.
+fn entry_of(v: &Value) -> Option<Entry> {
+    const NAMES: &[&str] = &[
+        "id",
+        "title",
+        "uploader",
+        "channel",
+        "duration",
+        "thumbnail",
+        "webpage_url",
+        "original_url",
+        "url",
+    ];
+    let mut e = Entry::default();
+    let members = match v {
+        Value::Null => return Some(e),
+        Value::Object(m) => m,
+        _ => return None,
+    };
+    let mut ok = true;
+    for (key, val) in members {
+        let Some(i) = gojson::field_index(NAMES, key) else {
+            continue;
+        };
+        if i == 4 {
+            match val {
+                Value::Null => {}
+                Value::Num(n) => match n.parse::<f64>() {
+                    Ok(f) if f.is_finite() => e.duration = f,
+                    _ => ok = false,
+                },
+                _ => ok = false,
+            }
+            continue;
+        }
+        match val {
+            Value::Null => {}
+            Value::Str(s) => match i {
+                0 => e.id = s.clone(),
+                1 => e.title = s.clone(),
+                2 => e.uploader = s.clone(),
+                3 => e.channel = s.clone(),
+                _ => {}
+            },
+            _ => ok = false,
+        }
+    }
+    ok.then_some(e)
+}
+
+impl Entry {
+    /// ytdlpEntry.toTrack.
+    fn to_track(&self, requester_id: &str, requester_name: &str) -> Track {
+        let valid_id = self.id.len() == 11
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !valid_id {
+            return Track::default();
+        }
+        let artist = if self.uploader.is_empty() {
+            &self.channel
+        } else {
+            &self.uploader
+        };
+        let title = self.title.trim_matches(char::is_whitespace);
+        let title = if title.is_empty() { &self.id } else { title };
+        let duration = if self.duration > 0.0 && self.duration < i64::MAX as f64 {
+            self.duration as i64
+        } else {
+            0
+        };
+        Track {
+            video_id: self.id.clone(),
+            title: truncate_runes(title, 300),
+            artist: truncate_runes(artist, 200),
+            thumbnail: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.id),
+            duration_seconds: duration,
+            url: format!("https://www.youtube.com/watch?v={}", self.id),
+            requested_by_user_id: requester_id.into(),
+            requested_by_name: requester_name.into(),
+            ..Track::default()
+        }
+    }
+}
+
+/// extractTracksDetailed: the URL guard, then yt-dlp's metadata.
+pub async fn extract(
+    url: &str,
+    requester_id: &str,
+    requester_name: &str,
+) -> Result<Parsed, MusicErr> {
+    let timeout = Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    validate_url_network(url, timeout).await?;
+    let Some(bin) = ytdlp_path() else {
+        return Err(MusicErr::Playback {
+            reason: Reason::ToolMissing,
+            deadline: false,
+            message:
+                "audio tool unavailable: yt-dlp not available: executable file not found in %PATH%"
+                    .into(),
+        });
+    };
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let args = extract_args(url);
+    let run = tokio::task::spawn_blocking(move || run_bounded(bin, args, remaining))
+        .await
+        .map_err(|e| MusicErr::Internal(e.to_string()))?;
+    if run.timed_out {
+        return Err(interrupted("extraction"));
+    }
+    if run.overflow {
+        return Err(MusicErr::Internal(
+            "music metadata exceeds size limit".into(),
+        ));
+    }
+    let parsed = parse_metadata(&run.stdout, requester_id, requester_name)?;
+    let saw = parsed.saw_skipped || run.saw_error || run.run_err.is_some();
+    if parsed.tracks.is_empty() {
+        eprintln!(
+            "WARN service.musicbot yt-dlp metadata diagnostic operation=extraction reason={}",
+            classify(
+                run.run_err.as_deref().unwrap_or(""),
+                false,
+                false,
+                false,
+                &run.stderr
+            )
+            .as_str()
+        );
+        if let Some(e) = &run.run_err {
+            return Err(MusicErr::Playback {
+                reason: classify(e, false, false, false, &run.stderr),
+                deadline: false,
+                message: format!("yt-dlp metadata failed: {e}"),
+            });
+        }
+        return Err(MusicErr::Playback {
+            reason: Reason::Unavailable,
+            deadline: false,
+            message: "no playable YouTube videos found".into(),
+        });
+    }
+    Ok(Parsed {
+        tracks: parsed.tracks,
+        saw_skipped: saw,
+    })
+}
+
+/// SearchMusicTracks: at most five YouTube results for a name search.
+pub async fn search(query: &str) -> Result<Vec<Track>, MusicErr> {
+    let query = query.trim_matches(char::is_whitespace);
+    if query.is_empty() || query.chars().count() > 100 || query.contains(['\0', '\r', '\n']) {
+        return Err(MusicErr::new(
+            Sentinel::BadRequest,
+            "search query must be 1-100 characters",
+        ));
+    }
+    let Some(bin) = ytdlp_path() else {
+        return Err(MusicErr::Playback {
+            reason: Reason::ToolMissing,
+            deadline: false,
+            message: "audio tool unavailable: yt-dlp not available".into(),
+        });
+    };
+    let args = search_args(query);
+    let run = tokio::task::spawn_blocking(move || run_bounded(bin, args, Duration::from_secs(20)))
+        .await
+        .map_err(|e| MusicErr::Internal(e.to_string()))?;
+    if run.timed_out {
+        return Err(interrupted("search"));
+    }
+    if run.overflow {
+        return Err(MusicErr::Internal(
+            "music metadata exceeds size limit".into(),
+        ));
+    }
+    let mut tracks = parse_metadata(&run.stdout, "", "")?.tracks;
+    tracks.truncate(5);
+    if tracks.is_empty() {
+        let reason = classify(
+            run.run_err.as_deref().unwrap_or(""),
+            false,
+            false,
+            false,
+            &run.stderr,
+        );
+        eprintln!(
+            "WARN service.musicbot yt-dlp metadata diagnostic operation=search reason={}",
+            reason.as_str()
+        );
+        return Err(MusicErr::Playback {
+            reason,
+            deadline: false,
+            message: "no YouTube search results".into(),
+        });
+    }
+    Ok(tracks)
+}
+
+const ALLOWED_HOSTS: &[&str] = &[
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "www.youtu.be",
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+];
+
+fn bad(detail: &str) -> MusicErr {
+    MusicErr::new(Sentinel::BadRequest, detail)
+}
+
+/// validateMusicURLSyntax: the host is returned for the DNS check.
+pub fn validate_url_syntax(raw: &str) -> Result<String, MusicErr> {
+    let u = crate::msgextras::gourl::parse(raw.as_bytes()).ok_or_else(|| bad("invalid URL"))?;
+    let scheme = String::from_utf8_lossy(&u.scheme).to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(bad("unsupported URL scheme"));
+    }
+    if u.user.is_some() {
+        return Err(bad("URL must not contain credentials"));
+    }
+    let host = String::from_utf8_lossy(&u.hostname()).to_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host).to_string();
+    let port = String::from_utf8_lossy(&u.port()).into_owned();
+    if !port.is_empty() {
+        let want = if scheme == "https" { "443" } else { "80" };
+        if port != want {
+            return Err(bad("non-standard port not allowed"));
+        }
+    }
+    if !ALLOWED_HOSTS.contains(&host.as_str()) {
+        return Err(bad("host not allowed"));
+    }
+    let path = String::from_utf8_lossy(&u.path).into_owned();
+    let cleaned = crate::mux::path_clean(&path);
+    if cleaned != path && format!("{cleaned}/") != path {
+        return Err(bad("non-canonical URL path"));
+    }
+    validate_url_path(&host, &path)?;
+    Ok(host)
+}
+
+/// validateMusicURLPath.
+fn validate_url_path(host: &str, path: &str) -> Result<(), MusicErr> {
+    let unsupported = || {
+        bad(&format!(
+            "path {} is not a supported YouTube URL",
+            crate::social::go_quote(path)
+        ))
+    };
+    match host {
+        "youtu.be" | "www.youtu.be" => {
+            let trimmed = path.trim_matches('/');
+            if trimmed.is_empty() || trimmed.contains('/') {
+                return Err(unsupported());
+            }
+            Ok(())
+        }
+        _ => {
+            const PREFIXES: &[&str] = &[
+                "/watch",
+                "/playlist",
+                "/shorts/",
+                "/embed/",
+                "/live/",
+                "/v/",
+            ];
+            if PREFIXES.iter().any(|p| path.starts_with(p)) {
+                Ok(())
+            } else {
+                Err(unsupported())
+            }
+        }
+    }
+}
+
+/// validateMusicURLNetwork: the syntax check, then every resolved address
+/// must be public.
+pub async fn validate_url_network(raw: &str, timeout: Duration) -> Result<(), MusicErr> {
+    let host = validate_url_syntax(raw)?;
+    let lookup = tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return Ok(vec![ip]);
+        }
+        (host.as_str(), 0)
+            .to_socket_addrs()
+            .map(|a| a.map(|s| s.ip()).collect::<Vec<_>>())
+    });
+    let ips = match tokio::time::timeout(timeout, lookup).await {
+        Ok(Ok(Ok(ips))) => ips,
+        _ => return Err(bad("DNS lookup failed")),
+    };
+    if ips.is_empty() {
+        return Err(bad("DNS lookup returned no addresses"));
+    }
+    if ips.into_iter().any(crate::msgextras::fetch::is_private_ip) {
+        return Err(bad("host resolves to a disallowed address"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_like_go() {
+        assert_eq!(classify("", true, false, false, ""), Reason::ToolMissing);
+        assert_eq!(
+            classify(
+                "exit status 1",
+                false,
+                false,
+                false,
+                "WARNING: x\nERROR: [youtube] abc: Video unavailable\n"
+            ),
+            Reason::Unavailable
+        );
+        assert_eq!(
+            classify(
+                "exit status 1",
+                false,
+                false,
+                false,
+                "ERROR: HICHAT_MUSIC_ERROR:geo_blocked"
+            ),
+            Reason::GeoBlocked
+        );
+        assert_eq!(
+            classify(
+                "",
+                false,
+                false,
+                false,
+                "ERROR: Sign in to confirm your age"
+            ),
+            Reason::AgeRestricted
+        );
+        assert_eq!(classify("x", false, false, true, ""), Reason::Network);
+        assert_eq!(classify("x", false, false, false, ""), Reason::Unknown);
+    }
+
+    #[test]
+    fn url_guard_like_go() {
+        assert!(validate_url_syntax("https://www.youtube.com/watch?v=dQw4w9WgXcQ").is_ok());
+        assert!(validate_url_syntax("https://youtu.be/dQw4w9WgXcQ").is_ok());
+        let msg = |r: Result<String, MusicErr>| match r {
+            Err(MusicErr::Go(e)) => e.message(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(
+            msg(validate_url_syntax("ftp://youtube.com/watch")),
+            "bad request: unsupported URL scheme"
+        );
+        assert_eq!(
+            msg(validate_url_syntax("https://a@youtube.com/watch")),
+            "bad request: URL must not contain credentials"
+        );
+        assert_eq!(
+            msg(validate_url_syntax("https://youtube.com:8443/watch")),
+            "bad request: non-standard port not allowed"
+        );
+        assert_eq!(
+            msg(validate_url_syntax("https://evil.example/watch")),
+            "bad request: host not allowed"
+        );
+        assert_eq!(
+            msg(validate_url_syntax("https://youtube.com/watch/../redirect")),
+            "bad request: non-canonical URL path"
+        );
+        assert_eq!(
+            msg(validate_url_syntax("https://youtube.com/redirect")),
+            "bad request: path \"/redirect\" is not a supported YouTube URL"
+        );
+        assert_eq!(
+            msg(validate_url_syntax("https://youtu.be/a/b")),
+            "bad request: path \"/a/b\" is not a supported YouTube URL"
+        );
+        assert!(validate_url_syntax("https://youtube.com:443/watch/").is_ok());
+    }
+
+    #[test]
+    fn parses_metadata_like_go() {
+        let out = b"{\"id\":\"dQw4w9WgXcQ\",\"title\":\"  Song \",\"channel\":\"C\",\"duration\":212.9}\r\nnot json\n{\"id\":\"short\"}\n{\"id\":\"aaaaaaaaaaa\",\"duration\":\"x\"}\n";
+        let p = parse_metadata(out, "u", "U").unwrap();
+        assert_eq!(p.tracks.len(), 1);
+        assert!(p.saw_skipped);
+        let t = &p.tracks[0];
+        assert_eq!(t.title, "Song");
+        assert_eq!(t.artist, "C");
+        assert_eq!(t.duration_seconds, 212);
+        assert_eq!(t.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(
+            play_args("u", 5)[9..11],
+            ["--download-sections".to_string(), "*5-inf".to_string()]
+        );
+    }
+}
