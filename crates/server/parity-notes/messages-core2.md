@@ -63,7 +63,7 @@ All of it is in `src/messages/`, in new files. `delivery.rs`, `service.rs`, `rep
 ## Known differences
 
 - **Queue waker (wave 2).** The notification worker now subscribes to the queue waker's `channel_message_notification_jobs` wake, as Go's `queueWake` does; a wake resets the idle poll.
-- **No permission cache.** Go caches channel permissions for 5 s; Rust resolves them on every request (as elsewhere in the crate).
+- **Permission cache.** No longer a difference: reactions, pins, read state and threads read channel permissions through the same 30 s cache as Go (`permcache::channel`, `perf.md`).
 - **No FailBatch scenario.** The parity script does not force a FailBatch. The backoff SQL is Go's verbatim.
 
 ## Hub calls
@@ -74,7 +74,7 @@ audiences; `messages-core2.mjs` compares each socket's frames.
 
 ## Still 501
 
-Nothing in this scope. The DM and group-DM reaction, pin and read routes belong to the DM agent.
+Nothing in this scope. The DM and group-DM reaction, pin and read routes are ported in `dms.md` and `groups-devices.md`.
 
 ## Shared files touched
 

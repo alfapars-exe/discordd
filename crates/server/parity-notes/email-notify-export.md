@@ -12,9 +12,10 @@ Handlers:
 - `DataExport.Create`, `DataExport.Get`, `DataExport.Download`, `DataExport.DownloadAttachments`
   (the JSON document: 23 sections typed as database/sql + pgx scan into `any`, the account block,
   own music queue items, MarshalIndent output; replacement of the previous export, the 24 h expiry,
-  the attachment payload row). DownloadAttachments serves an archive file a Go instance built.
+  the attachment payload row). On this branch DownloadAttachments could only serve an archive a
+  Go instance had built; the Rust archive worker came later (`w2-misc.md`).
 - The expired-row part of `DataExport.PurgeExpired`, at startup (after the notification purge) and
-  in the hourly maintenance sweep.
+  in the hourly maintenance sweep. The archive part came with the worker (`w2-misc.md`).
 - `EmailVerification.Request` now gets past its refusals: it reserves the hashed proof (20 minutes)
   and sends the link (was 501 with a provider configured). A failed send answers
   503 `EMAIL_DELIVERY_FAILED`.
@@ -53,39 +54,34 @@ Both run with Postgres up (port 61536), Go on 9190, Rust on 9191.
   request (ok, cooldown, provider failure), the delivery worker on five queued jobs (delivered,
   ineligible, failing provider, unverified, expired), the unsubscribe page, form, error bodies,
   HEAD, size limit, reuse and the rate limit. Captured provider requests are compared with tokens
-  masked. **Result: identical except `Accept-Encoding`** (below).
+  masked. **Result on this branch: identical except `Accept-Encoding`.** That difference was
+  closed later (`w2-misc.md`: the client sends `Accept-Encoding: gzip` and decodes gzip answers).
 - `contract/parity/export.mjs`: the document over seeded rows (text, integers, times, NULLs, HTML
   characters, music queues), job JSON, download headers, other users, bots, replacement, expiry,
-  the startup purge. **Result: identical except the `withAttachments` key** (below).
+  the startup purge. **Result on this branch: identical except the `withAttachments` key.** That
+  difference was closed later by the archive worker (`w2-misc.md`).
 
 ## Known differences
 
-- Provider requests: Go's net/http adds `Accept-Encoding: gzip` and unzips the answer itself. The
-  Rust client sends no `Accept-Encoding` (it has no gzip decoder, and no new crate was added), so
-  the provider answers uncompressed. Everything else in the request is byte-identical.
 - The Rust client sends HTTP/1.1 with `Connection: close` and does not follow redirects. The
   Resend API does not redirect `POST /emails`.
 - Proxies: like Go, the client honours `HTTPS_PROXY`/`HTTP_PROXY` (read once; never for localhost
   or loopback hosts) and `NO_PROXY` (`*`, hosts and domains; ports and CIDR entries are not
   interpreted). Only `http://` proxies without credentials are supported; any other proxy setting
   fails the send instead of bypassing the proxy.
-- Data export with attachments: Create stores `attachment_status` "pending" exactly as Go does, but
-  the archive worker that Go then runs (sqlite_data_export_archive.go: storage checks, byte budget
-  reservations, leases, zip building, `StartPendingArchives` at startup and in the sweep) is not
-  ported. On Rust the job stays "pending" with `attachments_ready` false. In the harness Go moves
-  it to "failed" / `archive_unavailable`, because the upload files do not exist. Users without
-  attachments are unaffected. PurgeExpired's lease recovery and stale archive file removal also
-  belong to that worker and are not ported.
 
-## HUB TODOs (Go broadcasts that the Rust code only marks)
+Closed since this note was written:
 
-- `src/notifications/mod.rs:140`: `notification_read` `{ids:[id], all:false, unread_count, badge_unread_count}` to the user
-- `src/notifications/mod.rs:160`: `notification_read` `{ids:[], all:true, unread_count:0, badge_unread_count:0}` to the user
-- `src/notifications/server_events.rs:258`: `notification_create` (the server event notification) to the recipient
-- `src/email/anniversary.rs:263`: `notification_create` (the friend anniversary notification with its actor) to the recipient
+- `Accept-Encoding`: the client now sends `Accept-Encoding: gzip` and unzips the answer, as Go's
+  net/http does (`email/resend.rs`, `w2-misc.md`).
+- Data export with attachments: the archive worker, the lease recovery and the stale archive file
+  removal of PurgeExpired are ported (`export/archive.rs`, `w2-misc.md`).
 
-## Still 501, and why
+## Hub calls
 
-- No handler. The attachment archive worker is not ported (see Known differences).
-- `EmailCampaign.CreateDraft`, `Preview`, `Publish`: not ported. They sit behind `Gate::AuthAdmin`,
-  which still answers 501 in web.rs, so a port could not be reached or compared yet.
+Done (`hub-rest.md`): `notification_read` after MarkRead and MarkAllRead, and `notification_create`
+from the server event worker and the friend anniversary worker, each after its delivery commits.
+
+## Still 501
+
+Nothing. `EmailCampaign.CreateDraft`, `Preview` and `Publish` were ported later (`w2-misc.md`).

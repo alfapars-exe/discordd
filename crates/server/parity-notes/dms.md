@@ -19,8 +19,7 @@ dm_send_files.go (JSON path), dm_settings.go and dm_device_roster.go:
 - `DMSettings.GetSettings`, `HideDM`, `UnhideDM`, `PinConversation`,
   `UnpinConversation`, `MuteDM`, `UnmuteDM`
 - `DMDeviceRoster.Get` (Cache-Control: no-store on every answer). The device
-  list is read directly from `user_devices` inside the module (the `Device.*`
-  domain is another agent's).
+  list comes from the shared `devices::read_roster` (multipart-sends.md).
 
 Service rules mirrored: the privacy gates (blocks, friends, friends_only,
 message_request transition, shared-server DM preferences via
@@ -58,11 +57,11 @@ multipart-sends.md).
 
 ## Known differences
 
-- `UPLOAD_MAX_SIZE` that does not parse: Go refuses to start, Rust keeps the
-  25 MiB default (SendCapabilities `max_upload_file_bytes`). It is shared
-  config (config.go), left to the uploads port.
-- Group DMs and `Device.*` are other domains; attachment staging is in
-  `uploads.rs` (multipart-sends.md).
+- None left in this domain. `UPLOAD_MAX_SIZE` that does not parse is now
+  fatal at startup on both servers (`media/limits.rs`, voice-gaps.md);
+  SendCapabilities `max_upload_file_bytes` reads the same value.
+- Group DMs and `Device.*` are other domains (groups-devices.md);
+  attachment staging is in `dms/uploads.rs` (multipart-sends.md).
 
 ## Hub delivery
 

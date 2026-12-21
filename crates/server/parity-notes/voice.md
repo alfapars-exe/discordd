@@ -27,7 +27,7 @@ hooks it needs (`voice::set_music_stop_hook`, `Voice::music_room_key`).
 | `metricsCollector` | `voice/collector.rs` |
 | `ShutdownVoiceSessions` on a graceful stop | `Voice::shutdown` (called from `main.rs`) |
 | the hub's voice callbacks (`voice_states_sync`, channel deletion, member sanction, override changes, membership cleanup, forced disconnect, presence's full disconnect) | `hub.rs`, `hub/conn.rs`, `hub/presence.rs`, `hub/inbound.rs` |
-| media places waiting for voice: clip recording sessions and consent, soundboard play (`soundboard_play`), game-join stays empty (below) | `media/clips.rs`, `media/soundboard.rs` |
+| media places waiting for voice: clip recording sessions and consent, soundboard play (`soundboard_play`). Game join was left empty here and is done in `game.md` | `media/clips.rs`, `media/soundboard.rs` |
 | media HUB TODOs: `media_label_changed`, `user_cosmetics_update`, `soundboard_sound_create/update/delete` | `media/media_label.rs`, `media/cosmetics.rs`, `media/soundboard.rs` |
 
 ## Background jobs
@@ -82,7 +82,9 @@ What `voice.mjs` leaves out, and why:
 - `message_create` frames of the seeded message: the channel delivery worker
   delivers it at its own pace, not part of voice.
 - app_logs rows with a `component` key (Go's logx sink, below) and the
-  hub's `ws` category rows ("user fully disconnected"), a hub difference.
+  hub's `ws` category rows ("user fully disconnected"). The script still
+  filters both. The sink rows are written by Rust now (`logging.md`); the
+  "user fully disconnected" info row is not.
 - `runtime_telemetry` in the table counts: Go's runtime stats logger is not
   ported (outside this scope).
 
@@ -90,10 +92,11 @@ What `voice.mjs` leaves out, and why:
 
 - **Stream-start notifications** are ported (`voice/stream.rs`, wave 3);
   see `parity-notes/voice-gaps.md`.
-- **Go's logx sink rows**: Go copies every warn and error log record into
-  `app_logs` (for example "verification failed: invalid issuer token" or
-  "rejected webhook room-instance binding"). Rust writes only the explicit
-  AppLog rows. This is the general difference noted in PARITY.md.
+- **Go's logx sink rows**: closed. Go copies every warn and error log
+  record into `app_logs` (for example "verification failed: invalid issuer
+  token" or "rejected webhook room-instance binding"). On this branch Rust
+  wrote only the explicit AppLog rows; it copies them too since the
+  logging port (`logging.md`).
 - **Hetzner metrics are not read**: `HETZNER_API_TOKEN` is ignored, so CPU
   and bandwidth always come from the `/metrics` counter deltas and the live
   metrics route reports `hetzner_avail: false`.
@@ -108,13 +111,13 @@ What `voice.mjs` leaves out, and why:
 
 ## HUB TODOs
 
-| Where | Event | Audience |
-| --- | --- | --- |
-| `src/media/game_join.rs:227`, `:297`, `:329` | game-join targets, offers and tickets | read the in-memory offers of the WebSocket game activity channel, which is not ported; they answer as Go does when empty. |
+None. The game-join targets, offers and tickets in `src/media/game_join.rs`
+read the game activity service since `server/w3-game` (`game.md`).
 
 ## Left at 501
 
-Nothing in this scope. The `Music.*` routes belong to the music bot port.
+Nothing in this scope. The `Music.*` routes were ported after this branch
+(`music.md`).
 
 ## Shared files changed
 

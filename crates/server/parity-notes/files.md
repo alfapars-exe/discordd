@@ -20,7 +20,7 @@ Branch `server/w4-files`.
   - GET answers are unchanged: a 412 keeps `Content-Length: 0` and a 304 has none, as in Go.
 - **Other file paths.**
   - `DataExport.DownloadAttachments` already streamed, and Go uses `io.Copy` there (not ServeContent: no ranges), so it is unchanged.
-  - Go's third FileServer, the embedded SPA in `serveFrontend`, has no Rust counterpart.
+  - Go's third FileServer, the embedded SPA in `serveFrontend`, has no Rust counterpart. Go serves it for paths outside `/api/` and `/static/` when a frontend is embedded in the binary (`main.go`, `initFrontendFS`). The same Go handler answers crawlers on invite links (`serveInviteOG`). With `HICHAT_PPROF=1` Go also serves pprof under `/debug/`. Rust has none of the three.
   - No other Rust path serves a file body.
 - **`Cargo.toml`.** tokio gains the `fs` and `io-util` features. No new crates, and the lock file is unchanged.
 
@@ -43,7 +43,7 @@ It now takes every name passed to `map.insert(`. That covers 229 routes with pat
 | `contract/parity/uploads-cleanup.mjs` | identical |
 | `contract/parity/media-uploads.mjs` | identical |
 | `contract/parity/export.mjs` | identical |
-| `contract/parity/uploads-avatar.mjs` | only the known wallpaper stale-cache file listing (see uploads.md) |
+| `contract/parity/uploads-avatar.mjs` | on this branch, only the wallpaper stale-cache file listing (see uploads.md); the identity cache closed it later (perf.md) |
 | `contract/parity/path-ids.mjs` | only the known Windows 30-vs-31-second cooldown text (2 lines) |
 
 `ranges.mjs` covers four targets:

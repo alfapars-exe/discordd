@@ -60,9 +60,9 @@ These now follow `singleton.go` and `main.go`:
 
 ## Known differences (not fixed)
 
-- **HTTP throughput.** Rust serves about half Go's rate: about 580 against 1150 req/s, p50 56 ms against 25 ms, with 32 workers. The most likely cause is that Go caches the auth user and membership (`middleware/auth_user_cache.go`, `permission_cache.go`), while Rust reads PostgreSQL on every request.
-- **Fan-out latency.** Rust is about 1.5× Go at p50 (38 ms against 26 ms) and about 2× at p95. Everything is delivered.
-- Rust uses less memory and CPU: peak RSS about 46 MB against 67 MB, and about 102 s against 138 s of CPU.
+- **HTTP throughput.** On this branch Rust served about half Go's rate: about 580 against 1150 req/s, p50 56 ms against 25 ms, with 32 workers. Go's auth-user and permission caches were then ported (`perf.md`). After that Rust serves 835–956 req/s at p50 about 36 ms; steady Go serves 1185–1229 req/s at p50 24 ms. The gap is smaller and still open. The load document ("After w5-perf") points at time waiting for a pool slot.
+- **Fan-out latency.** On this branch Rust was about 1.5× Go at p50 (38 ms against 26 ms) and about 2× at p95. After w5-perf the undisturbed runs match Go (p50 25–33 ms, p95 40–80 ms). Three runs on a shared PostgreSQL (one Go, two Rust) had multi-second plateaus that did not reproduce; the cause is not settled. Everything is delivered.
+- Rust uses less memory and CPU: peak RSS about 46 MB against 67 MB, and about 102 s against 138 s of CPU (this branch's runs).
 - **Lost ownership.** Rust exits after 0.9–1.3 s; Go exits after 0.5–0.6 s. Both are within the budget.
 - **Mid-query deadline.** When the deadline expires during the query, Go says `backend ownership check failed: context deadline exceeded`. Rust always says `context deadline exceeded`.
 - **Shared with Go; Go bug, left for parity.** `lookupBackendOwnerHolder` and `reclaimStaleBackendOwner` do not filter `pg_locks.database`, and both servers use `LIMIT 1` with no `ORDER BY`.

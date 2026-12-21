@@ -106,7 +106,8 @@ these two routes:
 
 `media/sniff.rs` ports `pkg.SniffContentType`/`DetectContentType`,
 `NormalizeMIME`, `RefineMIME` and `SanitizeFilename`. The uploads module
-probably has its own copies of these, and the lead can merge them.
+has its own copies (`uploads/multipart.rs`, `uploads/sniff.rs`); the two
+sets were not merged.
 
 ## Known differences
 
@@ -126,30 +127,28 @@ probably has its own copies of these, and the lead can merge them.
   - The quoted-printable decoder is a smaller version of
     `mime/quotedprintable`; only the common case in the parity script is
     proven.
-- **Game join returns Go's answers for empty WebSocket state**, not 501:
-  the offers come from the WebSocket game activity channel, which is not
-  ported, so targets are never joinable and mint and consume return 404.
-  Clip recording and soundboard play now read the voice state of the voice
-  port (`parity-notes/voice.md`).
+- **Game join** is no longer a difference. On this branch the routes
+  answered Go's results for an empty state. They now read the live game
+  activity service (`parity-notes/game.md`). Clip recording and soundboard
+  play read the voice state of the voice port (`parity-notes/voice.md`).
 - **Windows file names**: a soundboard file name holding `<` or `>` (after
   sanitizing) fails to save on Windows, with a 500 on both servers. On
   Linux both servers accept it.
-- Internal errors are logged with `eprintln!`. Go also stores 5xx log lines
-  in `app_logs`, which is a general Rust difference (PARITY.md).
+- Internal errors are logged with `eprintln!`. The 5xx records also reach
+  `app_logs` as in Go since the logging port (`parity-notes/logging.md`).
 
 ## HUB TODOs
 
 The media broadcasts (`media_label_changed`, `user_cosmetics_update`,
 `soundboard_sound_create/update/delete`, `soundboard_play`) are made since
-the voice port; `contract/parity/voice.mjs` compares them. What still reads
-an empty in-memory state: `src/media/game_join.rs` (offers, current offer
-and tickets).
+the voice port; `contract/parity/voice.mjs` compares them.
+`src/media/game_join.rs` reads the offers and tickets of the game activity
+port (`parity-notes/game.md`). No HUB TODO is left.
 
-## Not ported (left out, not 501: no route depends on them)
+## Left out of this branch, ported since
 
-- The game activity service (`services/game_activity_service.go`): its
-  leases and tickers run on WebSocket game-activity messages, so it is
-  hub-bound and belongs to the hub port.
+- The game activity service (`services/game_activity_service.go`) is in
+  `src/game/` (`parity-notes/game.md`).
 - Voice usage credits, the voice activity writer, the orphan sweep and the
   AFK checker are in the voice port (`parity-notes/voice.md`). Auth
   maintenance, channel and DM delivery, DM upload cleanup and data-export
