@@ -831,7 +831,7 @@ pub mod publish {
     }
 
     /// messageService.allowedViewers: the online members of the channel's
-    /// server who may view and read it (fresh permissions). None when the
+    /// server who may view and read it (cached permissions, as in Go). None when the
     /// channel or a permission cannot be resolved (Go's `ok == false`).
     pub async fn channel_readers(pool: &PgPool, channel: &str) -> Option<Vec<String>> {
         let mut conn = pool.acquire().await.ok()?;
@@ -840,8 +840,9 @@ pub mod publish {
             .ok()
             .flatten()?;
         let online = online_user_ids_for_server(&ch.server_id);
-        // ResolveChannelPermissionsBulk: three queries for every viewer.
-        let perms = crate::servers::overrides::resolve_channel_bulk(&mut conn, channel, &online)
+        // ResolveChannelPermissionsBulk through the permission cache: only
+        // the viewers without a cached entry are read (three queries).
+        let perms = crate::permcache::channel_bulk(&mut conn, channel, &online)
             .await
             .ok()?;
         Some(
@@ -996,9 +997,10 @@ impl Hub {
         tokio::spawn(async move { v.disconnect_sanctioned(&server, &user).await });
     }
 
-    /// cachingPermResolver.invalidateChannelCache: Rust resolves
-    /// permissions fresh, so only the voice recheck remains.
+    /// cachingPermResolver.invalidateChannelCache: drop the channel's
+    /// cached permissions, then the voice recheck (afterInvalidation).
     pub fn channel_permissions_changed(&self, channel: &str) {
+        crate::permcache::invalidate_channel(channel);
         let Some(v) = crate::voice::get() else { return };
         if tokio::runtime::Handle::try_current().is_err() {
             return;

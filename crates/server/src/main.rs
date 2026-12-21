@@ -54,6 +54,7 @@ mod mux;
 mod notifications;
 mod owner;
 mod ownership;
+mod permcache;
 mod ratelimit;
 mod redact;
 mod routes;
@@ -248,6 +249,7 @@ async fn main() {
     .await;
     // startMaintenanceSweeper: once now, then hourly.
     maintenance::start(pool.clone());
+    permcache::start_sweeper();
     let servers = servers::Servers::new(
         pool.clone(),
         audit.clone(),

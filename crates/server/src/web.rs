@@ -733,8 +733,8 @@ fn permission_check(
     Ok((user_id, ctx.server_id.clone(), ctx.request_id.clone(), bit))
 }
 
-/// PermissionMiddleware.Require(perm), reading the member's roles on every
-/// request (Go keeps them for up to five seconds).
+/// PermissionMiddleware.Require(perm): the member's role bits from the
+/// five-second permission cache (`permcache::SERVER_PERMS`).
 async fn check_permission(
     app: &App,
     user_id: String,
@@ -742,11 +742,7 @@ async fn check_permission(
     request_id: String,
     bit: i64,
 ) -> Result<(), Response<Body>> {
-    match app
-        .servers
-        .effective_permissions(&user_id, &server_id)
-        .await
-    {
+    match crate::permcache::server_permissions(&app.auth.pool, &user_id, &server_id).await {
         Ok(p) if crate::servers::perm::has(p, bit) => Ok(()),
         Ok(_) => Err(goresp::error_message(
             StatusCode::FORBIDDEN,
@@ -757,7 +753,11 @@ async fn check_permission(
 }
 
 /// pkg.ErrorCtx with a 5xx status: the given message, code INTERNAL.
-pub(crate) fn error_ctx_500(request_id: &str, message: &str, err: &sqlx::Error) -> Response<Body> {
+pub(crate) fn error_ctx_500(
+    request_id: &str,
+    message: &str,
+    err: &dyn std::fmt::Display,
+) -> Response<Body> {
     eprintln!("ERROR {message} request_id={request_id} err={err}");
     goresp::write_error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -767,8 +767,9 @@ pub(crate) fn error_ctx_500(request_id: &str, message: &str, err: &sqlx::Error) 
     )
 }
 
-/// middleware.AuthMiddleware.Require, without the 30-second user cache (every
-/// request reads the user row, so revocations apply at once).
+/// middleware.AuthMiddleware.Require: the user row comes from the 30-second
+/// identity cache (`permcache::AUTH_USERS`) when present; the token version
+/// and suspension checks run against that row, as in Go.
 async fn require_auth(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> {
     let auth = header_str(ctx.request.headers(), "authorization").to_string();
     if auth.is_empty() {
@@ -808,17 +809,24 @@ async fn require_auth(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> {
             _ => goresp::error(&GoError::bare(Sentinel::Internal), &ctx.request_id),
         });
     }
-    let loaded = match app.auth.pool.acquire().await {
-        Ok(mut conn) => crate::auth::repo::user_by_id(&mut conn, &claims.user_id).await,
-        Err(e) => Err(e),
+    let user = match crate::permcache::AUTH_USERS.get(&claims.user_id) {
+        Some(user) => user,
+        None => {
+            let loaded = match app.auth.pool.acquire().await {
+                Ok(mut conn) => crate::auth::repo::user_by_id(&mut conn, &claims.user_id).await,
+                Err(e) => Err(e),
+            };
+            let Ok(Some(mut user)) = loaded else {
+                return Err(goresp::error_message(
+                    StatusCode::UNAUTHORIZED,
+                    "user not found",
+                ));
+            };
+            user.password_hash.clear();
+            crate::permcache::AUTH_USERS.set(user.clone());
+            user
+        }
     };
-    let Ok(Some(mut user)) = loaded else {
-        return Err(goresp::error_message(
-            StatusCode::UNAUTHORIZED,
-            "user not found",
-        ));
-    };
-    user.password_hash.clear();
     if claims.token_version < user.token_version {
         return Err(goresp::error_message(
             StatusCode::UNAUTHORIZED,

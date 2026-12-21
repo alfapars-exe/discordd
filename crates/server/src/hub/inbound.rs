@@ -381,7 +381,7 @@ fn typing(client: &Client, data: &Option<String>) {
                 .ok()??;
             let online = publish::online_user_ids_for_server(&ch.server_id);
             let perms: HashMap<String, i64> =
-                match crate::servers::overrides::resolve_channel_bulk(&mut conn, &channel, &online)
+                match crate::permcache::channel_bulk(&mut conn, &channel, &online)
                     .await
                 {
                     Ok(p) => p,
@@ -394,7 +394,7 @@ fn typing(client: &Client, data: &Option<String>) {
                 };
             let sender_perms = match perms.get(&sender) {
                 Some(p) => *p,
-                None => crate::servers::overrides::resolve_channel(&mut conn, &sender, &channel)
+                None => crate::permcache::channel(&mut conn, &sender, &channel)
                     .await
                     .ok()?,
             };

@@ -155,17 +155,30 @@ pub async fn resolve_channel(
     user: &str,
     channel_id: &str,
 ) -> Result<i64, String> {
+    resolve_channel_policy(conn, user, channel_id)
+        .await
+        .map(|(p, _)| p)
+}
+
+/// channelPermService.resolveUserPermissions: the bits and the channel whose
+/// overrides decided them (the parent for a thread), which the permission
+/// cache keeps for invalidation.
+pub async fn resolve_channel_policy(
+    conn: &mut PgConnection,
+    user: &str,
+    channel_id: &str,
+) -> Result<(i64, String), String> {
     let (server_id, policy) = policy_channel(conn, channel_id).await?;
     let roles = repo::member_roles(conn, user, &server_id)
         .await
         .map_err(|e| format!("failed to get user roles: {e}"))?;
     let base = roles.iter().fold(0, |acc, r| acc | r.permissions);
     if perm::has(base, perm::ADMIN) {
-        return Ok(perm::ALL);
+        return Ok((perm::ALL, policy));
     }
     let ids: Vec<String> = roles.into_iter().map(|r| r.id).collect();
     if ids.is_empty() {
-        return Ok(base);
+        return Ok((base, policy));
     }
     let rows = sqlx::query(
         "SELECT allow, deny FROM channel_permissions WHERE channel_id = $1 AND role_id = ANY($2)",
@@ -176,14 +189,14 @@ pub async fn resolve_channel(
     .await
     .map_err(|e| format!("failed to get channel overrides for roles: {e}"))?;
     if rows.is_empty() {
-        return Ok(base);
+        return Ok((base, policy));
     }
     let (mut allow, mut deny) = (0i64, 0i64);
     for row in &rows {
         allow |= row.try_get::<i64, _>(0).map_err(|e| e.to_string())?;
         deny |= row.try_get::<i64, _>(1).map_err(|e| e.to_string())?;
     }
-    Ok(perm::effective_channel(base, allow, deny))
+    Ok((perm::effective_channel(base, allow, deny), policy))
 }
 
 /// channelPermService.ResolveChannelPermissionsBulk (uncached): every user
@@ -195,11 +208,23 @@ pub async fn resolve_channel_bulk(
     channel_id: &str,
     users: &[String],
 ) -> Result<std::collections::HashMap<String, i64>, String> {
+    if users.is_empty() {
+        return Ok(Default::default());
+    }
+    resolve_channel_bulk_policy(conn, channel_id, users)
+        .await
+        .map(|(m, _)| m)
+}
+
+/// channelPermService.resolveUsersPermissions: the bulk resolution plus the
+/// policy channel, for the permission cache. `users` must not be empty.
+pub async fn resolve_channel_bulk_policy(
+    conn: &mut PgConnection,
+    channel_id: &str,
+    users: &[String],
+) -> Result<(std::collections::HashMap<String, i64>, String), String> {
     use std::collections::HashMap;
     let mut resolved = HashMap::with_capacity(users.len());
-    if users.is_empty() {
-        return Ok(resolved);
-    }
     let (server_id, policy) = policy_channel(conn, channel_id)
         .await
         .map_err(|e| format!("failed to get channel for bulk permission resolution: {e}"))?;
@@ -236,7 +261,7 @@ pub async fn resolve_channel_bulk(
         let held = roles.get(user).map(Vec::as_slice).unwrap_or(&[]);
         resolved.insert(user.clone(), bulk_effective(held, &by_role));
     }
-    Ok(resolved)
+    Ok((resolved, policy))
 }
 
 /// One user's effective bits from their (role id, permissions) pairs and the

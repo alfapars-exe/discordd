@@ -4,7 +4,6 @@ use super::internal;
 use crate::auth::handlers::{body_limit, read_body};
 use crate::gojson::{self, Field, Kind};
 use crate::goresp::{GoError, Obj, Sentinel, error_message};
-use crate::servers::overrides::resolve_channel;
 use crate::web::Ctx;
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
@@ -62,7 +61,7 @@ pub async fn channel_perms(
     user: &str,
     channel: &str,
 ) -> Result<i64, GoError> {
-    resolve_channel(conn, user, channel)
+    crate::permcache::channel(conn, user, channel)
         .await
         .map_err(|e| resolve_error(prefix, &e))
 }

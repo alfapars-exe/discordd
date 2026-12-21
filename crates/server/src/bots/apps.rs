@@ -697,9 +697,7 @@ pub fn invoke_action(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let action_id = ctx.path_value("actionId");
         let pool = &app.auth.pool;
         let perms = match pool.acquire().await {
-            Ok(mut conn) => {
-                crate::servers::overrides::resolve_channel(&mut conn, &actor.id, &channel_id).await
-            }
+            Ok(mut conn) => crate::permcache::channel(&mut conn, &actor.id, &channel_id).await,
             Err(e) => Err(e.to_string()),
         };
         let perms = match perms {

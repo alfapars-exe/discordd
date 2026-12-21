@@ -233,10 +233,9 @@ impl MsgExtras {
                     Ok(Some(c)) if c.server_id == server => {}
                     _ => return Err(not_found("channel not found")),
                 }
-                let p =
-                    crate::servers::overrides::resolve_channel(&mut conn, user, &req.channel_id)
-                        .await
-                        .map_err(|e| internal("resolve channel permissions", e))?;
+                let p = crate::permcache::channel(&mut conn, user, &req.channel_id)
+                    .await
+                    .map_err(|e| internal("resolve channel permissions", e))?;
                 if !can_read(p) {
                     return Err(forbidden("missing read permission"));
                 }

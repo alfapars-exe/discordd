@@ -108,12 +108,13 @@ pub fn music_stop_all_for_channel(channel: &str) {
     }
 }
 
-/// The channel permission cache's afterInvalidation hook
-/// (cachingPermResolver.InvalidateUser / InvalidateAll ->
-/// recheckVoiceAccess): Go runs it synchronously inside the request that
-/// changed roles, membership or ownership. An empty user rechecks every
-/// session.
+/// The PermissionInvalidator call sites (InvalidateUser / InvalidateAll):
+/// the channel and server permission caches are dropped first, then the
+/// channel cache's afterInvalidation hook (recheckVoiceAccess) runs; Go runs
+/// both synchronously inside the request that changed roles, membership or
+/// ownership. An empty user is InvalidateAll and rechecks every session.
 pub async fn permissions_invalidated(user: &str) {
+    crate::permcache::invalidate_permissions(user);
     if let Some(v) = get() {
         v.recheck_access(user, "").await;
     }

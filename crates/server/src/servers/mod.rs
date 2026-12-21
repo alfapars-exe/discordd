@@ -4,9 +4,10 @@
 //! permission gates of middleware/server_membership.go and permission.go.
 //!
 //! Ported so far: the two gates, the read endpoints and the category and
-//! channel writes. Go's 5-second
-//! effective-permission cache is not reproduced: every request reads the
-//! member's roles, so a role change applies at once (PARITY.md).
+//! channel writes. The permission gate reads through Go's 5-second
+//! effective-permission cache (`permcache::SERVER_PERMS`);
+//! `effective_permissions` stays uncached for callers that read the roles
+//! directly in Go (the audit log list).
 
 mod categories;
 pub mod channels;
@@ -96,8 +97,8 @@ impl Servers {
         repo::is_member(&mut conn, server_id, user_id).await
     }
 
-    /// PermissionMiddleware.resolveEffectivePerms without its cache: the OR
-    /// of the member's role permissions.
+    /// roleRepo.GetByUserIDAndServer OR-ed, uncached (the gate uses
+    /// `permcache::server_permissions`).
     pub async fn effective_permissions(
         &self,
         user_id: &str,

@@ -226,6 +226,8 @@ impl super::Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
+        // afterBoundSessionRevocation: the cached identity, then the sockets.
+        crate::permcache::invalidate_user(user_id);
         publish::disconnect_user(user_id);
         Ok(())
     }
@@ -318,6 +320,7 @@ impl super::Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
+        crate::permcache::invalidate_user(&reset.user_id);
         publish::disconnect_user(&reset.user_id);
         Ok(())
     }
@@ -369,6 +372,7 @@ impl super::Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
+        crate::permcache::invalidate_user(user_id);
         publish::disconnect_user(user_id);
         Ok(())
     }
@@ -407,6 +411,7 @@ impl super::Auth {
             Ok(()) => {
                 // Durable revocation committed: close the sockets, then every
                 // client refreshes its group DMs.
+                crate::permcache::invalidate_user(user_id);
                 publish::disconnect_user(user_id);
                 publish::to_all(Frame {
                     op: "group_dm_refresh",

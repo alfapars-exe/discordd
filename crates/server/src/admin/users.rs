@@ -326,6 +326,8 @@ pub fn ban(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             // Go also asks LiveKit to drop the user from every voice room
             // (voiceKit.DisconnectUser); the Rust server has no voice yet.
             crate::hub::publish::disconnect_user(&target_id);
+            // Drop the HTTP auth cache so the ban applies on the next call.
+            crate::permcache::invalidate_user(&target_id);
             // The ban notice email goes out only with an email sender; the
             // Rust server has none.
             Ok(())
@@ -363,7 +365,9 @@ pub fn unban(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 .await,
                 "failed to unban user",
                 "failed to platform unban user",
-            )
+            )?;
+            crate::permcache::invalidate_user(&target_id);
+            Ok(())
         }
         .await;
         match result {
@@ -403,7 +407,9 @@ pub fn set_admin(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     .await,
                 "failed to update admin status",
                 "failed to set platform admin",
-            )
+            )?;
+            crate::permcache::invalidate_user(&target_id);
+            Ok(())
         }
         .await;
         match result {

@@ -6,9 +6,9 @@
 //! (services/link_preview_service.go), with their handlers.
 //!
 //! PostgreSQL is the only backend, so every query is the PostgreSQL branch.
-//! Go's channel permission cache is not ported: permissions are resolved
-//! from the database on every call (`servers::overrides::resolve_channel`
-//! and `Servers::channel_permissions`).
+//! Channel permissions go through Go's 30-second channel permission cache
+//! (`permcache::channel`); search's per-server resolution
+//! (`Servers::channel_permissions`) is uncached, as in Go.
 
 pub mod fetch;
 pub mod gourl;

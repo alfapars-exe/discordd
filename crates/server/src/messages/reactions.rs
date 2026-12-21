@@ -304,13 +304,7 @@ impl Messages {
         actor: &str,
         emoji: &str,
     ) {
-        match crate::servers::overrides::resolve_channel(
-            conn,
-            &message.user_id,
-            &message.channel_id,
-        )
-        .await
-        {
+        match crate::permcache::channel(conn, &message.user_id, &message.channel_id).await {
             Ok(p) if can_read(p) => {}
             _ => return,
         }
