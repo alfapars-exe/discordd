@@ -34,6 +34,7 @@ mod jwt;
 mod maintenance;
 mod messages;
 mod migrate;
+mod msgextras;
 mod mux;
 mod owner;
 mod ratelimit;
@@ -209,6 +210,9 @@ async fn main() {
     messages::delivery::start(delivery_pool, delivery_wake);
     // ChannelMessageNotificationWorker.Start.
     messages::notify_worker::start(pool.clone());
+    let msgextras = msgextras::MsgExtras::new(pool.clone());
+    // MessageReminderWorker.Start.
+    msgextras::reminders::start_worker(msgextras.pool());
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -236,6 +240,7 @@ async fn main() {
             servers,
             messages,
             admin,
+            msgextras,
         },
     ));
     let poller = app.clone();

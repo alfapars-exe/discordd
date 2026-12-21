@@ -230,6 +230,29 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         crate::users::handlers::get_user_profile,
     );
     map.insert("UserNote.Get", crate::users::handlers::get_note);
+    map.insert("Saved.List", crate::msgextras::handlers::saved_list);
+    map.insert("Saved.ListIDs", crate::msgextras::handlers::saved_ids);
+    map.insert("Saved.Create", crate::msgextras::handlers::saved_create);
+    map.insert(
+        "Saved.UpdateNote",
+        crate::msgextras::handlers::saved_update_note,
+    );
+    map.insert("Saved.Delete", crate::msgextras::handlers::saved_delete);
+    map.insert("Reminder.List", crate::msgextras::handlers::reminder_list);
+    map.insert(
+        "Reminder.Create",
+        crate::msgextras::handlers::reminder_create,
+    );
+    map.insert(
+        "Reminder.Update",
+        crate::msgextras::handlers::reminder_update,
+    );
+    map.insert(
+        "Reminder.Cancel",
+        crate::msgextras::handlers::reminder_cancel,
+    );
+    map.insert("Search.Search", crate::msgextras::handlers::search);
+    map.insert("LinkPreview.Get", crate::msgextras::handlers::link_preview);
     map.insert("UserNote.Set", crate::users::handlers::set_note);
     map.insert("Preferences.Get", crate::users::handlers::get_preferences);
     map.insert(

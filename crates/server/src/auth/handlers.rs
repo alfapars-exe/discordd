@@ -471,7 +471,7 @@ fn limited_with(limiter: &LoginRateLimiter, ip: &str, prefix: &str) -> Option<Re
 }
 
 /// url.QueryUnescape: None for a malformed escape.
-fn query_unescape(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn query_unescape(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

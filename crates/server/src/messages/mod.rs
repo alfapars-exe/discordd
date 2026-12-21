@@ -15,7 +15,7 @@ pub mod pins;
 mod prefs_decode;
 pub mod reactions;
 pub mod reads;
-mod repo;
+pub(crate) mod repo;
 pub(crate) mod service;
 mod shared;
 pub mod threads;
