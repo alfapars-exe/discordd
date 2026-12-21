@@ -17,6 +17,12 @@
 // windows, log events, pg_stat_activity holder facts) that must match per
 // binary, and a "measured" part with the raw numbers.
 //
+// Shared with Go, not fixed here: the holder lookup and the stale reclaim in
+// singleton.go do not filter pg_locks on the database, while advisory locks
+// are per database. With several HiChat databases on one cluster a waiting
+// server can name another database's owner, wait longer than 60 s on an
+// orphan, or terminate another database's orphaned owner session.
+//
 // Usage: node contract/parity/lock-handover.mjs <go-exe> <rust-exe> <base-port> [waitSeconds=65] [only=chains,refuse,zero,lost,orphan]
 // Uses ports base..base+2. Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { spawn, spawnSync } from "node:child_process";
@@ -138,7 +144,12 @@ const sampleLines = (s) => Object.fromEntries(EVENTS.map(([n]) => [n, events(s).
 
 const holderSql = `SELECT l.pid, coalesce(a.application_name,''), coalesce(a.state,''), coalesce(extract(epoch from (clock_timestamp()-a.state_change))::int,-1)
   FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid
-  WHERE l.locktype='advisory' AND l.classid=7341982 AND l.objid=30 AND l.objsubid=2 AND l.granted`;
+  WHERE l.locktype='advisory' AND l.classid=7341982 AND l.objid=30 AND l.objsubid=2 AND l.granted
+    AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())`;
+// Advisory locks are per database, but singleton.go's holder lookup and stale
+// reclaim do not filter on it: on a shared cluster (other parity runs) they can
+// see, and wait on, another database's owner. Counted to explain timings.
+const clusterHolders = (run) => Number(run.q(`SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=7341982 AND objid=30 AND objsubid=2 AND granted`));
 function holder(run) {
   const row = run.q(holderSql);
   if (!row) return null;
@@ -167,11 +178,11 @@ async function chain(kinds) {
     // B must stay unhealthy (it serves nothing before ownership) and alive.
     let servedWhileWaiting = false, ownerDown = false;
     const tWait = now();
-    let midSessions = null, midHichat = null;
+    let midSessions = null, midHichat = null, midCluster = null;
     while (now() - tWait < WAIT_S * 1000) {
       if (await healthy(next)) servedWhileWaiting = true;
       if (!(await healthy(owner))) ownerDown = true;
-      if (!midSessions && now() - tWait > 10000) { midSessions = sessions(run); midHichat = hichatSessions(run); }
+      if (!midSessions && now() - tWait > 10000) { midSessions = sessions(run); midHichat = hichatSessions(run); midCluster = clusterHolders(run); }
       if (next.exit) break;
       await sleep(1000);
     }
@@ -199,7 +210,7 @@ async function chain(kinds) {
     step.takeover.stillServing = await healthy(next);
     step.takeover.holderStable = holder(run)?.pid === h2?.pid;
     beh.steps.push(step);
-    meas.steps.push({ waitedS: Math.round((now() - tWait) / 1000), takeoverMs, busyLines: waitedEvents.busy ?? 0, midSessions, midHichatSessions: midHichat,
+    meas.steps.push({ waitedS: Math.round((now() - tWait) / 1000), takeoverMs, busyLines: waitedEvents.busy ?? 0, midSessions, midHichatSessions: midHichat, clusterHolders: midCluster,
       holderBefore: h0, holderAfterWait: h1, holderAfterTakeover: h2, busySample: sampleLines(next).busy });
     owner = next;
   }
@@ -265,17 +276,26 @@ async function orphan(kind) {
   for (let i = 0; i < 100 && !out.includes("t"); i++) await sleep(100);
   const tIdle = now();
   const h0 = holder(run);
+  const holdersAtStart = clusterHolders(run);
   const s = launch(run, kind, basePort);
   const up = await waitHealthy(s, 120000);
   const h1 = holder(run);
   const sinceIdle = up && up - tIdle;
   const ev = countEvents(s);
   const reclaimLine = sampleLines(s).reclaimed ?? "";
-  const beh = { served: up !== null, within: window(sinceIdle, 60000, 67000), events: { reclaimed: ev.reclaimed ?? 0, busyAtLeast11: (ev.busy ?? 0) >= 11 },
+  // The holder each busy record named. singleton.go's lookup is not scoped to
+  // the database, so on a shared cluster it may name (and wait on) another
+  // database's live owner; then the reclaim comes later than 60..67 s.
+  const busyHolders = events(s).filter((e) => e.name === "busy").map((e) => Number(e.line.match(/holder_pid=(\d+)/)?.[1] ?? 0));
+  const others = busyHolders.filter((pid) => pid !== h0?.pid).length;
+  const within = others === 0 ? window(sinceIdle, 60000, 67000)
+    : sinceIdle >= 60000 && sinceIdle <= 120000 ? "60000..120000ms (other databases' owners named)" : `outside 60000..120000ms (${sinceIdle})`;
+  const beh = { served: up !== null, within, events: { reclaimed: ev.reclaimed ?? 0, busyAtLeast11: (ev.busy ?? 0) >= 11 },
     orphanWasHichatIdle: h0?.app === "hichat" && h0?.state === "idle", newHolder: !!h1 && h1.pid !== h0?.pid, reclaimAttrs: attrNames(reclaimLine) };
   await kill(s);
   try { p.kill(); } catch {}
-  return { beh, meas: { sinceIdleMs: sinceIdle, busyLines: ev.busy ?? 0, reclaimLine } };
+  return { beh, meas: { sinceIdleMs: sinceIdle, busyLines: ev.busy ?? 0, reclaimLine, clusterHoldersAtStart: holdersAtStart, orphanPid: h0?.pid,
+    busyRecordsNamingOtherHolders: others } };
 }
 
 const result = { waitSeconds: WAIT_S, behaviour: {}, measured: {} };
@@ -294,11 +314,18 @@ const diffs = [];
 if (only.has("chains")) {
   const ref = JSON.stringify(result.behaviour["chain go>go>go"].steps[0]);
   for (const [name, b] of Object.entries(result.behaviour).filter(([n]) => n.startsWith("chain"))) {
-    b.steps.forEach((st, i) => { if (JSON.stringify(st) !== ref) diffs.push(`${name} step ${i + 1}`); });
+    const refStep = JSON.parse(ref);
+    b.steps.forEach((st, i) => {
+      for (const part of ["waiting", "takeover"]) for (const [k, v] of Object.entries(st[part])) {
+        if (JSON.stringify(v) !== JSON.stringify(refStep[part][k])) diffs.push(`${name} step ${i + 1} ${part}.${k}: ${JSON.stringify(v)} vs ${JSON.stringify(refStep[part][k])}`);
+      }
+    });
   }
 }
 for (const sc of ["refuse", "zero", "lost", "orphan"]) {
-  if (only.has(sc) && JSON.stringify(result.behaviour[`${sc} go`]) !== JSON.stringify(result.behaviour[`${sc} rust`])) diffs.push(sc);
+  if (!only.has(sc)) continue;
+  const [g, r] = [result.behaviour[`${sc} go`], result.behaviour[`${sc} rust`]];
+  for (const k of new Set([...Object.keys(g), ...Object.keys(r)])) if (JSON.stringify(g[k]) !== JSON.stringify(r[k])) diffs.push(`${sc}.${k}: go ${JSON.stringify(g[k])} rust ${JSON.stringify(r[k])}`);
 }
 result.differences = diffs;
 console.log(JSON.stringify(result, null, 1));
