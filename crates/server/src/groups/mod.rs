@@ -15,6 +15,7 @@
 
 pub mod handlers;
 mod repo;
+mod report;
 mod service;
 mod uploads;
 

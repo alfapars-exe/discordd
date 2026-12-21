@@ -16,6 +16,7 @@ pub mod cleanup;
 pub mod delivery;
 pub mod handlers;
 mod repo;
+mod report;
 mod roster;
 mod service;
 mod settings;
