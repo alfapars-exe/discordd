@@ -229,6 +229,8 @@ async fn main() {
             uploads: uploads::Uploads::new(uploads::upload_dir_from_env()),
         },
     ));
+    // svcs.AccountAssetCleanup.Start, before serving.
+    uploads::cleanup::start(app.clone());
     let poller = app.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(state::READINESS_INTERVAL);

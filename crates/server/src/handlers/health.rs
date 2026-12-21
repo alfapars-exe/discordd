@@ -28,15 +28,29 @@ pub fn health(app: Arc<App>, _ctx: Ctx) -> HandlerFuture {
             "livekit_reachable".into(),
             Value::Bool(state.livekit_reachable()),
         );
-        // account_asset_cleanup is reported once that background job is ported
-        // (PARITY.md); until then the key is absent rather than invented.
+        // The cleanup status keeps Go's struct field order: a placeholder in
+        // the sorted map, replaced after encoding.
+        const CLEANUP: &str = "\u{1}account_asset_cleanup\u{1}";
+        let cleanup = app.uploads.cleanup.status();
+        checks.insert(
+            "account_asset_cleanup".into(),
+            Value::String(CLEANUP.into()),
+        );
+        if cleanup.degraded(crate::gotime::now_nanos()) {
+            status = "degraded";
+        }
         let body = json!({
             "status": status,
             "service": "hichat",
             "uptime_seconds": state.uptime_seconds(),
             "checks": Value::Object(checks),
         });
-        json_response(StatusCode::OK, encode(&body))
+        let text = encode(&body).replacen(
+            "\"\\u0001account_asset_cleanup\\u0001\"",
+            &cleanup.json(),
+            1,
+        );
+        json_response(StatusCode::OK, text)
     })
 }
 

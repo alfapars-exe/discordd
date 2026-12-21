@@ -6,6 +6,7 @@ use std::path::{MAIN_SEPARATOR, PathBuf};
 
 pub mod access;
 pub mod avatar;
+pub mod cleanup;
 pub mod expressions;
 pub mod gif;
 pub mod image;
@@ -21,6 +22,8 @@ pub struct Uploads {
     pub upload_dir: String,
     /// cfg.Klipy.APIKey: KLIPY_API_KEY as set, else "".
     pub klipy_api_key: String,
+    /// The account asset cleanup job's status, for /api/health.
+    pub cleanup: std::sync::Arc<cleanup::Cleanup>,
 }
 
 /// os.MkdirAll(dir, 0o750): an empty path is an error.
@@ -38,6 +41,7 @@ impl Uploads {
             klipy_api_key: std::env::var_os("KLIPY_API_KEY")
                 .map(|v| v.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            cleanup: Default::default(),
         }
     }
 }
