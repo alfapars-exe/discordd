@@ -41,6 +41,7 @@ mod media;
 mod messages;
 mod migrate;
 mod msgextras;
+mod music;
 mod mux;
 mod notifications;
 mod owner;
@@ -257,6 +258,8 @@ async fn main() {
         uploads::upload_dir_from_env(),
         media::max_upload_from_env().unwrap_or_else(|| fatal("invalid UPLOAD_MAX_SIZE")),
     );
+    // NewMusicBotService: loads the paused durable queues.
+    let music = music::Music::new(pool.clone()).await;
     // StartVoiceUsageDelivery.
     media::voice_usage::start(pool.clone());
     let auth = auth::Auth::new(
@@ -294,6 +297,7 @@ async fn main() {
             devices,
             groups,
             media,
+            music,
             uploads: uploads::Uploads::new(uploads::upload_dir_from_env()),
         },
     ));
@@ -320,9 +324,11 @@ async fn main() {
             sweeper.dms.sweep();
             sweeper.groups.sweep();
             sweeper.media.sweep();
+            sweeper.music.sweep();
         }
     });
 
+    let music_shutdown = app.music.service.clone();
     let router = Router::new().fallback(web::entry).with_state(app);
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
@@ -337,6 +343,8 @@ async fn main() {
     })
     .await
     .unwrap_or_else(|_| fatal("server error"));
+    // svcs.MusicBot.StopAll: keep the queues as paused sessions.
+    music_shutdown.stop_all().await;
     hub::shutdown();
     app_log.stop().await;
     audit.stop().await;

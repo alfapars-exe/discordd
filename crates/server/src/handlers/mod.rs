@@ -528,5 +528,25 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         map.insert("ExpressionClone.CloneEmoji", x::clone_emoji);
         map.insert("ExpressionClone.CloneSticker", x::clone_sticker);
     }
+    map.insert("Music.Search", crate::music::handlers::search);
+    map.insert("Music.Play", crate::music::handlers::play);
+    map.insert("Music.Pause", crate::music::handlers::pause);
+    map.insert("Music.Resume", crate::music::handlers::resume);
+    map.insert("Music.Stop", crate::music::handlers::stop);
+    map.insert("Music.Skip", crate::music::handlers::skip);
+    map.insert("Music.Seek", crate::music::handlers::seek);
+    map.insert("Music.State", crate::music::handlers::state);
+    map.insert("Music.Restore", crate::music::handlers::restore);
+    map.insert("Music.AdoptControl", crate::music::handlers::adopt_control);
+    map.insert(
+        "Music.RemoveQueueItem",
+        crate::music::handlers::remove_queue_item,
+    );
+    map.insert("Music.ReorderQueue", crate::music::handlers::reorder_queue);
+    map.insert("Music.ShuffleQueue", crate::music::handlers::shuffle_queue);
+    map.insert(
+        "Music.SetRepeatMode",
+        crate::music::handlers::set_repeat_mode,
+    );
     map
 }
