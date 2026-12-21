@@ -636,5 +636,6 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "d.botHandler.ResolveTransfer",
         crate::bots::resolve_transfer,
     );
+    map.insert("landingHandler", crate::landing::serve);
     map
 }
