@@ -304,6 +304,12 @@ impl Sender {
             .send(req, None, resend::CLIENT_TIMEOUT)
             .await
             .map(|_| ())
+            .map_err(|e| match e {
+                SendError::Failed(t) => {
+                    SendError::Failed(format!("failed to send diagnostics report: {t}"))
+                }
+                other => other,
+            })
     }
 }
 

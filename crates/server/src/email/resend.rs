@@ -135,12 +135,11 @@ impl Client {
         let job = tokio::task::spawn_blocking(move || {
             exchange(&target, proxy.as_ref(), &request, deadline)
         });
-        let (status, content_type, payload) = match tokio::time::timeout(timeout, job).await {
+        let (status, head, payload) = match tokio::time::timeout(timeout, job).await {
             Ok(Ok(r)) => r.map_err(SendError::Failed)?,
             Ok(Err(e)) => return Err(SendError::Failed(e.to_string())),
             Err(_) => return Err(SendError::Failed("context deadline exceeded".into())),
         };
-        let _ = content_type;
         if status == 409 {
             // idempotencyTransport: only a complete body up to 64 KiB is read
             // for the sentinel name.
@@ -164,7 +163,7 @@ impl Client {
             }
         }
         if !(200..300).contains(&status) {
-            return Err(SendError::Failed(format!("provider status {status}")));
+            return Err(SendError::Failed(provider_error(status, &head, &payload)));
         }
         if status == 204 {
             return Ok(String::new());
@@ -368,11 +367,73 @@ fn exchange(
         tcp.write_all(request).map_err(|e| e.to_string())?;
         read_all(&mut tcp, &mut raw, deadline)?;
     }
-    let (status, content_type, body) = parse_response(&raw, true)?;
+    let (status, _, body) = parse_response(&raw, true)?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0);
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     if gzip_encoded(&raw) && !body.is_empty() {
-        return Ok((status, content_type, gunzip(&body)?));
+        return Ok((status, head, gunzip(&body)?));
     }
-    Ok((status, content_type, body))
+    Ok((status, head, body))
+}
+
+/// The first value of a response header (canonical-name lookup, as
+/// http.Header.Get does), or "".
+fn header(head: &str, name: &str) -> String {
+    head.split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// resend-go's handleError text for a non-2xx answer: the JSON `message`
+/// when the body decodes (Content-Type starting application/json), else
+/// resp.Status.
+fn provider_error(status: u16, head: &str, body: &[u8]) -> String {
+    use crate::gojson::{Kind, decode};
+    let status_text = head
+        .split("\r\n")
+        .next()
+        .and_then(|l| l.split_once(' '))
+        .map(|(_, rest)| rest.to_string())
+        .unwrap_or_else(|| status.to_string());
+    let json = header(head, "content-type").starts_with("application/json");
+    let message = |spec: &[(&str, Kind)], at: usize| -> String {
+        if !json {
+            return status_text.clone();
+        }
+        let (fields, res) = decode(body, spec);
+        if res.is_err() {
+            return status_text.clone();
+        }
+        fields[at].string()
+    };
+    match status {
+        429 => format!(
+            "rate limit exceeded: {} (limit: {}, remaining: {}, reset: {}, retry after: {})",
+            message(&[("message", Kind::Str)], 0),
+            header(head, "ratelimit-limit"),
+            header(head, "ratelimit-remaining"),
+            header(head, "ratelimit-reset"),
+            header(head, "retry-after"),
+        ),
+        400 | 422 => format!(
+            "[ERROR]: {}",
+            message(
+                &[
+                    ("statusCode", Kind::Int),
+                    ("name", Kind::Str),
+                    ("message", Kind::Str)
+                ],
+                2
+            )
+        ),
+        _ => match message(&[("message", Kind::Str)], 0) {
+            m if m.is_empty() => "[ERROR]: Unknown Error".to_string(),
+            m => format!("[ERROR]: {m}"),
+        },
+    }
 }
 
 /// The answer's Content-Encoding is gzip (compared as net/http does,

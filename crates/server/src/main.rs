@@ -21,6 +21,7 @@ mod auth;
 mod bcrypt;
 #[rustfmt::skip] // generated from Go blowfish/const.go
 mod blowfish_tables;
+mod campaign;
 mod cookies;
 mod db;
 mod devices;

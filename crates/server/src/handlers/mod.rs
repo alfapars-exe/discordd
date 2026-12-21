@@ -566,5 +566,8 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         crate::ownership::transfer_server_ownership,
     );
     map.insert("Diagnostics.Report", crate::diagnostics::report);
+    map.insert("EmailCampaign.CreateDraft", crate::campaign::create_draft);
+    map.insert("EmailCampaign.Preview", crate::campaign::preview);
+    map.insert("EmailCampaign.Publish", crate::campaign::publish);
     map
 }
