@@ -4,6 +4,32 @@
 
 use std::path::{MAIN_SEPARATOR, PathBuf};
 
+pub mod access;
+// The parser lands before the handlers that use it.
+#[allow(dead_code)]
+pub mod multipart;
+pub mod serve;
+pub mod sniff;
+
+/// The uploads domain: the directory every upload handler writes under.
+pub struct Uploads {
+    pub upload_dir: String,
+}
+
+/// os.MkdirAll(dir, 0o750): an empty path is an error.
+pub fn create_upload_dir(dir: &str) -> std::io::Result<()> {
+    if dir.is_empty() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    std::fs::create_dir_all(dir)
+}
+
+impl Uploads {
+    pub fn new(upload_dir: String) -> Self {
+        Uploads { upload_dir }
+    }
+}
+
 const UPLOAD_URL_PREFIX: &str = "/api/uploads/";
 
 /// cfg.Upload.Dir: UPLOAD_DIR as set (even empty, which turns cleanup off),

@@ -166,6 +166,9 @@ async fn main() {
         fatal("backend ownership lost; stopping service");
     });
 
+    // main.go: os.MkdirAll(cfg.Upload.Dir, 0o750), fatal on failure.
+    uploads::create_upload_dir(&uploads::upload_dir_from_env())
+        .unwrap_or_else(|_| fatal("failed to create upload directory"));
     let state = state::State::new(pool.clone(), livekit_configured);
     let social = social::Social::new(pool.clone());
     let users = users::Users::new(pool.clone());
@@ -223,6 +226,7 @@ async fn main() {
             users,
             servers,
             messages,
+            uploads: uploads::Uploads::new(uploads::upload_dir_from_env()),
         },
     ));
     let poller = app.clone();

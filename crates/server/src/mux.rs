@@ -187,7 +187,7 @@ fn bytes_with_nul(bytes: &[u8]) -> String {
 }
 
 /// Go path.Clean.
-fn path_clean(p: &str) -> String {
+pub(crate) fn path_clean(p: &str) -> String {
     if p.is_empty() {
         return ".".into();
     }

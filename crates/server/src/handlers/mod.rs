@@ -219,5 +219,6 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "Preferences.Update",
         crate::users::handlers::update_preferences,
     );
+    map.insert("UploadDownload.Serve", crate::uploads::serve::serve);
     map
 }
