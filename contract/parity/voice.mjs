@@ -3,8 +3,9 @@
 // reaches a real LiveKit). Covers the voice token and screen-share token
 // refusals and grants (tokens compared by decoded claims with times
 // masked), Server-Timing, the voice states route, the WebSocket voice ops
-// (join, state, watch, admin mute, move, disconnect, leave) with the frames
-// every client receives and the LiveKit calls they cause, soundboard play
+// (join, state, watch, admin mute, move, disconnect, leave, the orphan
+// sweep) with the frames every client receives and the LiveKit calls they
+// cause, entrance sounds, the media broadcasts, soundboard play
 // and clip recording over a live voice state, the group call token, the
 // webhook's verification and event logging, and the LiveKit admin routes
 // (create, update, quota, metrics, history and time series) with the
@@ -58,7 +59,7 @@ const { q, call, anon, users, as } = h;
 const mask = (s) => s.split(`127.0.0.1:${fake.address().port}`).join("FAKE_LK")
   .replace(/(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)/g, (m, _, frac = "", zone) =>
     (m.startsWith("2025-") ? m : `TS[${zone},${/^(\.\d{0,9})?$/.test(frac) ? "ok" : `frac${frac}`}]`))
-  .replace(/"(?:[^"\\]|\\.)*"/g, (x) => x.replace(/\b[0-9a-f]{16}\b/g, "HEX16").replace(/\b[0-9a-f]{32}\b/g, "HEX32"));
+  .replace(/"(?:[^"\\]|\\.)*"/g, (x) => x.replace(/\b[0-9a-f]{16}(\b|(?=_))/g, "HEX16").replace(/\b[0-9a-f]{32}\b/g, "HEX32"));
 // Ids are relabeled only inside JSON strings: a float's digits can look
 // like one.
 const inStrings = (s, f) => s.replace(/"(?:[^"\\]|\\.)*"/g, f);
@@ -154,7 +155,9 @@ const normFrame = (f) => {
 const step = async (clients, wait = 1000) => {
   await sleep(wait);
   const r = {};
-  for (const [name, c] of Object.entries(clients)) r[name] = c.take().map(normFrame).sort();
+  // message_create of the seeded message reaches the sockets whenever the
+  // channel delivery worker runs (not voice): left out.
+  for (const [name, c] of Object.entries(clients)) r[name] = c.take().filter((f) => f.op !== "message_create").map(normFrame).sort();
   r.livekit = takeCalls();
   return r;
 };
@@ -187,6 +190,12 @@ try {
      ('v3','s1','Locked','voice',2,${T}), ('t1','s1','general','text',3,${T})`);
   q(`INSERT INTO channel_permissions(channel_id,role_id,allow,deny) VALUES ('v3','every',0,${CONNECT})`);
   q(`INSERT INTO messages(id,channel_id,user_id,content,created_at) VALUES ('m1','t1','${id("owner")}','hi',${T})`);
+  // Let its outbox row be delivered (to nobody) before any socket opens.
+  await sleep(3000);
+  // Entrance sounds: alice a server-scoped clip, bob a global preset.
+  q(`INSERT INTO user_entrance_sounds(id,user_id,name,file_url,duration_ms,size) VALUES ('0123456789abcdef','${id("alice")}','Hi','/api/uploads/entrance/0123456789abcdef.wav',1500,100)`);
+  q(`INSERT INTO user_entrance_selection(user_id,scope_server_id,kind,sound_id,preset) VALUES ('${id("alice")}','s1','clip','0123456789abcdef',NULL),
+     ('${id("bob")}','','preset',NULL,'{"v":1,"theme":"bell","waveform":"sine","pitch":-3,"duration_ms":400}')`);
 
   // ---- tokens
   const tok = (u, body, path = "token") => send("POST", `/api/servers/s1/voice/${path}`, body, u);
@@ -255,8 +264,11 @@ try {
   const started = await send("POST", "/api/servers/s1/voice/clips/start", { channel_id: "v1" }, "alice");
   out.clips.start = sum(started);
   const rec = started.json?.data?.recording_id;
-  out.clips.stopBad = sum(await send("POST", `/api/servers/s1/voice/clips/${rec}/stop`, { channel_id: "v1", duration_ms: 0 }, "alice"));
   out.clips.stopOther = sum(await send("POST", `/api/servers/s1/voice/clips/${rec}/stop`, { channel_id: "v1", duration_ms: 5000 }, "bob"));
+  out.clips.stopNoChannel = sum(await send("POST", `/api/servers/s1/voice/clips/${rec}/stop`, { duration_ms: 5000 }, "alice"));
+  out.clips.stopNegative = sum(await send("POST", `/api/servers/s1/voice/clips/${rec}/stop`, { channel_id: "v1", duration_ms: -1 }, "alice"));
+  out.clips.stopTooLong = sum(await send("POST", `/api/servers/s1/voice/clips/${rec}/stop`, { channel_id: "v1", duration_ms: 3600001 }, "alice"));
+  out.clips.stopWrongChannel = sum(await send("POST", `/api/servers/s1/voice/clips/${rec}/stop`, { channel_id: "v2", duration_ms: 5000 }, "alice"));
   out.clips.stop = sum(await send("POST", `/api/servers/s1/voice/clips/${rec}/stop`, { channel_id: "v1", duration_ms: 5000 }, "alice"));
   out.clips.stopAgain = sum(await send("POST", `/api/servers/s1/voice/clips/${rec}/stop`, { channel_id: "v1", duration_ms: 5000 }, "alice"));
   out.clipFrames = await step(ws, 300);
@@ -314,7 +326,7 @@ try {
   // The event lines AppLog.Log writes (Go's logx sink also copies warn and
   // error records into app_logs, which Rust does not; PARITY.md).
   out.webhookLogs = norm(q(`SELECT level, message, metadata FROM app_logs WHERE category='livekit' AND metadata LIKE '%livekit_event%'`)
-    .split("\n").map((l) => l.replace(/"request_id":"[^"]*"/, '"request_id":"RID"')).sort());
+    .split("\n").map((l) => l.replace(/"request_id":"[^"]*"/, '"request_id":"RID"'))).sort();
 
   // ---- group call token
   q(`INSERT INTO group_dm_channels(id,owner_id,name,key_epoch,call_room_key) VALUES ('gdm_1','${id("alice")}','G',3,'roomkey1')`);
@@ -360,6 +372,13 @@ try {
 
   // ---- the media broadcasts (soundboard, cosmetics, media labels)
   out.media = {};
+  const B = "XBOUNDARYx";
+  const mp3 = Buffer.concat([Buffer.from("ID3\x03\x00\x00\x00\x00\x00\x00"), Buffer.alloc(200, 7)]);
+  const formBody = Buffer.concat([
+    Buffer.from(`--${B}\r\nContent-Disposition: form-data; name="name"\r\n\r\nBoom\r\n--${B}\r\nContent-Disposition: form-data; name="duration_ms"\r\n\r\n1500\r\n`),
+    Buffer.from(`--${B}\r\nContent-Disposition: form-data; name="file"; filename="boom.mp3"\r\nContent-Type: audio/mpeg\r\n\r\n`), mp3, Buffer.from(`\r\n--${B}--\r\n`)]);
+  out.media.soundCreate = sum(await call("POST", "/api/servers/s1/soundboard/sounds", formBody, { ...as("owner"), "Content-Type": `multipart/form-data; boundary=${B}` }));
+  out.media.soundCreateFrames = await step(ws, 700);
   out.media.soundUpdate = sum(await send("PATCH", "/api/servers/s1/soundboard/sounds/snd1", { name: "Horn <2>" }, "owner"));
   out.media.soundUpdateFrames = await step(ws, 700);
   out.media.soundDelete = sum(await send("DELETE", "/api/servers/s1/soundboard/sounds/snd1", undefined, "owner"));
@@ -383,9 +402,27 @@ try {
   out.media.labelDelete = sum(await send("DELETE", "/api/users/me/media-label", { ...ref, expected_version: ver }, "alice"));
   out.media.labelDeleteFrames = await step(ws, 700);
 
+  // The orphan sweep: a member whose socket closes while in voice is
+  // removed after the 35 s grace (swept every 5 s).
+  ws.carol.send({ op: "voice_join", d: { channel_id: "v1" } });
+  out.carolJoins = await step(ws);
+  ws.carol.end();
+  delete ws.carol;
+  await sleep(43000);
+  out.orphanSwept = await step(ws, 2000);
+
   for (const c of Object.values(ws)) c.end();
+  // Every row the services write themselves (logx-sink rows carry a
+  // "component" key and are Go-only; PARITY.md). The hub's "user fully
+  // disconnected" rows (category ws) are a hub difference, outside voice.
+  await sleep(1500);
+  out.appLogs = norm(q(`SELECT level, category, user_id, server_id, message, metadata FROM app_logs WHERE metadata NOT LIKE '%"component"%' AND category <> 'ws'`)
+    .split("\n").map((l) => l.replace(/"request_id":"[^"]*"/, '"request_id":"RID"')
+      // The sweep runs every 5 s: 35 to 40 s offline on both servers.
+      .replace(/"offline_seconds":"(3[5-9]|40)"/, '"offline_seconds":"35..40"'))).sort();
   await sleep(500);
-  out.tables = h.tables();
+  // runtime_telemetry is Go's periodic runtime stats logger, not ported.
+  out.tables = h.tables().replace(/runtime_telemetry=\d+,/, "");
 } catch (e) {
   out.error = String(e.stack ?? e);
 }
