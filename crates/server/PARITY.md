@@ -16,7 +16,6 @@ it; a bare file name is in `parity-notes/`.
 - `Gif.Trending` and `Gif.Search` when `KLIPY_API_KEY` is set. (`uploads.md`)
 - `/api/uploads/...` read with an `hb_` bot token in `Authorization`.
   (`uploads.md`)
-- `POST /api/auth/logout-all` with a bot token (review finding 2, below).
 
 ### Go features with no Rust counterpart
 
@@ -117,33 +116,16 @@ Logs and operations:
 - Backend ownership: Rust exits later on a lost lock, and the mid-query
   deadline text differs. (`w4-gate.md`)
 
-### Confirmed by the 2026-12-22 review, open at 95968634
+### Confirmed by the 2026-12-22 review, still open
 
-No note describes these yet. Remove a line when its fix is merged.
+Findings 1 to 9, 12, 17 and 18 are fixed (`w6-cache.md`, `hub.md`, and the
+file-write commits of w6-files). Remove a line when its fix is merged.
 
-1. `create_server` reads the platform-admin flag from the 30 s identity
-   cache; Go re-reads the user row.
-2. `logout-all` with a bot token answers 501; Go runs `LogoutAllDevices`.
-3. Callers of `voice::permissions_invalidated` hold a pooled connection
-   while the voice recheck takes another.
-4. The voice and music "fresh" permission reads lack Go's in-flight
-   invalidation fence (three retries, then forbidden).
-5. The E2EE recipient roster resolves each member alone; Go makes one bulk
-   read.
-6. Rust never echoes the client's Close frame, so a client-side close ends
-   as 1006.
-7. A kicked or slow connection keeps its socket and hub membership until
-   the 10 s write deadline; Go retires it at once.
-8. A malformed frame: Go answers Close 1002 with a reason, Rust drops the
-   socket. Invalid UTF-8 text ends the Rust connection but not the Go one.
-9. Badge icon upload and DM staging report success when the file write
-   fails.
-10. A client disconnect during an upload's disk write leaves an orphan
-    file; Go removes it.
+10. A client disconnect during a request can still cancel a handler between
+    its steps. The file writes themselves now finish or clean up as one
+    blocking step.
 11. A client disconnect can cancel a handler between a committed delete
     and its WebSocket event, audit row or cache invalidation.
-12. The export `list_dir` stops at the first entry error and returns a
-    short list as success.
 13. Every pool checkout costs one hidden round trip, and a gated request
     checks out two or three times.
 14. No HTTP read or idle timeout and no TCP keep-alive on accepted
@@ -151,9 +133,6 @@ No note describes these yet. Remove a line when its fix is merged.
 15. sqlx hands out the longest-idle connection, so a lightly loaded server
     pings on most checkouts and never shrinks its pool.
 16. Accepted sockets keep Nagle on; Go sets `TCP_NODELAY`.
-17. `channel_readers` swallows the lookup error, so pins and channel
-    delivery lose Go's error records.
-18. Typing: a failed sender permission lookup is silent; Go logs it.
 19. A client disconnect can cancel the tail of a message or channel delete
     (the moderator audit row, the `channel_delete` broadcast).
 
@@ -694,7 +673,6 @@ differences that have no note of their own.
 | `Report.CreateReport` with source kind `dm` or `group` | report | 501 | `parity-notes/admin.md` |
 | `Gif.Trending` and `Gif.Search` with `KLIPY_API_KEY` set | Klipy results | 501 (400 for a search without `q`, as in Go) | `parity-notes/uploads.md` |
 | `/api/uploads/...` with an `hb_` bot token in `Authorization` | the file, when the bot may read it | 501 | `parity-notes/uploads.md` |
-| `POST /api/auth/logout-all` with a bot token | `LogoutAllDevices` | 501 | review finding 2 |
 
 A 501 is deliberate: an unported path never answers with a guess.
 

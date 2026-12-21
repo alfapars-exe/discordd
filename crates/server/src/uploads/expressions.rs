@@ -701,7 +701,8 @@ fn random_id() -> String {
 pub(crate) enum PublishStep {
     /// os.CreateTemp.
     Create,
-    /// The write (and fsync, where the caller asks for one) or the close.
+    /// The write, and the fsync where the caller asks for one. A close error
+    /// is seen only through that fsync: std drops the handle without reporting.
     Write,
     /// os.Rename.
     Rename,
