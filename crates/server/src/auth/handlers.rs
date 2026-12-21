@@ -3,7 +3,7 @@
 use super::{AuthError, Meta, Tokens, validate::NewUser};
 use crate::cookies;
 use crate::gojson::{self, Kind};
-use crate::goresp::{self, error_code, error_message};
+use crate::goresp::{self, GoError, Sentinel, error_code, error_message};
 use crate::ratelimit::{LoginRateLimiter, format_retry_message};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
@@ -399,15 +399,68 @@ fn cleared_cookies() -> Vec<String> {
     lines
 }
 
+/// AuthService.LogoutAllDevices: revokeAllSessions (best effort: a failure
+/// is logged and the status update still runs), then UpdateStatus(offline),
+/// which stamps last_seen_at and reports a missing row as not found.
+async fn logout_all_devices(app: &App, user_id: &str) -> Result<(), AuthError> {
+    match super::repo::revoke_all(&app.auth.pool, user_id, super::now_unix()).await {
+        Ok(()) => {
+            // afterBoundSessionRevocation: user cache, gateway sockets and
+            // (inside disconnect_user) the voice sessions.
+            crate::permcache::invalidate_user(user_id);
+            crate::hub::publish::disconnect_user(user_id);
+        }
+        Err(e) => {
+            eprintln!("WARN failed to revoke logical sessions: {e}");
+            crate::logx::Rec::warn("auth", "failed to revoke logical sessions")
+                .str("user_id", user_id)
+                .forward();
+        }
+    }
+    let done =
+        sqlx::query("UPDATE users SET status = $1, last_seen_at = CURRENT_TIMESTAMP WHERE id = $2")
+            .bind("offline")
+            .bind(user_id)
+            .execute(&app.auth.pool)
+            .await
+            .map_err(|e| {
+                AuthError::Go(GoError::chain(
+                    Sentinel::Internal,
+                    format!(
+                        "failed to update status: failed to update user status: {}",
+                        crate::logx::err_text(&e)
+                    ),
+                ))
+            })?;
+    if done.rows_affected() == 0 {
+        return Err(AuthError::Go(GoError::chain(
+            Sentinel::NotFound,
+            "failed to update status: not found",
+        )));
+    }
+    Ok(())
+}
+
 pub fn logout_all(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
         let Some(user_id) = ctx.user.as_ref().map(|u| u.id.clone()) else {
             return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
         };
         if ctx.session_id.is_empty() {
-            // LogoutAllDevices for a request without a bound session: only
-            // reachable with bot tokens, which are not ported.
-            return auth_error(AuthError::NotPorted("logout-all without a session"), &ctx);
+            // No bound session: a bot token (the bot branch of the auth gate
+            // sets the user only). Go skips the verified branch, never reads
+            // the body and runs LogoutAllDevices.
+            return match logout_all_devices(&app, &user_id).await {
+                Ok(()) => {
+                    let mut res = goresp::success(
+                        StatusCode::OK,
+                        "{\"message\":\"logged out from all devices\"}",
+                    );
+                    append_cookies(&mut res, cleared_cookies());
+                    res
+                }
+                Err(e) => auth_error(e, &ctx),
+            };
         }
         let limit = body_limit(&ctx).min(MAX_LOGOUT_ALL_BODY);
         let body = read_body(&mut ctx, limit).await;
