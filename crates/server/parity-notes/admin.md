@@ -23,6 +23,8 @@ Branch `server/p2-admin`. The code is in `src/admin/`.
 - `Report.CreateReport` (JSON body), `Admin.ListReports`, `Admin.UpdateReportStatus`
 - `Badge.ListBadges`, `CreateBadge`, `UpdateBadge`, `DeleteBadge`, `AssignBadge`, `UnassignBadge`, `GetUserBadges`
 - `Admin.ListUsers`, `Admin.ListServers`, `Admin.PlatformBanUser`, `Admin.PlatformUnbanUser`, `Admin.SetUserPlatformAdmin`
+- `Admin.ListLiveKitInstances`, `Admin.GetLiveKitInstance`, `Admin.DeleteLiveKitInstance` (including the `migrate_to` move), `Admin.MigrateServerInstance`
+- `Feedback.CreateTicket`, `ListMyTickets`, `GetTicket`, `AddReply`, `DeleteTicket`, `AdminListTickets`, `AdminGetTicket`, `AdminReply`, `AdminUpdateStatus`, all with JSON bodies. They share limiters.Feedback (2 a minute, then a 30 s cooldown), which the main sweep cleans up. Deleting a ticket removes its attachment files from the upload dir.
 - `Message.DeliveryHealth` was already written. It is now reachable through the admin gate and covered by `admin.mjs`.
 
 ### Background jobs
@@ -43,10 +45,13 @@ Branch `server/p2-admin`. The code is in `src/admin/`.
 | Script | What it covers |
 | --- | --- |
 | `contract/parity/admin.mjs` | gates; bot tokens (valid, revoked, banned bot, unknown, prefix only, and the `last_used_at` row); delivery health; stats; audit list (permissions, limit, before, before_id, snapshots); client log validation, limiter burst, stored rows, redaction and metadata; admin logs filters, paging, dates, health and clear; report validation, sources, duplicates, list, paging, attachments and status |
-| `contract/parity/admin-badges-users.mjs` | badge CRUD, validation, assign (including the limit of 3), unassign and user badges; admin users and servers lists (counts, storage_mb as floats, last activity); ban, unban and set-admin with every error path and the resulting rows |
+| `contract/parity/admin-badges-users.mjs` | badge CRUD, validation, assign (including the limit of 3), unassign and user badges; admin users and servers lists (counts, storage_mb as floats, last activity); ban, unban and set-admin with every error path and the resulting rows; LiveKit list, get, migrate (same instance, missing target, at capacity) and delete (self-hosted, `migrate_to` checks, the move itself) with the resulting counts |
+| `contract/parity/admin-feedback.mjs` | ticket and reply validation, the shared limiter, ownership, ticket detail with replies and attachments, lists, filters and paging, status, delete |
 | `contract/parity/path-ids.mjs` | covers the new routes too: identical |
 
 ## Known differences
+- **The bot gate's last two errors cannot be reached.** Go's token SQL already drops tokens of banned users and of users who are no longer bots. So "bot user not found" and "account suspended" can only come back through a race. A test of a token whose user stopped being a bot gets "invalid bot token" from both servers.
+- **Feedback cooldown on Windows.** Go's coarse Windows clock can report a fresh 30 s cooldown as 31 s. `admin-feedback.mjs` normalizes this, as other scripts do (see PARITY.md).
 - **Go's slog sink.** Go stores its own warn and error log lines in `app_logs`; Rust does not. The scripts compare only the client rows, and `tables()` leaves `app_logs` out.
 - **Metadata trim ties.** When two metadata values have the same longest length, Go drops one at random (map order). Rust drops the first by key order.
 - **No caches in Rust.** Go caches users for 30 s and permissions for 5 s, so in Go a ban or an admin flag set directly in SQL takes up to 30 s to apply. Rust applies it at once. Routes that change these flags invalidate Go's cache, so they match.
@@ -65,32 +70,32 @@ Branch `server/p2-admin`. The code is in `src/admin/`.
 ## Still 501
 - **Uploads (multipart):**
   - `Badge.UploadBadgeIcon`;
+  - multipart `Feedback.CreateTicket`, `AddReply` and `AdminReply`. These answer 501 after the limiter check, which matches Go's order;
+  - `Diagnostics.Report`, which only accepts multipart and sends the file by SMTP;
   - `Report.CreateReport` with a multipart body;
   - report sources of kind `dm` or `group`, which need the DM and group repositories.
 - **Admin, not ported:**
   - `Admin.HardDeleteUser` (a large cascade plus file removal);
-  - `Admin.AdminDeleteServer` (the server delete cascade plus file removal);
-  - `Admin.MigrateServerInstance`.
+  - `Admin.AdminDeleteServer` (the server delete cascade plus file removal).
 - **LiveKit:**
-  - Not ported, though they need only the database: `Admin.ListLiveKitInstances`, `GetLiveKitInstance`, `CreateLiveKitInstance`, `UpdateLiveKitInstance`, `DeleteLiveKitInstance`, `UpdateLiveKitQuotaSettings`, `GetLiveKitInstanceMetricsHistory`, `GetLiveKitInstanceMetricsTimeSeries`.
+  - Not ported for lack of time, though they need only the database: `Admin.CreateLiveKitInstance` and `UpdateLiveKitInstance` (AES-GCM sealing of the key and secret with the LiveKit encryption key, which `gocrypto::encrypt` already provides), `UpdateLiveKitQuotaSettings`, `GetLiveKitInstanceMetricsHistory` and `GetLiveKitInstanceMetricsTimeSeries`.
   - These need a live LiveKit: `Admin.GetLiveKitInstanceMetrics` (it fetches `/metrics`) and `Admin.GetLiveKitQuotaReport`.
 - **Other handler groups:**
-  - `Feedback.*` (every user and admin route);
-  - `SpamInbox.*`, which checks message sources across channels, DMs and groups;
-  - `Diagnostics.Report`, which sends mail over SMTP.
+  - `SpamInbox.*`, which checks message sources across channels, DMs and groups. Not ported for lack of time; the channel source could reuse the reports lookup.
 - **Bots:** `Auth.RemoveApplication` and every `d.botHandler.*` route (bot CRUD, tokens, installs, manifests, invocations, transfers, game grants). Only bot-token authentication is ported.
 - **Background jobs:**
   - The runtime stats logger and the telemetry rollup. Go records process numbers (goroutines, heap, database pool stats), hub stats and an HTTP stats aggregator that RequestLogger feeds. Porting it means changes to hub.rs and to the request path in web.rs.
-  - The backup service. It does nothing when `HF_TOKEN` is unset. When it is set, it runs the `hf` CLI to upload snapshots to a Hugging Face bucket, which is an external network call.
+  - The backup service. Without `HF_TOKEN` it only logs "disabled". With it, it runs the `hf` CLI to upload to a Hugging Face bucket, which is an external call. On PostgreSQL the database snapshot is always skipped ("remote DSN, upstream is already persistent", `backup_service_snapshot.go`); only the SQLite path runs `sqlite3 VACUUM INTO`. So on PostgreSQL the job at most uploads the uploads directory.
 
 ## Changes to shared files
+- **The gate now applies to unported routes.** Every unported AuthAdmin route, `EmailCampaign.*` included, now answers 401 or 403 to non-admins before it reaches the 501. `admin.mjs` checks this (`campaignMember`).
 - **`web.rs`:**
   - one `admin` field in both `App` and `Domains`;
   - `error_ctx_500` is now `pub(crate)`;
   - the AuthAdmin gate now has its body;
   - the bot-token branch calls `require_bot`;
   - the local `BOT_TOKEN_PREFIX` constant moved to `admin::bots`.
-- **`main.rs`:** `mod admin;`, construction of AppLog and Admin, and `app_log.stop()` on shutdown.
+- **`main.rs`:** `mod admin;`, construction of AppLog and Admin, `app_log.stop()` on shutdown, and `sweeper.admin.sweep()` in the periodic sweep.
 - **`handlers/mod.rs`:** `map.insert` lines only.
 - **`messages/mod.rs`:** `mod service` is now `pub(crate)`, so reports can use `Cursor`.
 - **`messages/delivery.rs`:** `go_float` is now `pub(crate)`.
