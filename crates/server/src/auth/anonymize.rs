@@ -130,7 +130,7 @@ const PRIVATE_DELETES: &[&str] = &[
 ];
 
 /// anonymizeIdentityTx.
-async fn anonymize_identity(
+pub(crate) async fn anonymize_identity(
     tx: &mut Transaction<'_, Postgres>,
     owner: &str,
     expected_hash: &str,

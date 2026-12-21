@@ -1,9 +1,9 @@
 //! Personal data export (handlers/data_export.go, repository/sqlite_data_export.go
 //! on PostgreSQL): one JSON document per user, replaced by each request and
-//! kept for 24 hours. The attachment archive worker
-//! (sqlite_data_export_archive.go) is not ported: a job with attachments and
-//! both storage directories keeps `attachments_status` "pending" here.
+//! kept for 24 hours. A job with attachments is handed to the archive worker
+//! (archive.rs), which builds the ZIP that DownloadAttachments serves.
 
+pub mod archive;
 pub mod handlers;
 
 use crate::gojson::{Value, field_index, go_int, parse_document};
@@ -361,13 +361,12 @@ const LIVE_USER: &str = "EXISTS(SELECT 1 FROM users u WHERE u.id=data_exports.us
 
 impl Exports {
     pub fn new(pool: PgPool) -> Exports {
-        let archive_dir = std::env::var("DATA_EXPORT_DIR")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "./data/exports".into());
+        let archive_dir = archive_dir_from_env();
+        let upload_dir = crate::uploads::upload_dir_from_env();
+        archive::install(pool.clone(), &upload_dir, &archive_dir);
         Exports {
             pool,
-            upload_dir: crate::uploads::upload_dir_from_env(),
+            upload_dir,
             archive_dir,
         }
     }
@@ -508,7 +507,11 @@ impl Exports {
         {
             self.cleanup_superseded(&old).await;
         }
-        // kickArchiveWorker: the archive worker is not ported.
+        if attachment_status == "pending"
+            && let Some(worker) = archive::installed()
+        {
+            worker.kick();
+        }
         Ok(job)
     }
 
@@ -684,13 +687,30 @@ impl Exports {
     }
 }
 
-/// The row part of PurgeExpired (archive lease recovery and stale archive
-/// files go with the archive worker, which is not ported).
-pub async fn purge_expired(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM data_exports WHERE expires_at<=CURRENT_TIMESTAMP")
-        .execute(pool)
-        .await
-        .map(|_| ())
+/// PurgeExpired (archive lease recovery, the expired rows, stale archive
+/// files), then StartPendingArchives, as Go's startup and hourly sweep run
+/// them back to back. A failure to restart pending work is only logged.
+/// cfg.DataExport.Dir.
+fn archive_dir_from_env() -> String {
+    std::env::var("DATA_EXPORT_DIR")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "./data/exports".into())
+}
+
+pub async fn purge_expired(pool: &PgPool) -> Result<(), String> {
+    // Startup purges before the domains are built: the worker is made here
+    // then, from the same environment.
+    let worker = archive::install(
+        pool.clone(),
+        &crate::uploads::upload_dir_from_env(),
+        &archive_dir_from_env(),
+    );
+    let purged = worker.purge_expired().await;
+    if let Err(e) = worker.start_pending().await {
+        eprintln!("WARN data export archive recovery failed err={e}");
+    }
+    purged
 }
 
 #[cfg(test)]

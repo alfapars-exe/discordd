@@ -1,0 +1,1489 @@
+//! The attachment archive worker (repository/sqlite_data_export_archive.go
+//! on PostgreSQL): one background worker claims a pending export under a
+//! two-minute lease (renewed every 40 s), reserves bytes in the global
+//! budget, copies the snapshot's upload files into a stored ZIP with a
+//! manifest, and publishes it, or marks the export failed with a reason
+//! code. Expired leases are recovered and stale archive files removed by
+//! the purge, which also restarts pending work.
+//!
+//! The ZIP is written as Go's archive/zip writes it: stored entries with
+//! data descriptors, an extended-timestamp extra field and no zip64 (the
+//! per-archive cap stays far below 4 GiB by default).
+
+use crate::gojson::{Value, field_index, parse_document};
+use crate::goresp::json_string;
+use crate::gotime::{now_nanos, rfc3339_nanos};
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection, PgPool, Row};
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const DEFAULT_MAX_ARCHIVE_BYTES: i64 = 512 << 20;
+const DEFAULT_MAX_TOTAL_BYTES: i64 = 2 << 30;
+const MAX_ATTACHMENTS: usize = 10_000;
+const LEASE: Duration = Duration::from_secs(120);
+const WORK_LIMIT: Duration = Duration::from_secs(15 * 60);
+const NOTE: &str = "Encrypted attachments are preserved as opaque bytes. Their message ciphertext and local device keys are required to decrypt them.";
+const LIVE_USER: &str = "EXISTS(SELECT 1 FROM users u WHERE u.id=data_exports.user_id AND u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL))";
+
+/// The process-wide archive state (Go keeps it on the repository).
+pub struct Archive {
+    pool: PgPool,
+    upload_dir: String,
+    archive_dir: String,
+    max_bytes: i64,
+    max_total: i64,
+    running: Mutex<bool>,
+}
+
+static ARCHIVE: std::sync::OnceLock<Arc<Archive>> = std::sync::OnceLock::new();
+
+/// DATA_EXPORT_MAX_ARCHIVE_BYTES / DATA_EXPORT_MAX_TOTAL_ARCHIVE_BYTES
+/// (positive byte counts; anything else keeps the default here, where Go
+/// refuses to start).
+fn env_bytes(key: &str, default: i64) -> i64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
+}
+
+/// The worker for this process, made once.
+pub fn install(pool: PgPool, upload_dir: &str, archive_dir: &str) -> Arc<Archive> {
+    ARCHIVE
+        .get_or_init(|| {
+            Arc::new(Archive {
+                pool,
+                upload_dir: upload_dir.to_string(),
+                archive_dir: archive_dir.to_string(),
+                max_bytes: env_bytes("DATA_EXPORT_MAX_ARCHIVE_BYTES", DEFAULT_MAX_ARCHIVE_BYTES),
+                max_total: env_bytes(
+                    "DATA_EXPORT_MAX_TOTAL_ARCHIVE_BYTES",
+                    DEFAULT_MAX_TOTAL_BYTES,
+                ),
+                running: Mutex::new(false),
+            })
+        })
+        .clone()
+}
+
+pub fn installed() -> Option<Arc<Archive>> {
+    ARCHIVE.get().cloned()
+}
+
+type R<T> = Result<T, String>;
+
+fn db(e: sqlx::Error) -> String {
+    e.to_string()
+}
+
+fn ts(nanos: i128) -> String {
+    rfc3339_nanos(nanos)
+}
+
+fn lease_until() -> String {
+    ts(now_nanos() + LEASE.as_nanos() as i128)
+}
+
+/// exportIDPattern.
+fn valid_id(s: &str) -> bool {
+    s.len() == 48 && s.bytes().all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9'))
+}
+
+// ------------------------------------------------------------ storage
+
+/// EnsureDataExportStorage.
+pub fn ensure_storage(upload_dir: &str, archive_dir: &str) -> R<()> {
+    if upload_dir.trim().is_empty() || archive_dir.trim().is_empty() {
+        return Err("upload and export directories are required".into());
+    }
+    std::fs::create_dir_all(archive_dir).map_err(|e| format!("create export directory: {e}"))?;
+    let info = std::fs::symlink_metadata(archive_dir)
+        .map_err(|e| format!("stat export directory: {e}"))?;
+    if !info.is_dir() || info.file_type().is_symlink() {
+        return Err("export directory must be a real directory".into());
+    }
+    let abs = |p: &str| -> PathBuf {
+        let p = std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));
+        std::fs::canonicalize(&p).unwrap_or(p)
+    };
+    let (u, a) = (abs(upload_dir), abs(archive_dir));
+    if u == a || u.starts_with(&a) || a.starts_with(&u) {
+        return Err("export directory must be separate from upload directory".into());
+    }
+    Ok(())
+}
+
+/// openOwnedUpload: a regular file named by a canonical local upload URL.
+fn open_owned_upload(upload_dir: &str, url: &str) -> R<(std::fs::File, u64)> {
+    let name = url
+        .strip_prefix("/api/uploads/")
+        .ok_or("attachment reference is not a local upload")?;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '%'])
+        || name.contains('\0')
+    {
+        return Err("noncanonical upload reference".into());
+    }
+    let full =
+        crate::uploads::safe_join(upload_dir, name).ok_or("upload path is outside storage root")?;
+    let before = std::fs::symlink_metadata(&full).map_err(|_| "upload is not a regular file")?;
+    if !before.file_type().is_file() {
+        return Err("upload is not a regular file".into());
+    }
+    let file = std::fs::File::open(&full).map_err(|_| "upload is unavailable")?;
+    let after = file.metadata().map_err(|_| "upload changed during open")?;
+    if !after.is_file() || after.len() != before.len() {
+        return Err("upload changed during open".into());
+    }
+    Ok((file, after.len()))
+}
+
+// ------------------------------------------------------------ snapshot
+
+/// exportAttachment, as json.Unmarshal reads the stored snapshot.
+#[derive(Debug, Clone, Default)]
+struct Attachment {
+    id: String,
+    section: String,
+    message_id: String,
+    conversation_id: String,
+    filename: String,
+    file_url: String,
+    file_size: Option<i64>,
+    mime_type: Option<String>,
+    encryption_version: i64,
+    file_key_index: Option<i64>,
+}
+
+const FIELDS: &[&str] = &[
+    "id",
+    "section",
+    "message_id",
+    "conversation_id",
+    "filename",
+    "file_url",
+    "file_size",
+    "mime_type",
+    "created_at",
+    "encryption_version",
+    "file_key_index",
+];
+
+/// json.Unmarshal into []exportAttachment: None for any error.
+fn parse_snapshot(raw: &str) -> Option<Vec<Attachment>> {
+    let items = match parse_document(raw.as_bytes())? {
+        Value::Null => return Some(Vec::new()),
+        Value::Array(items) => items,
+        _ => return None,
+    };
+    let int = |v: &Value| match v {
+        Value::Num(n) => n.parse::<i64>().ok(),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let members = match item {
+            Value::Null => {
+                out.push(Attachment::default());
+                continue;
+            }
+            Value::Object(m) => m,
+            _ => return None,
+        };
+        let mut a = Attachment::default();
+        for (key, value) in members {
+            let Some(i) = field_index(FIELDS, &key) else {
+                continue;
+            };
+            let s = |a: &mut String| match &value {
+                Value::Str(s) => {
+                    *a = s.clone();
+                    true
+                }
+                Value::Null => true,
+                _ => false,
+            };
+            let ok = match i {
+                0 => s(&mut a.id),
+                1 => s(&mut a.section),
+                2 => s(&mut a.message_id),
+                3 => s(&mut a.conversation_id),
+                4 => s(&mut a.filename),
+                5 => s(&mut a.file_url),
+                6 | 10 => {
+                    let slot = if i == 6 {
+                        &mut a.file_size
+                    } else {
+                        &mut a.file_key_index
+                    };
+                    match &value {
+                        Value::Null => {
+                            *slot = None;
+                            true
+                        }
+                        v => int(v).map(|n| *slot = Some(n)).is_some(),
+                    }
+                }
+                7 => match &value {
+                    Value::Null => {
+                        a.mime_type = None;
+                        true
+                    }
+                    Value::Str(s) => {
+                        a.mime_type = Some(s.clone());
+                        true
+                    }
+                    _ => false,
+                },
+                8 => true,
+                _ => match &value {
+                    Value::Null => true,
+                    v => int(v).map(|n| a.encryption_version = n).is_some(),
+                },
+            };
+            if !ok {
+                return None;
+            }
+        }
+        out.push(a);
+    }
+    Some(out)
+}
+
+// ------------------------------------------------------------ manifest
+
+struct Entry<'a> {
+    a: &'a Attachment,
+    path: String,
+    size: i64,
+    sha256: String,
+}
+
+/// json.MarshalIndent(exportManifest, "", "  ").
+fn manifest(exported_at: i128, files: &[Entry]) -> String {
+    let mut s = String::from("{\n");
+    s.push_str("  \"format\": \"hichat-attachment-archive-v1\",\n");
+    s.push_str(&format!(
+        "  \"exported_at\": {},\n",
+        json_string(&ts(exported_at))
+    ));
+    if files.is_empty() {
+        s.push_str("  \"files\": [],\n");
+    } else {
+        s.push_str("  \"files\": [\n");
+        for (i, f) in files.iter().enumerate() {
+            let a = f.a;
+            s.push_str("    {\n");
+            let mut fields = vec![
+                ("id", json_string(&a.id)),
+                ("section", json_string(&a.section)),
+                ("message_id", json_string(&a.message_id)),
+                ("conversation_id", json_string(&a.conversation_id)),
+                ("path", json_string(&f.path)),
+                ("filename", json_string(&a.filename)),
+                ("file_size", f.size.to_string()),
+                (
+                    "mime_type",
+                    a.mime_type
+                        .as_deref()
+                        .map_or("null".to_string(), json_string),
+                ),
+                ("encryption_version", a.encryption_version.to_string()),
+            ];
+            if let Some(k) = a.file_key_index {
+                fields.push(("file_key_index", k.to_string()));
+            }
+            fields.push(("sha256", json_string(&f.sha256)));
+            let n = fields.len();
+            for (j, (k, v)) in fields.into_iter().enumerate() {
+                s.push_str(&format!(
+                    "      \"{k}\": {v}{}\n",
+                    if j + 1 < n { "," } else { "" }
+                ));
+            }
+            s.push_str(if i + 1 < files.len() {
+                "    },\n"
+            } else {
+                "    }\n"
+            });
+        }
+        s.push_str("  ],\n");
+    }
+    s.push_str(&format!(
+        "  \"encrypted_files_note\": {}\n}}",
+        json_string(NOTE)
+    ));
+    s
+}
+
+// ------------------------------------------------------------ zip
+
+/// The interruption checks Go makes through its context.
+#[derive(Clone)]
+struct Work {
+    cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl Work {
+    fn done(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst) || Instant::now() >= self.deadline
+    }
+}
+
+struct ZipEntry {
+    name: String,
+    time: u16,
+    date: u16,
+    extra: [u8; 9],
+    crc: u32,
+    size: u32,
+    offset: u32,
+}
+
+/// archive/zip's Writer over a byte-capped file (archiveLimitWriter).
+struct Zip {
+    out: std::io::BufWriter<LimitWriter>,
+    count: u64,
+    dir: Vec<ZipEntry>,
+}
+
+struct LimitWriter {
+    file: std::fs::File,
+    limit: i64,
+    written: i64,
+}
+
+impl Write for LimitWriter {
+    fn write(&mut self, p: &[u8]) -> std::io::Result<usize> {
+        if p.len() as i64 > self.limit - self.written {
+            return Err(std::io::Error::other("attachment archive quota exceeded"));
+        }
+        let n = self.file.write(p)?;
+        self.written += n as i64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn dos_time(nanos: i128) -> (u16, u16, u32) {
+    let secs = nanos.div_euclid(1_000_000_000) as i64;
+    let (y, m, d) = crate::gotime::civil(secs.div_euclid(86_400));
+    let sod = secs.rem_euclid(86_400);
+    let date = (d as i64 + ((m as i64) << 5) + ((y - 1980) << 9)) as u16;
+    let time = ((sod % 60) / 2 + ((sod / 60 % 60) << 5) + ((sod / 3600) << 11)) as u16;
+    (time, date, secs as u32)
+}
+
+impl Zip {
+    fn put(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.out.write_all(b)?;
+        self.count += b.len() as u64;
+        Ok(())
+    }
+
+    /// CreateHeader for a stored entry: the local header with a data
+    /// descriptor to follow.
+    fn header(&mut self, name: &str, modified: i128) -> std::io::Result<()> {
+        let (time, date, unix) = dos_time(modified);
+        let mut extra = [0u8; 9];
+        extra[..2].copy_from_slice(&0x5455u16.to_le_bytes());
+        extra[2..4].copy_from_slice(&5u16.to_le_bytes());
+        extra[4] = 1;
+        extra[5..].copy_from_slice(&unix.to_le_bytes());
+        let offset = self.count as u32;
+        let mut h = Vec::with_capacity(30 + name.len() + 9);
+        h.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        h.extend_from_slice(&20u16.to_le_bytes());
+        h.extend_from_slice(&0x8u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&time.to_le_bytes());
+        h.extend_from_slice(&date.to_le_bytes());
+        h.extend_from_slice(&[0u8; 12]);
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&9u16.to_le_bytes());
+        h.extend_from_slice(name.as_bytes());
+        h.extend_from_slice(&extra);
+        self.put(&h)?;
+        self.dir.push(ZipEntry {
+            name: name.to_string(),
+            time,
+            date,
+            extra,
+            crc: 0,
+            size: 0,
+            offset,
+        });
+        Ok(())
+    }
+
+    /// fileWriter.close: the data descriptor.
+    fn finish_entry(&mut self, crc: u32, size: u64) -> std::io::Result<()> {
+        let e = self.dir.last_mut().expect("entry");
+        e.crc = crc;
+        e.size = size as u32;
+        let mut d = Vec::with_capacity(16);
+        d.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+        d.extend_from_slice(&crc.to_le_bytes());
+        d.extend_from_slice(&(size as u32).to_le_bytes());
+        d.extend_from_slice(&(size as u32).to_le_bytes());
+        self.put(&d)
+    }
+
+    /// Writer.Close: the central directory and its end record.
+    fn close(mut self) -> std::io::Result<std::fs::File> {
+        let start = self.count;
+        let dir = std::mem::take(&mut self.dir);
+        for e in &dir {
+            let mut h = Vec::with_capacity(46 + e.name.len() + 9);
+            h.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            h.extend_from_slice(&20u16.to_le_bytes());
+            h.extend_from_slice(&20u16.to_le_bytes());
+            h.extend_from_slice(&0x8u16.to_le_bytes());
+            h.extend_from_slice(&0u16.to_le_bytes());
+            h.extend_from_slice(&e.time.to_le_bytes());
+            h.extend_from_slice(&e.date.to_le_bytes());
+            h.extend_from_slice(&e.crc.to_le_bytes());
+            h.extend_from_slice(&e.size.to_le_bytes());
+            h.extend_from_slice(&e.size.to_le_bytes());
+            h.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
+            h.extend_from_slice(&9u16.to_le_bytes());
+            h.extend_from_slice(&0u16.to_le_bytes());
+            h.extend_from_slice(&[0u8; 4]);
+            h.extend_from_slice(&0u32.to_le_bytes());
+            h.extend_from_slice(&e.offset.to_le_bytes());
+            h.extend_from_slice(e.name.as_bytes());
+            h.extend_from_slice(&e.extra);
+            self.put(&h)?;
+        }
+        let size = (self.count - start) as u32;
+        let records = dir.len().min(0xffff) as u16;
+        let mut end = Vec::with_capacity(22);
+        end.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        end.extend_from_slice(&[0u8; 4]);
+        end.extend_from_slice(&records.to_le_bytes());
+        end.extend_from_slice(&records.to_le_bytes());
+        end.extend_from_slice(&size.to_le_bytes());
+        end.extend_from_slice(&(start as u32).to_le_bytes());
+        end.extend_from_slice(&0u16.to_le_bytes());
+        self.put(&end)?;
+        let w = self.out.into_inner().map_err(|e| e.into_error())?;
+        Ok(w.file)
+    }
+}
+
+// ------------------------------------------------------------ the worker
+
+struct Job {
+    id: String,
+    user_id: String,
+    payload: String,
+    worker: String,
+    /// The stored expiry in PostgreSQL's text form, bound back unchanged.
+    expires_at: String,
+}
+
+enum ReserveError {
+    Quota,
+    Other,
+}
+
+impl Archive {
+    fn configured(&self) -> bool {
+        !self.upload_dir.is_empty() && !self.archive_dir.is_empty()
+    }
+
+    /// StartPendingArchives.
+    pub async fn start_pending(self: &Arc<Self>) -> R<()> {
+        if !self.configured() {
+            return Ok(());
+        }
+        ensure_storage(&self.upload_dir, &self.archive_dir)?;
+        match tokio::time::timeout(Duration::from_secs(5), self.recover_expired_leases()).await {
+            Ok(r) => r?,
+            Err(_) => return Err("context deadline exceeded".into()),
+        }
+        self.kick();
+        Ok(())
+    }
+
+    /// kickArchiveWorker: at most one worker; a pending job committed while
+    /// the last one was finishing starts another.
+    pub fn kick(self: &Arc<Self>) {
+        if !self.configured() {
+            return;
+        }
+        {
+            let mut running = self.running.lock().expect("archive worker lock");
+            if *running {
+                return;
+            }
+            *running = true;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let work = Work {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                deadline: Instant::now() + WORK_LIMIT,
+            };
+            me.worker_loop(&work).await;
+            *me.running.lock().expect("archive worker lock") = false;
+            let pending = tokio::time::timeout(Duration::from_secs(5), me.has_pending()).await;
+            if matches!(pending, Ok(Ok(true))) {
+                me.kick();
+            }
+        });
+    }
+
+    async fn has_pending(&self) -> R<bool> {
+        let sql = format!(
+            "SELECT 1 FROM data_exports WHERE status='ready' AND attachment_status='pending' AND expires_at>CURRENT_TIMESTAMP \
+             AND NOT EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.user_id=data_exports.user_id AND r.state='building') AND {LIVE_USER} LIMIT 1"
+        );
+        let row: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        Ok(row.is_some())
+    }
+
+    async fn has_building(&self) -> R<bool> {
+        let row: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM data_export_archive_reservations WHERE state='building' LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(row.is_some())
+    }
+
+    async fn worker_loop(self: &Arc<Self>, work: &Work) {
+        while !work.done() {
+            let job = match self.claim().await {
+                Ok(j) => j,
+                Err(_) => return,
+            };
+            let Some(job) = job else {
+                if !matches!(self.has_building().await, Ok(true)) {
+                    return;
+                }
+                let left = work.deadline.saturating_duration_since(Instant::now());
+                if left < Duration::from_secs(30) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), self.recover_expired_leases())
+                    .await;
+                continue;
+            };
+            self.process(work, job).await;
+        }
+    }
+
+    /// claimPendingArchive.
+    async fn claim(&self) -> R<Option<Job>> {
+        loop {
+            let sql = format!(
+                "SELECT id,user_id,COALESCE(attachment_payload,''),CAST(expires_at AS TEXT) FROM data_exports WHERE status='ready' AND attachment_status='pending' AND expires_at>CURRENT_TIMESTAMP \
+                 AND NOT EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.user_id=data_exports.user_id AND r.state='building') AND {LIVE_USER} ORDER BY created_at,id LIMIT 1"
+            );
+            let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db)?
+            else {
+                return Ok(None);
+            };
+            let mut job = Job {
+                id: row.get(0),
+                user_id: row.get(1),
+                payload: row.get(2),
+                expires_at: row.get(3),
+                worker: crate::auth::repo::random_hex(24),
+            };
+            enum Claim {
+                Ok,
+                Quota,
+                Gone,
+            }
+            let outcome: Result<Claim, sqlx::Error> = async {
+                let mut conn = self.pool.acquire().await?;
+                let mut tx = conn.begin().await?;
+                let budget = sqlx::query(
+                    "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes+1 WHERE id=1 AND reserved_bytes+1<=$1",
+                )
+                .bind(self.max_total)
+                .execute(&mut *tx)
+                .await?;
+                if budget.rows_affected() != 1 {
+                    return Ok(Claim::Quota);
+                }
+                sqlx::query(
+                    "INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,lease_until) \
+                     VALUES($1,$2,1,'building',$3::timestamptz,$4,$5::timestamptz)",
+                )
+                .bind(&job.id)
+                .bind(&job.user_id)
+                .bind(&job.expires_at)
+                .bind(&job.worker)
+                .bind(lease_until())
+                .execute(&mut *tx)
+                .await?;
+                let changed = sqlx::query(
+                    "UPDATE data_exports SET attachment_status='building',attachment_error=NULL WHERE id=$1 AND attachment_status='pending' AND expires_at>CURRENT_TIMESTAMP \
+                     AND NOT EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.user_id=data_exports.user_id AND r.state='building' AND r.job_id<>data_exports.id)",
+                )
+                .bind(&job.id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if changed != 1 {
+                    return Ok(Claim::Gone);
+                }
+                tx.commit().await?;
+                Ok(Claim::Ok)
+            }
+            .await;
+            match outcome {
+                Ok(Claim::Gone) => continue,
+                Ok(Claim::Quota) => {
+                    let _ = sqlx::query(
+                        "UPDATE data_exports SET attachment_status='failed',attachment_error='quota_exceeded' WHERE id=$1 AND attachment_status='pending'",
+                    )
+                    .bind(&job.id)
+                    .execute(&self.pool)
+                    .await;
+                    continue;
+                }
+                Err(e) => return Err(db(e)),
+                Ok(Claim::Ok) => {
+                    job.payload = std::mem::take(&mut job.payload);
+                    return Ok(Some(job));
+                }
+            }
+        }
+    }
+
+    /// processPendingArchive.
+    async fn process(self: &Arc<Self>, parent: &Work, job: Job) {
+        let work = Work {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: parent.deadline,
+        };
+        let heartbeat = {
+            let me = self.clone();
+            let (id, worker, cancelled) =
+                (job.id.clone(), job.worker.clone(), work.cancelled.clone());
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(LEASE / 3);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let r = sqlx::query(
+                        "UPDATE data_export_archive_reservations SET lease_until=$1::timestamptz WHERE job_id=$2 AND lease_owner=$3 AND state='building'",
+                    )
+                    .bind(lease_until())
+                    .bind(&id)
+                    .bind(&worker)
+                    .execute(&me.pool)
+                    .await;
+                    if !matches!(r, Ok(ref d) if d.rows_affected() == 1) {
+                        cancelled.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+            })
+        };
+        let keep = self.process_inner(&work, &job).await;
+        heartbeat.abort();
+        if !keep {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), self.release(&job.id, &job.worker))
+                    .await;
+        }
+    }
+
+    /// The body of processPendingArchive; true when the reservation stays.
+    async fn process_inner(self: &Arc<Self>, work: &Work, job: &Job) -> bool {
+        if work.done() {
+            self.fail(&job.id, &job.worker, "worker_interrupted").await;
+            return false;
+        }
+        if job.payload.is_empty() {
+            self.fail(&job.id, &job.worker, "snapshot_unavailable")
+                .await;
+            return false;
+        }
+        let attachments = match parse_snapshot(&job.payload) {
+            Some(a) if !a.is_empty() => a,
+            _ => {
+                self.fail(&job.id, &job.worker, "invalid_snapshot").await;
+                return false;
+            }
+        };
+        if attachments.len() > MAX_ATTACHMENTS {
+            self.fail(&job.id, &job.worker, "too_many_attachments")
+                .await;
+            return false;
+        }
+        let reservation = match self.estimate_and_reserve(work, job, &attachments).await {
+            Ok(r) => r,
+            Err(e) => {
+                let mut code = match e {
+                    ReserveError::Quota => "quota_exceeded",
+                    ReserveError::Other => "archive_unavailable",
+                };
+                if work.done() {
+                    code = "worker_interrupted";
+                }
+                self.fail(&job.id, &job.worker, code).await;
+                return false;
+            }
+        };
+        let built = {
+            let me = self.clone();
+            let (w, id, gen_) = (work.clone(), job.id.clone(), job.worker.clone());
+            tokio::task::spawn_blocking(move || me.build(&w, &id, &attachments, &gen_, reservation))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        };
+        let (tmp, size) = match built {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                self.fail(&job.id, &job.worker, "invalid_snapshot").await;
+                return false;
+            }
+            Err(_) => {
+                self.fail(&job.id, &job.worker, "archive_failed").await;
+                return false;
+            }
+        };
+        match self.publish(job, &tmp, size, reservation).await {
+            Ok(()) => true,
+            Err(Publish::Ambiguous) => true,
+            Err(Publish::Failed) => {
+                let _ = std::fs::remove_file(self.final_path(&job.id, &job.worker));
+                let _ = std::fs::remove_file(&tmp);
+                self.fail(&job.id, &job.worker, "archive_failed").await;
+                false
+            }
+        }
+    }
+
+    fn final_path(&self, id: &str, generation: &str) -> PathBuf {
+        Path::new(&self.archive_dir).join(format!("{id}-{generation}.zip"))
+    }
+
+    /// estimateAndReserve.
+    async fn estimate_and_reserve(
+        &self,
+        work: &Work,
+        job: &Job,
+        attachments: &[Attachment],
+    ) -> Result<i64, ReserveError> {
+        let mut total: i64 = 0;
+        let mut entries = Vec::with_capacity(attachments.len());
+        for (i, a) in attachments.iter().enumerate() {
+            if work.done() {
+                return Err(ReserveError::Other);
+            }
+            let (_, size) = open_owned_upload(&self.upload_dir, &a.file_url)
+                .map_err(|_| ReserveError::Other)?;
+            let size = size as i64;
+            if a.file_size.is_some_and(|s| s != size) {
+                return Err(ReserveError::Other);
+            }
+            if size > self.max_bytes - total {
+                return Err(ReserveError::Quota);
+            }
+            total += size;
+            entries.push(Entry {
+                a,
+                path: format!("files/{:06}.bin", i + 1),
+                size,
+                sha256: "0".repeat(64),
+            });
+        }
+        let manifest_len = manifest(now_nanos(), &entries).len() as i64;
+        let mut reserve = total + manifest_len + (attachments.len() as i64 + 1) * 256 + (64 << 10);
+        if reserve <= 0 {
+            reserve = 1;
+        }
+        if reserve > self.max_bytes {
+            return Err(ReserveError::Quota);
+        }
+        self.reserve_budget(job, reserve).await?;
+        Ok(reserve)
+    }
+
+    /// reserveArchiveBudget.
+    async fn reserve_budget(&self, job: &Job, amount: i64) -> Result<(), ReserveError> {
+        let r: Result<Result<(), ReserveError>, sqlx::Error> = async {
+            let mut conn = self.pool.acquire().await?;
+            let mut tx = conn.begin().await?;
+            sqlx::query("UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1")
+                .execute(&mut *tx)
+                .await?;
+            let previous: Option<i64> = sqlx::query_scalar(
+                "SELECT reserved_bytes FROM data_export_archive_reservations WHERE job_id=$1 AND user_id=$2 AND state='building' AND lease_owner=$3",
+            )
+            .bind(&job.id)
+            .bind(&job.user_id)
+            .bind(&job.worker)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let delta = amount - previous.unwrap_or(0);
+            let changed = sqlx::query(
+                "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes+$1 WHERE id=1 AND reserved_bytes+$1>=0 AND reserved_bytes+$1<=$2",
+            )
+            .bind(delta)
+            .bind(self.max_total)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if changed != 1 {
+                return Ok(Err(ReserveError::Quota));
+            }
+            if previous.is_none() {
+                sqlx::query(
+                    "INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,lease_until) \
+                     VALUES($1,$2,$3,'building',$4::timestamptz,$5,$6::timestamptz)",
+                )
+                .bind(&job.id)
+                .bind(&job.user_id)
+                .bind(amount)
+                .bind(&job.expires_at)
+                .bind(&job.worker)
+                .bind(lease_until())
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                let changed = sqlx::query(
+                    "UPDATE data_export_archive_reservations SET reserved_bytes=$1,lease_until=$2::timestamptz WHERE job_id=$3 AND user_id=$4 AND state='building' AND lease_owner=$5",
+                )
+                .bind(amount)
+                .bind(lease_until())
+                .bind(&job.id)
+                .bind(&job.user_id)
+                .bind(&job.worker)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if changed != 1 {
+                    return Ok(Err(ReserveError::Other));
+                }
+            }
+            tx.commit().await?;
+            Ok(Ok(()))
+        }
+        .await;
+        r.unwrap_or(Err(ReserveError::Other))
+    }
+
+    /// buildAttachmentArchive: the temporary ZIP's path and size, None for
+    /// an empty snapshot.
+    fn build(
+        &self,
+        work: &Work,
+        job_id: &str,
+        attachments: &[Attachment],
+        generation: &str,
+        byte_limit: i64,
+    ) -> R<Option<(PathBuf, i64)>> {
+        if attachments.is_empty() {
+            return Ok(None);
+        }
+        if attachments.len() > MAX_ATTACHMENTS {
+            return Err("too many attachments for export".into());
+        }
+        if !self.configured() {
+            return Err("binary data export storage is not configured".into());
+        }
+        ensure_storage(&self.upload_dir, &self.archive_dir)?;
+        if !valid_id(generation) {
+            return Err("invalid archive generation".into());
+        }
+        let limit = if byte_limit <= 0 || byte_limit > self.max_bytes {
+            self.max_bytes
+        } else {
+            byte_limit
+        };
+        let tmp = Path::new(&self.archive_dir).join(format!(
+            ".tmp-{job_id}-{generation}-{}.zip",
+            u32::from_str_radix(&crate::auth::repo::random_hex(4), 16).unwrap_or(0)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create export archive: {e}"))?;
+        let result = self.write_zip(work, file, attachments, limit);
+        match result {
+            Ok(file) => {
+                let synced = file.sync_all();
+                drop(file);
+                let size = std::fs::metadata(&tmp).map(|m| m.len() as i64);
+                match (synced, size) {
+                    (Ok(()), Ok(size)) if size <= limit => Ok(Some((tmp, size))),
+                    _ => {
+                        let _ = std::fs::remove_file(&tmp);
+                        Err("attachment archive exceeds configured limit".into())
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+
+    fn write_zip(
+        &self,
+        work: &Work,
+        file: std::fs::File,
+        attachments: &[Attachment],
+        limit: i64,
+    ) -> R<std::fs::File> {
+        let exported_at = now_nanos();
+        let mut zip = Zip {
+            out: std::io::BufWriter::with_capacity(
+                4096,
+                LimitWriter {
+                    file,
+                    limit,
+                    written: 0,
+                },
+            ),
+            count: 0,
+            dir: Vec::new(),
+        };
+        let io = |e: std::io::Error| e.to_string();
+        let mut total: i64 = 0;
+        let mut entries = Vec::with_capacity(attachments.len());
+        let mut buf = vec![0u8; 64 * 1024];
+        for (i, a) in attachments.iter().enumerate() {
+            if work.done() {
+                return Err("context canceled".into());
+            }
+            let (mut source, size) = open_owned_upload(&self.upload_dir, &a.file_url)
+                .map_err(|e| format!("open attachment {}: {e}", a.id))?;
+            let size = size as i64;
+            if a.file_size.is_some_and(|s| s != size) {
+                return Err(format!("attachment {} size changed", a.id));
+            }
+            if size > self.max_bytes - total {
+                return Err("attachment archive exceeds configured limit".into());
+            }
+            let path = format!("files/{:06}.bin", i + 1);
+            zip.header(&path, now_nanos()).map_err(io)?;
+            let mut digest = Sha256::new();
+            let mut crc = flate2::Crc::new();
+            let mut written: i64 = 0;
+            loop {
+                if work.done() {
+                    return Err("context canceled".into());
+                }
+                let n = source.read(&mut buf).map_err(io)?;
+                if n == 0 {
+                    break;
+                }
+                if n as i64 > self.max_bytes - total - written {
+                    return Err("attachment archive exceeds configured limit".into());
+                }
+                zip.put(&buf[..n]).map_err(io)?;
+                digest.update(&buf[..n]);
+                crc.update(&buf[..n]);
+                written += n as i64;
+            }
+            if written != size {
+                return Err(format!("attachment {} changed while exporting", a.id));
+            }
+            zip.finish_entry(crc.sum(), written as u64).map_err(io)?;
+            total += written;
+            entries.push(Entry {
+                a,
+                path,
+                size: written,
+                sha256: digest
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            });
+        }
+        let body = manifest(exported_at, &entries);
+        zip.header("manifest.json", exported_at).map_err(io)?;
+        let mut crc = flate2::Crc::new();
+        crc.update(body.as_bytes());
+        zip.put(body.as_bytes()).map_err(io)?;
+        zip.finish_entry(crc.sum(), body.len() as u64).map_err(io)?;
+        zip.close()
+            .map_err(|e| format!("finalize export archive: {e}"))
+    }
+
+    /// publishArchive.
+    async fn publish(
+        &self,
+        job: &Job,
+        tmp: &Path,
+        size: i64,
+        reserved: i64,
+    ) -> Result<(), Publish> {
+        let final_path = self.final_path(&job.id, &job.worker);
+        let mut renamed = false;
+        let r: Result<bool, sqlx::Error> = async {
+            let mut conn = self.pool.acquire().await?;
+            let mut tx = conn.begin().await?;
+            let status: Option<String> = sqlx::query_scalar(
+                "SELECT attachment_status FROM data_exports WHERE id=$1 AND user_id=$2 AND expires_at>CURRENT_TIMESTAMP",
+            )
+            .bind(&job.id)
+            .bind(&job.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if status.as_deref() != Some("building") {
+                return Ok(false);
+            }
+            let delta = reserved - size;
+            let changed = sqlx::query(
+                "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes-$1 WHERE id=1 AND reserved_bytes>=$2 AND reserved_bytes-$1<=$3",
+            )
+            .bind(delta)
+            .bind(reserved)
+            .bind(self.max_total)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if changed != 1 {
+                return Ok(false);
+            }
+            let changed = sqlx::query(
+                "UPDATE data_export_archive_reservations SET reserved_bytes=$1,state='ready',lease_until=NULL WHERE job_id=$2 AND user_id=$3 AND state='building' AND lease_owner=$4",
+            )
+            .bind(size)
+            .bind(&job.id)
+            .bind(&job.user_id)
+            .bind(&job.worker)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if changed != 1 {
+                return Ok(false);
+            }
+            let sql = format!(
+                "UPDATE data_exports SET attachment_status='ready',attachment_error=NULL WHERE id=$1 AND user_id=$2 AND attachment_status='building' AND expires_at>CURRENT_TIMESTAMP AND {LIVE_USER} \
+                 AND EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.job_id=data_exports.id AND r.state='ready' AND r.lease_owner=$3)"
+            );
+            let changed = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&job.id)
+                .bind(&job.user_id)
+                .bind(&job.worker)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            if changed != 1 {
+                return Ok(false);
+            }
+            if std::fs::rename(tmp, &final_path).is_err() {
+                return Ok(false);
+            }
+            renamed = true;
+            match tx.commit().await {
+                Ok(()) => Ok(true),
+                Err(e) => Err(e),
+            }
+        }
+        .await;
+        match r {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Publish::Failed),
+            Err(_) if renamed => Err(Publish::Ambiguous),
+            Err(_) => Err(Publish::Failed),
+        }
+    }
+
+    /// failArchive.
+    async fn fail(&self, id: &str, worker: &str, code: &str) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query(
+                "UPDATE data_exports SET attachment_status='failed',attachment_error=$1 WHERE id=$2 AND attachment_status='building' \
+                 AND EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.job_id=data_exports.id AND r.state='building' AND r.lease_owner=$3)",
+            )
+            .bind(code)
+            .bind(id)
+            .bind(worker)
+            .execute(&self.pool),
+        )
+        .await;
+    }
+
+    /// releaseArchiveReservation (`worker` "" releases a non-building one).
+    async fn release(&self, id: &str, worker: &str) -> R<()> {
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        let mut tx = conn.begin().await.map_err(db)?;
+        sqlx::query(
+            "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let Some(row) = sqlx::query(
+            "SELECT reserved_bytes,state,COALESCE(lease_owner,'') FROM data_export_archive_reservations WHERE job_id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        else {
+            return Ok(());
+        };
+        let (amount, state, owner): (i64, String, String) = (row.get(0), row.get(1), row.get(2));
+        if !worker.is_empty() && (state != "building" || owner != worker) {
+            return Ok(());
+        }
+        if worker.is_empty() && state == "building" {
+            return Ok(());
+        }
+        let changed = sqlx::query(
+            "DELETE FROM data_export_archive_reservations WHERE job_id=$1 AND state=$2 AND COALESCE(lease_owner,'')=$3",
+        )
+        .bind(id)
+        .bind(&state)
+        .bind(&owner)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        if changed != 1 {
+            return tx.commit().await.map_err(db);
+        }
+        let changed = sqlx::query(
+            "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes-$1 WHERE id=1 AND reserved_bytes>=$1",
+        )
+        .bind(amount)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        if changed != 1 {
+            return Err("archive budget ledger is inconsistent".into());
+        }
+        tx.commit().await.map_err(db)
+    }
+
+    /// recoverExpiredArchiveLeases.
+    async fn recover_expired_leases(&self) -> R<()> {
+        {
+            let mut conn = self.pool.acquire().await.map_err(db)?;
+            let mut tx = conn.begin().await.map_err(db)?;
+            recover_tx(&mut tx).await.map_err(db)?;
+            tx.commit().await.map_err(db)?;
+        }
+        self.remove_stale().await
+    }
+
+    /// PurgeExpired.
+    pub async fn purge_expired(&self) -> R<()> {
+        if self.configured() {
+            ensure_storage(&self.upload_dir, &self.archive_dir)?;
+            self.recover_expired_leases().await?;
+        }
+        sqlx::query("DELETE FROM data_exports WHERE expires_at<=CURRENT_TIMESTAMP")
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        self.remove_stale().await
+    }
+
+    /// removeStaleArchives.
+    async fn remove_stale(&self) -> R<()> {
+        if self.archive_dir.is_empty() {
+            return Ok(());
+        }
+        let entries = match std::fs::read_dir(&self.archive_dir) {
+            Ok(d) => d
+                .filter_map(Result::ok)
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e))
+                .collect::<Vec<_>>(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let pairs = |rows: Vec<sqlx::postgres::PgRow>| -> HashSet<String> {
+            rows.iter()
+                .map(|r| {
+                    format!(
+                        "{}-{}",
+                        r.get::<String, _>(0),
+                        r.get::<Option<String>, _>(1).unwrap_or_default()
+                    )
+                })
+                .collect()
+        };
+        let sql = format!(
+            "SELECT e.id,r.lease_owner FROM data_exports e JOIN data_export_archive_reservations r ON r.job_id=e.id AND r.user_id=e.user_id AND r.state='ready' \
+             WHERE e.status='ready' AND e.attachment_status='ready' AND e.expires_at>CURRENT_TIMESTAMP AND {}",
+            LIVE_USER.replace("data_exports.user_id", "e.user_id")
+        );
+        let mut active = pairs(
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db)?,
+        );
+        let building = pairs(
+            sqlx::query(
+                "SELECT job_id,lease_owner FROM data_export_archive_reservations WHERE state='building'",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?,
+        );
+        // job -> (generation, expires as micros)
+        let mut abandoned: HashMap<String, (String, i64)> = HashMap::new();
+        let lease_rows = |state: &'static str| {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT job_id,COALESCE(lease_owner,''),{} FROM data_export_archive_reservations WHERE state='{state}'",
+                crate::epoch_micros!("expires_at")
+            )))
+            .fetch_all(&self.pool)
+        };
+        for r in lease_rows("abandoned").await.map_err(db)? {
+            abandoned.insert(r.get(0), (r.get(1), r.get(2)));
+        }
+        let mut orphaned = Vec::new();
+        for r in lease_rows("ready").await.map_err(db)? {
+            let (id, generation, expires): (String, String, i64) = (r.get(0), r.get(1), r.get(2));
+            if !active.contains(&format!("{id}-{generation}")) {
+                orphaned.push((id, generation, expires));
+            }
+        }
+        for (id, generation, expires) in orphaned {
+            let (marked, is_active) = self.abandon_orphan(&id, &generation).await?;
+            if marked {
+                abandoned.insert(id, (generation, expires));
+            } else if is_active {
+                active.insert(format!("{id}-{generation}"));
+            }
+        }
+        let now_micros = (now_nanos() / 1000) as i64;
+        let fresh = |id: &str, generation: &str| {
+            abandoned
+                .get(id)
+                .is_some_and(|(g, exp)| g == generation && now_micros < *exp)
+        };
+        for (name, entry) in &entries {
+            let regular = entry.metadata().is_ok_and(|m| m.is_file());
+            if let Some(rest) = name.strip_prefix(".tmp-") {
+                if rest.len() > 48 + 1 + 48 && rest.is_char_boundary(97) {
+                    let (id, generation) = (&rest[..48], &rest[49..97]);
+                    if building.contains(&format!("{id}-{generation}")) || fresh(id, generation) {
+                        continue;
+                    }
+                    if regular {
+                        let _ = std::fs::remove_file(Path::new(&self.archive_dir).join(name));
+                    }
+                }
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".zip") else {
+                continue;
+            };
+            let parts: Vec<&str> = stem.split('-').collect();
+            if parts.len() != 2 || !valid_id(parts[0]) || !valid_id(parts[1]) {
+                continue;
+            }
+            let key = format!("{}-{}", parts[0], parts[1]);
+            if active.contains(&key) || building.contains(&key) || fresh(parts[0], parts[1]) {
+                continue;
+            }
+            if regular {
+                let _ = std::fs::remove_file(Path::new(&self.archive_dir).join(name));
+            }
+        }
+        let remaining: Vec<String> = std::fs::read_dir(&self.archive_dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        for (id, (generation, expires)) in &abandoned {
+            if now_micros < *expires {
+                continue;
+            }
+            let prefix = format!(".tmp-{id}-{generation}-");
+            let zip = format!("{id}-{generation}.zip");
+            if !remaining
+                .iter()
+                .any(|n| n.starts_with(&prefix) || *n == zip)
+            {
+                let _ = self.release(id, "").await;
+            }
+        }
+        Ok(())
+    }
+
+    /// abandonOrphanedReadyArchive: (marked abandoned, still active).
+    async fn abandon_orphan(&self, id: &str, generation: &str) -> R<(bool, bool)> {
+        let live = "u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)";
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        let mut tx = conn.begin().await.map_err(db)?;
+        sqlx::query(
+            "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let changed = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE data_export_archive_reservations SET state='abandoned',lease_until=NULL WHERE job_id=$1 AND lease_owner=$2 AND state='ready' \
+             AND NOT EXISTS(SELECT 1 FROM data_exports e JOIN users u ON u.id=e.user_id WHERE e.id=data_export_archive_reservations.job_id AND e.user_id=data_export_archive_reservations.user_id \
+             AND e.status='ready' AND e.attachment_status='ready' AND e.expires_at>CURRENT_TIMESTAMP AND {live})"
+        )))
+        .bind(id)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+        if changed == 1 {
+            tx.commit().await.map_err(db)?;
+            return Ok((true, false));
+        }
+        let exists: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM data_exports e JOIN data_export_archive_reservations r ON r.job_id=e.id AND r.user_id=e.user_id AND r.state='ready' AND r.lease_owner=$1 \
+             JOIN users u ON u.id=e.user_id WHERE e.id=$2 AND e.status='ready' AND e.attachment_status='ready' AND e.expires_at>CURRENT_TIMESTAMP AND {live}"
+        )))
+        .bind(generation)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok((false, exists.is_some()))
+    }
+}
+
+enum Publish {
+    Failed,
+    Ambiguous,
+}
+
+/// The transaction of recoverExpiredArchiveLeases.
+async fn recover_tx(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1")
+        .execute(&mut *tx)
+        .await?;
+    let now = ts(now_nanos());
+    let expired: Vec<String> = sqlx::query_scalar(
+        "SELECT job_id FROM data_export_archive_reservations WHERE state='building' AND lease_until<=$1::timestamptz",
+    )
+    .bind(&now)
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in expired {
+        let now = now_nanos();
+        let keep_until = ts(now + (WORK_LIMIT + LEASE).as_nanos() as i128);
+        let changed = sqlx::query(
+            "UPDATE data_export_archive_reservations SET state='abandoned',lease_until=NULL,expires_at=$1::timestamptz WHERE job_id=$2 AND state='building' AND lease_until<=$3::timestamptz",
+        )
+        .bind(keep_until)
+        .bind(&id)
+        .bind(ts(now))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed == 0 {
+            continue;
+        }
+        sqlx::query(
+            "UPDATE data_exports SET attachment_status='failed',attachment_error='worker_interrupted' WHERE id=$1 AND attachment_status='building' \
+             AND EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.job_id=data_exports.id AND r.state='abandoned')",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE data_exports SET attachment_status='failed',attachment_error='worker_interrupted' WHERE attachment_status='building' \
+         AND NOT EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.job_id=data_exports.id)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE data_export_archive_budget SET reserved_bytes=COALESCE((SELECT SUM(reserved_bytes) FROM data_export_archive_reservations),0) WHERE id=1",
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_decodes_like_unmarshal() {
+        let a = parse_snapshot(r#"[{"ID":"a","file_url":"/api/uploads/x","file_size":3,"mime_type":null,"created_at":{"x":1},"encryption_version":1,"file_key_index":2}]"#).unwrap();
+        assert_eq!(a[0].id, "a");
+        assert_eq!(a[0].file_size, Some(3));
+        assert_eq!(a[0].file_key_index, Some(2));
+        assert!(parse_snapshot("null").unwrap().is_empty());
+        assert!(parse_snapshot(r#"[{"file_size":1.5}]"#).is_none());
+        assert!(parse_snapshot(r#"[{"id":5}]"#).is_none());
+        assert!(parse_snapshot("{}").is_none());
+    }
+
+    #[test]
+    fn manifest_indents_like_go() {
+        let a = Attachment {
+            id: "a1".into(),
+            section: "channel_attachments".into(),
+            filename: "<x>".into(),
+            ..Default::default()
+        };
+        let m = manifest(
+            0,
+            &[Entry {
+                a: &a,
+                path: "files/000001.bin".into(),
+                size: 3,
+                sha256: "0".repeat(64),
+            }],
+        );
+        assert!(m.starts_with("{\n  \"format\": \"hichat-attachment-archive-v1\",\n  \"exported_at\": \"1970-01-01T00:00:00Z\",\n  \"files\": [\n    {\n      \"id\": \"a1\",\n"));
+        assert!(m.contains("\"filename\": \"\\u003cx\\u003e\",\n"));
+        assert!(m.contains("\"mime_type\": null,\n"));
+        assert!(m.ends_with("    }\n  ],\n  \"encrypted_files_note\": \"Encrypted attachments are preserved as opaque bytes. Their message ciphertext and local device keys are required to decrypt them.\"\n}"));
+    }
+
+    #[test]
+    fn dos_times() {
+        // 2024-02-29 13:45:59 UTC
+        let (t, d, u) = dos_time(1_709_214_359 * 1_000_000_000);
+        assert_eq!(d, (29 + (2 << 5) + ((2024 - 1980) << 9)) as u16);
+        assert_eq!(t, (59 / 2 + (45 << 5) + (13 << 11)) as u16);
+        assert_eq!(u, 1_709_214_359);
+    }
+
+    #[test]
+    fn storage_must_be_separate() {
+        let base = std::env::temp_dir().join(format!("hichat-archive-test-{}", std::process::id()));
+        let up = base.join("uploads");
+        let ex = up.join("exports");
+        std::fs::create_dir_all(&up).unwrap();
+        assert!(ensure_storage(up.to_str().unwrap(), ex.to_str().unwrap()).is_err());
+        assert!(ensure_storage(up.to_str().unwrap(), base.join("ex").to_str().unwrap()).is_ok());
+        assert!(ensure_storage("", "x").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

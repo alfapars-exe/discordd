@@ -1,0 +1,164 @@
+//! Diagnostics.Report (handlers/diagnostics.go): a signed-in user's log
+//! bundle, mailed to DIAG_REPORT_TO in the background. The answer is always
+//! 204 once the upload parsed; at most four mails are in flight, and a
+//! report that finds them all busy is dropped with a warning in the app log.
+
+use crate::admin::applog::Level;
+use crate::goresp::error_message;
+use crate::uploads::multipart::parse_limited_n;
+use crate::web::{App, Ctx, HandlerFuture};
+use axum::body::Body;
+use axum::http::{Response, StatusCode};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+/// maxDiagnosticsDescriptionLen.
+const MAX_DESCRIPTION: usize = 4000;
+/// maxConcurrentDiagnosticsEmails.
+const MAX_CONCURRENT: usize = 4;
+/// diagnosticsEmailTimeout.
+const EMAIL_TIMEOUT: Duration = Duration::from_secs(60);
+/// The attachment's fixed name.
+const FILENAME: &str = "hichat-diagnostics.json.gz";
+
+pub struct Diagnostics {
+    /// cfg.DiagSMTP.To (DIAG_REPORT_TO); empty disables the mail.
+    report_to: String,
+    /// cfg.Upload.MaxSize: the bundle's cap.
+    max_size: i64,
+    emails: Arc<Semaphore>,
+}
+
+impl Diagnostics {
+    pub fn new(max_size: i64) -> Diagnostics {
+        Diagnostics {
+            report_to: std::env::var("DIAG_REPORT_TO").unwrap_or_default(),
+            max_size,
+            emails: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+        }
+    }
+}
+
+/// r.FormValue: the URL query's value first, then the form's; as bytes.
+fn form_value(ctx: &Ctx, form: &crate::uploads::multipart::Form, key: &str) -> Vec<u8> {
+    let from_query = crate::auth::handlers::query_all(ctx.request.uri().query(), key);
+    match from_query.into_iter().next() {
+        Some(v) => v,
+        None => form.value(key).as_bytes().to_vec(),
+    }
+}
+
+/// pkg.ErrText of a send error.
+fn send_error_text(e: &crate::email::resend::SendError) -> String {
+    match e {
+        crate::email::resend::SendError::Immutable => {
+            "provider rejected immutable email payload".to_string()
+        }
+        crate::email::resend::SendError::Failed(t) => t.clone(),
+    }
+}
+
+fn meta(pairs: &[(&str, String)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect()
+}
+
+/// POST /api/diagnostics-report.
+pub fn report(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let Some(user) = ctx.user.as_ref() else {
+            return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
+        };
+        let (uid, reporter) = (user.id.clone(), user.username.clone());
+        let max = app.diagnostics.max_size;
+        let Ok(form) = parse_limited_n(&mut ctx, max, 1).await else {
+            return error_message(StatusCode::BAD_REQUEST, "invalid multipart form");
+        };
+        let mut description = form_value(&ctx, &form, "description");
+        description.truncate(MAX_DESCRIPTION);
+        let description = crate::gojson::go_lossy(&description);
+        let Some(file) = form.file("file") else {
+            return error_message(StatusCode::BAD_REQUEST, "file is required");
+        };
+        let mut data = file.data.clone();
+        data.truncate(usize::try_from(max.max(0)).unwrap_or(usize::MAX));
+        queue_email(&app, &ctx, uid, reporter, description, data);
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::NO_CONTENT;
+        res
+    })
+}
+
+/// queueEmail.
+fn queue_email(
+    app: &Arc<App>,
+    ctx: &Ctx,
+    uid: String,
+    reporter: String,
+    description: String,
+    data: Vec<u8>,
+) {
+    let d = &app.diagnostics;
+    let Some(sender) = app.email.sender.clone() else {
+        return;
+    };
+    if d.report_to.is_empty() {
+        return;
+    }
+    let Ok(permit) = d.emails.clone().try_acquire_owned() else {
+        app.admin.app_log.log(
+            Level::Warn,
+            "general",
+            Some(&uid),
+            None,
+            "diagnostics_email_skipped_backpressure",
+            &meta(&[("bytes", data.len().to_string())]),
+            &ctx.request_id,
+        );
+        return;
+    };
+    let app = app.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let to = app.diagnostics.report_to.clone();
+        let sent = tokio::time::timeout(
+            EMAIL_TIMEOUT,
+            sender.send_diagnostics(&to, &reporter, &description, FILENAME, &data),
+        )
+        .await;
+        let log = &app.admin.app_log;
+        match sent {
+            Ok(Ok(())) => log.log(
+                Level::Info,
+                "general",
+                Some(&uid),
+                None,
+                "diagnostics_email_sent",
+                &meta(&[("to", to.clone()), ("bytes", data.len().to_string())]),
+                "",
+            ),
+            Ok(Err(e)) => log.log(
+                Level::Error,
+                "general",
+                Some(&uid),
+                None,
+                "diagnostics_email_failed",
+                &meta(&[("error", send_error_text(&e))]),
+                "",
+            ),
+            Err(_) => log.log(
+                Level::Error,
+                "general",
+                Some(&uid),
+                None,
+                "diagnostics_email_failed",
+                &meta(&[("error", "context deadline exceeded".to_string())]),
+                "",
+            ),
+        }
+    });
+}

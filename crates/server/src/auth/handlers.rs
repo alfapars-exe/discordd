@@ -114,7 +114,7 @@ pub fn rate_limit_by_ip(limiter: &LoginRateLimiter, ip: &str) -> Option<Response
 }
 
 /// writeMFAError, the Login/Refresh special cases, then pkg.Error.
-fn auth_error(err: AuthError, ctx: &Ctx) -> Response<Body> {
+pub(crate) fn auth_error(err: AuthError, ctx: &Ctx) -> Response<Body> {
     match err {
         AuthError::Go(e) => goresp::error(&e, &ctx.request_id),
         AuthError::RefreshSuperseded => error_code(
@@ -533,13 +533,13 @@ pub(crate) fn query_get(raw: Option<&str>, key: &str) -> String {
     String::new()
 }
 
-fn no_store(mut res: Response<Body>) -> Response<Body> {
+pub(crate) fn no_store(mut res: Response<Body>) -> Response<Body> {
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
-fn go_error(ctx: &Ctx, sentinel: goresp::Sentinel) -> Response<Body> {
+pub(crate) fn go_error(ctx: &Ctx, sentinel: goresp::Sentinel) -> Response<Body> {
     goresp::error(&goresp::GoError::bare(sentinel), &ctx.request_id)
 }
 
@@ -959,7 +959,7 @@ pub fn deletion_status(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
 
 /// The confirmation body of disable and delete: MaxBytesReader(8192), one
 /// Decode, then a second Decode that must be io.EOF.
-async fn read_confirmation(
+pub(crate) async fn read_confirmation(
     ctx: &mut Ctx,
     spec: &[(&str, Kind)],
     strict: bool,

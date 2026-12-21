@@ -81,14 +81,17 @@ const CASCADE: &[&str] = &[
 
 /// Why a cascade failed: the server row was already gone, or a statement
 /// failed (the text Go wraps).
-enum CascadeError {
+pub(crate) enum CascadeError {
     NotFound,
     Failed(String),
 }
 
 /// deleteServerCascadeWithDialect on PostgreSQL, inside the caller's
 /// transaction.
-async fn delete_cascade(db: &mut PgConnection, server: &str) -> Result<(), CascadeError> {
+pub(crate) async fn delete_cascade(
+    db: &mut PgConnection,
+    server: &str,
+) -> Result<(), CascadeError> {
     let failed = |what: &str, e: sqlx::Error| CascadeError::Failed(format!("{what}: {e}"));
     sqlx::query("SELECT pg_advisory_xact_lock_shared(7341982002)")
         .execute(&mut *db)
@@ -151,7 +154,10 @@ async fn delete_cascade(db: &mut PgConnection, server: &str) -> Result<(), Casca
 }
 
 /// serverFileURLs.
-async fn server_file_urls(db: &mut PgConnection, server: &str) -> sqlx::Result<Vec<String>> {
+pub(crate) async fn server_file_urls(
+    db: &mut PgConnection,
+    server: &str,
+) -> sqlx::Result<Vec<String>> {
     let rows = sqlx::query(
         "SELECT file_url FROM attachments WHERE message_id IN ( \
            SELECT id FROM messages WHERE channel_id IN ( \

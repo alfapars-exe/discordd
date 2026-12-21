@@ -60,7 +60,7 @@ fn go(sentinel: Sentinel, detail: &str) -> AuthError {
     AuthError::Go(GoError::new(sentinel, detail))
 }
 
-fn bare(sentinel: Sentinel) -> AuthError {
+pub(crate) fn bare(sentinel: Sentinel) -> AuthError {
     AuthError::Go(GoError::bare(sentinel))
 }
 
@@ -147,7 +147,7 @@ pub struct Auth {
     dummy_hash: String,
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -155,7 +155,7 @@ fn now_unix() -> i64 {
 }
 
 /// Runs bcrypt off the async workers.
-async fn bcrypt_verify(hash: String, password: String) -> bool {
+pub(crate) async fn bcrypt_verify(hash: String, password: String) -> bool {
     tokio::task::spawn_blocking(move || {
         crate::bcrypt::verify(hash.as_bytes(), password.as_bytes()).is_ok()
     })
@@ -669,7 +669,7 @@ impl Auth {
     }
 
     /// verifySessionAction.
-    async fn verify_session_action(
+    pub(crate) async fn verify_session_action(
         &self,
         user_id: &str,
         current: &str,
