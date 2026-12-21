@@ -540,13 +540,11 @@ These differences are not visible in the contract:
 - **No 30-second user cache in the gate.** Rust reads the user row on every
   request, so it is never staler than Go; Go can serve a user record up to
   30 seconds old.
-- **Audit rows:** Go writes failed logins, suspended-account logins, token
-  reuse and password changes with a wrong current password to `app_logs`; Rust writes them to stderr until the app log service is
-  ported.
-- **5xx log rows:** Go's error-level log handler also stores every 5xx
-  response's "server error" line (with the request id, path and error
-  text) in `app_logs`; Rust writes it to stderr. It closes with the same
-  app log service port.
+- **Audit and 5xx log rows** (ported 2026-12-21, `contract/parity/applog-http.mjs`,
+  `applog-copy.mjs`): failed and suspended logins, token reuse, wrong
+  current passwords, the 5xx "server error" records and the service
+  warn/error lines reach `app_logs` as in Go. The `err` text can still
+  differ; see `parity-notes/logging.md`.
 - **No WebSocket or voice disconnects** after a revocation (there is no hub
   yet); the revocation itself is the same transaction as Go's.
 - **WebSocket events are dropped** until `/ws` is ported, since no client

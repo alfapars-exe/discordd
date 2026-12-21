@@ -81,8 +81,9 @@ export async function open(exe, port) {
     }
   };
   const as = (u) => ({ Authorization: `Bearer ${users[u].token}` });
-  // Every table's row count but app_logs: Go also stores each 5xx "server
-  // error" log line there, which Rust does not yet (PARITY.md).
+  // Every table's row count but app_logs: its rows are compared by
+  // applog-copy.mjs and applog-http.mjs, whose err text can differ
+  // (parity-notes/logging.md).
   const tables = () => q(`SELECT string_agg(t.tablename || '=' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', t.schemaname, t.tablename), false, true, '')))[1]::text, ',' ORDER BY t.tablename) FROM pg_tables t WHERE t.schemaname='public' AND t.tablename <> 'app_logs'`);
   // The child server keeps the event loop alive: end the run explicitly.
   const done = (out) => { if (out !== undefined) console.log(JSON.stringify(out, null, 1)); process.exit(0); };
