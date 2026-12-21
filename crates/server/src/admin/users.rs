@@ -396,13 +396,25 @@ pub fn ban(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     }
                 }
             }
-            // Go also asks LiveKit to drop the user from every voice room
-            // (voiceKit.DisconnectUser); the Rust server has no voice yet.
+            // voiceKit.DisconnectUser and hub.DisconnectUser: the publish
+            // helper ends the voice session with the sockets.
             crate::hub::publish::disconnect_user(&target_id);
             // Drop the HTTP auth cache so the ban applies on the next call.
             crate::permcache::invalidate_user(&target_id);
-            // The ban notice email goes out only with an email sender; the
-            // Rust server has none.
+            // The ban notice: only with a reason, an address and a
+            // configured sender. A failed send is logged and the ban stands.
+            if !reason.is_empty()
+                && let (Some(to), Some(sender)) = (t.email.as_deref(), app.email.sender.as_ref())
+                && let Err(e) = sender.send_platform_ban(to, &reason).await
+            {
+                crate::logx::Rec::error(
+                    "service.admin_user",
+                    "failed to send ban notification email",
+                )
+                .str("target_id", &target_id)
+                .err("err", &e.text())
+                .log();
+            }
             Ok(())
         }
         .await;
