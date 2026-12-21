@@ -45,7 +45,28 @@ The waker holds one LISTEN connection, the same count as Go (`ws.mjs` checks `pg
 - Write deadline: 10 s.
 - Pong wait: 90 s.
 - Ping: every 30 s. Before each ping the session or bot token is validated again. An unauthorized result closes with 4001 `session_revoked` (bots: `credential_revoked`).
-- Send queue: 256 frames. When it is full the connection is dropped.
+- Send queue: 256 frames. When it is full the connection is dropped: it leaves the hub and its socket closes at once, also while a write is blocked on a peer that stopped reading (Go's `removeClient` closes the conn under the write). `Client::dropped` ends the write, the session check and the ping in progress; a `Kick::Close` (DisconnectUser, DisconnectSession) still waits for the write in progress, as gorilla's WriteControl waits for the writer. Test: `hub::conn::tests::a_slow_reader_leaves_the_hub_when_its_buffer_overflows` (Go: `ws/slow_client_cleanup_test.go`).
+
+### Close handshake and malformed frames
+
+`ws.mjs` compares these on both servers (`capacitorClose`, `carolClose`, `closeHandshake`, `frames`).
+
+- A Close frame from the client is echoed with the same code and no text, then the socket closes (gorilla's default close handler). A Close without a status, or with a one-byte payload, is echoed empty. The client sees a clean close.
+- A malformed frame is answered with Close 1002 and gorilla's text, then the socket closes:
+
+  | frame | text |
+  | --- | --- |
+  | not masked | `bad MASK` |
+  | RSV1 set | `RSV1 set` |
+  | reserved opcode N (3-7, 11-15) | `bad opcode N` |
+  | control frame longer than 125 bytes | `len > 125 for control` |
+  | control frame without FIN | `FIN not set on control` |
+  | continuation with nothing to continue | `continuation after FIN` |
+  | a new text or binary frame inside a fragmented message | `data before FIN` |
+
+- The 32768-byte read limit counts the fragments of one message together (1009).
+- These closes are written with gorilla's own control deadline of 1 s, not the 10 s write deadline.
+- tungstenite is reached only through axum, so `hub::conn::read_failure` maps its error texts (tungstenite 0.29) to gorilla's. A tungstenite upgrade has to keep `hub::conn::tests::read_failures_get_gorillas_answer` and the `frames` section of `ws.mjs` passing.
 
 ### Frames
 
@@ -62,7 +83,7 @@ The waker holds one LISTEN connection, the same count as Go (`ws.mjs` checks `pg
 ### Inbound ops
 
 `heartbeat`, `presence_update` (manual or `is_auto`, invisible as `offline`), `typing` and `dm_typing_start` are handled as in Go:
-- `typing` goes to the other online readers of the channel, and only if the sender may read it.
+- `typing` goes to the other online readers of the channel, and only if the sender may read it. A permission lookup that fails drops the event and logs what Go logs (component `server`, `area=typing`): `typing bulk permission resolve failed` with `channel_id` and `err`, or, for a sender who is not in the bulk answer, `typing sender permission resolve failed` with `channel_id`, `user_id` and `err`.
 - `dm_typing_start` goes to the other DM member.
 
 The voice ops go to the voice module (`parity-notes/voice.md`). The P2P and game-activity ops are known, rate-limited and dropped; those domains are not ported.
@@ -102,6 +123,23 @@ The `Hub` seam methods that the servers, social and users domains already call (
 - P2P and game activity are not ported, and their ops are dropped. Voice is ported (`parity-notes/voice.md`); `voice_states_sync` carries the live states.
 - `profile_audience_invalidated` is not sent.
 - Permissions for `channel_to_viewers` and `channel_readers` are resolved fresh for each user. Go uses a cached bulk resolver. The audience is the same.
+
+### Close frames and malformed frames that cannot match
+
+axum's `WebSocket` hands over whole messages and tungstenite decides what it writes back. `HICHAT_WS_KNOWN_DIFFERENCES=1 node contract/parity/ws.mjs …` adds a `knownDifferences` section that shows each of these on both servers. HiChat's own client sends none of them; a browser cannot send most of them.
+
+| the client sends | Go (gorilla) | Rust (tungstenite) |
+| --- | --- | --- |
+| Close with a reason, e.g. 1000 `bye` | echoes 1000 with no text | echoes 1000 `bye` |
+| Close with a code that may not be sent (below 1000, 1004-1006, 1014-2999, above 4999) | Close 1002 `bad close code N` | Close 1002 `Protocol violation` |
+| Close whose reason is not UTF-8 | Close 1002 `invalid utf8 payload in close frame` | closes the socket without a Close frame |
+| a frame with RSV2 or RSV3 | Close 1002 `RSV2 set` / `RSV3 set` | Close 1002 `RSV1 set` (tungstenite does not say which bit) |
+| a frame with several violations, e.g. RSV1 and no mask | one Close 1002 naming all of them (`RSV1 set, bad MASK`) | Close 1002 naming the first one tungstenite checks (`bad MASK`) |
+| a control frame over 125 bytes and without FIN | `len > 125 for control, FIN not set on control` | `FIN not set on control` |
+| only the two header bytes of a bad frame | Close 1002 at once | nothing until the payload arrives (or the 90 s read deadline): tungstenite checks the opcode after the header, the rest after the payload |
+| a text message that is not UTF-8 | handled (`encoding/json` replaces the bytes) or logged and skipped; the connection stays | the connection closes without a Close frame |
+
+The last row cannot be fixed without replacing axum's WebSocket with a hand-written frame reader: tungstenite validates text itself and has no switch for it. The same bytes in a binary message are handled alike on both servers. tungstenite gives one error for invalid UTF-8 in a text message and in a close reason, so the close-reason row stays silent too.
 
 ## HUB TODO (call sites outside the hub)
 

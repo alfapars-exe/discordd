@@ -156,6 +156,10 @@ impl Client {
     }
 
     /// Asks the connection task to end; the first request wins.
+    ///
+    /// `notify_one` wakes a single waiter, and the connection task is the
+    /// only one: it waits either in `kicked` (between frames) or in
+    /// `dropped` (inside a write or a session check), never in both.
     pub(crate) fn kick(&self, how: Kick) {
         let mut k = self.kick.lock().unwrap_or_else(|e| e.into_inner());
         if k.is_none() {
@@ -170,6 +174,20 @@ impl Client {
         loop {
             if let Some(k) = *self.kick.lock().unwrap_or_else(|e| e.into_inner()) {
                 return k;
+            }
+            self.kicked.notified().await;
+        }
+    }
+
+    /// Resolves once the hub retired the connection (`Kick::Drop`:
+    /// removeClient closes the socket, which fails a write blocked on a slow
+    /// peer). A `Kick::Close` does not resolve it: the close frame waits for
+    /// the write in progress, as WriteControl waits for gorilla's writer,
+    /// and `kicked` reports it once that write is done.
+    pub(crate) async fn dropped(&self) {
+        loop {
+            if *self.kick.lock().unwrap_or_else(|e| e.into_inner()) == Some(Kick::Drop) {
+                return;
             }
             self.kicked.notified().await;
         }
