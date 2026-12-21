@@ -114,6 +114,21 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Message.Create", crate::messages::handlers::create);
     map.insert("Message.Update", crate::messages::handlers::update);
     map.insert("Message.Delete", crate::messages::handlers::delete);
+    map.insert("Reaction.Toggle", crate::messages::reactions::toggle);
+    map.insert("Pin.ListPins", crate::messages::pins::list);
+    map.insert("Pin.Pin", crate::messages::pins::pin);
+    map.insert("Pin.Unpin", crate::messages::pins::unpin);
+    map.insert("ReadState.MarkRead", crate::messages::reads::mark_read);
+    map.insert("ReadState.MarkUnread", crate::messages::reads::mark_unread);
+    map.insert(
+        "ReadState.MarkAllRead",
+        crate::messages::reads::mark_all_read,
+    );
+    map.insert("ReadState.GetUnreads", crate::messages::reads::unreads);
+    map.insert("Thread.List", crate::messages::threads::list);
+    map.insert("Thread.Create", crate::messages::threads::create);
+    map.insert("Thread.Get", crate::messages::threads::get);
+    map.insert("Thread.SetArchived", crate::messages::threads::set_archived);
     map.insert(
         "Message.DeliveryHealth",
         crate::messages::handlers::delivery_health,
