@@ -224,6 +224,18 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "AuditLog.ListServerAudit",
         crate::admin::audit_list::list_server_audit,
     );
+    map.insert("Badge.ListBadges", crate::admin::badges::list);
+    map.insert("Badge.CreateBadge", crate::admin::badges::create);
+    map.insert("Badge.UpdateBadge", crate::admin::badges::update);
+    map.insert("Badge.DeleteBadge", crate::admin::badges::delete);
+    map.insert("Badge.AssignBadge", crate::admin::badges::assign);
+    map.insert("Badge.UnassignBadge", crate::admin::badges::unassign);
+    map.insert("Badge.GetUserBadges", crate::admin::badges::user_badges);
+    map.insert("Admin.ListUsers", crate::admin::users::list_users);
+    map.insert("Admin.ListServers", crate::admin::users::list_servers);
+    map.insert("Admin.PlatformBanUser", crate::admin::users::ban);
+    map.insert("Admin.PlatformUnbanUser", crate::admin::users::unban);
+    map.insert("Admin.SetUserPlatformAdmin", crate::admin::users::set_admin);
     map.insert("Report.CreateReport", crate::admin::reports::create);
     map.insert("Admin.ListReports", crate::admin::reports::list);
     map.insert(

@@ -6,11 +6,13 @@
 
 pub mod applog;
 pub mod audit_list;
+pub mod badges;
 pub mod bots;
 pub mod clientlog;
 pub mod logs;
 pub mod reports;
 pub mod stats;
+pub mod users;
 
 use crate::goresp::{self, GoError, Sentinel};
 use axum::body::Body;
