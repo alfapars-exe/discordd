@@ -1,12 +1,16 @@
 // Personal data export (DataExport.Create, Get, Download,
 // DownloadAttachments) without attachments: the document's sections over
 // seeded rows of each column type (text, integers, times, NULLs), music
-// queue items, replacing an export, expiry, bots; the startup purge. A
-// user with attachments is a separate key ("withAttachments"): the archive
-// worker is not ported, so its status there is expected to differ.
+// queue items, replacing an export, expiry, bots; the startup purge. With
+// attachments: the archive worker's outcomes (missing upload, success with
+// the ZIP read back through its central directory, the per-archive quota),
+// and the startup recovery of an expired lease and of stale archive files.
 // Run once per server and diff.
 // Usage: node contract/parity/export.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { open } from "./harness.mjs";
 
 const [exe, port] = process.argv.slice(2);
@@ -78,15 +82,111 @@ try {
   await h.restart();
   out.afterRestart = q(`SELECT count(*) FROM data_exports`);
 
-  // With attachments: the archive worker is not ported (expected difference).
+  // With attachments, the upload file missing: archive_unavailable.
   q(`INSERT INTO attachments(id,message_id,filename,file_url,file_size,mime_type,created_at) VALUES ('a1','m1','one.png','/api/uploads/one.png',12,'image/png',${T})`);
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
   const withA = await create("alice");
-  await new Promise((res) => setTimeout(res, 2000));
+  await sleep(2000);
   out.withAttachments = {
     create: job(withA),
     get: job(await call("GET", `/api/users/me/data-exports/${withA.json?.data?.id}`, undefined, as("alice"))),
     payload: anon(q(`SELECT attachment_payload FROM data_exports WHERE user_id='${id("alice")}'`)),
   };
+  const ledger = () => ({
+    budget: q(`SELECT reserved_bytes = COALESCE((SELECT SUM(reserved_bytes) FROM data_export_archive_reservations),0) FROM data_export_archive_budget`),
+    reservations: q(`SELECT state, reserved_bytes > 0, length(lease_owner), lease_until IS NULL FROM data_export_archive_reservations ORDER BY state, reserved_bytes`),
+  });
+  out.unavailableLedger = ledger();
+
+  // The files present: a ready archive.
+  const uploads = join(h.runDir, "data", "uploads");
+  const exportsDir = join(h.runDir, "data", "exports");
+  mkdirSync(uploads, { recursive: true });
+  writeFileSync(join(uploads, "one.png"), Buffer.from("0123456789ab"));
+  writeFileSync(join(uploads, "two.bin"), Buffer.alloc(70000, 7));
+  q(`INSERT INTO attachments(id,message_id,filename,file_url,file_size,mime_type,created_at) VALUES ('a2','m2','<two>.bin','/api/uploads/two.bin',70000,NULL,${T})`);
+  const ok = await create("alice");
+  await sleep(3000);
+  const okId = ok.json?.data?.id;
+  out.archiveReady = job(await call("GET", `/api/users/me/data-exports/${okId}`, undefined, as("alice")));
+  const zr = await fetch(`http://127.0.0.1:${port}/api/users/me/data-exports/${okId}/attachments`, { headers: as("alice") });
+  const zip = Buffer.from(await zr.arrayBuffer());
+  out.archiveHead = [zr.status, zr.headers.get("content-type"), mask(zr.headers.get("content-disposition") ?? "").replace(okId.slice(0, 12), "ID12"), zr.headers.get("cache-control"), zr.headers.get("content-length") === String(zip.length)];
+  const readZip = (b) => {
+    const eocd = b.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+    if (eocd < 0) return { error: "no end record", length: b.length };
+    const count = b.readUInt16LE(eocd + 10), cdSize = b.readUInt32LE(eocd + 12), cdOff = b.readUInt32LE(eocd + 16);
+    const entries = [];
+    let p = cdOff;
+    for (let i = 0; i < count; i++) {
+      const nameLen = b.readUInt16LE(p + 28), extraLen = b.readUInt16LE(p + 30), commentLen = b.readUInt16LE(p + 32);
+      const name = b.toString("utf8", p + 46, p + 46 + nameLen);
+      const extra = b.subarray(p + 46 + nameLen, p + 46 + nameLen + extraLen);
+      const off = b.readUInt32LE(p + 42), size = b.readUInt32LE(p + 24);
+      const lNameLen = b.readUInt16LE(off + 26), lExtraLen = b.readUInt16LE(off + 28);
+      const data = b.subarray(off + 30 + lNameLen + lExtraLen, off + 30 + lNameLen + lExtraLen + size);
+      const dd = off + 30 + lNameLen + lExtraLen + size;
+      entries.push({
+        name, made: b.readUInt16LE(p + 4), need: b.readUInt16LE(p + 6), flags: b.readUInt16LE(p + 8), method: b.readUInt16LE(p + 10),
+        crcOk: b.readUInt32LE(p + 16) >>> 0, csize: b.readUInt32LE(p + 20), size, extraId: extra.length >= 4 ? extra.readUInt16LE(0) : null, extraLen,
+        extraFlags: extra.length >= 5 ? extra[4] : null, commentLen, attrs: b.readUInt32LE(p + 38),
+        local: [b.readUInt32LE(off).toString(16), b.readUInt16LE(off + 4), b.readUInt16LE(off + 6), b.readUInt16LE(off + 8), b.readUInt32LE(off + 14), b.readUInt32LE(off + 18), b.readUInt32LE(off + 22), lExtraLen],
+        descriptor: [b.readUInt32LE(dd).toString(16), b.readUInt32LE(dd + 4) === b.readUInt32LE(p + 16), b.readUInt32LE(dd + 8), b.readUInt32LE(dd + 12)],
+        sha256: name === "manifest.json" ? "(has exported_at)" : createHash("sha256").update(data).digest("hex"), text: name === "manifest.json" ? data.toString("utf8").replace(/"exported_at": "[^"]*"/, '"exported_at": "X"') : undefined,
+      });
+      const last = entries[entries.length - 1];
+      last.crcOk = typeof last.crcOk === "number";
+      // The manifest's length follows exported_at's fraction digits.
+      if (name === "manifest.json") { last.csize = last.size = "M"; last.descriptor[2] = last.descriptor[3] = "M"; }
+      p += 46 + nameLen + extraLen + commentLen;
+    }
+    return { count, cdEnd: cdOff + cdSize === eocd, trailing: b.length - eocd - 22, entries };
+  };
+  out.archive = readZip(zip);
+  out.archiveLedger = ledger();
+  out.archiveSizeIsReservation = q(`SELECT reserved_bytes FROM data_export_archive_reservations WHERE state='ready'`) === String(zip.length);
+  out.archiveFiles = readdirSync(exportsDir).map((n) => n.replace(/[0-9a-f]{48}/g, "H48")).sort();
+  out.otherAttachments = sum(await call("GET", `/api/users/me/data-exports/${okId}/attachments`, undefined, as("bob")));
+
+  // A replacing export keeps the older archive for its TTL (abandoned).
+  writeFileSync(join(uploads, "one.png"), Buffer.from("0123456789AB"));
+  const again = await create("alice");
+  await sleep(3000);
+  out.replaced = job(await call("GET", `/api/users/me/data-exports/${again.json?.data?.id}`, undefined, as("alice")));
+  out.replacedLedger = ledger();
+  out.replacedFiles = readdirSync(exportsDir).map((n) => n.replace(/[0-9a-f]{48}/g, "H48")).sort();
+  out.oldAttachments = sum(await call("GET", `/api/users/me/data-exports/${okId}/attachments`, undefined, as("alice")));
+
+  // Size mismatch against the snapshot: archive_unavailable.
+  writeFileSync(join(uploads, "two.bin"), Buffer.alloc(10, 7));
+  const mism = await create("alice");
+  await sleep(2500);
+  out.mismatch = job(await call("GET", `/api/users/me/data-exports/${mism.json?.data?.id}`, undefined, as("alice")));
+  writeFileSync(join(uploads, "two.bin"), Buffer.alloc(70000, 7));
+
+  // Startup recovery: an expired building lease, stale files, an expired
+  // abandoned reservation whose files are gone.
+  const hex48 = (c) => c.repeat(48);
+  q(`INSERT INTO data_exports(id,user_id,status,payload,expires_at,attachment_status,attachment_payload) VALUES ('${hex48("b")}','${id("bob")}','ready','{}',now() + interval '1 hour','building','[]')`);
+  q(`INSERT INTO data_export_archive_reservations(job_id,user_id,reserved_bytes,state,expires_at,lease_owner,lease_until) VALUES ('${hex48("b")}','${id("bob")}',500,'building',now() + interval '1 hour','${hex48("c")}',now() - interval '1 minute'),
+     ('${hex48("d")}','${id("carol")}',300,'abandoned',now() - interval '1 minute','${hex48("e")}',NULL)`);
+  q(`UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes+800`);
+  writeFileSync(join(exportsDir, `${hex48("1")}-${hex48("2")}.zip`), "stale");
+  writeFileSync(join(exportsDir, `.tmp-${hex48("1")}-${hex48("2")}-123.zip`), "stale");
+  writeFileSync(join(exportsDir, `.tmp-${hex48("b")}-${hex48("c")}-9.zip`), "building");
+  writeFileSync(join(exportsDir, "unrelated.txt"), "keep");
+  await h.restart();
+  await sleep(1500);
+  out.recovered = anon(q(`SELECT attachment_status, attachment_error FROM data_exports WHERE id='${hex48("b")}'`));
+  out.recoveredLedger = ledger();
+  out.recoveredFiles = readdirSync(exportsDir).map((n) => n.replace(/[0-9a-f]{48}/g, (m) => (/^(.)\1+$/.test(m) ? m.slice(0, 2) : "H48"))).sort();
+
+  // The per-archive cap.
+  await h.restart({ DATA_EXPORT_MAX_ARCHIVE_BYTES: "1000" });
+  const quota = await create("alice");
+  await sleep(2500);
+  out.quota = job(await call("GET", `/api/users/me/data-exports/${quota.json?.data?.id}`, undefined, as("alice")));
+  out.quotaLedger = ledger();
   out.tables = h.tables();
 } catch (e) {
   out.crash = String(e.stack);

@@ -139,7 +139,7 @@ try {
   out.createBigBody = await post(JSON.stringify({ ...dist("s", [env("bob", "b1")]), pad: "x".repeat(1 << 20) }), "owner", "o1");
 
   out.createOk = await post(JSON.stringify(dist("gen1", [env("bob", "b1"), env("alice", "a2"), env("dave", "d1"), env("bob", "b-unknown")])));
-  out.rowsAfterOk = anon(q(`SELECT channel_id, sender_user_id, sender_device_id, recipient_user_id, recipient_device_id, session_id, envelope_version, message_type, ciphertext, length(id) FROM channel_sender_key_envelopes ORDER BY recipient_user_id, recipient_device_id, session_id`));
+  out.rowsAfterOk = anon(q(`SELECT channel_id, sender_user_id, sender_device_id, recipient_user_id, recipient_device_id, session_id, envelope_version, message_type, ciphertext, length(id) FROM channel_sender_key_envelopes ORDER BY recipient_device_id, session_id, sender_device_id`));
   out.createSameAgain = await post(JSON.stringify(dist("gen1", [env("bob", "b1", { ciphertext: "ct-b1-v2", message_type: 1 })])));
   for (const g of ["gen2", "gen3", "gen4"]) {
     await new Promise((r) => setTimeout(r, 30));
