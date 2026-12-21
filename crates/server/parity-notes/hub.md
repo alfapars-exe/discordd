@@ -45,7 +45,7 @@ The waker holds one LISTEN connection, the same count as Go (`ws.mjs` checks `pg
 - Write deadline: 10 s.
 - Pong wait: 90 s.
 - Ping: every 30 s. Before each ping the session or bot token is validated again. An unauthorized result closes with 4001 `session_revoked` (bots: `credential_revoked`).
-- Send queue: 256 frames. When it is full the connection is dropped.
+- Send queue: 256 frames. When it is full the connection is dropped: it leaves the hub and its socket closes at once, also while a write is blocked on a peer that stopped reading (Go's `removeClient` closes the conn under the write). `Client::dropped` ends the write, the session check and the ping in progress; a `Kick::Close` (DisconnectUser, DisconnectSession) still waits for the write in progress, as gorilla's WriteControl waits for the writer. Test: `hub::conn::tests::a_slow_reader_leaves_the_hub_when_its_buffer_overflows` (Go: `ws/slow_client_cleanup_test.go`).
 
 ### Frames
 

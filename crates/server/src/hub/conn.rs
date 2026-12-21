@@ -723,6 +723,22 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> bool 
     )
 }
 
+/// Runs `step` unless the hub retires the connection first (None).
+/// removeClient closes the socket, which ends a write blocked on a slow
+/// peer at once; here the step is abandoned and the caller returns, so the
+/// socket closes and the connection leaves the hub without waiting for the
+/// write deadline.
+///
+/// Only for the awaits inside `pump`'s arms: `Client::kick` wakes one
+/// waiter, so this must never wait at the same time as `Client::kicked`.
+async fn unless_dropped<T>(client: &Client, step: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = client.dropped() => None,
+        v = step => Some(v),
+    }
+}
+
 async fn write(socket: &mut WebSocket, msg: Message) -> bool {
     matches!(
         tokio::time::timeout(WRITE_WAIT, socket.send(msg)).await,
@@ -784,18 +800,25 @@ async fn pump(
             }
             out = rx.recv() => {
                 let Some(text) = out else { return };
-                if !write(&mut socket, Message::Text(text.as_ref().into())).await {
+                let sent = write(&mut socket, Message::Text(text.as_ref().into()));
+                if unless_dropped(client, sent).await != Some(true) {
                     return;
                 }
             }
             _ = ping.tick() => {
-                if let Err(revoked) = validator.check().await {
-                    if revoked {
-                        let _ = close(&mut socket, 4001, "session_revoked").await;
+                match unless_dropped(client, validator.check()).await {
+                    Some(Ok(())) => {}
+                    Some(Err(revoked)) => {
+                        if revoked {
+                            let closing = close(&mut socket, 4001, "session_revoked");
+                            let _ = unless_dropped(client, closing).await;
+                        }
+                        return;
                     }
-                    return;
+                    None => return,
                 }
-                if !write(&mut socket, Message::Ping(Default::default())).await {
+                let sent = write(&mut socket, Message::Ping(Default::default()));
+                if unless_dropped(client, sent).await != Some(true) {
                     return;
                 }
             }
@@ -883,6 +906,152 @@ mod tests {
         let mut listed = OK.to_vec();
         listed.push(("origin", "capacitor://localhost"));
         assert_eq!(status(&listed), None);
+    }
+
+    // removeClient closes the socket under a blocked write; a Close kick
+    // (DisconnectUser) waits for the writer and is still reported.
+    #[tokio::test]
+    async fn a_drop_ends_a_stalled_step_and_a_close_kick_waits_for_it() {
+        let limit = Duration::from_secs(5);
+        let (c, _rx) = Client::new("drop-step".into(), String::new(), false);
+        let hub = c.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            hub.kick(Kick::Drop);
+        });
+        let stalled = std::future::pending::<()>();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            tokio::time::timeout(limit, unless_dropped(&c, stalled)).await,
+            Ok(None)
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let (c, _rx) = Client::new("close-step".into(), String::new(), false);
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let hub = c.clone();
+        tokio::spawn(async move {
+            // disconnect_user: the close request, then removal's drop.
+            hub.kick(Kick::Close(4001, "session_revoked"));
+            hub.kick(Kick::Drop);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = finish.send(());
+        });
+        let step = async {
+            let _ = finished.await;
+            7
+        };
+        assert_eq!(
+            tokio::time::timeout(limit, unless_dropped(&c, step)).await,
+            Ok(Some(7))
+        );
+        assert_eq!(
+            tokio::time::timeout(limit, c.kicked()).await,
+            Ok(Kick::Close(4001, "session_revoked"))
+        );
+    }
+
+    // slow_client_cleanup_test.go: a peer that stopped reading is retired
+    // when its send buffer overflows, not when the blocked write reaches
+    // its ten-second deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_reader_leaves_the_hub_when_its_buffer_overflows() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const USER: &str = "slow-reader-test-user";
+        const SERVER: &str = "slow-reader-test-server";
+
+        let (registered, mut clients) = tokio::sync::mpsc::channel::<Arc<Client>>(1);
+        let (retired, mut retirements) = tokio::sync::mpsc::channel::<()>(1);
+        let route = axum::routing::get(move |ws: WebSocketUpgrade| {
+            let (registered, retired) = (registered.clone(), retired.clone());
+            async move {
+                ws.on_upgrade(move |socket| async move {
+                    let (client, rx) = Client::new(USER.into(), String::new(), false);
+                    assert!(add_client(&client, vec![SERVER.into()], "online", None));
+                    let _ = registered.send(client.clone()).await;
+                    // The validator only runs on the 30 s keepalive tick.
+                    let options = sqlx::postgres::PgConnectOptions::new()
+                        .host("127.0.0.1")
+                        .port(9);
+                    let validator = Validator::Bot {
+                        pool: sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options),
+                        token: String::new(),
+                        bot: String::new(),
+                    };
+                    pump(socket, &client, rx, validator).await;
+                    remove_client(&client);
+                    let _ = retired.send(()).await;
+                })
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, axum::Router::new().route("/", route)).await;
+        });
+
+        // The peer upgrades and then never reads again.
+        let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        peer.write_all(
+            b"GET / HTTP/1.1\r\nHost: slow.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(peer.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+
+        let limit = Duration::from_secs(20);
+        let client = tokio::time::timeout(limit, clients.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let online =
+            |user: &str| super::super::publish::online_user_ids().contains(&user.to_string());
+        let in_server = || {
+            super::super::publish::online_user_ids_for_server(SERVER).contains(&USER.to_string())
+        };
+        assert!(online(USER) && in_server());
+
+        // Fill the socket one frame at a time, until a frame stays queued:
+        // the pump is then blocked in the write of the frame before it.
+        let frame: Arc<str> = "x".repeat(1 << 20).into();
+        let flooding = std::time::Instant::now();
+        loop {
+            assert!(flooding.elapsed() < limit, "the socket never filled");
+            super::super::deliver(&client, "message_create", &frame);
+            let taken = async {
+                while client.tx.capacity() < super::super::SEND_BUFFER {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_millis(300), taken)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        assert!(client.kick.lock().unwrap().is_none());
+        assert!(online(USER) && in_server());
+        // Now the queue overflows under the blocked write.
+        for _ in 0..super::super::SEND_BUFFER {
+            super::super::deliver(&client, "message_create", &frame);
+        }
+        let overflowed = std::time::Instant::now();
+        assert_eq!(*client.kick.lock().unwrap(), Some(Kick::Drop));
+
+        tokio::time::timeout(Duration::from_secs(5), retirements.recv())
+            .await
+            .expect("the pump kept its socket after the hub dropped it")
+            .unwrap();
+        // Go's test allows 500 ms; the write deadline is 10 s.
+        assert!(overflowed.elapsed() < Duration::from_millis(500));
+        assert!(!online(USER) && !in_server());
+        server.abort();
     }
 
     #[test]
