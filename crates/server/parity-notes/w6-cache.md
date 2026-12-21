@@ -194,6 +194,23 @@ Identical: `servers`, `server-core`, `server-create`, `server-join`,
 `member-roles`, `channels`, `moderation`, and the two new scripts
 `viewers-errors` and `voice-recheck-pool`.
 
+`messages-core2` differed once in a loaded run by `runtime_telemetry=1` on
+the Go side only (Go's runtime stats logger wrote its periodic row; it is not
+ported, see `voice.md`) and was identical when rerun.
+
+### The same checks against the base commit (95968634)
+
+The new and extended scripts were also run against a server built from the
+base commit, to see each check fail without the fix:
+
+- `server-create`: `adminDemoted` 201 (Go 400), `alicePromoted` 400 (Go 201).
+- `bots`: `botLogoutAll` 501 with no cookies and the row unchanged.
+- `viewers-errors`: no `service.pin` and no `service.message` record, and
+  `service.reaction` with `err` empty.
+- `voice-recheck-pool`: the edits took 10 s, four of the seven answered 500,
+  one `voice permission recheck failed` was logged and both members were
+  still in the channel.
+
 ## Files outside the cache group
 
 - `crates/server/src/hub.rs`: `channel_readers` and its two helpers, one
