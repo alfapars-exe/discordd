@@ -146,6 +146,9 @@ RUN set -eux; \
     # Fail closed if a stale mirror would retain CVE-2026-84782.
     dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3)" ge '3.0.22-1~deb12u2'; \
     dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl)" ge '3.0.22-1~deb12u2'; \
+    # Same for the expat DoS fixes (CVE-2026-113351, -115506, -117610,
+    # -118370, -137992); this line also invalidates a cached apt layer.
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libexpat1)" ge '2.5.0-1+deb12u6'; \
     # hf CLI for backup snapshots to the configured HF Storage Bucket.
     # `--break-system-packages` is required on Debian Bookworm (PEP 668);
     # the image is dedicated to this app so the venv ceremony would add
