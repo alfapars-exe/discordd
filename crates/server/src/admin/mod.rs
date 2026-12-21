@@ -11,6 +11,7 @@ pub mod badges;
 pub mod bots;
 pub mod clientlog;
 pub mod feedback;
+mod forms;
 pub mod hard_delete;
 pub mod livekit;
 pub mod logs;
