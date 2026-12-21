@@ -1361,22 +1361,20 @@ enum Publish {
     Ambiguous,
 }
 
-/// The transaction of recoverExpiredArchiveLeases.
-/// The directory's entries with their names; entries that fail to read are
-/// skipped, as the std iterator's errors were.
+/// os.ReadDir: the directory's entries with their names. An error while
+/// reading, at the open or part-way through, is returned and the entries
+/// read so far are dropped: removeStaleArchives stops its pass on it, so a
+/// short listing never releases a reservation whose file is still there.
 async fn list_dir(dir: &str) -> std::io::Result<Vec<(String, tokio::fs::DirEntry)>> {
     let mut rd = tokio::fs::read_dir(dir).await?;
     let mut out = Vec::new();
-    loop {
-        match rd.next_entry().await {
-            Ok(Some(e)) => out.push((e.file_name().to_string_lossy().into_owned(), e)),
-            Ok(None) => break,
-            Err(_) => break,
-        }
+    while let Some(e) = rd.next_entry().await? {
+        out.push((e.file_name().to_string_lossy().into_owned(), e));
     }
     Ok(out)
 }
 
+/// The transaction of recoverExpiredArchiveLeases.
 async fn recover_tx(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1")
         .execute(&mut *tx)
@@ -1482,6 +1480,40 @@ mod tests {
         assert!(ensure_storage(up.to_str().unwrap(), ex.to_str().unwrap()).is_err());
         assert!(ensure_storage(up.to_str().unwrap(), base.join("ex").to_str().unwrap()).is_ok());
         assert!(ensure_storage("", "x").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn list_dir_returns_every_entry_or_the_error() {
+        let base = std::env::temp_dir().join(format!(
+            "hichat-archive-list-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        for i in 0..70 {
+            std::fs::write(base.join(format!("{i:02}.zip")), b"z").unwrap();
+        }
+        let mut names: Vec<String> = list_dir(base.to_str().unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        let mut want: Vec<String> = (0..70).map(|i| format!("{i:02}.zip")).collect();
+        want.push("sub".into());
+        assert_eq!(names, want);
+
+        // A missing directory is the one error removeStaleArchives accepts.
+        let missing = list_dir(base.join("gone").to_str().unwrap()).await;
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        // Any other failure to read is an error, never a short listing.
+        assert!(
+            list_dir(base.join("00.zip").to_str().unwrap())
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }
