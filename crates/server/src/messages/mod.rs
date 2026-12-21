@@ -10,8 +10,15 @@
 
 pub mod delivery;
 pub mod handlers;
+pub mod notify_worker;
+pub mod pins;
+mod prefs_decode;
+pub mod reactions;
+pub mod reads;
 mod repo;
 mod service;
+mod shared;
+pub mod threads;
 
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime::rfc3339_nano;

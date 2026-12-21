@@ -197,6 +197,8 @@ async fn main() {
     let (delivery_pool, delivery_wake) = messages.delivery_handle();
     messages::delivery::recover(&delivery_pool).await;
     messages::delivery::start(delivery_pool, delivery_wake);
+    // ChannelMessageNotificationWorker.Start.
+    messages::notify_worker::start(pool.clone());
     let auth = auth::Auth::new(
         pool,
         auth::Config {
