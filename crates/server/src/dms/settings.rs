@@ -28,6 +28,18 @@ fn muted_until(duration: &str) -> Option<String> {
     Some(text[..19].replace('T', " "))
 }
 
+/// broadcastSettingsUpdate: a map[string]string, keys sorted.
+pub(super) fn broadcast_update(user: &str, channel: &str, action: &str) {
+    crate::messages::hubcast::to_user(
+        user,
+        "dm_settings_update",
+        &Obj::new()
+            .str("action", action)
+            .str("dm_channel_id", channel)
+            .finish(),
+    );
+}
+
 enum Change {
     Flag(Flag, bool, &'static str),
     Mute(String),
@@ -53,8 +65,15 @@ impl Dms {
             ),
         };
         result.map_err(|e| internal(context, e))?;
-        // HUB: dm_settings_update {dm_channel_id, action: hidden | unhidden |
-        // pinned | unpinned | muted | unmuted} to the caller.
+        let action = match change {
+            Change::Flag(Flag::Hidden, true, _) => "hidden",
+            Change::Flag(Flag::Hidden, false, _) => "unhidden",
+            Change::Flag(Flag::Pinned, true, _) => "pinned",
+            Change::Flag(Flag::Pinned, false, _) => "unpinned",
+            Change::Mute(_) => "muted",
+            Change::Unmute => "unmuted",
+        };
+        broadcast_update(user, channel, action);
         Ok(())
     }
 

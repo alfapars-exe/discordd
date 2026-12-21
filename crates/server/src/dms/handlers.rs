@@ -358,8 +358,10 @@ fn send(app: Arc<App>, mut ctx: Ctx, require_receipt: bool) -> HandlerFuture {
             Err(res) => return res,
         };
         let d = &app.dms;
-        if !d.limiter.allow(&user) {
-            return too_many("messages", d.limiter.cooldown_seconds(&user));
+        // limiters.DMMessage, shared with group DM sends.
+        let limiter = &app.groups.message_limiter;
+        if !limiter.allow(&user) {
+            return too_many("messages", limiter.cooldown_seconds(&user));
         }
         if is_multipart(&ctx) {
             let uploads = &app.messages.upload_limiter;

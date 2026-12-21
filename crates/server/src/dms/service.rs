@@ -12,6 +12,7 @@ use crate::gojson::{Value, field_index, parse_document};
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::gotime::{now_nanos, rfc3339_nano};
 use crate::messages::PublicUser;
+use crate::messages::hubcast;
 use crate::social;
 use sha2::{Digest, Sha256};
 use sqlx::pool::PoolConnection;
@@ -187,6 +188,19 @@ fn communication_email_allowed(raw: Option<&str>) -> bool {
 }
 
 /// The notifications.reactionMode preference ("direct" unless set).
+/// broadcastToBothUsers: user1, then user2 when it is another user.
+fn both_users(ch: &Channel, op: &str, data: &str) {
+    hubcast::to_user(&ch.user1, op, data);
+    if ch.user1 != ch.user2 {
+        hubcast::to_user(&ch.user2, op, data);
+    }
+}
+
+/// map[string]string{"dm_channel_id": id}.
+fn request_data(channel: &str) -> String {
+    Obj::new().str("dm_channel_id", channel).finish()
+}
+
 fn reaction_mode(raw: &str) -> String {
     let Some(Value::Object(root)) = parse_document(raw.as_bytes()) else {
         return "direct".into();
@@ -399,9 +413,18 @@ impl Dms {
             let e2ee = ch.e2ee;
             return Ok(ChannelView::of(&ch, PublicUser::from_user(&other_user), e2ee).to_json());
         }
-        // HUB: dm_channel_create to the other user (the caller as other_user,
-        // no status) and dm_channel_create to the caller (this view).
-        Ok(ChannelView::of(&ch, PublicUser::from_user(&other_user), false).to_json())
+        // Both users, each seeing the other: the other user's view carries
+        // only id, other_user, created_at and last_message_at, and is sent
+        // only when the caller's row reads.
+        if let Ok(Some(me)) = user_by_id(&mut c, user).await {
+            let mut theirs = ChannelView::of(&ch, PublicUser::from_user(&me), false);
+            theirs.status = String::new();
+            theirs.initiated_by = None;
+            hubcast::to_user(other, "dm_channel_create", &theirs.to_json());
+        }
+        let json = ChannelView::of(&ch, PublicUser::from_user(&other_user), false).to_json();
+        hubcast::to_user(user, "dm_channel_create", &json);
+        Ok(json)
     }
 
     /// GetOrCreateSelfChannel.
@@ -432,8 +455,9 @@ impl Dms {
             }
             return Err(internal("failed to create self DM channel", e));
         }
-        // HUB: dm_channel_create to the caller.
-        Ok(view(&ch, false))
+        let json = view(&ch, false);
+        hubcast::to_user(user, "dm_channel_create", &json);
+        Ok(json)
     }
 
     /// ListChannels.
@@ -752,7 +776,7 @@ impl Dms {
             .await
             .is_ok()
         {
-            // HUB: dm_settings_update {dm_channel_id, action:"unhidden"} to `user`.
+            super::settings::broadcast_update(user, channel, "unhidden");
         }
     }
 
@@ -784,7 +808,7 @@ impl Dms {
             .ok_or_else(|| not_found("DM message not found"))?;
         let mut list = [updated];
         Self::enrich(&mut c, &mut list).await?;
-        // HUB: dm_message_update is durable (outbox), not broadcast here.
+        // dm_message_update is durable: the delivery worker publishes it.
         Ok(list[0].to_json())
     }
 
@@ -815,7 +839,7 @@ impl Dms {
         if let Err(e) = repo::delete_notifications_by_message(&mut c, id).await {
             eprintln!("ERROR service.dm failed to delete notifications for DM message: {e}");
         }
-        // HUB: dm_message_delete is durable (outbox), not broadcast here.
+        // dm_message_delete is durable: the delivery worker publishes it.
         Ok(Obj::new()
             .str("id", id)
             .str("dm_channel_id", &msg.dm_channel_id)
@@ -845,10 +869,8 @@ impl Dms {
         }
         .await;
         let ids = result.map_err(|f| f.bare("mark DM read"))?;
-        if !ids.is_empty() {
-            // HUB: notification_read {ids, unread counts} to the caller.
-        }
-        // HUB: dm_read is durable (outbox, per-user row), not broadcast here.
+        hubcast::settle_read(&self.pool, user, &ids).await;
+        // dm_read is durable: the outbox delivers it.
         Ok(())
     }
 
@@ -865,7 +887,7 @@ impl Dms {
             Ok(count)
         }
         .await;
-        // HUB: dm_read is durable (outbox, per-user row), not broadcast here.
+        // dm_read is durable: the outbox delivers it.
         result.map_err(|f| f.bare("mark DM unread"))
     }
 
@@ -912,14 +934,11 @@ impl Dms {
                 "failed to accept DM request: conflict: DM request changed or blocked",
             ));
         }
-        // HUB: dm_request_accept {dm_channel_id} to both participants.
+        both_users(&ch, "dm_request_accept", &request_data(channel));
         match social::repo::mark_request_read(&mut c, user, "dm_request", "dm_channel_id", channel)
             .await
         {
-            Ok(ids) if !ids.is_empty() => {
-                // HUB: notification_read {ids, unread counts} to the caller.
-            }
-            Ok(_) => {}
+            Ok(ids) => hubcast::settle_read(&self.pool, user, &ids).await,
             Err(e) => eprintln!("ERROR service.dm mark DM request read: {e}"),
         }
         Ok(())
@@ -942,10 +961,8 @@ impl Dms {
                 "DM request changed before decline",
             ));
         };
-        // HUB: dm_request_decline {dm_channel_id} to both participants.
-        if !ids.is_empty() {
-            // HUB: notification_read {ids, unread counts} to the caller.
-        }
+        both_users(&ch, "dm_request_decline", &request_data(channel));
+        hubcast::settle_read(&self.pool, user, &ids).await;
         crate::uploads::remove_files_by_url(&self.upload_dir, &urls);
         Ok(())
     }
@@ -1011,7 +1028,7 @@ impl Dms {
         let _reactions: Vec<Reaction> = repo::reactions_by_message(&mut c, id)
             .await
             .map_err(|e| internal("failed to get updated reactions", e))?;
-        // HUB: dm_reaction_update is durable (outbox), not broadcast here.
+        // dm_reaction_update is durable: the delivery worker publishes it.
         if added && msg.user_id != user && channel.status == "accepted" {
             let blocked = match social::repo::is_blocked(&mut c, user, &msg.user_id).await {
                 Ok(b) => b,
@@ -1085,7 +1102,7 @@ impl Dms {
         };
         let mut list = [updated];
         Self::enrich(&mut c, &mut list).await?;
-        // HUB: dm_message_pin is durable (outbox), not broadcast here.
+        // dm_message_pin is durable: the delivery worker publishes it.
         Ok(())
     }
 
@@ -1096,7 +1113,7 @@ impl Dms {
         repo::unpin(&mut c, id)
             .await
             .map_err(|f| f.wrap("failed to unpin DM message"))?;
-        // HUB: dm_message_unpin is durable (outbox), not broadcast here.
+        // dm_message_unpin is durable: the delivery worker publishes it.
         Ok(())
     }
 
@@ -1152,7 +1169,7 @@ impl Dms {
             ));
         }
         ch.e2ee = enabled;
-        // HUB: dm_channel_update is durable (outbox), not broadcast here.
+        // dm_channel_update is durable: the delivery worker publishes it.
         Ok(ch.to_json())
     }
 }

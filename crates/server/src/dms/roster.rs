@@ -1,63 +1,18 @@
 //! handlers/dm_device_roster.go and services/dm_device_roster.go: the
-//! device references of an encrypted DM's participants. The device list is
-//! read here directly (the Device.* domain is ported elsewhere).
+//! device references of an encrypted DM's participants, read through the
+//! devices domain's readDeviceRoster.
 
 use super::{Dms, DmsResult, internal};
 use crate::auth::repo::user_by_id;
-use crate::goresp::{self, GoError, Obj, Sentinel, error_message, json_string};
+use crate::goresp::{self, GoError, Sentinel, error_message};
 use crate::social;
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::http::{HeaderValue, StatusCode, header};
-use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use std::sync::Arc;
 
 fn forbidden(detail: &str) -> GoError {
     GoError::new(Sentinel::Forbidden, detail)
-}
-
-/// The key revision of one device: sha256 over a domain tag and
-/// json.Marshal([identity_key, signing_key, registration_id]).
-fn key_revision(identity: &str, signing: Option<&str>, registration: i64) -> String {
-    let encoded = format!(
-        "[{},{},{registration}]",
-        json_string(identity),
-        signing.map_or("null".to_string(), json_string)
-    );
-    let mut h = Sha256::new();
-    h.update(b"hichat-device-roster-v1\x00");
-    h.update(encoded.as_bytes());
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// ListDevices reduced to what the roster needs; a NULL time fails the
-/// scan as in Go.
-async fn device_refs(
-    db: &mut PgConnection,
-    user: &str,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-    let rows: Vec<(String, String, Option<String>, i64, bool)> = sqlx::query_as(
-        "SELECT device_id, identity_key, signing_key, registration_id, \
-         (last_seen_at IS NULL OR created_at IS NULL) \
-         FROM user_devices WHERE user_id = $1 ORDER BY created_at DESC",
-    )
-    .bind(user)
-    .fetch_all(db)
-    .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for (device, identity, signing, registration, null_time) in rows {
-        if null_time {
-            return Err(sqlx::Error::Decode(
-                "converting NULL to time.Time is unsupported".into(),
-            ));
-        }
-        out.push((
-            device,
-            key_revision(&identity, signing.as_deref(), registration),
-        ));
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
 }
 
 impl Dms {
@@ -117,31 +72,9 @@ impl Dms {
     async fn roster(&self, user: &str, channel: &str) -> DmsResult<String> {
         let mut c = self.conn().await?;
         let members = self.roster_members(&mut c, user, channel).await?;
-        let mut list = Vec::with_capacity(members.len());
-        for member in members {
-            let refs = device_refs(&mut c, &member)
-                .await
-                .map_err(|e| internal("failed to read conversation device roster", e))?;
-            let devices: Vec<String> = refs
-                .iter()
-                .map(|(device, revision)| {
-                    Obj::new()
-                        .str("device_id", device)
-                        .str("key_revision", revision)
-                        .finish()
-                })
-                .collect();
-            list.push(
-                Obj::new()
-                    .str("user_id", &member)
-                    .raw("devices", &format!("[{}]", devices.join(",")))
-                    .finish(),
-            );
-        }
-        Ok(Obj::new()
-            .raw("version", "1")
-            .raw("members", &format!("[{}]", list.join(",")))
-            .finish())
+        // readDeviceRoster, shared with the group roster.
+        let roster = crate::devices::read_roster(&mut c, &members).await?;
+        Ok(format!("{}}}", roster.fields_json()))
     }
 }
 
@@ -159,17 +92,4 @@ pub fn get(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         res
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_revision_hashes_the_marshalled_triple() {
-        let mut h = Sha256::new();
-        h.update(b"hichat-device-roster-v1\x00[\"k\\u003c\",null,7]");
-        let want: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(key_revision("k<", None, 7), want);
-    }
 }

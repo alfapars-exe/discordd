@@ -240,7 +240,7 @@ impl Messages {
             }
         }
         // GetByMessageID: read for the broadcast; its failure fails the call.
-        sqlx::query(
+        let rows = sqlx::query(
             "SELECT emoji, COUNT(*) as count, string_agg(user_id, ',') as users FROM reactions \
              WHERE message_id = $1 GROUP BY emoji ORDER BY MIN(created_at) ASC",
         )
@@ -248,9 +248,44 @@ impl Messages {
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| internal("failed to get reactions after toggle", e))?;
-        // HUB: reaction_update {message_id, channel_id, reactions, actor_id,
-        // message_author_id, added} to the server's online members who can
-        // read the channel.
+        let mut groups = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let users: String = row
+                .try_get(2)
+                .map_err(|e| internal("failed to get reactions after toggle", e))?;
+            groups.push(
+                super::ReactionGroup {
+                    emoji: row
+                        .try_get(0)
+                        .map_err(|e| internal("failed to get reactions after toggle", e))?,
+                    count: row
+                        .try_get(1)
+                        .map_err(|e| internal("failed to get reactions after toggle", e))?,
+                    users: users.split(',').map(str::to_string).collect(),
+                }
+                .to_json(),
+            );
+        }
+        // A Go map: sorted keys. Only users who can view and read the
+        // channel; a failed permission lookup ends the call (no inbox row).
+        let data = Obj::new()
+            .str("actor_id", user)
+            .bool("added", added)
+            .str("channel_id", &message.channel_id)
+            .str("message_author_id", &message.user_id)
+            .str("message_id", message_id)
+            .raw("reactions", &format!("[{}]", groups.join(",")))
+            .finish();
+        let Some(allowed) =
+            crate::hub::publish::channel_readers(&self.pool, &message.channel_id).await
+        else {
+            eprintln!(
+                "ERROR service.reaction bulk permission resolve failed channel_id={}",
+                message.channel_id
+            );
+            return Ok(());
+        };
+        super::hubcast::to_users(&allowed, "reaction_update", &data);
         if added && user != message.user_id {
             self.notify_reaction(&mut conn, server, &message, user, &emoji)
                 .await;
@@ -343,8 +378,7 @@ impl Messages {
                 );
             }
             Ok(d) if d.rows_affected() > 0 => {
-                // HUB: notification_create (the row with its actor) to the
-                // message author.
+                super::hubcast::notification_create(conn, &message.user_id, &id).await;
             }
             Ok(_) => {}
         }

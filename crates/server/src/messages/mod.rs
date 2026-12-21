@@ -10,6 +10,7 @@
 
 pub mod delivery;
 pub mod handlers;
+pub(crate) mod hubcast;
 pub mod notify_worker;
 pub mod pins;
 mod prefs_decode;

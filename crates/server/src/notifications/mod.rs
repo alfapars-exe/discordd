@@ -163,7 +163,7 @@ impl Notifications {
 }
 
 /// scanNotificationRow as models.Notification JSON.
-fn scan_row(row: &sqlx::postgres::PgRow) -> Result<String, sqlx::Error> {
+pub(crate) fn scan_row(row: &sqlx::postgres::PgRow) -> Result<String, sqlx::Error> {
     let id: String = row.try_get(0)?;
     let user_id: String = row.try_get(1)?;
     let kind: String = row.try_get(2)?;

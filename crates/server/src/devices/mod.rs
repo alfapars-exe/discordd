@@ -10,10 +10,10 @@
 //! the required fields after TrimSpace, the display name's 64 runes and its
 //! steering characters, and a non-blank one-time prekey on upload.
 //!
-//! Go broadcasts `device_list_update`, `device_key_change` and `prekey_low`
-//! over the hub; there is no hub yet (see the `HUB:` comments). Go's reads
-//! that only feed those broadcasts (the member server list, the prekey
-//! levels) are skipped: their failures are only logged.
+//! `device_list_update` (to the user and each of their servers),
+//! `device_key_change` and `prekey_low` go over the hub as Go sends them;
+//! the reads that only feed them (the member server list, the prekey
+//! levels) only log their failures.
 
 pub mod decode;
 pub mod handlers;
@@ -402,9 +402,7 @@ impl Devices {
         tx.commit()
             .await
             .map_err(|e| internal("register device commit", e))?;
-        // HUB: device_list_update {user_id, action:"added", device_id} to the
-        // user, then to every server the user is a member of
-        // (GetMemberServerIDs; a failure there is only logged).
+        self.list_update(user, "added", &req.device_id).await;
         Ok(device.to_json())
     }
 
@@ -439,8 +437,7 @@ impl Devices {
             }
             Err(e) => return Err(internal("failed to delete device", e)),
         }
-        // HUB: device_list_update {user_id, action:"removed", device_id} to
-        // the user, then to every server the user is a member of.
+        self.list_update(user, "removed", device).await;
         Ok(())
     }
 
@@ -468,7 +465,14 @@ impl Devices {
             }
             Err(e) => return Err(internal("failed to update signed prekey", e)),
         }
-        // HUB: device_key_change {user_id, device_id} to the user.
+        crate::messages::hubcast::to_user(
+            user,
+            "device_key_change",
+            &Obj::new()
+                .str("user_id", user)
+                .str("device_id", device)
+                .finish(),
+        );
         Ok(())
     }
 
@@ -497,12 +501,67 @@ impl Devices {
         let bundles = repo::prekey_bundles(&mut c, user)
             .await
             .map_err(|e| internal("failed to get prekey bundles", e))?;
-        // HUB: prekey_low {device_id, remaining} to the user for each device
-        // under 10 one-time prekeys (checkPrekeyLevels; its reads only log).
+        self.check_prekey_levels(&mut c, user).await;
         if bundles.is_empty() {
             return Ok("null".into());
         }
         Ok(list_json(&bundles, Bundle::to_json))
+    }
+
+    /// device_list_update to the user, then to every server the user is a
+    /// member of (broadcastToUserServers; a failed list is only logged).
+    async fn list_update(&self, user: &str, action: &str, device: &str) {
+        let data = Obj::new()
+            .str("user_id", user)
+            .str("action", action)
+            .str("device_id", device)
+            .finish();
+        crate::messages::hubcast::to_user(user, "device_list_update", &data);
+        let servers: Result<Vec<String>, sqlx::Error> =
+            sqlx::query_scalar("SELECT server_id FROM server_members WHERE user_id = $1")
+                .bind(user)
+                .fetch_all(&self.pool)
+                .await;
+        match servers {
+            Ok(ids) => {
+                for server in ids {
+                    let data = data.clone();
+                    crate::hub::Hub.to_server(&server, "device_list_update", move || data);
+                }
+            }
+            Err(e) => eprintln!(
+                "ERROR service.device failed to list user servers for device broadcast user_id={user} err=failed to get member server ids: {e}"
+            ),
+        }
+    }
+
+    /// checkPrekeyLevels: prekey_low for each device under 10 one-time
+    /// prekeys. Failed reads are only logged.
+    async fn check_prekey_levels(&self, c: &mut PgConnection, user: &str) {
+        let devices = match repo::list_by_user(c, user).await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("ERROR service.device failed to list devices for prekey check err={e}");
+                return;
+            }
+        };
+        for d in devices {
+            match repo::count_prekeys(c, user, &d.device_id).await {
+                Ok(n) if n < 10 => crate::messages::hubcast::to_user(
+                    user,
+                    "prekey_low",
+                    &Obj::new()
+                        .str("device_id", &d.device_id)
+                        .raw("remaining", &n.to_string())
+                        .finish(),
+                ),
+                Ok(_) => {}
+                Err(e) => eprintln!(
+                    "ERROR service.device failed to count prekeys for device device_id={} err={e}",
+                    d.device_id
+                ),
+            }
+        }
     }
 
     /// GetPrekeyCount.

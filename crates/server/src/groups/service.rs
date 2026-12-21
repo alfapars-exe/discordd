@@ -7,8 +7,9 @@ use super::{Group, GroupResult, Groups, Message, Outcome, ReadState, SendOp, bad
 use crate::devices::decode::{Slice, opt_bool, opt_int, opt_str, str, string_elem, walk};
 use crate::devices::trim_space;
 use crate::gojson::{Value, parse_document};
-use crate::goresp::{GoError, Sentinel, json_string};
+use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::messages::PublicUser;
+use crate::messages::hubcast;
 use sqlx::PgConnection;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::Postgres;
@@ -353,8 +354,57 @@ impl Groups {
         repo::create(c, &mut g, &members, creator).await?;
         Self::hydrate(c, &mut g).await?;
         g.read_key_epoch = g.key_epoch;
-        // HUB: group_dm_create to every member.
+        hubcast::to_users(&members, "group_dm_create", &g.to_json());
         Ok(g)
+    }
+
+    /// BroadcastMessage: the committed message to every member, the
+    /// committed inbox rows, the author's inbox refresh and every member's
+    /// read state. Only logged failures.
+    pub async fn broadcast_message(&self, m: &Message) -> GroupResult<()> {
+        let c = &mut *self.conn().await?;
+        let ids = match repo::member_ids(c, &m.group_id).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!(
+                    "ERROR service.group_dm committed message broadcast skipped group_id={} err={}",
+                    m.group_id,
+                    e.message()
+                );
+                return Ok(());
+            }
+        };
+        hubcast::to_users(&ids, "group_dm_message_create", &m.to_json());
+        match repo::committed_notifications(c, &m.group_id, &m.id).await {
+            Ok(list) => {
+                for (user, json) in list {
+                    hubcast::to_user(&user, "notification_create", &json);
+                }
+            }
+            Err(e) => eprintln!(
+                "ERROR service.group_dm committed group inbox push skipped group_id={} err={}",
+                m.group_id,
+                e.message()
+            ),
+        }
+        hubcast::refresh_inbox(&self.pool, &m.user_id).await;
+        Self::broadcast_read_states(c, &m.group_id, &ids).await;
+        Ok(())
+    }
+
+    /// broadcastReadStates: group_dm_read to each member; a missing state is
+    /// skipped, another failure only logged.
+    async fn broadcast_read_states(c: &mut PgConnection, group: &str, ids: &[String]) {
+        for id in ids {
+            match repo::read_state(c, group, id).await {
+                Ok(state) => hubcast::to_user(id, "group_dm_read", &state.to_json()),
+                Err(e) if e.sentinel == Sentinel::NotFound => {}
+                Err(e) => eprintln!(
+                    "ERROR service.group_dm committed read-state broadcast skipped group_id={group} user_id={id} err={}",
+                    e.message()
+                ),
+            }
+        }
     }
 
     /// List.
@@ -387,10 +437,10 @@ impl Groups {
             let state = repo::read_state(c, group, &member.id).await?;
             let mut copy = g.clone();
             copy.apply(&state);
+            hubcast::to_user(&member.id, "group_dm_update", &copy.to_json());
             if viewer == Some(member.id.as_str()) {
                 found = Some(copy);
             }
-            // HUB: the given op (group_dm_update) to this member, with `copy`.
         }
         match viewer {
             Some(_) => found.ok_or_else(|| bare(Sentinel::NotFound)),
@@ -437,9 +487,11 @@ impl Groups {
             return Err(bare(Sentinel::Forbidden));
         }
         Self::require_friend(c, actor, user).await?;
-        repo::change_member(c, group, user, Some(actor)).await?;
+        let epoch = repo::change_member(c, group, user, Some(actor)).await?;
         let g = Self::broadcast_group(c, group, Some(actor)).await?;
-        // HUB: group_dm_rekey {group_id, key_epoch} to the earlier members and the new one.
+        let mut to = ids;
+        to.push(user.to_string());
+        rekey(&to, group, epoch);
         Ok(g)
     }
 
@@ -450,12 +502,13 @@ impl Groups {
         if g.owner_id != actor || user == actor {
             return Err(bare(Sentinel::Forbidden));
         }
-        repo::member_ids(c, group).await?;
-        repo::change_member(c, group, user, None).await?;
-        // HUB: group_dm_delete {group_id} to the removed user, then its
-        // notification_read inbox refresh (unread summary read; skipped).
+        let ids = repo::member_ids(c, group).await?;
+        let epoch = repo::change_member(c, group, user, None).await?;
+        let remaining: Vec<String> = ids.into_iter().filter(|id| id != user).collect();
+        group_deleted(user, group);
+        hubcast::refresh_inbox(&self.pool, user).await;
         let g = Self::broadcast_group(c, group, Some(actor)).await?;
-        // HUB: group_dm_rekey {group_id, key_epoch} to the remaining members.
+        rekey(&remaining, group, epoch);
         Ok(g)
     }
 
@@ -469,7 +522,8 @@ impl Groups {
             let urls = repo::group_file_urls(c, group).await.unwrap_or_default();
             repo::delete_group(c, group).await?;
             crate::uploads::remove_files_by_url(&self.upload_dir, &urls);
-            // HUB: group_dm_delete {group_id} to the user, then its inbox refresh.
+            group_deleted(user, group);
+            hubcast::refresh_inbox(&self.pool, user).await;
             return Ok(());
         }
         if g.owner_id == user
@@ -477,10 +531,12 @@ impl Groups {
         {
             repo::transfer_owner(c, group, next).await?;
         }
-        repo::change_member(c, group, user, None).await?;
-        // HUB: group_dm_delete {group_id} to the user, then its inbox refresh.
+        let epoch = repo::change_member(c, group, user, None).await?;
+        let remaining: Vec<String> = ids.into_iter().filter(|id| id != user).collect();
+        group_deleted(user, group);
+        hubcast::refresh_inbox(&self.pool, user).await;
         Self::broadcast_group(c, group, None).await?;
-        // HUB: group_dm_rekey {group_id, key_epoch} to the remaining members.
+        rekey(&remaining, group, epoch);
         Ok(())
     }
 
@@ -662,8 +718,8 @@ impl Groups {
             .await?
             .remove(message)
             .unwrap_or_default();
-        repo::member_ids(c, group).await?;
-        // HUB: group_dm_message_update to every member.
+        let ids = repo::member_ids(c, group).await?;
+        hubcast::to_users(&ids, "group_dm_message_update", &m.to_json());
         Ok(m)
     }
 
@@ -683,8 +739,29 @@ impl Groups {
             .map(|list| list.iter().map(|a| a.file_url.clone()).collect())
             .unwrap_or_default();
         crate::uploads::remove_files_by_url(&self.upload_dir, &urls);
-        // HUB: group_dm_message_delete {group_id, id} to every member, each
-        // one's inbox refresh and group_dm_read state (reads only; skipped).
+        let ids = match repo::member_ids(c, group).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!(
+                    "ERROR service.group_dm committed deletion broadcast skipped group_id={group} err={}",
+                    e.message()
+                );
+                return Ok(());
+            }
+        };
+        // map[string]string: keys sorted.
+        hubcast::to_users(
+            &ids,
+            "group_dm_message_delete",
+            &Obj::new()
+                .str("group_id", group)
+                .str("id", message)
+                .finish(),
+        );
+        for id in &ids {
+            hubcast::refresh_inbox(&self.pool, id).await;
+        }
+        Self::broadcast_read_states(c, group, &ids).await;
         Ok(())
     }
 
@@ -707,9 +784,21 @@ impl Groups {
             Ok(false) => {}
         }
         let added = repo::toggle_reaction(c, message, user, emoji).await?;
-        repo::reactions(c, &[message.to_string()]).await?;
+        let r = repo::reactions(c, &[message.to_string()]).await?;
         let ids = repo::member_ids(c, group).await?;
-        // HUB: group_dm_reaction_update {group_id, message_id, reactions} to every member.
+        // A Go map, keys sorted; a message without reactions has no key: null.
+        let reactions = r
+            .get(message)
+            .map_or_else(|| "null".to_string(), |list| super::reactions_json(list));
+        hubcast::to_users(
+            &ids,
+            "group_dm_reaction_update",
+            &Obj::new()
+                .str("group_id", group)
+                .str("message_id", message)
+                .raw("reactions", &reactions)
+                .finish(),
+        );
         if added && m.user_id != user && ids.contains(&m.user_id) {
             match Self::blocked(c, user, &m.user_id).await {
                 Ok(false) => {}
@@ -735,7 +824,8 @@ impl Groups {
         }
         repo::set_read_cursor(c, group, user, message, false, expected).await?;
         let state = repo::read_state(c, group, user).await?;
-        // HUB: group_dm_read to the user, then its inbox refresh.
+        hubcast::to_user(user, "group_dm_read", &state.to_json());
+        hubcast::refresh_inbox(&self.pool, user).await;
         Ok(state)
     }
 
@@ -753,7 +843,7 @@ impl Groups {
         let c = &mut *self.conn().await?;
         Self::require_member(c, group, user).await?;
         let state = repo::set_read_cursor(c, group, user, Some(message), true, expected).await?;
-        // HUB: group_dm_read to the user.
+        hubcast::to_user(user, "group_dm_read", &state.to_json());
         Ok(state)
     }
 
@@ -768,7 +858,7 @@ impl Groups {
         let c = &mut *self.conn().await?;
         Self::require_member(c, group, user).await?;
         let state = repo::set_muted(c, group, user, muted, expected).await?;
-        // HUB: group_dm_read to the user.
+        hubcast::to_user(user, "group_dm_read", &state.to_json());
         Ok(state)
     }
 
@@ -783,7 +873,17 @@ impl Groups {
         let c = &mut *self.conn().await?;
         Self::require_member(c, group, user).await?;
         repo::set_pinned(c, group, message, user, pinned).await?;
-        // HUB: group_dm_pins_update {group_id, message_id, pinned} to every member.
+        if let Ok(ids) = repo::member_ids(c, group).await {
+            hubcast::to_users(
+                &ids,
+                "group_dm_pins_update",
+                &Obj::new()
+                    .str("group_id", group)
+                    .str("message_id", message)
+                    .bool("pinned", pinned)
+                    .finish(),
+            );
+        }
         Ok(())
     }
 
@@ -940,6 +1040,27 @@ impl Groups {
     }
 }
 
+/// group_dm_delete {group_id} to one user (map[string]string).
+fn group_deleted(user: &str, group: &str) {
+    hubcast::to_user(
+        user,
+        "group_dm_delete",
+        &Obj::new().str("group_id", group).finish(),
+    );
+}
+
+/// group_dm_rekey {group_id, key_epoch} (a Go map, keys sorted).
+fn rekey(users: &[String], group: &str, epoch: i64) {
+    hubcast::to_users(
+        users,
+        "group_dm_rekey",
+        &Obj::new()
+            .str("group_id", group)
+            .raw("key_epoch", &epoch.to_string())
+            .finish(),
+    );
+}
+
 /// deliverReactionNotification for a group message: the author's reaction
 /// mode (unless "none") gets one inbox row per actor, message and emoji.
 /// Failures are only logged.
@@ -970,10 +1091,10 @@ async fn deliver_reaction_notification(
         json_string(group),
         json_string(emoji)
     );
-    if let Ok(true) =
+    if let Ok(Some(id)) =
         repo::create_reaction_notification(c, recipient, actor, message, emoji, &payload).await
     {
-        // HUB: notification_create (with the actor's profile) to the author.
+        hubcast::notification_create(c, recipient, &id).await;
     }
 }
 

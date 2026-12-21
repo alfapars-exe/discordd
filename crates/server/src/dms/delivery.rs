@@ -1,9 +1,8 @@
 //! services/dm_delivery.go: the DM outbox the migration-052 triggers fill,
 //! its delivery worker and the replay endpoint.
 //!
-//! The worker claims, hydrates and acknowledges events exactly as Go does.
-//! The hub has no clients yet, so a hydrated event is published nowhere;
-//! see the `HUB:` notes in `publish`.
+//! The worker claims, hydrates, publishes and acknowledges events exactly
+//! as Go does.
 
 use super::{Channel, DmMessage, Dms, DmsResult, internal, reactions_json, repo};
 use crate::gojson::{self, Value};
@@ -199,14 +198,28 @@ async fn publish(pool: &PgPool, channel: &str, e: &Event) -> Result<(), String> 
     {
         return Ok(());
     }
-    let Some(_data) = payload(&mut conn, e, &ch).await? else {
+    let Some(data) = payload(&mut conn, e, &ch).await? else {
         return Ok(());
     };
-    // HUB: the event {event_id:"dm:<id>", dm_sequence, op, d} goes to its
-    // recipient when the row names one, else to user1 and (if different)
-    // user2, through the durable-DM hub (ops: dm_message_create/update/
-    // delete/pin/unpin, dm_reaction_update, dm_channel_status_change,
-    // dm_read, dm_channel_update, notification_create).
+    // json.RawMessage: compacted, HTML-escaped.
+    let data = gojson::compact_html(data.as_bytes());
+    let event_id = format!("dm:{}", e.id);
+    let frame = crate::hub::Frame {
+        dm_sequence: e.sequence,
+        event_id: &event_id,
+        op: &e.op,
+        data: &data,
+        ..Default::default()
+    };
+    // s.deliveryHub is the raw hub.
+    if let Some(r) = &e.recipient {
+        crate::hub::publish::to_user(r, frame);
+        return Ok(());
+    }
+    crate::hub::publish::to_user(&ch.user1, frame);
+    if ch.user1 != ch.user2 {
+        crate::hub::publish::to_user(&ch.user2, frame);
+    }
     Ok(())
 }
 

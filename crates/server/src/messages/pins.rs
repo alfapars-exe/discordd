@@ -257,12 +257,23 @@ impl Messages {
             message: m,
             pinned_by_user: None,
         };
-        // HUB: message_pin (the pin with its message) to the server's online
-        // members who can read the channel (pinService.allowedViewers).
+        let json = pin.to_json();
+        // pinService.allowedViewers: the online members who can read it.
+        let viewers = crate::hub::publish::channel_readers(&self.pool, channel)
+            .await
+            .unwrap_or_default();
+        crate::hub::publish::to_users(
+            &viewers,
+            crate::hub::Frame {
+                op: "message_pin",
+                data: &json,
+                ..Default::default()
+            },
+        );
         eprintln!(
             "INFO service.pin message pinned message_id={message} channel_id={channel} pinned_by={user}"
         );
-        Ok(pin.to_json())
+        Ok(json)
     }
 
     /// pinService.Unpin.
@@ -288,8 +299,22 @@ impl Messages {
         if done.rows_affected() == 0 {
             return Err(GoError::bare(Sentinel::NotFound));
         }
-        // HUB: message_unpin {message_id, channel_id} to the server's online
-        // members who can read the channel.
+        // map[string]string: keys sorted.
+        let data = crate::goresp::Obj::new()
+            .str("channel_id", channel)
+            .str("message_id", message)
+            .finish();
+        let viewers = crate::hub::publish::channel_readers(&self.pool, channel)
+            .await
+            .unwrap_or_default();
+        crate::hub::publish::to_users(
+            &viewers,
+            crate::hub::Frame {
+                op: "message_unpin",
+                data: &data,
+                ..Default::default()
+            },
+        );
         eprintln!("INFO service.pin message unpinned message_id={message} channel_id={channel}");
         Ok(())
     }

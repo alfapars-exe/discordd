@@ -334,9 +334,9 @@ pub fn send_message(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         {
             return wrap(fail(&ctx, &e));
         }
-        // HUB: group_dm_message_create to every member, the committed inbox
-        // rows' notification_create pushes, the author's inbox refresh and
-        // every member's group_dm_read state (reads only; skipped).
+        if let Err(e) = app.groups.broadcast_message(&m).await {
+            return wrap(fail(&ctx, &e));
+        }
         wrap(ok(StatusCode::CREATED, &m.to_json()))
     })
 }
