@@ -378,6 +378,10 @@ impl Groups {
                     m.group_id,
                     e.message()
                 );
+                crate::logx::Rec::error("service.group_dm", "committed message broadcast skipped")
+                    .str("group_id", &m.group_id)
+                    .err("err", &e.message())
+                    .forward();
                 return Ok(());
             }
         };
@@ -388,11 +392,17 @@ impl Groups {
                     hubcast::to_user(&user, "notification_create", &json);
                 }
             }
-            Err(e) => eprintln!(
-                "ERROR service.group_dm committed group inbox push skipped group_id={} err={}",
-                m.group_id,
-                e.message()
-            ),
+            Err(e) => {
+                eprintln!(
+                    "ERROR service.group_dm committed group inbox push skipped group_id={} err={}",
+                    m.group_id,
+                    e.message()
+                );
+                crate::logx::Rec::error("service.group_dm", "committed group inbox push skipped")
+                    .str("group_id", &m.group_id)
+                    .err("err", &e.message())
+                    .forward();
+            }
         }
         hubcast::refresh_inbox(&self.pool, &m.user_id).await;
         Self::broadcast_read_states(c, &m.group_id, &ids).await;
@@ -406,10 +416,20 @@ impl Groups {
             match repo::read_state(c, group, id).await {
                 Ok(state) => hubcast::to_user(id, "group_dm_read", &state.to_json()),
                 Err(e) if e.sentinel == Sentinel::NotFound => {}
-                Err(e) => eprintln!(
-                    "ERROR service.group_dm committed read-state broadcast skipped group_id={group} user_id={id} err={}",
-                    e.message()
-                ),
+                Err(e) => {
+                    eprintln!(
+                        "ERROR service.group_dm committed read-state broadcast skipped group_id={group} user_id={id} err={}",
+                        e.message()
+                    );
+                    crate::logx::Rec::error(
+                        "service.group_dm",
+                        "committed read-state broadcast skipped",
+                    )
+                    .str("group_id", group)
+                    .str("user_id", id)
+                    .err("err", &e.message())
+                    .forward();
+                }
             }
         }
     }
@@ -754,6 +774,10 @@ impl Groups {
                     "ERROR service.group_dm committed deletion broadcast skipped group_id={group} err={}",
                     e.message()
                 );
+                crate::logx::Rec::error("service.group_dm", "committed deletion broadcast skipped")
+                    .str("group_id", group)
+                    .err("err", &e.message())
+                    .forward();
                 return Ok(());
             }
         };
@@ -1084,11 +1108,17 @@ async fn deliver_reaction_notification(
         Ok(raw) => raw,
         Err(e) => {
             eprintln!("WARN service.reaction reaction preference lookup failed: {e}");
+            crate::logx::Rec::warn("service.reaction", "reaction preference lookup failed")
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
             return;
         }
     };
     let Some(data) = crate::users::prefs::filter(raw.as_bytes()) else {
         eprintln!("WARN service.reaction reaction preference lookup failed: read preferences");
+        crate::logx::Rec::warn("service.reaction", "reaction preference lookup failed")
+            .err("err", "read preferences")
+            .forward();
         return;
     };
     if reaction_mode(data.as_bytes()).as_deref() == Some("none") {

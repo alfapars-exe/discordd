@@ -40,6 +40,7 @@ fn go_error(ctx: &Ctx, err: &MusicErr) -> Res {
                 "ERROR handler.music request_id={} err={other:?}",
                 ctx.request_id
             );
+            crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &other.text());
             goresp::error(&GoError::bare(Sentinel::Internal), &ctx.request_id)
         }
     }
@@ -85,6 +86,13 @@ fn music_failure(ctx: &Ctx, err: &MusicErr, operation: &str) -> Option<Res> {
             "ERROR handler.music operation={operation} request_id={} timeout err={err:?}",
             ctx.request_id
         );
+        diagnostic_code(
+            504,
+            code.as_deref().unwrap_or("MUSIC_NETWORK"),
+            "timeout",
+            err,
+            operation,
+        );
         return Some(goresp::write_error(
             StatusCode::GATEWAY_TIMEOUT,
             "YouTube request timed out",
@@ -97,6 +105,7 @@ fn music_failure(ctx: &Ctx, err: &MusicErr, operation: &str) -> Option<Res> {
         "ERROR handler.music operation={operation} request_id={} upstream err={err:?}",
         ctx.request_id
     );
+    diagnostic_code(502, &code, "upstream", err, operation);
     Some(goresp::write_error(
         StatusCode::BAD_GATEWAY,
         "failed to resolve YouTube track",
@@ -105,12 +114,44 @@ fn music_failure(ctx: &Ctx, err: &MusicErr, operation: &str) -> Option<Res> {
     ))
 }
 
+/// pkg.ErrorCtxCode's DiagnosticError with the music extras
+/// (`component=music`, `operation`), at Warn (upstream and timeout kinds).
+fn diagnostic_code(status: u16, code: &str, kind: &str, err: &MusicErr, operation: &str) {
+    if !crate::logx::claim_request_error() {
+        return;
+    }
+    let (rid, method, path, elapsed) = match crate::logx::current() {
+        Some(r) => (
+            r.request_id.clone(),
+            r.method.clone(),
+            r.path.clone(),
+            r.elapsed_ms(),
+        ),
+        None => Default::default(),
+    };
+    crate::logx::Rec::warn("http", "server error")
+        .str("event_code", code)
+        .str("error_kind", kind)
+        .raw("status", status)
+        .str("request_id", &rid)
+        .str("method", &method)
+        .str("path", &path)
+        .err("err", &err.text())
+        .str("operation", &method)
+        .raw("duration_ms", elapsed)
+        .str("component", "music")
+        .str("operation", operation)
+        .ctx()
+        .forward();
+}
+
 /// pkg.ErrorCtx(ctx, w, 500, msg, err).
 fn internal(ctx: &Ctx, message: &str, err: &MusicErr) -> Res {
     eprintln!(
         "ERROR handler.music request_id={} {message} err={err:?}",
         ctx.request_id
     );
+    crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &err.text());
     goresp::write_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         message,

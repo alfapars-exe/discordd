@@ -472,10 +472,20 @@ pub fn start_worker(pool: PgPool) {
             let run = deliver_due(&pool, gotime::now_nanos(), 50);
             match tokio::time::timeout(Duration::from_secs(10), run).await {
                 Ok(Ok(_)) => {}
-                Ok(Err(e)) => eprintln!("WARN message_reminders reminder delivery failed err={e}"),
-                Err(_) => eprintln!(
-                    "WARN message_reminders reminder delivery failed err=context deadline exceeded"
-                ),
+                Ok(Err(e)) => {
+                    eprintln!("WARN message_reminders reminder delivery failed err={e}");
+                    crate::logx::Rec::warn("message_reminders", "reminder delivery failed")
+                        .err("err", &crate::logx::err_text(&e))
+                        .forward();
+                }
+                Err(_) => {
+                    eprintln!(
+                        "WARN message_reminders reminder delivery failed err=context deadline exceeded"
+                    );
+                    crate::logx::Rec::warn("message_reminders", "reminder delivery failed")
+                        .err("err", "context deadline exceeded")
+                        .forward();
+                }
             }
         }
     });

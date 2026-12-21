@@ -640,12 +640,25 @@ pub async fn extract(
                     .into(),
         });
     };
-    let remaining = timeout.saturating_sub(started.elapsed());
+    let validation = started.elapsed();
+    let remaining = timeout.saturating_sub(validation);
     let args = extract_args(url);
+    let run_started = std::time::Instant::now();
     let run = tokio::task::spawn_blocking(move || run_bounded(bin, args, remaining))
         .await
         .map_err(|e| MusicErr::Internal(e.to_string()))?;
+    let run_time = run_started.elapsed();
     if run.timed_out {
+        let reason = classify("context deadline exceeded", false, false, true, &run.stderr);
+        log_failure(
+            "extraction",
+            validation,
+            run_time,
+            true,
+            reason,
+            &run.stderr,
+            true,
+        );
         return Err(interrupted("extraction"));
     }
     if run.overflow {
@@ -667,6 +680,22 @@ pub async fn extract(
             )
             .as_str()
         );
+        let reason = classify(
+            run.run_err.as_deref().unwrap_or(""),
+            false,
+            false,
+            false,
+            &run.stderr,
+        );
+        log_failure(
+            "extraction",
+            validation,
+            run_time,
+            false,
+            reason,
+            &run.stderr,
+            false,
+        );
         if let Some(e) = &run.run_err {
             return Err(MusicErr::Playback {
                 reason: classify(e, false, false, false, &run.stderr),
@@ -686,6 +715,62 @@ pub async fn extract(
     })
 }
 
+/// logMusicMetadataFailure: the "yt-dlp metadata diagnostic" warning
+/// (printed here only when the caller has no line of its own).
+fn log_failure(
+    operation: &str,
+    validation: Duration,
+    run: Duration,
+    deadline: bool,
+    reason: Reason,
+    stderr: &str,
+    print: bool,
+) {
+    let rec = crate::logx::Rec::warn("service.musicbot", "yt-dlp metadata diagnostic")
+        .str("operation", operation)
+        .raw("validation_ms", validation.as_millis())
+        .raw("subprocess_ms", run.as_millis())
+        .raw("deadline", deadline)
+        .str("reason", reason.as_str())
+        .str("stderr_tail", &metadata_diagnostic(stderr));
+    if print {
+        rec.log();
+    } else {
+        rec.forward();
+    }
+}
+
+/// musicMetadataDiagnostic: only provider WARNING:/ERROR: lines, with URLs,
+/// secrets and video ids masked, the last 1280 characters.
+fn metadata_diagnostic(tail: &str) -> String {
+    use regex::Regex;
+    static RES: OnceLock<[Regex; 4]> = OnceLock::new();
+    let [ansi, url, secret, video] = RES.get_or_init(|| {
+        [
+            Regex::new(r"\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]").expect("ansi"),
+            Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).expect("url"),
+            Regex::new(r#"(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|password|passphrase|secret|(?:api[-_]?|auth[-_]?)?token|api[-_]?key|ticket)\b\s*["']?\s*[:=].*$"#).expect("secret"),
+            Regex::new(r"(\[youtube[^\]]*\]\s+)[A-Za-z0-9_-]{11}:").expect("video"),
+        ]
+    });
+    let clean = ansi.replace_all(tail, "");
+    let mut lines = Vec::new();
+    for line in clean.split('\n') {
+        let line: String = line.chars().filter(|c| !c.is_control()).collect();
+        let line = line.trim();
+        if !line.starts_with("WARNING:") && !line.starts_with("ERROR:") {
+            continue;
+        }
+        let line = url.replace_all(line, "[url]");
+        let line = secret.replace_all(&line, "[redacted]");
+        let line = video.replace_all(&line, "${1}[video]:");
+        lines.push(crate::redact::redact_secrets(&line));
+    }
+    let joined: Vec<char> = lines.join(" | ").chars().collect();
+    let start = joined.len().saturating_sub(1280);
+    joined[start..].iter().collect()
+}
+
 /// SearchMusicTracks: at most five YouTube results for a name search.
 pub async fn search(query: &str) -> Result<Vec<Track>, MusicErr> {
     let query = query.trim_matches(char::is_whitespace);
@@ -702,11 +787,24 @@ pub async fn search(query: &str) -> Result<Vec<Track>, MusicErr> {
             message: "audio tool unavailable: yt-dlp not available".into(),
         });
     };
+    let validation = Duration::ZERO;
     let args = search_args(query);
+    let run_started = std::time::Instant::now();
     let run = tokio::task::spawn_blocking(move || run_bounded(bin, args, Duration::from_secs(20)))
         .await
         .map_err(|e| MusicErr::Internal(e.to_string()))?;
+    let run_time = run_started.elapsed();
     if run.timed_out {
+        let reason = classify("context deadline exceeded", false, false, true, &run.stderr);
+        log_failure(
+            "search",
+            validation,
+            run_time,
+            true,
+            reason,
+            &run.stderr,
+            true,
+        );
         return Err(interrupted("search"));
     }
     if run.overflow {
@@ -727,6 +825,15 @@ pub async fn search(query: &str) -> Result<Vec<Track>, MusicErr> {
         eprintln!(
             "WARN service.musicbot yt-dlp metadata diagnostic operation=search reason={}",
             reason.as_str()
+        );
+        log_failure(
+            "search",
+            validation,
+            run_time,
+            false,
+            reason,
+            &run.stderr,
+            false,
         );
         return Err(MusicErr::Playback {
             reason,

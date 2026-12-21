@@ -714,14 +714,32 @@ pub fn start(delivery: Arc<Delivery>) {
             ticker.tick().await;
             let started = now_nanos();
             match tokio::time::timeout(BATCH_TIMEOUT, delivery.deliver_batch(started)).await {
-                Ok((done, errs)) if !errs.is_empty() => eprintln!(
-                    "ERROR service.email_delivery email delivery batch incomplete delivered={done} err={}",
-                    errs.join("\n")
-                ),
+                Ok((done, errs)) if !errs.is_empty() => {
+                    eprintln!(
+                        "ERROR service.email_delivery email delivery batch incomplete delivered={done} err={}",
+                        errs.join("\n")
+                    );
+                    crate::logx::Rec::error(
+                        "service.email_delivery",
+                        "email delivery batch incomplete",
+                    )
+                    .raw("delivered", done)
+                    .err("err", &errs.join("\n"))
+                    .forward();
+                }
                 Ok(_) => {}
-                Err(_) => eprintln!(
-                    "ERROR service.email_delivery email delivery batch incomplete err=context deadline exceeded"
-                ),
+                Err(_) => {
+                    eprintln!(
+                        "ERROR service.email_delivery email delivery batch incomplete err=context deadline exceeded"
+                    );
+                    crate::logx::Rec::error(
+                        "service.email_delivery",
+                        "email delivery batch incomplete",
+                    )
+                    .raw("delivered", 0)
+                    .err("err", "context deadline exceeded")
+                    .forward();
+                }
             }
         }
     });

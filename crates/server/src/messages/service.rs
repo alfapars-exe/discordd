@@ -460,6 +460,14 @@ impl Messages {
                         "WARN service.message notification target permission resolve failed, skipping user_id={user} channel_id={} err={e}",
                         channel.id
                     );
+                    crate::logx::Rec::warn(
+                        "service.message",
+                        "notification target permission resolve failed, skipping",
+                    )
+                    .str("user_id", &user)
+                    .str("channel_id", &channel.id)
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
                     continue;
                 }
                 Ok(p) if !can_read(p) => continue,
@@ -735,6 +743,11 @@ impl Messages {
         .await;
         if result.is_err() {
             eprintln!("ERROR channel send completion deferred to recovery");
+            crate::logx::Rec::bare(
+                crate::admin::applog::Level::Error,
+                "channel send completion deferred to recovery",
+            )
+            .forward();
         }
     }
 
@@ -758,6 +771,13 @@ impl Messages {
             Err(e) if e.sentinel == Sentinel::BadRequest => return Err(e.message()),
             Err(e) => {
                 eprintln!("WARN message attachment upload failed err={}", e.message());
+                crate::logx::Rec::bare(
+                    crate::admin::applog::Level::Warn,
+                    "message attachment upload failed",
+                )
+                .err("err", &e.message())
+                .ctx()
+                .forward();
                 return Err("upload failed".into());
             }
         };
@@ -804,6 +824,19 @@ impl Messages {
                 eprintln!(
                     "WARN message attachment upload failed err=failed to create attachment record: {e}"
                 );
+                crate::logx::Rec::bare(
+                    crate::admin::applog::Level::Warn,
+                    "message attachment upload failed",
+                )
+                .err(
+                    "err",
+                    &format!(
+                        "failed to create attachment record: {}",
+                        crate::logx::err_text(&e)
+                    ),
+                )
+                .ctx()
+                .forward();
                 Err("upload failed".into())
             }
         }
@@ -833,6 +866,11 @@ impl Messages {
             .await;
         if result.is_err() {
             eprintln!("ERROR channel attachment state persistence failed");
+            crate::logx::Rec::bare(
+                crate::admin::applog::Level::Error,
+                "channel attachment state persistence failed",
+            )
+            .forward();
         }
     }
 
@@ -855,6 +893,11 @@ impl Messages {
                 .await;
                 if !matches!(refresh, Ok(Ok(_))) {
                     eprintln!("WARN channel preparation heartbeat failed");
+                    crate::logx::Rec::warn(
+                        "service.message",
+                        "channel preparation heartbeat failed",
+                    )
+                    .forward();
                 }
             }
         }))
@@ -986,6 +1029,13 @@ impl Messages {
                 eprintln!(
                     "ERROR service.message failed to fetch attachments before message delete message_id={id} err={e}"
                 );
+                crate::logx::Rec::error(
+                    "service.message",
+                    "failed to fetch attachments before message delete",
+                )
+                .str("message_id", id)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
                 Vec::new()
             }
         };

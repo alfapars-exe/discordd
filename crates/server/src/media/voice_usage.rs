@@ -26,6 +26,9 @@ pub fn start(pool: PgPool) {
                             eprintln!(
                                 "WARN service.voice_usage voice usage delivery failed err={e}"
                             );
+                            crate::logx::Rec::warn("voice", "pending usage application failed")
+                                .err("err", &crate::logx::err_text(&e))
+                                .forward();
                             break;
                         }
                     }

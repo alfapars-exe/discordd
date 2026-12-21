@@ -94,6 +94,15 @@ impl MsgExtras {
                     "WARN service.search search channel allow-list truncated at cap server_id={server} user_id={user} allowed={} cap={MAX_CHANNEL_FILTER}",
                     ids.len()
                 );
+                crate::logx::Rec::warn(
+                    "service.search",
+                    "search channel allow-list truncated at cap",
+                )
+                .str("server_id", server)
+                .str("user_id", user)
+                .raw("allowed", ids.len())
+                .raw("cap", MAX_CHANNEL_FILTER)
+                .forward();
                 ids.truncate(MAX_CHANNEL_FILTER);
             }
             Some(ids)

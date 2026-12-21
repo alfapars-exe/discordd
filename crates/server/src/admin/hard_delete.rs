@@ -305,6 +305,10 @@ pub fn hard_delete_user(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 eprintln!(
                     "ERROR admin.user failed to send delete notification email target_id={target_id} err={e:?}"
                 );
+                crate::logx::Rec::error("service.admin_user", "failed to send delete notification email")
+                    .str("target_id", &target_id)
+                    .err("err", &format!("{e:?}"))
+                    .forward();
             }
             // voiceKit.DisconnectUser: voice is not ported (no rooms to leave).
             publish::disconnect_user(&target_id);
@@ -320,6 +324,13 @@ pub fn hard_delete_user(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     eprintln!(
                         "WARN admin.user failed to collect owned-server files before user delete; files will leak target_id={target_id} err={e}"
                     );
+                    crate::logx::Rec::warn(
+                        "service.admin_user",
+                        "failed to collect owned-server files before user delete; files will leak",
+                    )
+                    .str("target_id", &target_id)
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
                     Vec::new()
                 }
             };
@@ -372,6 +383,13 @@ pub fn admin_delete_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     eprintln!(
                         "ERROR admin.server failed to fetch file urls before server delete server_id={server_id} err={e}"
                     );
+                    crate::logx::Rec::error(
+                        "service.admin_server",
+                        "failed to fetch file urls before server delete",
+                    )
+                    .str("server_id", &server_id)
+                    .err("err", &crate::logx::err_text(&e))
+                    .forward();
                     Vec::new()
                 }
             };
@@ -417,6 +435,13 @@ pub fn admin_delete_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     "ERROR admin.server failed to send server delete notification owner_id={} err={e:?}",
                     server.owner_id
                 );
+                crate::logx::Rec::error(
+                    "service.admin_server",
+                    "failed to send server delete notification",
+                )
+                .str("owner_id", &server.owner_id)
+                .err("err", &format!("{e:?}"))
+                .forward();
             }
             Ok(())
         }

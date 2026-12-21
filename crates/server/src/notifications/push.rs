@@ -57,9 +57,18 @@ pub async fn settle(conn: &mut PgConnection, user: &str, ids: &[String]) {
     }
     match super::unread_summary(conn, user).await {
         Ok((unread, badge)) => read(user, ids, false, unread, Some(badge)),
-        Err(e) => eprintln!(
-            "ERROR service.notification failed to count unread after settling request notifications user_id={user} err={e}"
-        ),
+        Err(e) => {
+            eprintln!(
+                "ERROR service.notification failed to count unread after settling request notifications user_id={user} err={e}"
+            );
+            crate::logx::Rec::error(
+                "service.notification",
+                "failed to count unread after settling request notifications",
+            )
+            .str("user_id", user)
+            .err("err", &crate::logx::err_text(&e))
+            .forward();
+        }
     }
 }
 

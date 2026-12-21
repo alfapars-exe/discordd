@@ -25,7 +25,7 @@ const mask = (v) => JSON.parse(anon(JSON.stringify(v))
   .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/g, "TIME"));
 
 const out = {};
-await h.register(["alice", "bob"]);
+await h.register(["alice", "bob", "carol", "dave"]);
 const id = (u) => users[u].id;
 await sleep(1500);
 const since = q(`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`);
@@ -41,6 +41,21 @@ out.complete = sum(await call("POST", `/api/application-invocations/${inv?.id}/c
 
 // ---- HTTP_UNREPORTED: a 503 written without a diagnostic (no GIF key).
 out.gifs = sum(await call("GET", "/api/gifs/trending", undefined, { ...as("alice"), ...rid(4) }));
+
+// ---- service records.
+// LiveKit webhook without credentials (handler.livekit_webhook).
+out.webhook = sum(await call("POST", "/api/livekit/webhook", "{}", { "Content-Type": "application/webhook+json", ...rid(20) }));
+// A hosted server with no platform LiveKit instance (service.server).
+out.serverCreate = sum(await call("POST", "/api/servers", JSON.stringify({ name: "Hosted", host_type: "mqvi_hosted" }), { ...as("carol"), ...rid(21) }))
+  .map((v) => (typeof v === "string" ? v.replace(/[0-9a-f]{16}/g, "ID") : v));
+// Search over more readable channels than the filter cap (service.search).
+const VIEW = 1 << 12, READ = 1 << 11;
+q(`INSERT INTO servers(id,name,owner_id,created_at) VALUES ('s9','Big','${id("carol")}',now())`);
+q(`INSERT INTO server_members(server_id,user_id) VALUES ('s9','${id("carol")}'),('s9','${id("dave")}')`);
+q(`INSERT INTO roles(id,server_id,name,color,position,permissions,is_default,is_owner,mentionable,created_at) VALUES ('every9','s9','@everyone','#99AAB5',0,${VIEW | READ},1,0,0,now())`);
+q(`INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${id("dave")}','every9','s9')`);
+q(`INSERT INTO channels(id,server_id,name,type,position,created_at) SELECT 'c' || g, 's9', 'ch' || g, 'text', g, now() FROM generate_series(1, 501) g`);
+out.search = sum(await call("GET", "/api/servers/s9/search?q=hello", undefined, { ...as("dave"), ...rid(22) }));
 
 // ---- auth app events (authService.logWarn / logError, request context).
 const login = (username, password, n) => fetch(`http://127.0.0.1:${port}/api/auth/login`, { method: "POST",

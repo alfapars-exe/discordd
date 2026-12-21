@@ -224,7 +224,17 @@ impl Social {
                 Ok(None) => {}
                 Err(e) => eprintln!("ERROR failed to read friend_request notification: {e}"),
             },
-            Err(e) => eprintln!("ERROR failed to write friend_request notification: {e}"),
+            Err(e) => {
+                eprintln!("ERROR failed to write friend_request notification: {e}");
+                crate::logx::Rec::error(
+                    "service.friendship",
+                    "failed to write friend_request notification",
+                )
+                .str("target_id", &target.id)
+                .str("friendship_id", &friendship.id)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
+            }
         }
         Ok(result.to_json())
     }
@@ -281,6 +291,9 @@ impl Social {
             repo::enqueue_friend_email(conn, user, friendship_id, event, subject, body).await
         {
             eprintln!("ERROR failed to enqueue friendship email event={event}: {e}");
+            crate::logx::Rec::error("service.friendship", "failed to enqueue friendship email")
+                .str("event", event)
+                .forward();
         }
     }
 
@@ -357,7 +370,10 @@ impl Social {
     async fn settle_friend_request(&self, conn: &mut PgConnection, user: &str, actor: &str) {
         match repo::mark_request_read(conn, user, "friend_request", "actor_id", actor).await {
             Ok(ids) => notify::settle(conn, user, &ids).await,
-            Err(e) => eprintln!("ERROR failed to mark request notifications as read: {e}"),
+            Err(e) => {
+                eprintln!("ERROR failed to mark request notifications as read: {e}");
+                mark_read_failed(user, &e);
+            }
         }
     }
 
@@ -387,7 +403,10 @@ impl Social {
             match repo::mark_request_read(conn, uid, "dm_request", "dm_channel_id", &channel).await
             {
                 Ok(ids) => notify::settle(conn, uid, &ids).await,
-                Err(e) => eprintln!("ERROR failed to mark request notifications as read: {e}"),
+                Err(e) => {
+                    eprintln!("ERROR failed to mark request notifications as read: {e}");
+                    mark_read_failed(uid, &e);
+                }
             }
         }
     }
@@ -533,6 +552,23 @@ fn user_view(
         user_status: user.status.clone(),
         user_custom_status: user.custom_status.clone(),
     }
+}
+
+/// settleRequestNotifications' failure record (notificationLogger).
+fn mark_read_failed(user: &str, e: &sqlx::Error) {
+    crate::logx::Rec::error(
+        "service.notification",
+        "failed to mark request notifications as read",
+    )
+    .str("user_id", user)
+    .err(
+        "err",
+        &format!(
+            "failed to mark request notifications as read: {}",
+            crate::logx::db_err_text(e)
+        ),
+    )
+    .forward();
 }
 
 #[cfg(test)]

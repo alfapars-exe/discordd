@@ -366,6 +366,31 @@ pub struct Departure {
 }
 
 impl Voice {
+    /// voiceService.logError for a moderation permission read: AppLogger.Log
+    /// directly (category voice, the actor as the user).
+    fn perm_resolve_failed(
+        &self,
+        actor: &str,
+        message: &str,
+        target: &str,
+        channel: &str,
+        err: &str,
+    ) {
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("target_user".to_string(), target.to_string());
+        meta.insert("channel_id".to_string(), channel.to_string());
+        meta.insert("error".to_string(), crate::redact::redact_secrets(err));
+        self.app_log.log(
+            crate::admin::applog::Level::Error,
+            "voice",
+            Some(actor),
+            None,
+            message,
+            &meta,
+            "",
+        );
+    }
+
     pub fn lock(&self) -> Locked<'_> {
         Locked {
             st: self.st.lock().unwrap_or_else(|e| e.into_inner()),
@@ -966,6 +991,13 @@ impl Voice {
         let perms = super::repo::channel_perms(&self.pool, admin, &channel)
             .await
             .map_err(|e| {
+                self.perm_resolve_failed(
+                    admin,
+                    "AdminUpdateState: permission resolve failed",
+                    target,
+                    &channel,
+                    &e,
+                );
                 GoError::chain(
                     Sentinel::Internal,
                     format!("failed to resolve permissions: {e}"),
@@ -1059,6 +1091,13 @@ impl Voice {
         let perms = super::repo::channel_perms(&self.pool, actor, &s.channel_id)
             .await
             .map_err(|e| {
+                self.perm_resolve_failed(
+                    actor,
+                    "AdminDisconnectUser: permission resolve failed",
+                    target,
+                    &s.channel_id,
+                    &e,
+                );
                 GoError::chain(
                     Sentinel::Internal,
                     format!("failed to resolve permissions: {e}"),
@@ -1466,7 +1505,11 @@ impl Voice {
                     Ok(p) => {
                         perms.insert(id.clone(), p);
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        crate::logx::Rec::error("voice", "voice permission recheck failed")
+                            .str("channel_id", &ch)
+                            .err("err", &e)
+                            .log();
                         failed = true;
                         break;
                     }

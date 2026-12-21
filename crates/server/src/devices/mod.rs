@@ -529,9 +529,24 @@ impl Devices {
                     crate::hub::Hub.to_server(&server, "device_list_update", move || data);
                 }
             }
-            Err(e) => eprintln!(
-                "ERROR service.device failed to list user servers for device broadcast user_id={user} err=failed to get member server ids: {e}"
-            ),
+            Err(e) => {
+                eprintln!(
+                    "ERROR service.device failed to list user servers for device broadcast user_id={user} err=failed to get member server ids: {e}"
+                );
+                crate::logx::Rec::error(
+                    "service.device",
+                    "failed to list user servers for device broadcast",
+                )
+                .str("user_id", user)
+                .err(
+                    "err",
+                    &format!(
+                        "failed to get member server ids: {}",
+                        crate::logx::db_err_text(&e)
+                    ),
+                )
+                .forward();
+            }
         }
     }
 
@@ -542,6 +557,15 @@ impl Devices {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("ERROR service.device failed to list devices for prekey check err={e}");
+                crate::logx::Rec::error(
+                    "service.device",
+                    "failed to list devices for prekey check",
+                )
+                .err(
+                    "err",
+                    &format!("failed to list devices: {}", crate::logx::err_text(&e)),
+                )
+                .forward();
                 return;
             }
         };
@@ -556,10 +580,19 @@ impl Devices {
                         .finish(),
                 ),
                 Ok(_) => {}
-                Err(e) => eprintln!(
-                    "ERROR service.device failed to count prekeys for device device_id={} err={e}",
-                    d.device_id
-                ),
+                Err(e) => {
+                    eprintln!(
+                        "ERROR service.device failed to count prekeys for device device_id={} err={e}",
+                        d.device_id
+                    );
+                    crate::logx::Rec::error("service.device", "failed to count prekeys for device")
+                        .str("device_id", &d.device_id)
+                        .err(
+                            "err",
+                            &format!("failed to count prekeys: {}", crate::logx::err_text(&e)),
+                        )
+                        .forward();
+                }
             }
         }
     }

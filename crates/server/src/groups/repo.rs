@@ -1126,6 +1126,9 @@ pub async fn create_reaction_notification(
         Ok(_) => Ok(None),
         Err(e) => {
             eprintln!("WARN service.reaction reaction notification create failed: {e}");
+            crate::logx::Rec::warn("service.reaction", "reaction notification create failed")
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
             Ok(None)
         }
     }

@@ -615,10 +615,15 @@ impl Media {
             let item = scan_item(row).map_err(db("failed to scan cosmetic item"))?;
             match item.canonical_asset() {
                 Some(asset) => items.push(item.to_json(&asset)),
-                None => eprintln!(
-                    "WARN service.cosmetic skipping invalid cosmetic item item_id={}",
-                    item.id
-                ),
+                None => {
+                    eprintln!(
+                        "WARN service.cosmetic skipping invalid cosmetic item item_id={}",
+                        item.id
+                    );
+                    crate::logx::Rec::warn("service.cosmetic", "skipping invalid cosmetic item")
+                        .str("item_id", &item.id)
+                        .forward();
+                }
             }
         }
         let grant_rows = sqlx::query(concat!(
@@ -921,9 +926,21 @@ async fn broadcast_equip(conn: &mut PgConnection, user: &str, scope: &str) {
         broadcast_server(conn, user, scope).await;
         return;
     }
-    let Ok(rows) = list_equipped(conn, user).await else {
-        eprintln!("WARN service.cosmetic cosmetics broadcast: list equipped failed user_id={user}");
-        return;
+    let rows = match list_equipped(conn, user).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            eprintln!(
+                "WARN service.cosmetic cosmetics broadcast: list equipped failed user_id={user}"
+            );
+            crate::logx::Rec::warn(
+                "service.cosmetic",
+                "cosmetics broadcast: list equipped failed",
+            )
+            .str("user_id", user)
+            .err("err", &e.message())
+            .forward();
+            return;
+        }
     };
     crate::hub::publish::to_user(
         user,
@@ -940,9 +957,21 @@ async fn broadcast_equip(conn: &mut PgConnection, user: &str, scope: &str) {
     .bind(user)
     .fetch_all(&mut *conn)
     .await;
-    let Ok(servers) = servers else {
-        eprintln!("WARN service.cosmetic cosmetics broadcast: list servers failed user_id={user}");
-        return;
+    let servers = match servers {
+        Ok(servers) => servers,
+        Err(e) => {
+            eprintln!(
+                "WARN service.cosmetic cosmetics broadcast: list servers failed user_id={user}"
+            );
+            crate::logx::Rec::warn(
+                "service.cosmetic",
+                "cosmetics broadcast: list servers failed",
+            )
+            .str("user_id", user)
+            .err("err", &crate::logx::db_err_text(&e))
+            .forward();
+            return;
+        }
     };
     for server in servers {
         broadcast_server(conn, user, &server).await;
@@ -976,11 +1005,22 @@ async fn broadcast_server(conn: &mut PgConnection, user: &str, server: &str) {
         .map(|rows| (resolve_slots(&rows, server), false)),
         Err(e) => Err(e),
     };
-    let Ok((slots, plain)) = slots else {
-        eprintln!(
-            "WARN service.cosmetic cosmetics broadcast: resolve slots failed user_id={user} server_id={server}"
-        );
-        return;
+    let (slots, plain) = match slots {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "WARN service.cosmetic cosmetics broadcast: resolve slots failed user_id={user} server_id={server}"
+            );
+            crate::logx::Rec::warn(
+                "service.cosmetic",
+                "cosmetics broadcast: resolve slots failed",
+            )
+            .str("user_id", user)
+            .str("server_id", server)
+            .err("err", &crate::logx::db_err_text(&e))
+            .forward();
+            return;
+        }
     };
     crate::hub::publish::to_server(
         server,

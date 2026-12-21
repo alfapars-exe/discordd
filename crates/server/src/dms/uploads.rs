@@ -55,6 +55,13 @@ pub fn failure_text(e: &GoError) -> String {
         return e.message();
     }
     eprintln!("WARN dm attachment upload failed err={}", e.message());
+    crate::logx::Rec::bare(
+        crate::admin::applog::Level::Warn,
+        "dm attachment upload failed",
+    )
+    .err("err", &e.message())
+    .ctx()
+    .forward();
     "upload failed".into()
 }
 

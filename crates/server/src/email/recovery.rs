@@ -73,6 +73,10 @@ impl Email {
             .await
         {
             eprintln!("WARN auth failed to delete old reset tokens user_id={user_id} err={e}");
+            crate::logx::Rec::warn("auth", "failed to delete old reset tokens")
+                .str("user_id", &user_id)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
         }
         if let Err(e) =
             sqlx::query("DELETE FROM password_reset_tokens WHERE expires_at < CURRENT_TIMESTAMP")
@@ -80,6 +84,9 @@ impl Email {
                 .await
         {
             eprintln!("WARN auth failed to delete expired reset tokens err={e}");
+            crate::logx::Rec::warn("auth", "failed to delete expired reset tokens")
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
         }
         let plain = token();
         let expires = super::delivery::email_time(crate::gotime::now_nanos() + RESET_EXPIRY_NANOS);

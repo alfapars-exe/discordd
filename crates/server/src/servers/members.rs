@@ -490,6 +490,10 @@ impl Servers {
             .map_err(|e| fail(format!("failed to get roles for server members: {e}")))?;
         let nicks = nicknames(&mut conn, server).await.unwrap_or_else(|e| {
             eprintln!("ERROR service.member failed to load nicknames for server server_id={server} err={e}");
+            crate::logx::Rec::error("service.member", "failed to load nicknames for server")
+                .str("server_id", server)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
             HashMap::new()
         });
         let timeouts: HashMap<String, i64> = match active_timeouts(&mut conn, server).await {
@@ -498,6 +502,13 @@ impl Servers {
                 eprintln!(
                     "ERROR service.member failed to load active timeouts for server server_id={server} err={e}"
                 );
+                crate::logx::Rec::error(
+                    "service.member",
+                    "failed to load active timeouts for server",
+                )
+                .str("server_id", server)
+                .err("err", &crate::logx::err_text(&e))
+                .forward();
                 HashMap::new()
             }
         };

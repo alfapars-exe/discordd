@@ -40,6 +40,7 @@ fn server_error(ctx: &Ctx, msg: &str, e: impl std::fmt::Display) -> axum::respon
         "ERROR handler.badge {msg}: {e} request_id={}",
         ctx.request_id
     );
+    crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &e.to_string());
     // pkg.ErrorCtx with a 5xx: the caller's message, code INTERNAL.
     goresp::write_error(
         StatusCode::INTERNAL_SERVER_ERROR,

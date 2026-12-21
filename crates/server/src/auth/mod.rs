@@ -547,7 +547,12 @@ impl Auth {
                 }
                 match repo::revoke_all(&self.pool, &user_id, now_unix()).await {
                     Ok(()) => crate::hub::publish::disconnect_user(&user_id),
-                    Err(e) => eprintln!("WARN failed to revoke logical sessions: {e}"),
+                    Err(e) => {
+                        eprintln!("WARN failed to revoke logical sessions: {e}");
+                        crate::logx::Rec::warn("auth", "failed to revoke logical sessions")
+                            .str("user_id", &user_id)
+                            .forward();
+                    }
                 }
                 return Err(go(
                     Sentinel::Unauthorized,

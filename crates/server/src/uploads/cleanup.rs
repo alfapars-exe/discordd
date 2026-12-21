@@ -118,6 +118,13 @@ pub fn start(app: Arc<App>) {
                     "WARN personal asset cleanup incomplete; durable retry remains component=account_asset_cleanup retry_count={} database_or_root_error={failed}",
                     result.retry
                 );
+                crate::logx::Rec::warn(
+                    "account_asset_cleanup",
+                    "personal asset cleanup incomplete; durable retry remains",
+                )
+                .raw("retry_count", result.retry)
+                .raw("database_or_root_error", failed)
+                .forward();
             }
         }
     });

@@ -433,13 +433,19 @@ async fn ready_servers(pool: &PgPool, user: &str) -> Option<Vec<(String, String)
     )
 }
 
-/// GetMutedServerIDs / GetMutedChannelIDs: `[]` when none or on failure.
-async fn muted(pool: &PgPool, sql: &'static str, user: &str) -> String {
-    let ids: Vec<String> = sqlx::query_scalar(sql)
-        .bind(user)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+/// GetMutedServerIDs / GetMutedChannelIDs: `[]` when none or on failure
+/// (logged as `failure`).
+async fn muted(pool: &PgPool, sql: &'static str, user: &str, failure: &str) -> String {
+    let ids: Vec<String> = match sqlx::query_scalar(sql).bind(user).fetch_all(pool).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            crate::logx::Rec::error("ws.handler", failure)
+                .str("user_id", user)
+                .err("err", &crate::logx::db_err_text(&e))
+                .log();
+            Vec::new()
+        }
+    };
     format!(
         "[{}]",
         ids.iter()
@@ -478,12 +484,14 @@ async fn run_human(
         &pool,
         "SELECT server_id FROM server_mutes WHERE user_id = $1 AND (muted_until IS NULL OR muted_until > CURRENT_TIMESTAMP)",
         &user.id,
+        "mute check failed",
     )
     .await;
     let muted_channels = muted(
         &pool,
         "SELECT channel_id FROM channel_mutes WHERE user_id = $1 AND (muted_until IS NULL OR muted_until > CURRENT_TIMESTAMP)",
         &user.id,
+        "channel mute check failed",
     )
     .await;
     let profile = UserInfo {

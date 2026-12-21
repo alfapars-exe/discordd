@@ -157,12 +157,6 @@ impl Rec {
             ctx: false,
         }
     }
-    /// A stdlib log.Printf line the bridge maps to warn or error
-    /// (`"WARN …"` / `"ERROR …"`): the rest of the line, redacted, with
-    /// `via_stdlog=true`.
-    pub fn stdlog(level: Level, line: &str) -> Rec {
-        Rec::bare(level, &crate::redact::redact_secrets(line)).raw("via_stdlog", "true")
-    }
     pub fn str(mut self, key: &str, value: &str) -> Rec {
         self.attrs.push(Attr {
             key: key.to_string(),

@@ -339,6 +339,14 @@ impl MsgExtras {
                         eprintln!(
                             "WARN service.saved saved permission resolve failed, serving stub user_id={user} channel_id={channel} err={e}"
                         );
+                        crate::logx::Rec::warn(
+                            "service.saved",
+                            "saved permission resolve failed, serving stub",
+                        )
+                        .str("user_id", user)
+                        .str("channel_id", &channel)
+                        .err("err", &crate::logx::err_text(&e))
+                        .forward();
                         false
                     }
                 };

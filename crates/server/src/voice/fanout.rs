@@ -22,7 +22,14 @@ const BATCH: usize = 16;
 
 /// voiceStateFanout.submit, with the epoch and revision already chosen.
 pub fn submit(server: &str, channel: &str, op: &'static str, data: String, revision: u64) {
-    if server.is_empty() || channel.is_empty() {
+    if server.is_empty() {
+        return;
+    }
+    if channel.is_empty() {
+        crate::logx::Rec::warn("voice", "voice state fanout rejected event without channel")
+            .str("server_id", server)
+            .str("op", op)
+            .log();
         return;
     }
     let Some(tx) = QUEUE.get() else { return };
@@ -39,6 +46,11 @@ pub fn submit(server: &str, channel: &str, op: &'static str, data: String, revis
         eprintln!(
             "WARN service.voice voice state fanout queue full; event dropped server_id={server} channel_id={channel} op={op}"
         );
+        crate::logx::Rec::warn("voice", "voice state fanout queue full; event dropped")
+            .str("server_id", server)
+            .str("channel_id", channel)
+            .str("op", op)
+            .forward();
     }
 }
 
@@ -87,6 +99,15 @@ async fn deliver_server(pool: &sqlx::PgPool, run: &[Item]) {
             end += 1;
         }
         let online = crate::hub::publish::online_user_ids_for_server(server);
+        if online.len() > MAX_ONLINE {
+            crate::logx::Rec::warn(
+                "voice",
+                "voice state fanout online recipient limit exceeded; event dropped",
+            )
+            .str("server_id", server)
+            .raw("count", online.len())
+            .log();
+        }
         if online.len() > MAX_ONLINE || online.is_empty() {
             i = end;
             continue;
@@ -99,8 +120,15 @@ async fn deliver_server(pool: &sqlx::PgPool, run: &[Item]) {
             .await;
             match read {
                 Ok(Ok(v)) => visible = Some(v),
-                _ => {
+                other => {
                     eprintln!("WARN service.voice voice visibility query failed");
+                    let err = match &other {
+                        Ok(Err(e)) => crate::logx::db_err_text(e),
+                        _ => "context deadline exceeded".to_string(),
+                    };
+                    crate::logx::Rec::warn("voice", "voice visibility query failed")
+                        .err("err", &err)
+                        .forward();
                     i = end;
                     continue;
                 }

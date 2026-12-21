@@ -286,6 +286,10 @@ impl Servers {
         }
         let file_urls = repo::channel_file_urls(&mut conn, id).await.unwrap_or_else(|e| {
             eprintln!("ERROR service.channel failed to fetch file urls before channel delete channel_id={id} err={e}");
+            crate::logx::Rec::error("service.channel", "failed to fetch file urls before channel delete")
+                .str("channel_id", id)
+                .err("err", &format!("failed to get file urls by channel id: {}", crate::logx::err_text(&e)))
+                .forward();
             Vec::new()
         });
         if !repo::delete_channel(&mut conn, id)
@@ -301,6 +305,13 @@ impl Servers {
             eprintln!(
                 "ERROR service.channel failed to delete notifications for channel channel_id={id} err={e}"
             );
+            crate::logx::Rec::error(
+                "service.channel",
+                "failed to delete notifications for channel",
+            )
+            .str("channel_id", id)
+            .err("err", &crate::logx::err_text(&e))
+            .forward();
         }
         crate::uploads::remove_files_by_url(&self.upload_dir, &file_urls);
         self.hub.to_server(server_id, "channel_delete", || {
