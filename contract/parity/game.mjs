@@ -9,7 +9,8 @@
 // (invalid, stale, accepted, withdrawn, a replayed revision), the
 // /api/game-join targets, mint and consume end to end (wrong revision,
 // another session, a re-consume, a non-friend, the voice context without
-// voice), and an offer retired by a newer tab.
+// voice, an expired ticket), an offer retired by a newer tab, and a lease
+// that lapses without renewal.
 // Revisions are per target and Go hands them out in map order, so each
 // client's revisions are checked to increase per user and then masked.
 // Usage: node contract/parity/game.mjs <server-exe> <port>
@@ -199,6 +200,12 @@ try {
   out.join.consumeShort = sum(await J("POST", "/api/game-join/tickets/consume", { expected_user_id: id("bob"), ticket: "abc" }, "bob"));
   out.join.consume = sum(await J("POST", "/api/game-join/tickets/consume", { expected_user_id: id("bob"), ticket }, "bob"));
   out.join.reconsume = sum(await J("POST", "/api/game-join/tickets/consume", { expected_user_id: id("bob"), ticket }, "bob"));
+  // A ticket past its 30 s: 410 GAME_JOIN_EXPIRED (the offer and the
+  // source are still live).
+  const late = await J("POST", "/api/game-join/tickets", { ...friendCtx, expected_user_id: id("bob"), expected_offer_revision: rev }, "bob");
+  out.join.mintLate = sum(late);
+  await sleep(31000);
+  out.join.consumeExpired = sum(await J("POST", "/api/game-join/tickets/consume", { expected_user_id: id("bob"), ticket: late.json?.data?.ticket ?? "" }, "bob"));
   out.join.frames = await step(400);
 
   // ---- an offer retired by a newer tab, then withdrawn ones
@@ -243,6 +250,11 @@ try {
   // ---- the host disconnects
   await send("alice", game(G1, "CS2 Premier", "steam:730"));
   out.final = await step();
+  // No renewal: the 90 s lease lapses and the 10 s worker clears the game.
+  await sleep(101000);
+  out.leaseLapsed = await step(1500);
+  await send("alice", game(G1, "CS2 Premier", "steam:730"));
+  out.republishAfterLapse = await step();
   clients.alice.end();
   delete clients.alice;
   out.hostGone = await step(1500);

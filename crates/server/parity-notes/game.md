@@ -43,18 +43,21 @@ recipe, unknown field, stale source, a revision rounded by float64, a
 fraction, accepted, renewed, replayed), targets / mint (wrong revision,
 non-friend, voice context without voice, self) / consume (another
 session, another user, expected-user mismatch, short ticket, success,
-re-consume), an offer retired by a newer tab, fallback, renewal and
+re-consume, a ticket consumed after its 30 s: 410 `GAME_JOIN_EXPIRED`),
+an offer retired by a newer tab, fallback, renewal and
 withdrawal, then the privacy revocations: server override off and on,
 sharing off and on, invisible and visible, block, unfriend, kick, server
-delete, a cleared game and the host disconnecting. Frames are compared
+delete, a cleared game, a lease left to lapse (the 10 s worker clears it
+after 90 s) and the host disconnecting. Frames are compared
 per client per step; revisions are checked to increase per (client,
 target) and then masked; epochs and times are masked by shape. The sends
 respect the 3-per-10 s limiter so none is dropped.
 
 Result: Go (9270) and Rust (9271) outputs are byte-identical.
 
-Also run, Go vs Rust: `ws.mjs`, `media.mjs`, `voice.mjs`, `admin.mjs`,
-`startup.mjs` (results in the branch report).
+Also run, Go vs Rust, all identical: `ws.mjs`, `media.mjs`, `voice.mjs`,
+`admin.mjs`, `startup.mjs`, `hub-rest.mjs`, `friends.mjs`,
+`voice-gaps.mjs`, `applog-copy.mjs`.
 
 ## Known differences
 
@@ -64,8 +67,7 @@ Also run, Go vs Rust: `ws.mjs`, `media.mjs`, `voice.mjs`, `admin.mjs`,
   visits candidates in sorted order.
 - Not exercised by the script: the positive voice-context join (it needs
   a LiveKit-backed voice join; the denial path is covered), and the
-  capacity limits (4096 / 8192 / 8 per viewer), covered by unit tests
-  only where pure.
+  capacity limits (4096 / 8192 / 8 per viewer).
 - `game/privacy.rs` reads the game settings from the preferences JSON
   itself rather than through `users/prefs.rs` (same rules as Go's
   `readGameActivitySettings`, tested against the same cases).

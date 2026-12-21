@@ -30,8 +30,14 @@ Callers switched (the records a parity script reads):
 | Go | Rust |
 | --- | --- |
 | `ws.dispatch`: invalid message, bot inbound op rejected, rate limit exceeded, unknown op, invalid presence status, send buffer full | `hub/inbound.rs`, `hub.rs` |
-| `ws.handler`: origin not allowed, user info fetch failed | `hub/conn.rs` |
+| `ws.handler`: origin not allowed, websocket upgrade failed (gorilla's handshake error texts), user info fetch failed | `hub/conn.rs` |
 | `Hub.logEvent` warn/error (`ws.hub`): WS connect invalid ticket, legacy `?token=` rejected, invalid token, scoped token, user lookup failed, token revoked, account suspended, bot on human gateway | `hub/conn.rs` |
+
+`hub/inbound.rs` now also decodes a `null` message as Go does (the zero
+Event: op `""`, so it is rate-limited and logged as an unknown op instead
+of an invalid message). `hub/conn.rs`'s handshake checks return gorilla's
+error text (`handshake_error`); the shared `upgrade()` keeps calling them
+unchanged.
 
 Other `eprintln!` warn/error lines in the server are not routed yet; Go
 copies those records too (see "Known differences").

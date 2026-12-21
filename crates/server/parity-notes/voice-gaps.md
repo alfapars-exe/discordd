@@ -46,6 +46,9 @@ No new jobs.
 
 ## Not done: WebSocket game activity (item 3)
 
+Done on `server/w3-game`: see `game.md` (this section and the HUB TODO
+row below describe the state before it).
+
 `hub/inbound.rs` still accepts and rate-limits `game_activity_update` and
 `game_join_offer` and drops them, and `media/game_join.rs` (Targets, Mint,
 Consume) still answers Go's empty-state results. Porting it cleanly needs,
