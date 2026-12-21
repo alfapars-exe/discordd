@@ -241,5 +241,12 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "EmailUnsubscribe.Unsubscribe",
         crate::email::unsubscribe::unsubscribe,
     );
+    map.insert("DataExport.Create", crate::export::handlers::create);
+    map.insert("DataExport.Get", crate::export::handlers::get);
+    map.insert("DataExport.Download", crate::export::handlers::download);
+    map.insert(
+        "DataExport.DownloadAttachments",
+        crate::export::handlers::download_attachments,
+    );
     map
 }

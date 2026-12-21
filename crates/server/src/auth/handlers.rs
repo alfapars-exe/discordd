@@ -544,7 +544,7 @@ fn go_error(ctx: &Ctx, sentinel: goresp::Sentinel) -> Response<Body> {
 }
 
 /// sessionActor: the user, or the refusal.
-fn session_actor(ctx: &Ctx) -> Result<String, Response<Body>> {
+pub(crate) fn session_actor(ctx: &Ctx) -> Result<String, Response<Body>> {
     let Some(user) = &ctx.user else {
         return Err(go_error(ctx, goresp::Sentinel::Unauthorized));
     };

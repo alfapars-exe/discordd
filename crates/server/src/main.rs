@@ -24,6 +24,7 @@ mod cookies;
 mod db;
 mod duration;
 mod email;
+mod export;
 mod gocrypto;
 mod gojson;
 mod goresp;
@@ -204,6 +205,7 @@ async fn main() {
     let sender = email::Sender::from_env(env).map(Arc::new);
     let email = email::Email::new(pool.clone(), sender.clone());
     let notifications = notifications::Notifications::new(pool.clone());
+    let exports = export::Exports::new(pool.clone());
     notifications::server_events::start(pool.clone());
     email::anniversary::start(pool.clone());
     email::delivery::start(Arc::new(email::delivery::Delivery::new(
@@ -238,6 +240,7 @@ async fn main() {
             messages,
             notifications,
             email,
+            exports,
         },
     ));
     let poller = app.clone();

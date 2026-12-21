@@ -1,6 +1,6 @@
 # E-mail, notifications, data export: parity notes
 
-Branch `server/p2-email`. New modules: `src/email/`, `src/notifications/`.
+Branch `server/p2-email`. New modules: `src/email/`, `src/notifications/`, `src/export/`.
 
 ## Ported
 
@@ -9,6 +9,12 @@ Handlers:
 - `EmailUnsubscribe.Confirm` (GET, public), `EmailUnsubscribe.Unsubscribe` (POST form, public), with
   their own limiter (20 per 5 minutes per IP), the security headers, and the html/template output
 - `Personalization.Recommendations`
+- `DataExport.Create`, `DataExport.Get`, `DataExport.Download`, `DataExport.DownloadAttachments`
+  (the JSON document: 23 sections typed as database/sql + pgx scan into `any`, the account block,
+  own music queue items, MarshalIndent output; replacement of the previous export, the 24 h expiry,
+  the attachment payload row). DownloadAttachments serves an archive file a Go instance built.
+- The expired-row part of `DataExport.PurgeExpired`, at startup (after the notification purge) and
+  in the hourly maintenance sweep.
 - `EmailVerification.Request` now gets past its refusals: it reserves the hashed proof (20 minutes)
   and sends the link (was 501 with a provider configured). A failed send answers
   503 `EMAIL_DELIVERY_FAILED`.
@@ -48,7 +54,9 @@ Both run with Postgres up (port 61536), Go on 9190, Rust on 9191.
   ineligible, failing provider, unverified, expired), the unsubscribe page, form, error bodies,
   HEAD, size limit, reuse and the rate limit. Captured provider requests are compared with tokens
   masked. **Result: identical except `Accept-Encoding`** (below).
-- `contract/parity/export.mjs`: not written; data export is not ported (below).
+- `contract/parity/export.mjs`: the document over seeded rows (text, integers, times, NULLs, HTML
+  characters, music queues), job JSON, download headers, other users, bots, replacement, expiry,
+  the startup purge. **Result: identical except the `withAttachments` key** (below).
 
 ## Known differences
 
@@ -57,6 +65,17 @@ Both run with Postgres up (port 61536), Go on 9190, Rust on 9191.
   the provider answers uncompressed. Everything else in the request is byte-identical.
 - The Rust client sends HTTP/1.1 with `Connection: close` and does not follow redirects. The
   Resend API does not redirect `POST /emails`.
+- Proxies: like Go, the client honours `HTTPS_PROXY`/`HTTP_PROXY` (read once; never for localhost
+  or loopback hosts) and `NO_PROXY` (`*`, hosts and domains; ports and CIDR entries are not
+  interpreted). Only `http://` proxies without credentials are supported; any other proxy setting
+  fails the send instead of bypassing the proxy.
+- Data export with attachments: Create stores `attachment_status` "pending" exactly as Go does, but
+  the archive worker that Go then runs (sqlite_data_export_archive.go: storage checks, byte budget
+  reservations, leases, zip building, `StartPendingArchives` at startup and in the sweep) is not
+  ported. On Rust the job stays "pending" with `attachments_ready` false. In the harness Go moves
+  it to "failed" / `archive_unavailable`, because the upload files do not exist. Users without
+  attachments are unaffected. PurgeExpired's lease recovery and stale archive file removal also
+  belong to that worker and are not ported.
 
 ## HUB TODOs (Go broadcasts that the Rust code only marks)
 
@@ -67,12 +86,6 @@ Both run with Postgres up (port 61536), Go on 9190, Rust on 9191.
 
 ## Still 501, and why
 
-- `DataExport.Create`, `DataExport.Get`, `DataExport.Download`, `DataExport.DownloadAttachments`:
-  not ported. Create builds a generic per-column JSON document from 23 queries, typed the way
-  database/sql + pgx scan into `any`. It is tied to the attachment archive worker
-  (sqlite_data_export_archive.go, about 1300 lines: storage checks, byte budget reservations,
-  leases, zip building, restart and purge). Porting Create without the worker would leave exports
-  stuck at `pending`, so the whole domain stays 501. For the same reason the data export purge in
-  the maintenance sweep and the archive restart at startup are not added.
+- No handler. The attachment archive worker is not ported (see Known differences).
 - `EmailCampaign.CreateDraft`, `Preview`, `Publish`: not ported. They sit behind `Gate::AuthAdmin`,
   which still answers 501 in web.rs, so a port could not be reached or compared yet.

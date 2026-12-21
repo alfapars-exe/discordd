@@ -109,9 +109,15 @@ impl Client {
         timeout: Duration,
     ) -> Result<String, SendError> {
         let target = self.target.clone().map_err(SendError::Failed)?;
+        let proxy = proxy_for(&target).map_err(SendError::Failed)?;
+        // Through an HTTP proxy a plain-http request names the whole URL.
+        let line_target = match (&proxy, target.tls) {
+            (Some(_), false) => format!("http://{}{}", target.authority, target.path),
+            _ => target.path.clone(),
+        };
         let mut head = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nContent-Length: {}\r\nAccept: application/json\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\n",
-            target.path,
+            line_target,
             target.authority,
             body.len(),
             self.api_key
@@ -124,7 +130,9 @@ impl Client {
         request.extend_from_slice(body.as_bytes());
         let timeout = timeout.min(CLIENT_TIMEOUT);
         let deadline = Instant::now() + timeout;
-        let job = tokio::task::spawn_blocking(move || exchange(&target, &request, deadline));
+        let job = tokio::task::spawn_blocking(move || {
+            exchange(&target, proxy.as_ref(), &request, deadline)
+        });
         let (status, content_type, payload) = match tokio::time::timeout(timeout, job).await {
             Ok(Ok(r)) => r.map_err(SendError::Failed)?,
             Ok(Err(e)) => return Err(SendError::Failed(e.to_string())),
@@ -195,31 +203,156 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
 }
 
 /// One request on a fresh connection: (status, content type, body).
-fn exchange(
-    target: &Target,
-    request: &[u8],
-    deadline: Instant,
-) -> Result<(u16, String, Vec<u8>), String> {
-    let addrs: Vec<_> = (target.host.as_str(), target.port)
+/// Proxy settings read once, like httpproxy.FromEnvironment.
+struct ProxyEnv {
+    https: String,
+    http: String,
+    no_proxy: String,
+}
+
+fn proxy_env() -> &'static ProxyEnv {
+    static ENV: OnceLock<ProxyEnv> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let get = |upper: &str, lower: &str| {
+            std::env::var(upper)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var(lower).ok())
+                .unwrap_or_default()
+        };
+        let cgi = std::env::var("REQUEST_METHOD").is_ok_and(|v| !v.is_empty());
+        ProxyEnv {
+            https: get("HTTPS_PROXY", "https_proxy"),
+            http: if cgi {
+                String::new()
+            } else {
+                get("HTTP_PROXY", "http_proxy")
+            },
+            no_proxy: get("NO_PROXY", "no_proxy"),
+        }
+    })
+}
+
+/// http.ProxyFromEnvironment for this client: no proxy for localhost and
+/// loopback addresses or NO_PROXY matches ("*", a host, or a domain with or
+/// without a leading dot; ports and CIDR entries are not interpreted). Only
+/// http:// proxies without credentials are supported; any other proxy
+/// setting fails the request instead of bypassing the proxy.
+fn proxy_for(target: &Target) -> Result<Option<(String, u16)>, String> {
+    let env = proxy_env();
+    let raw = if target.tls { &env.https } else { &env.http };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let host = target.host.to_ascii_lowercase();
+    let loopback = host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback {
+        return Ok(None);
+    }
+    for entry in env.no_proxy.split([',', ' ']).filter(|e| !e.is_empty()) {
+        let entry = entry.to_ascii_lowercase();
+        if entry == "*" {
+            return Ok(None);
+        }
+        let entry = entry.split(':').next().unwrap_or("");
+        let bare = entry.trim_start_matches('.');
+        if !bare.is_empty() && (host == bare || host.ends_with(&format!(".{bare}"))) {
+            return Ok(None);
+        }
+    }
+    let url = if raw.contains("://") {
+        raw.clone()
+    } else {
+        format!("http://{raw}")
+    };
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", ""));
+    if !scheme.eq_ignore_ascii_case("http") {
+        return Err(format!("unsupported proxy scheme {scheme:?}"));
+    }
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if authority.contains('@') {
+        return Err("proxy credentials are not supported".into());
+    }
+    let (h, p) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => (
+            h.to_string(),
+            p.parse::<u16>().map_err(|_| "invalid proxy port")?,
+        ),
+        _ => (authority.to_string(), 80),
+    };
+    let h = h.trim_start_matches('[').trim_end_matches(']').to_string();
+    if h.is_empty() {
+        return Err("invalid proxy address".into());
+    }
+    Ok(Some((h, p)))
+}
+
+fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
+    let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .collect();
     let mut last = String::from("no address");
-    let mut stream = None;
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, remaining(deadline)?) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
+            Ok(s) => return Ok(s),
             Err(e) => last = e.to_string(),
         }
     }
-    let tcp = stream.ok_or(last)?;
+    Err(last)
+}
+
+/// The CONNECT tunnel through an HTTP proxy for an https target.
+fn tunnel(tcp: &mut TcpStream, target: &Target) -> Result<(), String> {
+    let hostport = if target.host.contains(':') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
+    tcp.write_all(format!("CONNECT {hostport} HTTP/1.1\r\nHost: {hostport}\r\n\r\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 64 << 10 {
+            return Err("proxy response too large".into());
+        }
+        let n = tcp.read(&mut byte).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("unexpected EOF from proxy".into());
+        }
+        head.push(byte[0]);
+    }
+    let line = String::from_utf8_lossy(&head);
+    let status = line.split_whitespace().nth(1).unwrap_or("");
+    if status != "200" {
+        return Err(format!("proxy refused CONNECT: {status}"));
+    }
+    Ok(())
+}
+
+fn exchange(
+    target: &Target,
+    proxy: Option<&(String, u16)>,
+    request: &[u8],
+    deadline: Instant,
+) -> Result<(u16, String, Vec<u8>), String> {
+    let mut tcp = match proxy {
+        Some((h, p)) => connect(h, *p, deadline)?,
+        None => connect(&target.host, target.port, deadline)?,
+    };
     tcp.set_read_timeout(Some(remaining(deadline)?))
         .map_err(|e| e.to_string())?;
     tcp.set_write_timeout(Some(remaining(deadline)?))
         .map_err(|e| e.to_string())?;
+    if proxy.is_some() && target.tls {
+        tunnel(&mut tcp, target)?;
+    }
     let mut raw = Vec::new();
     if target.tls {
         let name = rustls::pki_types::ServerName::try_from(target.host.clone())
@@ -230,7 +363,6 @@ fn exchange(
         tls.flush().map_err(|e| e.to_string())?;
         read_all(&mut tls, &mut raw, deadline)?;
     } else {
-        let mut tcp = tcp;
         tcp.write_all(request).map_err(|e| e.to_string())?;
         read_all(&mut tcp, &mut raw, deadline)?;
     }

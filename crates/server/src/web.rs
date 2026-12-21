@@ -61,6 +61,7 @@ pub struct App {
     pub messages: crate::messages::Messages,
     pub notifications: crate::notifications::Notifications,
     pub email: crate::email::Email,
+    pub exports: crate::export::Exports,
 }
 
 /// The domain services the handlers call.
@@ -72,6 +73,7 @@ pub struct Domains {
     pub messages: crate::messages::Messages,
     pub notifications: crate::notifications::Notifications,
     pub email: crate::email::Email,
+    pub exports: crate::export::Exports,
 }
 
 impl App {
@@ -96,6 +98,7 @@ impl App {
             messages: domains.messages,
             notifications: domains.notifications,
             email: domains.email,
+            exports: domains.exports,
         }
     }
 }
