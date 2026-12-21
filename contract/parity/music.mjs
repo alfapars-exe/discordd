@@ -88,8 +88,9 @@ try {
   out.playNoUrl = sum(await send("POST", M("v1", "play"), { url: "   " }, "alice"));
   out.playScheme = sum(await send("POST", M("v1", "play"), { url: "ftp://x" }, "alice"));
   out.playNotInVoice = sum(await send("POST", M("v1", "play"), { url: " https://www.youtube.com/watch?v=aaaaaaaaaaa " }, "alice"));
-  out.playLimited = sum(await send("POST", M("v1", "play"), { url: "https://www.youtube.com/watch?v=aaaaaaaaaaa" }, "alice"));
+  out.playNullBody = sum(await send("POST", M("v1", "play"), "null", "alice"));
   out.searchLimited = sum(await send("GET", M("v1", "search?q=hello"), undefined, "alice"));
+  out.playLimited = sum(await send("POST", M("v1", "play"), { url: "https://www.youtube.com/watch?v=aaaaaaaaaaa" }, "alice"));
   out.searchNotInVoice = sum(await send("GET", M("v1", "search?q=hello"), undefined, "bob"));
   out.searchEmptyQuery = sum(await send("GET", M("v1", "search?q=%20"), undefined, "owner"));
   out.searchText = sum(await send("GET", M("t1", "search?q=x"), undefined, "owner"));
@@ -186,6 +187,9 @@ try {
   await h.restart();
   out.stateV3AfterRestart = await state("v3");
   out.stateV1AfterRestart = await state("v1");
+  // The remote yt-dlp executor's sockets exist only with a worker token.
+  out.workerControl = sum(await call("GET", "/api/internal/music-worker/control"));
+  out.workerJob = sum(await call("GET", "/api/internal/music-worker/job"));
   out.tables = h.tables();
 } catch (e) {
   out.error = String(e.stack || e);

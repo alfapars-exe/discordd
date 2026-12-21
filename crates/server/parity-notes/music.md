@@ -66,9 +66,26 @@ The two parts that need code outside this build sit behind traits in `music/mod.
 | opus2-0.4.0 | 28 KB |
 | libopus_sys-0.3.3 | 4.1 MB |
 
-- They cannot be built offline. The build script of `webrtc-sys-build` downloads a prebuilt libwebrtc unless `LK_CUSTOM_WEBRTC` points to a local copy. On this machine that is `https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-win-x64-release.zip`. The size was not measured: no download was made. Prebuilt libwebrtc archives are typically 100 to 250 MB.
+- They cannot be built offline. The build script of `webrtc-sys-build` downloads a prebuilt libwebrtc unless `LK_CUSTOM_WEBRTC` points to a local copy. On Windows x86_64 that is `https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-win-x64-release.zip` (`download_url()`: `target_os()` maps windows to `win`, `target_arch()` maps x86_64 to `x64`). The size was not measured: no download was made. Prebuilt libwebrtc archives are typically 100 to 250 MB, but that is an estimate.
 - No local libwebrtc was found, and the cache has no pure-Rust WebRTC crate (webrtc-rs).
 - No crate was added.
+
+## What the tests reach, and what they do not
+
+**Exercised** by parity and the unit tests:
+
+- the database-only paths;
+- the order of the validation, the protocol 2 guard and the permission checks;
+- the sample clock.
+
+**Not exercised.** Nothing in Rust gets past the voice gate, so these paths are compiled and were checked against Go by reading only:
+
+- enqueue past the yt-dlp extraction;
+- the `NoMedia` connect failure. By reading, Play answers 500 "failed to queue track" with code INTERNAL, which is Go's answer when the bot cannot join. No test runs it.
+- live-bot queue edits, Restore, the play loop, repeat and seek replay;
+- the idle leave, reconnect after a disconnect, and the StopAll drain with a live bot.
+
+Whoever ports voice will run these paths for the first time.
 
 ## Parity result
 
@@ -88,7 +105,7 @@ The two parts that need code outside this build sit behind traits in `music/mod.
   - a head plus a queue;
   - a `null` queue row;
   - a text channel, a missing channel, a channel in another server, an outsider and the owner.
-- Play validation, then the limiter: Retry-After for both Play and Search.
+- Play validation (including a `null` body), then the limiter. Search's and Play's 429 texts are both compared, and so is Retry-After.
 - Search refusals.
 - Every protocol 2 metadata rule:
   - partial metadata gives 428;
@@ -107,17 +124,21 @@ The two parts that need code outside this build sit behind traits in `music/mod.
   - the same request id with another payload gives 409;
   - a different actor gets 409.
 - The stored receipts (the request hash is checked against sha256 of Go's canonical JSON), the heads and the sessions.
-- State after a second restart, and every table count.
+- State after a second restart, every table count, and the music-worker socket paths when no token is set.
 
 **Other scripts run** against both servers:
 
-- `account.mjs` and `lifecycle.mjs`: identical.
-- `export.mjs`: one difference, the `attachments_status` already listed in `email-notify-export.md` (the archive worker is not ported). It does not come from this change.
+- `account.mjs`, `lifecycle.mjs`, `startup.mjs`, `admin.mjs`, `groups.mjs`, `messages.mjs` and `messages-extras.mjs`: identical.
+- `path-ids.mjs`: all 84 music entries are identical. Four entries differ, none of them music: three group-DM message routes and one feedback reply. They are limiter timing (Go answers 429 "too many messages" where Rust answers 500, and the Windows 31/30-second cooldown).
+- `dms.mjs`: one difference, the multipart DM send already listed as 501 in `dms.md`.
+- `export.mjs`: one difference, the `attachments_status` already listed in `email-notify-export.md` (the archive worker is not ported).
+
+None of these differences come from this change.
 
 ## Differences
 
 - **Write timeout.** Go raises the per-response write deadline to 45 s for Play and 25 s for Search, over its global 15 s WriteTimeout. The Rust server has no write timeout, so there is nothing to raise and the behavior is the same.
-- **Remote yt-dlp executor.** The executor in `music_worker_bridge.go` and `musicworker/` is used only when `HICHAT_MUSIC_WORKER_TOKEN` is set, through the WS routes `/api/internal/music-worker/control` and `/job`, with the `hichat-media-exec` helper. It is not ported. When the token is set, Rust logs a warning and runs yt-dlp locally. Both servers answer 404 on those paths when no token is set. The executor only moves yt-dlp and never touches LiveKit, so keeping its protocol would not add audio to the Rust build.
+- **Remote yt-dlp executor.** The executor in `music_worker_bridge.go` and `musicworker/` is used only when `HICHAT_MUSIC_WORKER_TOKEN` is set, through the WS routes `/api/internal/music-worker/control` and `/job`, with the `hichat-media-exec` helper. It is not ported. When the token is set, Rust logs a warning and runs yt-dlp locally. With no token set, neither server routes those paths; the script compares both answers. The executor only moves yt-dlp and never touches LiveKit, so keeping its protocol would not add audio to the Rust build.
 - **Network probe.** The HF-Space diagnostics in `music_network_probe.go` are not ported. They are log-only.
 - **`AnonymizeMusicRequester`.** Go calls it on account deletion; the Rust function exists (`Service::anonymize_requester`) but is not called. The Rust anonymize path already rewrites the stored `music_sessions` names, and every state read or published applies the `deleted_at` tombstone. So only the in-memory copy of a paused queue keeps the old name until it is next read, and every reader sees "Deleted User".
 - **`started_at`.** It is written in UTC; Go marshals `time.Now()` with the local offset. It only appears while a track plays, which never happens in Rust.
