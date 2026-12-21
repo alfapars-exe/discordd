@@ -386,5 +386,75 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "DataExport.DownloadAttachments",
         crate::export::handlers::download_attachments,
     );
+    map.insert("Device.Register", crate::devices::handlers::register);
+    map.insert("Device.List", crate::devices::handlers::list);
+    map.insert("Device.Delete", crate::devices::handlers::delete);
+    map.insert(
+        "Device.UploadPrekeys",
+        crate::devices::handlers::upload_prekeys,
+    );
+    map.insert(
+        "Device.UpdateSignedPrekey",
+        crate::devices::handlers::update_signed_prekey,
+    );
+    map.insert(
+        "Device.GetPrekeyCount",
+        crate::devices::handlers::prekey_count,
+    );
+    map.insert(
+        "Device.ListPublicDevices",
+        crate::devices::handlers::list_public,
+    );
+    map.insert(
+        "Device.GetPrekeyBundles",
+        crate::devices::handlers::prekey_bundles,
+    );
+    map.insert("GroupDM.Create", crate::groups::handlers::create);
+    map.insert("GroupDM.List", crate::groups::handlers::list);
+    map.insert("GroupDM.Get", crate::groups::handlers::get);
+    map.insert("GroupDM.Update", crate::groups::handlers::update);
+    map.insert("GroupDM.AddMember", crate::groups::handlers::add_member);
+    map.insert(
+        "GroupDM.RemoveMember",
+        crate::groups::handlers::remove_member,
+    );
+    map.insert("GroupDM.Leave", crate::groups::handlers::leave);
+    map.insert(
+        "GroupDM.ListMessages",
+        crate::groups::handlers::list_messages,
+    );
+    map.insert("GroupDM.SendMessage", crate::groups::handlers::send_message);
+    map.insert("GroupDM.EditMessage", crate::groups::handlers::edit_message);
+    map.insert(
+        "GroupDM.DeleteMessage",
+        crate::groups::handlers::delete_message,
+    );
+    map.insert(
+        "GroupDM.ToggleReaction",
+        crate::groups::handlers::toggle_reaction,
+    );
+    map.insert("GroupDM.MarkRead", crate::groups::handlers::mark_read);
+    map.insert("GroupDM.MarkUnread", crate::groups::handlers::mark_unread);
+    map.insert("GroupDM.SetMuted", crate::groups::handlers::set_muted);
+    map.insert(
+        "GroupDM.ListPinnedMessages",
+        crate::groups::handlers::list_pinned,
+    );
+    map.insert("GroupDM.PinMessage", crate::groups::handlers::pin);
+    map.insert("GroupDM.UnpinMessage", crate::groups::handlers::unpin);
+    map.insert(
+        "GroupDM.GetSendOutcome",
+        crate::groups::handlers::send_outcome,
+    );
+    map.insert("GroupDM.CancelSend", crate::groups::handlers::cancel_send);
+    map.insert(
+        "GroupDM.ReconcileSend",
+        crate::groups::handlers::reconcile_send,
+    );
+    map.insert("GroupDM.CallToken", crate::groups::handlers::call_token);
+    map.insert(
+        "GroupDMDeviceRoster.Get",
+        crate::groups::handlers::device_roster,
+    );
     map
 }

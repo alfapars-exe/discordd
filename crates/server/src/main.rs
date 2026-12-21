@@ -23,6 +23,7 @@ mod bcrypt;
 mod blowfish_tables;
 mod cookies;
 mod db;
+mod devices;
 mod dms;
 mod duration;
 mod email;
@@ -31,6 +32,7 @@ mod gocrypto;
 mod gojson;
 mod goresp;
 mod gotime;
+mod groups;
 mod handlers;
 mod hub;
 mod jwt;
@@ -238,6 +240,14 @@ async fn main() {
     }
     dms::delivery::start(dm_pool.clone(), dm_wake);
     dms::cleanup::start(dm_pool, dms.upload_dir());
+    let devices = devices::Devices::new(pool.clone());
+    let groups = groups::Groups::new(
+        pool.clone(),
+        uploads::upload_dir_from_env(),
+        livekit_url.clone(),
+        env("LIVEKIT_API_KEY").unwrap_or_default(),
+        env("LIVEKIT_API_SECRET").unwrap_or_default(),
+    );
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -270,6 +280,8 @@ async fn main() {
             email,
             exports,
             dms,
+            devices,
+            groups,
         },
     ));
     let poller = app.clone();
@@ -291,6 +303,7 @@ async fn main() {
             sweeper.admin.sweep();
             sweeper.email.sweep();
             sweeper.dms.sweep();
+            sweeper.groups.sweep();
         }
     });
 

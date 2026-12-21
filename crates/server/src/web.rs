@@ -65,6 +65,8 @@ pub struct App {
     pub email: crate::email::Email,
     pub exports: crate::export::Exports,
     pub dms: crate::dms::Dms,
+    pub devices: crate::devices::Devices,
+    pub groups: crate::groups::Groups,
 }
 
 /// The domain services the handlers call.
@@ -80,6 +82,8 @@ pub struct Domains {
     pub email: crate::email::Email,
     pub exports: crate::export::Exports,
     pub dms: crate::dms::Dms,
+    pub devices: crate::devices::Devices,
+    pub groups: crate::groups::Groups,
 }
 
 impl App {
@@ -108,6 +112,8 @@ impl App {
             email: domains.email,
             exports: domains.exports,
             dms: domains.dms,
+            devices: domains.devices,
+            groups: domains.groups,
         }
     }
 }
