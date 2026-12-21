@@ -219,5 +219,27 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "Preferences.Update",
         crate::users::handlers::update_preferences,
     );
+    map.insert("Notification.List", crate::notifications::handlers::list);
+    map.insert("Notification.Count", crate::notifications::handlers::count);
+    map.insert(
+        "Notification.MarkAllRead",
+        crate::notifications::handlers::mark_all_read,
+    );
+    map.insert(
+        "Notification.MarkRead",
+        crate::notifications::handlers::mark_read,
+    );
+    map.insert(
+        "Personalization.Recommendations",
+        crate::notifications::personalization::handler,
+    );
+    map.insert(
+        "EmailUnsubscribe.Confirm",
+        crate::email::unsubscribe::confirm,
+    );
+    map.insert(
+        "EmailUnsubscribe.Unsubscribe",
+        crate::email::unsubscribe::unsubscribe,
+    );
     map
 }

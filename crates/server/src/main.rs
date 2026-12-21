@@ -23,6 +23,7 @@ mod blowfish_tables;
 mod cookies;
 mod db;
 mod duration;
+mod email;
 mod gocrypto;
 mod gojson;
 mod goresp;
@@ -34,6 +35,7 @@ mod maintenance;
 mod messages;
 mod migrate;
 mod mux;
+mod notifications;
 mod owner;
 mod ratelimit;
 mod redact;
@@ -197,6 +199,17 @@ async fn main() {
     let (delivery_pool, delivery_wake) = messages.delivery_handle();
     messages::delivery::recover(&delivery_pool).await;
     messages::delivery::start(delivery_pool, delivery_wake);
+    // configuredEmailProvider, the e-mail and inbox workers
+    // (EmailDelivery, FriendAnniversaryWorker, ServerEventWorker).
+    let sender = email::Sender::from_env(env).map(Arc::new);
+    let email = email::Email::new(pool.clone(), sender.clone());
+    let notifications = notifications::Notifications::new(pool.clone());
+    notifications::server_events::start(pool.clone());
+    email::anniversary::start(pool.clone());
+    email::delivery::start(Arc::new(email::delivery::Delivery::new(
+        pool.clone(),
+        sender,
+    )));
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -223,6 +236,8 @@ async fn main() {
             users,
             servers,
             messages,
+            notifications,
+            email,
         },
     ));
     let poller = app.clone();
@@ -241,6 +256,7 @@ async fn main() {
             sweeper.auth.sweep();
             sweeper.social.limiter.cleanup();
             sweeper.messages.sweep();
+            sweeper.email.sweep();
         }
     });
 
