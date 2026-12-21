@@ -730,6 +730,38 @@ async fn write(socket: &mut WebSocket, msg: Message) -> bool {
     )
 }
 
+/// ReadPump's IsUnexpectedCloseError(err, GoingAway, NormalClosure) →
+/// logUnexpectedClose for the warn codes (1006, 1011, 1012). The other
+/// codes are an info event in Go, which is not copied here.
+fn unexpected_close(client: &Client, code: u16, text: &str) {
+    if !matches!(code, 1006 | 1011 | 1012) {
+        return;
+    }
+    let name = match code {
+        1006 => " (abnormal closure)",
+        1011 => " (internal server error)",
+        _ => "",
+    };
+    let mut err = format!("websocket: close {code}{name}");
+    if !text.is_empty() {
+        err.push_str(": ");
+        err.push_str(text);
+    }
+    let err = crate::redact::redact_secrets(&err);
+    eprintln!(
+        "WARN ws.hub WebSocket unexpected close user_id={} error={err}",
+        client.user_id
+    );
+    crate::logx::app_event(
+        "ws.hub",
+        Level::Warn,
+        "ws",
+        Some(&client.user_id),
+        "WebSocket unexpected close",
+        &[("error", &err)],
+    );
+}
+
 /// ReadPump and WritePump in one task: hub frames out, client events in,
 /// a protocol ping (after the session check) every 30 seconds, and a read
 /// deadline of 90 seconds that pongs and heartbeats move.
@@ -777,11 +809,25 @@ async fn pump(
                         continue;
                     }
                     Some(Ok(Message::Ping(_))) => continue,
-                    Some(Ok(Message::Close(_))) | None => return,
+                    Some(Ok(Message::Close(frame))) => {
+                        let (code, reason) = frame
+                            .map(|f| (f.code, f.reason.to_string()))
+                            .unwrap_or((1005, String::new()));
+                        unexpected_close(client, code, &reason);
+                        return;
+                    }
+                    None => {
+                        unexpected_close(client, 1006, "unexpected EOF");
+                        return;
+                    }
                     Some(Err(e)) => {
                         // SetReadLimit: gorilla answers 1009 before failing.
-                        if e.to_string().contains("Message too long") {
+                        let text = e.to_string();
+                        if text.contains("Message too long") {
                             let _ = close(&mut socket, 1009, "").await;
+                        } else if text.contains("reset without closing handshake") {
+                            // gorilla: EOF inside the stream is close 1006.
+                            unexpected_close(client, 1006, "unexpected EOF");
                         }
                         return;
                     }

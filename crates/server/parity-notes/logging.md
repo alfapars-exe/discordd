@@ -58,13 +58,26 @@ component starts with `service.applog` / `app_log.`.
 - `HTTP_PANIC` (`panic recovered in HTTP handler`) for a caught panic.
 - `AUTH_RECOVERY_FAILED` (status 200) for a forgot-password attempt
   that could not complete.
-- WebSocket and music-worker paths have no request context, as in Go.
+- WebSocket and music-worker paths have no request context, as in Go;
+  there `goresp::error` logs pkg.Error's bare record (`server error`,
+  `status`, `err`, no component).
+- The link preview claims cached failures (no record) and writes
+  ErrorCtxCode's record with `component=link_preview`, `host` and its
+  own `duration_ms` (Warn for upstream/timeout).
+- `path` is `r.URL.Path`: escapes decoded, invalid UTF-8 as one U+FFFD
+  per run (pkg.SafeLogString).
 
 ### Records routed
 
 - Hub (`ws.dispatch`, `ws.handler`, `ws.hub`): the inbound frame
   warnings, refused connections, mute check failures, voice op field and
-  permission warnings (see `applog-copy.mjs`).
+  permission warnings (see `applog-copy.mjs`), and `WebSocket unexpected
+  close` for close codes 1006 (EOF without a close frame), 1011 and 1012
+  with gorilla's CloseError text. The other unexpected codes are an info
+  event in Go and are not written.
+- `service.member` `failed to notify profile update` with Go's err text
+  (errors.Join of the recipients' failures, encoding/json's
+  UnmarshalTypeError for a non-bool flag).
 - Auth (`auth`, category auth, request context): `Login failed: invalid
   password`, `Login blocked: account suspended`, `password change
   attempted with wrong current password`, `Refresh token reuse detected —
@@ -111,7 +124,17 @@ component starts with `service.applog` / `app_log.`.
   suspension, wrong current password, refresh-token reuse after the 5 s
   grace).
 
-Result: Go and Rust outputs are identical for both scripts. Every other
+Result: Go and Rust outputs are identical for both scripts.
+
+Wider check (not committed): with a temporary harness change that
+appended every script's grouped `app_logs` rows to its output, the whole
+suite was run on both servers. Every warn/error row matches in level,
+category, event code, component, error kind, message, metadata keys and
+path; the remaining differences are `err` texts (listed below), info rows
+(`user fully disconnected`, LiveKit joins, which are direct AppLogger
+info rows), the diagnostics e-mail `bytes` count (timing) and the music
+bot's `connectBotToRoom: livekit dial failed` (media connection not
+ported). Every other
 parity script was also re-run on both servers (ports 9504/9512) after
 this change. All are identical except the three known, pre-existing
 differences: `path-ids` (the Windows 31/30-second cooldown lines),
@@ -130,6 +153,10 @@ with SQL but not covered), panics.
 
 ## Known differences
 
+- Invalid UTF-8 path ids: Rust's mux sends NUL instead of the bytes, so
+  PostgreSQL's refusal says `0x00` where Go's names the bytes (`0xff`,
+  `0xc3`, `0xe2 0x82 0x20`); Go's repository wrappers (`failed to delete
+  device: …`) are mostly not reproduced.
 - `err` texts: where the Rust code holds only a `GoError` (most domain
   `internal(...)` helpers), the 5xx record's `err` is that error's text
   (often `internal error`) rather than Go's wrapped driver text; sqlx
@@ -146,9 +173,8 @@ with SQL but not covered), panics.
   it is cleared): startup repair and dependency warnings, owner-wait,
   directory creation, p2p calls, JoinChannel cleanup and MoveUser
   `logError` rows, hub marshal errors, the preview worker panic, DM
-  outbox completion, the channel notification actor lookup,
-  `member_service` profile update notification, the ban notification
-  e-mail, `handler.auth` media token failure (the Rust signer cannot
+  outbox completion, the channel notification actor lookup, the ban
+  notification e-mail, `handler.auth` media token failure (the Rust signer cannot
   fail), `connectBotToRoom` (media connection not ported).
 - `voice state fanout online recipient limit exceeded` can be written
   once per channel run rather than once per batch; yt-dlp search reports

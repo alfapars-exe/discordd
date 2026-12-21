@@ -273,6 +273,49 @@ fn preference_flag(data: &[u8], outer: &str, inner: &str) -> Result<Option<bool>
     if ok { Ok(flag) } else { Err(()) }
 }
 
+/// The error Go's notifier reports for preferences `preference_flag`
+/// refuses: validPreferenceData's message for a document that is not an
+/// object, else encoding/json's first UnmarshalTypeError.
+fn preference_flag_error(data: &[u8], outer: &str, inner: &str, who: &str) -> String {
+    let kind = |v: &Value| match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Str(_) => "string",
+        Value::Num(_) => "number",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let Some(Value::Object(members)) = gojson::parse_document(data) else {
+        return format!("profile update notifier: invalid {who} preferences");
+    };
+    let (fo, fi) = (gojson::fold(outer), gojson::fold(inner));
+    for (key, value) in members {
+        if gojson::fold(&key) != fo {
+            continue;
+        }
+        match value {
+            Value::Null => {}
+            Value::Object(fields) => {
+                for (k, v) in fields {
+                    if gojson::fold(&k) == fi && !matches!(v, Value::Null | Value::Bool(_)) {
+                        return format!(
+                            "json: cannot unmarshal {} into Go struct field .{outer}.{inner} of type bool",
+                            kind(&v)
+                        );
+                    }
+                }
+            }
+            v => {
+                return format!(
+                    "json: cannot unmarshal {} into Go struct field .{outer} of type struct",
+                    kind(&v)
+                );
+            }
+        }
+    }
+    String::new()
+}
+
 async fn is_member(db: &mut PgConnection, server: &str, user: &str) -> UsersResult<bool> {
     Ok(
         sqlx::query("SELECT 1 FROM server_members WHERE server_id = $1 AND user_id = $2 LIMIT 1")
@@ -633,25 +676,45 @@ impl Users {
         audience_invalidated(&viewers, user_id);
         if req.shareable() {
             // Best effort: Go only logs a failure here.
-            let _ = self.notify_profile_updated(&mut conn, user_id).await;
+            if let Err(err) = self.notify_profile_updated(&mut conn, user_id).await {
+                crate::logx::Rec::error("service.member", "failed to notify profile update")
+                    .str("user_id", user_id)
+                    .err("err", &err)
+                    .log();
+            }
         }
         Ok(member_json(&user))
     }
 
     /// profileUpdateNotifier.NotifyProfileUpdated: a system notification to
     /// each friend, when the actor shares updates and the friend wants them.
-    async fn notify_profile_updated(&self, db: &mut PgConnection, actor: &str) -> Result<(), ()> {
-        let (data, _) = Self::read_preferences(db, actor).await.map_err(|_| ())?;
-        let share = preference_flag(data.as_bytes(), "privacy", "shareProfileUpdates")?;
+    /// The error is Go's text (errors.Join of the recipients' failures).
+    async fn notify_profile_updated(
+        &self,
+        db: &mut PgConnection,
+        actor: &str,
+    ) -> Result<(), String> {
+        let (data, _) = Self::read_preferences(db, actor)
+            .await
+            .map_err(|e| e.message())?;
+        let share =
+            preference_flag(data.as_bytes(), "privacy", "shareProfileUpdates").map_err(|()| {
+                preference_flag_error(data.as_bytes(), "privacy", "shareProfileUpdates", "actor")
+            })?;
         if share == Some(false) {
             return Ok(());
         }
-        let friends = social::list_friends(db, actor).await.map_err(|_| ())?;
-        let mut failed = false;
+        let friends = social::list_friends(db, actor)
+            .await
+            .map_err(|e| crate::logx::err_text(&e))?;
+        let mut errors: Vec<String> = Vec::new();
         for friend in friends {
-            let Ok((data, _)) = Self::read_preferences(db, &friend.user_id).await else {
-                failed = true;
-                continue;
+            let data = match Self::read_preferences(db, &friend.user_id).await {
+                Ok((data, _)) => data,
+                Err(e) => {
+                    errors.push(e.message());
+                    continue;
+                }
             };
             let wanted = preference_flag(
                 data.as_bytes(),
@@ -659,7 +722,12 @@ impl Users {
                 "profileUpdateNotifications",
             );
             match wanted {
-                Err(()) => failed = true,
+                Err(()) => errors.push(preference_flag_error(
+                    data.as_bytes(),
+                    "notifications",
+                    "profileUpdateNotifications",
+                    "recipient",
+                )),
                 Ok(Some(false)) => {}
                 Ok(_) => {
                     let id = random_hex(8);
@@ -672,7 +740,9 @@ impl Users {
                     .bind(actor)
                     .execute(&mut *db)
                     .await;
-                    failed |= created.is_err();
+                    if let Err(e) = &created {
+                        errors.push(crate::logx::db_err_text(e));
+                    }
                     // Go never sets Actor on this notification: actor is null.
                     if created.is_ok()
                         && let Ok(Some(n)) = notify::created_json(db, &id, false).await
@@ -682,7 +752,11 @@ impl Users {
                 }
             }
         }
-        if failed { Err(()) } else { Ok(()) }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
     }
 }
 
