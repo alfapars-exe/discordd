@@ -129,7 +129,7 @@ Whoever ports voice will run these paths for the first time.
 **Other scripts run** against both servers:
 
 - `account.mjs`, `lifecycle.mjs`, `startup.mjs`, `admin.mjs`, `groups.mjs`, `messages.mjs` and `messages-extras.mjs`: identical.
-- `path-ids.mjs`: all 84 music entries are identical. Four entries differ, none of them music: three group-DM message routes and one feedback reply. They are limiter timing (Go answers 429 "too many messages" where Rust answers 500, and the Windows 31/30-second cooldown).
+- `path-ids.mjs`: all 84 music entries are identical. Four entries differ, none of them music: three group-DM message routes and one feedback reply. In two, Go answers 429 "too many messages" and Rust answers 500. The other two are the Windows 31/30-second cooldown. This change touches neither route nor their limiters.
 - `dms.mjs`: one difference, the multipart DM send already listed as 501 in `dms.md`.
 - `export.mjs`: one difference, the `attachments_status` already listed in `email-notify-export.md` (the archive worker is not ported).
 
