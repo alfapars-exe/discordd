@@ -14,7 +14,7 @@ const [exe, port] = process.argv.slice(2);
 const dir = mkdtempSync(join(tmpdir(), "hichat-config-strict-"));
 process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
 const base = {
-  SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: "postgres://u:p@127.0.0.1:1/db?sslmode=disable",
+  SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: "postgres://u:p@127.0.0.1:1/db?sslmode=require",
   JWT_SECRET: "x".repeat(40), ENCRYPTION_KEY: "ab".repeat(32), HICHAT_BACKEND_OWNER_WAIT: "1s",
 };
 const KEYS = ["UPLOAD_MAX_SIZE", "DATA_EXPORT_MAX_ARCHIVE_BYTES", "DATA_EXPORT_MAX_TOTAL_ARCHIVE_BYTES"];
