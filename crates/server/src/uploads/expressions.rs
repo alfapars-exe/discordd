@@ -696,6 +696,65 @@ fn random_id() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// The step of a temp-file publish that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishStep {
+    /// os.CreateTemp.
+    Create,
+    /// The write (and fsync, where the caller asks for one) or the close.
+    Write,
+    /// os.Rename.
+    Rename,
+}
+
+/// The exclusive create of `tmp`, the write, the close and the rename onto
+/// `dest`, as one unit on the blocking pool: std::fs reports a failed write
+/// (a tokio File only buffers it), and a request dropped while this runs
+/// cannot stop between the steps, so `tmp` is always renamed or removed.
+/// The handle is closed before the rename or remove; Windows refuses both
+/// on an open one.
+pub(crate) async fn publish_atomic(
+    tmp: std::path::PathBuf,
+    dest: std::path::PathBuf,
+    data: Vec<u8>,
+    sync: bool,
+) -> Result<(), (PublishStep, std::io::Error)> {
+    let job = tokio::task::spawn_blocking(move || {
+        publish_blocking(&tmp, &dest, |f| {
+            std::io::Write::write_all(f, &data)?;
+            if sync { f.sync_all() } else { Ok(()) }
+        })
+    });
+    match job.await {
+        Ok(done) => done,
+        Err(e) => Err((PublishStep::Write, std::io::Error::other(e))),
+    }
+}
+
+/// publish_atomic's steps; `write` fills the new file.
+fn publish_blocking(
+    tmp: &std::path::Path,
+    dest: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), (PublishStep, std::io::Error)> {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(|e| (PublishStep::Create, e))?;
+    let written = write(&mut f);
+    drop(f);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(tmp);
+        return Err((PublishStep::Write, e));
+    }
+    if let Err(e) = std::fs::rename(tmp, dest) {
+        let _ = std::fs::remove_file(tmp);
+        return Err((PublishStep::Rename, e));
+    }
+    Ok(())
+}
+
 /// publishExpressionFile: a temp file in the directory, renamed into place.
 async fn publish_file(
     dir: &std::path::Path,
@@ -705,14 +764,16 @@ async fn publish_file(
 ) -> Result<String, ExprError> {
     let dest = dir.join(name);
     let tmp = dir.join(format!(".upload-{}", random_id()));
-    if let Err(e) = tokio::fs::write(&tmp, data).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(internal(format!("failed to write expression file: {e}")));
-    }
-    if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(internal(format!("failed to publish expression file: {e}")));
-    }
+    publish_atomic(tmp, dest, data.to_vec(), false)
+        .await
+        .map_err(|(step, e)| {
+            let what = match step {
+                PublishStep::Create => "create",
+                PublishStep::Write => "write",
+                PublishStep::Rename => "publish",
+            };
+            internal(format!("failed to {what} expression file: {e}"))
+        })?;
     Ok(format!("/api/uploads/{subdir}/{name}"))
 }
 
@@ -1401,6 +1462,94 @@ pub fn clone_sticker(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh directory under the system temp directory.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hichat-expr-{tag}-{}", random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn text(e: ExprError) -> String {
+        match e {
+            ExprError::Go(g) => g.message(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_file_renames_into_place() {
+        let dir = scratch("ok");
+        let url = publish_file(&dir, "emojis", "a.png", b"png").await.unwrap();
+        assert_eq!(url, "/api/uploads/emojis/a.png");
+        assert_eq!(names(&dir), ["a.png"]);
+        assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), b"png");
+        // os.Rename replaces an existing file.
+        publish_file(&dir, "emojis", "a.png", b"next")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), b"next");
+        assert_eq!(names(&dir), ["a.png"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn publish_file_reports_each_failed_step() {
+        // The temp file cannot be created: the directory is missing.
+        let dir = scratch("fail");
+        let missing = dir.join("gone");
+        let e = text(
+            publish_file(&missing, "emojis", "a.png", b"x")
+                .await
+                .unwrap_err(),
+        );
+        assert!(e.starts_with("failed to create expression file: "), "{e}");
+        assert!(!missing.exists());
+        // The rename fails (the name is a directory that is not empty): the
+        // temp file is removed.
+        std::fs::create_dir_all(dir.join("b.gif").join("x")).unwrap();
+        let e = text(
+            publish_file(&dir, "stickers", "b.gif", b"x")
+                .await
+                .unwrap_err(),
+        );
+        assert!(e.starts_with("failed to publish expression file: "), "{e}");
+        assert_eq!(names(&dir), ["b.gif"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_blocking_removes_the_temp_file_on_failure() {
+        let dir = scratch("steps");
+        let (tmp, dest) = (dir.join(".upload-t"), dir.join("d.png"));
+        // A failed write is reported with its own error and leaves nothing.
+        let (step, e) = publish_blocking(&tmp, &dest, |f| {
+            std::io::Write::write_all(f, b"half")?;
+            Err(std::io::Error::other("no space left on device"))
+        })
+        .unwrap_err();
+        assert_eq!(step, PublishStep::Write);
+        assert_eq!(e.to_string(), "no space left on device");
+        assert!(names(&dir).is_empty());
+        // The temp name is taken: nothing is written and the file that owns
+        // the name stays.
+        std::fs::write(&tmp, b"other").unwrap();
+        let (step, e) = publish_blocking(&tmp, &dest, |_| panic!("not reached")).unwrap_err();
+        assert_eq!(step, PublishStep::Create);
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"other");
+        assert_eq!(names(&dir), [".upload-t"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn slugs() {
