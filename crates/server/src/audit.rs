@@ -194,8 +194,98 @@ async fn persist(pool: &PgPool, mut entry: Entry) {
             entry.event_type,
             entry.server_id
         );
+        return;
     }
-    // allowedViewers: the online members of the server who may view audit
-    // events. Nobody can be online before `/ws` is ported, so there is no
-    // role lookup and no audit_event broadcast, as in Go with no viewers.
+    // The best-effort created_at read-back; a failed read falls back to now.
+    let created: Option<Option<i64>> = sqlx::query_scalar(concat!(
+        "SELECT ",
+        crate::epoch_micros!("created_at"),
+        " FROM audit_logs WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let created_at = match created.flatten() {
+        Some(micros) => crate::gotime::rfc3339_nano(micros),
+        None => crate::gotime::rfc3339_nanos(crate::gotime::now_nanos()),
+    };
+    let viewers = allowed_viewers(pool, &entry.server_id).await;
+    if viewers.is_empty() {
+        return;
+    }
+    let mut o = Obj::new()
+        .str("id", &id)
+        .str("server_id", &entry.server_id)
+        .opt_str("actor_user_id", entry.actor_user_id.as_deref())
+        .opt_str("target_user_id", entry.target_user_id.as_deref())
+        .str("event_type", entry.event_type)
+        .str("metadata", &entry.metadata);
+    if let Some(s) = &entry.actor_snapshot {
+        o = o.raw("actor", &s.to_json());
+    }
+    if let Some(s) = &entry.target_snapshot {
+        o = o.raw("target", &s.to_json());
+    }
+    let data = o.str("created_at", &created_at).finish();
+    crate::hub::publish::to_users(
+        &viewers,
+        crate::hub::Frame {
+            op: "audit_event",
+            data: &data,
+            ..Default::default()
+        },
+    );
+}
+
+/// canViewAudit: admin, kick, ban, mute or deafen members.
+fn can_view_audit(p: i64) -> bool {
+    use crate::servers::perm::{bit, has};
+    [
+        "PermAdmin",
+        "PermKickMembers",
+        "PermBanMembers",
+        "PermMuteMembers",
+        "PermDeafenMembers",
+    ]
+    .iter()
+    .any(|name| has(p, bit(name).unwrap_or(0)))
+}
+
+/// allowedViewers: the online members of the server whose roles, OR-ed
+/// together, pass canViewAudit (one batched role query, as in Go).
+async fn allowed_viewers(pool: &PgPool, server: &str) -> Vec<String> {
+    let online = crate::hub::publish::online_user_ids_for_server(server);
+    if online.is_empty() {
+        return Vec::new();
+    }
+    let rows: Result<Vec<(String, i64)>, sqlx::Error> = sqlx::query_as(
+        "SELECT ur.user_id, r.permissions FROM roles r INNER JOIN user_roles ur ON r.id = ur.role_id \
+         WHERE ur.server_id = $1 AND ur.user_id = ANY($2) ORDER BY r.position DESC",
+    )
+    .bind(server)
+    .bind(&online)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(
+                "ERROR service.auditlog bulk role resolve failed server_id={server} err={}",
+                crate::redact::redact_secrets(&e.to_string())
+            );
+            return Vec::new();
+        }
+    };
+    online
+        .into_iter()
+        .filter(|user| {
+            let perms = rows
+                .iter()
+                .filter(|(u, _)| u == user)
+                .fold(0, |acc, (_, p)| acc | p);
+            can_view_audit(perms)
+        })
+        .collect()
 }
