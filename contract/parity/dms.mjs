@@ -15,6 +15,7 @@ import { mkdirSync, writeFileSync, existsSync, rmSync, utimesSync } from "node:f
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { open } from "./harness.mjs";
+import { wsClients } from "./wsclient.mjs";
 
 const [exe, port] = process.argv.slice(2);
 // Upload files: one a declined request's attachment names, one a deleted
@@ -381,6 +382,66 @@ try {
       : nid === hashId("dm-message-", ["dm", user, channel, message])));
   out.emails = rows(`SELECT string_agg(concat_ws(' ', user_id, category, dedupe_key, subject, body_html, coalesce(dm_message_id,'-'), round(extract(epoch FROM expires_at - next_attempt_at) / 60), next_attempt_at > now() + interval '9 minutes'), E'\n' ORDER BY created_at) FROM email_delivery_jobs`);
 
+  // ---- hub frames: what each participant's socket receives for a new
+  // conversation, the durable outbox events (dm:<id>, dm_sequence), read
+  // state, settings and a message request's accept and decline.
+  {
+    await sleep(5200);
+    q(`INSERT INTO friendships(id,user_id,friend_id,status) VALUES ('f3','${id("dave")}','${id("alice")}','accepted')`);
+    const ws = wsClients(h, port, { fix: pairs });
+    const c = {};
+    for (const u of ["alice", "dave", "bob", "grace", "eve"]) c[u] = await ws.open(u);
+    await ws.drain(c);
+    // Each step waits for the outbox to publish what it queued.
+    const wsDM = async (key) => {
+      for (let i = 0; i < 40 && q("SELECT count(*) FROM dm_delivery_outbox WHERE published_at IS NULL AND ready") !== "0"; i++) await sleep(100);
+      out[key] = await ws.step(c, 600);
+    };
+    const ad = (await send("POST", "/api/dms", { user_id: id("dave") }, "alice")).json?.data?.id;
+    label(ad);
+    await wsDM("wsCreate");
+    const w1 = (await send("POST", `/api/dms/${ad}/messages`, { content: "ws <b>&" }, "alice")).json?.data?.id;
+    const w2 = (await send("POST", `/api/dms/${ad}/messages`, { content: "second", reply_to_id: w1 }, "dave")).json?.data?.id;
+    label(w1); label(w2);
+    await wsDM("wsSend");
+    await send("PATCH", `/api/dms/messages/${w1}`, { content: "edited" }, "alice");
+    await wsDM("wsEdit");
+    await send("POST", `/api/dms/messages/${w1}/reactions`, { emoji: "\u{1F44D}" }, "dave");
+    await wsDM("wsReact");
+    await send("POST", `/api/dms/messages/${w1}/reactions`, { emoji: "\u{1F44D}" }, "dave");
+    await wsDM("wsUnreact");
+    await send("POST", `/api/dms/messages/${w2}/pin`, null, "alice");
+    await wsDM("wsPin");
+    await send("DELETE", `/api/dms/messages/${w2}/pin`, null, "alice");
+    await wsDM("wsUnpin");
+    await send("POST", `/api/dms/${ad}/read`, "", "alice");
+    await wsDM("wsRead");
+    await send("POST", `/api/dms/${ad}/unread`, JSON.stringify({ message_id: w2 }), "alice");
+    await wsDM("wsUnread");
+    await send("DELETE", `/api/dms/messages/${w2}`, null, "dave");
+    await wsDM("wsDelete");
+    for (const [m, p, b] of [["POST", "hide", null], ["DELETE", "hide", null], ["POST", "pin-conversation", null], ["DELETE", "pin-conversation", null], ["POST", "mute", { duration: "1h" }], ["DELETE", "mute", null]]) {
+      await send(m, `/api/dms/channels/${ad}/${p}`, b, "dave");
+      await wsDM(`wsSetting ${m} ${p}`);
+    }
+    await send("PATCH", `/api/dms/channels/${ad}/e2ee`, { enabled: true }, "dave");
+    await wsDM("wsE2ee");
+    const bg = (await send("POST", "/api/dms", { user_id: id("grace") }, "bob")).json?.data?.id;
+    label(bg);
+    await wsDM("wsRequest");
+    await send("POST", `/api/dms/${bg}/messages`, { content: "knock" }, "bob");
+    await wsDM("wsRequestSend");
+    await send("POST", `/api/dms/channels/${bg}/accept`, null, "grace");
+    await wsDM("wsAccept");
+    const be = (await send("POST", "/api/dms", { user_id: id("eve") }, "bob")).json?.data?.id;
+    label(be);
+    await send("POST", `/api/dms/${be}/messages`, { content: "knock" }, "bob");
+    await wsDM("wsRequest2");
+    await send("POST", `/api/dms/channels/${be}/decline`, null, "eve");
+    await wsDM("wsDecline");
+    ws.closeAll();
+  }
+
   // A restart runs the startup recovery and the staged-upload cleanup.
   q(`INSERT INTO dm_attachments(id,dm_message_id,filename,file_url) VALUES ('dattach3','${created.m2}','kept.bin','/api/uploads/dmstage_0123456789abcdef_kept.bin')`);
   q(`UPDATE dm_delivery_outbox SET ready=FALSE,lease_until=now() + interval '1 hour',published_at=NULL WHERE dm_sequence=1`);
@@ -394,7 +455,8 @@ try {
   out.staged = [existsSync(stagedOld), existsSync(stagedKept), existsSync(stagedNew), existsSync(stagedOther)];
   for (let i = 0; i < 40 && q("SELECT count(*) FROM dm_delivery_outbox WHERE published_at IS NULL") !== "0"; i++) await sleep(250);
   out.recovered = q(`SELECT count(*) FROM dm_delivery_outbox WHERE NOT ready OR lease_until IS NOT NULL OR published_at IS NULL`);
-  out.tables = h.tables();
+  // Go writes its per-minute runtime_telemetry rollup (not this domain).
+  out.tables = h.tables().replace(/runtime_telemetry=\d+/, "runtime_telemetry=*");
 } catch (e) {
   out.crash = String(e.stack);
 }

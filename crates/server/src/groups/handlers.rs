@@ -287,26 +287,60 @@ pub fn send_message(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
         let user = check!(user_of(&ctx));
         check!(limited(&app.groups.message_limiter, &user, "messages"));
-        if is_multipart(&ctx) {
+        let mut form = None;
+        let mut req = if is_multipart(&ctx) {
             check!(limited(&app.messages.upload_limiter, &user, "uploads"));
-            return error_message(
-                StatusCode::NOT_IMPLEMENTED,
-                "not implemented in the Rust server yet: multipart group message sends",
-            );
-        }
-        let Some(mut req) = service::decode_send_strict(&body(&mut ctx).await) else {
-            return invalid_body();
+            let Ok(f) =
+                crate::uploads::multipart::parse_limited_n(&mut ctx, app.groups.max_upload, 10)
+                    .await
+            else {
+                return error_message(StatusCode::BAD_REQUEST, "failed to parse multipart form");
+            };
+            let reply = f.value("reply_to_id");
+            let req = service::SendReq {
+                ciphertext: Some(f.value("ciphertext").to_string()),
+                sender_device_id: Some(f.value("sender_device_id").to_string()),
+                e2ee_metadata: Some(f.value("e2ee_metadata").to_string()),
+                client_request_id: f.value("client_request_id").to_string(),
+                key_epoch: parse_int64(f.value("key_epoch")),
+                reply_to_id: (!reply.is_empty()).then(|| reply.to_string()),
+                ..Default::default()
+            };
+            form = Some(f);
+            req
+        } else {
+            let Some(req) = service::decode_send_strict(&body(&mut ctx).await) else {
+                return invalid_body();
+            };
+            req
         };
+        let files = form
+            .as_ref()
+            .and_then(|f| f.files.get("files"))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let group = ctx.path_value("groupId");
         let mut store = false;
         if !req.client_request_id.is_empty() {
             if req.validate().is_err() {
                 return error_message(StatusCode::BAD_REQUEST, "invalid send operation payload");
             }
-            let hash = req.hash();
+            let mut prints = Vec::with_capacity(files.len());
+            for part in files {
+                match super::uploads::fingerprint(part, app.groups.max_upload) {
+                    Some(p) => prints.push(p),
+                    None => {
+                        return error_message(
+                            StatusCode::BAD_REQUEST,
+                            "invalid send operation payload",
+                        );
+                    }
+                }
+            }
+            let hash = req.hash_with(&prints);
             let op = match app
                 .groups
-                .prepare_send(&group, &user, &mut req, &hash)
+                .prepare_send(&group, &user, &mut req, &hash, files.len() as i64)
                 .await
             {
                 Ok(op) => op,
@@ -322,23 +356,68 @@ pub fn send_message(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             }
         }
         let wrap = |r: Reply| if store { no_store(r) } else { r };
-        let m = match app.groups.send_message(&group, &user, &req).await {
+        let mut m = match app.groups.send_message(&group, &user, &req).await {
             Ok(m) => m,
             Err(e) => return wrap(fail(&ctx, &e)),
         };
-        if !req.client_request_id.is_empty()
-            && let Err(e) = app
+        let mut failures: Vec<(String, i64)> = Vec::new();
+        for (index, part) in files.iter().enumerate() {
+            match app.groups.upload(&m.id, part, index as i64).await {
+                Ok(a) => m.attachments.push(a),
+                Err(_) => failures.push((part.filename.clone(), index as i64)),
+            }
+        }
+        if !req.client_request_id.is_empty() {
+            let failed: Vec<i64> = failures.iter().map(|f| f.1).collect();
+            if let Err(e) = app
                 .groups
-                .complete_send(&m.group_id, &user, &req.client_request_id, &[])
+                .complete_send(&m.group_id, &user, &req.client_request_id, &failed)
                 .await
-        {
-            return wrap(fail(&ctx, &e));
+            {
+                return wrap(fail(&ctx, &e));
+            }
         }
         if let Err(e) = app.groups.broadcast_message(&m).await {
             return wrap(fail(&ctx, &e));
         }
+        if !failures.is_empty() {
+            let list: Vec<String> = failures
+                .iter()
+                .map(|(name, index)| {
+                    Obj::new()
+                        .str("filename", name)
+                        .str("error", "upload failed")
+                        .raw("file_key_index", &index.to_string())
+                        .finish()
+                })
+                .collect();
+            return wrap(ok(
+                StatusCode::MULTI_STATUS,
+                &Obj::new()
+                    .raw("message", &m.to_json())
+                    .raw("upload_failures", &format!("[{}]", list.join(",")))
+                    .finish(),
+            ));
+        }
         wrap(ok(StatusCode::CREATED, &m.to_json()))
     })
+}
+
+/// strconv.ParseInt(s, 10, 64) with the error dropped: 0 for bad syntax,
+/// the clamped bound when out of range.
+fn parse_int64(s: &str) -> i64 {
+    if let Ok(v) = s.parse::<i64>() {
+        return v;
+    }
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    if s.starts_with('-') {
+        i64::MIN
+    } else {
+        i64::MAX
+    }
 }
 
 /// PATCH /api/group-dms/{groupId}/messages/{messageId}.

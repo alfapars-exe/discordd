@@ -45,11 +45,17 @@ pub(crate) fn valid_send_key(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
-/// models.CreateDMMessageRequest (JSON sends; no staged uploads).
+/// models.CreateDMMessageRequest.
 #[derive(Debug, Clone, Default)]
 pub struct SendRequest {
-    /// len(UploadManifest) as decoded.
+    /// len(UploadManifest) as a JSON body decoded it.
     pub manifest_len: usize,
+    /// The digests of the staged files (idempotent multipart sends).
+    pub manifest: Vec<super::uploads::Digest>,
+    /// StagedAttachments: their rows are written with the message.
+    pub staged: Vec<super::Attachment>,
+    /// HasFiles: the multipart form carried files.
+    pub has_files: bool,
     pub client_message_id: String,
     pub content: String,
     pub reply_to_id: Option<String>,
@@ -60,9 +66,16 @@ pub struct SendRequest {
 }
 
 impl SendRequest {
-    /// json.Marshal(req) once Validate passed: the manifest is empty then.
+    /// json.Marshal(req) once Validate passed: only a staged send carries
+    /// a manifest then.
     fn marshal(&self) -> String {
         let mut o = Obj::new();
+        if !self.manifest.is_empty() {
+            o = o.raw(
+                "upload_manifest",
+                &super::uploads::manifest_json(&self.manifest),
+            );
+        }
         if !self.client_message_id.is_empty() {
             o = o.str("client_message_id", &self.client_message_id);
         }
@@ -87,10 +100,13 @@ impl SendRequest {
         hex(&Sha256::digest(self.marshal().as_bytes()))
     }
 
-    /// CreateDMMessageRequest.Validate (HasFiles false, no staged uploads).
+    /// CreateDMMessageRequest.Validate.
     fn validate(&mut self) -> Result<(), String> {
+        let manifest = self.manifest_len + self.manifest.len();
         if !self.client_message_id.is_empty()
-            && (!valid_send_key(&self.client_message_id) || self.manifest_len > 0)
+            && (!valid_send_key(&self.client_message_id)
+                || self.has_files != (manifest > 0)
+                || manifest != self.staged.len())
         {
             return Err("client_message_id requires a valid send key and prepared uploads".into());
         }
@@ -104,7 +120,11 @@ impl SendRequest {
             }
             return Ok(());
         }
-        content_length(self.content.chars().count())
+        let len = self.content.chars().count();
+        if self.has_files && len == 0 {
+            return Ok(());
+        }
+        content_length(len)
     }
 }
 
@@ -699,6 +719,14 @@ impl Dms {
             repo::insert_message(&mut tx, &mut msg)
                 .await
                 .map_err(|f| Fail::Go(f.wrap("failed to create DM message")))?;
+            for staged in &req.staged {
+                let mut attachment = staged.clone();
+                attachment.message_id = msg.id.clone();
+                super::uploads::create_attachment(&mut tx, &mut attachment).await?;
+                msg.attachments
+                    .get_or_insert_with(Vec::new)
+                    .push(attachment);
+            }
             if !is_self {
                 repo::increment_unread(&mut tx, &other, channel_id).await?;
             }
@@ -757,7 +785,7 @@ impl Dms {
                 content: r.content,
             });
         }
-        msg.attachments = Some(Vec::new());
+        msg.attachments.get_or_insert_with(Vec::new);
         msg.reactions = Some(Vec::new());
 
         if !is_self {

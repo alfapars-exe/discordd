@@ -155,11 +155,7 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             if !m.upload_limiter.allow(&user) {
                 return too_many("uploads", m.upload_limiter.cooldown_seconds(&user));
             }
-            // Attachments are stored by the uploads domain, not ported yet.
-            return error_message(
-                StatusCode::NOT_IMPLEMENTED,
-                "not implemented in the Rust server yet: multipart message sends",
-            );
+            return create_multipart(&app, &mut ctx, &channel, &user).await;
         }
         let limit = body_limit(&ctx);
         let body = read_body(&mut ctx, limit).await;
@@ -200,6 +196,111 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         m.complete_send(&mut message).await;
         goresp::success(StatusCode::CREATED, &message.to_json())
     })
+}
+
+/// The multipart half of Create: the form fields, the request hash over the
+/// fields and every file, the send, then each file stored and its slot
+/// settled before CompleteChannelSend. Partial failures answer 207.
+async fn create_multipart(
+    app: &App,
+    ctx: &mut Ctx,
+    channel: &str,
+    user: &str,
+) -> axum::response::Response {
+    use crate::uploads::multipart::parse_limited_n;
+    use sha2::{Digest, Sha256};
+    let m = &app.messages;
+    let Ok(form) = parse_limited_n(ctx, m.max_upload, 10).await else {
+        return error_message(StatusCode::BAD_REQUEST, "failed to parse multipart form");
+    };
+    let nonempty = |v: &str| (!v.is_empty()).then(|| v.to_string());
+    let mut req = CreateRequest {
+        content: form.value("content").to_string(),
+        reply_to_id: nonempty(form.value("reply_to_id")),
+        ..Default::default()
+    };
+    if form.value("encryption_version") == "1" {
+        req.encryption_version = 1;
+        let (ct, sd) = (form.value("ciphertext"), form.value("sender_device_id"));
+        if ct.is_empty() || sd.is_empty() {
+            return error_message(
+                StatusCode::BAD_REQUEST,
+                "encryption_version=1 requires both ciphertext and sender_device_id",
+            );
+        }
+        req.ciphertext = Some(ct.to_string());
+        req.sender_device_id = Some(sd.to_string());
+        req.e2ee_metadata = nonempty(form.value("e2ee_metadata"));
+    } else if !form.value("ciphertext").is_empty() || !form.value("sender_device_id").is_empty() {
+        return error_message(
+            StatusCode::BAD_REQUEST,
+            "ciphertext/sender_device_id provided without encryption_version=1",
+        );
+    }
+    let files = form.files.get("files").map(Vec::as_slice).unwrap_or(&[]);
+    req.has_files = !files.is_empty();
+    req.client_message_id = form.value("client_message_id").to_string();
+    let mut hash = Sha256::new();
+    hash.update(req.marshal().as_bytes());
+    for part in files {
+        req.file_names.push(part.filename.clone());
+        // json.Marshal([]any{name, size, content type}).
+        hash.update(
+            format!(
+                "[{},{},{}]",
+                goresp::json_string(&part.filename),
+                part.size(),
+                goresp::json_string(part.header_get("Content-Type"))
+            )
+            .as_bytes(),
+        );
+        hash.update(&part.data);
+    }
+    req.request_hash = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let encrypted = req.encryption_version == 1;
+    let has_files = req.has_files;
+    let (mut message, replayed) = match m.create(&ctx.server_id, channel, user, req).await {
+        Ok(r) => r,
+        Err(e) => return goresp::error(&e, &ctx.request_id),
+    };
+    if replayed {
+        return goresp::success(StatusCode::OK, &message.to_json());
+    }
+    let alive = has_files.then(|| m.keep_send_alive(&message.id));
+    let mut failures = Vec::new();
+    for (index, part) in files.iter().enumerate() {
+        match m
+            .store_attachment(&message.id, index, part, encrypted)
+            .await
+        {
+            Ok(a) => {
+                m.attachment_outcome(&message.id, index, Some(&a), "").await;
+                message.attachments.push(a);
+            }
+            Err(text) => {
+                failures.push(
+                    goresp::Obj::new()
+                        .str("filename", &part.filename)
+                        .str("error", &text)
+                        .finish(),
+                );
+                m.attachment_outcome(&message.id, index, None, &text).await;
+            }
+        }
+    }
+    message.server_id = ctx.server_id.clone();
+    m.complete_send(&mut message).await;
+    drop(alive);
+    if !failures.is_empty() {
+        return goresp::success(
+            StatusCode::MULTI_STATUS,
+            &goresp::Obj::new()
+                .raw("message", &message.to_json())
+                .raw("upload_failures", &format!("[{}]", failures.join(",")))
+                .finish(),
+        );
+    }
+    goresp::success(StatusCode::CREATED, &message.to_json())
 }
 
 /// PATCH /api/servers/{serverId}/messages/{id}.

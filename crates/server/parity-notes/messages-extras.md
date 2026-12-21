@@ -92,14 +92,11 @@ write after a non-refused upstream error (DNS failure, refused connection on a
 public address, non-200, timeout), whose code path is shared with the tested
 blocked path except for the write.
 
-## HUB TODOs
+## Hub calls
 
-- `crates/server/src/msgextras/reminders.rs:436`: `notification_create`
-  (the delivered notification) to the reminder's user, after the delivery
-  transaction commits (`broadcastNotificationCreate` in
-  `MessageReminderWorker.runOnce`).
-
-The other handlers in this domain broadcast nothing in Go.
+The reminder worker's `notification_create` goes to the reminder's user
+after the delivery transaction commits (wave 2). The other handlers in this
+domain broadcast nothing in Go.
 
 ## Shared files changed
 

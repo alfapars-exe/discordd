@@ -64,7 +64,15 @@ function connect(port, path) {
 const maskTimes = (s) => s.replace(/(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)/g, (m, _, frac = "", zone) =>
   (/^20(1\d|2[0-5])-/.test(m) ? m : `TS[${zone},${/^(\.\d{0,8}[1-9])?$/.test(frac) ? "ok" : `frac${frac}`}]`));
 
-export function wsClients(h, port) {
+// opts.fix(frame) may rewrite a frame once its ids are labelled (e.g. to
+// order pairs that follow random ids).
+// Stored upload names ("{16 hex}_{name}", "dmstage_{16 hex}_{name}"): the
+// random prefix gets a label (harness.anon's \b misses it before "_").
+// Group ids and call rooms ("gdm_{32 hex}") are labelled too.
+export const diskNames = (h, s) => s.replace(/(^|[/"\s]|dmstage_)([0-9a-f]{16})_/g, (_, p, hex) => `${p}${h.label(hex)}_`)
+  .replace(/gdm_room_[0-9a-f]{32}|gdm_[0-9a-f]{32}/g, (m) => h.label(m));
+
+export function wsClients(h, port, opts = {}) {
   const open = [];
   // Frames that carry no information for these scenarios: presence of the
   // test users coming and going.
@@ -76,7 +84,11 @@ export function wsClients(h, port) {
     // Outbox numbering follows the workers' commit order, which is timing.
     if (typeof g.channel_sequence === "number") g.channel_sequence = "N";
     if (typeof g.event_id === "string") g.event_id = g.event_id.replace(/\d+$/, "N");
-    return maskTimes(h.anon(JSON.stringify(g))).replace(/\b[0-9a-f]{16}\b/g, "HEX16").replace(/\b[0-9a-f]{64}\b/g, "HEX64");
+    let t = maskTimes(h.anon(diskNames(h, JSON.stringify(g)))).replace(/\b[0-9a-f]{16}\b/g, "HEX16").replace(/\b[0-9a-f]{64}\b/g, "HEX64");
+    // The fix sees labelled ids, so an order it imposes is the same on both
+    // servers.
+    if (opts.fix) t = JSON.stringify(opts.fix(JSON.parse(t)));
+    return t;
   };
   const api = {
     async open(user) {

@@ -8,15 +8,15 @@
 //! cursor and the device roster.
 //!
 //! Go has no group background job: delivery is a direct hub broadcast after
-//! commit (see the `HUB:` comments), and the post-commit reads that only
-//! feed the hub (the inbox refresh, the read-state fan-out, the committed
-//! notification push) are skipped, as their failures are only logged.
-//! Multipart sends answer 501 until uploads are ported; minting a LiveKit
+//! commit, with the inbox refresh, the read-state fan-out and the committed
+//! notification push (their failures are only logged). Multipart sends
+//! store their files under the claimed type (uploads.rs); minting a LiveKit
 //! call token answers 501 until voice is ported.
 
 pub mod handlers;
 mod repo;
 mod service;
+mod uploads;
 
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime::{ZERO_TIME, rfc3339_nano};
@@ -30,6 +30,8 @@ pub type GroupResult<T> = Result<T, GoError>;
 pub struct Groups {
     pool: PgPool,
     upload_dir: String,
+    /// cfg.Upload.MaxSize, the per-file cap of multipart sends.
+    pub max_upload: i64,
     /// limiters.DMMessage: 10 per 5 seconds, shared with 1:1 DM sends.
     pub message_limiter: MessageRateLimiter,
     livekit_url: String,
@@ -48,6 +50,7 @@ impl Groups {
         Groups {
             pool,
             upload_dir,
+            max_upload: crate::uploads::storage::max_size_from_env().unwrap_or(26_214_400),
             message_limiter: MessageRateLimiter::new(10, Duration::from_secs(5), Duration::ZERO),
             livekit_url,
             livekit_key,

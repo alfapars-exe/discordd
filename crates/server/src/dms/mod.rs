@@ -7,9 +7,10 @@
 //!
 //! PostgreSQL is the only backend, so this is Go's `deliveryDB != nil` path:
 //! the migration-052 triggers write the outbox and nothing the outbox
-//! carries is broadcast directly. The hub has no clients yet; every place Go
-//! broadcasts carries a `// HUB:` note. Multipart sends (attachments) wait
-//! for the uploads domain and answer 501.
+//! carries is broadcast directly: the delivery worker publishes it as
+//! `{event_id:"dm:<id>", dm_sequence, op, d}`. The rest (channel creation,
+//! requests, settings, inbox reads) goes over the hub as Go sends it.
+//! Multipart sends stage their files as `dmstage_*` (uploads.rs).
 
 pub mod cleanup;
 pub mod delivery;
@@ -18,6 +19,7 @@ mod repo;
 mod roster;
 mod service;
 mod settings;
+mod uploads;
 
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime::rfc3339_nano;
@@ -52,6 +54,11 @@ impl Dms {
     /// The pool and wake hint the delivery worker runs on.
     pub fn delivery_handle(&self) -> (PgPool, Arc<Notify>) {
         (self.pool.clone(), self.wake.clone())
+    }
+
+    /// cfg.Upload.MaxSize.
+    pub fn max_upload(&self) -> i64 {
+        self.max_upload
     }
 
     pub fn upload_dir(&self) -> String {

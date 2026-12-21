@@ -48,50 +48,26 @@ Background jobs (main.go starts exactly these for one-to-one DMs):
 
 ## Parity
 
-`node contract/parity/dms.mjs <exe> <port>` against Go (9130) and Rust
-(9131), then diff: identical except `sendMultipart` (Go 400 "bad request:
-message content is required" for an empty form, Rust 501). The run covers
-every handler above, the outbox rows the worker publishes, the event replay,
-the stored rows (messages, receipts, reads, reactions, notifications, e-mail
-jobs, settings), the startup recovery and the staged-upload cleanup.
+`node contract/parity/dms.mjs <exe> <port>` against Go and Rust, then diff:
+identical. The run covers every handler above, the outbox rows the worker
+publishes, the frames each participant's socket receives (wave 2), the event
+replay, the stored rows (messages, receipts, reads, reactions, notifications,
+e-mail jobs, settings), the startup recovery and the staged-upload cleanup.
+Multipart sends are covered by `multipart-sends.mjs` (see
+multipart-sends.md).
 
 ## Known differences
 
-- Multipart sends (`DM.SendMessage` / `DM.SendIdempotentMessage` with
-  `multipart/form-data`) answer 501 "not implemented in the Rust server yet:
-  multipart DM sends" after the DM and upload limiters (the shared
-  `messages.upload_limiter`). Go parses the form. Needs the uploads domain.
-  The script's `sendMultipart` is the only line of the diff.
-- Go's queue waker (LISTEN on the DM delivery channel) is not ported (as in
-  the channel port, messages/delivery.rs); the
-  worker is woken by `finalize` after a send and otherwise by its idle poll.
 - `UPLOAD_MAX_SIZE` that does not parse: Go refuses to start, Rust keeps the
   25 MiB default (SendCapabilities `max_upload_file_bytes`). It is shared
   config (config.go), left to the uploads port.
-- Group DMs, `Device.*` and attachment staging are out of scope.
+- Group DMs and `Device.*` are other domains; attachment staging is in
+  `uploads.rs` (multipart-sends.md).
 
-## HUB TODOs (no hub clients yet)
+## Hub delivery
 
-With the outbox (`deliveryDB` set) Go's service hub is `dmDurableHub`, which
-drops the durable ops (dm_message_create / update / delete / pin / unpin,
-dm_reaction_update, dm_channel_status_change, dm_read, dm_channel_update and
-DM notification_create); those reach clients only through the delivery
-worker. The remaining direct broadcasts and the worker's publish:
-
-- `src/dms/delivery.rs:205` `publish`: every hydrated outbox event
-  `{event_id:"dm:<id>", dm_sequence, op, d}` to its recipient, else to both
-  participants.
-- `src/dms/service.rs:402` `get_or_create`: dm_channel_create to the other user (the
-  caller as other_user) and to the caller.
-- `src/dms/service.rs:435` `self_channel`: dm_channel_create to the caller.
-- `src/dms/service.rs:755` `unhide_for_new_message`: dm_settings_update
-  `{dm_channel_id, action:"unhidden"}` to that user.
-- `src/dms/service.rs:849` `mark_read`: notification_read (ids, counts) to the caller.
-- `src/dms/service.rs:915,920` `accept`: dm_request_accept `{dm_channel_id}` to both;
-  notification_read to the caller.
-- `src/dms/service.rs:945,947` `decline`: dm_request_decline `{dm_channel_id}` to both;
-  notification_read to the caller.
-- `src/dms/settings.rs:56` `change_setting`: dm_settings_update `{dm_channel_id,
-  action}` to the caller.
-- Durable ops are marked where Go would have sent them (edit, delete,
-  reactions, pin, unpin, E2EE toggle, read state).
+All done (wave 2): the worker publishes every outbox event as
+`{event_id:"dm:<id>", dm_sequence, op, d}` to its recipient, else to both
+participants; dm_channel_create, dm_request_accept / decline,
+dm_settings_update and notification_read go out directly as Go sends them.
+No `HUB:` TODO is left.

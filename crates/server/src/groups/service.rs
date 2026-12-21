@@ -175,7 +175,14 @@ impl SendReq {
     }
 
     /// groupSendRequestHash without files.
+    #[cfg(test)]
     pub fn hash(&self) -> String {
+        self.hash_with(&[])
+    }
+
+    /// groupSendRequestHash: the request and each file's fingerprint
+    /// (`{"Filename","Size","ContentType","Digest"}`) marshalled together.
+    pub fn hash_with(&self, files: &[String]) -> String {
         use sha2::{Digest, Sha256};
         let opt = |v: &Option<String>| v.as_deref().map_or_else(|| "null".into(), json_string);
         let mut request = String::from("{");
@@ -194,7 +201,7 @@ impl SendReq {
             self.key_epoch,
             opt(&self.reply_to_id)
         ));
-        let body = format!("{{\"Request\":{request},\"Files\":[]}}");
+        let body = format!("{{\"Request\":{request},\"Files\":[{}]}}", files.join(","));
         crate::auth::repo::hex_lower(&Sha256::digest(body.as_bytes()))
     }
 
@@ -243,7 +250,7 @@ fn name_ok(name: &str) -> bool {
     (1..=100).contains(&name.chars().count())
 }
 
-fn now_micros() -> i64 {
+pub(super) fn now_micros() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_micros() as i64)
@@ -608,6 +615,7 @@ impl Groups {
         user: &str,
         req: &mut SendReq,
         hash: &str,
+        count: i64,
     ) -> GroupResult<SendOp> {
         let c = &mut *self.conn().await?;
         Self::require_member(c, group, user).await?;
@@ -617,7 +625,7 @@ impl Groups {
         if !req.payload_ok() {
             return Err(bare(Sentinel::BadRequest));
         }
-        let op = repo::prepare_send(c, group, user, &req.client_request_id, hash, 0).await?;
+        let op = repo::prepare_send(c, group, user, &req.client_request_id, hash, count).await?;
         req.request_hash = hash.to_string();
         Ok(op)
     }

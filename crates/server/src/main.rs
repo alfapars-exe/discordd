@@ -216,6 +216,8 @@ async fn main() {
     hub::init(delivery_pool.clone());
     let queue_waker = hub::waker::QueueWaker::default();
     queue_waker.subscribe("channel_delivery_outbox", delivery_wake.clone());
+    // Kept to subscribe the DM delivery worker below.
+    let dm_queue_waker = queue_waker.clone();
     queue_waker.start(options.clone());
     messages::delivery::start(delivery_pool, delivery_wake);
     // ChannelMessageNotificationWorker.Start.
@@ -242,6 +244,7 @@ async fn main() {
     if let Err(e) = dms::delivery::recover(&dm_pool).await {
         fatal(&format!("failed to initialize DM outbox: {e}"));
     }
+    dm_queue_waker.subscribe("dm_delivery_outbox", dm_wake.clone());
     dms::delivery::start(dm_pool.clone(), dm_wake);
     dms::cleanup::start(dm_pool, dms.upload_dir());
     let devices = devices::Devices::new(pool.clone());
