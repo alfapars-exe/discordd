@@ -430,10 +430,12 @@ async fn deliver_due(pool: &PgPool, now: i128, limit: i64) -> Result<usize, sqlx
             .bind(&m.id)
             .execute(&mut *tx)
             .await?;
-        // HUB: notification_create to the reminder's user (broadcastNotificationCreate).
         delivered += 1;
     }
     tx.commit().await?;
+    // HUB: notification_create (the delivered notifications, created_at in
+    // RFC 3339 seconds) to each reminder's user, after the commit
+    // (MessageReminderWorker.runOnce, broadcastNotificationCreate).
     Ok(delivered)
 }
 
@@ -442,6 +444,8 @@ async fn deliver_due(pool: &PgPool, now: i128, limit: i64) -> Result<usize, sqlx
 pub fn start_worker(pool: PgPool) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        // time.Ticker drops the ticks a slow run misses.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
             let run = deliver_due(&pool, gotime::now_nanos(), 50);
