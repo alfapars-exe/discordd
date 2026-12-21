@@ -890,25 +890,46 @@ async fn insert_server(
     Ok(())
 }
 
+/// CountOwnedMqviHostedServers.
+async fn owned_managed_servers(db: &mut PgConnection, owner: &str) -> ServersResult<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM servers s JOIN livekit_instances li ON s.livekit_instance_id = li.id \
+         WHERE s.owner_id = $1 AND li.is_platform_managed = 1",
+    )
+    .bind(owner)
+    .fetch_one(db)
+    .await
+    .map_err(|e| fail(format!("failed to count owned servers: {e}")))
+}
+
 impl Servers {
     /// ServerService.CreateServer.
     pub async fn create_server(
         &self,
-        owner: &crate::auth::user::User,
+        owner_id: &str,
         mut req: CreateServer,
     ) -> ServersResult<String> {
         req.validate()?;
         let mut conn = self.pool.acquire().await.map_err(internal)?;
-        if req.host_type == "mqvi_hosted" && !owner.is_platform_admin {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM servers s JOIN livekit_instances li ON s.livekit_instance_id = li.id \
-                 WHERE s.owner_id = $1 AND li.is_platform_managed = 1",
-            )
-            .bind(&owner.id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| fail(format!("failed to count owned servers: {e}")))?;
-            if count >= 1 {
+        if req.host_type == "mqvi_hosted" {
+            // Go reads the users row here (userRepo.GetByID, no cache in
+            // front): the request's user can be the 30 s identity-cache copy,
+            // and the one-managed-server quota must see the current flag.
+            let admin = match crate::auth::repo::user_by_id(&mut conn, owner_id).await {
+                Ok(Some(user)) => user.is_platform_admin,
+                Ok(None) => {
+                    return Err(GoError::chain(
+                        Sentinel::NotFound,
+                        "failed to get user: not found",
+                    ));
+                }
+                Err(e) => {
+                    return Err(fail(format!(
+                        "failed to get user: failed to get user by id: {e}"
+                    )));
+                }
+            };
+            if !admin && owned_managed_servers(&mut conn, owner_id).await? >= 1 {
                 return Err(bad_request(
                     "you can only own 1 mqvi-hosted server, you can create unlimited self-hosted servers",
                 ));
@@ -971,14 +992,14 @@ impl Servers {
         }
         // gameActivityMembershipAllowed with one member after the create.
         let audience = matches!(
-            new_server_audience(&mut conn, &owner.id).await,
+            new_server_audience(&mut conn, owner_id).await,
             "all" | "small"
         );
         let mut server = repo::Server {
             id: generate_id(),
             name: req.name,
             icon_url: None,
-            owner_id: owner.id.clone(),
+            owner_id: owner_id.to_string(),
             invite_required: false,
             is_community: false,
             e2ee_enabled: false,
@@ -999,11 +1020,11 @@ impl Servers {
                 "failed to create server (transaction): failed to commit transaction: {e}"
             ))
         })?;
-        self.hub.membership_added(&server.id, &owner.id);
-        self.hub.to_user(&owner.id, "preferences_changed", || {
-            Obj::new().str("user_id", &owner.id).finish()
+        self.hub.membership_added(&server.id, owner_id);
+        self.hub.to_user(owner_id, "preferences_changed", || {
+            Obj::new().str("user_id", owner_id).finish()
         });
-        self.hub.to_user(&owner.id, "server_create", || {
+        self.hub.to_user(owner_id, "server_create", || {
             server_list_item(&server, audience)
         });
         Ok(server.to_json())

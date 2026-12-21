@@ -58,6 +58,13 @@ try {
   out.selfHosted = await send({ name: "Mine", host_type: "self_hosted", livekit_url: " wss://mine.example ", livekit_key: " key ", livekit_secret: "secret", extra: 1 });
   out.admin1 = await send({ name: "A1", host_type: "mqvi_hosted" }, "admin");
   out.admin2 = await send({ name: "A2", host_type: "mqvi_hosted" }, "admin");
+  // The limit reads the users row, not the identity the auth gate cached
+  // for 30 s: a flag changed behind the server counts at once, both ways.
+  q(`UPDATE users SET is_platform_admin = 0 WHERE id = '${id("admin")}'`);
+  out.adminDemoted = await send({ name: "A3", host_type: "mqvi_hosted" }, "admin");
+  q(`UPDATE users SET is_platform_admin = 1 WHERE id = '${id("alice")}'`);
+  out.alicePromoted = await send({ name: "Fourth", host_type: "mqvi_hosted" }, "alice");
+  q(`UPDATE users SET is_platform_admin = 0 WHERE id = '${id("alice")}'`);
   for (const u of Object.keys(prefs)) out[`prefs_${u}`] = await send({ name: `P ${u}`, host_type: "self_hosted", livekit_url: "wss://p", livekit_key: "k", livekit_secret: "s" }, u);
   out.lists = {};
   for (const u of ["alice", ...Object.keys(prefs)]) out.lists[u] = clean((await call("GET", "/api/servers", undefined, as(u))).json.data);
