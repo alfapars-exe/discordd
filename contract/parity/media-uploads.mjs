@@ -307,6 +307,18 @@ try {
 
   // ------------------------------------------------------------ UPLOAD_MAX_SIZE
   q(`DELETE FROM soundboard_sounds WHERE id LIKE 'fill%'`);
+  // Large files at the default UPLOAD_MAX_SIZE (25 MiB): multipart bodies
+  // skip the global body limit, and the form takes up to 25 + 1 MiB.
+  const big = (mib) => Buffer.concat([ID3, Buffer.alloc(mib * (1 << 20) - ID3.length, 3)]);
+  out.sbBig3 = await sb([["name", "big3"], ["duration_ms", "10"], mp3({ data: big(3) })]);
+  out.sbBig20 = await sb([["name", "big20"], ["duration_ms", "10"], mp3({ data: big(20) })]);
+  out.sbBig25 = await sb([["name", "big25"], ["duration_ms", "10"], mp3({ data: Buffer.concat([big(25), Buffer.alloc(1)]) })]);
+  try {
+    out.sbBigBody = await sb([["name", "bigbody"], ["duration_ms", "10"], mp3({ data: Buffer.alloc(26214400 + (1 << 20) + 10, 3) })]);
+  } catch (e) {
+    out.sbBigBody = "connection closed";
+  }
+  out.sbBigFiles = files("soundboard").filter((f) => /big/.test(f) || /=\d{7,}$/.test(f));
   await h.restart({ UPLOAD_MAX_SIZE: "300" });
   out.sbSmallOk = await sb([["name", "small"], ["duration_ms", "10"], mp3({ data: ID3.subarray(0, 300) })]);
   out.sbSmallTooLarge = await sb([["name", "big"], ["duration_ms", "10"], mp3({ data: Buffer.concat([ID3, Buffer.alloc(100)]) })]);

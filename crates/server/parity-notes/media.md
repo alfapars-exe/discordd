@@ -57,8 +57,10 @@ Both were run against `hichat-go.exe` (port 9186) and the release
       body, a missing final boundary, a bad URL query, LF-only lines, a
       preamble, quoted-printable, `filename*`, duplicate parameters;
     - every create refusal, the URL query winning over form values, file
-      names with paths, the 50-sound cap, `UPLOAD_MAX_SIZE` (after a
-      restart);
+      names with paths, the 50-sound cap;
+    - large files at the default limit: 3 MiB and 20 MiB stored, 25 MiB + 1
+      refused as too large, and a body over 25 + 1 MiB refused as an invalid
+      form; then `UPLOAD_MAX_SIZE=300` after a restart;
     - update, delete (the file is removed from disk), and the play
       precondition;
   - entrance:
@@ -173,6 +175,14 @@ as if empty:
   hub-bound and belongs to the hub port.
 - Writing voice usage credits happens in the voice paths. Only the pure-DB
   delivery worker is ported.
+- The voice activity writer (`server/voice_activity_writer.go`): a queue
+  that the hub's voice callbacks fill (a voice join or a `voice_activity`
+  WS op). It stamps `users.last_voice_activity` and
+  `servers.last_voice_activity`. It is not a standalone DB job, and with no
+  voice or WS nothing would feed it, so it belongs to the voice/hub port.
+- The other jobs main.go starts are outside this scope: voice orphan
+  cleanup, the AFK checker, auth maintenance, channel and DM delivery, DM
+  upload cleanup, and data-export archives.
 
 No route in this scope is left at 501.
 
