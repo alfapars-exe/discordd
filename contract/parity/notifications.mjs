@@ -84,6 +84,29 @@ try {
   out.recCarol = sum(await rec("carol"));
   out.recNoAuth = sum(await call("GET", "/api/users/me/recommendations"));
 
+  // The startup drains of the friend anniversary and server event workers.
+  q(`DELETE FROM notifications`);
+  q(`INSERT INTO friendships(id,user_id,friend_id,status,accepted_at,anniversary_day) VALUES
+     ('fa','${id("bob")}','${id("carol")}','accepted',now() - interval '2 years',TO_CHAR(now() AT TIME ZONE 'UTC','MM-DD')),
+     ('fb','${id("carol")}','${id("alice")}','accepted',now() - interval '1 day',TO_CHAR(now() AT TIME ZONE 'UTC','MM-DD'))`);
+  q(`INSERT INTO user_preferences(user_id,data) VALUES ('${id("bob")}','{}') ON CONFLICT(user_id) DO UPDATE SET data='{"notifications":{"friendAnniversaryNotifications":false}}'`);
+  const sid = "s1";
+  q(`INSERT INTO servers(id,name,owner_id) VALUES ('s1','Club','${id("carol")}')`);
+  q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${id("carol")}')`);
+  q(`INSERT INTO server_events(id,server_id,creator_id,name,starts_at) VALUES
+     ('ev1','${sid}','${id("carol")}','Soon <party>',now() + interval '5 minutes'),
+     ('ev2','${sid}','${id("carol")}','Later',now() + interval '2 hours')`);
+  q(`INSERT INTO server_event_rsvps(event_id,user_id) VALUES ('ev1','${id("carol")}'),('ev2','${id("carol")}')`);
+  q(`UPDATE users SET email_verified_at=1700000000 WHERE username='carol'`);
+  await h.restart();
+  await new Promise((r) => setTimeout(r, 4000));
+  out.workerNotifications = anon(q(`SELECT id,user_id,kind,actor_id,payload,read_at FROM notifications ORDER BY id`));
+  out.anniversaries = anon(q(`SELECT friendship_id,anniversary_year=extract(year from now())::int,recipient_id,notification_id FROM friendship_anniversary_deliveries ORDER BY friendship_id,notification_id NULLS FIRST`));
+  out.eventDeliveries = anon(q(`SELECT event_id,user_id,starts_at=(SELECT starts_at FROM server_events WHERE id=event_id) FROM server_event_deliveries ORDER BY event_id`));
+  out.eventJobs = anon(q(`SELECT user_id,category,dedupe_key LIKE 'server-event:ev1:%',subject,body_html,status FROM email_delivery_jobs ORDER BY id`));
+  const cl = await list("", "carol");
+  for (const n of cl.json?.data?.notifications ?? []) n.created_at = Date.now() - Date.parse(n.created_at) < 60000 ? "recent" : n.created_at;
+  out.carolList = sum(cl);
   out.tables = h.tables();
 } catch (e) {
   out.crash = String(e.stack);
