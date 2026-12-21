@@ -38,7 +38,7 @@ async fn event_payload(conn: &mut PgConnection, e: &Event) -> Result<Option<Stri
 
 /// hydrateDeliveryNotification: the trigger's snapshot as models.Notification
 /// with the current read_at and the actor; None if the row was deleted.
-async fn notification_payload(
+pub(crate) async fn notification_payload(
     conn: &mut PgConnection,
     payload: &str,
 ) -> Result<Option<String>, String> {

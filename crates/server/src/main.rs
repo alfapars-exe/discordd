@@ -23,6 +23,7 @@ mod bcrypt;
 mod blowfish_tables;
 mod cookies;
 mod db;
+mod dms;
 mod duration;
 mod email;
 mod export;
@@ -228,6 +229,15 @@ async fn main() {
         pool.clone(),
         sender,
     )));
+    let dms = dms::Dms::new(pool.clone(), uploads::upload_dir_from_env());
+    // StartDMDelivery: the startup recovery (fatal on failure), the worker,
+    // then StartDMUploadCleanup.
+    let (dm_pool, dm_wake) = dms.delivery_handle();
+    if let Err(e) = dms::delivery::recover(&dm_pool).await {
+        fatal(&format!("failed to initialize DM outbox: {e}"));
+    }
+    dms::delivery::start(dm_pool.clone(), dm_wake);
+    dms::cleanup::start(dm_pool, dms.upload_dir());
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -259,6 +269,7 @@ async fn main() {
             notifications,
             email,
             exports,
+            dms,
         },
     ));
     let poller = app.clone();
@@ -279,6 +290,7 @@ async fn main() {
             sweeper.messages.sweep();
             sweeper.admin.sweep();
             sweeper.email.sweep();
+            sweeper.dms.sweep();
         }
     });
 
