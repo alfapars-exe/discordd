@@ -111,7 +111,13 @@ component starts with `service.applog` / `app_log.`.
   suspension, wrong current password, refresh-token reuse after the 5 s
   grace).
 
-Result: Go and Rust outputs are identical for both scripts.
+Result: Go and Rust outputs are identical for both scripts. Every other
+parity script was also re-run on both servers (ports 9504/9512) after
+this change. All are identical except the three known, pre-existing
+differences: `path-ids` (the Windows 31/30-second cooldown lines),
+`uploads-avatar` (the wallpaper stale-user cache, parity-notes/uploads.md)
+and `voice-gaps` (its "rtc dials (Go only)" stderr line; stdout is
+identical).
 
 ## Cannot be provoked from outside
 
