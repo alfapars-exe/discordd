@@ -1481,6 +1481,26 @@ impl Voice {
 
     /// recheckVoiceAccess: sessions that lost ConnectVoice are dropped.
     pub async fn recheck_access(self: &Arc<Self>, user: &str, channel: &str) {
+        self.recheck(None, user, channel).await;
+    }
+
+    /// recheckVoiceAccess reading on the caller's connection (see
+    /// `voice::permissions_invalidated_on`).
+    pub async fn recheck_access_on(
+        self: &Arc<Self>,
+        conn: &mut sqlx::PgConnection,
+        user: &str,
+        channel: &str,
+    ) {
+        self.recheck(Some(conn), user, channel).await;
+    }
+
+    async fn recheck(
+        self: &Arc<Self>,
+        mut conn: Option<&mut sqlx::PgConnection>,
+        user: &str,
+        channel: &str,
+    ) {
         let mut by_channel: HashMap<String, Vec<(String, u64, u64)>> = HashMap::new();
         {
             let l = self.lock();
@@ -1501,7 +1521,11 @@ impl Voice {
             let mut perms = HashMap::new();
             let mut failed = false;
             for (id, _, _) in &sessions {
-                match super::repo::channel_perms(&self.pool, id, &ch).await {
+                let read = match conn.as_deref_mut() {
+                    Some(c) => crate::servers::overrides::resolve_channel(c, id, &ch).await,
+                    None => super::repo::channel_perms(&self.pool, id, &ch).await,
+                };
+                match read {
                     Ok(p) => {
                         perms.insert(id.clone(), p);
                     }
