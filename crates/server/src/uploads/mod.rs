@@ -5,15 +5,22 @@
 use std::path::{MAIN_SEPARATOR, PathBuf};
 
 pub mod access;
-// The parser lands before the handlers that use it.
-#[allow(dead_code)]
+pub mod expressions;
+pub mod gif;
+#[allow(dead_code)] // the avatar handlers use the rest
+pub mod image;
 pub mod multipart;
 pub mod serve;
 pub mod sniff;
+// The multipart channel/DM/group sends will call it (parity-notes/uploads.md).
+#[allow(dead_code)]
+pub mod storage;
 
 /// The uploads domain: the directory every upload handler writes under.
 pub struct Uploads {
     pub upload_dir: String,
+    /// cfg.Klipy.APIKey: KLIPY_API_KEY as set, else "".
+    pub klipy_api_key: String,
 }
 
 /// os.MkdirAll(dir, 0o750): an empty path is an error.
@@ -26,7 +33,12 @@ pub fn create_upload_dir(dir: &str) -> std::io::Result<()> {
 
 impl Uploads {
     pub fn new(upload_dir: String) -> Self {
-        Uploads { upload_dir }
+        Uploads {
+            upload_dir,
+            klipy_api_key: std::env::var_os("KLIPY_API_KEY")
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        }
     }
 }
 

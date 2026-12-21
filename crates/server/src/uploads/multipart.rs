@@ -91,6 +91,7 @@ pub async fn parse_limited(ctx: &mut Ctx, max_bytes: i64) -> Result<Form, ParseE
     parse(ctx, max_bytes.saturating_add(HEADER_OVERHEAD), max_bytes).await
 }
 
+#[allow(dead_code)] // for the multipart message sends
 /// pkg.LimitedParseMultipartFormN(w, r, maxBytesPerFile, n): a cap of
 /// per-file × n + 1 MiB, then the file count over every field name.
 pub async fn parse_limited_n(
