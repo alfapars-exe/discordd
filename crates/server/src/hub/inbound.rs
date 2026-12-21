@@ -1,0 +1,390 @@
+//! client_dispatch.go, rate_limit.go and client_presence.go: what a client
+//! may send, and the per-connection rate limits.
+//!
+//! Ported ops: heartbeat, typing, dm_typing_start, presence_update. The voice
+//! ops (voice_join, voice_leave, voice_state_update_request,
+//! voice_admin_state_update, voice_move_user, voice_disconnect_user,
+//! screen_share_watch, voice_activity), the P2P call ops (p2p_call_*,
+//! p2p_signal), game_activity_update and game_join_offer are accepted and
+//! rate-limited as Go does, then dropped: voice, P2P calls and game activity
+//! are not ported.
+
+use super::{Client, Frame, HUB, cached_username, client_presence, pool, publish};
+use crate::gojson::{self, Kind, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// What the connection loop does after an inbound message.
+pub(super) enum After {
+    Nothing,
+    /// handleHeartbeat: the read deadline moves.
+    RefreshDeadline,
+}
+
+/// tokenBucket.
+struct Bucket {
+    tokens: f64,
+    capacity: f64,
+    refill: Duration,
+    last: Instant,
+}
+
+impl Bucket {
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last);
+        if !elapsed.is_zero() {
+            self.tokens = (self.tokens + elapsed.as_secs_f64() / self.refill.as_secs_f64())
+                .min(self.capacity);
+            self.last = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// defaultEventLimits / fallbackLimit: (burst, one token per).
+fn limit(op: &str) -> (u32, Duration) {
+    match op {
+        "typing" | "dm_typing_start" => (10, Duration::from_millis(200)),
+        "presence_update" => (3, Duration::from_secs(1)),
+        "game_activity_update" | "game_join_offer" => (3, Duration::from_secs(10)),
+        "voice_activity" => (20, Duration::from_millis(100)),
+        _ => (30, Duration::from_millis(50)),
+    }
+}
+
+/// clientRateLimiter: one bucket per op, made on first use.
+#[derive(Default)]
+pub(super) struct RateLimiter {
+    buckets: HashMap<String, Bucket>,
+}
+
+impl RateLimiter {
+    fn allow(&mut self, op: &str) -> bool {
+        let bucket = self.buckets.entry(op.to_string()).or_insert_with(|| {
+            let (burst, refill) = limit(op);
+            Bucket {
+                tokens: f64::from(burst),
+                capacity: f64::from(burst),
+                refill,
+                last: Instant::now(),
+            }
+        });
+        bucket.allow()
+    }
+}
+
+/// eventHandlers' keys.
+const KNOWN_OPS: [&str; 19] = [
+    "heartbeat",
+    "typing",
+    "presence_update",
+    "game_activity_update",
+    "game_join_offer",
+    "voice_join",
+    "voice_leave",
+    "voice_state_update_request",
+    "voice_admin_state_update",
+    "voice_move_user",
+    "voice_disconnect_user",
+    "screen_share_watch",
+    "voice_activity",
+    "dm_typing_start",
+    "p2p_call_initiate",
+    "p2p_call_accept",
+    "p2p_call_decline",
+    "p2p_call_end",
+    "p2p_signal",
+];
+
+/// json.Unmarshal into ws.Event: the op and the raw `d`, or None when the
+/// message does not decode (Go logs it and reads on).
+fn decode_event(raw: &[u8]) -> Option<(String, Option<String>)> {
+    let Value::Object(members) = gojson::parse_document(raw)? else {
+        return None;
+    };
+    const FIELDS: [&str; 9] = [
+        "dm_sequence",
+        "event_id",
+        "channel_sequence",
+        "op",
+        "d",
+        "seq",
+        "server_id",
+        "voice_epoch",
+        "voice_revision",
+    ];
+    let spans = gojson::object_spans(raw)?;
+    let mut op = String::new();
+    let mut data = None;
+    for ((key, value), (_, range)) in members.iter().zip(spans.iter()) {
+        let Some(i) = gojson::field_index(&FIELDS, key) else {
+            continue;
+        };
+        let ok = match (FIELDS[i], value) {
+            (_, Value::Null) => {
+                if FIELDS[i] == "d" {
+                    data = None;
+                }
+                true
+            }
+            ("op", Value::Str(s)) => {
+                op = s.clone();
+                true
+            }
+            ("event_id" | "server_id" | "voice_epoch", Value::Str(_)) => true,
+            ("channel_sequence" | "seq", Value::Num(n)) => gojson::go_int(n).is_some(),
+            ("voice_revision", Value::Num(n)) => n.parse::<u64>().is_ok(),
+            ("dm_sequence", Value::Str(s)) => gojson::go_int(s).is_some(),
+            ("d", _) => {
+                data = Some(String::from_utf8_lossy(&raw[range.clone()]).into_owned());
+                true
+            }
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some((op, data))
+}
+
+/// json.Unmarshal(json.Marshal(event.Data), &T) for a flat struct of
+/// strings and bools: the fields, or None on any error.
+fn decode_data(data: &Option<String>, spec: &[(&str, Kind)]) -> Option<Vec<gojson::Field>> {
+    let raw = data.as_deref().unwrap_or("null");
+    let (fields, result) = gojson::decode(raw.as_bytes(), spec);
+    result.ok().map(|_| fields)
+}
+
+/// Client.handleEvent.
+pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]) -> After {
+    let Some((op, data)) = decode_event(raw) else {
+        eprintln!(
+            "WARN ws.dispatch invalid message from client user_id={}",
+            client.user_id
+        );
+        return After::Nothing;
+    };
+    if client.is_bot && op != "heartbeat" {
+        eprintln!(
+            "WARN ws.dispatch bot inbound op rejected user_id={} op={op:?}",
+            client.user_id
+        );
+        return After::Nothing;
+    }
+    if !limiter.allow(&op) {
+        eprintln!(
+            "WARN ws.dispatch rate limit exceeded, event dropped user_id={} op={op:?}",
+            client.user_id
+        );
+        return After::Nothing;
+    }
+    if !KNOWN_OPS.contains(&op.as_str()) {
+        eprintln!(
+            "WARN ws.dispatch unknown op from client user_id={} op={op:?}",
+            client.user_id
+        );
+        return After::Nothing;
+    }
+    match op.as_str() {
+        "heartbeat" => {
+            client.send_event(
+                Frame {
+                    op: "heartbeat_ack",
+                    ..Frame::default()
+                }
+                .to_json(),
+            );
+            return After::RefreshDeadline;
+        }
+        "presence_update" => presence_update(client, &data),
+        "typing" => typing(client, &data),
+        "dm_typing_start" => dm_typing(client, &data),
+        _ => {}
+    }
+    After::Nothing
+}
+
+/// handlePresenceUpdate.
+fn presence_update(client: &Client, data: &Option<String>) {
+    let Some(f) = decode_data(
+        data,
+        &[
+            ("user_id", Kind::Str),
+            ("status", Kind::Str),
+            ("is_auto", Kind::Bool),
+        ],
+    ) else {
+        return;
+    };
+    let status = f[1].string();
+    if !matches!(status.as_str(), "online" | "idle" | "dnd" | "offline") {
+        eprintln!(
+            "WARN ws.dispatch invalid presence status from client user_id={} status={status:?}",
+            client.user_id
+        );
+        return;
+    }
+    client_presence(client, &status, f[2].boolean());
+}
+
+/// handleTyping and channelTypingCallback: the sender must read the
+/// channel; the recipients are the server's other online readers.
+fn typing(client: &Client, data: &Option<String>) {
+    let Some(f) = decode_data(data, &[("channel_id", Kind::Str)]) else {
+        return;
+    };
+    let channel = f[0].string();
+    if channel.is_empty() {
+        return;
+    }
+    let Some(pool) = pool() else { return };
+    let sender = client.user_id.clone();
+    let username = cached_username(&sender);
+    HUB.serial.submit(&sender.clone(), async move {
+        let run = async {
+            let mut conn = pool.acquire().await.ok()?;
+            let ch = crate::servers::repo::channel_by_id(&mut conn, &channel)
+                .await
+                .ok()??;
+            let online = publish::online_user_ids_for_server(&ch.server_id);
+            let mut perms = HashMap::new();
+            for user in &online {
+                match crate::servers::overrides::resolve_channel(&mut conn, user, &channel).await {
+                    Ok(p) => {
+                        perms.insert(user.clone(), p);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "ERROR server typing bulk permission resolve failed area=typing channel_id={channel} err={e}"
+                        );
+                        return None;
+                    }
+                }
+            }
+            let sender_perms = match perms.get(&sender) {
+                Some(p) => *p,
+                None => crate::servers::overrides::resolve_channel(&mut conn, &sender, &channel)
+                    .await
+                    .ok()?,
+            };
+            if !super::can_read(sender_perms) {
+                return None;
+            }
+            let recipients: Vec<String> = online
+                .into_iter()
+                .filter(|u| *u != sender && perms.get(u).is_some_and(|p| super::can_read(*p)))
+                .collect();
+            publish::to_users(
+                &recipients,
+                Frame {
+                    op: "typing_start",
+                    data: &crate::goresp::Obj::new()
+                        .str("user_id", &sender)
+                        .str("username", &username)
+                        .str("channel_id", &channel)
+                        .finish(),
+                    ..Frame::default()
+                },
+            );
+            Some(())
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+    });
+}
+
+/// handleDMTyping and dmTypingCallback: to the conversation's other member.
+fn dm_typing(client: &Client, data: &Option<String>) {
+    let Some(f) = decode_data(data, &[("dm_channel_id", Kind::Str)]) else {
+        return;
+    };
+    let dm = f[0].string();
+    if dm.is_empty() {
+        return;
+    }
+    let Some(pool) = pool() else { return };
+    let sender = client.user_id.clone();
+    let username = cached_username(&sender);
+    HUB.serial.submit(&sender.clone(), async move {
+        let run = async {
+            let row: Option<(String, String)> =
+                sqlx::query_as("SELECT user1_id, user2_id FROM dm_channels WHERE id = $1")
+                    .bind(&dm)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()?;
+            let (u1, u2) = row?;
+            if u1 != sender && u2 != sender {
+                return None;
+            }
+            let other = if u1 == sender { u2 } else { u1 };
+            if other == sender {
+                return None;
+            }
+            publish::to_user(
+                &other,
+                Frame {
+                    op: "dm_typing_start",
+                    data: &crate::goresp::Obj::new()
+                        .str("user_id", &sender)
+                        .str("username", &username)
+                        .str("dm_channel_id", &dm)
+                        .finish(),
+                    ..Frame::default()
+                },
+            );
+            Some(())
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_decode_like_json_unmarshal() {
+        assert_eq!(
+            decode_event(br#"{"op":"typing","d":{"channel_id":"c"}}"#),
+            Some(("typing".into(), Some(r#"{"channel_id":"c"}"#.into())))
+        );
+        assert_eq!(
+            decode_event(br#"{"OP":"heartbeat"}"#),
+            Some(("heartbeat".into(), None))
+        );
+        assert_eq!(decode_event(br#"{"op":5}"#), None);
+        assert_eq!(decode_event(br#"{"op":"x","seq":"1"}"#), None);
+        assert_eq!(decode_event(b"[1]"), None);
+        assert_eq!(decode_event(b"{"), None);
+        let f = decode_data(
+            &Some(r#"{"status":"idle","is_auto":true}"#.into()),
+            &[("status", Kind::Str), ("is_auto", Kind::Bool)],
+        )
+        .unwrap();
+        assert_eq!(f[0].string(), "idle");
+        assert!(f[1].boolean());
+        assert!(decode_data(&Some(r#"{"status":1}"#.into()), &[("status", Kind::Str)]).is_none());
+        assert!(decode_data(&Some(r#""x""#.into()), &[("status", Kind::Str)]).is_none());
+    }
+
+    #[test]
+    fn buckets_follow_the_per_op_limits() {
+        let mut l = RateLimiter::default();
+        for _ in 0..3 {
+            assert!(l.allow("presence_update"));
+        }
+        assert!(!l.allow("presence_update"));
+        for _ in 0..30 {
+            assert!(l.allow("anything"));
+        }
+        assert!(!l.allow("anything"));
+    }
+}

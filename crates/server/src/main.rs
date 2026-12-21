@@ -196,6 +196,12 @@ async fn main() {
     // StartChannelDelivery: the preparation recovery, then the worker.
     let (delivery_pool, delivery_wake) = messages.delivery_handle();
     messages::delivery::recover(&delivery_pool).await;
+    // The WebSocket hub, and the queue waker (database/queue_wake.go) that
+    // wakes the delivery worker on NOTIFY.
+    hub::init(delivery_pool.clone());
+    let queue_waker = hub::waker::QueueWaker::default();
+    queue_waker.subscribe("channel_delivery_outbox", delivery_wake.clone());
+    queue_waker.start(options.clone());
     messages::delivery::start(delivery_pool, delivery_wake);
     // ChannelMessageNotificationWorker.Start.
     messages::notify_worker::start(pool.clone());
@@ -260,6 +266,7 @@ async fn main() {
     })
     .await
     .unwrap_or_else(|_| fatal("server error"));
+    hub::shutdown();
     audit.stop().await;
 }
 

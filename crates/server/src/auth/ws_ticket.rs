@@ -55,10 +55,6 @@ impl WsTickets {
 
     /// ConsumeSession: the ticket's record, removed so it cannot be used
     /// twice. Unknown, expired and empty tickets are all None.
-    #[expect(
-        dead_code,
-        reason = "the /ws handshake consumes tickets once it is ported"
-    )]
     pub fn consume(&self, ticket: &str) -> Option<Ticket> {
         self.consume_at(ticket, Instant::now())
     }
