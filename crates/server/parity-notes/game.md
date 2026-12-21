@@ -74,9 +74,9 @@ Also run, Go vs Rust, all identical: `ws.mjs`, `media.mjs`, `voice.mjs`,
 
 ## HUB TODOs
 
-None left for game activity. The table row in `voice-gaps.md` for
-`game_activity_update` / `game_join_offer_state` is done by this branch
-(that file is not edited here).
+None left for game activity. The table row that `voice-gaps.md` had for
+`game_activity_update` / `game_join_offer_state` was done by this branch;
+that note now points here.
 
 ## 501s
 

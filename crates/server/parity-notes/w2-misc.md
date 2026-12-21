@@ -6,10 +6,10 @@
 - E2EE: `UpsertKeyBackup`, `GetKeyBackup`, `DeleteKeyBackup`, `CreateGroupSession`, `GetGroupSessions`, `GetSenderKeyRecipients` (`src/e2ee/`). The group-session limiter and the `group_session_new` event are ported, and the expired-session sweep is in the hourly sweeper.
 - SpamInbox: `List`, `Record`, `Dismiss`, `Restore`, `Decisions` (`src/spam/`), with the `spam_decision` event.
 - `Admin.HardDeleteUser`, `Admin.AdminDeleteServer`, `Badge.UploadBadgeIcon` (`src/admin/hard_delete.rs`, `src/admin/badge_icon.rs`).
-- `Auth.RemoveApplication`, `Auth.TransferServerOwnership` (`src/ownership/`). `admin.md` still lists `Auth.RemoveApplication` as unported; that note is out of date.
+- `Auth.RemoveApplication`, `Auth.TransferServerOwnership` (`src/ownership/`).
 - `Diagnostics.Report` (`src/diagnostics/`).
 - `EmailCampaign.CreateDraft`, `Preview`, `Publish` (`src/campaign/`), on top of the merged e-mail module.
-- `d.botHandler.Create`, `List`, `Revoke`, `RequestTransfer`, `ListIncomingTransfers`, `ResolveTransfer` (`src/bots/`). When a username rule fails, `Create` answers 500 as Go does: Go passes a plain error to `pkg.Error`. `admin.md` still says every `d.botHandler.*` route is unported; 6 of the 20 now are.
+- `d.botHandler.Create`, `List`, `Revoke`, `RequestTransfer`, `ListIncomingTransfers`, `ResolveTransfer` (`src/bots/`). When a username rule fails, `Create` answers 500 as Go does: Go passes a plain error to `pkg.Error`. The other 14 `d.botHandler.*` routes came in `w3-bots.md`.
 
 **Background jobs**
 - The data-export attachment archive worker (`src/export/archive.rs`; Go's `sqlite_data_export_archive*.go`). It does the following:
@@ -61,21 +61,20 @@ Some runs failed with Postgres "sorry, too many clients already" because other a
   - An Immutable send error is not wrapped.
   - Go's `Stop()` is not mirrored.
 - Archive worker:
-  - A malformed `DATA_EXPORT_MAX_*` value keeps the default, where Go refuses to start.
+  - A malformed `DATA_EXPORT_MAX_*` value kept the default on this branch. It is fatal at startup now, as in Go (`media/limits.rs`, `voice-gaps.md`).
   - There is no zip64, so archives over 4 GiB are not supported.
   - The overlap check between the upload and archive directories uses `canonicalize`.
   - The worker is a process-wide `OnceLock`, and `StopArchiveWorker` is not mirrored on shutdown.
-- Hard delete: the voice disconnect and the music-runtime anonymization are not ported, because those subsystems are not ported.
+- Hard delete: the voice disconnect was missing on this branch. It is done now: `hub::publish::disconnect_user` also disconnects the user's voice session (`voice.md`).
 
 ## HUB TODOs
 - None new. Events go through `crate::hub::publish`: `group_session_new`, `spam_decision`, and bot disconnects on revoke and on an accepted transfer.
 
 ## Still 501
-- Voice/LiveKit and music (owned by other agents): the 7 admin LiveKit handlers, `LiveKitWebhook.HandleWebhook`, `Music.*`, `Voice.ScreenShareToken`, `Voice.Token`, `Voice.VoiceStates`.
-- In scope but not ported, for lack of time:
-  - the application registry: `PutManifest`, `ListManifests`, `Install`, `ListInstallations`, `ListAvailableActions`, `RevokeInstallation`, `InvokeAction`, `InvokeTest`, `CompleteInvocation`, `GetInvocation`;
-  - the game grants: `RegisterGameIdentity`, `PutGameGrant`, `ListGameGrants`, `RevokeGameGrant`;
-  - the landing-page file server (`landingHandler`, GET `/static/landing/`).
+Nothing from this list is left. What this branch left at 501 was ported afterwards:
+- Voice and LiveKit (the 7 admin LiveKit handlers, `LiveKitWebhook.HandleWebhook`, `Voice.ScreenShareToken`, `Voice.Token`, `Voice.VoiceStates`): `voice.md`.
+- `Music.*`: `music.md`.
+- The application registry, the game grants and the landing-page file server: `w3-bots.md`.
 
 ## Changes to shared files
 All of these are additive.

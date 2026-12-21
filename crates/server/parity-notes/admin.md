@@ -52,43 +52,33 @@ Branch `server/p2-admin`. The code is in `src/admin/`.
 ## Known differences
 - **The bot gate's last two errors cannot be reached.** Go's token SQL already drops tokens of banned users and of users who are no longer bots. So "bot user not found" and "account suspended" can only come back through a race. A test of a token whose user stopped being a bot gets "invalid bot token" from both servers.
 - **Feedback cooldown on Windows.** Go's coarse Windows clock can report a fresh 30 s cooldown as 31 s. `admin-feedback.mjs` normalizes this, as other scripts do (see PARITY.md).
-- **Go's slog sink.** Go stores its own warn and error log lines in `app_logs`; Rust does not. The scripts compare only the client rows, and `tables()` leaves `app_logs` out.
+- **Go's slog sink.** Ported later (`logging.md`): warn and error records are copied into `app_logs` as in Go. The scripts of this note still compare only the client rows, and `tables()` leaves `app_logs` out.
 - **Metadata trim ties.** When two metadata values have the same longest length, Go drops one at random (map order). Rust drops the first by key order.
-- **No caches in Rust.** Go caches users for 30 s and permissions for 5 s, so in Go a ban or an admin flag set directly in SQL takes up to 30 s to apply. Rust applies it at once. Routes that change these flags invalidate Go's cache, so they match.
-- **Voice state.** Go raises `last_activity` to "now" in ListUsers and ListServers for users and servers that are in a voice call. Go keeps this voice state in memory, and the Rust server has no voice state yet.
+- **Caches.** Rust has Go's 30 s user cache and 5 s permission cache now, with the same invalidation on ban, unban, set-admin and hard delete (`perf.md`). A flag set directly in SQL takes up to 30 s to apply on both servers.
+- **Voice state in the admin lists.** Go raises `last_activity` to "now" in ListUsers and ListServers for users and servers that are in a voice call (`livekit_admin_service.go`). Rust has voice state now (`voice.md`), but the two lists in `admin/users.rs` do not read it: they return the stored value.
 - **Ban side effects.**
-  - Go asks LiveKit to remove the banned user from voice rooms (`voiceKit.DisconnectUser`). Rust has no voice yet.
-  - Go sends the ban notice email only when an email sender is set up. Rust has no email sender.
+  - The voice disconnect is done: `hub::publish::disconnect_user` also disconnects the user's voice session, as Go pairs `voiceKit.DisconnectUser` with `hub.DisconnectUser` (`voice.md`).
+  - The ban notice e-mail is not sent. Go sends it when a reason is given, the user has an address and a sender is configured. `send_platform_ban` exists in `email/mod.rs`, but `admin/users.rs` does not call it.
 
-## HUB TODOs
-| Spot | Event | Audience |
-| --- | --- | --- |
-| `src/admin/badges.rs:351` | `badge_assign` `{user_id, user_badge}` | every client (BroadcastToAll) |
-| `src/admin/badges.rs:384` | `badge_unassign` `{user_id, badge_id}` | every client (BroadcastToAll) |
-| `src/admin/users.rs:328` | hub.DisconnectUser (close every socket) | the banned user |
+## Hub calls
+Done (`hub-rest.md`): `badge_assign` and `badge_unassign` go to every client, and a platform ban closes the banned user's sockets.
 
 ## Still 501
-- **Uploads (multipart):**
-  - `Badge.UploadBadgeIcon`;
-  - multipart `Feedback.CreateTicket`, `AddReply` and `AdminReply`. These answer 501 after the limiter check, which matches Go's order;
-  - `Diagnostics.Report`, which only accepts multipart and sends the file by SMTP;
-  - `Report.CreateReport` with a multipart body;
-  - report sources of kind `dm` or `group`, which need the DM and group repositories.
-- **Admin, not ported:**
-  - `Admin.HardDeleteUser` (a large cascade plus file removal);
-  - `Admin.AdminDeleteServer` (the server delete cascade plus file removal).
-- **LiveKit:**
-  - Not ported for lack of time, though they need only the database: `Admin.CreateLiveKitInstance` and `UpdateLiveKitInstance` (AES-GCM sealing of the key and secret with the LiveKit encryption key, which `gocrypto::encrypt` already provides), `UpdateLiveKitQuotaSettings`, `GetLiveKitInstanceMetricsHistory` and `GetLiveKitInstanceMetricsTimeSeries`.
-  - These need a live LiveKit: `Admin.GetLiveKitInstanceMetrics` (it fetches `/metrics`) and `Admin.GetLiveKitQuotaReport`.
-- **Other handler groups:**
-  - `SpamInbox.*`, which checks message sources across channels, DMs and groups. Not ported for lack of time; the channel source could reuse the reports lookup.
-- **Bots:** `Auth.RemoveApplication` and every `d.botHandler.*` route (bot CRUD, tokens, installs, manifests, invocations, transfers, game grants). Only bot-token authentication is ported.
-- **Background jobs:**
-  - The runtime stats logger and the telemetry rollup. Go records process numbers (goroutines, heap, database pool stats), hub stats and an HTTP stats aggregator that RequestLogger feeds. Porting it means changes to hub.rs and to the request path in web.rs.
-  - The backup service. Without `HF_TOKEN` it only logs "disabled". With it, it runs the `hf` CLI to upload to a Hugging Face bucket, which is an external call. On PostgreSQL the database snapshot is always skipped ("remote DSN, upstream is already persistent", `backup_service_snapshot.go`); only the SQLite path runs `sqlite3 VACUUM INTO`. So on PostgreSQL the job at most uploads the uploads directory.
+- Multipart `Feedback.CreateTicket`, `AddReply` and `AdminReply`. The first two answer 501 after the limiter check, which matches Go's order. JSON bodies are ported.
+- `Report.CreateReport` with a multipart body.
+- `Report.CreateReport` with a source of kind `dm` or `group` ("private message reports").
+
+## Ported since this note was written
+- `Badge.UploadBadgeIcon`, `Admin.HardDeleteUser`, `Admin.AdminDeleteServer`, `Diagnostics.Report`, `SpamInbox.*`, `Auth.RemoveApplication` and the bot account routes: `w2-misc.md`.
+- The application registry and game grants (the other `d.botHandler.*` routes): `w3-bots.md`.
+- The LiveKit admin routes (create, update, quota settings and report, metrics, history, time series): `voice.md`.
+
+## Background jobs not ported
+- The runtime stats logger and the telemetry rollup. Go records process numbers (goroutines, heap, database pool stats), hub stats and an HTTP stats aggregator that RequestLogger feeds. Porting it means changes to hub.rs and to the request path in web.rs.
+- The backup service. Without `HF_TOKEN` it only logs "disabled". With it, it runs the `hf` CLI to upload to a Hugging Face bucket, which is an external call. On PostgreSQL the database snapshot is always skipped ("remote DSN, upstream is already persistent", `backup_service_snapshot.go`); only the SQLite path runs `sqlite3 VACUUM INTO`. So on PostgreSQL the job at most uploads the uploads directory.
 
 ## Changes to shared files
-- **The gate now applies to unported routes.** Every unported AuthAdmin route, `EmailCampaign.*` included, now answers 401 or 403 to non-admins before it reaches the 501. `admin.mjs` checks this (`campaignMember`).
+- **The gate applies before the handler.** Every AuthAdmin route answers 401 or 403 to non-admins first. `admin.mjs` checks this on an `EmailCampaign` route (`campaignMember`), which was unported at the time and is ported now (`w2-misc.md`).
 - **`web.rs`:**
   - one `admin` field in both `App` and `Domains`;
   - `error_ctx_500` is now `pub(crate)`;

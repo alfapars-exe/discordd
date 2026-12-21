@@ -18,8 +18,8 @@ Branch `server/p2-groups`. Modules `src/groups/` and `src/devices/`.
   the 1:1 DM roster uses too).
 - **Rate limiters:**
   - `limiters.DMMessage` (10 per 5 s) is `app.groups.message_limiter`. Go
-    shares this instance with 1:1 DM sends, so the DM port should use the
-    same one.
+    shares this instance with 1:1 DM sends, and the DM port uses the same
+    one (multipart-sends.md).
   - `SocialAction` is `app.social.limiter`.
   - `Upload` is `app.messages.upload_limiter`.
 
@@ -55,16 +55,19 @@ are only logged, as in Go.
 
 ## Not ported (501)
 
+Nothing in this scope answers 501 now.
+
 - **`GroupDM.CallToken`** ports every refusal Go makes before the token:
   - membership (404);
   - LiveKit not configured (500, "group calls are not configured");
   - the key epoch range;
   - the user lookup.
 
-  Minting the LiveKit JWT and the media passphrase answer 501 until voice
-  is ported.
+  The token itself is minted by the voice module since the voice port
+  (`voice::token::group_call_for`, voice.md). On this branch it answered
+  501.
 - **E2EE key backups and channel group sessions** (`E2EE.*`) are a separate
-  handler group and are not in this slice.
+  handler group, ported in `src/e2ee/` (w2-misc.md).
 
 ## Known differences
 
