@@ -59,6 +59,7 @@ pub struct App {
     pub users: crate::users::Users,
     pub servers: crate::servers::Servers,
     pub messages: crate::messages::Messages,
+    pub admin: crate::admin::Admin,
 }
 
 /// The domain services the handlers call.
@@ -68,6 +69,7 @@ pub struct Domains {
     pub users: crate::users::Users,
     pub servers: crate::servers::Servers,
     pub messages: crate::messages::Messages,
+    pub admin: crate::admin::Admin,
 }
 
 impl App {
@@ -90,6 +92,7 @@ impl App {
             users: domains.users,
             servers: domains.servers,
             messages: domains.messages,
+            admin: domains.admin,
         }
     }
 }
@@ -518,8 +521,6 @@ async fn route(app: Arc<App>, request: Request, request_id: String) -> Response<
 
 // ---------------------------------------------------------------- gates
 
-const BOT_TOKEN_PREFIX: &str = "hb_"; // models.BotTokenPrefix
-
 async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
     // The per-IP limiters wrap the gated handler (init_routes.go deviceEnum,
     // refresh), so they count requests before authentication.
@@ -557,7 +558,24 @@ async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
                     return res;
                 }
             }
-            Gate::AuthAdmin => return not_ported(&ctx, "platform admin checks"),
+            Gate::AuthAdmin => {
+                // PlatformAdminMiddleware.Require.
+                match ctx.user.as_ref() {
+                    None => {
+                        return goresp::error_message(
+                            StatusCode::UNAUTHORIZED,
+                            "user not found in context",
+                        );
+                    }
+                    Some(u) if !u.is_platform_admin => {
+                        return goresp::error_message(
+                            StatusCode::FORBIDDEN,
+                            "platform admin access required",
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
             Gate::Public => unreachable!(),
         }
     }
@@ -641,7 +659,7 @@ async fn check_permission(
 }
 
 /// pkg.ErrorCtx with a 5xx status: the given message, code INTERNAL.
-fn error_ctx_500(request_id: &str, message: &str, err: &sqlx::Error) -> Response<Body> {
+pub(crate) fn error_ctx_500(request_id: &str, message: &str, err: &sqlx::Error) -> Response<Body> {
     eprintln!("ERROR {message} request_id={request_id} err={err}");
     goresp::write_error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -667,8 +685,8 @@ async fn require_auth(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> {
             "invalid authorization format, use: Bearer <token>",
         ));
     };
-    if token.starts_with(BOT_TOKEN_PREFIX) {
-        return Err(not_ported(ctx, "bot token authentication"));
+    if token.starts_with(crate::admin::bots::BOT_TOKEN_PREFIX) {
+        return require_bot(app, ctx, token).await;
     }
     let Some(claims) = app.auth.parse_access_token(token) else {
         return Err(goresp::error(
@@ -717,6 +735,36 @@ async fn require_auth(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> {
     }
     ctx.user = Some(user);
     ctx.session_id = claims.session_id;
+    Ok(())
+}
+
+/// The bot path of AuthMiddleware.Require: no JWT, no token version and no
+/// auth session; revocation lives on the bot_tokens row.
+async fn require_bot(app: &App, ctx: &mut Ctx, token: &str) -> Result<(), Response<Body>> {
+    let Some(bot_id) = crate::admin::bots::validate_bot_token(&app.auth.pool, token).await else {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "invalid bot token",
+        ));
+    };
+    let loaded = match app.auth.pool.acquire().await {
+        Ok(mut conn) => crate::auth::repo::user_by_id(&mut conn, &bot_id).await,
+        Err(e) => Err(e),
+    };
+    let Ok(Some(mut user)) = loaded else {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "bot user not found",
+        ));
+    };
+    if !user.is_bot || user.is_platform_banned {
+        return Err(goresp::error_message(
+            StatusCode::UNAUTHORIZED,
+            "account suspended",
+        ));
+    }
+    user.password_hash.clear();
+    ctx.user = Some(user);
     Ok(())
 }
 

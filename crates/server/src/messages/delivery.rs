@@ -239,7 +239,7 @@ impl Messages {
 }
 
 /// encoding/json's float64: shortest form, exponent outside 1e-6..1e21.
-fn go_float(f: f64) -> String {
+pub(crate) fn go_float(f: f64) -> String {
     let abs = f.abs();
     if abs != 0.0 && !(1e-6..1e21).contains(&abs) {
         let s = format!("{f:e}");

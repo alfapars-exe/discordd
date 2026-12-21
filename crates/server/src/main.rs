@@ -15,6 +15,7 @@
 //! (default 1440), JWT_REFRESH_EXPIRY_DAYS (default 7), and
 //! HICHAT_BACKEND_OWNER_WAIT as a Go duration (default 3m, max 30m).
 
+mod admin;
 mod audit;
 mod auth;
 mod bcrypt;
@@ -170,6 +171,9 @@ async fn main() {
     let social = social::Social::new(pool.clone());
     let users = users::Users::new(pool.clone());
     let audit = audit::Audit::start(pool.clone());
+    // svcs.AppLog.Start(): the app log writer and its purge.
+    let app_log = admin::applog::AppLog::start(pool.clone());
+    let admin = admin::Admin::new(pool.clone(), app_log.clone());
     // Go's startup hooks, before anything is served.
     startup::run(
         &pool,
@@ -231,6 +235,7 @@ async fn main() {
             users,
             servers,
             messages,
+            admin,
         },
     ));
     let poller = app.clone();
@@ -249,6 +254,7 @@ async fn main() {
             sweeper.auth.sweep();
             sweeper.social.limiter.cleanup();
             sweeper.messages.sweep();
+            sweeper.admin.sweep();
         }
     });
 
@@ -267,6 +273,7 @@ async fn main() {
     .await
     .unwrap_or_else(|_| fatal("server error"));
     hub::shutdown();
+    app_log.stop().await;
     audit.stop().await;
 }
 

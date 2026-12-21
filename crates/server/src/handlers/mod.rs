@@ -236,5 +236,54 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "Preferences.Update",
         crate::users::handlers::update_preferences,
     );
+    map.insert("Stats.GetPublicStats", crate::admin::stats::public_stats);
+    map.insert(
+        "AuditLog.ListServerAudit",
+        crate::admin::audit_list::list_server_audit,
+    );
+    map.insert("Badge.ListBadges", crate::admin::badges::list);
+    map.insert("Badge.CreateBadge", crate::admin::badges::create);
+    map.insert("Badge.UpdateBadge", crate::admin::badges::update);
+    map.insert("Badge.DeleteBadge", crate::admin::badges::delete);
+    map.insert("Badge.AssignBadge", crate::admin::badges::assign);
+    map.insert("Badge.UnassignBadge", crate::admin::badges::unassign);
+    map.insert("Badge.GetUserBadges", crate::admin::badges::user_badges);
+    map.insert("Admin.ListUsers", crate::admin::users::list_users);
+    map.insert("Admin.ListServers", crate::admin::users::list_servers);
+    map.insert("Admin.PlatformBanUser", crate::admin::users::ban);
+    map.insert("Admin.PlatformUnbanUser", crate::admin::users::unban);
+    map.insert("Admin.SetUserPlatformAdmin", crate::admin::users::set_admin);
+    map.insert("Admin.ListLiveKitInstances", crate::admin::livekit::list);
+    map.insert("Admin.GetLiveKitInstance", crate::admin::livekit::get);
+    map.insert("Admin.DeleteLiveKitInstance", crate::admin::livekit::delete);
+    map.insert(
+        "Admin.MigrateServerInstance",
+        crate::admin::livekit::migrate_server,
+    );
+    map.insert("Feedback.CreateTicket", crate::admin::feedback::create);
+    map.insert("Feedback.ListMyTickets", crate::admin::feedback::list_mine);
+    map.insert("Feedback.GetTicket", crate::admin::feedback::get);
+    map.insert("Feedback.AddReply", crate::admin::feedback::add_reply);
+    map.insert("Feedback.DeleteTicket", crate::admin::feedback::delete);
+    map.insert(
+        "Feedback.AdminListTickets",
+        crate::admin::feedback::admin_list,
+    );
+    map.insert("Feedback.AdminGetTicket", crate::admin::feedback::admin_get);
+    map.insert("Feedback.AdminReply", crate::admin::feedback::admin_reply);
+    map.insert(
+        "Feedback.AdminUpdateStatus",
+        crate::admin::feedback::admin_status,
+    );
+    map.insert("Report.CreateReport", crate::admin::reports::create);
+    map.insert("Admin.ListReports", crate::admin::reports::list);
+    map.insert(
+        "Admin.UpdateReportStatus",
+        crate::admin::reports::update_status,
+    );
+    map.insert("ClientLog.Log", crate::admin::clientlog::log);
+    map.insert("Admin.ListAppLogs", crate::admin::logs::list);
+    map.insert("Admin.AppLogHealth", crate::admin::logs::health);
+    map.insert("Admin.ClearAppLogs", crate::admin::logs::clear);
     map
 }

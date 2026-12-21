@@ -16,7 +16,7 @@ mod prefs_decode;
 pub mod reactions;
 pub mod reads;
 mod repo;
-mod service;
+pub(crate) mod service;
 mod shared;
 pub mod threads;
 
