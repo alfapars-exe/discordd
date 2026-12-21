@@ -380,20 +380,18 @@ fn typing(client: &Client, data: &Option<String>) {
                 .await
                 .ok()??;
             let online = publish::online_user_ids_for_server(&ch.server_id);
-            let mut perms = HashMap::new();
-            for user in &online {
-                match crate::servers::overrides::resolve_channel(&mut conn, user, &channel).await {
-                    Ok(p) => {
-                        perms.insert(user.clone(), p);
-                    }
+            let perms: HashMap<String, i64> =
+                match crate::servers::overrides::resolve_channel_bulk(&mut conn, &channel, &online)
+                    .await
+                {
+                    Ok(p) => p,
                     Err(e) => {
                         eprintln!(
                             "ERROR server typing bulk permission resolve failed area=typing channel_id={channel} err={e}"
                         );
                         return None;
                     }
-                }
-            }
+                };
             let sender_perms = match perms.get(&sender) {
                 Some(p) => *p,
                 None => crate::servers::overrides::resolve_channel(&mut conn, &sender, &channel)

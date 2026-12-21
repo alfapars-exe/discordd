@@ -120,6 +120,34 @@ async fn check_hierarchy(
     Ok(())
 }
 
+/// permissionChannel: the server and the channel whose overrides govern
+/// `channel_id` (a thread takes its parent text channel's).
+async fn policy_channel(
+    conn: &mut PgConnection,
+    channel_id: &str,
+) -> Result<(String, String), String> {
+    let channel = repo::channel_by_id(conn, channel_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "not found".to_string())?;
+    if channel.kind != "thread" {
+        return Ok((channel.server_id, channel.id));
+    }
+    let parent_id = channel
+        .parent_channel_id
+        .clone()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| format!("thread channel {channel_id} has no parent"))?;
+    let parent = repo::channel_by_id(conn, &parent_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "failed to get parent channel: not found".to_string())?;
+    if parent.kind != "text" || parent.server_id != channel.server_id {
+        return Err(format!("thread channel {channel_id} has invalid parent"));
+    }
+    Ok((channel.server_id, parent.id))
+}
+
 /// channelPermService.ResolveChannelPermissions (uncached): a thread takes
 /// its parent text channel's overrides.
 pub async fn resolve_channel(
@@ -127,28 +155,8 @@ pub async fn resolve_channel(
     user: &str,
     channel_id: &str,
 ) -> Result<i64, String> {
-    let channel = repo::channel_by_id(conn, channel_id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "not found".to_string())?;
-    let policy = if channel.kind == "thread" {
-        let parent_id = channel
-            .parent_channel_id
-            .clone()
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| format!("thread channel {channel_id} has no parent"))?;
-        let parent = repo::channel_by_id(conn, &parent_id)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "failed to get parent channel: not found".to_string())?;
-        if parent.kind != "text" || parent.server_id != channel.server_id {
-            return Err(format!("thread channel {channel_id} has invalid parent"));
-        }
-        parent.id
-    } else {
-        channel.id.clone()
-    };
-    let roles = repo::member_roles(conn, user, &channel.server_id)
+    let (server_id, policy) = policy_channel(conn, channel_id).await?;
+    let roles = repo::member_roles(conn, user, &server_id)
         .await
         .map_err(|e| format!("failed to get user roles: {e}"))?;
     let base = roles.iter().fold(0, |acc, r| acc | r.permissions);
@@ -176,6 +184,78 @@ pub async fn resolve_channel(
         deny |= row.try_get::<i64, _>(1).map_err(|e| e.to_string())?;
     }
     Ok(perm::effective_channel(base, allow, deny))
+}
+
+/// channelPermService.ResolveChannelPermissionsBulk (uncached): every user
+/// in three queries whatever their number (the channel, the users' roles,
+/// the channel's overrides filtered per role set in memory). A user with no
+/// role in the server resolves to 0; an administrator ignores overrides.
+pub async fn resolve_channel_bulk(
+    conn: &mut PgConnection,
+    channel_id: &str,
+    users: &[String],
+) -> Result<std::collections::HashMap<String, i64>, String> {
+    use std::collections::HashMap;
+    let mut resolved = HashMap::with_capacity(users.len());
+    if users.is_empty() {
+        return Ok(resolved);
+    }
+    let (server_id, policy) = policy_channel(conn, channel_id)
+        .await
+        .map_err(|e| format!("failed to get channel for bulk permission resolution: {e}"))?;
+    let rows = sqlx::query(
+        "SELECT ur.user_id, r.id, r.permissions FROM roles r INNER JOIN user_roles ur ON r.id = ur.role_id \
+         WHERE ur.server_id = $1 AND ur.user_id = ANY($2) ORDER BY r.position DESC",
+    )
+    .bind(&server_id)
+    .bind(users)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| format!("failed to get roles for users: {e}"))?;
+    let mut roles: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    for row in &rows {
+        let user: String = row.try_get(0).map_err(|e| e.to_string())?;
+        let role: String = row.try_get(1).map_err(|e| e.to_string())?;
+        let bits: i64 = row.try_get(2).map_err(|e| e.to_string())?;
+        roles.entry(user).or_default().push((role, bits));
+    }
+    let rows =
+        sqlx::query("SELECT role_id, allow, deny FROM channel_permissions WHERE channel_id = $1")
+            .bind(&policy)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| format!("failed to get channel overrides for bulk resolution: {e}"))?;
+    let mut by_role: HashMap<String, (i64, i64)> = HashMap::new();
+    for row in &rows {
+        let role: String = row.try_get(0).map_err(|e| e.to_string())?;
+        let entry = by_role.entry(role).or_default();
+        entry.0 |= row.try_get::<i64, _>(1).map_err(|e| e.to_string())?;
+        entry.1 |= row.try_get::<i64, _>(2).map_err(|e| e.to_string())?;
+    }
+    for user in users {
+        let held = roles.get(user).map(Vec::as_slice).unwrap_or(&[]);
+        resolved.insert(user.clone(), bulk_effective(held, &by_role));
+    }
+    Ok(resolved)
+}
+
+/// One user's effective bits from their (role id, permissions) pairs and the
+/// channel's per-role override bits.
+fn bulk_effective(
+    roles: &[(String, i64)],
+    overrides: &std::collections::HashMap<String, (i64, i64)>,
+) -> i64 {
+    let base = roles.iter().fold(0, |acc, (_, p)| acc | p);
+    let (mut allow, mut deny) = (0i64, 0i64);
+    if !perm::has(base, perm::ADMIN) {
+        for (role, _) in roles {
+            if let Some((a, d)) = overrides.get(role) {
+                allow |= a;
+                deny |= d;
+            }
+        }
+    }
+    perm::effective_channel(base, allow, deny)
 }
 
 async fn delete_row(conn: &mut PgConnection, channel: &str, role: &str) -> sqlx::Result<bool> {
@@ -318,5 +398,41 @@ mod tests {
     fn overridable_bits_match_go() {
         assert_eq!(overridable() & perm::ADMIN, 0);
         assert_eq!(overridable().count_ones(), 10);
+    }
+
+    // resolveUsersPermissions' per-user step: the union of the user's role
+    // bits, the union of the overrides of those roles only, admin ignoring
+    // overrides, no roles resolving to 0.
+    #[test]
+    fn bulk_effective_matches_the_single_user_rule() {
+        use std::collections::HashMap;
+        let (view, read, send) = (perm::VIEW_CHANNEL, 1i64 << 11, 1i64 << 5);
+        let overrides: HashMap<String, (i64, i64)> = [
+            ("every".to_string(), (0, view | read)),
+            ("mod".to_string(), (view | read, 0)),
+            ("other".to_string(), (send, 0)),
+        ]
+        .into();
+        let role = |id: &str, bits: i64| (id.to_string(), bits);
+        assert_eq!(bulk_effective(&[], &overrides), 0);
+        let everyone = [role("every", view | read | send)];
+        assert_eq!(bulk_effective(&everyone, &overrides), send);
+        let moderator = [role("every", view | read | send), role("mod", 0)];
+        assert_eq!(bulk_effective(&moderator, &overrides), view | read | send);
+        let admin = [role("every", view), role("adm", perm::ADMIN)];
+        assert_eq!(bulk_effective(&admin, &overrides), perm::ALL);
+        let plain = [role("none", read)];
+        assert_eq!(bulk_effective(&plain, &overrides), read);
+        for roles in [&everyone[..], &moderator[..], &plain[..]] {
+            let base = roles.iter().fold(0, |a, (_, p)| a | p);
+            let (allow, deny) = roles
+                .iter()
+                .filter_map(|(r, _)| overrides.get(r))
+                .fold((0, 0), |(a, d), (x, y)| (a | x, d | y));
+            assert_eq!(
+                bulk_effective(roles, &overrides),
+                perm::effective_channel(base, allow, deny)
+            );
+        }
     }
 }

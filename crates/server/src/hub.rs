@@ -840,16 +840,16 @@ pub mod publish {
             .ok()
             .flatten()?;
         let online = online_user_ids_for_server(&ch.server_id);
-        let mut allowed = Vec::with_capacity(online.len());
-        for user in online {
-            let p = crate::servers::overrides::resolve_channel(&mut conn, &user, channel)
-                .await
-                .ok()?;
-            if can_read(p) {
-                allowed.push(user);
-            }
-        }
-        Some(allowed)
+        // ResolveChannelPermissionsBulk: three queries for every viewer.
+        let perms = crate::servers::overrides::resolve_channel_bulk(&mut conn, channel, &online)
+            .await
+            .ok()?;
+        Some(
+            online
+                .into_iter()
+                .filter(|u| perms.get(u).is_some_and(|p| can_read(*p)))
+                .collect(),
+        )
     }
 
     /// Runs `job` after every queued per-server broadcast of `server`, so
@@ -945,19 +945,20 @@ impl Hub {
                 Ok(None) => false,
                 Err(_) => return,
             };
+            let perms = match crate::servers::overrides::resolve_channel_bulk(&mut conn, &channel, &online)
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!(
+                        "ERROR service.channel channel event permission lookup failed channel_id={channel} error={e}"
+                    );
+                    return;
+                }
+            };
             let mut visible = Vec::new();
             for user in online {
-                let p = match crate::servers::overrides::resolve_channel(&mut conn, &user, &channel)
-                    .await
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!(
-                            "ERROR service.channel channel event permission lookup failed channel_id={channel} error={e}"
-                        );
-                        return;
-                    }
-                };
+                let p = perms.get(&user).copied().unwrap_or(0);
                 use crate::servers::perm;
                 if perm::has(p, perm::VIEW_CHANNEL)
                     && (!thread || perm::has(p, perm::bit("PermReadMessages").unwrap_or(0)))

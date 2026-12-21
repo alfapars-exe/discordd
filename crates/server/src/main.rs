@@ -169,26 +169,56 @@ async fn main() {
         Err(e) => fatal(&e.to_string()),
     }
 
+    // The boot logger's ownership records, with Go's message and attribute
+    // names (main.go: bootLogger.Warn / logx.Fatal("boot", ...)).
+    let max_wait = owner_wait(env("HICHAT_BACKEND_OWNER_WAIT").as_deref());
     let owner = owner::wait_for(
         &options,
         &pool,
-        owner_wait(env("HICHAT_BACKEND_OWNER_WAIT").as_deref()),
-        |holder| match holder {
-            Some(h) => eprintln!(
-                "WARN backend ownership busy; waiting (holder pid {}, app {:?}, state {:?})",
-                h.pid, h.application_name, h.state
-            ),
-            None => eprintln!(
-                "WARN backend ownership busy; waiting for previous instance to release it"
-            ),
+        max_wait,
+        |holder| {
+            let mut attrs = vec![("max_wait", duration::format_go(max_wait))];
+            if let Some(h) = holder {
+                attrs.extend([
+                    ("holder_pid", h.pid.to_string()),
+                    ("holder_app", h.application_name.clone()),
+                    ("holder_client", h.client_addr.clone()),
+                    ("holder_state", h.state.clone()),
+                    ("holder_since", h.since.clone()),
+                    ("holder_last_change", h.last_change.clone()),
+                ]);
+            }
+            owner::log_line(
+                "WARN",
+                "backend ownership busy; waiting for previous instance to release it",
+                &attrs,
+            );
+        },
+        |h| {
+            owner::log_line(
+                "WARN",
+                "terminated orphaned backend owner session",
+                &[
+                    ("holder_pid", h.pid.to_string()),
+                    ("holder_client", h.client_addr.clone()),
+                    ("holder_last_change", h.last_change.clone()),
+                ],
+            )
         },
     )
     .await
-    .unwrap_or_else(|e| fatal(&format!("another backend owns this database: {e}")));
-    eprintln!("INFO backend ownership acquired");
+    .unwrap_or_else(|e| {
+        owner::log_line(
+            "ERROR",
+            "another backend owns this database",
+            &[("err", e.to_string())],
+        );
+        std::process::exit(1);
+    });
     tokio::spawn(async move {
         owner::watch(owner).await;
-        fatal("backend ownership lost; stopping service");
+        owner::log_line("ERROR", "backend ownership lost; stopping service", &[]);
+        std::process::exit(1);
     });
 
     // main.go: os.MkdirAll(cfg.Upload.Dir, 0o750), fatal on failure.
