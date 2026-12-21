@@ -2,11 +2,9 @@
 //! (Message.Events), its health (Message.DeliveryHealth) and the worker
 //! that publishes it.
 //!
-//! The hub has no connected clients yet (hub.rs), so publishing reaches
-//! nobody; the worker still claims, builds and acknowledges every event as
-//! Go does, so the outbox drains, retries and ages out the same way. Go also
-//! wakes the worker from a PostgreSQL LISTEN (the queue waker, not ported):
-//! until then the bounded idle poll alone picks committed work up.
+//! Each event goes to the online members who may read the channel
+//! (crate::hub). The queue waker (crate::hub::waker) wakes the worker on
+//! NOTIFY; the bounded idle poll stays as the fallback.
 
 use super::service::{can_read, channel_in_server, hydrate_one_payload};
 use super::{Messages, MessagesResult, internal};
@@ -405,7 +403,8 @@ async fn deliver_next(pool: &PgPool) -> bool {
 }
 
 /// publishDelivery: a vanished channel or payload is published as done; the
-/// viewers are the online members who may read the channel (none yet).
+/// viewers are the online members who may read the channel, narrowed to the
+/// recipient for a per-user event.
 async fn publish(pool: &PgPool, e: &Event) -> Result<(), String> {
     let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
     let channel = crate::servers::repo::channel_by_id(&mut conn, &e.channel)
@@ -414,14 +413,35 @@ async fn publish(pool: &PgPool, e: &Event) -> Result<(), String> {
     if channel.is_none() {
         return Ok(());
     }
-    let Some(_data) = event_payload(&mut conn, e).await? else {
+    let Some(data) = event_payload(&mut conn, e).await? else {
         return Ok(());
     };
-    // allowedViewers: the channel again, then the online members (none).
-    match crate::servers::repo::channel_by_id(&mut conn, &e.channel).await {
-        Ok(Some(_)) => Ok(()),
-        _ => Err("cannot resolve viewers".into()),
-    }
+    drop(conn);
+    // allowedViewers, bounded like services.BroadcastContext.
+    let viewers = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::hub::publish::channel_readers(pool, &e.channel),
+    )
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| "cannot resolve viewers".to_string())?;
+    let viewers = match &e.recipient {
+        Some(r) if viewers.contains(r) => vec![r.clone()],
+        Some(_) => return Ok(()),
+        None => viewers,
+    };
+    crate::hub::publish::to_users(
+        &viewers,
+        crate::hub::Frame {
+            event_id: &e.id,
+            channel_sequence: e.sequence,
+            op: &e.op,
+            data: &data,
+            ..Default::default()
+        },
+    );
+    Ok(())
 }
 
 #[cfg(test)]

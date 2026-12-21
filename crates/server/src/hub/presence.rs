@@ -1,0 +1,227 @@
+//! init_callbacks.go's presence callbacks and presence_debounce.go.
+//!
+//! Not ported: the online-friend inbox notification (onlineFriendNotifier,
+//! the notifications domain) that Go sends after a visible online
+//! transition, and the voice/P2P cleanup of the full-disconnect callback
+//! (voice and P2P calls are not ported).
+
+use super::{Frame, HUB, pool, presence_json, publish};
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// presenceOfflineGrace.
+const OFFLINE_GRACE: Duration = Duration::from_secs(8);
+
+/// services.BroadcastContext: every callback's database work is bounded.
+const BROADCAST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// presenceOfflineDebouncer: one pending offline transition per user, and a
+/// generation that every schedule and cancel bumps.
+#[derive(Default)]
+pub(super) struct Debouncer {
+    inner: Mutex<DebounceState>,
+}
+
+#[derive(Default)]
+struct DebounceState {
+    timers: HashMap<String, tokio::task::AbortHandle>,
+    gens: HashMap<String, u64>,
+}
+
+impl Debouncer {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DebounceState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// schedule: replaces a pending timer for the user.
+    fn schedule(&'static self, user: &str) {
+        let mut st = self.lock();
+        if let Some(t) = st.timers.remove(user) {
+            t.abort();
+        }
+        let gen_ = {
+            let g = st.gens.entry(user.to_string()).or_default();
+            *g += 1;
+            *g
+        };
+        let owned = user.to_string();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(OFFLINE_GRACE).await;
+            {
+                let mut st = self.lock();
+                if st.gens.get(&owned).copied() != Some(gen_) {
+                    return;
+                }
+                st.timers.remove(&owned);
+            }
+            offline_transition(&owned, gen_).await;
+        });
+        st.timers.insert(user.to_string(), task.abort_handle());
+    }
+
+    fn current(&self, user: &str, gen_: u64) -> bool {
+        self.lock().gens.get(user).copied() == Some(gen_)
+    }
+
+    /// cancel: whether a timer was pending.
+    fn cancel(&self, user: &str) -> bool {
+        let mut st = self.lock();
+        *st.gens.entry(user.to_string()).or_default() += 1;
+        match st.timers.remove(user) {
+            Some(t) => {
+                t.abort();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn broadcast_presence(user: &str, status: &str, is_auto: bool) {
+    publish::to_all(Frame {
+        op: "presence_update",
+        data: &presence_json(user, status, is_auto),
+        ..Frame::default()
+    });
+}
+
+async fn user_statuses(pool: &PgPool, user: &str) -> Result<Option<String>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    Ok(crate::auth::repo::user_by_id(&mut conn, user)
+        .await?
+        .map(|u| u.pref_status))
+}
+
+/// userRepo.UpdateStatus: Ok(false) is pkg.ErrNotFound (no row changed).
+async fn update_status(pool: &PgPool, user: &str, status: &str) -> Result<bool, sqlx::Error> {
+    let sql = if status == "offline" {
+        "UPDATE users SET status = $1, last_seen_at = CURRENT_TIMESTAMP WHERE id = $2"
+    } else {
+        "UPDATE users SET status = $1 WHERE id = $2 AND NOT EXISTS(SELECT 1 FROM account_lifecycle WHERE user_id=users.id AND disabled_at IS NOT NULL)"
+    };
+    let done = sqlx::query(sql)
+        .bind(status)
+        .bind(user)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// userRepo.UpdateManualPresence.
+async fn update_manual_presence(
+    pool: &PgPool,
+    user: &str,
+    status: &str,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE users SET status = $1, pref_status = $2, \
+         last_seen_at = CASE WHEN $3 = 'offline' THEN CURRENT_TIMESTAMP ELSE last_seen_at END \
+         WHERE id = $4 AND deleted_at IS NULL \
+         AND ($5 = 'offline' OR NOT EXISTS (SELECT 1 FROM account_lifecycle WHERE user_id = users.id AND disabled_at IS NOT NULL))",
+    )
+    .bind(status)
+    .bind(status)
+    .bind(status)
+    .bind(user)
+    .bind(status)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// userFirstConnectCallback.
+pub(super) async fn first_connect(user: String, _status: String) {
+    HUB.debouncer.cancel(&user);
+    let Some(pool) = pool() else { return };
+    let run = async {
+        let pref = match user_statuses(&pool, &user).await {
+            Ok(Some(p)) => p,
+            Ok(None) | Err(_) => {
+                eprintln!(
+                    "ERROR server failed to get user for first-connect presence area=presence user_id={user}"
+                );
+                return;
+            }
+        };
+        let target = if pref.is_empty() {
+            "online".to_string()
+        } else {
+            pref
+        };
+        if target == "offline" {
+            broadcast_presence(&user, "offline", false);
+            return;
+        }
+        match update_status(&pool, &user, &target).await {
+            Ok(true) => {}
+            _ => {
+                eprintln!(
+                    "ERROR server failed to update status on first connect area=presence user_id={user}"
+                );
+                return;
+            }
+        }
+        broadcast_presence(&user, &target, false);
+    };
+    let _ = tokio::time::timeout(BROADCAST_TIMEOUT, run).await;
+}
+
+/// userFullyDisconnectedCallback: the debounced offline transition.
+pub(super) async fn fully_disconnected(user: String) {
+    HUB.debouncer.schedule(&user);
+}
+
+/// offlinePresenceTransition.
+async fn offline_transition(user: &str, gen_: u64) {
+    if publish::online_user_ids().iter().any(|u| u == user) {
+        return;
+    }
+    if !HUB.debouncer.current(user, gen_) {
+        return;
+    }
+    let Some(pool) = pool() else { return };
+    let _ = tokio::time::timeout(BROADCAST_TIMEOUT, update_status(&pool, user, "offline")).await;
+    if !HUB.debouncer.current(user, gen_) {
+        let _ = tokio::time::timeout(BROADCAST_TIMEOUT, update_status(&pool, user, "online")).await;
+        return;
+    }
+    broadcast_presence(user, "offline", false);
+}
+
+/// presenceUpdateCallback (manual updates and the automatic aggregate of a
+/// tab connecting, disconnecting or going idle).
+pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
+    let was_invisible = publish::is_invisible(&user);
+    if is_auto && was_invisible && status != "offline" {
+        return;
+    }
+    let Some(pool) = pool() else { return };
+    let persisted = tokio::time::timeout(BROADCAST_TIMEOUT, async {
+        if is_auto {
+            match user_statuses(&pool, &user).await {
+                Ok(Some(p)) if p.is_empty() || p == "online" => {}
+                Ok(Some(_)) => return false,
+                _ => {
+                    eprintln!(
+                        "ERROR server failed to load preferred status for auto presence area=presence user_id={user}"
+                    );
+                    return false;
+                }
+            }
+            matches!(update_status(&pool, &user, &status).await, Ok(true))
+        } else {
+            matches!(update_manual_presence(&pool, &user, &status).await, Ok(true))
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if !persisted {
+        return;
+    }
+    if !is_auto && !super::commit_presence_visibility(&user, &status) {
+        return;
+    }
+    broadcast_presence(&user, &status, is_auto);
+}

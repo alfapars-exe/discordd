@@ -363,6 +363,11 @@ pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Bo
         Ok(r) => r,
         Err(_) => goresp::error_message(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
     };
+    // A WebSocket upgrade is hijacked in Go: gorilla writes the 101 itself,
+    // without the headers the middleware set.
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return response;
+    }
     let headers = response.headers_mut();
     set_security_headers(headers, &csp);
     if !rid.is_empty()
@@ -460,6 +465,9 @@ async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Respon
         );
     }
     let mut res = route(app, request, request_id).await;
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return res;
+    }
     let h = res.headers_mut();
     let handler_vary: Vec<HeaderValue> = h.get_all(header::VARY).iter().cloned().collect();
     h.remove(header::VARY);

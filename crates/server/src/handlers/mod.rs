@@ -15,6 +15,8 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Auth.Refresh", crate::auth::handlers::refresh);
     map.insert("Auth.Logout", crate::auth::handlers::logout);
     map.insert("Auth.WSTicket", crate::auth::handlers::ws_ticket);
+    map.insert("WS.HandleConnection", crate::hub::handle_connection);
+    map.insert("WS.HandleBotConnection", crate::hub::handle_bot_connection);
     map.insert(
         "Server.ListMyServers",
         crate::servers::handlers::list_my_servers,
