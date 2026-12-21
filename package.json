@@ -33,6 +33,13 @@
     "rcedit": "^5.0.2",
     "typescript": "~7.0.2"
   },
+  "overrides": {
+    "electron-builder": {
+      "plist": "^5.2.2",
+      "tar": "^8.1.12",
+      "node-gyp": "^13.2.0"
+    }
+  },
   "build": {
     "appId": "net.hichat.app",
     "productName": "HiChat!",
