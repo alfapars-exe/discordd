@@ -224,6 +224,12 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "AuditLog.ListServerAudit",
         crate::admin::audit_list::list_server_audit,
     );
+    map.insert("Report.CreateReport", crate::admin::reports::create);
+    map.insert("Admin.ListReports", crate::admin::reports::list);
+    map.insert(
+        "Admin.UpdateReportStatus",
+        crate::admin::reports::update_status,
+    );
     map.insert("ClientLog.Log", crate::admin::clientlog::log);
     map.insert("Admin.ListAppLogs", crate::admin::logs::list);
     map.insert("Admin.AppLogHealth", crate::admin::logs::health);

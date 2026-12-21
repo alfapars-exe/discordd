@@ -9,6 +9,7 @@ pub mod audit_list;
 pub mod bots;
 pub mod clientlog;
 pub mod logs;
+pub mod reports;
 pub mod stats;
 
 use crate::goresp::{self, GoError, Sentinel};
