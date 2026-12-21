@@ -9,6 +9,7 @@ use crate::epoch_micros;
 use crate::gojson::{self, Field, Kind};
 use crate::goresp::{self, GoError, Obj, Sentinel, error_message};
 use crate::gotime;
+use crate::hub::{Frame, publish};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::http::StatusCode;
 use sqlx::postgres::PgRow;
@@ -348,15 +349,25 @@ pub fn assign(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .execute(pool)
             .await
             .map_err(|e| internal("assign badge", e))?;
-            // HUB: badge_assign to every connected client.
-            Ok(Obj::new()
+            let ub = Obj::new()
                 .str("id", &id)
                 .str("user_id", &user_id)
                 .str("badge_id", &badge_id)
                 .str("assigned_by", &admin)
                 .str("assigned_at", &gotime::rfc3339_nanos(now))
                 .raw("badge", &badge.to_json())
-                .finish())
+                .finish();
+            // map[string]any{"user_id", "user_badge"}: sorted keys.
+            let event = Obj::new()
+                .raw("user_badge", &ub)
+                .str("user_id", &user_id)
+                .finish();
+            publish::to_all(Frame {
+                op: "badge_assign",
+                data: &event,
+                ..Frame::default()
+            });
+            Ok(ub)
         }
         .await;
         match result {
@@ -381,7 +392,15 @@ pub fn unassign(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             .await;
         match r {
             Ok(r) if r.rows_affected() > 0 => {
-                // HUB: badge_unassign to every connected client.
+                let event = Obj::new()
+                    .str("badge_id", &badge_id)
+                    .str("user_id", &user_id)
+                    .finish();
+                publish::to_all(Frame {
+                    op: "badge_unassign",
+                    data: &event,
+                    ..Frame::default()
+                });
                 goresp::success(StatusCode::OK, "{\"message\":\"badge unassigned\"}")
             }
             // sql.ErrNoRows carries no sentinel: 500.

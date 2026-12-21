@@ -2,18 +2,20 @@
 //! block_service.go, friend_request_policy.go and the parts of the DM,
 //! notification and e-mail services a friendship touches.
 //!
-//! Every database write Go makes is made here in the same order. What Go
-//! sends over the WebSocket hub, and the in-memory game-activity reconcile,
-//! goes through `crate::hub::Hub`, which drops it until `/ws` is ported.
+//! Every database write Go makes is made here in the same order, and every
+//! WebSocket event goes out through `crate::hub` at the same point. The
+//! in-memory game-activity reconcile is a no-op (game activity is not
+//! ported).
 
 pub mod handlers;
 pub mod policy;
 pub mod repo;
 
 use crate::auth::repo::{user_by_id, user_by_username};
-use crate::goresp::{GoError, Sentinel};
+use crate::goresp::{GoError, Obj, Sentinel};
 use crate::gotime::{now_nanos, rfc3339_nano, rfc3339_nanos};
 use crate::hub::Hub;
+use crate::notifications::push as notify;
 use crate::ratelimit::MessageRateLimiter;
 use repo::{BlockOutcome, FriendView, Friendship};
 use sqlx::{PgConnection, PgPool};
@@ -217,9 +219,11 @@ impl Social {
         )
         .await
         {
-            Ok(()) => self
-                .hub
-                .to_user(&target.id, "notification_create", String::new),
+            Ok(id) => match notify::created_json(&mut conn, &id, true).await {
+                Ok(Some(n)) => notify::create(&target.id, &n),
+                Ok(None) => {}
+                Err(e) => eprintln!("ERROR failed to read friend_request notification: {e}"),
+            },
             Err(e) => eprintln!("ERROR failed to write friend_request notification: {e}"),
         }
         Ok(result.to_json())
@@ -352,8 +356,7 @@ impl Social {
     /// MarkFriendRequestRead + settleRequestNotifications.
     async fn settle_friend_request(&self, conn: &mut PgConnection, user: &str, actor: &str) {
         match repo::mark_request_read(conn, user, "friend_request", "actor_id", actor).await {
-            Ok(ids) if !ids.is_empty() => self.hub.to_user(user, "notification_read", String::new),
-            Ok(_) => {}
+            Ok(ids) => notify::settle(conn, user, &ids).await,
             Err(e) => eprintln!("ERROR failed to mark request notifications as read: {e}"),
         }
     }
@@ -373,17 +376,17 @@ impl Social {
         ) {
             return;
         }
-        self.hub.to_user(&c1, "dm_request_accept", String::new);
+        let accepted = Obj::new().str("dm_channel_id", &channel).finish();
+        self.hub
+            .to_user(&c1, "dm_request_accept", || accepted.clone());
         if c1 != c2 {
-            self.hub.to_user(&c2, "dm_request_accept", String::new);
+            self.hub
+                .to_user(&c2, "dm_request_accept", || accepted.clone());
         }
         for uid in [u1, u2] {
             match repo::mark_request_read(conn, uid, "dm_request", "dm_channel_id", &channel).await
             {
-                Ok(ids) if !ids.is_empty() => {
-                    self.hub.to_user(uid, "notification_read", String::new)
-                }
-                Ok(_) => {}
+                Ok(ids) => notify::settle(conn, uid, &ids).await,
                 Err(e) => eprintln!("ERROR failed to mark request notifications as read: {e}"),
             }
         }
@@ -409,8 +412,12 @@ impl Social {
         } else {
             &f.user_id
         };
-        self.hub
-            .to_user(other, "friend_request_decline", String::new);
+        self.hub.to_user(other, "friend_request_decline", || {
+            Obj::new()
+                .str("id", request_id)
+                .str("user_id", user_id)
+                .finish()
+        });
         self.settle_friend_request(&mut conn, &f.friend_id, &f.user_id)
             .await;
         Ok(())
@@ -434,7 +441,8 @@ impl Social {
             return Err(between());
         }
         self.hub.relationship_changed(user_id, target);
-        self.hub.to_user(target, "friend_remove", String::new);
+        self.hub
+            .to_user(target, "friend_remove", || user_id_json(user_id));
         Ok(())
     }
 
@@ -455,10 +463,16 @@ impl Social {
             }
             BlockOutcome::Blocked(removed) => {
                 if removed {
-                    self.hub.to_user(target, "friend_remove", String::new);
+                    self.hub
+                        .to_user(target, "friend_remove", || user_id_json(blocker));
                 }
-                self.hub.to_user(blocker, "user_block", String::new);
-                self.hub.to_user(target, "user_block", String::new);
+                // The same payload to both sides: user_id is the blocker.
+                let event = Obj::new()
+                    .str("blocked_user_id", target)
+                    .str("user_id", blocker)
+                    .finish();
+                self.hub.to_user(blocker, "user_block", || event.clone());
+                self.hub.to_user(target, "user_block", || event.clone());
                 self.hub.relationship_changed(blocker, target);
                 Ok(())
             }
@@ -485,10 +499,20 @@ impl Social {
         if !repo::delete(&mut conn, &f.id).await? {
             return Err(err(Sentinel::NotFound, format!("friendship {}", f.id)));
         }
-        self.hub.to_user(blocker, "user_unblock", String::new);
+        self.hub.to_user(blocker, "user_unblock", || {
+            Obj::new()
+                .str("unblocked_user_id", target)
+                .str("user_id", blocker)
+                .finish()
+        });
         self.hub.relationship_changed(blocker, target);
         Ok(())
     }
+}
+
+/// map[string]string{"user_id": id}.
+fn user_id_json(id: &str) -> String {
+    Obj::new().str("user_id", id).finish()
 }
 
 /// A FriendshipWithUser naming `user`.

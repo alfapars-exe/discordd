@@ -9,6 +9,7 @@ use super::{
     recovery_hash,
 };
 use crate::goresp::{Obj, Sentinel, json_string};
+use crate::hub::{Frame, publish};
 use repo::AuthSession;
 
 /// The reset-token lifetime in auth_password.go is not needed here: the
@@ -167,6 +168,7 @@ impl super::Auth {
         if !repo::revoke_auth_session_as(&mut conn, user_id, target, now_unix(), current).await? {
             return Err(bare(Sentinel::NotFound));
         }
+        publish::disconnect_session(user_id, target);
         Ok(())
     }
 
@@ -181,7 +183,12 @@ impl super::Auth {
         self.verify_session_action(user_id, current, password, code)
             .await?;
         match repo::revoke_others(&self.pool, user_id, current, now_unix()).await? {
-            Some(ids) => Ok(ids.len()),
+            Some(ids) => {
+                for id in &ids {
+                    publish::disconnect_session(user_id, id);
+                }
+                Ok(ids.len())
+            }
             None => Err(bare(Sentinel::Unauthorized)),
         }
     }
@@ -219,6 +226,7 @@ impl super::Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
+        publish::disconnect_user(user_id);
         Ok(())
     }
 
@@ -310,6 +318,7 @@ impl super::Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
+        publish::disconnect_user(&reset.user_id);
         Ok(())
     }
 
@@ -360,6 +369,7 @@ impl super::Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
+        publish::disconnect_user(user_id);
         Ok(())
     }
 
@@ -394,7 +404,17 @@ impl super::Auth {
         )
         .await;
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // Durable revocation committed: close the sockets, then every
+                // client refreshes its group DMs.
+                publish::disconnect_user(user_id);
+                publish::to_all(Frame {
+                    op: "group_dm_refresh",
+                    data: r#"{"reason":"membership_changed"}"#,
+                    ..Frame::default()
+                });
+                Ok(())
+            }
             Err(AnonymizeError::Unauthorized) => Err(bare(Sentinel::Unauthorized)),
             Err(AnonymizeError::Admin) => Err(AuthError::DeletionAdmin),
             Err(AnonymizeError::OwnsServers) => Err(AuthError::DeletionOwnsServers),

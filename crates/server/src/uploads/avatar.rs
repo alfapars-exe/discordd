@@ -406,7 +406,8 @@ async fn update_icon(
         ));
     }
     let json = row.to_json();
-    // HUB: server_update (the server JSON) to server
+    let data = json.clone();
+    crate::hub::Hub.to_server(server_id, "server_update", || data);
     Ok(json)
 }
 

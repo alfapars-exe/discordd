@@ -101,13 +101,30 @@ async fn interested_page(pool: &PgPool, event: &str, after: &str) -> Result<Vec<
     .map_err(db)
 }
 
-/// Deliver: everything for one recipient in one transaction.
+/// Deliver: everything for one recipient in one transaction, then the
+/// worker's broadcastNotificationCreate of the committed inbox row.
 async fn deliver(
     pool: &PgPool,
     event_id: &str,
     version: i64,
     user_id: &str,
     now: i128,
+) -> Result<(), String> {
+    let mut created = None;
+    deliver_tx(pool, event_id, version, user_id, now, &mut created).await?;
+    if let Some(n) = created {
+        super::push::create(user_id, &n);
+    }
+    Ok(())
+}
+
+async fn deliver_tx(
+    pool: &PgPool,
+    event_id: &str,
+    version: i64,
+    user_id: &str,
+    now: i128,
+    out: &mut Option<String>,
 ) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(db)?;
     let locked = sqlx::query(
@@ -249,13 +266,13 @@ async fn deliver(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-        let _created: Option<String> =
-            sqlx::query_scalar("SELECT CAST(created_at AS TEXT) FROM notifications WHERE id=$1")
-                .bind(&id)
-                .fetch_one(&mut *tx)
+        // The delivered models.Notification: server_id set, no actor.
+        *out = Some(
+            super::push::created_json(&mut tx, &id, false)
                 .await
-                .map_err(db)?;
-        // HUB: notification_create (the new system notification) to user_id
+                .map_err(db)?
+                .ok_or_else(|| "sql: no rows in result set".to_string())?,
+        );
     }
     let eligible: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM users u \

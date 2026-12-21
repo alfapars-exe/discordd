@@ -8,6 +8,7 @@ use super::image::{self, ImageError, Profile};
 use crate::auth::handlers::{read_body, with_retry_after};
 use crate::gojson::{self, Value};
 use crate::goresp::{self, GoError, Obj, Sentinel, error_code, error_message};
+use crate::hub::Hub;
 use crate::ratelimit::format_retry_message;
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
@@ -44,6 +45,21 @@ impl Kind {
         match self {
             Kind::Emoji => "emoji",
             Kind::Sticker => "sticker",
+        }
+    }
+    /// The ws ops of the create, update and delete broadcasts.
+    fn ops(self) -> [&'static str; 3] {
+        match self {
+            Kind::Emoji => [
+                "server_emoji_create",
+                "server_emoji_update",
+                "server_emoji_delete",
+            ],
+            Kind::Sticker => [
+                "server_sticker_create",
+                "server_sticker_update",
+                "server_sticker_delete",
+            ],
         }
     }
     fn subdir(self) -> &'static str {
@@ -807,7 +823,8 @@ async fn create(
         super::remove_files_by_url(upload_dir, &written);
         return Err(err);
     }
-    // HUB: server_emoji_create / server_sticker_create (the new row) to server.
+    let json = e.json(kind);
+    Hub.to_server(server, kind.ops()[0], || json);
     Ok(e)
 }
 
@@ -883,7 +900,8 @@ async fn update(
         Err(err) if unique(&err) => return Err(ExprError::NameTaken),
         Err(err) => return Err(internal(format!("failed to update {}: {err}", kind.word()))),
     }
-    // HUB: server_emoji_update / server_sticker_update (the updated row) to server.
+    let json = e.json(kind);
+    Hub.to_server(server, kind.ops()[1], || json);
     Ok(e)
 }
 
@@ -915,7 +933,9 @@ async fn delete(
     let mut urls = vec![e.url];
     urls.extend(e.animated_url);
     super::remove_files_by_url(&app.uploads.upload_dir, &urls);
-    // HUB: server_emoji_delete / server_sticker_delete {"id","server_id"} to server.
+    Hub.to_server(server, kind.ops()[2], || {
+        Obj::new().str("id", id).str("server_id", server).finish()
+    });
     Ok(())
 }
 

@@ -3,7 +3,9 @@
 //! gate of middleware/auth.go.
 //!
 //! Not ported here (each answers 501 or is listed in PARITY.md): bot tokens, the app_logs audit rows, the 30-second
-//! user cache, and the WebSocket/voice disconnects after a revocation.
+//! user cache, and the voice disconnects after a revocation. The WebSocket
+//! disconnects (hub DisconnectUser / DisconnectSession) follow each durable
+//! revocation, as in Go.
 
 pub mod account;
 pub mod anonymize;
@@ -502,8 +504,9 @@ impl Auth {
                 eprintln!(
                     "ERROR Refresh token reuse detected; all sessions invalidated (user_id {user_id})"
                 );
-                if let Err(e) = repo::revoke_all(&self.pool, &user_id, now_unix()).await {
-                    eprintln!("WARN failed to revoke logical sessions: {e}");
+                match repo::revoke_all(&self.pool, &user_id, now_unix()).await {
+                    Ok(()) => crate::hub::publish::disconnect_user(&user_id),
+                    Err(e) => eprintln!("WARN failed to revoke logical sessions: {e}"),
                 }
                 return Err(go(
                     Sentinel::Unauthorized,
@@ -615,6 +618,7 @@ impl Auth {
     pub async fn end_session(&self, user_id: &str, session_id: &str) -> AuthResult<()> {
         let mut conn = self.pool.acquire().await?;
         repo::revoke_auth_session(&mut conn, user_id, session_id, now_unix()).await?;
+        crate::hub::publish::disconnect_session(user_id, session_id);
         Ok(())
     }
 
@@ -635,6 +639,7 @@ impl Auth {
                 now_unix(),
             )
             .await?;
+            crate::hub::publish::disconnect_session(&session.user_id, &session.auth_session_id);
             repo::delete_session(&mut conn, &session.id).await?;
             return Ok(());
         }
@@ -659,6 +664,7 @@ impl Auth {
         self.verify_session_action(user_id, current, password, code)
             .await?;
         repo::revoke_all(&self.pool, user_id, now_unix()).await?;
+        crate::hub::publish::disconnect_user(user_id);
         Ok(())
     }
 
