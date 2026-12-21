@@ -256,6 +256,22 @@ try {
   out.music.restoreLateFrames = await ws.step(c, 600);
   await musicStep("stateAfterRestore", "GET", M("v1", "state"));
   await musicStep("adopt", "POST", M("v1", "control-session"));
+  // Protocol 2 edits on the adopted channel: their broadcasts go to the
+  // voice audience (the v1 members in voice), not to owner or ivan.
+  const S = q(`SELECT session_id FROM music_control_heads WHERE channel_id='v1'`);
+  const rid = (n) => `9999999${n}-9999-4999-8999-999999999999`;
+  const rev = () => Number(q(`SELECT revision FROM music_control_heads WHERE channel_id='v1'`));
+  const p2 = (n, r, extra) => ({ session_id: S, request_id: rid(n), expected_revision: r ?? rev(), ...extra });
+  await musicStep("p2Reorder", "PUT", M("v1", "queue"), p2(1, 7, { queue_item_ids: [Q2, Q1] }));
+  await musicStep("p2ReorderReplay", "PUT", M("v1", "queue"), p2(1, 7, { queue_item_ids: [Q2, Q1] }));
+  await musicStep("p2Repeat", "PUT", M("v1", "repeat"), p2(2, null, { mode: "one" }));
+  await musicStep("p2Shuffle", "POST", M("v1", "shuffle"), p2(3));
+  await musicStep("p2Stale", "POST", M("v1", "shuffle"), p2(4, rev() - 1));
+  await musicStep("p2Remove", "DELETE", M("v1", `queue/${Q1}?session_id=${S}&request_id=${rid(5)}&expected_revision=${rev()}`));
+  await musicStep("p2SkipEmpty", "POST", M("v1", "skip"), p2(6, null, { expected_queue_item_id: null }));
+  await musicStep("p2NotInVoice", "POST", M("v1", "shuffle"), p2(7), "owner");
+  await musicStep("p2StopByMod", "POST", M("v1", "stop"), p2(8));
+  await musicStep("stateEnd", "GET", M("v1", "state"));
   out.music.rows = norm(q(`SELECT channel_id, revision, repeat_mode, queue_json FROM music_sessions ORDER BY channel_id`).split("\n"));
   out.music.heads = norm(q(`SELECT channel_id, revision FROM music_control_heads ORDER BY channel_id`).split("\n"));
   // The fake LiveKit's Twirp calls (the bot's /rtc dial is Go only).
@@ -281,7 +297,8 @@ try {
   await recheck("renameConn", "PATCH", "/api/servers/s1/roles/conn", { name: "Renamed" });
   await recheck("patchConn", "PATCH", "/api/servers/s1/roles/conn", { permissions: VIEW });
   out.recheck.audit = norm(q(`SELECT event_type, metadata FROM audit_logs ORDER BY event_type, metadata`).split("\n"));
-  out.tables = h.tables().replace(/runtime_telemetry=\d+,/, "");
+  // The metrics poller's history rows depend on timing.
+  out.tables = h.tables().replace(/runtime_telemetry=\d+,/, "").replace(/livekit_metrics_history=\d+,/, "");
 } catch (e) {
   out.error = String(e.stack ?? e);
 }
