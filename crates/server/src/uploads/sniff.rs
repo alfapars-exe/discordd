@@ -260,7 +260,6 @@ pub fn refine_mime(sniffed: &str, filename: &str) -> String {
 /// pkg.SanitizeFilename: the last path segment of either platform, without
 /// control, format and line/paragraph separator characters, trimmed;
 /// "unnamed" when nothing usable is left.
-#[allow(dead_code)] // the upload handlers use it
 pub fn sanitize_filename(name: &str) -> String {
     let name = match name.rfind(['/', '\\']) {
         Some(i) => &name[i + 1..],

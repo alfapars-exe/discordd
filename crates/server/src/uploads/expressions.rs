@@ -935,7 +935,7 @@ fn user_id(ctx: &Ctx) -> String {
 }
 
 /// uploadRateLimited: the upload limiter shared with message attachments.
-fn rate_limited(app: &App, user: &str) -> Option<Response<Body>> {
+pub(super) fn rate_limited(app: &App, user: &str) -> Option<Response<Body>> {
     let limiter = &app.messages.upload_limiter;
     if limiter.allow(user) {
         return None;
@@ -1200,7 +1200,7 @@ fn read_own_file(upload_dir: &str, file_url: &str, magic: &[u8]) -> Result<Vec<u
     if !data.starts_with(magic) {
         return Err(ExprError::Go(GoError::new(
             Sentinel::Internal,
-            "stored expression file is not the expected image format",
+            "stored expression file has an unexpected format",
         )));
     }
     Ok(data)

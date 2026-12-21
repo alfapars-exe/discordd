@@ -220,6 +220,15 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         crate::users::handlers::update_preferences,
     );
     map.insert("UploadDownload.Serve", crate::uploads::serve::serve);
+    {
+        use crate::uploads::avatar as a;
+        map.insert("Avatar.UploadUserAvatar", a::upload_user_avatar);
+        map.insert("Avatar.UploadUserBanner", a::upload_user_banner);
+        map.insert("Avatar.DeleteUserBanner", a::delete_user_banner);
+        map.insert("Avatar.UploadUserWallpaper", a::upload_user_wallpaper);
+        map.insert("Avatar.DeleteUserWallpaper", a::delete_user_wallpaper);
+        map.insert("Avatar.UploadServerIcon", a::upload_server_icon);
+    }
     map.insert("Gif.Trending", crate::uploads::gif::trending);
     map.insert("Gif.Search", crate::uploads::gif::search);
     {

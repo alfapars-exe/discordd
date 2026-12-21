@@ -118,6 +118,8 @@ struct Scan {
     w: u32,
     h: u32,
     loop_count: i32,
+    /// The first frame's rectangle: left, top, width, height.
+    first: Option<(u32, u32, u32, u32)>,
 }
 
 /// ScanGIF: walks the block structure without decoding pixels. Only the
@@ -156,6 +158,7 @@ fn scan_gif(b: &[u8], max_frames: usize) -> Result<Scan, ImageError> {
     };
     let mut frames = 0usize;
     let mut loop_count = -1i32;
+    let mut first = None;
     loop {
         let c = b[take(&mut p, 1)?][0];
         match c {
@@ -204,6 +207,7 @@ fn scan_gif(b: &[u8], max_frames: usize) -> Result<Scan, ImageError> {
                 if !empty && (left + fw > w || top + fh > h) {
                     return Err(bad());
                 }
+                first.get_or_insert((left, top, fw, fh));
                 if d[8] & 0x80 != 0 {
                     take(&mut p, table(d[8]))?;
                 } else if packed & 0x80 == 0 {
@@ -228,6 +232,7 @@ fn scan_gif(b: &[u8], max_frames: usize) -> Result<Scan, ImageError> {
                     w,
                     h,
                     loop_count,
+                    first,
                 });
             }
             _ => return Err(bad()),
@@ -411,6 +416,14 @@ fn check_pixels(data: &[u8], max: i64) -> Result<(), ImageError> {
 }
 
 /// image.Decode under decodeSlots, off the async workers.
+/// The first frame's rectangle of a GIF the scan takes.
+fn gif_first_rect(data: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    if !data.starts_with(b"GIF8") {
+        return None;
+    }
+    scan_gif(data, usize::MAX).ok()?.first
+}
+
 async fn decode<T: Send + 'static>(
     data: Vec<u8>,
     then: impl FnOnce(DynamicImage) -> Result<T, ImageError> + Send + 'static,
@@ -418,6 +431,14 @@ async fn decode<T: Send + 'static>(
     let _slot = DECODE_SLOTS.acquire().await.map_err(|_| ImageError::Busy)?;
     tokio::task::spawn_blocking(move || {
         let img = image::load_from_memory(&data).map_err(|_| ImageError::Invalid)?;
+        // image.Decode of a GIF is its first frame alone, with the frame's
+        // own bounds, not the logical screen.
+        let img = match gif_first_rect(&data) {
+            Some((x, y, w, h)) if (x, y, w, h) != (0, 0, img.width(), img.height()) => {
+                img.crop_imm(x, y, w, h)
+            }
+            _ => img,
+        };
         then(img)
     })
     .await

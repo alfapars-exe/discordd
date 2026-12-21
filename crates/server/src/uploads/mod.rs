@@ -5,9 +5,9 @@
 use std::path::{MAIN_SEPARATOR, PathBuf};
 
 pub mod access;
+pub mod avatar;
 pub mod expressions;
 pub mod gif;
-#[allow(dead_code)] // the avatar handlers use the rest
 pub mod image;
 pub mod multipart;
 pub mod serve;
