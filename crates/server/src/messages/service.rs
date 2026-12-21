@@ -6,7 +6,6 @@ use super::{Message, Messages, MessagesResult, internal, page_json};
 use crate::gojson::{self, Value};
 use crate::goresp::{GoError, Sentinel};
 use crate::gotime;
-use crate::servers::overrides::resolve_channel;
 use crate::servers::perm;
 use crate::servers::repo::{Channel, channel_by_id, roles_by_server};
 use regex::Regex;
@@ -60,7 +59,7 @@ pub async fn channel_in_server(
 
 /// ResolveChannelPermissions wrapped as the service wraps it.
 async fn channel_perms(conn: &mut PgConnection, user: &str, channel: &str) -> MessagesResult<i64> {
-    resolve_channel(conn, user, channel)
+    crate::permcache::channel(conn, user, channel)
         .await
         .map_err(|e| internal("failed to resolve channel permissions", e))
 }
@@ -454,7 +453,7 @@ impl Messages {
         let server_id = (!channel.server_id.is_empty()).then(|| channel.server_id.clone());
         let mut out = Vec::new();
         for (user, kind) in targets {
-            match resolve_channel(conn, &user, &channel.id).await {
+            match crate::permcache::channel(conn, &user, &channel.id).await {
                 Err(e) => {
                     eprintln!(
                         "WARN service.message notification target permission resolve failed, skipping user_id={user} channel_id={} err={e}",
@@ -1018,7 +1017,7 @@ impl Messages {
         let channel = channel_in_server(&mut conn, server, &message.channel_id).await?;
         let moderator = message.user_id != user;
         if moderator {
-            let p = resolve_channel(&mut conn, user, &message.channel_id)
+            let p = crate::permcache::channel(&mut conn, user, &message.channel_id)
                 .await
                 .map_err(|e| internal("resolve channel permissions", e))?;
             if !can_read(p) || !has(p, "PermManageMessages") {

@@ -15,7 +15,7 @@ use crate::epoch_micros;
 use crate::gojson::Value;
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime;
-use crate::servers::{overrides::resolve_channel, perm, repo::channel_by_id};
+use crate::servers::{perm, repo::channel_by_id};
 use base64::Engine;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
@@ -285,7 +285,7 @@ impl Spam {
                     .map_err(|err| internal("get channel", err))?
                     .ok_or_else(|| not_found(None))?;
                 e.server_id = ch.server_id;
-                let p = resolve_channel(&mut conn, user, &e.channel_id)
+                let p = crate::permcache::channel(&mut conn, user, &e.channel_id)
                     .await
                     .map_err(|err| internal("resolve channel permissions", err))?;
                 if !can_read(p) {

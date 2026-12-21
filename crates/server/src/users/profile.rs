@@ -672,6 +672,7 @@ impl Users {
                 "failed to update user profile: not found",
             ));
         }
+        crate::permcache::invalidate_user(user_id);
         self.hub.profile_updated(user_id, || member_json(&user));
         audience_invalidated(&viewers, user_id);
         if req.shareable() {

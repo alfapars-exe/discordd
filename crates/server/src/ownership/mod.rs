@@ -186,6 +186,7 @@ pub fn remove_application(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 // ownershipInvalidator.InvalidateUser: the voice access
                 // recheck; then afterBoundSessionRevocation.
                 crate::voice::permissions_invalidated(&bot).await;
+                crate::permcache::invalidate_user(&bot);
                 publish::disconnect_user(&bot);
                 no_store(goresp::success(
                     StatusCode::OK,

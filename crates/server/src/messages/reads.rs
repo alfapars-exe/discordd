@@ -143,8 +143,7 @@ impl Messages {
         }
         let mut items = Vec::new();
         for info in all {
-            if let Ok(p) =
-                crate::servers::overrides::resolve_channel(&mut conn, user, &info.channel_id).await
+            if let Ok(p) = crate::permcache::channel(&mut conn, user, &info.channel_id).await
                 && can_read(p)
             {
                 items.push(info.to_json());

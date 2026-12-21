@@ -15,7 +15,7 @@ use crate::gojson::Value;
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime;
 use crate::ratelimit::MessageRateLimiter;
-use crate::servers::{overrides::resolve_channel, perm, repo::channel_by_id};
+use crate::servers::{perm, repo::channel_by_id};
 use sqlx::{PgConnection, PgPool, Row};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -348,7 +348,7 @@ impl E2ee {
         if ch.server_id != server {
             return Err(GoError::new(Sentinel::NotFound, "channel not found"));
         }
-        let p = resolve_channel(conn, user, channel)
+        let p = crate::permcache::channel(conn, user, channel)
             .await
             .map_err(|e| internal(format!("failed to resolve channel permissions: {e}")))?;
         if !can_read(p) {
@@ -412,7 +412,7 @@ impl E2ee {
             if !seen.insert(member.clone()) {
                 continue;
             }
-            let p = resolve_channel(conn, &member, channel)
+            let p = crate::permcache::channel(conn, &member, channel)
                 .await
                 .map_err(|e| internal(format!("failed to resolve channel permissions: {e}")))?;
             if can_read(p) {

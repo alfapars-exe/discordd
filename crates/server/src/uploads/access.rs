@@ -177,8 +177,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
         let Some(channel) = channel else {
             return Ok(Decision::NotFound);
         };
-        let Ok(perms) = crate::servers::overrides::resolve_channel(conn, &user, &channel).await
-        else {
+        let Ok(perms) = crate::permcache::channel(conn, &user, &channel).await else {
             return Ok(Decision::NotFound);
         };
         return Ok(if crate::servers::perm::has(perms, READ_MESSAGES) {

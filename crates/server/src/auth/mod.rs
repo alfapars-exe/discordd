@@ -455,6 +455,8 @@ impl Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
+        // Login's restore path drops the cached (disabled) identity.
+        crate::permcache::invalidate_user(&user.id);
         user.password_hash.clear();
         Ok(Tokens {
             access_token,
@@ -546,7 +548,10 @@ impl Auth {
                     .forward();
                 }
                 match repo::revoke_all(&self.pool, &user_id, now_unix()).await {
-                    Ok(()) => crate::hub::publish::disconnect_user(&user_id),
+                    Ok(()) => {
+                        crate::permcache::invalidate_user(&user_id);
+                        crate::hub::publish::disconnect_user(&user_id);
+                    }
                     Err(e) => {
                         eprintln!("WARN failed to revoke logical sessions: {e}");
                         crate::logx::Rec::warn("auth", "failed to revoke logical sessions")
@@ -710,6 +715,7 @@ impl Auth {
         self.verify_session_action(user_id, current, password, code)
             .await?;
         repo::revoke_all(&self.pool, user_id, now_unix()).await?;
+        crate::permcache::invalidate_user(user_id);
         crate::hub::publish::disconnect_user(user_id);
         Ok(())
     }

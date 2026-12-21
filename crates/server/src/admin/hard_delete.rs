@@ -345,6 +345,7 @@ pub fn hard_delete_user(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 .await
                 .map_err(|e| internal("failed to delete user", format!("failed to commit transaction: {e}")))?;
             crate::uploads::remove_files_by_url(&app.admin.upload_dir, &urls).await;
+            crate::permcache::invalidate_user(&target_id);
             Ok(())
         }
         .await;

@@ -161,7 +161,7 @@ impl Messages {
                 Ok(_) => Ok(()),
             }
         };
-        read(crate::servers::overrides::resolve_channel(&mut conn, user, channel).await)?;
+        read(crate::permcache::channel(&mut conn, user, channel).await)?;
         let (latest, floor): (i64, i64) = sqlx::query_as(
             "SELECT last_event_sequence,COALESCE((SELECT MIN(channel_sequence) FROM channel_delivery_outbox WHERE channel_id=$1 AND created_at>=CURRENT_TIMESTAMP-INTERVAL '7 days'),last_event_sequence+1) FROM channels WHERE id=$2",
         )
@@ -211,7 +211,7 @@ impl Messages {
             }
         }
         // Authorization is rechecked after hydration as well.
-        read(crate::servers::overrides::resolve_channel(&mut conn, user, channel).await)?;
+        read(crate::permcache::channel(&mut conn, user, channel).await)?;
         Ok(page(&out, cursor, more, false))
     }
 

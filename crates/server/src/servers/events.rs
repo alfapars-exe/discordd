@@ -4,7 +4,7 @@
 //! notifications come from services/server_event_worker.go, which belongs to
 //! the notification work and is not ported here.
 
-use super::{Servers, ServersResult, internal, overrides, perm, repo};
+use super::{Servers, ServersResult, internal, perm, repo};
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::{epoch_micros, gotime};
 use sqlx::{PgConnection, Row};
@@ -254,7 +254,7 @@ impl Servers {
             Some(c) if c.server_id == server_id => {}
             _ => return Err(GoError::bare(Sentinel::NotFound)),
         }
-        let p = overrides::resolve_channel(conn, actor, channel_id)
+        let p = crate::permcache::channel(conn, actor, channel_id)
             .await
             .map_err(|e| {
                 eprintln!("ERROR server event channel permissions: {e}");
@@ -287,7 +287,7 @@ impl Servers {
         };
         let readable = match repo::channel_by_id(conn, &channel_id).await {
             Ok(Some(c)) if c.server_id == server_id => {
-                matches!(overrides::resolve_channel(conn, viewer, &channel_id).await, Ok(p) if can_read_channel(p))
+                matches!(crate::permcache::channel(conn, viewer, &channel_id).await, Ok(p) if can_read_channel(p))
             }
             _ => false,
         };

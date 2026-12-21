@@ -8,7 +8,7 @@ use crate::epoch_micros;
 use crate::gojson::{self, Field, Kind};
 use crate::goresp::{self, GoError, Obj, Sentinel};
 use crate::gotime;
-use crate::servers::{overrides::resolve_channel, perm, repo::channel_by_id};
+use crate::servers::{perm, repo::channel_by_id};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode, header};
@@ -133,7 +133,7 @@ impl Media {
                     .await
                     .map_err(|err| internal("get channel", err))?
                     .ok_or_else(|| not_found(None))?;
-                let p = resolve_channel(&mut conn, user, &e.channel_id)
+                let p = crate::permcache::channel(&mut conn, user, &e.channel_id)
                     .await
                     .map_err(|err| internal("resolve channel permissions", err))?;
                 if !can_read(p) {

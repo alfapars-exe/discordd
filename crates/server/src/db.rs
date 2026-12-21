@@ -93,8 +93,26 @@ pub async fn pool(
         .max_lifetime(Duration::from_secs(30 * 60))
         .idle_timeout(idle_timeout)
         .acquire_timeout(Duration::from_secs(10))
+        // pgx stdlib's Conn.ResetSession (Go's database/sql driver) pings a
+        // pooled connection only when it sat idle for more than a second.
+        // sqlx's default pings on every checkout: one extra round trip per
+        // acquire, which doubled the hot paths' database round trips.
+        .test_before_acquire(false)
+        .before_acquire(|conn, meta| {
+            Box::pin(async move {
+                if needs_ping(meta.idle_for) {
+                    sqlx::Connection::ping(conn).await?;
+                }
+                Ok(true)
+            })
+        })
         .connect_with(options)
         .await
+}
+
+/// pgx's default ShouldPing: idle for more than one second.
+fn needs_ping(idle: Duration) -> bool {
+    idle > Duration::from_secs(1)
 }
 
 /// Go refuses anything but PostgreSQL 18.
@@ -127,6 +145,13 @@ mod tests {
             let err = connect_options(dsn).unwrap_err();
             assert!(!err.0.contains("u:p"), "error must not leak credentials");
         }
+    }
+
+    #[test]
+    fn pings_only_after_a_second_idle() {
+        assert!(!needs_ping(Duration::ZERO));
+        assert!(!needs_ping(Duration::from_millis(1000)));
+        assert!(needs_ping(Duration::from_millis(1001)));
     }
 
     #[test]

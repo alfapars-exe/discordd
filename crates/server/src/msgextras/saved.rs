@@ -331,9 +331,7 @@ impl MsgExtras {
         let ok = match cache.get(&channel) {
             Some(ok) => *ok,
             None => {
-                let ok = match crate::servers::overrides::resolve_channel(conn, user, &channel)
-                    .await
-                {
+                let ok = match crate::permcache::channel(conn, user, &channel).await {
                     Ok(p) => can_read(p),
                     Err(e) => {
                         eprintln!(
@@ -450,7 +448,7 @@ impl MsgExtras {
         ) {
             return Err(not_found("channel not found"));
         }
-        let perms = crate::servers::overrides::resolve_channel(conn, user, &msg.channel_id)
+        let perms = crate::permcache::channel(conn, user, &msg.channel_id)
             .await
             .map_err(|e| internal("failed to resolve channel permissions", e))?;
         if !can_read(perms) {
