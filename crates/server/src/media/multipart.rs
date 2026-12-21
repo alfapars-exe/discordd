@@ -259,22 +259,34 @@ fn disposition(v: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (form_name, file_name)
 }
 
-/// filepath.Base on a Unix server.
+/// filepath.Base for the platform the server runs on: on Windows `\\` is
+/// a separator too and a leading drive letter ("C:") is dropped (a UNC
+/// volume prefix is not; an upload's file name never carries one in
+/// practice).
 fn base_name(p: &[u8]) -> Vec<u8> {
-    let trimmed = {
-        let mut end = p.len();
-        while end > 0 && p[end - 1] == b'/' {
-            end -= 1;
+    let sep = |c: u8| c == b'/' || (cfg!(windows) && c == b'\\');
+    let mut path = p;
+    while let [rest @ .., last] = path {
+        if !sep(*last) {
+            break;
         }
-        &p[..end]
+        path = rest;
+    }
+    if cfg!(windows) && path.len() >= 2 && path[1] == b':' && path[0].is_ascii_alphabetic() {
+        path = &path[2..];
+    }
+    let base = match path.iter().rposition(|c| sep(*c)) {
+        Some(i) => &path[i + 1..],
+        None => path,
     };
-    if trimmed.is_empty() {
-        return b"/".to_vec();
+    if base.is_empty() {
+        return if cfg!(windows) {
+            b"\\".to_vec()
+        } else {
+            b"/".to_vec()
+        };
     }
-    match trimmed.iter().rposition(|c| *c == b'/') {
-        Some(i) => trimmed[i + 1..].to_vec(),
-        None => trimmed.to_vec(),
-    }
+    base.to_vec()
 }
 
 // ---------------------------------------------------------------- reader

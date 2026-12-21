@@ -3,7 +3,7 @@
 // cosmetics (catalogue, grants, equip in both scopes, plain servers, the
 // public lookups, every refusal and the equip limiter), the game-join and
 // clip-recording checks that run before the in-memory voice/WS state, and
-// the soundboard play precondition. Uploads (soundboard and entrance
+// the soundboard play precondition, and the voice usage delivery worker. Uploads (soundboard and entrance
 // sounds) are in media-uploads.mjs. Run once per server and diff.
 // Usage: node contract/parity/media.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
@@ -202,6 +202,18 @@ try {
   out.clipStopDuration = sum(await send("POST", "/api/servers/s1/voice/clips/r1/stop", { channel_id: "v1", duration_ms: -1 }, "alice"));
   out.clipStop = sum(await send("POST", "/api/servers/s1/voice/clips/r1/stop", { channel_id: "v1", duration_ms: 1000 }, "alice"));
   out.clipNotMember = sum(await send("GET", "/api/servers/s2/voice/clips/consent", null, "alice"));
+
+  // ------------------------------------------------------------ voice usage delivery
+  // The worker ticks every second and applies pending credits to their
+  // month; an applied credit is left alone.
+  q(`INSERT INTO livekit_instances(id,url,api_key,api_secret) VALUES ('lk1','wss://lk.example','k','s')`);
+  q(`INSERT INTO livekit_monthly_usage(instance_id,year,month,used_seconds) VALUES ('lk1',2025,3,100)`);
+  q(`INSERT INTO voice_usage_credits(credit_id,instance_id,year,month,seconds,created_at,applied_at) VALUES
+     ('c1','lk1',2025,3,30,${T},NULL), ('c2','lk1',2025,3,12,${T},NULL), ('c3','lk1',2025,4,7,${T},NULL),
+     ('c0','lk1',2025,3,999,${T},${T})`);
+  await sleep(3500);
+  out.voiceUsage = q(`SELECT string_agg(year || '-' || month || '=' || used_seconds, ',' ORDER BY year, month) FROM livekit_monthly_usage`);
+  out.voiceCredits = q(`SELECT string_agg(credit_id || ':' || (applied_at IS NOT NULL), ',' ORDER BY credit_id) FROM voice_usage_credits`);
 
   out.tables = h.tables();
 } catch (e) {
