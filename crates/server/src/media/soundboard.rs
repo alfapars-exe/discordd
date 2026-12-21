@@ -218,7 +218,7 @@ impl Media {
                 "invalid upload destination",
             ));
         };
-        write_upload_file(&dest, &file.data)?;
+        write_upload_file(&dest, &file.data).await?;
         let id = uuid::Uuid::new_v4().to_string();
         let file_url = format!("/api/uploads/soundboard/{disk}");
         let now = gotime::now_nanos();
@@ -238,7 +238,7 @@ impl Media {
         .execute(&self.pool)
         .await;
         if let Err(e) = inserted {
-            let _ = std::fs::remove_file(&dest);
+            let _ = tokio::fs::remove_file(&dest).await;
             return Err(internal("create sound record", e));
         }
         match self.sound(&id).await {
@@ -313,7 +313,7 @@ impl Media {
                 .file_url
                 .strip_prefix("/api/uploads/")
                 .unwrap_or(&sound.file_url);
-            let _ = std::fs::remove_file(join_upload(&self.upload_dir, rel));
+            let _ = tokio::fs::remove_file(join_upload(&self.upload_dir, rel)).await;
         }
         sqlx::query("DELETE FROM soundboard_sounds WHERE id = $1")
             .bind(id)

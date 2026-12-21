@@ -766,7 +766,9 @@ impl Messages {
             part,
             self.max_upload,
             encrypted,
-        ) {
+        )
+        .await
+        {
             Ok(s) => s,
             Err(e) if e.sentinel == Sentinel::BadRequest => return Err(e.message()),
             Err(e) => {
@@ -820,7 +822,7 @@ impl Messages {
                 created_at,
             }),
             Err(e) => {
-                crate::uploads::storage::discard(&self.upload_dir, &stored);
+                crate::uploads::storage::discard(&self.upload_dir, &stored).await;
                 eprintln!(
                     "WARN message attachment upload failed err=failed to create attachment record: {e}"
                 );
@@ -1065,7 +1067,7 @@ impl Messages {
         self.wake_delivery();
         if !attachments.is_empty() {
             let urls: Vec<String> = attachments.into_iter().map(|a| a.file_url).collect();
-            crate::uploads::remove_files_by_url(&self.upload_dir, &urls);
+            crate::uploads::remove_files_by_url(&self.upload_dir, &urls).await;
         }
         if moderator && !server.is_empty() {
             let preview = message_preview(message.content.as_deref().unwrap_or(""));

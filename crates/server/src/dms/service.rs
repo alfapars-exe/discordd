@@ -869,7 +869,7 @@ impl Dms {
             .map_err(|f| f.bare("delete DM message"))?;
         if let Some(list) = atts.get(id).filter(|l| !l.is_empty()) {
             let urls: Vec<String> = list.iter().map(|a| a.file_url.clone()).collect();
-            crate::uploads::remove_files_by_url(&self.upload_dir, &urls);
+            crate::uploads::remove_files_by_url(&self.upload_dir, &urls).await;
         }
         if let Err(e) = repo::delete_notifications_by_message(&mut c, id).await {
             eprintln!("ERROR service.dm failed to delete notifications for DM message: {e}");
@@ -1014,7 +1014,7 @@ impl Dms {
         };
         both_users(&ch, "dm_request_decline", &request_data(channel));
         hubcast::settle_read(&self.pool, user, &ids).await;
-        crate::uploads::remove_files_by_url(&self.upload_dir, &urls);
+        crate::uploads::remove_files_by_url(&self.upload_dir, &urls).await;
         Ok(())
     }
 

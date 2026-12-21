@@ -38,20 +38,20 @@ pub fn start(pool: PgPool, upload_dir: String) {
 }
 
 async fn cleanup(pool: &PgPool, dir: &str, before: SystemTime) -> Result<(), String> {
-    let entries = match std::fs::read_dir(dir) {
+    let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     };
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
+    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let kind = entry.file_type().await.map_err(|e| e.to_string())?;
         if !staged_name(&name) || kind.is_dir() || kind.is_symlink() {
             continue;
         }
         let modified = entry
             .metadata()
+            .await
             .and_then(|m| m.modified())
             .map_err(|e| e.to_string())?;
         if modified >= before {
@@ -69,7 +69,7 @@ async fn cleanup(pool: &PgPool, dir: &str, before: SystemTime) -> Result<(), Str
         if let Ok(false) = repo::attachment_exists(&mut conn, &url).await
             && let Some(path) = crate::uploads::safe_join(dir, &name)
         {
-            let _ = std::fs::remove_file(path);
+            let _ = tokio::fs::remove_file(path).await;
         }
     }
     Ok(())

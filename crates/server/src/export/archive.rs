@@ -756,8 +756,8 @@ impl Archive {
             Ok(()) => true,
             Err(Publish::Ambiguous) => true,
             Err(Publish::Failed) => {
-                let _ = std::fs::remove_file(self.final_path(&job.id, &job.worker));
-                let _ = std::fs::remove_file(&tmp);
+                let _ = tokio::fs::remove_file(self.final_path(&job.id, &job.worker)).await;
+                let _ = tokio::fs::remove_file(&tmp).await;
                 self.fail(&job.id, &job.worker, "archive_failed").await;
                 false
             }
@@ -1079,7 +1079,7 @@ impl Archive {
             if changed != 1 {
                 return Ok(false);
             }
-            if std::fs::rename(tmp, &final_path).is_err() {
+            if tokio::fs::rename(tmp, &final_path).await.is_err() {
                 return Ok(false);
             }
             renamed = true;
@@ -1196,11 +1196,8 @@ impl Archive {
         if self.archive_dir.is_empty() {
             return Ok(());
         }
-        let entries = match std::fs::read_dir(&self.archive_dir) {
-            Ok(d) => d
-                .filter_map(Result::ok)
-                .map(|e| (e.file_name().to_string_lossy().into_owned(), e))
-                .collect::<Vec<_>>(),
+        let entries = match list_dir(&self.archive_dir).await {
+            Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.to_string()),
         };
@@ -1268,7 +1265,7 @@ impl Archive {
                 .is_some_and(|(g, exp)| g == generation && now_micros < *exp)
         };
         for (name, entry) in &entries {
-            let regular = entry.metadata().is_ok_and(|m| m.is_file());
+            let regular = entry.metadata().await.is_ok_and(|m| m.is_file());
             if let Some(rest) = name.strip_prefix(".tmp-") {
                 if rest.len() > 48 + 1 + 48 && rest.is_char_boundary(97) {
                     let (id, generation) = (&rest[..48], &rest[49..97]);
@@ -1276,7 +1273,8 @@ impl Archive {
                         continue;
                     }
                     if regular {
-                        let _ = std::fs::remove_file(Path::new(&self.archive_dir).join(name));
+                        let _ =
+                            tokio::fs::remove_file(Path::new(&self.archive_dir).join(name)).await;
                     }
                 }
                 continue;
@@ -1293,13 +1291,14 @@ impl Archive {
                 continue;
             }
             if regular {
-                let _ = std::fs::remove_file(Path::new(&self.archive_dir).join(name));
+                let _ = tokio::fs::remove_file(Path::new(&self.archive_dir).join(name)).await;
             }
         }
-        let remaining: Vec<String> = std::fs::read_dir(&self.archive_dir)
+        let remaining: Vec<String> = list_dir(&self.archive_dir)
+            .await
             .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .into_iter()
+            .map(|(name, _)| name)
             .collect();
         for (id, (generation, expires)) in &abandoned {
             if now_micros < *expires {
@@ -1363,6 +1362,21 @@ enum Publish {
 }
 
 /// The transaction of recoverExpiredArchiveLeases.
+/// The directory's entries with their names; entries that fail to read are
+/// skipped, as the std iterator's errors were.
+async fn list_dir(dir: &str) -> std::io::Result<Vec<(String, tokio::fs::DirEntry)>> {
+    let mut rd = tokio::fs::read_dir(dir).await?;
+    let mut out = Vec::new();
+    loop {
+        match rd.next_entry().await {
+            Ok(Some(e)) => out.push((e.file_name().to_string_lossy().into_owned(), e)),
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    Ok(out)
+}
+
 async fn recover_tx(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1")
         .execute(&mut *tx)

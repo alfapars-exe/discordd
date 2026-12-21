@@ -8,8 +8,8 @@ use crate::uploads::multipart::parse_limited;
 use crate::uploads::sniff::detect_content_type;
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::http::StatusCode;
-use std::io::Write;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 /// badgeIconMaxSize.
 const MAX_SIZE: i64 = 2 << 20;
@@ -71,22 +71,27 @@ pub fn upload_badge_icon(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         }
         let filename = format!("badge_{}{}", random_hex(8), mime_to_ext(sniffed));
         let dir = std::path::Path::new(&app.uploads.upload_dir).join("badges");
-        if let Err(e) = std::fs::create_dir_all(&dir) {
+        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
             return server_error(&ctx, "failed to create badges directory", e);
         }
         let dest = dir.join(&filename);
         let tmp = dir.join(format!(".upload-{}", random_hex(8)));
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(&file.data).and_then(|()| f.sync_all()));
+        let written = async {
+            let mut f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .await?;
+            f.write_all(&file.data).await?;
+            f.sync_all().await
+        }
+        .await;
         if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = tokio::fs::remove_file(&tmp).await;
             return server_error(&ctx, "failed to write icon", e);
         }
-        if let Err(e) = std::fs::rename(&tmp, &dest) {
-            let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
             return server_error(&ctx, "failed to publish icon", e);
         }
         let url = format!("/api/uploads/badges/{filename}");

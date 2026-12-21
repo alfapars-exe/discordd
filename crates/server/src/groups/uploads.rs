@@ -79,8 +79,8 @@ impl Groups {
                 "invalid upload destination",
             ));
         };
-        if let Err(e) = std::fs::write(&path, &part.data) {
-            let _ = std::fs::remove_file(&path);
+        if let Err(e) = tokio::fs::write(&path, &part.data).await {
+            let _ = tokio::fs::remove_file(&path).await;
             return Err(GoError::chain(
                 Sentinel::Internal,
                 format!("failed to save file: {e}"),
@@ -101,7 +101,7 @@ impl Groups {
             Err(_) => Err(InsertFail::Db),
         };
         if inserted.is_err() {
-            let _ = std::fs::remove_file(&path);
+            let _ = tokio::fs::remove_file(&path).await;
             return Err(GoError::bare(Sentinel::Internal));
         }
         Ok(a)

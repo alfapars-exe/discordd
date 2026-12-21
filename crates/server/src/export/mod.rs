@@ -669,7 +669,7 @@ impl Exports {
         }
         let path =
             std::path::Path::new(&self.archive_dir).join(format!("{stored}-{generation}.zip"));
-        match std::fs::symlink_metadata(&path) {
+        match tokio::fs::symlink_metadata(&path).await {
             Ok(m) if m.file_type().is_file() => Ok(Some(path)),
             _ => Ok(None),
         }

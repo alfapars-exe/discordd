@@ -344,7 +344,7 @@ pub fn hard_delete_user(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             tx.commit()
                 .await
                 .map_err(|e| internal("failed to delete user", format!("failed to commit transaction: {e}")))?;
-            crate::uploads::remove_files_by_url(&app.admin.upload_dir, &urls);
+            crate::uploads::remove_files_by_url(&app.admin.upload_dir, &urls).await;
             Ok(())
         }
         .await;
@@ -423,7 +423,7 @@ pub fn admin_delete_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     ..Default::default()
                 },
             );
-            crate::uploads::remove_files_by_url(&app.admin.upload_dir, &urls);
+            crate::uploads::remove_files_by_url(&app.admin.upload_dir, &urls).await;
             if !reason.is_empty()
                 && let Some(sender) = app.email.sender.as_ref()
                 && let Ok(Some(owner)) =

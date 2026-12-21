@@ -134,8 +134,24 @@ impl OpenError {
     }
 }
 
+/// dir_open_blocking on the blocking pool.
+async fn dir_open(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::Metadata), OpenError> {
+    let (dir, name) = (dir.to_path_buf(), name.to_string());
+    tokio::task::spawn_blocking(move || dir_open_blocking(&dir, &name))
+        .await
+        .unwrap_or(Err(OpenError::Other))
+}
+
+/// map_open_error on the blocking pool (it stats each path prefix).
+async fn map_open_error_async(e: std::io::Error, full: &Path) -> OpenError {
+    let full = full.to_path_buf();
+    tokio::task::spawn_blocking(move || map_open_error(&e, &full))
+        .await
+        .unwrap_or(OpenError::Other)
+}
+
 /// http.Dir.Open's name checks and join: the full path, or the error.
-fn dir_open(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::Metadata), OpenError> {
+fn dir_open_blocking(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::Metadata), OpenError> {
     let cleaned = crate::mux::path_clean(&format!("/{name}"));
     let mut rel = cleaned[1..].to_string();
     if rel.is_empty() {
@@ -242,7 +258,7 @@ async fn serve_file(req: Req<'_>, dir: &Path, url: &str, name: &str) -> Response
     if url.ends_with("/index.html") {
         return local_redirect(req, "./");
     }
-    let (mut full, mut meta) = match dir_open(dir, name) {
+    let (mut full, mut meta) = match dir_open(dir, name).await {
         Ok(x) => x,
         Err(e) => return e.response(),
     };
@@ -259,7 +275,7 @@ async fn serve_file(req: Req<'_>, dir: &Path, url: &str, name: &str) -> Response
     }
     if meta.is_dir() {
         let index = format!("{}/index.html", name.trim_end_matches('/'));
-        if let Ok((f, m)) = dir_open(dir, &index) {
+        if let Ok((f, m)) = dir_open(dir, &index).await {
             full = f;
             meta = m;
         }
@@ -276,16 +292,16 @@ async fn serve_file(req: Req<'_>, dir: &Path, url: &str, name: &str) -> Response
             *res.status_mut() = StatusCode::NOT_MODIFIED;
             return with_cache(res);
         }
-        return dir_list(req, &full, modtime);
+        return dir_list(req, &full, modtime).await;
     }
     // Dir.Open, then f.Stat on the open file.
     let file = match tokio::fs::File::open(&full).await {
         Ok(f) => f,
-        Err(e) => return map_open_error(&e, &full).response(),
+        Err(e) => return map_open_error_async(e, &full).await.response(),
     };
     let meta = match file.metadata().await {
         Ok(m) => m,
-        Err(e) => return map_open_error(&e, &full).response(),
+        Err(e) => return map_open_error_async(e, &full).await.response(),
     };
     // d.Name(): the base name of the opened file.
     let file_name = full
@@ -362,11 +378,21 @@ fn url_path_string(name: &str) -> String {
 }
 
 /// dirList, with the Last-Modified setLastModified wrote first.
-fn dir_list(req: Req, dir: &Path, modtime: Option<i64>) -> Response<Body> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(rd) => rd.collect::<Result<Vec<_>, _>>(),
-        Err(e) => Err(e),
-    };
+async fn dir_list(req: Req<'_>, dir: &Path, modtime: Option<i64>) -> Response<Body> {
+    let path = dir.to_path_buf();
+    // The names and directory flags, read on the blocking pool.
+    let entries = tokio::task::spawn_blocking(move || {
+        std::fs::read_dir(&path)?
+            .map(|e| {
+                e.map(|e| {
+                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    (e.file_name().to_string_lossy().into_owned(), is_dir)
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(CACHE));
     if let Some(m) = modtime
@@ -386,13 +412,7 @@ fn dir_list(req: Req, dir: &Path, modtime: Option<i64>) -> Response<Body> {
             return res;
         }
     };
-    let mut items: Vec<(String, bool)> = entries
-        .iter()
-        .map(|e| {
-            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            (e.file_name().to_string_lossy().into_owned(), is_dir)
-        })
-        .collect();
+    let mut items: Vec<(String, bool)> = entries;
     items.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let mut body = String::from(
         "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n",

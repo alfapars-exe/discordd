@@ -548,7 +548,7 @@ impl Groups {
         if ids.len() == 1 {
             let urls = repo::group_file_urls(c, group).await.unwrap_or_default();
             repo::delete_group(c, group).await?;
-            crate::uploads::remove_files_by_url(&self.upload_dir, &urls);
+            crate::uploads::remove_files_by_url(&self.upload_dir, &urls).await;
             group_deleted(user, group);
             hubcast::refresh_inbox(&self.pool, user).await;
             return Ok(());
@@ -766,7 +766,7 @@ impl Groups {
             .get(message)
             .map(|list| list.iter().map(|a| a.file_url.clone()).collect())
             .unwrap_or_default();
-        crate::uploads::remove_files_by_url(&self.upload_dir, &urls);
+        crate::uploads::remove_files_by_url(&self.upload_dir, &urls).await;
         let ids = match repo::member_ids(c, group).await {
             Ok(ids) => ids,
             Err(e) => {

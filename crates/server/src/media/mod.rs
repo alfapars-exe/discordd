@@ -176,9 +176,9 @@ fn form_value(ctx: &Ctx, form: &multipart::Form, key: &str) -> String {
 }
 
 /// writeUploadFile: create, write, close; the file is removed on failure.
-fn write_upload_file(path: &std::path::Path, data: &[u8]) -> MediaResult<()> {
-    if let Err(e) = std::fs::write(path, data) {
-        let _ = std::fs::remove_file(path);
+async fn write_upload_file(path: &std::path::Path, data: &[u8]) -> MediaResult<()> {
+    if let Err(e) = tokio::fs::write(path, data).await {
+        let _ = tokio::fs::remove_file(path).await;
         return Err(internal("save file", e));
     }
     Ok(())

@@ -512,7 +512,7 @@ pub fn delete(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             if r.rows_affected() == 0 {
                 return Err(internal("delete", "feedback ticket not found"));
             }
-            crate::uploads::remove_files_by_url(&app.admin.upload_dir, &files);
+            crate::uploads::remove_files_by_url(&app.admin.upload_dir, &files).await;
             Ok(())
         }
         .await;

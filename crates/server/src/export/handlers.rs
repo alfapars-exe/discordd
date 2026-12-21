@@ -106,8 +106,12 @@ pub fn download_attachments(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Ok(p) => p,
             Err(e) => return no_store(fail(e, &ctx)),
         };
-        let file = match std::fs::File::open(&path).and_then(|f| f.metadata().map(|m| (f, m))) {
-            Ok((f, m)) if m.is_file() => (f, m.len()),
+        let opened = match tokio::fs::File::open(&path).await {
+            Ok(f) => f.metadata().await.map(|m| (f, m)),
+            Err(e) => Err(e),
+        };
+        let file = match opened {
+            Ok((f, m)) if m.is_file() => (f.into_std().await, m.len()),
             _ => {
                 return no_store(goresp::error(
                     &GoError::bare(Sentinel::NotFound),

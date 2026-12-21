@@ -356,14 +356,14 @@ impl Media {
         let canonical = encode_canonical_wav(pcm.data, pcm.channels, pcm.sample_rate);
         let id = random_hex(8);
         let dir = join_upload(&self.upload_dir, "entrance");
-        if let Err(e) = std::fs::create_dir_all(&dir) {
+        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
             return Err(internal("create entrance dir", e).into());
         }
         let Some(dest) = crate::uploads::safe_join(&dir.to_string_lossy(), &format!("{id}.wav"))
         else {
             return Err(GoError::new(Sentinel::BadRequest, "invalid upload destination").into());
         };
-        write_upload_file(&dest, &canonical)?;
+        write_upload_file(&dest, &canonical).await?;
         let url = format!("/api/uploads/entrance/{id}.wav");
         let done = sqlx::query(
             "INSERT INTO user_entrance_sounds (id, user_id, name, file_url, duration_ms, size, created_at) \
@@ -384,12 +384,12 @@ impl Media {
         let done = match done {
             Ok(d) => d,
             Err(e) => {
-                let _ = std::fs::remove_file(&dest);
+                let _ = tokio::fs::remove_file(&dest).await;
                 return Err(internal("create entrance sound record", e).into());
             }
         };
         if done.rows_affected() == 0 {
-            let _ = std::fs::remove_file(&dest);
+            let _ = tokio::fs::remove_file(&dest).await;
             return Err(EntErr::LimitReached.into());
         }
         let created: Option<i64> = sqlx::query_scalar(concat!(
@@ -458,7 +458,7 @@ impl Media {
             .map_err(db("failed to delete entrance sound"))?;
         tx.commit().await.map_err(db("commit"))?;
         if SOUND_URL.is_match(&url) {
-            crate::uploads::remove_files_by_url(&self.upload_dir, &[url]);
+            crate::uploads::remove_files_by_url(&self.upload_dir, &[url]).await;
         }
         Ok(())
     }

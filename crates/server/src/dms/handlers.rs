@@ -481,7 +481,7 @@ async fn send_multipart(
             return goresp::error(&e, &ctx.request_id);
         }
         for (index, part) in files.iter().enumerate() {
-            match d.stage(part, encrypted) {
+            match d.stage(part, encrypted).await {
                 Ok((mut a, digest)) => {
                     a.upload_index = Some(index as i32);
                     req.staged.push(a);

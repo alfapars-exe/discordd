@@ -136,7 +136,7 @@ async fn run_once(pool: &PgPool, dir: &str, now: i64) -> (CleanupResult, Option<
     if dir.is_empty() {
         return (result, Some("upload cleanup is not configured".into()));
     }
-    match std::fs::symlink_metadata(dir) {
+    match tokio::fs::symlink_metadata(dir).await {
         Err(e) => return (result, Some(e.to_string())),
         Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
             return (result, Some("upload root must be a real directory".into()));
@@ -233,7 +233,11 @@ async fn process(pool: &PgPool, dir: &str, url: &str, now: i64) -> Result<Outcom
     .await
     .map_err(s)?;
     tx.commit().await.map_err(s)?;
-    if remove_asset(dir, url).is_err() {
+    let (d, u) = (dir.to_string(), url.to_string());
+    let removed = tokio::task::spawn_blocking(move || remove_asset(&d, &u))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    if removed.is_err() {
         return Ok(Outcome::Retry);
     }
     match sqlx::query(

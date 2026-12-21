@@ -48,7 +48,7 @@ fn claimed_type(part: &FilePart) -> String {
 /// UploadService.Upload without the row: the size cap, the recorded type,
 /// the disk name and the write. Errors are Go's: a bad request for the cap,
 /// internal for the disk.
-pub fn store(
+pub async fn store(
     upload_dir: &str,
     part: &FilePart,
     max_size: i64,
@@ -82,8 +82,8 @@ pub fn store(
             "invalid upload destination",
         ));
     };
-    if let Err(e) = std::fs::write(&dest, &part.data) {
-        let _ = std::fs::remove_file(&dest);
+    if let Err(e) = tokio::fs::write(&dest, &part.data).await {
+        let _ = tokio::fs::remove_file(&dest).await;
         return Err(GoError::chain(
             Sentinel::Internal,
             format!("failed to save file: {e}"),
@@ -98,16 +98,16 @@ pub fn store(
 }
 
 /// The file of a stored upload whose row was never written.
-pub fn discard(upload_dir: &str, stored: &Stored) {
-    super::remove_files_by_url(upload_dir, std::slice::from_ref(&stored.file_url));
+pub async fn discard(upload_dir: &str, stored: &Stored) {
+    super::remove_files_by_url(upload_dir, std::slice::from_ref(&stored.file_url)).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn stores_and_discards() {
+    #[tokio::test]
+    async fn stores_and_discards() {
         let dir = std::env::temp_dir().join(format!("hichat-storage-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let base = dir.to_string_lossy().into_owned();
@@ -116,18 +116,18 @@ mod tests {
             header: vec![("Content-Type".into(), "Image/PNG; x=1".into())],
             data: b"\x89PNG\r\n\x1a\nrest".to_vec(),
         };
-        let s = store(&base, &part, 1 << 20, false).unwrap();
+        let s = store(&base, &part, 1 << 20, false).await.unwrap();
         assert_eq!(
             (s.filename.as_str(), s.mime_type.as_str()),
             ("kat.png", "image/png")
         );
         assert!(s.file_url.starts_with("/api/uploads/") && s.file_url.ends_with("_kat.png"));
-        let enc = store(&base, &part, 1 << 20, true).unwrap();
+        let enc = store(&base, &part, 1 << 20, true).await.unwrap();
         assert_eq!(enc.mime_type, "Image/PNG");
-        let big = store(&base, &part, 4, false).unwrap_err();
+        let big = store(&base, &part, 4, false).await.unwrap_err();
         assert_eq!(big.message(), "bad request: file too large (max 0MB)");
-        discard(&base, &s);
-        discard(&base, &enc);
+        discard(&base, &s).await;
+        discard(&base, &enc).await;
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir(&dir);
     }

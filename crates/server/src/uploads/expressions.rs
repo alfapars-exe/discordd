@@ -697,7 +697,7 @@ fn random_id() -> String {
 }
 
 /// publishExpressionFile: a temp file in the directory, renamed into place.
-fn publish_file(
+async fn publish_file(
     dir: &std::path::Path,
     subdir: &str,
     name: &str,
@@ -705,12 +705,12 @@ fn publish_file(
 ) -> Result<String, ExprError> {
     let dest = dir.join(name);
     let tmp = dir.join(format!(".upload-{}", random_id()));
-    if let Err(e) = std::fs::write(&tmp, data) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = tokio::fs::write(&tmp, data).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
         return Err(internal(format!("failed to write expression file: {e}")));
     }
-    if let Err(e) = std::fs::rename(&tmp, &dest) {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
         return Err(internal(format!("failed to publish expression file: {e}")));
     }
     Ok(format!("/api/uploads/{subdir}/{name}"))
@@ -776,7 +776,8 @@ async fn create(
     }
     let id = random_id();
     let dir = std::path::Path::new(upload_dir).join(kind.subdir());
-    std::fs::create_dir_all(&dir)
+    tokio::fs::create_dir_all(&dir)
+        .await
         .map_err(|e| internal(format!("failed to create {} directory: {e}", kind.word())))?;
     let mut e = Expr {
         id: id.clone(),
@@ -798,20 +799,20 @@ async fn create(
         e.copyable = false;
     }
     let mut written: Vec<String> = Vec::new();
-    e.url = publish_file(&dir, kind.subdir(), &format!("{id}.png"), static_png)?;
+    e.url = publish_file(&dir, kind.subdir(), &format!("{id}.png"), static_png).await?;
     written.push(e.url.clone());
     let mut cap = match kind {
         Kind::Emoji => MAX_STATIC_EMOJIS,
         Kind::Sticker => MAX_STICKERS,
     };
     if let Some(anim) = animated {
-        match publish_file(&dir, kind.subdir(), &format!("{id}.gif"), anim) {
+        match publish_file(&dir, kind.subdir(), &format!("{id}.gif"), anim).await {
             Ok(url) => {
                 written.push(url.clone());
                 e.animated_url = Some(url);
             }
             Err(err) => {
-                super::remove_files_by_url(upload_dir, &written);
+                super::remove_files_by_url(upload_dir, &written).await;
                 return Err(err);
             }
         }
@@ -820,7 +821,7 @@ async fn create(
         }
     }
     if let Err(err) = insert_with_cap(conn, kind, &mut e, cap).await {
-        super::remove_files_by_url(upload_dir, &written);
+        super::remove_files_by_url(upload_dir, &written).await;
         return Err(err);
     }
     let json = e.json(kind);
@@ -932,7 +933,7 @@ async fn delete(
     }
     let mut urls = vec![e.url];
     urls.extend(e.animated_url);
-    super::remove_files_by_url(&app.uploads.upload_dir, &urls);
+    super::remove_files_by_url(&app.uploads.upload_dir, &urls).await;
     Hub.to_server(server, kind.ops()[2], || {
         Obj::new().str("id", id).str("server_id", server).finish()
     });
@@ -1171,7 +1172,11 @@ fn delete_handler(kind: Kind, app: Arc<App>, ctx: Ctx) -> HandlerFuture {
 // ---------------------------------------------------------------- clone
 
 /// readOwnExpressionFile.
-fn read_own_file(upload_dir: &str, file_url: &str, magic: &[u8]) -> Result<Vec<u8>, ExprError> {
+async fn read_own_file(
+    upload_dir: &str,
+    file_url: &str,
+    magic: &[u8],
+) -> Result<Vec<u8>, ExprError> {
     let rel = file_url.strip_prefix("/api/uploads/").unwrap_or("");
     let valid = {
         let (dir, file) = rel.split_once('/').unwrap_or(("", ""));
@@ -1195,7 +1200,7 @@ fn read_own_file(upload_dir: &str, file_url: &str, magic: &[u8]) -> Result<Vec<u
             "expression file outside upload dir",
         )));
     };
-    let meta = match std::fs::metadata(&full) {
+    let meta = match tokio::fs::metadata(&full).await {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("WARN clone source file missing on disk");
@@ -1209,7 +1214,8 @@ fn read_own_file(upload_dir: &str, file_url: &str, magic: &[u8]) -> Result<Vec<u
             "stored expression file is not a regular file within the size cap",
         )));
     }
-    let data = std::fs::read(&full)
+    let data = tokio::fs::read(&full)
+        .await
         .map_err(|e| internal(format!("failed to read expression file: {e}")))?;
     if data.len() as u64 > STORED_FILE_MAX {
         return Err(ExprError::Go(GoError::new(
@@ -1276,18 +1282,19 @@ async fn clone_expr(
         )));
     }
     // readSourceFiles: a missing file is logged once with the source id.
-    let files = (|| -> Result<_, ExprError> {
-        let static_png = read_own_file(upload_dir, &src.url, b"\x89PNG\r\n\x1a\n")?;
+    let files = async {
+        let static_png = read_own_file(upload_dir, &src.url, b"\x89PNG\r\n\x1a\n").await?;
         let animated = if src.animated {
             let Some(url) = &src.animated_url else {
                 return Err(ExprError::NotFound);
             };
-            Some(read_own_file(upload_dir, url, b"GIF8")?)
+            Some(read_own_file(upload_dir, url, b"GIF8").await?)
         } else {
             None
         };
-        Ok((static_png, animated))
-    })();
+        Ok::<_, ExprError>((static_png, animated))
+    }
+    .await;
     if matches!(files, Err(ExprError::NotFound)) {
         crate::logx::Rec::warn(
             "service.expression_clone",

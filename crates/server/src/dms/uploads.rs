@@ -11,7 +11,7 @@ use crate::uploads::multipart::FilePart;
 use crate::uploads::{safe_join, sniff};
 use sha2::{Digest as _, Sha256};
 use sqlx::PgConnection;
-use std::io::Write;
+use tokio::io::AsyncWriteExt;
 
 /// time.Time{} in microseconds since the Unix epoch.
 const GO_ZERO_MICROS: i64 = -62_135_596_800_000_000;
@@ -68,7 +68,7 @@ pub fn failure_text(e: &GoError) -> String {
 impl Dms {
     /// Stage: the size cap, the recorded type, the exclusive write and its
     /// digest. Errors are Go's.
-    pub fn stage(&self, part: &FilePart, encrypted: bool) -> DmsResult<(Attachment, Digest)> {
+    pub async fn stage(&self, part: &FilePart, encrypted: bool) -> DmsResult<(Attachment, Digest)> {
         if part.size() > self.max_upload {
             return Err(GoError::new(
                 Sentinel::BadRequest,
@@ -89,17 +89,21 @@ impl Dms {
                 "invalid upload destination",
             ));
         };
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&dest)
+            .await
             .map_err(|e| {
                 GoError::chain(Sentinel::Internal, format!("failed to create file: {e}"))
             })?;
-        let written = file.write_all(&part.data).and_then(|()| file.sync_all());
+        let written = match file.write_all(&part.data).await {
+            Ok(()) => file.sync_all().await,
+            Err(e) => Err(e),
+        };
         drop(file);
         if let Err(e) = written {
-            let _ = std::fs::remove_file(&dest);
+            let _ = tokio::fs::remove_file(&dest).await;
             return Err(GoError::chain(
                 Sentinel::Internal,
                 format!("failed to save file: {e}"),
@@ -148,7 +152,7 @@ impl Dms {
             .strip_prefix("/api/uploads/")
             .unwrap_or(&a.file_url);
         if let Some(dest) = safe_join(&self.upload_dir, name) {
-            let _ = std::fs::remove_file(dest);
+            let _ = tokio::fs::remove_file(dest).await;
         }
     }
 
@@ -160,7 +164,7 @@ impl Dms {
         part: &FilePart,
         encrypted: bool,
     ) -> DmsResult<Attachment> {
-        let (mut a, _) = self.stage(part, encrypted)?;
+        let (mut a, _) = self.stage(part, encrypted).await?;
         a.message_id = message.to_string();
         let mut c = self.conn().await?;
         let result: Result<(), Fail> = async {

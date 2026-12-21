@@ -313,7 +313,7 @@ impl Servers {
             .err("err", &crate::logx::err_text(&e))
             .forward();
         }
-        crate::uploads::remove_files_by_url(&self.upload_dir, &file_urls);
+        crate::uploads::remove_files_by_url(&self.upload_dir, &file_urls).await;
         self.hub.to_server(server_id, "channel_delete", || {
             Obj::new().str("id", id).finish()
         });

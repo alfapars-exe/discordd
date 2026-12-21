@@ -123,7 +123,15 @@ pub fn safe_join(base: &str, child: &str) -> Option<PathBuf> {
 }
 
 /// removeUploadFilesByURL: best effort, never past the traversal guard.
-pub fn remove_files_by_url(upload_dir: &str, file_urls: &[String]) {
+pub async fn remove_files_by_url(upload_dir: &str, file_urls: &[String]) {
+    if upload_dir.is_empty() || file_urls.is_empty() {
+        return;
+    }
+    let (dir, urls) = (upload_dir.to_string(), file_urls.to_vec());
+    let _ = tokio::task::spawn_blocking(move || remove_files_by_url_blocking(&dir, &urls)).await;
+}
+
+fn remove_files_by_url_blocking(upload_dir: &str, file_urls: &[String]) {
     if upload_dir.is_empty() {
         return;
     }

@@ -71,15 +71,15 @@ fn swap_extension(name: &str, ext: &str) -> String {
 }
 
 /// os.Remove: a file, or an empty directory.
-fn go_remove(path: &std::path::Path) {
-    if std::fs::remove_file(path).is_err() {
-        let _ = std::fs::remove_dir(path);
+async fn go_remove(path: &std::path::Path) {
+    if tokio::fs::remove_file(path).await.is_err() {
+        let _ = tokio::fs::remove_dir(path).await;
     }
 }
 
 /// deleteOldFile: filepath.Base of the URL (Windows rules: both
 /// separators), joined to the upload directory, removed; errors ignored.
-fn delete_old_file(upload_dir: &str, file_url: Option<&str>) {
+async fn delete_old_file(upload_dir: &str, file_url: Option<&str>) {
     let Some(url) = file_url.filter(|u| !u.is_empty()) else {
         return;
     };
@@ -88,7 +88,7 @@ fn delete_old_file(upload_dir: &str, file_url: Option<&str>) {
     let base = if trimmed.is_empty() {
         // A path of separators only: Base is one separator, and
         // Join(dir, "\\") is the directory itself.
-        go_remove(std::path::Path::new(upload_dir));
+        go_remove(std::path::Path::new(upload_dir)).await;
         return;
     } else {
         trimmed.rsplit(is_sep).next().unwrap_or(trimmed)
@@ -96,11 +96,11 @@ fn delete_old_file(upload_dir: &str, file_url: Option<&str>) {
     if base == "." || base == "/" {
         return;
     }
-    go_remove(&std::path::Path::new(upload_dir).join(base));
+    go_remove(&std::path::Path::new(upload_dir).join(base)).await;
 }
 
 /// writeUpload: `{16 hex}_{name}` in the upload directory.
-fn write_upload(upload_dir: &str, name: &str, data: &[u8]) -> Result<String, UploadError> {
+async fn write_upload(upload_dir: &str, name: &str, data: &[u8]) -> Result<String, UploadError> {
     let mut raw = [0u8; 8];
     getrandom::fill(&mut raw).map_err(|e| {
         UploadError::Go(GoError::chain(
@@ -113,7 +113,7 @@ fn write_upload(upload_dir: &str, name: &str, data: &[u8]) -> Result<String, Upl
     let Some(dest) = super::safe_join(upload_dir, &disk) else {
         return Err(bad("invalid upload destination"));
     };
-    std::fs::write(&dest, data).map_err(|e| {
+    tokio::fs::write(&dest, data).await.map_err(|e| {
         UploadError::Go(GoError::chain(
             Sentinel::Internal,
             format!("failed to save file: {e}"),
@@ -160,7 +160,7 @@ async fn process_upload(
         _ => swap_extension(&sanitize_filename(&file.filename), ext),
     };
     let dir = &app.uploads.upload_dir;
-    let url = write_upload(dir, &name, &bytes)?;
+    let url = write_upload(dir, &name, &bytes).await?;
     let mut out = Uploaded {
         url,
         animated_url: None,
@@ -171,10 +171,10 @@ async fn process_upload(
         } else {
             "avatar.gif"
         };
-        match write_upload(dir, anim_name, &anim) {
+        match write_upload(dir, anim_name, &anim).await {
             Ok(u) => out.animated_url = Some(u),
             Err(e) => {
-                delete_old_file(dir, Some(&out.url));
+                delete_old_file(dir, Some(&out.url)).await;
                 return Err(e);
             }
         }
@@ -257,13 +257,13 @@ fn upload_profile_image(kind: UploadKind, app: Arc<App>, mut ctx: Ctx) -> Handle
                 } else {
                     (fresh.banner_url, fresh.banner_animated_url)
                 };
-                delete_old_file(dir, old.as_deref());
-                delete_old_file(dir, old_animated.as_deref());
+                delete_old_file(dir, old.as_deref()).await;
+                delete_old_file(dir, old_animated.as_deref()).await;
                 goresp::success(StatusCode::OK, &member)
             }
             Err(e) => {
-                delete_old_file(dir, Some(&res.url));
-                delete_old_file(dir, res.animated_url.as_deref());
+                delete_old_file(dir, Some(&res.url)).await;
+                delete_old_file(dir, res.animated_url.as_deref()).await;
                 goresp::error(&e, &rid)
             }
         }
@@ -296,8 +296,8 @@ pub fn delete_user_banner(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         match app.users.update_profile(&user, req).await {
             Ok(member) => {
                 let dir = &app.uploads.upload_dir;
-                delete_old_file(dir, fresh.banner_url.as_deref());
-                delete_old_file(dir, fresh.banner_animated_url.as_deref());
+                delete_old_file(dir, fresh.banner_url.as_deref()).await;
+                delete_old_file(dir, fresh.banner_animated_url.as_deref()).await;
                 goresp::success(StatusCode::OK, &member)
             }
             Err(e) => goresp::error(&e, &rid),
@@ -336,7 +336,7 @@ pub fn upload_user_wallpaper(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             Ok(r) => r,
             Err(e) => return write_upload_error(&e, &rid),
         };
-        delete_old_file(&app.uploads.upload_dir, user.wallpaper_url.as_deref());
+        delete_old_file(&app.uploads.upload_dir, user.wallpaper_url.as_deref()).await;
         if let Err(e) = update_wallpaper(&app, &user.id, Some(&res.url)).await {
             return goresp::error(&e, &rid);
         }
@@ -350,7 +350,7 @@ pub fn delete_user_wallpaper(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let Some(user) = ctx.user.clone() else {
             return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
         };
-        delete_old_file(&app.uploads.upload_dir, user.wallpaper_url.as_deref());
+        delete_old_file(&app.uploads.upload_dir, user.wallpaper_url.as_deref()).await;
         if let Err(e) = update_wallpaper(&app, &user.id, None).await {
             return goresp::error(&e, &ctx.request_id);
         }
@@ -437,7 +437,7 @@ pub fn upload_server_icon(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             Ok(s) => s,
             Err(e) => return goresp::error(&e, &rid),
         };
-        delete_old_file(&app.uploads.upload_dir, current.icon_url.as_deref());
+        delete_old_file(&app.uploads.upload_dir, current.icon_url.as_deref()).await;
         match update_icon(&mut conn, &server, &res.url).await {
             Ok(json) => goresp::success(StatusCode::OK, &json),
             Err(e) => goresp::error(&e, &rid),
@@ -456,17 +456,17 @@ mod tests {
         assert_eq!(swap_extension(".hidden", ".png"), ".png");
     }
 
-    #[test]
-    fn deletes_by_base_name() {
+    #[tokio::test]
+    async fn deletes_by_base_name() {
         let dir = std::env::temp_dir().join(format!("hichat-avatar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let base = dir.to_string_lossy().into_owned();
         std::fs::write(dir.join("x_a.png"), b"1").unwrap();
         std::fs::write(dir.join("y_b.png"), b"1").unwrap();
-        delete_old_file(&base, Some("/api/uploads/x_a.png"));
-        delete_old_file(&base, Some("C:\\other\\y_b.png/"));
-        delete_old_file(&base, Some("."));
-        delete_old_file(&base, None);
+        delete_old_file(&base, Some("/api/uploads/x_a.png")).await;
+        delete_old_file(&base, Some("C:\\other\\y_b.png/")).await;
+        delete_old_file(&base, Some(".")).await;
+        delete_old_file(&base, None).await;
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir(&dir);
     }

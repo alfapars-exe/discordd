@@ -394,7 +394,7 @@ impl Servers {
             Obj::new().str("id", server).finish()
         });
         self.hub.server_deleted(server);
-        crate::uploads::remove_files_by_url(&self.upload_dir, &file_urls);
+        crate::uploads::remove_files_by_url(&self.upload_dir, &file_urls).await;
         Ok(())
     }
 
