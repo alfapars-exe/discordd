@@ -62,7 +62,7 @@ All of it is in `src/messages/`, in new files. `delivery.rs`, `service.rs`, `rep
 
 ## Known differences
 
-- **No queue waker.** Go also wakes the worker from PostgreSQL `LISTEN` (`channel_message_notification_jobs_wake`). Rust relies on the idle poll alone, so a job can wait up to 5 s after an idle stretch.
+- **Queue waker (wave 2).** The notification worker now subscribes to the queue waker's `channel_message_notification_jobs` wake, as Go's `queueWake` does; a wake resets the idle poll.
 - **No permission cache.** Go caches channel permissions for 5 s; Rust resolves them on every request (as elsewhere in the crate).
 - **No FailBatch scenario.** The parity script does not force a FailBatch. The backoff SQL is Go's verbatim.
 
