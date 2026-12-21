@@ -4,17 +4,18 @@
 //! counts, mark one and mark all read.
 //!
 //! Rows are written by the domains that own the events (messages, friends,
-//! profiles); this module only reads and acknowledges them. Go pushes
-//! `notification_read` over the hub after an acknowledgement; the hub is
-//! not ported, so those spots carry a `HUB:` comment.
+//! profiles); this module only reads and acknowledges them, and pushes
+//! `notification_read` over the hub after an acknowledgement. `push` holds
+//! the inbox frames every writer shares.
 
 pub mod handlers;
 pub mod personalization;
+pub mod push;
 pub mod server_events;
 
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::gotime::{ZERO_TIME, rfc3339_nano};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 /// services.NotificationPageDefault / NotificationPageMax.
 pub const PAGE_DEFAULT: i64 = 20;
@@ -104,19 +105,14 @@ impl Notifications {
 
     /// CountUnreadSummary: both aggregates from one snapshot.
     pub async fn counts(&self, user_id: &str) -> Result<(i64, i64), GoError> {
-        let sql = format!(
-            "SELECT COUNT(*),COALESCE(SUM(CASE WHEN kind='system' AND actor_id IS NOT NULL AND message_id IS NOT NULL AND server_id IS NULL AND channel_id IS NULL AND ((dm_channel_id IS NOT NULL AND group_dm_channel_id IS NULL AND payload=$1) OR (group_dm_channel_id IS NOT NULL AND dm_channel_id IS NULL AND payload=$2)) THEN 0 ELSE 1 END),0) FROM notifications n WHERE user_id=$3 AND read_at IS NULL AND {GROUP_VISIBLE_N}"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(DM_INCOMING)
-            .bind(GROUP_INCOMING)
-            .bind(user_id)
-            .fetch_one(&self.pool)
+        let mut conn = self
+            .pool
+            .acquire()
             .await
             .map_err(|e| internal("count notification aggregates", e))?;
-        let unread: i64 = row.try_get(0).map_err(|e| internal("count", e))?;
-        let badge: i64 = row.try_get(1).map_err(|e| internal("count", e))?;
-        Ok((unread, badge))
+        unread_summary(&mut conn, user_id)
+            .await
+            .map_err(|e| internal("count notification aggregates", e))
     }
 
     /// NotificationService.MarkRead: not found and not owned are one 404.
@@ -136,8 +132,8 @@ impl Notifications {
         }
         // The badge count after this ack; a failure only skips the push.
         match self.counts(user_id).await {
-            Ok((_unread, _badge)) => {
-                // HUB: notification_read {ids:[id], all:false, unread_count, badge_unread_count} to the user
+            Ok((unread, badge)) => {
+                push::read(user_id, &[id.to_string()], false, unread, Some(badge))
             }
             Err(_) => eprintln!(
                 "ERROR service.notification failed to count unread after mark-read user_id={user_id}"
@@ -157,9 +153,27 @@ impl Notifications {
             .await
             .map_err(|e| internal("failed to mark all notifications as read", e))?
             .rows_affected();
-        // HUB: notification_read {ids:[], all:true, unread_count:0, badge_unread_count:0} to the user
+        // Every unread row was just marked: the remaining count is 0.
+        push::read(user_id, &[], true, 0, None);
         Ok(marked)
     }
+}
+
+/// NotificationUnreadSummary: the unread and badge counts from one snapshot.
+pub async fn unread_summary(
+    conn: &mut PgConnection,
+    user_id: &str,
+) -> Result<(i64, i64), sqlx::Error> {
+    let sql = format!(
+        "SELECT COUNT(*),COALESCE(SUM(CASE WHEN kind='system' AND actor_id IS NOT NULL AND message_id IS NOT NULL AND server_id IS NULL AND channel_id IS NULL AND ((dm_channel_id IS NOT NULL AND group_dm_channel_id IS NULL AND payload=$1) OR (group_dm_channel_id IS NOT NULL AND dm_channel_id IS NULL AND payload=$2)) THEN 0 ELSE 1 END),0) FROM notifications n WHERE user_id=$3 AND read_at IS NULL AND {GROUP_VISIBLE_N}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(DM_INCOMING)
+        .bind(GROUP_INCOMING)
+        .bind(user_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
 }
 
 /// scanNotificationRow as models.Notification JSON.

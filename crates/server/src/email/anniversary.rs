@@ -107,13 +107,30 @@ fn due(day: &str, accepted_micros: i64, year: i64, now: i128) -> bool {
 
 const ELIGIBLE: &str = "SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=$1 AND u.deleted_at IS NULL AND u.is_bot=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL))";
 
-/// Deliver for one recipient, in one transaction.
+/// Deliver for one recipient, in one transaction, then the worker's
+/// broadcastNotificationCreate of the committed inbox row.
 async fn deliver(
     pool: &PgPool,
     friendship: &str,
     year: i64,
     recipient: &str,
     now: i128,
+) -> Result<(), String> {
+    let mut out = None;
+    deliver_tx(pool, friendship, year, recipient, now, &mut out).await?;
+    if let Some(n) = out {
+        crate::notifications::push::create(recipient, &n);
+    }
+    Ok(())
+}
+
+async fn deliver_tx(
+    pool: &PgPool,
+    friendship: &str,
+    year: i64,
+    recipient: &str,
+    now: i128,
+    out: &mut Option<String>,
 ) -> Result<(), String> {
     let mut tx = pool.begin().await.map_err(db)?;
     let eligible: bool = sqlx::query_scalar(ELIGIBLE)
@@ -260,7 +277,13 @@ async fn deliver(
     if status.is_none() || created.is_none() {
         return Err("converting NULL to string is unsupported".into());
     }
-    // HUB: notification_create (the friend_anniversary notification with its actor) to recipient
+    // The delivered models.Notification with its actor.
+    *out = Some(
+        crate::notifications::push::created_json(&mut tx, &id, true)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| "sql: no rows in result set".to_string())?,
+    );
     tx.commit().await.map_err(db)
 }
 

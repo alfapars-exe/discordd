@@ -350,26 +350,27 @@ pub async fn create_block(
     Ok(BlockOutcome::Blocked(removed))
 }
 
-/// NotificationRepository.Create for a friend_request row.
+/// NotificationRepository.Create for a friend_request row; its id.
 pub async fn create_friend_request_notification(
     db: &mut PgConnection,
     target: &str,
     actor: &str,
     friendship_id: &str,
-) -> DbResult<()> {
+) -> DbResult<String> {
     // fmt.Sprintf(`{"friendship_id":%q}`, id) over a uuid.
     let payload = format!("{{\"friendship_id\":\"{friendship_id}\"}}");
+    let id = random_hex(8);
     sqlx::query(
         "INSERT INTO notifications (id, user_id, kind, actor_id, server_id, channel_id, message_id, dm_channel_id, payload) \
          VALUES ($1, $2, 'friend_request', $3, NULL, NULL, NULL, NULL, $4)",
     )
-    .bind(random_hex(8))
+    .bind(&id)
     .bind(target)
     .bind(actor)
     .bind(payload)
     .execute(db)
     .await?;
-    Ok(())
+    Ok(id)
 }
 
 /// markUnreadByRef for one kind and reference column; the ids it settled.

@@ -3,9 +3,9 @@
 //! download-prompt flags (handlers/download_prompt.go).
 //!
 //! The preferences broadcasts (`preferences_changed`, and
-//! `profile_audience_invalidated` to the viewers whose access changed) and the
-//! game-activity policy refresh go through `crate::hub::Hub`, which drops them
-//! until `/ws` is ported. Go's lookup of those viewers only reads.
+//! `profile_audience_invalidated` to the viewers whose access changed) go
+//! out through `crate::hub`; the game-activity policy refresh is a no-op
+//! (game activity is not ported).
 
 pub mod handlers;
 pub mod prefs;
@@ -185,15 +185,20 @@ impl Users {
     pub async fn update_preferences(&self, user: &str, partial: &[u8]) -> UsersResult<String> {
         let filtered = prefs::filter(partial).ok_or_else(internal)?;
         let mut conn = self.conn().await?;
+        let mut viewers = Vec::new();
         if prefs::updates_profile_audience(&filtered) {
             // The old and the new audience must both read, or the update
             // fails before anything is written.
             let (old, _) = Self::read_preferences(&mut conn, user).await?;
-            prefs::profile_audience(old.as_bytes()).ok_or_else(internal)?;
-            prefs::profile_audience(filtered.as_bytes()).ok_or_else(internal)?;
+            let old = prefs::profile_audience(old.as_bytes()).ok_or_else(internal)?;
+            let new = prefs::profile_audience(filtered.as_bytes()).ok_or_else(internal)?;
+            viewers = Self::audience_viewers(&mut conn, user, &[old, new]).await?;
         }
         let (data, updated) = Self::upsert_preferences(&mut conn, user, partial).await?;
-        self.hub.to_user(user, "preferences_changed", String::new);
+        let changed = Obj::new().str("user_id", user).finish();
+        self.hub
+            .to_user(user, "preferences_changed", || changed.clone());
+        profile::audience_invalidated(&viewers, user);
         let data = prefs::filter(data.as_bytes()).ok_or_else(internal)?;
         Ok(prefs_json(user, &data, Some(updated)))
     }

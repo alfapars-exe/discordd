@@ -4,8 +4,7 @@
 //!
 //! UpdateProfile's hub work (UpdateUserInfo, member_update to the user's
 //! servers, profile_audience_invalidated to the current viewers) and the
-//! notification_create broadcast go through `crate::hub::Hub`, which drops
-//! them until `/ws` is ported; Go's lookup of those viewers only reads.
+//! friends' notification_create go out through `crate::hub`.
 
 use super::showcase::{self, Showcase};
 use super::{Users, UsersResult, bad_request, internal, prefs};
@@ -15,11 +14,29 @@ use crate::auth::validate::contains_steering_chars;
 use crate::gojson::{self, Value};
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::gotime::{ZERO_TIME, rfc3339_nano};
+use crate::hub::{Frame, publish};
+use crate::notifications::push as notify;
 use crate::social::repo as social;
 use sqlx::{PgConnection, Row};
 
 /// smallProfileAudienceServerMax.
 const SMALL_SERVER_MAX: i64 = 200;
+
+/// profile_audience_invalidated {"user_id"} to the viewers (BroadcastToUsers:
+/// nothing for none).
+pub(crate) fn audience_invalidated(viewers: &[String], user: &str) {
+    if viewers.is_empty() {
+        return;
+    }
+    publish::to_users(
+        viewers,
+        Frame {
+            op: "profile_audience_invalidated",
+            data: &Obj::new().str("user_id", user).finish(),
+            ..Frame::default()
+        },
+    );
+}
 
 /// models.UpdateProfileRequest as the PATCH body decodes it: None is a nil
 /// pointer (absent or null).
@@ -313,6 +330,89 @@ impl Users {
         Ok(false)
     }
 
+    /// profileAudiencePolicy.ListProfileAudienceViewers: the sorted users
+    /// any of `modes` admits (the target's current audience when empty),
+    /// without the target and without anyone in a block with it.
+    pub(crate) async fn audience_viewers(
+        db: &mut PgConnection,
+        target: &str,
+        modes: &[&str],
+    ) -> UsersResult<Vec<String>> {
+        let current;
+        let modes = if modes.is_empty() {
+            let (data, _) = Self::read_preferences(db, target).await?;
+            current = [prefs::profile_audience(data.as_bytes()).ok_or_else(internal)?];
+            &current[..]
+        } else {
+            modes
+        };
+        let (mut all, mut small, mut friends) = (false, false, false);
+        for mode in modes {
+            match *mode {
+                "all_servers" => (all, friends) = (true, true),
+                "small_servers" => (small, friends) = (true, true),
+                "friends_only" => friends = true,
+                _ => return Err(internal()),
+            }
+        }
+        let mut eligible = std::collections::BTreeSet::new();
+        if friends {
+            for f in social::list_friends(db, target).await? {
+                if f.status == "accepted" && f.user_id != target {
+                    eligible.insert(f.user_id);
+                }
+            }
+        }
+        if all || small {
+            for server in social::member_server_ids(db, target).await? {
+                if !all {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM server_members WHERE server_id = $1",
+                    )
+                    .bind(&server)
+                    .fetch_one(&mut *db)
+                    .await?;
+                    if count > SMALL_SERVER_MAX {
+                        continue;
+                    }
+                }
+                let members: Vec<String> =
+                    sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id = $1")
+                        .bind(&server)
+                        .fetch_all(&mut *db)
+                        .await?;
+                eligible.extend(members.into_iter().filter(|m| m != target));
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(Vec::new());
+        }
+        let candidates: Vec<String> = eligible.into_iter().collect();
+        let mut blocked = std::collections::HashSet::new();
+        for batch in candidates.chunks(300) {
+            let rows = sqlx::query(
+                "SELECT user_id, friend_id FROM friendships WHERE status = 'blocked' AND \
+                 ((user_id = $1 AND friend_id = ANY($2)) OR (friend_id = $1 AND user_id = ANY($2)))",
+            )
+            .bind(target)
+            .bind(batch)
+            .fetch_all(&mut *db)
+            .await?;
+            for row in rows {
+                let (blocker, blocked_id): (String, String) = (row.try_get(0)?, row.try_get(1)?);
+                blocked.insert(if blocker == target {
+                    blocked_id
+                } else {
+                    blocker
+                });
+            }
+        }
+        Ok(candidates
+            .into_iter()
+            .filter(|c| !blocked.contains(c))
+            .collect())
+    }
+
     // ------------------------------------------------------------ showcase
 
     /// sqliteProfileShowcaseRepo.Get.
@@ -461,6 +561,7 @@ impl Users {
         let mut user = user_by_id(&mut conn, user_id)
             .await?
             .ok_or_else(|| GoError::bare(Sentinel::NotFound))?;
+        let viewers = Self::audience_viewers(&mut conn, user_id, &[]).await?;
         if let Some(name) = &req.username
             && !name.eq_ignore_ascii_case(&user.username)
         {
@@ -529,6 +630,7 @@ impl Users {
             ));
         }
         self.hub.profile_updated(user_id, || member_json(&user));
+        audience_invalidated(&viewers, user_id);
         if req.shareable() {
             // Best effort: Go only logs a failure here.
             let _ = self.notify_profile_updated(&mut conn, user_id).await;
@@ -560,19 +662,22 @@ impl Users {
                 Err(()) => failed = true,
                 Ok(Some(false)) => {}
                 Ok(_) => {
+                    let id = random_hex(8);
                     let created = sqlx::query(
                         "INSERT INTO notifications (id, user_id, kind, actor_id, server_id, channel_id, message_id, dm_channel_id, payload) \
                          VALUES ($1, $2, 'system', $3, NULL, NULL, NULL, NULL, '{\"action\":\"profile_update\"}')",
                     )
-                    .bind(random_hex(8))
+                    .bind(&id)
                     .bind(&friend.user_id)
                     .bind(actor)
                     .execute(&mut *db)
                     .await;
                     failed |= created.is_err();
-                    if created.is_ok() {
-                        self.hub
-                            .to_user(&friend.user_id, "notification_create", String::new);
+                    // Go never sets Actor on this notification: actor is null.
+                    if created.is_ok()
+                        && let Ok(Some(n)) = notify::created_json(db, &id, false).await
+                    {
+                        notify::create(&friend.user_id, &n);
                     }
                 }
             }

@@ -325,7 +325,7 @@ pub fn ban(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             }
             // Go also asks LiveKit to drop the user from every voice room
             // (voiceKit.DisconnectUser); the Rust server has no voice yet.
-            // HUB: disconnect every socket of the target user (hub.DisconnectUser).
+            crate::hub::publish::disconnect_user(&target_id);
             // The ban notice email goes out only with an email sender; the
             // Rust server has none.
             Ok(())
