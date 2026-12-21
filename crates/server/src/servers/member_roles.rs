@@ -153,6 +153,8 @@ impl Servers {
             }
         };
         if !changes.add.is_empty() || !changes.remove.is_empty() {
+            // invalidateUserPerms: the voice access recheck.
+            crate::voice::permissions_invalidated(target).await;
             let events = changes
                 .add
                 .iter()

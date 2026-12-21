@@ -183,8 +183,9 @@ pub fn remove_application(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         .await;
         match result {
             Ok(()) => {
-                // afterBoundSessionRevocation: no user cache to drop here;
-                // voice is not ported.
+                // ownershipInvalidator.InvalidateUser: the voice access
+                // recheck; then afterBoundSessionRevocation.
+                crate::voice::permissions_invalidated(&bot).await;
                 publish::disconnect_user(&bot);
                 no_store(goresp::success(
                     StatusCode::OK,
@@ -365,7 +366,9 @@ pub fn transfer_server_ownership(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         .await;
         match result {
             Ok(json) => {
-                // InvalidateAll: permissions are resolved per request here.
+                // InvalidateAll: permissions are resolved per request here;
+                // the voice access recheck remains.
+                crate::voice::permissions_invalidated("").await;
                 publish::to_server(
                     &server,
                     Frame {

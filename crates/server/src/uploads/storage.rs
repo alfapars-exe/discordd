@@ -20,22 +20,6 @@ use super::multipart::FilePart;
 use super::sniff;
 use crate::goresp::{GoError, Sentinel};
 
-/// cfg.Upload.MaxSize: UPLOAD_MAX_SIZE (strconv.ParseInt) else 25 MiB;
-/// Err with the value when Go would refuse to start.
-pub fn max_size_from_env() -> Result<i64, String> {
-    match std::env::var_os("UPLOAD_MAX_SIZE") {
-        None => Ok(26_214_400),
-        Some(v) => {
-            let raw = v.to_string_lossy().into_owned();
-            let digits = raw.strip_prefix(['+', '-']).unwrap_or(&raw);
-            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
-                return Err(raw);
-            }
-            raw.parse::<i64>().map_err(|_| raw)
-        }
-    }
-}
-
 /// The stored file, ready for its attachment row.
 #[derive(Debug, Clone)]
 pub struct Stored {

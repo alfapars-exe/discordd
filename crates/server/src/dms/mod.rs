@@ -46,7 +46,7 @@ impl Dms {
         Dms {
             pool,
             upload_dir,
-            max_upload: upload_max_size(std::env::var("UPLOAD_MAX_SIZE").ok().as_deref()),
+            max_upload: crate::media::limits::upload_max_size(),
             wake: Arc::new(Notify::new()),
         }
     }
@@ -68,16 +68,6 @@ impl Dms {
     /// Nothing to sweep: RateLimiters.DMMessage is `groups.message_limiter`,
     /// which the groups domain sweeps.
     pub fn sweep(&self) {}
-}
-
-/// UPLOAD_MAX_SIZE as config.Load reads it (strconv.ParseInt, default
-/// 25 MiB). Go refuses to start on a bad value; this keeps the default.
-fn upload_max_size(raw: Option<&str>) -> i64 {
-    const DEFAULT: i64 = 26_214_400;
-    match raw {
-        None => DEFAULT,
-        Some(v) => v.parse::<i64>().unwrap_or(DEFAULT),
-    }
 }
 
 fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
@@ -443,13 +433,6 @@ fn page_json(messages: &[DmMessage], has_more: bool, has_more_after: bool) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn upload_max_size_reads_like_config() {
-        assert_eq!(upload_max_size(None), 26_214_400);
-        assert_eq!(upload_max_size(Some("1024")), 1024);
-        assert_eq!(upload_max_size(Some("x")), 26_214_400);
-    }
 
     #[test]
     fn message_json_matches_go_field_order() {

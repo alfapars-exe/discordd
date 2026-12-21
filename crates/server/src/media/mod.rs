@@ -14,6 +14,7 @@ pub mod clips;
 pub mod cosmetics;
 pub mod entrance;
 pub mod game_join;
+pub mod limits;
 pub mod media_label;
 pub mod multipart;
 pub mod sniff;
@@ -122,23 +123,9 @@ fn first_value_within(body: &[u8], limit: usize) -> Option<&[u8]> {
     }
 }
 
-/// strconv.ParseInt(getEnv("UPLOAD_MAX_SIZE", "26214400"), 10, 64): Go
-/// refuses to start on a bad value.
-pub fn max_upload_from_env() -> Option<i64> {
-    match std::env::var("UPLOAD_MAX_SIZE") {
-        Ok(v) => parse_int64(&v),
-        Err(std::env::VarError::NotPresent) => Some(26_214_400),
-        Err(_) => None,
-    }
-}
-
-/// strconv.ParseInt(s, 10, 64).
-fn parse_int64(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<i64>().ok()
+/// cfg.Upload.MaxSize (`limits`: Go refuses to start on a bad value).
+pub fn max_upload_from_env() -> i64 {
+    limits::upload_max_size()
 }
 
 /// url.ParseQuery's verdict on the raw query: a pair with ';' or a bad

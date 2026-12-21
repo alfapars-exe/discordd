@@ -175,7 +175,7 @@ async fn require_perm(
     if !perm::has(effective, required) || !perm::has(effective, PERM_VIEW_CHANNEL) {
         return Err(MusicErr::bare(Sentinel::Forbidden));
     }
-    // VOICE: GetUserVoiceChannelID is "" for everyone until voice is ported.
+    // GetUserVoiceChannelID (the voice service through LiveVoice).
     if required != PERM_VIEW_CHANNEL
         && app
             .music
@@ -199,7 +199,7 @@ fn access_context(app: &App, ctx: &Ctx, channel_id: &str, required: i64) -> Resu
     let bind_voice = required != PERM_MANAGE_CHANNELS && required != PERM_VIEW_CHANNEL;
     let mut bound = None;
     if bind_voice {
-        // VOICE: GetUserVoiceState is nil for everyone until voice is ported.
+        // GetUserVoiceState (the voice service through LiveVoice).
         match voice.user_voice_state(&user_id) {
             Some(s)
                 if s.channel_id == channel_id && s.server_id == server_id && s.joined_at != 0 =>

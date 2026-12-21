@@ -14,10 +14,8 @@
 //!   track (pion WebRTC in Go). This build has no WebRTC stack, so
 //!   [`NoMedia`] fails the connect the way Go fails when it cannot join, and
 //!   no bot ever goes live.
-//! - [`MusicVoice`]: the in-memory voice state. Voice is not ported, so
-//!   [`NoVoice`] reports nobody in any channel: every Speak-gated command is
-//!   refused as Go refuses a caller outside the channel, and the music
-//!   audience (voice participants only) is always empty (`// VOICE:`).
+//! - [`MusicVoice`]: the in-memory voice state, read from the voice
+//!   service by [`LiveVoice`] (GetUserVoiceState, GetChannelParticipants).
 
 pub mod handlers;
 pub mod metadata;
@@ -290,15 +288,35 @@ pub trait MusicVoice: Send + Sync {
     }
 }
 
-/// No voice state: voice is not ported.
-pub struct NoVoice;
+/// The voice service's state. The voice service starts after the music
+/// service, so it is looked up on every read.
+pub struct LiveVoice;
 
-impl MusicVoice for NoVoice {
-    fn user_voice_state(&self, _user_id: &str) -> Option<VoiceState> {
-        None
+fn music_state(s: crate::voice::state::VoiceState) -> VoiceState {
+    let joined_at = s
+        .joined_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i128);
+    VoiceState {
+        user_id: s.user_id,
+        server_id: s.server_id,
+        channel_id: s.channel_id,
+        joined_at,
+        channel_generation: s.channel_generation,
     }
-    fn channel_participants(&self, _channel_id: &str) -> Vec<VoiceState> {
-        Vec::new()
+}
+
+impl MusicVoice for LiveVoice {
+    fn user_voice_state(&self, user_id: &str) -> Option<VoiceState> {
+        crate::voice::get()?.user_state(user_id).map(music_state)
+    }
+    fn channel_participants(&self, channel_id: &str) -> Vec<VoiceState> {
+        crate::voice::get()
+            .map(|v| v.channel_participants(channel_id))
+            .unwrap_or_default()
+            .into_iter()
+            .map(music_state)
+            .collect()
     }
 }
 
@@ -338,15 +356,29 @@ pub trait MediaRoom: Send + Sync {
     fn disconnect(&self);
 }
 
-/// No WebRTC stack in this build. Go fails the connect at its first step
-/// when the room has no voice E2EE key (nobody is in voice), and the HTTP
-/// answer for any connect failure is the same 500.
+/// No WebRTC stack in this build. connectBotToRoom's steps before the
+/// LiveKit join run as in Go (the voice room key, which MusicRoomKey
+/// creates when the room has none, and the server's LiveKit instance);
+/// the join itself always fails. The HTTP answer for any connect failure
+/// is the same 500 as Go's failed join.
 pub struct NoMedia;
 
 impl MusicMedia for NoMedia {
-    fn connect(&self, _req: ConnectRequest) -> BoxFut<'_, Result<Arc<dyn MediaRoom>, String>> {
-        Box::pin(async {
-            Err("prepare music room E2EE key: music room key: WebRTC publishing is not available in this build".to_string())
+    fn connect(&self, req: ConnectRequest) -> BoxFut<'_, Result<Arc<dyn MediaRoom>, String>> {
+        Box::pin(async move {
+            let Some(voice) = crate::voice::get() else {
+                return Err(
+                    "prepare music room E2EE key: music room E2EE key source is unavailable"
+                        .to_string(),
+                );
+            };
+            let _ = voice.music_room_key(&req.room_name);
+            match crate::voice::repo::instance_by_server(&voice.pool, &req.server_id).await {
+                Err(e) => return Err(format!("livekit instance lookup: {e}")),
+                Ok(None) => return Err("livekit instance lookup: not found".to_string()),
+                Ok(Some(_)) => {}
+            }
+            Err("livekit connect: WebRTC publishing is not available in this build".to_string())
         })
     }
 }
@@ -427,7 +459,19 @@ impl Music {
                 "WARN service.musicbot HICHAT_MUSIC_WORKER_TOKEN is set but the remote music executor is not ported; yt-dlp runs locally"
             );
         }
-        let service = service::Service::new(pool, Arc::new(NoVoice), Arc::new(NoMedia)).await;
+        let service = service::Service::new(pool, Arc::new(LiveVoice), Arc::new(NoMedia)).await;
+        // voiceService.SetMusicBotHook: the last listener leaving stops the
+        // channel's bot (dispatched, as Go's operations.child).
+        let weak = Arc::downgrade(&service);
+        crate::voice::set_music_stop_hook(Box::new(move |channel: &str| {
+            let Some(svc) = weak.upgrade() else { return };
+            if tokio::runtime::Handle::try_current().is_err() {
+                return;
+            }
+            let channel = channel.to_string();
+            let s2 = svc.clone();
+            svc.launch(async move { s2.stop_all_for_channel(&channel).await });
+        }));
         Music {
             service,
             play_limiter: crate::ratelimit::MessageRateLimiter::new(

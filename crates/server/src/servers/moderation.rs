@@ -189,6 +189,8 @@ impl Servers {
             }
             Err(e) => return Err(fail(format!("failed to kick user: {e}"))),
         }
+        // invalidateUserPerms: the voice access recheck.
+        crate::voice::permissions_invalidated(target).await;
         self.removed_from_server(server, target);
         self.moderation_audit(server, actor, target, "member_kick", String::new());
         Ok(())
@@ -242,6 +244,8 @@ impl Servers {
                 "ERROR service.member failed to remove member after ban server_id={server} target_id={target} err={e}"
             ),
         }
+        // invalidateUserPerms: the voice access recheck.
+        crate::voice::permissions_invalidated(target).await;
         self.removed_from_server(server, target);
         self.moderation_audit(
             server,

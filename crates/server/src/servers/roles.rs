@@ -206,6 +206,7 @@ impl Servers {
         patch: RolePatch,
     ) -> ServersResult<String> {
         let patch = validate_update(patch)?;
+        let permissions_changed = patch.permissions.is_some();
         let mut conn = self.pool.acquire().await.map_err(internal)?;
         let updated = loop {
             match self
@@ -223,6 +224,10 @@ impl Servers {
                 }
             }
         };
+        if permissions_changed {
+            // invalidatePerms (InvalidateAll): the voice access recheck.
+            crate::voice::permissions_invalidated("").await;
+        }
         let json = updated.to_json();
         self.hub
             .to_server(server_id, "role_update", || json.clone());
@@ -345,6 +350,8 @@ impl Servers {
                 "failed to delete role: not found",
             ));
         }
+        // invalidatePerms (InvalidateAll): the voice access recheck.
+        crate::voice::permissions_invalidated("").await;
         self.hub.to_server(server_id, "role_delete", || {
             Obj::new().str("id", role_id).finish()
         });
