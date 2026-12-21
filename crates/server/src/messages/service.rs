@@ -1025,7 +1025,7 @@ pub async fn load_attachment_states(
 
 /// A time.Time decoded from JSON and encoded again (RFC3339Nano): the
 /// fraction loses its trailing zeros and a zero offset prints as Z.
-fn reformat_time(s: &str) -> Option<String> {
+pub(crate) fn reformat_time(s: &str) -> Option<String> {
     gotime::parse_rfc3339(s)?;
     let (main, zone) = if let Some(m) = s.strip_suffix('Z') {
         (m, "Z")

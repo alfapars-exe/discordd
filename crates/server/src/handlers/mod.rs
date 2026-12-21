@@ -109,6 +109,55 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     );
     map.insert("Category.Delete", crate::servers::handlers::delete_category);
     map.insert("Channel.List", crate::servers::handlers::list_channels);
+    map.insert("DMSettings.GetSettings", crate::dms::handlers::get_settings);
+    map.insert("DM.ListChannels", crate::dms::handlers::list_channels);
+    map.insert(
+        "DM.SendCapabilities",
+        crate::dms::handlers::send_capabilities,
+    );
+    map.insert("DMDeviceRoster.Get", crate::dms::handlers::device_roster);
+    map.insert("DM.GetEvents", crate::dms::handlers::get_events);
+    map.insert(
+        "DM.CreateOrGetChannel",
+        crate::dms::handlers::create_or_get_channel,
+    );
+    map.insert(
+        "DM.GetOrCreateSelfChannel",
+        crate::dms::handlers::get_or_create_self_channel,
+    );
+    map.insert("DMSettings.HideDM", crate::dms::handlers::hide_dm);
+    map.insert("DMSettings.UnhideDM", crate::dms::handlers::unhide_dm);
+    map.insert(
+        "DMSettings.PinConversation",
+        crate::dms::handlers::pin_conversation,
+    );
+    map.insert(
+        "DMSettings.UnpinConversation",
+        crate::dms::handlers::unpin_conversation,
+    );
+    map.insert("DMSettings.MuteDM", crate::dms::handlers::mute_dm);
+    map.insert("DMSettings.UnmuteDM", crate::dms::handlers::unmute_dm);
+    map.insert("DM.AcceptRequest", crate::dms::handlers::accept_request);
+    map.insert("DM.DeclineRequest", crate::dms::handlers::decline_request);
+    map.insert("DM.GetMessages", crate::dms::handlers::get_messages);
+    map.insert("DM.SendMessage", crate::dms::handlers::send_message);
+    map.insert(
+        "DM.SendIdempotentMessage",
+        crate::dms::handlers::send_idempotent_message,
+    );
+    map.insert("DM.EditMessage", crate::dms::handlers::edit_message);
+    map.insert("DM.DeleteMessage", crate::dms::handlers::delete_message);
+    map.insert("DM.ToggleReaction", crate::dms::handlers::toggle_reaction);
+    map.insert("DM.PinMessage", crate::dms::handlers::pin_message);
+    map.insert("DM.UnpinMessage", crate::dms::handlers::unpin_message);
+    map.insert(
+        "DM.GetPinnedMessages",
+        crate::dms::handlers::get_pinned_messages,
+    );
+    map.insert("DM.SearchMessages", crate::dms::handlers::search_messages);
+    map.insert("DM.ToggleE2EE", crate::dms::handlers::toggle_e2ee);
+    map.insert("DM.MarkRead", crate::dms::handlers::mark_read);
+    map.insert("DM.MarkUnread", crate::dms::handlers::mark_unread);
     map.insert("Message.List", crate::messages::handlers::list);
     map.insert("Message.Events", crate::messages::handlers::events);
     map.insert("Message.Create", crate::messages::handlers::create);

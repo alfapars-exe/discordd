@@ -11,7 +11,7 @@
 pub mod delivery;
 pub mod handlers;
 mod repo;
-mod service;
+pub(crate) mod service;
 
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime::rfc3339_nano;

@@ -1,0 +1,87 @@
+//! services/dm_upload_cleanup.go: staged DM uploads ("dmstage_<16 hex>_…")
+//! that no attachment references are removed a day after they were written.
+//! Runs at startup and then hourly, 30 seconds at most per run.
+
+use super::repo;
+use sqlx::PgPool;
+use std::time::{Duration, SystemTime};
+
+/// dmStageName: `^dmstage_[a-f0-9]{16}_`.
+fn staged_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("dmstage_") else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    b.len() > 16
+        && b[..16]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+        && b[16] == b'_'
+}
+
+pub fn start(pool: PgPool, upload_dir: String) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            ticker.tick().await;
+            let before = SystemTime::now() - Duration::from_secs(24 * 3600);
+            let run = cleanup(&pool, &upload_dir, before);
+            match tokio::time::timeout(Duration::from_secs(30), run).await {
+                Ok(Ok(())) | Err(_) => {}
+                Ok(Err(_)) => eprintln!("ERROR service.dm DM staging cleanup failed"),
+            }
+        }
+    });
+}
+
+async fn cleanup(pool: &PgPool, dir: &str, before: SystemTime) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if !staged_name(&name) || kind.is_dir() || kind.is_symlink() {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_err(|e| e.to_string())?;
+        if modified >= before {
+            continue;
+        }
+        let url = format!("/api/uploads/{name}");
+        let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+        if repo::attachment_exists(&mut conn, &url)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            continue;
+        }
+        // discardUnreferenced: re-check, then remove the file.
+        if let Ok(false) = repo::attachment_exists(&mut conn, &url).await
+            && let Some(path) = crate::uploads::safe_join(dir, &name)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_names() {
+        assert!(staged_name("dmstage_0123456789abcdef_x.png"));
+        assert!(staged_name("dmstage_0123456789abcdef_"));
+        assert!(!staged_name("dmstage_0123456789ABCDEF_x"));
+        assert!(!staged_name("dmstage_0123456789abcde_x"));
+        assert!(!staged_name("upload_0123456789abcdef_x"));
+    }
+}
