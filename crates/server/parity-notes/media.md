@@ -29,8 +29,9 @@ Rate limits:
   cooldown), as Go's `limiters.Upload` does.
 - All are swept by the 60 s sweeper.
 
-Directories: as in Go, `Media::new` creates `<UPLOAD_DIR>/soundboard`
-always, and `<UPLOAD_DIR>/entrance` when `UPLOAD_DIR` is set. Failures are
+Directories: as in Go, `Media::new` creates `<upload dir>/soundboard`
+always, and `<upload dir>/entrance` when the upload dir is non-empty (it
+defaults to `./data/uploads`). Failures are
 logged as WARN. `UPLOAD_MAX_SIZE` is read with Go's ParseInt rules
 (default 26214400); a bad value is fatal at startup, as in Go.
 
