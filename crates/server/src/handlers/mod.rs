@@ -684,5 +684,6 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         "d.botHandler.RevokeGameGrant",
         crate::bots::games::revoke_game_grant,
     );
+    crate::pprof::register(&mut map);
     map
 }

@@ -660,6 +660,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "hyper",
  "image",
  "regex",
  "rustls",
