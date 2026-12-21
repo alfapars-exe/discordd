@@ -4,10 +4,10 @@
 //! Ported ops: heartbeat, typing, dm_typing_start, presence_update and the
 //! voice ops (voice_join, voice_leave, voice_state_update_request,
 //! voice_admin_state_update, voice_move_user, voice_disconnect_user,
-//! screen_share_watch, voice_activity; see voice/ops.rs). The P2P call ops
-//! (p2p_call_*, p2p_signal), game_activity_update and game_join_offer are
-//! accepted and rate-limited as Go does, then dropped: P2P calls and game
-//! activity are not ported.
+//! screen_share_watch, voice_activity; see voice/ops.rs) and the game ops
+//! (game_activity_update, game_join_offer; see game/). The P2P call ops
+//! (p2p_call_*, p2p_signal) are accepted and rate-limited as Go does, then
+//! dropped: P2P calls are not ported.
 
 use super::{Client, Frame, HUB, cached_username, client_presence, pool, publish};
 use crate::gojson::{self, Kind, Value};
@@ -106,8 +106,11 @@ const KNOWN_OPS: [&str; 19] = [
 /// json.Unmarshal into ws.Event: the op and the raw `d`, or None when the
 /// message does not decode (Go logs it and reads on).
 fn decode_event(raw: &[u8]) -> Option<(String, Option<String>)> {
-    let Value::Object(members) = gojson::parse_document(raw)? else {
-        return None;
+    let members = match gojson::parse_document(raw)? {
+        Value::Object(members) => members,
+        // json.Unmarshal of null leaves the zero Event.
+        Value::Null => return Some((String::new(), None)),
+        _ => return None,
     };
     const FIELDS: [&str; 9] = [
         "dm_sequence",
@@ -155,6 +158,20 @@ fn decode_event(raw: &[u8]) -> Option<(String, Option<String>)> {
     Some((op, data))
 }
 
+/// The error json.Unmarshal gives for a message decode_event refuses, when
+/// the document is not an object; other refusals (syntax, field types) get
+/// a generic text, not encoding/json's.
+fn decode_error(raw: &[u8]) -> String {
+    let kind = match gojson::parse_document(raw) {
+        Some(Value::Str(_)) => "string",
+        Some(Value::Num(_)) => "number",
+        Some(Value::Array(_)) => "array",
+        Some(Value::Bool(_)) => "bool",
+        _ => return "invalid message".into(),
+    };
+    format!("json: cannot unmarshal {kind} into Go value of type ws.Event")
+}
+
 /// json.Unmarshal(json.Marshal(event.Data), &T) for a flat struct of
 /// strings and bools: the fields, or None on any error.
 fn decode_data(data: &Option<String>, spec: &[(&str, Kind)]) -> Option<Vec<gojson::Field>> {
@@ -166,30 +183,34 @@ fn decode_data(data: &Option<String>, spec: &[(&str, Kind)]) -> Option<Vec<gojso
 /// Client.handleEvent.
 pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]) -> After {
     let Some((op, data)) = decode_event(raw) else {
-        eprintln!(
-            "WARN ws.dispatch invalid message from client user_id={}",
-            client.user_id
+        crate::logx::warn(
+            "ws.dispatch",
+            "invalid message from client",
+            &[("user_id", &client.user_id), ("err", &decode_error(raw))],
         );
         return After::Nothing;
     };
     if client.is_bot && op != "heartbeat" {
-        eprintln!(
-            "WARN ws.dispatch bot inbound op rejected user_id={} op={op:?}",
-            client.user_id
+        crate::logx::warn(
+            "ws.dispatch",
+            "bot inbound op rejected",
+            &[("user_id", &client.user_id), ("op", &op)],
         );
         return After::Nothing;
     }
     if !limiter.allow(&op) {
-        eprintln!(
-            "WARN ws.dispatch rate limit exceeded, event dropped user_id={} op={op:?}",
-            client.user_id
+        crate::logx::warn(
+            "ws.dispatch",
+            "rate limit exceeded, event dropped",
+            &[("user_id", &client.user_id), ("op", &op)],
         );
         return After::Nothing;
     }
     if !KNOWN_OPS.contains(&op.as_str()) {
-        eprintln!(
-            "WARN ws.dispatch unknown op from client user_id={} op={op:?}",
-            client.user_id
+        crate::logx::warn(
+            "ws.dispatch",
+            "unknown op from client",
+            &[("user_id", &client.user_id), ("op", &op)],
         );
         return After::Nothing;
     }
@@ -215,6 +236,8 @@ pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]
         | "voice_move_user"
         | "voice_disconnect_user"
         | "screen_share_watch" => voice_op(client, &op, &data),
+        "game_activity_update" => game_activity_update(client, &data),
+        "game_join_offer" => game_join_offer(client, data),
         _ => {}
     }
     After::Nothing
@@ -265,6 +288,54 @@ fn voice_op(client: &Client, op: &str, data: &Option<String>) {
         .submit(&user.clone(), crate::voice::ops::run(user, info, parsed));
 }
 
+/// handleGameActivityUpdate + QueueGameActivityUpdate: a valid payload
+/// takes the connection's next activity sequence and goes to the game
+/// service in the user's ordered callbacks.
+fn game_activity_update(client: &Client, data: &Option<String>) {
+    let Some(game) = crate::game::wire::remarshal(data.as_deref())
+        .and_then(|raw| crate::game::wire::decode_update(&raw))
+    else {
+        return;
+    };
+    let seq = client
+        .activity_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    let user = client.user_id.clone();
+    if !super::game_connection_has(&user, client.id) {
+        return;
+    }
+    HUB.serial.submit(
+        &user.clone(),
+        crate::game::hub_update(user, client.id, seq, game),
+    );
+}
+
+/// handleGameJoinOffer: the offer goes to the game join service in the
+/// user's ordered callbacks; its state answers this connection only.
+fn game_join_offer(client: &Arc<Client>, data: Option<String>) {
+    let user = client.user_id.clone();
+    if !super::game_connection_has(&user, client.id) {
+        return;
+    }
+    let c = client.clone();
+    HUB.serial.submit(&user.clone(), async move {
+        if !super::game_connection_has(&c.user_id, c.id) {
+            return;
+        }
+        if let Some(state) = crate::game::hub_offer(user, c.id, data).await {
+            c.send_event(
+                Frame {
+                    op: "game_join_offer_state",
+                    data: &state,
+                    ..Frame::default()
+                }
+                .to_json(),
+            );
+        }
+    });
+}
+
 /// handlePresenceUpdate.
 fn presence_update(client: &Client, data: &Option<String>) {
     let Some(f) = decode_data(
@@ -279,9 +350,10 @@ fn presence_update(client: &Client, data: &Option<String>) {
     };
     let status = f[1].string();
     if !matches!(status.as_str(), "online" | "idle" | "dnd" | "offline") {
-        eprintln!(
-            "WARN ws.dispatch invalid presence status from client user_id={} status={status:?}",
-            client.user_id
+        crate::logx::warn(
+            "ws.dispatch",
+            "invalid presence status from client",
+            &[("user_id", &client.user_id), ("status", &status)],
         );
         return;
     }
@@ -417,6 +489,11 @@ mod tests {
         assert_eq!(decode_event(br#"{"op":"x","seq":"1"}"#), None);
         assert_eq!(decode_event(b"[1]"), None);
         assert_eq!(decode_event(b"{"), None);
+        assert_eq!(decode_event(b" null "), Some((String::new(), None)));
+        assert_eq!(
+            decode_error(br#""x""#),
+            "json: cannot unmarshal string into Go value of type ws.Event"
+        );
         let f = decode_data(
             &Some(r#"{"status":"idle","is_auto":true}"#.into()),
             &[("status", Kind::Str), ("is_auto", Kind::Bool)],

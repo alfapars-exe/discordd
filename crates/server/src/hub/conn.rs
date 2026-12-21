@@ -10,6 +10,7 @@
 
 use super::inbound::{self, After, RateLimiter};
 use super::{Client, Frame, HUB, Kick, UserInfo, add_client, remove_client};
+use crate::admin::applog::Level;
 use crate::auth::handlers::query_get;
 use crate::goresp::{self, Obj, Sentinel, json_string};
 use crate::web::{App, Ctx, HandlerFuture};
@@ -75,6 +76,18 @@ fn http_error(status: StatusCode, text: &str) -> Response<Body> {
     goresp::http_error(status, text)
 }
 
+/// Hub.logEvent for a warn or error event: logx.EmitAppEvent through the
+/// `ws.hub` logger (the info events go straight to the app log).
+fn log_event(
+    level: Level,
+    category: &str,
+    user: Option<&str>,
+    message: &str,
+    meta: &[(&str, &str)],
+) {
+    crate::logx::app_event("ws.hub", level, category, user, message, meta);
+}
+
 // ---------------------------------------------------------------- gorilla's checks
 
 /// tokenListContainsValue: a comma-separated token in any of the values,
@@ -108,7 +121,11 @@ fn check_origin(headers: &HeaderMap) -> bool {
     if ALLOWED_ORIGINS.contains(&origin) {
         return true;
     }
-    eprintln!("WARN ws.handler rejected connection: origin not allowed origin={origin:?}");
+    crate::logx::warn(
+        "ws.handler",
+        "rejected connection: origin not allowed",
+        &[("origin", &format!("{origin:?}"))],
+    );
     false
 }
 
@@ -140,6 +157,11 @@ fn url_host(s: &str) -> Option<String> {
 
 /// Upgrader.Upgrade's refusals, in its order; None when it would upgrade.
 fn handshake_refusal(parts: &Parts) -> Option<Response<Body>> {
+    handshake_error(parts).map(|(res, _)| res)
+}
+
+/// handshake_refusal with gorilla's error text.
+fn handshake_error(parts: &Parts) -> Option<(Response<Body>, &'static str)> {
     let h = &parts.headers;
     let refuse = |status: StatusCode| {
         let mut res = http_error(status, status.canonical_reason().unwrap_or(""));
@@ -148,22 +170,46 @@ fn handshake_refusal(parts: &Parts) -> Option<Response<Body>> {
         res
     };
     if !token_list_contains(h, "connection", "upgrade") {
-        return Some(refuse(StatusCode::BAD_REQUEST));
+        return Some((
+            refuse(StatusCode::BAD_REQUEST),
+            concat!(
+                "websocket: the client is not using the websocket protocol: ",
+                "'upgrade' token not found in 'Connection' header"
+            ),
+        ));
     }
     if !token_list_contains(h, "upgrade", "websocket") {
         let mut res = refuse(StatusCode::UPGRADE_REQUIRED);
         res.headers_mut()
             .insert("upgrade", HeaderValue::from_static("websocket"));
-        return Some(res);
+        return Some((
+            res,
+            concat!(
+                "websocket: the client is not using the websocket protocol: ",
+                "'websocket' token not found in 'Upgrade' header"
+            ),
+        ));
     }
     if parts.method != Method::GET {
-        return Some(refuse(StatusCode::METHOD_NOT_ALLOWED));
+        return Some((
+            refuse(StatusCode::METHOD_NOT_ALLOWED),
+            concat!(
+                "websocket: the client is not using the websocket protocol: ",
+                "request method is not GET"
+            ),
+        ));
     }
     if !token_list_contains(h, "sec-websocket-version", "13") {
-        return Some(refuse(StatusCode::BAD_REQUEST));
+        return Some((
+            refuse(StatusCode::BAD_REQUEST),
+            "websocket: unsupported version: 13 not found in 'Sec-Websocket-Version' header",
+        ));
     }
     if !check_origin(h) {
-        return Some(refuse(StatusCode::FORBIDDEN));
+        return Some((
+            refuse(StatusCode::FORBIDDEN),
+            "websocket: request origin not allowed by Upgrader.CheckOrigin",
+        ));
     }
     let key = h
         .get("sec-websocket-key")
@@ -173,7 +219,10 @@ fn handshake_refusal(parts: &Parts) -> Option<Response<Body>> {
         .decode(key)
         .is_ok_and(|d| d.len() == 16);
     if !valid {
-        return Some(refuse(StatusCode::BAD_REQUEST));
+        return Some((
+            refuse(StatusCode::BAD_REQUEST),
+            "websocket: not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 encoded value of 16-byte in length",
+        ));
     }
     None
 }
@@ -202,18 +251,45 @@ pub fn handle_connection(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
         let (parts, _body) = ctx.request.into_parts();
         let query = parts.uri.query().map(str::to_string);
+        // r.RemoteAddr, for the refusal events.
+        let ctx_remote = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0.to_string())
+            .unwrap_or_default();
 
         // resolveConnectionAuth: the one-shot ticket, else the legacy token.
         let ticket = query_get(query.as_deref(), "ticket");
         let (user_id, token_version, session_id) = if !ticket.is_empty() {
             match app.auth.ws_tickets.consume(&ticket) {
                 Some(t) => (t.user_id, t.token_version, t.session_id),
-                None => return http_error(StatusCode::UNAUTHORIZED, "invalid ticket"),
+                None => {
+                    log_event(
+                        Level::Warn,
+                        "auth",
+                        None,
+                        "WS connect: invalid ticket",
+                        &[("error", "invalid or expired ws ticket")],
+                    );
+                    return http_error(StatusCode::UNAUTHORIZED, "invalid ticket");
+                }
             }
         } else {
             let legacy = std::env::var("HICHAT_ALLOW_LEGACY_WS_TOKEN").is_ok_and(|v| v == "1");
             let token = query_get(query.as_deref(), "token");
             if !token.is_empty() && !legacy {
+                let agent = parts
+                    .headers
+                    .get("user-agent")
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                    .unwrap_or_default();
+                log_event(
+                    Level::Warn,
+                    "auth",
+                    None,
+                    "WS connect blocked: legacy ?token= path rejected (set HICHAT_ALLOW_LEGACY_WS_TOKEN=1 during rollout)",
+                    &[("remote_addr", &ctx_remote), ("user_agent", &agent)],
+                );
                 return http_error(
                     StatusCode::UNAUTHORIZED,
                     "legacy token path disabled — use /api/auth/ws-ticket",
@@ -223,9 +299,24 @@ pub fn handle_connection(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 return http_error(StatusCode::UNAUTHORIZED, "missing ticket");
             }
             let Some(claims) = app.auth.parse_access_token(&token) else {
+                // Go's error is the JWT library's; it is not reproduced.
+                log_event(
+                    Level::Warn,
+                    "auth",
+                    None,
+                    "WS connect: invalid token",
+                    &[("error", "invalid token")],
+                );
                 return http_error(StatusCode::UNAUTHORIZED, "invalid token");
             };
             if !claims.scope.is_empty() {
+                log_event(
+                    Level::Warn,
+                    "auth",
+                    Some(&claims.user_id),
+                    "WS connect blocked: scoped token presented",
+                    &[("scope", &claims.scope), ("remote_addr", &ctx_remote)],
+                );
                 return http_error(
                     StatusCode::UNAUTHORIZED,
                     "token scope not valid for websocket",
@@ -248,20 +339,67 @@ pub fn handle_connection(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Ok(mut conn) => crate::auth::repo::user_by_id(&mut conn, &user_id).await,
             Err(e) => Err(e),
         };
-        let Ok(Some(user)) = user else {
-            eprintln!("ERROR ws.handler user info fetch failed user_id={user_id}");
-            return http_error(StatusCode::UNAUTHORIZED, "user not found");
+        let user = match user {
+            Ok(Some(user)) => user,
+            other => {
+                let err = match other {
+                    Err(e) => crate::redact::redact_secrets(&e.to_string()),
+                    _ => "user not found".to_string(),
+                };
+                crate::logx::error(
+                    "ws.handler",
+                    "user info fetch failed",
+                    &[("user_id", &user_id), ("err", &err)],
+                );
+                log_event(
+                    Level::Error,
+                    "ws",
+                    Some(&user_id),
+                    "WS connect: user lookup failed",
+                    &[("error", &err)],
+                );
+                return http_error(StatusCode::UNAUTHORIZED, "user not found");
+            }
         };
         if token_version < user.token_version {
+            log_event(
+                Level::Warn,
+                "auth",
+                Some(&user_id),
+                "WS connect blocked: token revoked",
+                &[],
+            );
             return http_error(StatusCode::UNAUTHORIZED, "token revoked");
         }
         if user.is_platform_banned {
+            log_event(
+                Level::Warn,
+                "auth",
+                Some(&user_id),
+                "WS connect blocked: account suspended",
+                &[],
+            );
             return http_error(StatusCode::FORBIDDEN, "account suspended");
         }
         if user.is_bot {
+            log_event(
+                Level::Warn,
+                "auth",
+                Some(&user_id),
+                "WS connect blocked: bot on human gateway",
+                &[],
+            );
             return http_error(StatusCode::FORBIDDEN, "bots must use the bot gateway");
         }
 
+        if let Some((res, err)) = handshake_error(&parts) {
+            crate::logx::error(
+                "ws.handler",
+                "websocket upgrade failed",
+                &[("user_id", &user_id), ("err", err)],
+            );
+            return res;
+        }
         let pool = app.auth.pool.clone();
         upgrade(parts, move |socket| async move {
             run_human(app, pool, socket, user, session_id).await;
@@ -402,6 +540,9 @@ async fn run_human(
         }
         .to_json(),
     );
+    // RequestGameActivitySnapshot, after ready, in the user's callbacks.
+    HUB.serial
+        .submit(&user.id, crate::game::hub_snapshot(user.id.clone()));
     // sendVoiceStatesSync: the filtered snapshot at its revision.
     let sync = crate::voice::handlers::states_sync(&user.id, &sync_servers).await;
     client.send_event(

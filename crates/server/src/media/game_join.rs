@@ -1,13 +1,9 @@
-//! handlers/game_join.go: identity, limiter and request checks.
-//!
-//! GameJoinService keeps the offers (published over the WebSocket game
-//! activity channel) and the tickets in memory. Until the hub is ported no
-//! client can publish an offer, so both maps are always empty here and every
-//! route answers what Go answers with no offer and no ticket: targets are
-//! not joinable, a mint finds no offer, a consume finds no ticket. The spots
-//! that read that state are marked `// HUB:`.
+//! handlers/game_join.go: identity, limiter and request checks over
+//! GameJoinService (`crate::game::join`), which keeps the offers hosts make
+//! over the WebSocket (`game_join_offer`) and the one-use tickets.
 
 use crate::auth::handlers::read_body;
+use crate::game::join::{self, JoinContext, JoinError};
 use crate::gojson::{self, Value};
 use crate::goresp::{self, GoError, Sentinel};
 use crate::web::{App, Ctx, HandlerFuture};
@@ -20,8 +16,8 @@ fn bare(ctx: &Ctx, s: Sentinel) -> Response<Body> {
 }
 
 /// GameJoinHandler.identity: the bearer token again, a full session, the
-/// user as stored and the account's lifecycle.
-async fn identity(app: &App, authorization: &[u8]) -> Result<String, GoError> {
+/// user as stored and the account's lifecycle. The user and the session.
+async fn identity(app: &App, authorization: &[u8]) -> Result<(String, String), GoError> {
     let unauthorized = || GoError::bare(Sentinel::Unauthorized);
     let internal = |_| GoError::bare(Sentinel::Internal);
     let Some(token) = authorization.strip_prefix(b"Bearer ") else {
@@ -62,14 +58,14 @@ async fn identity(app: &App, authorization: &[u8]) -> Result<String, GoError> {
     .await
     .map_err(internal)?;
     match row {
-        Some(None) => Ok(user.id),
+        Some(None) => Ok((user.id, claims.session_id)),
         Some(Some(_)) => Err(unauthorized()),
         None => Err(GoError::bare(Sentinel::NotFound)),
     }
 }
 
-/// identity for a handler: the user, or the pkg.Error response.
-async fn actor(app: &App, ctx: &mut Ctx) -> Result<String, Response<Body>> {
+/// identity for a handler: the user and session, or the pkg.Error response.
+async fn actor(app: &App, ctx: &mut Ctx) -> Result<(String, String), Response<Body>> {
     let authorization = ctx
         .request
         .headers()
@@ -129,56 +125,54 @@ fn set_str(dst: &mut String, v: Value) -> Option<()> {
     }
 }
 
-/// services.GameJoinContext.
-#[derive(Default)]
-struct JoinContext {
-    target_user_id: String,
-    context: String,
-    server_id: String,
-    channel_id: String,
-}
-
 const CONTEXT_FIELDS: [&str; 4] = ["target_user_id", "context", "server_id", "channel_id"];
 
-impl JoinContext {
-    fn set(&mut self, index: usize, v: Value) -> Option<()> {
-        let dst = match index {
-            0 => &mut self.target_user_id,
-            1 => &mut self.context,
-            2 => &mut self.server_id,
-            _ => &mut self.channel_id,
-        };
-        set_str(dst, v)
-    }
+/// Sets one GameJoinContext field from its JSON value.
+fn set_context(c: &mut JoinContext, index: usize, v: Value) -> Option<()> {
+    let dst = match index {
+        0 => &mut c.target_user_id,
+        1 => &mut c.context,
+        2 => &mut c.server_id,
+        _ => &mut c.channel_id,
+    };
+    set_str(dst, v)
+}
 
-    /// GameJoinContext.Valid.
-    fn valid(&self) -> bool {
-        !self.target_user_id.is_empty()
-            && self.target_user_id.len() <= 256
-            && ((self.context == "friend"
-                && self.server_id.is_empty()
-                && self.channel_id.is_empty())
-                || (self.context == "voice"
-                    && !self.server_id.is_empty()
-                    && !self.channel_id.is_empty()
-                    && self.server_id.len() <= 256
-                    && self.channel_id.len() <= 256))
+/// gameJoinError: ErrGameJoinExpired is 410 GAME_JOIN_EXPIRED, the rest
+/// pkg.Error.
+fn join_error(ctx: &Ctx, e: JoinError) -> Response<Body> {
+    match e {
+        JoinError::Expired => {
+            goresp::error_code(StatusCode::GONE, "game join expired", "GAME_JOIN_EXPIRED")
+        }
+        JoinError::Go(e) => goresp::error(&e, &ctx.request_id),
     }
 }
 
-/// json.Unmarshal of a uint64.
-fn is_uint64(v: &Value) -> bool {
+/// pkg.JSON with Cache-Control: no-store.
+fn no_store(status: StatusCode, data: &str) -> Response<Body> {
+    let mut res = goresp::success(status, data);
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// json.Unmarshal of a uint64 (null leaves it).
+fn set_uint64(dst: &mut u64, v: &Value) -> Option<()> {
     match v {
-        Value::Null => true,
-        Value::Num(n) => n.parse::<u64>().is_ok(),
-        _ => false,
+        Value::Null => Some(()),
+        Value::Num(n) => {
+            *dst = n.parse::<u64>().ok()?;
+            Some(())
+        }
+        _ => None,
     }
 }
 
 /// POST /api/game-join/targets.
 pub fn targets(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
-        let user = match actor(&app, &mut ctx).await {
+        let (user, _) = match actor(&app, &mut ctx).await {
             Ok(u) => u,
             Err(res) => return res,
         };
@@ -201,7 +195,11 @@ pub fn targets(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                                     Value::Null => {}
                                     Value::Object(fields) => {
                                         for (k, v) in fields {
-                                            c.set(gojson::field_index(&CONTEXT_FIELDS, &k)?, v)?;
+                                            set_context(
+                                                &mut c,
+                                                gojson::field_index(&CONTEXT_FIELDS, &k)?,
+                                                v,
+                                            )?;
                                         }
                                     }
                                     _ => return None,
@@ -221,26 +219,16 @@ pub fn targets(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         if expected != user {
             return bare(&ctx, Sentinel::Conflict);
         }
-        if list.is_empty() || list.len() > 32 || list.iter().any(|c| !c.valid()) {
+        if list.is_empty() || list.len() > 32 {
             return bare(&ctx, Sentinel::BadRequest);
         }
-        // HUB: GameJoinService.Target reads the in-memory game offers; with
-        // none, every target comes back as it was sent, not joinable.
-        let items: Vec<String> = list
-            .iter()
-            .map(|c| {
-                let mut o = goresp::Obj::new()
-                    .str("target_user_id", &c.target_user_id)
-                    .str("context", &c.context);
-                if !c.server_id.is_empty() {
-                    o = o.str("server_id", &c.server_id);
-                }
-                if !c.channel_id.is_empty() {
-                    o = o.str("channel_id", &c.channel_id);
-                }
-                o.bool("joinable", false).finish()
-            })
-            .collect();
+        let mut items = Vec::with_capacity(list.len());
+        for c in &list {
+            if !c.valid() {
+                return bare(&ctx, Sentinel::BadRequest);
+            }
+            items.push(join::target(&user, c).await);
+        }
         if let Err(res) = actor(&app, &mut ctx).await {
             return res;
         }
@@ -254,7 +242,7 @@ pub fn targets(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
 /// POST /api/game-join/tickets.
 pub fn mint(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
-        let user = match actor(&app, &mut ctx).await {
+        let (user, session) = match actor(&app, &mut ctx).await {
             Ok(u) => u,
             Err(res) => return res,
         };
@@ -264,6 +252,7 @@ pub fn mint(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         let parsed = decode(&mut ctx).await.and_then(|members| {
             let mut c = JoinContext::default();
             let mut expected = String::new();
+            let mut revision = 0u64;
             let names = [
                 "target_user_id",
                 "context",
@@ -274,36 +263,34 @@ pub fn mint(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             ];
             for (key, value) in members {
                 match gojson::field_index(&names, &key)? {
-                    i @ 0..=3 => c.set(i, value)?,
+                    i @ 0..=3 => set_context(&mut c, i, value)?,
                     4 => set_str(&mut expected, value)?,
-                    _ => {
-                        if !is_uint64(&value) {
-                            return None;
-                        }
-                    }
+                    _ => set_uint64(&mut revision, &value)?,
                 }
             }
-            Some((c, expected))
+            Some((c, expected, revision))
         });
-        let Some((c, expected)) = parsed else {
+        let Some((c, expected, revision)) = parsed else {
             return bare(&ctx, Sentinel::BadRequest);
         };
         if expected != user {
             return bare(&ctx, Sentinel::Conflict);
         }
-        if user == c.target_user_id || !c.valid() {
-            return bare(&ctx, Sentinel::Forbidden);
+        let ticket = match join::mint(&user, &session, &c, revision).await {
+            Ok(t) => t,
+            Err(e) => return join_error(&ctx, e),
+        };
+        if let Err(res) = actor(&app, &mut ctx).await {
+            return res;
         }
-        // HUB: currentOfferLocked reads the target's in-memory offer; there
-        // is none (pkg.ErrNotFound).
-        bare(&ctx, Sentinel::NotFound)
+        no_store(StatusCode::CREATED, &ticket)
     })
 }
 
 /// POST /api/game-join/tickets/consume.
 pub fn consume(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
-        let user = match actor(&app, &mut ctx).await {
+        let (user, session) = match actor(&app, &mut ctx).await {
             Ok(u) => u,
             Err(res) => return res,
         };
@@ -326,9 +313,13 @@ pub fn consume(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         if expected != user {
             return bare(&ctx, Sentinel::Conflict);
         }
-        // HUB: the tickets live in GameJoinService's memory, which holds
-        // none: a malformed and an unknown ticket are both pkg.ErrNotFound.
-        let _ = ticket;
-        bare(&ctx, Sentinel::NotFound)
+        let consumed = match join::consume(&user, &session, &ticket).await {
+            Ok(r) => r,
+            Err(e) => return join_error(&ctx, e),
+        };
+        if let Err(res) = actor(&app, &mut ctx).await {
+            return res;
+        }
+        no_store(StatusCode::OK, &consumed)
     })
 }
