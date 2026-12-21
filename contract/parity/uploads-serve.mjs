@@ -1,0 +1,171 @@
+// GET /api/uploads/... on a fresh database: the path rules, who may read
+// what (channel, group DM, DM, report and feedback attachments, the public
+// asset columns, the soundboard/ and badges/ prefixes), the Bearer header
+// and the hichat_media cookie, the sniffed type and the inline/attachment
+// split, and http.ServeContent: Last-Modified, the conditional headers,
+// single and multipart ranges, 416s and HEAD.
+// Usage: node contract/parity/uploads-serve.mjs <server-exe> <port>
+// Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
+import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { open } from "./harness.mjs";
+
+const [exe, port] = process.argv.slice(2);
+const h = await open(exe, port);
+const { q, users, as } = h;
+const base = `http://127.0.0.1:${port}`;
+const dir = join(h.runDir, "data", "uploads");
+const MTIME = new Date("2025-12-21T10:00:00.250Z");
+
+const put = (name, bytes) => {
+  const p = join(dir, ...name.split("/"));
+  mkdirSync(join(p, ".."), { recursive: true });
+  writeFileSync(p, bytes);
+  utimesSync(p, MTIME, MTIME);
+};
+const HEADERS = ["content-type", "content-disposition", "cache-control", "x-content-type-options", "content-security-policy",
+  "accept-ranges", "content-range", "last-modified", "content-length", "content-encoding", "etag"];
+const get = async (path, headers = {}, method = "GET") => {
+  const r = await fetch(base + path, { method, headers });
+  const buf = Buffer.from(await r.arrayBuffer());
+  const hs = {};
+  let boundary = null;
+  for (const k of HEADERS) {
+    let v = r.headers.get(k);
+    if (k === "content-type" && v?.startsWith("multipart/byteranges; boundary=")) {
+      boundary = v.slice(31);
+      v = "multipart/byteranges; boundary=B";
+    }
+    if (k === "content-security-policy" && v && v !== "sandbox") v = "csp";
+    hs[k] = v;
+  }
+  let body = buf.toString("latin1");
+  if (boundary) body = body.split(boundary).join("B");
+  if (body.length > 300) body = `${buf.length} bytes sha256 ${createHash("sha256").update(buf).digest("hex").slice(0, 16)}`;
+  return [r.status, hs, h.anon(body)];
+};
+
+const out = {};
+try {
+  await h.register(["alice", "bob", "carol", "admin"]);
+  const id = (u) => users[u].id;
+  q(`UPDATE users SET is_platform_admin=1 WHERE username='admin'`);
+  // The media cookie of a fresh login.
+  const login = await fetch(`${base}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.7" },
+    body: JSON.stringify({ username: "bob", password: "password123" }) });
+  const media = (login.headers.getSetCookie?.() ?? []).map((c) => c.split(";")[0]).find((c) => c.startsWith("hichat_media=")) ?? "";
+  out.mediaCookie = media ? "set" : `missing ${login.status}`;
+
+  // Files on disk.
+  const png = Buffer.concat([Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"), Buffer.alloc(40, 7)]);
+  put("0123456789abcdef_avatar.png", png);
+  put("fedcba9876543210_page.html", "<html><body>hi</body></html>");
+  const TXT = "1111111111111111_caf\u00e9 'x';.txt";
+  put(TXT, "hello text file body\n");
+  put("2222222222222222_clip.ogg", Buffer.concat([Buffer.from("OggS\0"), Buffer.alloc(20, 1)]));
+  put("3333333333333333_doc.bin", Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+  put("soundboard/aaaaaaaaaaaaaaaa_horn.mp3", Buffer.concat([Buffer.from("ID3"), Buffer.alloc(30, 2)]));
+  put("badges/b.png", png);
+  put("4444444444444444_chan.png", png);
+  put("5555555555555555_dm.png", png);
+  put("6666666666666666_report.png", png);
+  put("7777777777777777_fb.png", png);
+  put("8888888888888888_group.png", png);
+  put("9999999999999999_orphan.png", png);
+  put("emojis/abababababababab.png", png);
+  put("0000000000000000_", "x");
+  mkdirSync(join(dir, "adir"), { recursive: true });
+
+  q(`UPDATE users SET avatar_url='/api/uploads/0123456789abcdef_avatar.png', banner_url='/api/uploads/fedcba9876543210_page.html',
+       wallpaper_url='/api/uploads/${TXT.replace(/'/g, "''")}' WHERE username='alice'`);
+  q(`INSERT INTO servers(id,name,owner_id,icon_url,banner_url) VALUES ('s1','S1','${id("alice")}','/api/uploads/2222222222222222_clip.ogg','/api/uploads/3333333333333333_doc.bin')`);
+  q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${id("alice")}'), ('s1','${id("bob")}')`);
+  q(`INSERT INTO roles(id,server_id,name,color,position,permissions,is_default) VALUES ('r1','s1','@everyone','#000000',0,${(1 << 11) | (1 << 12)},1)`);
+  q(`INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${id("bob")}','r1','s1')`);
+  q(`INSERT INTO channels(id,server_id,name,type,position) VALUES ('c1','s1','general','text',0)`);
+  // A thread without a parent: the permission lookup fails.
+  q(`INSERT INTO channels(id,server_id,name,type,position) VALUES ('t1','s1','thread','thread',1)`);
+  q(`INSERT INTO messages(id,channel_id,user_id,content) VALUES ('m1','c1','${id("alice")}','hi'), ('m2','t1','${id("alice")}','hi')`);
+  q(`INSERT INTO attachments(id,message_id,filename,file_url) VALUES ('a1','m1','chan.png','/api/uploads/4444444444444444_chan.png'),
+       ('a2','m2','orphan.png','/api/uploads/9999999999999999_orphan.png')`);
+  q(`INSERT INTO dm_channels(id,user1_id,user2_id) VALUES ('dm1','${id("alice")}','${id("bob")}')`);
+  q(`INSERT INTO dm_messages(id,dm_channel_id,user_id,content) VALUES ('dmm1','dm1','${id("alice")}','x')`);
+  q(`INSERT INTO dm_attachments(id,dm_message_id,filename,file_url) VALUES ('da1','dmm1','dm.png','/api/uploads/5555555555555555_dm.png')`);
+  q(`INSERT INTO reports(id,reporter_id,reported_user_id,reason,description) VALUES ('rp1','${id("bob")}','${id("alice")}','spam','d')`);
+  q(`INSERT INTO report_attachments(id,report_id,filename,file_url) VALUES ('ra1','rp1','report.png','/api/uploads/6666666666666666_report.png')`);
+  q(`INSERT INTO feedback_tickets(id,user_id,type,subject,content) VALUES ('ft1','${id("carol")}','bug','s','c')`);
+  q(`INSERT INTO feedback_attachments(id,ticket_id,filename,file_url) VALUES ('fa1','ft1','fb.png','/api/uploads/7777777777777777_fb.png')`);
+  q(`INSERT INTO group_dm_channels(id,owner_id,name,call_room_key) VALUES ('g1','${id("carol")}','G','k1')`);
+  q(`INSERT INTO group_dm_members(group_id,user_id) VALUES ('g1','${id("carol")}')`);
+  q(`INSERT INTO group_dm_messages(id,group_id,user_id,content,key_epoch) VALUES ('gm1','g1','${id("carol")}','x',1)`);
+  q(`INSERT INTO group_dm_attachments(id,group_message_id,filename,file_url) VALUES ('ga1','gm1','group.png','/api/uploads/8888888888888888_group.png')`);
+  q(`INSERT INTO server_emojis(id,server_id,name,display_name,file_url) VALUES ('e1','s1','party','Party','/api/uploads/emojis/abababababababab.png')`);
+
+  // ---- path rules
+  for (const p of ["", "..", "a/../b", "a\\b", "%5Cx", "a//b", "./x", "x/", "%2e%2e/x", "adir", "missing.png", "0000000000000000_"]) {
+    out[`path ${p}`] = await get(`/api/uploads/${p}`);
+  }
+  // ---- public assets and their types
+  const av = "/api/uploads/0123456789abcdef_avatar.png";
+  out.avatar = await get(av);
+  out.avatarHead = await get(av, {}, "HEAD");
+  out.html = await get("/api/uploads/fedcba9876543210_page.html");
+  out.text = await get(`/api/uploads/${encodeURIComponent(TXT)}`);
+  out.ogg = await get("/api/uploads/2222222222222222_clip.ogg");
+  out.bin = await get("/api/uploads/3333333333333333_doc.bin");
+  out.sound = await get("/api/uploads/soundboard/aaaaaaaaaaaaaaaa_horn.mp3");
+  out.soundMissing = await get("/api/uploads/soundboard/missing.mp3");
+  out.badge = await get("/api/uploads/badges/b.png");
+  out.emoji = await get("/api/uploads/emojis/abababababababab.png");
+  out.post = await get(av, {}, "POST");
+
+  // ---- attachments and who may read them
+  const auth = (u) => as(u);
+  for (const [k, p] of [["chan", "4444444444444444_chan.png"], ["orphan", "9999999999999999_orphan.png"], ["dm", "5555555555555555_dm.png"],
+    ["report", "6666666666666666_report.png"], ["fb", "7777777777777777_fb.png"], ["group", "8888888888888888_group.png"]]) {
+    const path = `/api/uploads/${p}`;
+    out[`${k} anon`] = await get(path);
+    for (const u of ["alice", "bob", "carol", "admin"]) out[`${k} ${u}`] = await get(path, auth(u));
+    out[`${k} cookie`] = await get(path, { Cookie: `a=1; ${media}` });
+  }
+  out.badBearer = await get("/api/uploads/4444444444444444_chan.png", { Authorization: "Bearer nope", Cookie: media });
+  out.basicAuth = await get("/api/uploads/4444444444444444_chan.png", { Authorization: "Basic x", Cookie: media });
+  out.quotedCookie = await get("/api/uploads/4444444444444444_chan.png", { Cookie: media.replace("=", '="') + '"' });
+  out.botCookie = await get("/api/uploads/4444444444444444_chan.png", { Cookie: "hichat_media=hb_abc" });
+
+  // ---- conditionals
+  const lm = "Sun, 21 Dec 2025 10:00:00 GMT";
+  const cond = {
+    ims: { "If-Modified-Since": lm },
+    imsOld: { "If-Modified-Since": "Sat, 20 Dec 2025 10:00:00 GMT" },
+    imsBad: { "If-Modified-Since": "yesterday" },
+    imsRfc850: { "If-Modified-Since": "Sunday, 21-Dec-25 10:00:00 GMT" },
+    imsAnsi: { "If-Modified-Since": "Sun Dec 21 10:00:00 2025" },
+    ius: { "If-Unmodified-Since": "Sat, 20 Dec 2025 10:00:00 GMT" },
+    iusOk: { "If-Unmodified-Since": lm },
+    ifMatch: { "If-Match": '"abc"' },
+    ifMatchStar: { "If-Match": "*" },
+    inmStar: { "If-None-Match": "*" },
+    inmTag: { "If-None-Match": '"abc", W/"d"', "If-Modified-Since": lm },
+    range: { Range: "bytes=0-9" },
+    rangeSuffix: { Range: "bytes=-5" },
+    rangeOpen: { Range: "bytes=50-" },
+    rangeMulti: { Range: "bytes=0-1, 4-6" },
+    rangeOverlapBig: { Range: "bytes=0-, 0-" },
+    range416: { Range: "bytes=999-" },
+    rangeBad: { Range: "bytes=5-2" },
+    rangeUnit: { Range: "items=0-1" },
+    rangeEmpty: { Range: "bytes=" },
+    ifRangeDate: { Range: "bytes=0-3", "If-Range": lm },
+    ifRangeOld: { Range: "bytes=0-3", "If-Range": "Sat, 20 Dec 2025 10:00:00 GMT" },
+    ifRangeTag: { Range: "bytes=0-3", "If-Range": '"x"' },
+  };
+  for (const [k, hs] of Object.entries(cond)) out[`cond ${k}`] = await get(av, hs);
+  out.headRange = await get(av, { Range: "bytes=0-3" }, "HEAD");
+  out.rangeHtml = await get("/api/uploads/fedcba9876543210_page.html", { Range: "bytes=0-5,8-9" });
+  out.range416Html = await get("/api/uploads/fedcba9876543210_page.html", { Range: "bytes=500-" });
+} catch (e) {
+  out.crash = String(e.stack);
+}
+h.done(out);

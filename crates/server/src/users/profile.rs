@@ -34,6 +34,12 @@ pub struct ProfilePatch {
     pub bio: Option<String>,
     pub pronouns: Option<String>,
     pub accent_color: Option<String>,
+    // Set only by the avatar and banner uploads (json:"-" in Go).
+    pub avatar_animated_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub banner_animated_url: Option<String>,
+    /// ClearBanner wins over banner_url.
+    pub clear_banner: bool,
 }
 
 const PATCH_FIELDS: [&str; 9] = [
@@ -173,6 +179,9 @@ impl ProfilePatch {
         self.username.is_some()
             || self.display_name.is_some()
             || self.avatar_url.is_some()
+            || self.banner_url.is_some()
+            || self.banner_animated_url.is_some()
+            || self.clear_banner
             || self.bio.is_some()
             || self.pronouns.is_some()
             || self.accent_color.is_some()
@@ -468,7 +477,19 @@ impl Users {
         if let Some(d) = &req.display_name {
             user.display_name = (!d.is_empty()).then(|| d.clone());
         }
-        // avatar_url is always nil here: the handler discards it.
+        // Only the avatar and banner uploads set these (the PATCH handler
+        // drops avatar_url); a missing animated URL clears the old one.
+        if let Some(a) = &req.avatar_url {
+            user.avatar_url = Some(a.clone());
+            user.avatar_animated_url = req.avatar_animated_url.clone();
+        }
+        if req.clear_banner {
+            user.banner_url = None;
+            user.banner_animated_url = None;
+        } else if let Some(b) = &req.banner_url {
+            user.banner_url = Some(b.clone());
+            user.banner_animated_url = req.banner_animated_url.clone();
+        }
         clearable(&mut user.bio, &req.bio);
         clearable(&mut user.pronouns, &req.pronouns);
         clearable(&mut user.accent_color, &req.accent_color);

@@ -175,6 +175,9 @@ async fn main() {
         fatal("backend ownership lost; stopping service");
     });
 
+    // main.go: os.MkdirAll(cfg.Upload.Dir, 0o750), fatal on failure.
+    uploads::create_upload_dir(&uploads::upload_dir_from_env())
+        .unwrap_or_else(|_| fatal("failed to create upload directory"));
     let state = state::State::new(pool.clone(), livekit_configured);
     let social = social::Social::new(pool.clone());
     let users = users::Users::new(pool.clone());
@@ -291,8 +294,11 @@ async fn main() {
             devices,
             groups,
             media,
+            uploads: uploads::Uploads::new(uploads::upload_dir_from_env()),
         },
     ));
+    // svcs.AccountAssetCleanup.Start, before serving.
+    uploads::cleanup::start(app.clone());
     let poller = app.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(state::READINESS_INTERVAL);

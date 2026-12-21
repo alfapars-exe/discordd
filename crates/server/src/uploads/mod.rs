@@ -4,6 +4,48 @@
 
 use std::path::{MAIN_SEPARATOR, PathBuf};
 
+pub mod access;
+pub mod avatar;
+pub mod cleanup;
+pub mod expressions;
+pub mod gif;
+pub mod image;
+pub mod multipart;
+pub mod serve;
+pub mod sniff;
+// The multipart channel/DM/group sends will call it (parity-notes/uploads.md).
+#[allow(dead_code)]
+pub mod storage;
+
+/// The uploads domain: the directory every upload handler writes under.
+pub struct Uploads {
+    pub upload_dir: String,
+    /// cfg.Klipy.APIKey: KLIPY_API_KEY as set, else "".
+    pub klipy_api_key: String,
+    /// The account asset cleanup job's status, for /api/health.
+    pub cleanup: std::sync::Arc<cleanup::Cleanup>,
+}
+
+/// os.MkdirAll(dir, 0o750): an empty path is an error.
+pub fn create_upload_dir(dir: &str) -> std::io::Result<()> {
+    if dir.is_empty() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
+    std::fs::create_dir_all(dir)
+}
+
+impl Uploads {
+    pub fn new(upload_dir: String) -> Self {
+        Uploads {
+            upload_dir,
+            klipy_api_key: std::env::var_os("KLIPY_API_KEY")
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            cleanup: Default::default(),
+        }
+    }
+}
+
 const UPLOAD_URL_PREFIX: &str = "/api/uploads/";
 
 /// cfg.Upload.Dir: UPLOAD_DIR as set (even empty, which turns cleanup off),

@@ -501,5 +501,32 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("Soundboard.Update", crate::media::soundboard::update);
     map.insert("Soundboard.Delete", crate::media::soundboard::delete);
     map.insert("Soundboard.Play", crate::media::soundboard::play);
+    map.insert("UploadDownload.Serve", crate::uploads::serve::serve);
+    {
+        use crate::uploads::avatar as a;
+        map.insert("Avatar.UploadUserAvatar", a::upload_user_avatar);
+        map.insert("Avatar.UploadUserBanner", a::upload_user_banner);
+        map.insert("Avatar.DeleteUserBanner", a::delete_user_banner);
+        map.insert("Avatar.UploadUserWallpaper", a::upload_user_wallpaper);
+        map.insert("Avatar.DeleteUserWallpaper", a::delete_user_wallpaper);
+        map.insert("Avatar.UploadServerIcon", a::upload_server_icon);
+    }
+    map.insert("Gif.Trending", crate::uploads::gif::trending);
+    map.insert("Gif.Search", crate::uploads::gif::search);
+    {
+        use crate::uploads::expressions as x;
+        map.insert("Emoji.List", x::emoji_list);
+        map.insert("Emoji.ListMine", x::emoji_list_mine);
+        map.insert("Emoji.Create", x::emoji_create);
+        map.insert("Emoji.Update", x::emoji_update);
+        map.insert("Emoji.Delete", x::emoji_delete);
+        map.insert("Sticker.List", x::sticker_list);
+        map.insert("Sticker.ListMine", x::sticker_list_mine);
+        map.insert("Sticker.Create", x::sticker_create);
+        map.insert("Sticker.Update", x::sticker_update);
+        map.insert("Sticker.Delete", x::sticker_delete);
+        map.insert("ExpressionClone.CloneEmoji", x::clone_emoji);
+        map.insert("ExpressionClone.CloneSticker", x::clone_sticker);
+    }
     map
 }
