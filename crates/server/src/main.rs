@@ -31,6 +31,7 @@ mod handlers;
 mod hub;
 mod jwt;
 mod maintenance;
+mod media;
 mod messages;
 mod migrate;
 mod mux;
@@ -197,6 +198,13 @@ async fn main() {
     let (delivery_pool, delivery_wake) = messages.delivery_handle();
     messages::delivery::recover(&delivery_pool).await;
     messages::delivery::start(delivery_pool, delivery_wake);
+    let media = media::Media::new(
+        pool.clone(),
+        uploads::upload_dir_from_env(),
+        media::max_upload_from_env().unwrap_or_else(|| fatal("invalid UPLOAD_MAX_SIZE")),
+    );
+    // StartVoiceUsageDelivery.
+    media::voice_usage::start(pool.clone());
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -223,6 +231,7 @@ async fn main() {
             users,
             servers,
             messages,
+            media,
         },
     ));
     let poller = app.clone();
@@ -241,6 +250,7 @@ async fn main() {
             sweeper.auth.sweep();
             sweeper.social.limiter.cleanup();
             sweeper.messages.sweep();
+            sweeper.media.sweep();
         }
     });
 
