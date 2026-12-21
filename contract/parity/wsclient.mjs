@@ -52,6 +52,7 @@ function connect(port, path) {
       socket.on("error", () => {});
       parse();
       c.take = () => c.frames.splice(0);
+      c.send = (v) => socket.write(frameOut(1, JSON.stringify(v)));
       c.end = () => { try { socket.write(frameOut(8, Buffer.from([0x03, 0xe8]))); socket.end(); } catch {} };
       resolve(c);
     });
