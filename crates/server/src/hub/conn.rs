@@ -28,6 +28,9 @@ use tokio::time::Instant;
 
 /// client.go writeWait.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
+/// gorilla conn.go writeWait: the deadline of the control frames gorilla
+/// writes from inside a read (the close echo).
+const CONTROL_WAIT: Duration = Duration::from_secs(1);
 /// client.go pongWait.
 const PONG_WAIT: Duration = Duration::from_secs(90);
 /// client.go pingPeriod.
@@ -837,6 +840,12 @@ async fn pump(
                             .map(|f| (f.code, f.reason.to_string()))
                             .unwrap_or((1005, String::new()));
                         unexpected_close(client, code, &reason);
+                        // gorilla's close handler echoes the Close frame
+                        // before the read returns. tungstenite has the
+                        // echo queued; the next read writes it and ends
+                        // the stream.
+                        let echo = tokio::time::timeout(CONTROL_WAIT, socket.recv());
+                        let _ = unless_dropped(client, echo).await;
                         return;
                     }
                     None => {

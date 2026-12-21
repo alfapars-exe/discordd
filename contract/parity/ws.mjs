@@ -6,8 +6,11 @@
 // outbox delivery of message_create to the channel's readers, channel events,
 // the 32 KB read limit, and the bot gateway (refusals, read-only delivery,
 // inbound ops ignored), the queue waker (its LISTEN connection and a
-// psql-written message delivered through NOTIFY) and, after a restart, the
-// enabled legacy ?token= path. Run once per server and diff.
+// psql-written message delivered through NOTIFY), the close handshake (the
+// Close frame the server echoes) and, after a restart, the enabled legacy
+// ?token= path. Run once per server and diff.
+// HICHAT_WS_KNOWN_DIFFERENCES=1 adds `knownDifferences`: the Close frames
+// whose echo the Rust server cannot make equal (crates/server/parity-notes/hub.md).
 // Every client speaks raw RFC 6455 over node:http, so the refusals' status,
 // headers and body are visible and frames are read exactly as sent. Frames
 // are compared per client and per step as a sorted set (presence callbacks
@@ -36,6 +39,20 @@ function frameOut(opcode, payload) {
   return Buffer.concat([head, mask, body]);
 }
 
+// One frame built by hand: FIN, the RSV bits (0x40, 0x20, 0x10), the opcode,
+// the mask bit and the payload are the caller's.
+function rawFrame({ fin = true, rsv = 0, op, masked = true, payload = "" }) {
+  const data = Buffer.from(payload);
+  const bit = masked ? 0x80 : 0;
+  const head = [(fin ? 0x80 : 0) | rsv | op];
+  if (data.length < 126) head.push(bit | data.length);
+  else head.push(bit | 126, data.length >> 8, data.length & 0xff);
+  if (!masked) return Buffer.concat([Buffer.from(head), data]);
+  const mask = randomBytes(4);
+  return Buffer.concat([Buffer.from(head), mask, Buffer.from(data.map((b, i) => b ^ mask[i % 4]))]);
+}
+const closePayload = (code, reason = "") => Buffer.concat([Buffer.from([code >> 8, code & 0xff]), Buffer.from(reason)]);
+
 const pick = (hdrs) => ({ type: hdrs["content-type"] ?? null, version: hdrs["sec-websocket-version"] ?? null, upgrade: hdrs["upgrade"] ?? null, nosniff: hdrs["x-content-type-options"] ?? null });
 
 function connect(path, headers = {}, method = "GET") {
@@ -52,7 +69,7 @@ function connect(path, headers = {}, method = "GET") {
     });
     req.on("upgrade", (res, socket, head) => {
       const c = { status: res.statusCode, accept: res.headers["sec-websocket-accept"] === createHash("sha1").update(all["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64"),
-        extra: Object.keys(res.headers).filter((k) => !["upgrade", "connection", "sec-websocket-accept", "date"].includes(k)).sort(), frames: [], closed: null, socket };
+        extra: Object.keys(res.headers).filter((k) => !["upgrade", "connection", "sec-websocket-accept", "date"].includes(k)).sort(), frames: [], closed: null, closes: 0, socket };
       let buf = head;
       const parse = () => {
         for (;;) {
@@ -65,7 +82,7 @@ function connect(path, headers = {}, method = "GET") {
           const p = buf.subarray(off, off + len);
           buf = buf.subarray(off + len);
           if (op === 1) c.frames.push(JSON.parse(p.toString("utf8")));
-          else if (op === 8) c.closed = { code: p.length >= 2 ? p.readUInt16BE(0) : null, reason: p.subarray(2).toString() };
+          else if (op === 8) { c.closes++; c.closed = { code: p.length >= 2 ? p.readUInt16BE(0) : null, reason: p.subarray(2).toString() }; }
           else if (op === 9) socket.write(frameOut(10, p));
         }
       };
@@ -100,7 +117,7 @@ const step = async (clients, wait = 800) => {
 
 const out = {};
 try {
-  await h.register(["owner", "alice", "bob", "carol", "dave", "erin", "frank", "botty"]);
+  await h.register(["owner", "alice", "bob", "carol", "dave", "erin", "frank", "botty", "gina"]);
   const id = (u) => users[u].id;
   const ticket = async (u) => (await call("POST", "/api/auth/ws-ticket", "", as(u))).json?.data?.ticket;
   const T = `TIMESTAMPTZ '2025-03-04 10:11:12.345678+00'`;
@@ -152,6 +169,9 @@ try {
   capacitor.end();
   // Let the debounced offline transition of that connection pass.
   await sleep(9500);
+  // The client's Close frame is echoed (same code, no text) before the
+  // server closes: a clean close for the client.
+  out.capacitorClose = { closed: capacitor.closed, ended: !!capacitor.ended };
   out.ownerAfterGrace = q(`SELECT status, pref_status, last_seen_at IS NOT NULL FROM users WHERE id='${id("owner")}'`);
 
   // ---- ready
@@ -250,6 +270,7 @@ try {
   carol.end();
   delete all.carol;
   out.carolLeaves = await step(all, 1000);
+  out.carolClose = { closed: carol.closed, ended: !!carol.ended };
   out.carolBeforeGrace = q(`SELECT status FROM users WHERE id='${id("carol")}'`);
   out.carolOffline = await step(all, 9000);
   out.carolAfterGrace = q(`SELECT status, last_seen_at IS NOT NULL FROM users WHERE id='${id("carol")}'`);
@@ -264,6 +285,36 @@ try {
   out.notifyDelivery = await step(all, 300);
   out.notifyDeliveryLate = await step(all, 2500);
   out.wakerErrors = h.log().split("\n").filter((l) => /listen|queue.?wake/i.test(l) && /error|fail/i.test(l)).length;
+
+  // ---- the close handshake. Each case is its own
+  // connection of a user nobody shares a server with; the tickets come from
+  // another address so they do not use up the ws-ticket limit.
+  const probe = async (send, settle = 1500) => {
+    const tk = (await call("POST", "/api/auth/ws-ticket", "", { ...as("gina"), "X-Forwarded-For": "203.0.113.200" })).json?.data?.ticket;
+    const c = await connect(`/ws?ticket=${tk}`);
+    for (let i = 0; i < 40 && !c.frames.some((f) => f.op === "voice_states_sync"); i++) await sleep(50);
+    c.take();
+    for (const bytes of [send].flat()) c.socket.write(bytes);
+    // Until the server closes, or `settle` ms for a frame it accepts.
+    for (let i = 0; i < settle / 50 && !c.ended; i++) await sleep(50);
+    // The connection's own presence broadcast arrives when it arrives.
+    const r = { closed: c.closed, closeFrames: c.closes, ended: !!c.ended, frames: c.take().filter((f) => f.op !== "presence_update").map(normFrame) };
+    c.socket.destroy();
+    return r;
+  };
+  out.closeHandshake = {
+    // The client waits for the echo, as a browser does.
+    noStatus: await probe(rawFrame({ op: 8 })),
+    normal: await probe(rawFrame({ op: 8, payload: closePayload(1000) })),
+    goingAway: await probe(rawFrame({ op: 8, payload: closePayload(1001) })),
+    application: await probe(rawFrame({ op: 8, payload: closePayload(4000) })),
+  };
+  if (process.env.HICHAT_WS_KNOWN_DIFFERENCES === "1") {
+    out.knownDifferences = {
+      closeReason: await probe(rawFrame({ op: 8, payload: closePayload(1000, "bye") })),
+      closeBadCode: await probe(rawFrame({ op: 8, payload: closePayload(1005) })),
+    };
+  }
 
   // ---- the legacy token path, enabled
   for (const c of Object.values(all)) c.socket.destroy();

@@ -47,6 +47,13 @@ The waker holds one LISTEN connection, the same count as Go (`ws.mjs` checks `pg
 - Ping: every 30 s. Before each ping the session or bot token is validated again. An unauthorized result closes with 4001 `session_revoked` (bots: `credential_revoked`).
 - Send queue: 256 frames. When it is full the connection is dropped: it leaves the hub and its socket closes at once, also while a write is blocked on a peer that stopped reading (Go's `removeClient` closes the conn under the write). `Client::dropped` ends the write, the session check and the ping in progress; a `Kick::Close` (DisconnectUser, DisconnectSession) still waits for the write in progress, as gorilla's WriteControl waits for the writer. Test: `hub::conn::tests::a_slow_reader_leaves_the_hub_when_its_buffer_overflows` (Go: `ws/slow_client_cleanup_test.go`).
 
+### Close handshake
+
+`ws.mjs` compares it on both servers (`capacitorClose`, `carolClose`, `closeHandshake`).
+
+- A Close frame from the client is echoed with the same code and no text, then the socket closes (gorilla's default close handler). A Close without a status is echoed empty. The client sees a clean close.
+- The echo is written with gorilla's own control deadline of 1 s, not the 10 s write deadline.
+
 ### Frames
 
 - After registering, a human gets `ready`, then `voice_states_sync`. `ready` contains the same fields as Go's:
@@ -102,6 +109,17 @@ The `Hub` seam methods that the servers, social and users domains already call (
 - P2P and game activity are not ported, and their ops are dropped. Voice is ported (`parity-notes/voice.md`); `voice_states_sync` carries the live states.
 - `profile_audience_invalidated` is not sent.
 - Permissions for `channel_to_viewers` and `channel_readers` are resolved fresh for each user. Go uses a cached bulk resolver. The audience is the same.
+
+### Close frames that cannot match
+
+tungstenite decides what the echo says, and after the client's Close it accepts no other frame to write.
+
+| the client sends | Go (gorilla) | Rust (tungstenite) |
+| --- | --- | --- |
+| Close with a reason, e.g. 1000 `bye` | echoes 1000 with no text | echoes 1000 `bye` |
+| Close with a code that may not be sent (below 1000, 1004-1006, 1014-2999, above 4999) | Close 1002 `bad close code N` | Close 1002 `Protocol violation` |
+
+HiChat's own client sends neither.
 
 ## HUB TODO (call sites outside the hub)
 
