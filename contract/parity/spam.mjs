@@ -100,7 +100,7 @@ try {
     folded: `{"SOURCE_KIND":"channel","Channel_ID":"t1","message_id":"m5","revision":"original","reasons":["repeated-links"]}`,
   })) out[`record_${name}`] = await send("POST", "/api/users/me/spam", body);
   out.groupNotMemberBob = await send("POST", "/api/users/me/spam", ref("group", "g1", "gm1"), "bob");
-  const rows = () => anon(q(`SELECT source_kind, channel_id, message_id, revision, reasons, status, created_at = updated_at FROM spam_inbox ORDER BY user_id, source_kind, message_id`));
+  const rows = () => anon(q(`SELECT source_kind, channel_id, message_id, revision, reasons, status, created_at = updated_at FROM spam_inbox s ORDER BY (SELECT u.username FROM users u WHERE u.id=s.user_id), source_kind, message_id`));
   out.rows1 = rows();
   out.recordAgain = await send("POST", "/api/users/me/spam", ref("dm", "d1", "dm1", { reasons: ["repeated-links"] }));
   out.rows2 = rows();
