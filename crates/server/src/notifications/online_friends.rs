@@ -258,8 +258,8 @@ async fn bounded<T>(
 /// deadline, as a `pgcancel::Session`: taking it costs one
 /// `SELECT pg_backend_pid()` that Go does not send, which is how a
 /// statement the deadline cuts can be cancelled on the server (`settle`).
-async fn session(pool: &PgPool, deadline: tokio::time::Instant) -> Result<Session, Fail> {
-    let mut sess = Session::new(pool);
+async fn session(pool: &PgPool, deadline: tokio::time::Instant) -> Result<Live, Fail> {
+    let mut sess = Live(Some(Session::new(pool)));
     bounded(deadline, true, async {
         sess.conn()
             .await
@@ -270,12 +270,43 @@ async fn session(pool: &PgPool, deadline: tokio::time::Instant) -> Result<Sessio
     Ok(sess)
 }
 
+/// A step's session while the step runs. Stop cuts a run by dropping it
+/// where it stands (the select in `notify_online_presence`); Go's Stop
+/// cancels the run's context (online_friend_notifier.go:110,118,123), and
+/// pgx's asyncClose cancels the statement in flight on the server
+/// (pgconn.go:830-866), so its transaction lets go of its SHARE locks at
+/// once. A `Live` dropped before `settle` therefore aborts its session the
+/// same way; one that reaches `settle` is decided there.
+struct Live(Option<Session>);
+
+impl std::ops::Deref for Live {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        self.0.as_ref().expect("a live session until settled")
+    }
+}
+
+impl std::ops::DerefMut for Live {
+    fn deref_mut(&mut self) -> &mut Session {
+        self.0.as_mut().expect("a live session until settled")
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(sess) = self.0.take() {
+            sess.abort();
+        }
+    }
+}
+
 /// The end of a step that ran on `sess`. When the deadline cut one of its
 /// statements while it ran, pgx's asyncClose cancels it on the server
 /// (pgconn.go:830-866), so its transaction rolls back and lets go of its
 /// locks at once; `Session::abort` does the same. Otherwise the connection
 /// goes back to the pool.
-fn settle<T>(out: Result<T, Fail>, sess: Session) -> Result<T, Fail> {
+fn settle<T>(out: Result<T, Fail>, mut live: Live) -> Result<T, Fail> {
+    let sess = live.0.take().expect("settled once");
     if matches!(&out, Err(f) if f.deadline && f.text.ends_with(CUT)) {
         sess.abort();
     }

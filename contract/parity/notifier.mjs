@@ -28,14 +28,27 @@
 // 4. An inbox insert the database refuses, for friend_request and
 //    profile_update: the logged error carries notificationRepo.Create's
 //    "failed to create notification: " prefix.
+// 5. The server is stopped (CTRL_BREAK through tools/ctrlrun.rs) while a
+//    run's insert waits behind a lock: Stop cancels the run's context and
+//    pgx cancels the statement on the server, so the run's SHARE locks go
+//    away soon after the signal, long before the lock it waited behind or
+//    the run's own 5 s; a statement left running keeps them until the
+//    holder commits. pgx's cancel is asynchronous (asyncClose), and an idle
+//    Go server exits about 0.2 s after the signal, before it lands; so a
+//    request whose body is still arriving keeps the stop in its HTTP drain
+//    meanwhile, as on any server with work in flight
+//    (parity-notes/w9-notifier.md, "Wave 13b").
 // Usage: node contract/parity/notifier.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { spawn } from "node:child_process";
+import net from "node:net";
+import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
 import { diskNames, wsClients } from "./wsclient.mjs";
 
 const [exe, port] = process.argv.slice(2);
-const h = await open(exe, port);
+// Under the console launcher, for the stop of section 5.
+const h = await open(exe, port, { wrap: ctrlrun() });
 const { q, call, anon, label, users, as } = h;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -378,6 +391,52 @@ try {
 
   // runtime_telemetry belongs to the runtime stats logger.
   out.tables = h.tables().replace(/runtime_telemetry=\d+,/, "");
+
+  // ---- 5. a stop while a run waits on a lock
+  const s5 = (out.stopDuringRun = {});
+  // A request whose body never completes: the stop waits in its HTTP drain
+  // (up to five seconds) until the socket goes below.
+  const slow = net.connect(Number(port), "127.0.0.1");
+  slow.on("error", () => {});
+  await new Promise((r) => slow.on("connect", r));
+  slow.write(`POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"a":`);
+  await sleep(300);
+  // bob is opted in; a new epoch of alice's tries him first or after
+  // others, and his insert waits behind the inbox table's lock.
+  const holder3 = spawn("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-c",
+    "BEGIN; LOCK TABLE notifications IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(15); COMMIT;"], { stdio: "ignore" });
+  let holder3Ended = false;
+  const released3 = new Promise((r) => holder3.on("exit", (c) => { holder3Ended = true; r(c); }));
+  s5.lockSeen = await waitHeld("notifications", "AccessExclusiveLock");
+  say(a1, "offline");
+  await sleep(600);
+  say(a1, "online");
+  const runAt = Date.now();
+  let taken3 = false;
+  while (Date.now() - runAt < 3000 && !(taken3 = guardLocks() !== "0")) await sleep(50);
+  s5.guardLocksTaken = taken3;
+  if (!taken3) throw new Error("the run never waited on the inbox lock");
+  // The signal, well inside the run's 5 s.
+  const proc = h.proc();
+  let exitedAt = null, exitCode = null;
+  const exited = new Promise((r) => proc.once("exit", (c) => { exitedAt = Date.now(); exitCode = c; r(); }));
+  const signalAt = Date.now();
+  proc.stdin.write("break\n");
+  let goneAt = null;
+  while (Date.now() - signalAt < 9000 && !holder3Ended) {
+    if (guardLocks() === "0") { goneAt = Date.now(); break; }
+    await sleep(100);
+  }
+  s5.guardLocksGoneBeforeHolderEnds = goneAt !== null;
+  // Before the run's own deadline could have cut the statement.
+  s5.guardLocksGoneBeforeRunDeadline = goneAt !== null && goneAt - runAt < 4500;
+  s5.lockHeldWhenSeen = held("notifications", "AccessExclusiveLock");
+  slow.destroy();
+  await Promise.race([exited, sleep(30000)]);
+  s5.exitCode = exitCode;
+  s5.exitedBeforeHolderEnds = exitedAt !== null && !holder3Ended;
+  const code3 = await released3;
+  if (code3 !== 0) throw new Error(`the notifications lock holder exited ${code3}`);
 } finally {
   ws.closeAll();
 }

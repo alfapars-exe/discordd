@@ -218,10 +218,43 @@ From the review of this wave (`review-notifier.json`), all matched to Go:
   twice on the final build (after the holder change). Before that, two
   failed runs, not counted as results: once the Rust server stopped
   answering about 70 s in (`ECONNREFUSED`; cause unknown, no fault in the
-  Windows Application log, not seen again in six more Rust runs, one of
-  them with the server log kept), and once Go's run hit the script's
-  guard on the 8 s holder. `friends`, `profile`, `notifications`, `ws`,
+  Windows Application log), and once Go's run hit the script's guard on
+  the 8 s holder. The `ECONNREFUSED` loss was not seen again in six more
+  Rust runs, but only five of them completed: the debug run `dbg-rs-3`
+  (`$SP/misc/dbg-rs-3.err`, a copy of the script as `zz-dbg-notifier.mjs`)
+  failed on the script's own guard ("the friendships lock ended before
+  the run was seen", a timing failure of the script on the 4 s holder of
+  that time), and its output is empty. It is a failed run, not a result. `friends`, `profile`, `notifications`, `ws`,
   `hub-rest`, `voice-gaps`, `messages-core2`: identical.
+
+## Wave 13b (`server/w12-misc`, verifier's points)
+
+- **Stop cancels the statement in flight.** Go's run context derives from
+  the notifier's lifecycle (`services/online_friend_notifier.go:110`,
+  `:123`), `Stop` cancels it (`:118`, called at `main.go:484-486` right
+  after the signal), and pgx's context watcher closes the connection with
+  a CancelRequest (`asyncClose`, pgconn/pgconn.go:830-866), so the
+  guarded write's `SHARE` locks go. Rust's `select!` on `STOPPED` dropped
+  the run, and the step's `Session` went back to the pool through a ping
+  that waits for the blocked statement, so the locks stayed until the
+  lock it waited behind was released, and the final `pool.close()` waited
+  for it too. Each step's session is now held in a `Live` guard
+  (`online_friends.rs`): dropped before `settle` (a stop) it aborts the
+  session as the deadline path does; `settle` takes it out first, so
+  nothing else changes. Check: `notifier.mjs` section 5 (`stopDuringRun`):
+  a request whose body never completes keeps the stop in its HTTP drain,
+  `notifications` is locked `ACCESS EXCLUSIVE` for 15 s, a new epoch of
+  alice's waits on it, CTRL_BREAK (tools/ctrlrun.rs) is raised, and the
+  script polls `pg_locks`. Go: `guardLocksGoneBeforeHolderEnds`,
+  `guardLocksGoneBeforeRunDeadline` and `exitedBeforeHolderEnds` all
+  true. The same build without the abort (the guard's drop returning the
+  session): all three false. With it: identical to Go. The script now
+  runs its server under `ctrlrun` for this; nothing before section 5
+  changes. Timing probes of the quick-exit case (no request in the drain)
+  are in `$SP/misc/w13b-dbgstop-*.json`; see "What still differs".
+- **`dbg-rs-3`** is now listed as a failed run (see "Wave 13", Runs).
+- **Cross-reference**: "What still differs" pointed to "Wave 13" as below;
+  it is above.
 
 ## How it was verified
 
@@ -277,16 +310,23 @@ encoding/json's rules and error texts, the epoch gate, its TTL and cap,
 
 - **How a cut statement is cancelled.** Since wave 13 a statement the
   deadline cuts is cancelled on the server as Go's is (see "Wave 13"
-  below), but by `SELECT pg_cancel_backend(pid)` on another pooled
+  above), but by `SELECT pg_cancel_backend(pid)` on another pooled
   connection, not by a CancelRequest packet: sqlx keeps the backend's
   cancel key to itself. Each step also sends one `SELECT pg_backend_pid()`
   when it takes its connection, which Go does not send. Neither shows in
   rows, answers or logs.
-- **Shutdown.** Go cancels the notifier's context; Rust drops the run at
-  its next await. Neither logs it, and a write in flight is rolled back in
-  both. A statement in flight at that moment is not cancelled on the
-  server (the dropped step's session returns its connection to the pool,
-  which waits for the statement), where pgx's would be.
+- **Shutdown, a quick one.** Go cancels the notifier's context; Rust
+  drops the run at its next await, and since wave 13b the statement in
+  flight is cancelled on the server either way (see "Wave 13b"). Go's
+  cancel is asynchronous (asyncClose dials a new TLS connection for the
+  CancelRequest), and an idle Go server exits about 0.2 s after the
+  signal, before it lands: measured three times out of three, the
+  statement then stays until the lock it waits behind is released. Rust's
+  `pg_cancel_backend` goes over an open pooled connection and lands
+  before its exit (about 0.2 s as well). With any work in the stop (here
+  a request in the HTTP drain) Go's lands at once, as Rust's does, and
+  that is the case `notifier.mjs` compares. A race of Go's own, not
+  copied.
 - **Anniversary and stream-start actor time.** Go parses
   `CAST(users.created_at AS TEXT)` and keeps the zero time when it does not
   parse; Rust reads the column as microseconds. PostgreSQL's cast of a
