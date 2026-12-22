@@ -60,8 +60,14 @@ fn invalid_body() -> Reply {
     error_message(StatusCode::BAD_REQUEST, "invalid request body")
 }
 
+/// decodeGroupJSON's input. Its second Decode reads on to io.EOF, so a body
+/// whose read failed is a 400 whatever arrived before: no document here.
 async fn body(ctx: &mut Ctx) -> Vec<u8> {
-    read_body(ctx, MAX_GROUP_BODY + 1).await
+    let body = read_body(ctx, MAX_GROUP_BODY + 1).await;
+    if crate::linger::body_failed(&ctx.request) {
+        return Vec::new();
+    }
+    body
 }
 
 fn no_store(mut res: Reply) -> Reply {

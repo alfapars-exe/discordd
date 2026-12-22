@@ -68,7 +68,8 @@ fn write(app: Arc<App>, mut ctx: Ctx, status: &'static str) -> HandlerFuture {
             Err(r) => return r,
         };
         let body = read_body(&mut ctx, MAX_BODY + 1).await;
-        let entry = (body.len() <= MAX_BODY)
+        // The second Decode fails on a body whose read failed.
+        let entry = (body.len() <= MAX_BODY && !crate::linger::body_failed(&ctx.request))
             .then(|| crate::gojson::parse_document(&body))
             .flatten()
             .and_then(super::decode_entry);

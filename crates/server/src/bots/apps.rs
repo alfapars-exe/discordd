@@ -56,10 +56,12 @@ fn micros_time(nanos: i128) -> String {
     rfc3339_nanos(nanos - nanos.rem_euclid(1000))
 }
 
-/// The body read through http.MaxBytesReader(limit): None past the limit.
+/// The body read through http.MaxBytesReader(limit): None past the limit,
+/// and for a body whose read failed (decodeApplicationBody's second Decode
+/// reads on to io.EOF).
 async fn limited_body(ctx: &mut Ctx, limit: usize) -> Option<Vec<u8>> {
     let body = crate::auth::handlers::read_body(ctx, limit + 1).await;
-    (body.len() <= limit).then_some(body)
+    (body.len() <= limit && !crate::linger::body_failed(&ctx.request)).then_some(body)
 }
 
 // ---------------------------------------------------------------- strict decoding
