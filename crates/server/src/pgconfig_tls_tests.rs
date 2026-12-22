@@ -21,6 +21,9 @@ fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
+/// Whether each connection brought a client certificate.
+type Seen = tokio::sync::mpsc::UnboundedReceiver<bool>;
+
 const ED25519: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
 
 /// A certificate and its Ed25519 key.
@@ -110,13 +113,24 @@ fn ring() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// A server on a free port with `identity`'s certificate. It lets everybody
-/// in and then waits for the end of the session.
-async fn server(identity: &Identity) -> u16 {
+/// A server on a free port with `identity`'s certificate that names
+/// `client_ca` as the authority of its clients. It lets everybody in, with a
+/// certificate of that authority or without any, and then waits for the end
+/// of the session.
+async fn server(identity: &Identity, client_ca: &Identity) -> (u16, Seen) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(client_ca.cert.clone()))
+        .unwrap();
+    let clients =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), ring())
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
     let config = rustls::ServerConfig::builder_with_provider(ring())
         .with_safe_default_protocol_versions()
         .unwrap()
-        .with_no_client_auth()
+        .with_client_cert_verifier(clients)
         .with_single_cert(
             vec![CertificateDer::from(identity.cert.clone())],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.pkcs8.clone())),
@@ -125,14 +139,16 @@ async fn server(identity: &Identity) -> u16 {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let (saw, seen) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((mut tcp, _)) = listener.accept().await {
-            let acceptor = acceptor.clone();
+            let (acceptor, saw) = (acceptor.clone(), saw.clone());
             tokio::spawn(async move {
                 let mut request = [0; 8];
                 tcp.read_exact(&mut request).await.ok()?;
                 tcp.write_all(b"S").await.ok()?;
                 let mut tls = acceptor.accept(tcp).await.ok()?;
+                let _ = saw.send(tls.get_ref().1.peer_certificates().is_some());
                 let _ = tls.read(&mut [0; 1024]).await.ok()?;
                 // AuthenticationOk, ReadyForQuery (idle).
                 tls.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
@@ -142,7 +158,7 @@ async fn server(identity: &Identity) -> u16 {
             });
         }
     });
-    port
+    (port, seen)
 }
 
 /// The server with this DSN and the three secrets.
@@ -194,7 +210,7 @@ async fn only_the_given_authorities_are_trusted() {
 async fn a_server_of_another_authority_is_refused() {
     let (ca, other) = (Identity::new("ca", None), Identity::new("other", None));
     let client = Identity::new("u", Some(&ca));
-    let port = server(&Identity::new("pg", Some(&ca))).await;
+    let (port, _) = server(&Identity::new("pg", Some(&ca)), &ca).await;
     connect(target(port, &ca.cert_pem(), &client))
         .await
         .unwrap();
@@ -207,6 +223,27 @@ async fn a_server_of_another_authority_is_refused() {
             ))
         )),
         other => panic!("{other:?}"),
+    }
+}
+
+/// CertificateRequestInfo.SupportsCertificate: what counts is the list the
+/// server sends, not the CA the configuration gives.
+#[tokio::test]
+async fn the_client_certificate_goes_to_a_server_that_accepts_its_issuer() {
+    let (ca, client_ca) = (Identity::new("ca", None), Identity::new("clients", None));
+    let pg = Identity::new("pg", Some(&ca));
+    for (accepts, issuer, sent) in [
+        (&ca, &ca, true),
+        (&client_ca, &client_ca, true),
+        (&client_ca, &ca, false),
+        (&ca, &client_ca, false),
+    ] {
+        let (port, mut seen) = server(&pg, accepts).await;
+        let client = Identity::new("u", Some(issuer));
+        connect(target(port, &ca.cert_pem(), &client))
+            .await
+            .unwrap();
+        assert_eq!(seen.recv().await, Some(sent));
     }
 }
 

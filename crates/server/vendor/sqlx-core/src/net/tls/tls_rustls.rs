@@ -19,7 +19,7 @@ use rustls::{
 use crate::error::Error;
 use crate::io::ReadBuf;
 use crate::net::tls::util::StdSocket;
-use crate::net::tls::TlsConfig;
+use crate::net::tls::{CertificateInput, TlsConfig}; // HiChat: CertificateInput
 use crate::net::Socket;
 
 pub struct RustlsSocket<S: Socket> {
@@ -110,6 +110,13 @@ where
 
     // authentication using user's key and its associated certificate
     let user_auth = match (tls_config.client_cert_path, tls_config.client_key_path) {
+        // HiChat: given but empty is none. Not given, both would come from
+        // PGSSLCERT and PGSSLKEY, and there is no way to clear them.
+        (Some(CertificateInput::Inline(cert)), Some(CertificateInput::Inline(key)))
+            if cert.is_empty() && key.is_empty() =>
+        {
+            None
+        }
         (Some(cert_path), Some(key_path)) => {
             let cert_chain = certs_from_pem(cert_path.data().await?)?;
             let key_der = private_key_from_pem(key_path.data().await?)?;
@@ -157,6 +164,12 @@ where
                     .with_custom_certificate_verifier(Arc::new(NoHostnameTlsVerifier { verifier }))
                     .with_no_client_auth()
             }
+        } else if let (Some(user_auth), Some(client_auth)) = (&user_auth, CLIENT_AUTH.get()) {
+            // HiChat: the server's own rule for when to send the certificate.
+            let resolver = client_auth(user_auth.0.clone(), user_auth.1.clone_key());
+            config
+                .with_root_certificates(cert_store)
+                .with_client_cert_resolver(resolver.map_err(Error::tls)?)
         } else if let Some(user_auth) = user_auth {
             config
                 .with_root_certificates(cert_store)
@@ -183,10 +196,18 @@ where
     Ok(socket)
 }
 
+// HiChat: makes what answers the server's request for a certificate. Without
+// it upstream's rule stays: always the certificate.
+pub static CLIENT_AUTH: std::sync::OnceLock<ClientAuth> = std::sync::OnceLock::new();
+pub type ClientAuth = fn(
+    Vec<CertificateDer<'static>>,
+    PrivateKeyDer<'static>,
+) -> Result<Arc<dyn rustls::client::ResolvesClientCert>, TlsError>;
+
 // HiChat: the roots a server certificate is checked against. Upstream always
 // starts from the built-in public authorities; here a given CA replaces them.
 pub async fn root_store(
-    root_cert_path: Option<&crate::net::tls::CertificateInput>,
+    root_cert_path: Option<&CertificateInput>,
 ) -> Result<RootCertStore, Error> {
     let mut cert_store = match root_cert_path {
         Some(_) => RootCertStore::empty(),

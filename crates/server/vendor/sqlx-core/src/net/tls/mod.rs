@@ -9,9 +9,9 @@ use crate::net::Socket;
 #[cfg(feature = "_tls-rustls")]
 mod tls_rustls;
 
-// HiChat: for the server's own test of the trusted roots.
+// HiChat: for the server and its tests.
 #[cfg(feature = "_tls-rustls")]
-pub use tls_rustls::root_store;
+pub use tls_rustls::{root_store, CLIENT_AUTH};
 
 #[cfg(feature = "_tls-native-tls")]
 mod tls_native_tls;

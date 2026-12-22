@@ -29,34 +29,19 @@ pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, sqlx::E
 /// pingPostgresWithRetry: three attempts, the last two only after a failure
 /// that can pass by itself. The error is openPostgres's. (The pool would not
 /// say why it failed: it retries a refused connection until its own timeout.)
-/// What it returns is what every later connection uses.
 pub async fn ping_with_retry(target: Target) -> Result<PgConnectOptions, String> {
     let Target {
-        mut options,
-        without_certificate,
+        options,
         no_statements,
         unwanted,
     } = target;
     let mut attempt = 1;
     loop {
-        let mut result = ping(&options, unwanted).await;
-        // The server may have refused a client certificate that Go would not
-        // have sent. Asked without one it says itself whether it needs one;
-        // it is verified as before.
-        if result == Err(HUNG_UP)
-            && let Some(other) = &without_certificate
-        {
-            result = ping(other, unwanted).await;
-            if result.is_ok() {
-                options = other.clone();
-            }
-        }
-        let category = match result {
+        let category = match ping(&options, unwanted).await {
             Ok(()) if no_statements => {
                 return Err("expected PostgreSQL 18, got server_version_num 0".into());
             }
             Ok(()) => return Ok(options),
-            Err(HUNG_UP) => "network_connection",
             Err(category) => category,
         };
         if attempt == 3
@@ -77,10 +62,6 @@ pub async fn ping_with_retry(target: Target) -> Result<PgConnectOptions, String>
         attempt += 1;
     }
 }
-
-/// A "network_connection" where the server was there and ended it: a TLS
-/// alert, or the reset that can overtake it. Not a refused connection.
-const HUNG_UP: &str = "hung_up";
 
 async fn ping(
     options: &PgConnectOptions,
@@ -123,13 +104,13 @@ fn failure_code(err: &sqlx::Error) -> &'static str {
         sqlx::Error::Io(e) => match e.get_ref().and_then(|e| e.downcast_ref()) {
             Some(rustls::Error::InvalidCertificate(_)) => "tls_certificate",
             // crypto/tls wraps the server's alert in a net.OpError.
-            Some(rustls::Error::AlertReceived(_)) => HUNG_UP,
+            Some(rustls::Error::AlertReceived(_)) => "network_connection",
             Some(_) => "connection_unknown",
             None => match e.kind() {
                 ErrorKind::TimedOut => "network_timeout",
                 ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted
-                | ErrorKind::BrokenPipe => HUNG_UP,
+                | ErrorKind::BrokenPipe => "network_connection",
                 // Anything else the system reports is a net.OpError in Go.
                 _ if e.raw_os_error().is_some() => "network_connection",
                 _ => "connection_unknown",
@@ -277,11 +258,11 @@ mod tests {
             tls(rustls::Error::AlertReceived(
                 rustls::AlertDescription::UnknownCA
             )),
-            HUNG_UP
+            "network_connection"
         );
         assert_eq!(tls(rustls::Error::DecryptError), "connection_unknown");
         assert_eq!(io(ErrorKind::TimedOut.into()), "network_timeout");
-        assert_eq!(io(ErrorKind::ConnectionReset.into()), HUNG_UP);
+        assert_eq!(io(ErrorKind::ConnectionReset.into()), "network_connection");
         assert_eq!(io(Error::from_raw_os_error(1)), "network_connection");
         assert_eq!(io(ErrorKind::UnexpectedEof.into()), "connection_unknown");
         assert_eq!(

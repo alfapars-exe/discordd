@@ -20,11 +20,15 @@ changed in sqlx-core.
 
 ### The patch
 
-| What | Files | Lines |
-|---|---|---|
-| **Trust.** A given CA replaces the built-in public authorities instead of joining them, as pgx's `tls.Config.RootCAs` does. | `src/net/tls/tls_rustls.rs`, and one `pub use` each in `src/net/tls/mod.rs` and `src/rt/mod.rs` (`sqlx::__rt`) so that the server's test reaches the function the handshake calls | +36 -13 |
+| What | Files |
+|---|---|
+| **Trust.** A given CA replaces the built-in public authorities instead of joining them, as pgx's `tls.Config.RootCAs` does. | `src/net/tls/tls_rustls.rs`, and one `pub use` each in `src/net/tls/mod.rs` and `src/rt/mod.rs` (`sqlx::__rt`) so that the server's test reaches the function the handshake calls |
+| **Client certificate.** Whether to send it is decided by a function of the server's (`CLIENT_AUTH`), which knows the authorities the PostgreSQL server accepts, as crypto/tls does. | the same three |
+| **No client certificate.** An empty certificate with an empty key is none. Upstream takes `PGSSLCERT` and `PGSSLKEY` where it is given none, and has no way to clear them. | `src/net/tls/tls_rustls.rs` |
 
-`src/pgconfig_tls_tests.rs` fails without it.
+The server's side is `src/pgconn.rs`. `src/pgconfig_tls_tests.rs` fails
+without them. Each row is a commit of its own on `server/w13-pg-trust`; the
+trust rule does not need the others.
 
 ### What it costs
 

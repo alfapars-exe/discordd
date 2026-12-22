@@ -52,12 +52,6 @@ type Settings = BTreeMap<String, String>;
 /// What the server connects with. No Debug, like the options it holds.
 pub struct Target {
     pub options: PgConnectOptions,
-    /// The same without the client certificate, when no certificate of its
-    /// chain names one of the given CAs as its issuer. crypto/tls does not
-    /// send such a certificate to a server that does not accept its issuer
-    /// (CertificateRequestInfo.SupportsCertificate); rustls always sends it,
-    /// and the server ends the handshake. See `db::ping_with_retry`.
-    pub without_certificate: Option<PgConnectOptions>,
     /// statement_cache_capacity of zero or less: every query of pgx fails.
     pub no_statements: bool,
     /// target_session_attrs=read-write or primary: a question to the server,
@@ -172,18 +166,15 @@ pub fn connect_options(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .chain([("timezone", "UTC")]),
     );
-    let mut without_certificate = None;
-    if let Some(client) = tls.client {
-        if !client.issuer_is_a_root {
-            without_certificate = Some(options.clone());
-        }
-        options = options
-            .ssl_client_cert_from_pem(client.chain)
-            .ssl_client_key_from_pem(client.key);
-    }
+    // Without one, both are set all the same, and empty: sqlx would take
+    // PGSSLCERT and PGSSLKEY instead (vendor/README.md).
+    let client = tls.client.unwrap_or_default();
+    options = options
+        .ssl_client_cert_from_pem(client.chain)
+        .ssl_client_key_from_pem(client.key);
+    crate::pgconn::install();
     Ok(Target {
         options,
-        without_certificate,
         no_statements,
         unwanted: match settings.get("target_session_attrs").map(String::as_str) {
             Some("read-write") => Some(("SHOW transaction_read_only", "on")),
@@ -579,10 +570,10 @@ struct Material {
     client: Option<Client>,
 }
 
+#[derive(Default)]
 struct Client {
     chain: Vec<u8>,
     key: Vec<u8>,
-    issuer_is_a_root: bool,
 }
 
 impl Material {
@@ -606,7 +597,7 @@ impl Material {
         }
         let client = match client {
             None => None,
-            Some((cert, key)) => Some(client_pair(cert, key, &store)?),
+            Some((cert, key)) => Some(client_pair(cert, key)?),
         };
         Some(Material { roots, client })
     }
@@ -616,7 +607,7 @@ impl Material {
 /// with RSA keys of 2048, 3072 and 4096 bits, P-256, P-384 and Ed25519, and
 /// webpki takes X.509 v3 only; Go takes more (parity-notes/w13-pg-pem.md).
 /// sqlx would refuse the rest at every connection, so it is refused here.
-fn client_pair(cert: &[u8], key: &[u8], roots: &rustls::RootCertStore) -> Option<Client> {
+fn client_pair(cert: &[u8], key: &[u8]) -> Option<Client> {
     // pgx takes the first block of the key file and nothing after it, so an
     // "EC PARAMETERS" block in front makes the key unusable.
     let block = pem_blocks(key).next()?;
@@ -639,11 +630,6 @@ fn client_pair(cert: &[u8], key: &[u8], roots: &rustls::RootCertStore) -> Option
         .iter()
         .flat_map(|c| pem_encode("CERTIFICATE", c))
         .collect();
-    let subjects = roots.subjects();
-    let issuer_is_a_root = chain
-        .iter()
-        .filter_map(|c| issuer(c))
-        .any(|issuer| subjects.iter().any(|s| s.as_ref() == issuer));
     // Refuses an empty chain, a leaf that does not parse, and a key that is
     // not the leaf's.
     #[allow(deprecated)] // the provider sqlx itself uses
@@ -652,38 +638,7 @@ fn client_pair(cert: &[u8], key: &[u8], roots: &rustls::RootCertStore) -> Option
     Some(Client {
         chain: chain_pem,
         key: key_pem,
-        issuer_is_a_root,
     })
-}
-
-/// The issuer name of a certificate, as DER.
-fn issuer(cert: &[u8]) -> Option<&[u8]> {
-    const VERSION: u8 = 0xa0;
-    let (_, certificate, _) = der_element(cert)?;
-    let (_, mut fields, _) = der_element(certificate)?;
-    if fields.first() == Some(&VERSION) {
-        fields = der_element(fields)?.2;
-    }
-    let after_serial = der_element(fields)?.2;
-    let after_algorithm = der_element(after_serial)?.2;
-    Some(der_element(after_algorithm)?.0)
-}
-
-/// The first element of `der` whole, its contents, and what follows it.
-fn der_element(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
-    let first = usize::from(*der.get(1)?);
-    let (length, header) = if first < 0x80 {
-        (first, 2)
-    } else {
-        let header = 2 + (first & 0x7f);
-        let bytes = der.get(2..header).filter(|b| b.len() <= 4)?;
-        (
-            bytes.iter().fold(0, |n, &b| n << 8 | usize::from(b)),
-            header,
-        )
-    };
-    let end = header.checked_add(length)?;
-    Some((der.get(..end)?, &der[header..end], &der[end..]))
 }
 
 fn pem_encode(label: &str, der: &[u8]) -> Vec<u8> {
@@ -914,24 +869,6 @@ mod tests {
             find_password(r"a\:b:1:*:*:p", ["a:b", "1", "", "u"]),
             some("p")
         );
-    }
-
-    #[test]
-    fn the_issuer_of_a_certificate() {
-        // SEQUENCE { SEQUENCE { [0] version, serial, algorithm, issuer, .. } }
-        let v3 = [
-            0x30, 17, 0x30, 15, 0xa0, 3, 2, 1, 2, 2, 1, 9, 0x30, 0, 0x30, 1, 7, 0x30, 0,
-        ];
-        assert_eq!(issuer(&v3), Some(&[0x30, 1, 7][..]));
-        let v1 = [0x30, 10, 0x30, 8, 2, 1, 9, 0x30, 0, 0x30, 1, 7];
-        assert_eq!(issuer(&v1), Some(&[0x30, 1, 7][..]));
-        assert_eq!(issuer(&v1[..11]), None);
-        assert_eq!(issuer(&[]), None);
-        // The long forms of a length.
-        let long = [&[4, 0x82, 1, 0][..], &[5; 256], &[6]].concat();
-        let (whole, contents, rest) = der_element(&long).unwrap();
-        assert_eq!((whole.len(), contents.len(), rest), (260, 256, &[6][..]));
-        assert_eq!(der_element(&[4, 0x89, 1, 1, 1, 1, 1, 1, 1, 1, 1]), None);
     }
 
     fn pems(set: &[&str]) -> impl Fn(&str) -> Option<String> {
