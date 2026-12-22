@@ -19,6 +19,7 @@
 //! picks the jobs up.
 
 use super::prefs_decode;
+use crate::export::pgcancel::CallCtx;
 use crate::goresp::json_string;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row};
@@ -371,36 +372,9 @@ async fn fail_batch(conn: &mut PgConnection, job: &Job) -> DbResult<()> {
     Ok(())
 }
 
-/// The batch's context (workCtx: the worker's, cancelled by the stop,
-/// with a 15 s deadline). Every repository call runs under it
-/// (`pgcancel::under`): once it has ended, the call in flight fails with
-/// pgconn's text ("context canceled", "timeout: context deadline
-/// exceeded") and its statement is cancelled on the server, and every later
-/// call fails at once with ctx.Err(), as database/sql refuses an ended
-/// context. ProcessNextBatch's own error paths then build Go's text.
-pub struct BatchCtx<'a> {
-    pool: &'a PgPool,
-    cancel: &'a mut crate::shutdown::Cancel,
-    deadline: tokio::time::Instant,
-}
-
-impl BatchCtx<'_> {
-    async fn call<T>(
-        &mut self,
-        work: impl AsyncFnOnce(&mut PgConnection) -> DbResult<T>,
-    ) -> Result<T, String> {
-        match crate::export::pgcancel::under(self.pool, self.cancel, Some(self.deadline), work)
-            .await
-        {
-            Ok(done) => done.map_err(|e| e.to_string()),
-            Err(text) => Err(text),
-        }
-    }
-}
-
 /// failBatch (channel_message_notification_worker.go:107-112): the retry
 /// is scheduled under the same context; its failure is appended.
-async fn failed(ctx: &mut BatchCtx<'_>, job: &Job, cause: String) -> String {
+async fn failed(ctx: &mut CallCtx<'_>, job: &Job, cause: String) -> String {
     match ctx.call(async |c| fail_batch(c, job).await).await {
         Ok(()) => cause,
         Err(e) => format!("{cause} (also failed to schedule retry: {e})"),
@@ -408,8 +382,10 @@ async fn failed(ctx: &mut BatchCtx<'_>, job: &Job, cause: String) -> String {
 }
 
 /// ProcessNextBatch (channel_message_notification_worker.go:44-105): one
-/// bounded page. Ok(true) when there was a job.
-pub async fn process_next_batch(ctx: &mut BatchCtx<'_>) -> Result<bool, String> {
+/// bounded page. Ok(true) when there was a job. Every repository call runs
+/// under workCtx (`CallCtx`), and this function's own error paths build
+/// Go's text for one it cut.
+pub async fn process_next_batch(ctx: &mut CallCtx<'_>) -> Result<bool, String> {
     let Some((job, ids)) = ctx.call(async |c| next_batch(c).await).await? else {
         return Ok(false);
     };
@@ -513,11 +489,7 @@ pub fn start(
                 _ = wake.notified() => { poll.cur = poll.base; }
             }
             // workCtx: the worker's context with a 15 s deadline.
-            let mut ctx = BatchCtx {
-                pool: &pool,
-                cancel: &mut cancel,
-                deadline: tokio::time::Instant::now() + Duration::from_secs(15),
-            };
+            let mut ctx = CallCtx::new(&pool, &mut cancel, Duration::from_secs(15));
             let outcome = process_next_batch(&mut ctx).await;
             let worked = match outcome {
                 Ok(worked) => worked,

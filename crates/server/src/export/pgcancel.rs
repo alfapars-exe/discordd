@@ -165,6 +165,47 @@ pub(crate) async fn under<T, E: From<sqlx::Error>>(
     }
 }
 
+/// The context.WithTimeout a worker's batch runs its repository calls
+/// under: the worker's context (cancelled by its stop) with a deadline.
+/// Once it has ended, the call in flight fails with pgconn's text and is
+/// cancelled on the server, and every later one is refused with ctx.Err().
+pub(crate) struct CallCtx<'a> {
+    pool: &'a PgPool,
+    cancel: &'a mut Cancel,
+    deadline: tokio::time::Instant,
+}
+
+impl<'a> CallCtx<'a> {
+    pub(crate) fn new(pool: &'a PgPool, cancel: &'a mut Cancel, timeout: Duration) -> Self {
+        CallCtx {
+            pool,
+            cancel,
+            deadline: tokio::time::Instant::now() + timeout,
+        }
+    }
+
+    /// One repository call (`under`): Err is the text Go logs for it, the
+    /// context's or the driver's (`CANCELED` exactly when the stop cut it).
+    pub(crate) async fn call<T, E: From<sqlx::Error> + std::fmt::Display + 'static>(
+        &mut self,
+        work: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>,
+    ) -> Result<T, String> {
+        under(self.pool, self.cancel, Some(self.deadline), work)
+            .await?
+            .map_err(|e| crate::logx::err_text(&e))
+    }
+
+    /// A call that is not a statement (a send): None when the context
+    /// ended first, and the call is dropped.
+    pub(crate) async fn alive<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = ended(self.cancel, Some(self.deadline)) => None,
+            done = work => Some(done),
+        }
+    }
+}
+
 /// asyncClose for a pool connection whose statement was abandoned: it
 /// leaves the pool's count at once (database/sql discards a bad connection
 /// the same way), and in the background, within fifteen seconds in all,

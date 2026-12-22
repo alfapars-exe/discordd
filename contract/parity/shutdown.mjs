@@ -51,6 +51,13 @@
 //               The records the workers log for the batch cut by each (the
 //               driver's text, failBatch's "(also failed to schedule retry:
 //               ...)"), their app_logs rows, and the rows once released
+//   deliveries  the channel and the DM outbox workers, each cut between an
+//               event's claim and its acknowledgement: once by the tick's
+//               ten seconds, then by the stop. The records each logs, their
+//               app_logs rows and the outbox rows
+//   emailBatch  an e-mail batch of two jobs, cut by the stop inside the
+//               first job's eligibility read: the "batch incomplete" record
+//               with one joined text per job, and the job rows
 //   close       CTRL_CLOSE_EVENT (the console closed), raised by closing
 //               the server's own pseudoconsole (ctrlrun with CTRLRUN_PTY=1)
 // CTRL_LOGOFF_EVENT and CTRL_SHUTDOWN_EVENT are not raised: Windows sends
@@ -532,6 +539,84 @@ try {
     q(`DELETE FROM message_reminders WHERE id='wbr1'`);
     q(`DELETE FROM channel_message_notification_jobs WHERE message_id='wb1'`);
     q(`DELETE FROM messages WHERE id='wb1'`);
+  }
+
+  // ================= outbox events cut between claim and acknowledgement =================
+  // Publishing reads the event's channel row first (channel_delivery.go:
+  // 292, dm_delivery.go:170): both tables are locked, so a claimed event
+  // waits there. The first event of each outbox is cut by the tick's ten
+  // seconds: the retry under the ended context fails and is logged, and so
+  // is the tick's next claim. The second is cut by the stop: the retry's
+  // failure is logged, the next claim is silent.
+  const deliveryLocker = (sql) => {
+    const p = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q(`SELECT current_database()`), "-At"], { stdio: ["pipe", "pipe", "ignore"] });
+    const closed = new Promise((res) => p.on("close", res));
+    let text = "";
+    p.stdout.on("data", (d) => { text += d; });
+    p.stdin.write(`BEGIN;\n${sql}\nSELECT 'locked';\n`);
+    return { ready: async () => { for (let i = 0; i < 100 && !text.includes("locked"); i++) await sleep(100); return text.includes("locked"); },
+      release: async () => { p.stdin.end("ROLLBACK;\n\\q\n"); await closed; } };
+  };
+  const logRows = (where) => JSON.parse(anon(q(`SELECT coalesce(json_agg(t ORDER BY t.message, t.metadata::text), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE ${where}) t`) || "[]"))
+    .map((x) => ({ ...x, metadata: typeof x.metadata === "string" ? JSON.parse(x.metadata) : x.metadata }));
+  {
+    await h.restart();
+    q(`DELETE FROM app_logs WHERE message LIKE '%outbox%'`);
+    q(`INSERT INTO dm_channels(id,user1_id,user2_id,created_at) VALUES ('dl1','${id("alice")}','${id("bob")}',${T}), ('dl2','${id("alice")}','${id("carol")}',${T})`);
+    q(`DELETE FROM dm_delivery_outbox`);
+    q(`INSERT INTO channel_delivery_outbox(channel_id,channel_sequence,message_id,op,payload,available_at) VALUES
+       ('dc1',1,'dm1','message_delete','{}',now() + interval '1 hour'), ('dc2',1,'dm2','message_delete','{}',now() + interval '1 hour')`);
+    q(`INSERT INTO dm_delivery_outbox(dm_channel_id,dm_sequence,message_id,op,payload,available_at) VALUES
+       ('dl1',1000,'dx1','dm_message_delete','{}',now() + interval '1 hour'), ('dl2',1000,'dx2','dm_message_delete','{}',now() + interval '1 hour')`);
+    const lock = deliveryLocker("LOCK TABLE channels, dm_channels IN ACCESS EXCLUSIVE MODE;");
+    const locked = await lock.ready();
+    const due = (n) => q(`UPDATE channel_delivery_outbox SET available_at=now() WHERE channel_id='dc${n}'; UPDATE dm_delivery_outbox SET available_at=now() WHERE dm_channel_id='dl${n}'`);
+    const claimed = () => [q(`SELECT string_agg(channel_id||' '||attempts||' '||(lease_until IS NOT NULL), ', ' ORDER BY channel_id) FROM channel_delivery_outbox WHERE channel_id LIKE 'dc%'`),
+      q(`SELECT string_agg(dm_channel_id||' '||attempts||' '||(lease_until IS NOT NULL), ', ' ORDER BY dm_channel_id) FROM dm_delivery_outbox WHERE dm_channel_id LIKE 'dl%'`)];
+    const mine = (recs) => recs.filter((x) => /outbox/.test(x)).sort();
+    const mark = h.log().length;
+    due(1);
+    await sleep(4000);
+    const first = claimed();
+    await sleep(10000);
+    const onTheTick = mine(stopRecords(h.log().slice(mark)));
+    due(2);
+    await sleep(4000);
+    const second = claimed();
+    const r = await stopWith("break");
+    await lock.release();
+    await sleep(1500);
+    out.deliveries = { locked, first, onTheTick, second, exit: r.exit, onTheStop: mine(r.records), quick: r.end.ms < 4000, appLogs: logRows("message LIKE '%outbox%'"), after: claimed(),
+      outcome: [q(`SELECT string_agg((published_at IS NULL)||' '||coalesce(last_error,'-'), ', ' ORDER BY channel_id) FROM channel_delivery_outbox WHERE channel_id LIKE 'dc%'`),
+        q(`SELECT string_agg((published_at IS NULL)||' '||coalesce(last_error,'-'), ', ' ORDER BY dm_channel_id) FROM dm_delivery_outbox WHERE dm_channel_id LIKE 'dl%'`)] };
+    q(`DELETE FROM channel_delivery_outbox WHERE channel_id LIKE 'dc%'`);
+    q(`DELETE FROM dm_channels WHERE id IN ('dl1','dl2')`);
+  }
+
+  // ================= an e-mail batch cut by the stop =================
+  // The batch runs at start. Its claim commits; CanDeliver then reads the
+  // recipient's preferences, whose table is locked. The stop fails that
+  // read and every later call: "email delivery retry persistence failed"
+  // for each of the two jobs (email_delivery.go:113-119). Nothing is sent.
+  {
+    q(`UPDATE users SET email_verified_at=1700000000 WHERE id IN ('${id("alice")}','${id("bob")}')`);
+    q(`INSERT INTO email_delivery_jobs(id,user_id,category,dedupe_key,subject,body_html) VALUES
+       ('ej1','${id("alice")}','announcements','ek1','One','<p>1</p>'), ('ej2','${id("bob")}','announcements','ek2','Two','<p>2</p>')`);
+    q(`DELETE FROM app_logs WHERE message LIKE 'email delivery%'`);
+    const lock = deliveryLocker("LOCK TABLE user_preferences IN ACCESS EXCLUSIVE MODE;");
+    const locked = await lock.ready();
+    proxied.length = 0;
+    await h.restart({ RESEND_API_KEY: "re_test_key", RESEND_FROM: "noreply@hichat.test", RESEND_BASE_URL: `http://127.0.0.1:${P + 3}/` });
+    const jobs = () => q(`SELECT string_agg(id||' '||status||' '||attempts||' '||coalesce(last_error,'-'), ', ' ORDER BY id) FROM email_delivery_jobs WHERE id LIKE 'ej%'`);
+    for (let i = 0; i < 100 && !/ej1 delivering/.test(jobs()); i++) await sleep(100);
+    await sleep(500);
+    const claimed = jobs();
+    const r = await stopWith("break");
+    await lock.release();
+    await sleep(1500);
+    out.emailBatch = { locked, claimed, exit: r.exit, records: r.records.filter((x) => /email/.test(x)), quick: r.end.ms < 4000, appLogs: logRows("message LIKE 'email delivery%'"),
+      after: jobs(), providerConnections: proxied.length };
+    q(`DELETE FROM email_delivery_jobs WHERE id LIKE 'ej%'`);
   }
 
   // ================= CTRL_CLOSE_EVENT (the console closed) =================

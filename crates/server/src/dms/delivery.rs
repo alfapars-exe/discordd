@@ -5,9 +5,11 @@
 //! as Go does.
 
 use super::{Channel, DmMessage, Dms, DmsResult, internal, reactions_json, repo};
+use crate::export::pgcancel::{CANCELED, CallCtx};
 use crate::gojson::{self, Value};
 use crate::goresp::Obj;
 use crate::messages;
+use crate::shutdown::Cancel;
 use sqlx::{PgConnection, PgPool, Row};
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,7 +57,7 @@ impl IdlePoll {
 
 /// The delivery loop: drain, then wait for the idle poll, a wake hint,
 /// the 30-second preparation sweep or the 5-minute retention sweep.
-pub fn start(pool: PgPool, wake: Arc<Notify>) -> tokio::task::JoinHandle<()> {
+pub fn start(pool: PgPool, wake: Arc<Notify>, mut cancel: Cancel) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut poll = IdlePoll {
             base: Duration::from_millis(500),
@@ -67,144 +69,159 @@ pub fn start(pool: PgPool, wake: Arc<Notify>) -> tokio::task::JoinHandle<()> {
         preparations.tick().await;
         retention.tick().await;
         loop {
-            let worked = tick(&pool).await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let worked = tick(&pool, &mut cancel).await;
             let delay = poll.after(worked);
             tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(delay) => {}
                 _ = wake.notified() => { poll.cur = poll.base; }
-                _ = preparations.tick() => recover_preparations(&pool).await,
-                _ = retention.tick() => clean(&pool).await,
+                _ = preparations.tick() => recover_preparations(&pool, &mut cancel).await,
+                _ = retention.tick() => clean(&pool, &mut cancel).await,
             }
         }
     })
 }
 
-/// dmDeliveryTick: up to 64 events within 10 seconds.
-async fn tick(pool: &PgPool) -> bool {
-    let run = async {
-        for i in 0..64 {
-            if !deliver_next(pool).await {
-                return i > 0;
-            }
+/// dmDeliveryTick: up to 64 events within 10 seconds of the worker's
+/// context.
+async fn tick(pool: &PgPool, cancel: &mut Cancel) -> bool {
+    let mut ctx = CallCtx::new(pool, cancel, Duration::from_secs(10));
+    for i in 0..64 {
+        if !deliver_next(&mut ctx).await {
+            return i > 0;
         }
-        true
-    };
-    tokio::time::timeout(Duration::from_secs(10), run)
-        .await
-        .unwrap_or(true)
+    }
+    true
 }
 
-async fn recover_preparations(pool: &PgPool) {
-    let run = sqlx::query(
-        "UPDATE dm_delivery_outbox SET ready=TRUE WHERE NOT ready AND created_at<CURRENT_TIMESTAMP-INTERVAL '30 minutes'",
-    )
-    .execute(pool);
-    if !matches!(
-        tokio::time::timeout(Duration::from_secs(10), run).await,
-        Ok(Ok(_))
-    ) {
-        eprintln!("ERROR service.dm DM outbox preparation recovery failed");
-        crate::logx::Rec::error("service.dm", "DM outbox preparation recovery failed").forward();
+/// recoverDMPreparations: any failure, the stop's included, is logged.
+async fn recover_preparations(pool: &PgPool, cancel: &mut Cancel) {
+    let done = CallCtx::new(pool, cancel, Duration::from_secs(10))
+        .call(async |c| {
+            sqlx::query(
+                "UPDATE dm_delivery_outbox SET ready=TRUE WHERE NOT ready AND created_at<CURRENT_TIMESTAMP-INTERVAL '30 minutes'",
+            )
+            .execute(c)
+            .await
+        })
+        .await;
+    if done.is_err() {
+        crate::logx::Rec::error("service.dm", "DM outbox preparation recovery failed").log();
     }
 }
 
-async fn clean(pool: &PgPool) {
-    let run = sqlx::query(
-        "DELETE FROM dm_delivery_outbox WHERE published_at IS NOT NULL AND created_at<CURRENT_TIMESTAMP-INTERVAL '7 days'",
-    )
-    .execute(pool);
-    if !matches!(
-        tokio::time::timeout(Duration::from_secs(10), run).await,
-        Ok(Ok(_))
-    ) {
-        eprintln!("ERROR service.dm DM outbox retention failed");
-        crate::logx::Rec::error("service.dm", "DM outbox retention failed").forward();
+/// cleanDMDelivery, likewise.
+async fn clean(pool: &PgPool, cancel: &mut Cancel) {
+    let done = CallCtx::new(pool, cancel, Duration::from_secs(10))
+        .call(async |c| {
+            sqlx::query(
+                "DELETE FROM dm_delivery_outbox WHERE published_at IS NOT NULL AND created_at<CURRENT_TIMESTAMP-INTERVAL '7 days'",
+            )
+            .execute(c)
+            .await
+        })
+        .await;
+    if done.is_err() {
+        crate::logx::Rec::error("service.dm", "DM outbox retention failed").log();
     }
 }
 
-/// deliverNextDM: claim the oldest publishable event (per-channel order),
-/// publish it, then acknowledge it or schedule a retry.
-async fn deliver_next(pool: &PgPool) -> bool {
-    let claimed = sqlx::query(
-        "UPDATE dm_delivery_outbox SET lease_until=CURRENT_TIMESTAMP+INTERVAL '30 seconds',attempts=attempts+1 \
-         WHERE event_id=(SELECT e.event_id FROM dm_delivery_outbox e WHERE e.published_at IS NULL AND e.ready \
-         AND e.available_at<=CURRENT_TIMESTAMP AND (e.lease_until IS NULL OR e.lease_until<CURRENT_TIMESTAMP) \
-         AND NOT EXISTS(SELECT 1 FROM dm_delivery_outbox p WHERE p.dm_channel_id=e.dm_channel_id \
-         AND p.dm_sequence<e.dm_sequence AND p.published_at IS NULL) \
-         ORDER BY e.event_id FOR UPDATE SKIP LOCKED LIMIT 1) \
-         RETURNING event_id::text,dm_channel_id,dm_sequence,message_id,op,recipient_id,payload::text",
-    )
-    .fetch_optional(pool)
-    .await;
-    let row = match claimed {
-        Ok(Some(r)) => r,
+/// deliverNextDM (dm_delivery.go:141-167): claim the oldest publishable
+/// event (per-channel order), publish it, then acknowledge it or schedule a
+/// retry, each under the tick's context. A claim the stop cut is silent;
+/// every other call the stop or the ten seconds cut is logged.
+async fn deliver_next(ctx: &mut CallCtx<'_>) -> bool {
+    let claimed = ctx
+        .call(async |c| -> Result<Option<(Event, String)>, sqlx::Error> {
+            let row = sqlx::query(
+                "UPDATE dm_delivery_outbox SET lease_until=CURRENT_TIMESTAMP+INTERVAL '30 seconds',attempts=attempts+1 \
+                 WHERE event_id=(SELECT e.event_id FROM dm_delivery_outbox e WHERE e.published_at IS NULL AND e.ready \
+                 AND e.available_at<=CURRENT_TIMESTAMP AND (e.lease_until IS NULL OR e.lease_until<CURRENT_TIMESTAMP) \
+                 AND NOT EXISTS(SELECT 1 FROM dm_delivery_outbox p WHERE p.dm_channel_id=e.dm_channel_id \
+                 AND p.dm_sequence<e.dm_sequence AND p.published_at IS NULL) \
+                 ORDER BY e.event_id FOR UPDATE SKIP LOCKED LIMIT 1) \
+                 RETURNING event_id::text,dm_channel_id,dm_sequence,message_id,op,recipient_id,payload::text",
+            )
+            .fetch_optional(c)
+            .await?;
+            let Some(row) = row else { return Ok(None) };
+            Ok(Some((
+                Event {
+                    id: row.try_get(0)?,
+                    sequence: row.try_get(2)?,
+                    message: row.try_get(3)?,
+                    op: row.try_get(4)?,
+                    recipient: row.try_get(5)?,
+                    payload: row.try_get(6)?,
+                },
+                row.try_get(1)?,
+            )))
+        })
+        .await;
+    let (event, channel) = match claimed {
+        Ok(Some(claimed)) => claimed,
         Ok(None) => return false,
-        Err(_) => {
-            eprintln!("ERROR service.dm DM outbox claim failed");
-            crate::logx::Rec::error("service.dm", "DM outbox claim failed").forward();
+        Err(text) => {
+            if text != CANCELED {
+                crate::logx::Rec::error("service.dm", "DM outbox claim failed").log();
+            }
             return false;
         }
     };
-    let parsed: Result<(Event, String), sqlx::Error> = (|| {
-        Ok((
-            Event {
-                id: row.try_get(0)?,
-                sequence: row.try_get(2)?,
-                message: row.try_get(3)?,
-                op: row.try_get(4)?,
-                recipient: row.try_get(5)?,
-                payload: row.try_get(6)?,
-            },
-            row.try_get::<String, _>(1)?,
-        ))
-    })();
-    let Ok((event, channel)) = parsed else {
-        eprintln!("ERROR service.dm DM outbox claim failed");
-        crate::logx::Rec::error("service.dm", "DM outbox claim failed").forward();
-        return false;
-    };
-    if publish(pool, &channel, &event).await.is_err() {
-        let retry = sqlx::query(
-            "UPDATE dm_delivery_outbox SET lease_until=NULL,available_at=CURRENT_TIMESTAMP+LEAST(attempts::bigint*attempts,300)*INTERVAL '1 second',last_error='publication failed' WHERE event_id=$1::text::bigint",
-        )
-        .bind(&event.id)
-        .execute(pool)
-        .await;
+    if publish(ctx, &channel, &event).await.is_err() {
+        let retry = ctx
+            .call(async |c| {
+                sqlx::query(
+                    "UPDATE dm_delivery_outbox SET lease_until=NULL,available_at=CURRENT_TIMESTAMP+LEAST(attempts::bigint*attempts,300)*INTERVAL '1 second',last_error='publication failed' WHERE event_id=$1::text::bigint",
+                )
+                .bind(&event.id)
+                .execute(c)
+                .await
+            })
+            .await;
         if retry.is_err() {
-            eprintln!("ERROR service.dm DM outbox retry scheduling failed");
-            crate::logx::Rec::error("service.dm", "DM outbox retry scheduling failed").forward();
+            crate::logx::Rec::error("service.dm", "DM outbox retry scheduling failed").log();
         }
         return true;
     }
-    let ack = sqlx::query(
-        "UPDATE dm_delivery_outbox SET published_at=CURRENT_TIMESTAMP,lease_until=NULL,last_error=NULL WHERE event_id=$1::text::bigint",
-    )
-    .bind(&event.id)
-    .execute(pool)
-    .await;
+    let ack = ctx
+        .call(async |c| {
+            sqlx::query(
+                "UPDATE dm_delivery_outbox SET published_at=CURRENT_TIMESTAMP,lease_until=NULL,last_error=NULL WHERE event_id=$1::text::bigint",
+            )
+            .bind(&event.id)
+            .execute(c)
+            .await
+        })
+        .await;
     if ack.is_err() {
-        eprintln!("ERROR service.dm DM outbox acknowledgement failed");
-        crate::logx::Rec::error("service.dm", "DM outbox acknowledgement failed").forward();
+        crate::logx::Rec::error("service.dm", "DM outbox acknowledgement failed").log();
     }
     true
 }
 
 /// publishDMDelivery.
-async fn publish(pool: &PgPool, channel: &str, e: &Event) -> Result<(), String> {
-    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
-    let Some(ch) = repo::channel_by_id(&mut conn, channel)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(());
-    };
-    if let Some(r) = &e.recipient
-        && *r != ch.user1
-        && *r != ch.user2
-    {
-        return Ok(());
-    }
-    let Some(data) = payload(&mut conn, e, &ch).await? else {
+async fn publish(ctx: &mut CallCtx<'_>, channel: &str, e: &Event) -> Result<(), String> {
+    let hydrated = ctx
+        .call(async |c| -> Result<Result<_, String>, sqlx::Error> {
+            let Some(ch) = repo::channel_by_id(c, channel).await? else {
+                return Ok(Ok(None));
+            };
+            if let Some(r) = &e.recipient
+                && *r != ch.user1
+                && *r != ch.user2
+            {
+                return Ok(Ok(None));
+            }
+            let data = payload(c, e, &ch).await;
+            Ok(data.map(|d| d.map(|d| (ch, d))))
+        })
+        .await??;
+    let Some((ch, data)) = hydrated else {
         return Ok(());
     };
     // json.RawMessage: compacted, HTML-escaped.

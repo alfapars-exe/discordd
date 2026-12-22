@@ -43,10 +43,11 @@ fn clip_url_ok(url: &str) -> bool {
     hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Fired in the background after a join that changed channel.
+/// Fired in the background after a join that changed channel, as a child of
+/// that join (voice_state.go:542-544).
 pub fn on_voice_joined(v: Arc<Voice>, user: &str, server: &str, channel: &str) {
     let (user, server, channel) = (user.to_string(), server.to_string(), channel.to_string());
-    tokio::spawn(async move {
+    super::lifecycle::spawn_child(async move {
         let _ =
             tokio::time::timeout(Duration::from_secs(5), play(&v, &user, &server, &channel)).await;
     });

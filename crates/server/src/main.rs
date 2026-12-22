@@ -319,7 +319,11 @@ async fn main() {
     let dm_queue_waker = queue_waker.clone();
     // The waker is one of Go's deferred stops: it ends with the process.
     let _queue_waker = queue_waker.start(options.clone());
-    let mut channel_delivery = Worker::new(messages::delivery::start(delivery_pool, delivery_wake));
+    // Its stop cancels and waits (channel_delivery.go:176): an event cut
+    // between its claim and its acknowledgement is logged.
+    let mut channel_delivery = Worker::cooperative(|cancel| {
+        messages::delivery::start(delivery_pool, delivery_wake, cancel)
+    });
     // ChannelMessageNotificationWorker.Start, woken like Go's queueWake.
     let notify_wake = Arc::new(tokio::sync::Notify::new());
     dm_queue_waker.subscribe("channel_message_notification_jobs", notify_wake.clone());
@@ -360,7 +364,9 @@ async fn main() {
         fatal(&format!("failed to initialize DM outbox: {e}"));
     }
     dm_queue_waker.subscribe("dm_delivery_outbox", dm_wake.clone());
-    let mut dm_delivery = Worker::new(dms::delivery::start(dm_pool.clone(), dm_wake));
+    // Likewise (dm_delivery.go:88).
+    let mut dm_delivery =
+        Worker::cooperative(|cancel| dms::delivery::start(dm_pool.clone(), dm_wake, cancel));
     let mut dm_upload_cleanup = Worker::new(dms::cleanup::start(dm_pool, dms.upload_dir()));
     let devices = devices::Devices::new(pool.clone());
     let groups = groups::Groups::new(

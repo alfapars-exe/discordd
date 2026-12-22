@@ -1099,7 +1099,9 @@ impl Voice {
             }));
             if s.is_server_muted {
                 let (v, c, t) = (self.clone(), s.channel_id.clone(), target.to_string());
-                tokio::spawn(async move { lifecycle::apply_server_mute(&v, &c, &t).await });
+                lifecycle::spawn_child(
+                    async move { lifecycle::apply_server_mute(&v, &c, &t).await },
+                );
             }
         }
         if deafen_changed {
@@ -1472,7 +1474,7 @@ impl Voice {
             source.clone(),
             target.to_string(),
         );
-        tokio::spawn(async move { lifecycle::remove_departed(&v, &ss, &sc, &t).await });
+        lifecycle::spawn_child(async move { lifecycle::remove_departed(&v, &ss, &sc, &t).await });
         if !self_move {
             self.audit.write(crate::audit::Entry {
                 server_id: target_server,

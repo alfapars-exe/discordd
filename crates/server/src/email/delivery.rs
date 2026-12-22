@@ -12,8 +12,9 @@
 
 use super::resend::SendError;
 use super::{Payload, Sender};
+use crate::export::pgcancel::CallCtx;
 use crate::gotime::{fixed_nanos, now_nanos};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,10 +71,12 @@ struct Attempt {
     outcome: String,
 }
 
-type DbResult<T> = Result<T, String>;
+/// A repository call's failure. Its text goes nowhere: DeliverBatch's
+/// records carry fixed texts.
+type DbResult<T> = Result<T, sqlx::Error>;
 
-fn db(e: sqlx::Error) -> String {
-    e.to_string()
+fn fail(text: &str) -> sqlx::Error {
+    sqlx::Error::Protocol(text.into())
 }
 
 /// emailDeliveryJobExpired against a wall time.
@@ -102,16 +105,15 @@ impl Delivery {
     }
 
     /// ClaimDue.
-    async fn claim_due(&self, now: i128, limit: i64) -> DbResult<Vec<Job>> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
+    async fn claim_due(conn: &mut PgConnection, now: i128, limit: i64) -> DbResult<Vec<Job>> {
+        let mut tx = sqlx::Connection::begin(conn).await?;
         sqlx::query(
             "UPDATE email_delivery_jobs SET status='cancelled',claim_token=NULL,lease_expires_at=NULL,\
              last_error='campaign expired' WHERE status IN ('pending','delivering') AND expires_at IS NOT NULL AND expires_at<=$1::timestamptz",
         )
         .bind(campaign_time(now))
         .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+        .await?;
         sqlx::query(
             "UPDATE email_delivery_jobs SET status=CASE WHEN attempts>=$1 THEN 'cancelled' ELSE 'pending' END,claim_token=NULL,lease_expires_at=NULL,last_error=CASE WHEN attempts>=$2 THEN 'delivery lease expired; retry limit reached' ELSE 'delivery lease expired' END WHERE status='delivering' AND (lease_expires_at IS NULL OR lease_expires_at<=$3::timestamptz)",
         )
@@ -119,14 +121,12 @@ impl Delivery {
         .bind(MAX_ATTEMPTS)
         .bind(email_time(now))
         .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+        .await?;
         sqlx::query(
             "UPDATE email_delivery_attempts SET outcome='review' WHERE outcome='prepared' AND job_id IN (SELECT id FROM email_delivery_jobs WHERE status='cancelled')",
         )
         .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+        .await?;
         let rows = sqlx::query(concat!(
             "SELECT j.id,j.user_id,j.category,j.subject,j.body_html,j.attempts,u.email,j.server_event_id,",
             crate::epoch_micros!("j.server_event_starts_at"),
@@ -141,39 +141,27 @@ impl Delivery {
         .bind(campaign_time(now))
         .bind(limit)
         .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
+        .await?;
         let mut jobs = Vec::new();
         for r in &rows {
-            let address: Option<String> = r.try_get(6).map_err(db)?;
+            let address: Option<String> = r.try_get(6)?;
             // database/sql cannot scan a NULL address into the string field.
-            let address = address.ok_or("converting NULL to string is unsupported")?;
+            let address =
+                address.ok_or_else(|| fail("converting NULL to string is unsupported"))?;
             jobs.push(Job {
-                id: r.try_get(0).map_err(db)?,
-                user_id: r.try_get(1).map_err(db)?,
-                category: r.try_get(2).map_err(db)?,
-                subject: r.try_get(3).map_err(db)?,
-                body_html: r.try_get(4).map_err(db)?,
-                attempts: r.try_get::<i32, _>(5).map_err(db)? as i64,
+                id: r.try_get(0)?,
+                user_id: r.try_get(1)?,
+                category: r.try_get(2)?,
+                subject: r.try_get(3)?,
+                body_html: r.try_get(4)?,
+                attempts: r.try_get::<i32, _>(5)? as i64,
                 address,
-                server_event_id: r
-                    .try_get::<Option<String>, _>(7)
-                    .map_err(db)?
-                    .unwrap_or_default(),
-                server_event_starts_at: r.try_get(8).map_err(db)?,
-                expires_at: r.try_get(9).map_err(db)?,
-                dm_message_id: r
-                    .try_get::<Option<String>, _>(10)
-                    .map_err(db)?
-                    .unwrap_or_default(),
-                friendship_id: r
-                    .try_get::<Option<String>, _>(11)
-                    .map_err(db)?
-                    .unwrap_or_default(),
-                friendship_event: r
-                    .try_get::<Option<String>, _>(12)
-                    .map_err(db)?
-                    .unwrap_or_default(),
+                server_event_id: r.try_get::<Option<String>, _>(7)?.unwrap_or_default(),
+                server_event_starts_at: r.try_get(8)?,
+                expires_at: r.try_get(9)?,
+                dm_message_id: r.try_get::<Option<String>, _>(10)?.unwrap_or_default(),
+                friendship_id: r.try_get::<Option<String>, _>(11)?.unwrap_or_default(),
+                friendship_event: r.try_get::<Option<String>, _>(12)?.unwrap_or_default(),
                 ..Job::default()
             });
         }
@@ -188,8 +176,7 @@ impl Delivery {
             .bind(&j.id)
             .bind(MAX_ATTEMPTS)
             .execute(&mut *tx)
-            .await
-            .map_err(db)?
+            .await?
             .rows_affected();
             if n > 0 {
                 j.attempts += 1;
@@ -197,34 +184,29 @@ impl Delivery {
                 claimed.push(j);
             }
         }
-        tx.commit().await.map_err(db)?;
+        tx.commit().await?;
         Ok(claimed)
     }
 
     /// The recipient row CanDeliver and EnqueueIfEligible read.
     async fn recipient(
-        &self,
+        conn: &mut PgConnection,
         user_id: &str,
     ) -> DbResult<Option<(Option<String>, Option<i64>, Option<String>)>> {
         let row = sqlx::query(
             "SELECT u.email,u.email_verified_at,p.data FROM users u LEFT JOIN user_preferences p ON p.user_id=u.id WHERE u.id=$1 AND u.deleted_at IS NULL AND u.is_bot=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db)?;
+        .fetch_optional(&mut *conn)
+        .await?;
         match row {
             None => Ok(None),
-            Some(r) => Ok(Some((
-                r.try_get(0).map_err(db)?,
-                r.try_get(1).map_err(db)?,
-                r.try_get(2).map_err(db)?,
-            ))),
+            Some(r) => Ok(Some((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?))),
         }
     }
 
     /// CanDeliver.
-    async fn can_deliver(&self, j: &mut Job, now: i128) -> DbResult<bool> {
+    async fn can_deliver(conn: &mut PgConnection, j: &mut Job, now: i128) -> DbResult<bool> {
         if !super::valid_category(&j.category) {
             return Ok(false);
         }
@@ -238,14 +220,13 @@ impl Delivery {
             .bind(&j.id)
             .bind(&j.claim_token)
             .bind(email_time(now + 10 * 1_000_000_000))
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db)?;
+            .fetch_one(&mut *conn)
+            .await?;
             if owns != 1 {
                 return Ok(false);
             }
         }
-        let Some((address, verified, raw)) = self.recipient(&j.user_id).await? else {
+        let Some((address, verified, raw)) = Self::recipient(conn, &j.user_id).await? else {
             return Ok(false);
         };
         match address {
@@ -284,9 +265,8 @@ impl Delivery {
             .bind(&j.user_id)
             .bind(&j.user_id)
             .bind(email_time(now))
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db)?;
+            .fetch_one(&mut *conn)
+            .await?;
             if count <= 0 {
                 return Ok(false);
             }
@@ -313,9 +293,8 @@ impl Delivery {
             .bind(&j.user_id)
             .bind(&j.friendship_event)
             .bind(&j.user_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db)?;
+            .fetch_one(&mut *conn)
+            .await?;
             return Ok(current);
         }
         if j.server_event_id.is_empty() {
@@ -337,9 +316,8 @@ impl Delivery {
         ))
         .bind(&j.user_id)
         .bind(&j.server_event_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db)?;
+        .fetch_optional(&mut *conn)
+        .await?;
         let Some(current) = current else {
             return Ok(false);
         };
@@ -355,7 +333,13 @@ impl Delivery {
     }
 
     /// Retry: back to pending (or cancelled at `max` attempts).
-    async fn retry(&self, j: &Job, message: &str, next: i128, max: i64) -> DbResult<()> {
+    async fn retry(
+        conn: &mut PgConnection,
+        j: &Job,
+        message: &str,
+        next: i128,
+        max: i64,
+    ) -> DbResult<()> {
         let message: String = if message.len() > 1000 {
             message[..1000].to_string()
         } else {
@@ -375,29 +359,27 @@ impl Delivery {
         .bind(&j.id)
         .bind(&j.claim_token)
         .bind(email_time(now_nanos()))
-        .execute(&self.pool)
-        .await
-        .map_err(db)?
+        .execute(&mut *conn)
+        .await?
         .rows_affected();
         if n == 0 {
-            return Err("stale email delivery claim".into());
+            return Err(fail("stale email delivery claim"));
         }
         Ok(())
     }
 
     /// ReadAttempt.
-    async fn read_attempt(&self, id: &str) -> DbResult<Option<Attempt>> {
+    async fn read_attempt(conn: &mut PgConnection, id: &str) -> DbResult<Option<Attempt>> {
         let row = sqlx::query(
             "SELECT provider_key,payload,first_attempt_ms,provider_id,outcome FROM email_delivery_attempts WHERE job_id=$1",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db)?;
+        .fetch_optional(&mut *conn)
+        .await?;
         let Some(r) = row else {
             return Ok(None);
         };
-        let raw: String = r.try_get(1).map_err(db)?;
+        let raw: String = r.try_get(1)?;
         let mut payload = Payload::default();
         if !raw.is_empty() {
             use crate::gojson::{Kind, decode_single};
@@ -412,7 +394,7 @@ impl Delivery {
                 false,
             );
             if !ok {
-                return Err("invalid stored email payload".into());
+                return Err(fail("invalid stored email payload"));
             }
             payload = Payload {
                 from: f[0].string(),
@@ -422,15 +404,19 @@ impl Delivery {
             };
         }
         Ok(Some(Attempt {
-            key: r.try_get(0).map_err(db)?,
+            key: r.try_get(0)?,
             payload,
-            first_attempt_ms: r.try_get(2).map_err(db)?,
-            outcome: r.try_get(4).map_err(db)?,
+            first_attempt_ms: r.try_get(2)?,
+            outcome: r.try_get(4)?,
         }))
     }
 
     /// PrepareAttempt: the immutable payload, once per job.
-    async fn prepare_attempt(&self, j: &Job, p: &Payload) -> DbResult<Option<Attempt>> {
+    async fn prepare_attempt(
+        conn: &mut PgConnection,
+        j: &Job,
+        p: &Payload,
+    ) -> DbResult<Option<Attempt>> {
         let now = now_nanos();
         let n = sqlx::query(
             "INSERT INTO email_delivery_attempts(job_id,provider_key,payload,first_attempt_ms,outcome) SELECT id,$1,$2,$3,'prepared' FROM email_delivery_jobs WHERE id=$4 AND status='delivering' AND claim_token=$5 AND lease_expires_at>$6::timestamptz ON CONFLICT(job_id) DO NOTHING",
@@ -441,25 +427,29 @@ impl Delivery {
         .bind(&j.id)
         .bind(&j.claim_token)
         .bind(email_time(now))
-        .execute(&self.pool)
-        .await
-        .map_err(db)?
+        .execute(&mut *conn)
+        .await?
         .rows_affected();
         if n == 0 {
-            return Err("stale email delivery claim".into());
+            return Err(fail("stale email delivery claim"));
         }
-        self.read_attempt(&j.id).await
+        Self::read_attempt(conn, &j.id).await
     }
 
     /// FinishAttempt.
-    async fn finish_attempt(&self, j: &Job, provider_id: &str, outcome: &str) -> DbResult<()> {
+    async fn finish_attempt(
+        conn: &mut PgConnection,
+        j: &Job,
+        provider_id: &str,
+        outcome: &str,
+    ) -> DbResult<()> {
         let now = now_nanos();
         let (status, reason) = match outcome {
             "delivered" => ("delivered", ""),
             "failed" => ("cancelled", "provider rejected immutable payload"),
             _ => ("cancelled", "delivery requires review"),
         };
-        let mut tx = self.pool.begin().await.map_err(db)?;
+        let mut tx = sqlx::Connection::begin(conn).await?;
         let n = sqlx::query(
             "UPDATE email_delivery_jobs SET status=$1,last_error=$2,delivered_at=CASE WHEN $3='delivered' THEN $4::timestamptz ELSE delivered_at END,claim_token=NULL,lease_expires_at=NULL WHERE id=$5 AND status='delivering' AND claim_token=$6 AND lease_expires_at>$7::timestamptz",
         )
@@ -471,11 +461,10 @@ impl Delivery {
         .bind(&j.claim_token)
         .bind(email_time(now))
         .execute(&mut *tx)
-        .await
-        .map_err(db)?
+        .await?
         .rows_affected();
         if n != 1 {
-            return Err("stale email delivery claim".into());
+            return Err(fail("stale email delivery claim"));
         }
         let n = sqlx::query(
             "UPDATE email_delivery_attempts SET provider_id=$1,outcome=$2 WHERE job_id=$3",
@@ -484,20 +473,24 @@ impl Delivery {
         .bind(outcome)
         .bind(&j.id)
         .execute(&mut *tx)
-        .await
-        .map_err(db)?
+        .await?
         .rows_affected();
         if n != 1 {
-            return Err("missing prepared delivery".into());
+            return Err(fail("missing prepared delivery"));
         }
-        tx.commit().await.map_err(db)
+        tx.commit().await
     }
 
     /// issueEmailUnsubscribeLink.
-    async fn unsubscribe_link(&self, sender: &Sender, j: &Job, now: i128) -> Option<String> {
+    async fn unsubscribe_link(
+        conn: &mut PgConnection,
+        sender: &Sender,
+        j: &Job,
+        now: i128,
+    ) -> Option<String> {
         let base = super::unsubscribe_base_url(sender.app_url())?;
         let token = super::unsubscribe::issue_for_address(
-            &self.pool,
+            conn,
             &j.user_id,
             &j.category,
             &j.address,
@@ -511,13 +504,23 @@ impl Delivery {
         Some(format!("{base}?token={}", super::query_escape(&token)))
     }
 
+    /// CanDeliver under the batch's context. What needs no statement
+    /// (sqlite_email_delivery.go:159-167) is decided whether or not the context
+    /// has ended.
+    async fn eligible(ctx: &mut CallCtx<'_>, j: &mut Job, now: i128) -> Result<bool, String> {
+        if !super::valid_category(&j.category) || expired(j, now) {
+            return Ok(false);
+        }
+        ctx.call(async |c| Self::can_deliver(c, j, now).await).await
+    }
+
     /// DeliverBatch: how many were delivered, and the batch's joined error.
-    pub async fn deliver_batch(&self, now: i128, ctx: &mut Ctx) -> (usize, Vec<String>) {
+    pub async fn deliver_batch(&self, now: i128, ctx: &mut CallCtx<'_>) -> (usize, Vec<String>) {
         let mut errs = Vec::new();
         let Some(sender) = self.sender.clone() else {
             return (0, errs);
         };
-        let jobs = match ctx.step(self.claim_due(now, 25)).await {
+        let jobs = match ctx.call(async |c| Self::claim_due(c, now, 25).await).await {
             Ok(j) => j,
             Err(_) => return (0, vec!["email delivery claim failed".into()]),
         };
@@ -525,7 +528,7 @@ impl Delivery {
         for mut j in jobs {
             if expired(&j, now_nanos()) {
                 if ctx
-                    .step(self.retry(&j, "email campaign expired", now, 1))
+                    .call(async |c| Self::retry(c, &j, "email campaign expired", now, 1).await)
                     .await
                     .is_err()
                 {
@@ -533,10 +536,13 @@ impl Delivery {
                 }
                 continue;
             }
-            match ctx.step(self.can_deliver(&mut j, now)).await {
+            match Self::eligible(ctx, &mut j, now).await {
                 Err(_) => {
                     if ctx
-                        .step(self.retry(&j, "recipient eligibility unavailable", now + MINUTE, 5))
+                        .call(async |c| {
+                            Self::retry(c, &j, "recipient eligibility unavailable", now + MINUTE, 5)
+                                .await
+                        })
                         .await
                         .is_err()
                     {
@@ -546,7 +552,9 @@ impl Delivery {
                 }
                 Ok(false) => {
                     if ctx
-                        .step(self.retry(&j, "recipient is no longer eligible", now, 1))
+                        .call(async |c| {
+                            Self::retry(c, &j, "recipient is no longer eligible", now, 1).await
+                        })
                         .await
                         .is_err()
                     {
@@ -556,7 +564,7 @@ impl Delivery {
                 }
                 Ok(true) => {}
             }
-            let mut attempt = match ctx.step(self.read_attempt(&j.id)).await {
+            let mut attempt = match ctx.call(async |c| Self::read_attempt(c, &j.id).await).await {
                 Ok(a) => a,
                 Err(_) => {
                     errs.push("email attempt lookup failed".into());
@@ -567,7 +575,7 @@ impl Delivery {
                 j.address = a.payload.to.clone();
                 if a.outcome != "prepared" || now_ms() - a.first_attempt_ms >= REVIEW_AFTER_MS {
                     if ctx
-                        .step(self.finish_attempt(&j, "", "review"))
+                        .call(async |c| Self::finish_attempt(c, &j, "", "review").await)
                         .await
                         .is_err()
                     {
@@ -578,16 +586,25 @@ impl Delivery {
             }
             let mut body = j.body_html.clone();
             if attempt.is_none() {
-                match ctx.opt(self.unsubscribe_link(&sender, &j, now)).await {
-                    Some(link) => body.push_str(&footer(&link)),
-                    None => {
+                match ctx
+                    .call(async |c| -> DbResult<_> {
+                        Ok(Self::unsubscribe_link(c, &sender, &j, now).await)
+                    })
+                    .await
+                {
+                    Ok(Some(link)) => body.push_str(&footer(&link)),
+                    _ => {
                         if ctx
-                            .step(self.retry(
-                                &j,
-                                "email unsubscribe link unavailable",
-                                now + MINUTE,
-                                5,
-                            ))
+                            .call(async |c| {
+                                Self::retry(
+                                    c,
+                                    &j,
+                                    "email unsubscribe link unavailable",
+                                    now + MINUTE,
+                                    5,
+                                )
+                                .await
+                            })
                             .await
                             .is_err()
                         {
@@ -599,7 +616,7 @@ impl Delivery {
             }
             if expired(&j, now_nanos()) {
                 if ctx
-                    .step(self.retry(&j, "email campaign expired", now, 1))
+                    .call(async |c| Self::retry(c, &j, "email campaign expired", now, 1).await)
                     .await
                     .is_err()
                 {
@@ -607,7 +624,7 @@ impl Delivery {
                 }
                 continue;
             }
-            let eligibility = ctx.step(self.can_deliver(&mut j, now_nanos())).await;
+            let eligibility = Self::eligible(ctx, &mut j, now_nanos()).await;
             if !matches!(eligibility, Ok(true)) {
                 let (reason, retry_at, attempts) = if eligibility.is_err() {
                     ("recipient eligibility unavailable", now + MINUTE, 5)
@@ -615,7 +632,7 @@ impl Delivery {
                     ("recipient is no longer eligible", now, 1)
                 };
                 if ctx
-                    .step(self.retry(&j, reason, retry_at, attempts))
+                    .call(async |c| Self::retry(c, &j, reason, retry_at, attempts).await)
                     .await
                     .is_err()
                 {
@@ -641,7 +658,10 @@ impl Delivery {
                     subject: j.subject.clone(),
                     html: body.clone(),
                 };
-                match ctx.step(self.prepare_attempt(&j, &p)).await {
+                match ctx
+                    .call(async |c| Self::prepare_attempt(c, &j, &p).await)
+                    .await
+                {
                     Ok(Some(a)) => attempt = Some(a),
                     _ => {
                         errs.push("email preparation failed".into());
@@ -650,7 +670,7 @@ impl Delivery {
                 }
             }
             let Some(attempt) = attempt else { continue };
-            let eligibility = ctx.step(self.can_deliver(&mut j, now_nanos())).await;
+            let eligibility = Self::eligible(ctx, &mut j, now_nanos()).await;
             if !matches!(eligibility, Ok(true)) || expired(&j, now_nanos()) {
                 let (reason, max) = if eligibility.is_err() {
                     ("recipient eligibility unavailable", 5)
@@ -658,7 +678,7 @@ impl Delivery {
                     ("recipient is no longer eligible", 1)
                 };
                 if ctx
-                    .step(self.retry(&j, reason, now_nanos() + MINUTE, max))
+                    .call(async |c| Self::retry(c, &j, reason, now_nanos() + MINUTE, max).await)
                     .await
                     .is_err()
                 {
@@ -668,7 +688,7 @@ impl Delivery {
             }
             if now_ms() - attempt.first_attempt_ms >= REVIEW_AFTER_MS {
                 if ctx
-                    .step(self.finish_attempt(&j, "", "review"))
+                    .call(async |c| Self::finish_attempt(c, &j, "", "review").await)
                     .await
                     .is_err()
                 {
@@ -677,15 +697,15 @@ impl Delivery {
                 continue;
             }
             match ctx
-                .step(sender.send_prepared(&attempt.key, &attempt.payload, SEND_TIMEOUT))
+                .alive(sender.send_prepared(&attempt.key, &attempt.payload, SEND_TIMEOUT))
                 .await
             {
-                Err(e) => {
-                    let immutable = e == Some(SendError::Immutable);
+                failed @ (None | Some(Err(_))) => {
+                    let immutable = matches!(failed, Some(Err(SendError::Immutable)));
                     if immutable || j.attempts >= 5 {
                         let outcome = if immutable { "failed" } else { "review" };
                         if ctx
-                            .step(self.finish_attempt(&j, "", outcome))
+                            .call(async |c| Self::finish_attempt(c, &j, "", outcome).await)
                             .await
                             .is_err()
                         {
@@ -695,16 +715,20 @@ impl Delivery {
                     }
                     let backoff = (1i128 << j.attempts.min(6)) * MINUTE;
                     if ctx
-                        .step(self.retry(&j, "email delivery failed", now + backoff, 5))
+                        .call(async |c| {
+                            Self::retry(c, &j, "email delivery failed", now + backoff, 5).await
+                        })
                         .await
                         .is_err()
                     {
                         errs.push("email delivery retry persistence failed".into());
                     }
                 }
-                Ok(provider_id) => {
+                Some(Ok(provider_id)) => {
                     if ctx
-                        .step(self.finish_attempt(&j, &provider_id, "delivered"))
+                        .call(async |c| {
+                            Self::finish_attempt(c, &j, &provider_id, "delivered").await
+                        })
                         .await
                         .is_err()
                     {
@@ -727,43 +751,6 @@ fn footer(link: &str) -> String {
     )
 }
 
-/// A batch's context: the worker's (cancelled by the stop) with the
-/// batch's 45 s deadline. Every repository call and the send run under it,
-/// as Go passes batchCtx to each: once it ends, the call in flight and every
-/// later one fail, and DeliverBatch's own error path joins the texts Go
-/// joins for them.
-pub struct Ctx {
-    cancel: crate::shutdown::Cancel,
-    deadline: tokio::time::Instant,
-}
-
-impl Ctx {
-    pub fn new(cancel: crate::shutdown::Cancel, deadline: tokio::time::Instant) -> Ctx {
-        Ctx { cancel, deadline }
-    }
-
-    /// One call: Err(None) when the context ended first.
-    async fn step<T, E>(
-        &mut self,
-        call: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, Option<E>> {
-        tokio::select! {
-            biased;
-            _ = crate::export::pgcancel::ended(&mut self.cancel, Some(self.deadline)) => Err(None),
-            done = call => done.map_err(Some),
-        }
-    }
-
-    /// A call whose failure is None (the unsubscribe link).
-    async fn opt<T>(&mut self, call: impl Future<Output = Option<T>>) -> Option<T> {
-        tokio::select! {
-            biased;
-            _ = crate::export::pgcancel::ended(&mut self.cancel, Some(self.deadline)) => None,
-            done = call => done,
-        }
-    }
-}
-
 /// EmailDeliveryService.Start (email_delivery.go:291-312): a batch now,
 /// then one a minute, until the stop cancels the worker's context. A batch
 /// the cancel cuts off fails step by step and is logged as "email delivery
@@ -778,20 +765,16 @@ pub fn start(
         ticker.tick().await;
         loop {
             let started = now_nanos();
-            let mut ctx = Ctx::new(cancel.clone(), tokio::time::Instant::now() + BATCH_TIMEOUT);
+            let mut ctx = CallCtx::new(&delivery.pool, &mut cancel, BATCH_TIMEOUT);
             let (done, errs) = delivery.deliver_batch(started, &mut ctx).await;
             if !errs.is_empty() {
-                eprintln!(
-                    "ERROR service.email_delivery email delivery batch incomplete delivered={done} err={}",
-                    errs.join("\n")
-                );
                 crate::logx::Rec::error(
                     "service.email_delivery",
                     "email delivery batch incomplete",
                 )
                 .raw("delivered", done)
                 .err("err", &errs.join("\n"))
-                .forward();
+                .log();
             }
             tokio::select! {
                 biased;

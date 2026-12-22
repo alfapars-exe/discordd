@@ -8,9 +8,11 @@
 
 use super::service::{can_read, channel_in_server, hydrate_one_payload};
 use super::{Messages, MessagesResult, internal};
+use crate::export::pgcancel::{CANCELED, CallCtx};
 use crate::gojson;
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::hub::publish::ViewersError;
+use crate::shutdown::Cancel;
 use sqlx::{PgConnection, PgPool};
 use std::sync::Arc;
 use std::time::Duration;
@@ -292,7 +294,7 @@ impl IdlePoll {
 
 /// The delivery worker: drains the outbox, sweeps abandoned preparations
 /// every 10 seconds and published events older than a week every 5 minutes.
-pub fn start(pool: PgPool, wake: Arc<Notify>) -> tokio::task::JoinHandle<()> {
+pub fn start(pool: PgPool, wake: Arc<Notify>, mut cancel: Cancel) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut poll = IdlePoll {
             base: Duration::from_millis(500),
@@ -304,111 +306,129 @@ pub fn start(pool: PgPool, wake: Arc<Notify>) -> tokio::task::JoinHandle<()> {
         preparations.tick().await;
         retention.tick().await;
         loop {
-            let worked = tick(&pool, &wake).await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let worked = tick(&pool, &wake, &mut cancel).await;
             let delay = poll.after(worked);
             tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(delay) => {}
                 _ = wake.notified() => { poll.cur = poll.base; }
-                _ = preparations.tick() => recover_preparations(&pool).await,
-                _ = retention.tick() => clean(&pool).await,
+                _ = preparations.tick() => recover_preparations(&pool, &mut cancel).await,
+                _ = retention.tick() => clean(&pool, &mut cancel).await,
             }
         }
     })
 }
 
-/// deliveryTick: up to 32 events, then a self-wake if there may be more.
-async fn tick(pool: &PgPool, wake: &Notify) -> bool {
-    let run = async {
-        for i in 0..32 {
-            if !deliver_next(pool).await {
-                return i > 0;
-            }
+/// deliveryTick (channel_delivery.go:208-219): up to 32 events within 10
+/// seconds of the worker's context, then a self-wake if there may be more.
+async fn tick(pool: &PgPool, wake: &Notify, cancel: &mut Cancel) -> bool {
+    let mut ctx = CallCtx::new(pool, cancel, Duration::from_secs(10));
+    for i in 0..32 {
+        if !deliver_next(pool, &mut ctx).await {
+            return i > 0;
         }
-        wake.notify_one();
-        true
-    };
-    tokio::time::timeout(Duration::from_secs(10), run)
-        .await
-        .unwrap_or(true)
+    }
+    wake.notify_one();
+    true
 }
 
-async fn recover_preparations(pool: &PgPool) {
-    let run = async {
-        if sqlx::query("UPDATE channel_attachment_jobs SET status='failed',error='attachment preparation interrupted',updated_at=CURRENT_TIMESTAMP WHERE status='preparing' AND updated_at<CURRENT_TIMESTAMP-INTERVAL '1 minute'")
-            .execute(pool)
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let _ = sqlx::query("UPDATE channel_delivery_outbox e SET ready=TRUE WHERE NOT ready AND NOT EXISTS(SELECT 1 FROM channel_attachment_jobs a WHERE a.message_id=e.message_id AND a.status='preparing')")
-            .execute(pool)
-            .await;
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
+/// recoverChannelPreparations: a failure, the context's included, is
+/// silent.
+async fn recover_preparations(pool: &PgPool, cancel: &mut Cancel) {
+    let mut ctx = CallCtx::new(pool, cancel, Duration::from_secs(10));
+    let failed = ctx
+        .call(async |c| {
+            sqlx::query("UPDATE channel_attachment_jobs SET status='failed',error='attachment preparation interrupted',updated_at=CURRENT_TIMESTAMP WHERE status='preparing' AND updated_at<CURRENT_TIMESTAMP-INTERVAL '1 minute'")
+                .execute(c)
+                .await
+        })
+        .await;
+    if failed.is_err() {
+        return;
+    }
+    let _ = ctx
+        .call(async |c| {
+            sqlx::query("UPDATE channel_delivery_outbox e SET ready=TRUE WHERE NOT ready AND NOT EXISTS(SELECT 1 FROM channel_attachment_jobs a WHERE a.message_id=e.message_id AND a.status='preparing')")
+                .execute(c)
+                .await
+        })
+        .await;
 }
 
-async fn clean(pool: &PgPool) {
-    let run = sqlx::query("DELETE FROM channel_delivery_outbox WHERE event_id IN (SELECT event_id FROM channel_delivery_outbox WHERE published_at IS NOT NULL AND created_at<CURRENT_TIMESTAMP-INTERVAL '7 days' LIMIT 500)")
-        .execute(pool);
-    if !matches!(
-        tokio::time::timeout(Duration::from_secs(10), run).await,
-        Ok(Ok(_))
-    ) {
-        eprintln!("WARN service.message channel outbox retention failed");
-        crate::logx::Rec::warn("service.message", "channel outbox retention failed").forward();
+/// cleanChannelDelivery: any failure, the stop's included, is a warning.
+async fn clean(pool: &PgPool, cancel: &mut Cancel) {
+    let mut ctx = CallCtx::new(pool, cancel, Duration::from_secs(10));
+    let done = ctx
+        .call(async |c| {
+            sqlx::query("DELETE FROM channel_delivery_outbox WHERE event_id IN (SELECT event_id FROM channel_delivery_outbox WHERE published_at IS NOT NULL AND created_at<CURRENT_TIMESTAMP-INTERVAL '7 days' LIMIT 500)")
+                .execute(c)
+                .await
+        })
+        .await;
+    if done.is_err() {
+        crate::logx::Rec::warn("service.message", "channel outbox retention failed").log();
     }
 }
 
-/// deliverNext: claim one event in channel order, publish, acknowledge or
-/// schedule a retry. false when there was nothing to claim.
-async fn deliver_next(pool: &PgPool) -> bool {
-    let claimed = sqlx::query(
-        "UPDATE channel_delivery_outbox SET lease_until=CURRENT_TIMESTAMP+INTERVAL '30 seconds',attempts=attempts+1 WHERE event_id=(SELECT e.event_id FROM channel_delivery_outbox e WHERE e.published_at IS NULL AND e.ready AND e.available_at<=CURRENT_TIMESTAMP AND (e.lease_until IS NULL OR e.lease_until<CURRENT_TIMESTAMP) AND NOT EXISTS(SELECT 1 FROM channel_delivery_outbox p WHERE p.channel_id=e.channel_id AND p.channel_sequence<e.channel_sequence AND p.published_at IS NULL AND (p.op<>'notification_create' OR e.op='notification_create')) ORDER BY CASE WHEN e.op='notification_create' THEN 1 ELSE 0 END,e.event_id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING event_id::text,channel_id,channel_sequence,message_id,op,recipient_id,payload::text",
-    )
-    .fetch_optional(pool)
-    .await;
+/// deliverNext (channel_delivery.go:256-288): claim one event in channel
+/// order, publish, acknowledge or schedule a retry, each under the tick's
+/// context. false when there was nothing to claim. A claim the stop cut is
+/// silent; one the ten seconds cut is logged with the driver's text, and so
+/// are a retry or an acknowledgement either of them cut.
+async fn deliver_next(pool: &PgPool, ctx: &mut CallCtx<'_>) -> bool {
+    let claimed = ctx
+        .call(async |c| {
+            sqlx::query(
+                "UPDATE channel_delivery_outbox SET lease_until=CURRENT_TIMESTAMP+INTERVAL '30 seconds',attempts=attempts+1 WHERE event_id=(SELECT e.event_id FROM channel_delivery_outbox e WHERE e.published_at IS NULL AND e.ready AND e.available_at<=CURRENT_TIMESTAMP AND (e.lease_until IS NULL OR e.lease_until<CURRENT_TIMESTAMP) AND NOT EXISTS(SELECT 1 FROM channel_delivery_outbox p WHERE p.channel_id=e.channel_id AND p.channel_sequence<e.channel_sequence AND p.published_at IS NULL AND (p.op<>'notification_create' OR e.op='notification_create')) ORDER BY CASE WHEN e.op='notification_create' THEN 1 ELSE 0 END,e.event_id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING event_id::text,channel_id,channel_sequence,message_id,op,recipient_id,payload::text",
+            )
+            .fetch_optional(c)
+            .await?
+            .map(|row| scan_event(&row, None))
+            .transpose()
+        })
+        .await;
     let e = match claimed {
         Ok(None) => return false,
-        Ok(Some(row)) => match scan_event(&row, None) {
-            Ok(e) => e,
-            Err(err) => {
-                eprintln!("ERROR service.message channel outbox claim failed err={err}");
+        Ok(Some(e)) => e,
+        Err(text) => {
+            if text != CANCELED {
                 crate::logx::Rec::error("service.message", "channel outbox claim failed")
-                    .err("err", &crate::logx::err_text(&err))
-                    .forward();
-                return false;
+                    .err("err", &text)
+                    .log();
             }
-        },
-        Err(err) => {
-            eprintln!("ERROR service.message channel outbox claim failed err={err}");
-            crate::logx::Rec::error("service.message", "channel outbox claim failed")
-                .err("err", &crate::logx::err_text(&err))
-                .forward();
             return false;
         }
     };
     let id: i64 = e.id.parse().unwrap_or(0);
-    if publish(pool, &e).await.is_err() {
-        if sqlx::query("UPDATE channel_delivery_outbox SET lease_until=NULL,available_at=CURRENT_TIMESTAMP+LEAST(attempts::bigint*attempts,300)*INTERVAL '1 second',last_error='publication failed' WHERE event_id=$1")
-            .bind(id)
-            .execute(pool)
-            .await
-            .is_err()
-        {
-            eprintln!("ERROR service.message channel outbox retry scheduling failed");
-            crate::logx::Rec::error("service.message", "channel outbox retry scheduling failed").forward();
+    if publish(pool, ctx, &e).await.is_err() {
+        let retry = ctx
+            .call(async |c| {
+                sqlx::query("UPDATE channel_delivery_outbox SET lease_until=NULL,available_at=CURRENT_TIMESTAMP+LEAST(attempts::bigint*attempts,300)*INTERVAL '1 second',last_error='publication failed' WHERE event_id=$1")
+                    .bind(id)
+                    .execute(c)
+                    .await
+            })
+            .await;
+        if retry.is_err() {
+            crate::logx::Rec::error("service.message", "channel outbox retry scheduling failed")
+                .log();
         }
         return true;
     }
-    if sqlx::query("UPDATE channel_delivery_outbox SET published_at=CURRENT_TIMESTAMP,lease_until=NULL,last_error=NULL WHERE event_id=$1")
-        .bind(id)
-        .execute(pool)
-        .await
-        .is_err()
-    {
-        eprintln!("ERROR service.message channel outbox acknowledgement failed");
-        crate::logx::Rec::error("service.message", "channel outbox acknowledgement failed").forward();
+    let ack = ctx
+        .call(async |c| {
+            sqlx::query("UPDATE channel_delivery_outbox SET published_at=CURRENT_TIMESTAMP,lease_until=NULL,last_error=NULL WHERE event_id=$1")
+                .bind(id)
+                .execute(c)
+                .await
+        })
+        .await;
+    if ack.is_err() {
+        crate::logx::Rec::error("service.message", "channel outbox acknowledgement failed").log();
     }
     true
 }
@@ -426,19 +446,23 @@ fn viewers_failed(channel: &str, why: &ViewersError) {
 /// publishDelivery: a vanished channel or payload is published as done; the
 /// viewers are the online members who may read the channel, narrowed to the
 /// recipient for a per-user event.
-async fn publish(pool: &PgPool, e: &Event) -> Result<(), String> {
-    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
-    let channel = crate::servers::repo::channel_by_id(&mut conn, &e.channel)
-        .await
-        .map_err(|e| e.to_string())?;
-    if channel.is_none() {
-        return Ok(());
-    }
-    let Some(data) = event_payload(&mut conn, e).await? else {
+async fn publish(pool: &PgPool, ctx: &mut CallCtx<'_>, e: &Event) -> Result<(), String> {
+    let data = ctx
+        .call(async |c| -> Result<_, sqlx::Error> {
+            if crate::servers::repo::channel_by_id(c, &e.channel)
+                .await?
+                .is_none()
+            {
+                return Ok(Ok(None));
+            }
+            Ok(event_payload(c, e).await)
+        })
+        .await??;
+    let Some(data) = data else {
         return Ok(());
     };
-    drop(conn);
-    // allowedViewers, bounded like services.BroadcastContext. A failure is
+    // allowedViewers, under services.BroadcastContext and not the tick's
+    // context: a stop does not cut it. A failure is
     // the record Go's allowedViewers writes before the retry is scheduled.
     let viewers = match tokio::time::timeout(
         Duration::from_secs(5),

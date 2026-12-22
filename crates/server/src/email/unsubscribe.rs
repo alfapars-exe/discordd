@@ -59,7 +59,7 @@ fn hex_sha(b: &[u8]) -> String {
 
 /// IssueForAddress: a fresh token for the job's exact address.
 pub async fn issue_for_address(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     user_id: &str,
     category: &str,
     expected_address: &str,
@@ -75,7 +75,7 @@ pub async fn issue_for_address(
     getrandom::fill(&mut secret).map_err(|e| UnsubError::Db(e.to_string()))?;
     let raw = URL_SAFE_NO_PAD.encode(secret);
     let hash = hex_sha(&secret);
-    let mut tx = pool.begin().await?;
+    let mut tx = sqlx::Connection::begin(conn).await?;
     let row = sqlx::query(
         "SELECT email_generation,email FROM users WHERE id=$1 AND email IS NOT NULL AND email<>'' AND email_verified_at IS NOT NULL AND deleted_at IS NULL AND is_bot=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=users.id AND l.disabled_at IS NOT NULL) FOR UPDATE",
     )
