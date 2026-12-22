@@ -135,6 +135,15 @@ it from `server/` with
 `GOFLAGS=-mod=mod GOPROXY=off go run ../crates/server/tools/lk-signal-vectors.go > ../crates/server/tests/lk_signal_go_vectors.txt`.
 The program masks ports, GOOS and the Sec-WebSocket-Key.
 
+A rerun does not reproduce the file byte for byte. Three fields vary
+between runs and machines, and the tests handle each one:
+- The `silent-deadline` ws-result contains the client's ephemeral local
+  port (`127.0.0.1:54362->`). The test masks it on both sides.
+- The `refused` val line has the OS's localized `connectex:` text. The test
+  compares the text before it.
+- The space after `proto:` is U+00A0 or U+0020, depending on detrand. The
+  tests map U+00A0 to a space.
+
 | Test | What it proves | Go source of the vectors |
 |---|---|---|
 | `proto::requests_equal_go_marshal` (U3) | Every request the engine sends is byte-equal to Go. | `proto.Marshal` of `SignalRequest`s built with `protosignalling.ToProtoSessionDescription`/`ToProtoTrickle`, and the AddTrack/SyncState of `localparticipant.go`/`room.go` |
@@ -151,13 +160,19 @@ The program masks ports, GOOS and the Sec-WebSocket-Key.
 | `ws::http_proxy_connect_like_go` | The CONNECT bytes equal gorilla's (with auth, user only, none), the upgrade goes through the tunnel, and a 407 gives "Proxy Authentication Required". | A child Go process with `HTTP_PROXY` set, joining through the fake proxy |
 | `ws::accept_key_rfc6455`, `ws::frames_split_like_gorilla` | The accept key, frame headers and CloseError texts. | RFC 6455 and gorilla `CloseError.Error` |
 
-Last run: `cargo test --release --offline` gave 470 passed, 0 failed and 1
-ignored (pre-existing). This includes the 14 `music::lk` tests.
+Last run, on commit 0ef05e4b, with each command's exit code checked:
+- `cargo build --release --offline`: exit 0.
+- `cargo clippy --release --offline --all-targets -- -D warnings`: exit 0.
+- `cargo fmt --check`: exit 0.
+- `cargo test --release --offline`: exit 0, with 470 passed, 0 failed and 1
+  ignored (pre-existing). That count includes the 14 `music::lk` tests.
 
-Live test against a local LiveKit (Docker `hichat-w13-signal`): **not run**.
-Free space on C: fell to about 5 GB during the step. Building an extra live
-test target would have crossed the 5 GB stop line, so nothing more was built
-or run. No container was started.
+Live test against a local LiveKit (Docker `hichat-w13-signal`): **not
+written and not run**. Free space on C: fell to about 5 GB during the step,
+when something outside this worktree was using the disk. An extra live-test
+target could not be built without crossing the 5 GB stop line, so it was
+left out. Space recovered later, but the test was not added after that. No
+container was created, nothing was pulled, and no server was started.
 
 ## Plan corrections (Go wins)
 
