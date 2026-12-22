@@ -19,7 +19,8 @@ CHECK_SECONDS=30
 # process, so that root can ask the question as uid 1000. The test is a real
 # create and delete: permission bits alone say nothing about a read-only or
 # remapped mount. The walk then finds what the create cannot see, such as one
-# subdirectory or file an earlier root server left behind.
+# subdirectory or file an earlier root server left behind. -H: a data directory
+# may itself be a symlink; links below it are not followed.
 # shellcheck disable=SC2016 # expanded by the inner shell
 CHECK='
 limit=$1; shift
@@ -28,9 +29,15 @@ for dir in "$@"; do
   probe=$(mktemp "$dir/.hichat-write-check.XXXXXX" 2>&1) || { echo "cannot create a file in $dir (${probe##*: })"; exit 1; }
   rm -f -- "$probe" || { echo "cannot delete a file in $dir"; exit 1; }
   [ "$limit" -gt 0 ] || continue
-  bad=$(timeout "$limit" find "$dir" \( -type d ! \( -writable -executable \) -o ! -type l ! -readable \) -print -quit 2>/dev/null)
+  bad=$(timeout "$limit" find -H "$dir" \( -type d ! \( -writable -executable \) -o ! -type l ! -readable \) -print -quit 2>/dev/null)
   status=$?
-  if [ -n "$bad" ]; then echo "no access to $bad"; exit 1; fi
+  if [ -n "$bad" ]; then
+    # A directory says why (its mount may be read-only); a file is unreadable.
+    why="Permission denied"
+    if [ -d "$bad" ] && why=$(mktemp "$bad/.hichat-write-check.XXXXXX" 2>&1); then rm -f -- "$why"; why="not accessible"; fi
+    echo "no access to $bad (${why##*: })"
+    exit 1
+  fi
   [ "$status" -ne 124 ] || echo "looked through $dir for $limit s, the rest is unchecked"
 done
 '
@@ -63,10 +70,20 @@ check() {
   return "$status"
 }
 
+# advice: what to do about $why, by its reason. $1: the uid that was refused,
+# empty for root.
+advice() {
+  case $why in
+    *'(Read-only file system)'*) echo " The mount is read-only: mount it read-write." ;;
+    *'(Permission denied)'* | *'(Operation not permitted)'*)
+      [ -z "$1" ] || echo " Make it writable for that user (once: chown -R $1 <data directory>), or, where the mount belongs to root (a Hugging Face storage bucket), build with HICHAT_RUN_UID=0." ;;
+  esac
+}
+
 uid=$(id -u)
 if [ "$uid" -ne 0 ]; then
   if ! check; then
-    log "FATAL: uid $uid cannot use the data directory: $why. Make it writable for that user (once: chown -R $uid <data directory>), or, where the mount belongs to root (a Hugging Face storage bucket), build with HICHAT_RUN_UID=0."
+    log "FATAL: uid $uid cannot use the data directory: $why.$(advice "$uid")"
     exit 1
   fi
   [ -z "$why" ] || log "note: $why"
@@ -83,7 +100,7 @@ else
   # storage bucket at every boot would tell nothing more.
   CHECK_SECONDS=0
   if ! check; then
-    log "FATAL: root cannot use the data directory: $why"
+    log "FATAL: root cannot use the data directory: $why.$(advice '')"
     exit 1
   fi
   log "WARNING: running as root, because uid $APP_UID cannot use the data directory: $app_why"
