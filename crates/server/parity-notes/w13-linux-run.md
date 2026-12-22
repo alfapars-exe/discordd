@@ -9,8 +9,9 @@ else.
 
 What the branch changes in the server:
 1. a reset connection's error names both ends (section 4);
-2. `no such host` names the resolver's server, and names Go refuses before
-   asking one are refused the same way (section 4);
+2. `no such host` names the resolver's server, names Go refuses before
+   asking one are refused the same way, and a lookup that failed is `server
+   misbehaving`, not `no such host` (section 4);
 3. **directories and files get Go's permission bits** (section 5).
 
 `Dockerfile.rust` needed no change: it built as it was.
@@ -19,6 +20,15 @@ The commands are in `crates/server/tools/linux-run/`: `setup.sh` (source,
 build container, images, PostgreSQL), `build.sh` (build, tests, clippy),
 `image.sh` (an image as it ships), `debugtest.sh`, and the negative controls
 `negctl.sh`, `negctl-lookup.sh` and `negctl-modes.sh`.
+
+**Second settlement round** (after the verifier's review of 6f85351d):
+commits 9ff01371 and later. What it ran again is said where it applies; the
+images, `shutdown-linux`, `mime`, `tz` and `signal` were not run again. It
+used no network: the build container ran with `--network none`, so clippy
+was not run on Linux for its changes (they are `cfg!(unix)`, which clippy on
+Windows also checks), and both servers ran in the local image
+`hichat-primary-qa:20261024-fatal-logging`, the harness's default, because
+the two images of section 2 had been removed.
 
 ## 1. Build, tests and clippy on Linux
 
@@ -29,12 +39,13 @@ The source is a `git archive` of HEAD with LF endings, as CI has it.
 | Command (crates/server, `--locked --offline`) | 8bd70514 | this branch |
 |---|---|---|
 | `cargo build --release` | clean | clean |
-| `cargo test --release` | 500 passed, 2 ignored | 507 passed, 2 ignored |
+| `cargo test --release` | 500 passed, 2 ignored | 510 passed, 2 ignored (second round) |
 | `cargo clippy --release --all-targets -- -D warnings` | not run | clean, no finding in `cfg(unix)` code |
 | `cargo test` (debug, as CI runs it) | not run | 507 passed, 2 ignored |
 
-Windows (`--offline`): build and clippy clean, 499 passed, 2 ignored, `cargo
-fmt` applied.
+The clippy and debug rows are the first round's. Windows (`--offline`,
+second round): build and clippy clean, 502 passed, 2 ignored, `cargo fmt`
+applied.
 
 Every `cfg(unix)` test passes on Linux, among them
 `shutdown::tests::both_unix_signals_are_received`, the `localtime` zone
@@ -151,14 +162,26 @@ JSON records, Rust `LEVEL component message` text.
 | no route (`172.17.255.250`, an unused bridge address) | `dial tcp 172.17.255.250:80: connect: no route to host` | same | same |
 | reset by peer (a fake that reads, then sends RST) | `read tcp 127.0.0.1:E->127.0.0.1:P: read: connection reset by peer` | `read: connection reset by peer` | **same as Go** |
 | NXDOMAIN (a fake resolver at 127.0.0.1:53) | `dial tcp: lookup nosuch.hichat.test on 127.0.0.1:53: no such host` | `dial tcp: lookup nosuch.hichat.test: no such host` | **same as Go** |
-| no resolver listening | `dial tcp: lookup nosuch.hichat.test on 127.0.0.1:53: read udp 127.0.0.1:E->127.0.0.1:53: read: connection refused` | `dial tcp: lookup nosuch.hichat.test: no such host` | `dial tcp: lookup nosuch.hichat.test on 127.0.0.1:53: no such host` (**differs**) |
+| no resolver listening | `dial tcp: lookup nosuch.hichat.test on 127.0.0.1:53: read udp 127.0.0.1:E->127.0.0.1:53: read: connection refused` | `dial tcp: lookup nosuch.hichat.test: no such host` | `dial tcp: lookup nosuch.hichat.test on 127.0.0.1:53: server misbehaving` (**differs**) |
+| the resolver answers SERVFAIL, REFUSED or NOTIMP | `dial tcp: lookup servfail.hichat.test on 127.0.0.1:53: server misbehaving` | `dial tcp: lookup servfail.hichat.test: no such host` | **same as Go** |
+| two resolvers, both answer SERVFAIL | `... on 127.0.0.2:53: server misbehaving` (the last) | `...: no such host` | **same as Go** |
+| two resolvers, NXDOMAIN | `... on 127.0.0.1:53: no such host` (the first) | `...: no such host` | **same as Go** |
+| the resolver answers without an address (NOERROR) | `... on 127.0.0.1:53: no such host` | `...: no such host` | **same as Go** |
+| the resolver answers FORMERR | `... on 127.0.0.1:53: server misbehaving` | `...: no such host` | `... on 127.0.0.1:53: no such host` (**differs**) |
+
+The "Rust before" cells of the last five rows follow from the code; the
+binary run as "before" for them was the first round's, which prints ` on
+127.0.0.1:53` as well.
 
 Also, the link preview of `https://nosuch-preview.hichat.test/x`: both
 answer 502 `PREVIEW_UPSTREAM`, and both write the `server error` app_logs
 row with `err: "PREVIEW_UPSTREAM: DNS lookup failed: lookup
 nosuch-preview.hichat.test on 127.0.0.1:53: no such host"`. The base build
-wrote it without ` on 127.0.0.1:53`. That base build differs from Go in 4
-places; this build differs in 1, the unanswered resolver.
+wrote it without ` on 127.0.0.1:53`. With SERVFAIL both now write `lookup
+servfail.preview.hichat.test on 127.0.0.1:53: server misbehaving`.
+
+Of the 19 cases this build differs from Go in 2: the resolver that does not
+answer, and FORMERR.
 
 E is the kernel's ephemeral port, masked. The fakes
 (`contract/parity/tools/linux-netfakes.mjs`) run in a `node:22-bookworm-slim`
@@ -181,7 +204,7 @@ container in the servers' namespace.
     differs, this build matches).
 
 **Fixed: the server in "no such host"** (`src/gohttp/transport.rs`
-`no_such_host` and `first_nameserver`, used by `default_dial`; the
+`no_such_host` and `nameservers`, used by `default_dial`; the
 link-preview lookup in `src/msgextras/fetch.rs` uses it too).
 - Go's pure resolver returns `DNSError{Server: server}` for NXDOMAIN
   (`net/dnsclient_unix.go:328-332`, `tryOneName`). `DNSError.Error` adds
@@ -195,7 +218,7 @@ link-preview lookup in `src/msgextras/fetch.rs` uses it too).
   `net/lookup.go:313-315` returns before asking any.
 - Only names Go sends to a server get one (settled after review, below).
 - Checks:
-  - unit test `first_nameserver_follows_dns_read_config`, with cases from
+  - unit test `nameservers_follow_dns_read_config`, with cases from
     `dnsReadConfig`'s rules: comments, a refused address, a leading zero,
     IPv6 with and without a zone, no server. Go 1.27.4 on Linux named the
     same server for each text: each was mounted as `/etc/resolv.conf` in a
@@ -288,14 +311,59 @@ also serves the CheckRedirect lookup on the host as written).
     not copy a crash: getaddrinfo fails and the text is `lookup x.onion on
     S: no such host`. This is outside this branch.
 
+**Fixed after the second review: a failed lookup is not a missing name**
+(`src/gohttp/transport.rs` `lookup_host`, `lookup_failed`,
+`server_misbehaving`, `system_nameservers`).
+- An earlier version of this note said getaddrinfo cannot tell the two
+  apart, and that the unanswered resolver was the only errno difference.
+  Both were wrong. With SERVFAIL Go prints `server misbehaving` and Rust
+  printed `no such host`, because `lookup_host` threw the getaddrinfo error
+  away.
+- Go: `checkHeader` (`net/dnsclient_unix.go:222-252`) turns every code but
+  success and NXDOMAIN into `server misbehaving` (`:46`, `:53`).
+  `tryOneName` (`:297-352`) then goes on to the next server and keeps the
+  last error, so the text names the **last** server. NXDOMAIN and an empty
+  answer end the lookup at the server that sent them. Three servers at most
+  (`net/dnsconfig_unix.go`, `len(conf.servers) < 3`).
+- glibc in `debian:bookworm-slim`, asked against the same fake resolver:
+
+  | Answer | getaddrinfo |
+  |---|---|
+  | NXDOMAIN | EAI_NONAME |
+  | NOERROR, no address | EAI_NODATA |
+  | SERVFAIL, NOTIMP, REFUSED | EAI_AGAIN |
+  | FORMERR | EAI_NONAME |
+  | none (nothing listening) | EAI_AGAIN |
+
+- Rust's std keeps no code, only `gai_strerror`'s text, so `lookup_failed`
+  compares the text (glibc's; the server never calls setlocale). EAI_AGAIN
+  is `server misbehaving` with the last server. EAI_FAIL is read the same
+  way; no answer tried here produced it.
+- Checks:
+  - `linux-texts.mjs errno`, eight new cases and a second fake resolver on
+    127.0.0.2. The first round's binary differs from Go in six of them
+    (servfail, refused, notimp, formerr, two resolvers with servfail, the
+    link preview with servfail); this build differs in formerr only;
+  - unit tests `a_failed_lookup_is_not_a_missing_name` (std's text for each
+    code) and `nameservers_follow_dns_read_config` (new: more than one
+    server, three at most).
+
 Not fixed:
 - **A resolver that does not answer.** Go's own DNS client reports the UDP
-  exchange's error, including the ephemeral source port. Rust resolves
-  through glibc `getaddrinfo`, which says only EAI_AGAIN or EAI_NONAME, so
-  it cannot tell "refused" from "timed out" from "no such host". Matching
-  this needs a DNS client in the crate.
+  exchange's error, including the ephemeral source port. `getaddrinfo`
+  gives EAI_AGAIN for this as for SERVFAIL, so Rust says `server
+  misbehaving`. Matching this needs a DNS client in the crate.
+- **A FORMERR answer.** Go: `server misbehaving`; glibc reports EAI_NONAME,
+  as for NXDOMAIN, so Rust says `no such host`.
+- **Several servers that answer differently**, for example SERVFAIL from
+  the first and NXDOMAIN from the second: Go names the one that ended the
+  lookup, Rust the first for `no such host` and the last for `server
+  misbehaving`. Read in the code, not run.
 - **`options rotate`** in resolv.conf moves Go to the next server from
-  query to query. Rust always names the first.
+  query to query. Rust does not follow that.
+- **Windows.** Go prints `getaddrinfow: <system text>` for a failure other
+  than a missing name (`net/lookup_windows.go:31-37`); Rust says `no such
+  host` there, before and after this branch. Read, not run.
 - **The GIF client** (`src/uploads/klipy_net.rs`) and the one-shot Hetzner
   client (`src/email/resend.rs` `connect`) still format resolver failures
   their own way (`lookup X: <Rust error>`, or Rust's io::Error text). They
@@ -373,6 +441,17 @@ used by `uploads/{mod,avatar,expressions}.rs`, `admin/badge_icon.rs`,
 `media/{mod,entrance}.rs`, `dms/uploads.rs` and `export/archive.rs`. On
 Windows the modes do nothing, in Go as here.
 
+The three handlers that make their directory per request (badge icon,
+entrance sound, emoji and sticker) call `mkdir_all_async`, which runs on the
+blocking pool: the first version of this fix had put a blocking call where
+`tokio::fs` was. The result is the same. Checks (both fail with the direct
+call put back): `gofs::tests::a_handlers_mkdir_runs_on_the_blocking_pool`,
+with the pool's only thread taken, and
+`upload_handlers_do_not_make_directories_on_the_worker`, which reads the
+three sources. Everything else that uses `gofs` in a request already ran on
+the blocking pool or at startup, except `export/archive.rs`, which was
+synchronous before the branch.
+
 Files an earlier Rust run made keep their modes, except the export
 directory. Go does not repair them either.
 
@@ -397,11 +476,11 @@ Linux (Go 1.27.5 cgo and Rust, each from and in its own image):
 | Script | Result |
 |---|---|
 | `shutdown-linux.mjs` (9 scenarios) | identical except the log stream |
-| `linux-texts.mjs errno` (11 cases) | 1 difference: the resolver that does not answer |
+| `linux-texts.mjs errno` (19 cases, second round) | 2 differences: the resolver that does not answer, and FORMERR |
 | `linux-texts.mjs tz` | identical |
 | `linux-texts.mjs mime` (4114 names, twice) | identical |
 | `linux-texts.mjs signal` | identical (both servers at once, ports 9945 and 9955; nothing in it is timed) |
-| `linux-texts.mjs modes` | identical |
+| `linux-texts.mjs modes` (second round) | identical |
 
 Windows (`hichat-go.exe` on 9962, this branch's release build on 9972):
 
@@ -433,5 +512,6 @@ of the two builds stays (no prune: the cache is shared with other work), and
 so do the base images the lead pulled. Scratch files are in
 `$SP/w13-linux-image/` (build logs, both server binaries, JSON outputs) and,
 from the earlier rounds, `$SP/w13-linux-run/` and
-`$SP/w13-linux-run-settle/`. No secrets: the test certificates were only in
+`$SP/w13-linux-run-settle/`; the second round's are in
+`$SP/w13-linux-settle2/`. No secrets: the test certificates were only in
 a volume, which is removed.

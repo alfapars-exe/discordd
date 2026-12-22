@@ -178,11 +178,12 @@ pub(crate) fn lookup_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, Stri
 }
 
 /// Whether getaddrinfo says that the lookup failed, not that the name does
-/// not exist: EAI_AGAIN (a server answered SERVFAIL, NOTIMP or REFUSED, or
-/// none answered) or EAI_FAIL (FORMERR and the other codes). std keeps only
-/// gai_strerror's text; the server never calls setlocale, so glibc's is the
-/// English one. EAI_NONAME (NXDOMAIN) and EAI_NODATA (no address) are
-/// "no such host" to Go too.
+/// not exist: EAI_AGAIN (the servers answered SERVFAIL, NOTIMP or REFUSED,
+/// or not at all) or EAI_FAIL. std keeps only gai_strerror's text; the
+/// server never calls setlocale, so glibc's is the English one. EAI_NONAME
+/// (NXDOMAIN) and EAI_NODATA (no address) are "no such host" to Go too.
+/// glibc also gives EAI_NONAME for a FORMERR answer, which Go calls
+/// "server misbehaving": that one cannot be told from NXDOMAIN here.
 fn lookup_failed(e: &io::Error) -> bool {
     let text = e.to_string();
     text.ends_with("Temporary failure in name resolution")
