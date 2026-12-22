@@ -115,8 +115,14 @@ const MAX_NESTING: usize = 10_000;
 const INLINE_NESTING: usize = 128;
 
 /// The stack a deeper frame is handled on: MAX_NESTING levels several
-/// times over.
-const DEEP_STACK: usize = 32 << 20;
+/// times over. Unoptimised code (`cargo test` in debug, as CI runs it)
+/// spends several times more stack per level, so it gets more; the size
+/// is only reserved, and pages are used as the recursion reaches them.
+const DEEP_STACK: usize = if cfg!(debug_assertions) {
+    256 << 20
+} else {
+    32 << 20
+};
 
 /// How many containers `raw` has open at its deepest point, as the scanner
 /// counts them: brackets outside strings. One pass, no allocation.
@@ -1030,7 +1036,9 @@ mod tests {
             let scan = fastest(30, || {
                 assert!(!has_out_of_range(std::hint::black_box(span)))
             });
-            assert!(scan < Duration::from_millis(2), "range scan took {scan:?}");
+            // Unoptimised builds (CI's debug `cargo test`) get more room.
+            let slack = Duration::from_millis(if cfg!(debug_assertions) { 25 } else { 2 });
+            assert!(scan < slack, "range scan took {scan:?}");
             // A whole decode of the deep frame costs what a flat frame of
             // the same size costs, within a small factor (the parser
             // allocates a level at a time), whether or not it is refused.
@@ -1042,7 +1050,7 @@ mod tests {
             let flat_cost = fastest(30, || assert!(decode_event_or(&flat).is_ok()));
             let fine_cost = fastest(30, || assert!(decode_event_or(&fine).is_ok()));
             let bad_cost = fastest(30, || assert!(decode_event_or(&bad).is_err()));
-            let bound = flat_cost * 8 + Duration::from_millis(2);
+            let bound = flat_cost * 8 + slack;
             assert!(
                 fine_cost < bound && bad_cost < bound,
                 "flat {flat_cost:?}, deep {fine_cost:?}, deep refused {bad_cost:?}"
