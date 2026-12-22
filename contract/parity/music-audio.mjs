@@ -10,7 +10,14 @@
 // queue, pause, resume, seek, end-of-track advance, skip, repeat, a track
 // that fails, stop, the last listener leaving, the position the state
 // route reports against the position heard, the music frames a client
-// receives and the stored rows.
+// receives, the stored rows, the application log records with their error
+// texts, and the room's active speakers: the bot is never one (it sends no
+// audio level), while the listener's own short tone is reported, so the
+// room does report speakers.
+//
+// The figures that have a tolerance are checked here (`heardChecks`,
+// `timing`): level, channel separation, the answer and leave times. The
+// raw values go to stderr.
 //
 // Run once per server and diff the two outputs. Stdout is what must match;
 // `knownDifferences` holds what does not, each listed in
@@ -22,8 +29,10 @@
 //   MUSIC_AUDIO_LIVEKIT_URL     ws://127.0.0.1:17880, a LiveKit server of your own
 //   MUSIC_AUDIO_LIVEKIT_KEY / MUSIC_AUDIO_LIVEKIT_SECRET   its API key pair
 //   MUSIC_AUDIO_TOOLS           the directory with yt-dlp.exe, ffmpeg.exe and
-//                               music-subscriber.exe (cargo build --release --examples;
-//                               default crates/server/target/release/examples)
+//                               music-subscriber.exe: the crate
+//                               crates/server/tools/music-audio, built with
+//                               `cargo build --release` there (default: its
+//                               target/release)
 //   MUSIC_AUDIO_FFMPEG_DIR      with "real-ffmpeg": the directory of a real ffmpeg,
 //                               used instead of the stand-in
 // yt-dlp is always the stand-in (the servers accept only YouTube URLs, and
@@ -48,7 +57,10 @@ const LK = process.env.MUSIC_AUDIO_LIVEKIT_URL ?? "ws://127.0.0.1:17880";
 const LK_KEY = process.env.MUSIC_AUDIO_LIVEKIT_KEY, LK_SECRET = process.env.MUSIC_AUDIO_LIVEKIT_SECRET;
 if (!LK_KEY || !LK_SECRET) throw new Error("set MUSIC_AUDIO_LIVEKIT_KEY and MUSIC_AUDIO_LIVEKIT_SECRET");
 if (!/^ws:\/\/(127\.0\.0\.1|localhost):/.test(LK)) throw new Error("MUSIC_AUDIO_LIVEKIT_URL must be a LiveKit on this machine");
-const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(root, "crates", "server", "target", "release", "examples");
+const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(root, "crates", "server", "tools", "music-audio", "target", "release");
+for (const t of ["yt-dlp.exe", "ffmpeg.exe", "music-subscriber.exe"]) {
+  if (!existsSync(join(tools, t))) throw new Error(`${join(tools, t)} is missing: build crates/server/tools/music-audio (crates/server/README.md) or set MUSIC_AUDIO_TOOLS`);
+}
 const raw = (name, v) => process.stderr.write(`${name}: ${typeof v === "string" ? v : JSON.stringify(v)}\n`);
 
 // The URL guard of both servers needs the name to resolve.
@@ -207,7 +219,10 @@ const send = (method, path, body, u) => call(method, path, body === undefined ? 
 const M = (rest, ch = "v1") => `/api/servers/s1/channels/${ch}/music/${rest}`;
 const url = (id) => `https://www.youtube.com/watch?v=${id}`;
 
-const out = { knownDifferences: {} };
+// What the stand-in yt-dlp produces: a tone of amplitude 0.35 and the
+// position tone of 0.15 in each channel, -11.4 dBFS together.
+const SOURCE_DB = -11.4;
+const out = { knownDifferences: {}, timing: {} };
 let ear = null;
 try {
   await h.register(["alice", "bob"]);
@@ -243,7 +258,13 @@ try {
   const k0 = await key();
   out.key0 = { index: k0.e2ee_key_index, epoch: k0.e2ee_key_epoch };
   ear = listener(k0.token, k0.e2ee_passphrase, k0.e2ee_key_index);
-  await ear.event((l) => l.ev === "connected", "connection");
+  const me = (await ear.event((l) => l.ev === "connected", "connection")).identity;
+  // The listener speaks for a moment, before any music: the room must
+  // report it as an active speaker, or the check that the bot never is one
+  // would pass on a room that reports nobody.
+  ear.send({ cmd: "speak", ms: 1500 });
+  await ear.event((l) => l.ev === "spoke" || l.ev === "speak_failed", "the listener's tone", 10000);
+  await sleep(1000);
   c.alice.take();
 
   // ---- track A plays; B and a failing track are queued behind it
@@ -253,7 +274,13 @@ try {
   const tPlayed = Date.now();
   raw("play A answered after ms", tPlayed - tPlay);
   await ear.until((l) => tones(l) === "440/880", "track A");
-  raw("first audio after the play answer, ms", Date.now() - tPlayed);
+  const tHeard = Date.now();
+  raw("first audio after the play answer, ms", tHeard - tPlayed);
+  // The join is part of the first Play; the first frame follows when the
+  // publishing transport is up (about 1 s later with Go, 0.2 s with Rust:
+  // parity-notes/music.md).
+  out.timing.firstPlayAnswersWithinTwoSeconds = tPlayed - tPlay < 2000;
+  out.timing.firstAudioWithinTwoSecondsOfTheAnswer = tHeard - tPlayed < 2000;
   const joined = await participants(ROOM);
   raw("bot as ListParticipants returns it", botOf(joined));
   out.bot = botView(botOf(joined));
@@ -357,7 +384,9 @@ try {
   const tStopped = Date.now();
   let goneAfterStop = null;
   for (let i = 0; i < 100 && goneAfterStop === null; i++) { if (botOf(await participants(ROOM)) === null) goneAfterStop = Date.now() - tStopped; else await sleep(20); }
-  out.botGoneWhenStopAnswers = goneAfterStop !== null && goneAfterStop < 500;
+  // Stop does not wait for anything but the bot's Leave being written.
+  out.timing.stopAnswersWithinHalfASecond = tStopped - tStop < 500;
+  out.timing.botGoneWhenStopAnswers = goneAfterStop !== null && goneAfterStop < 250;
   raw("stop answered after ms", tStopped - tStop);
   raw("bot gone from the room after the stop answer, ms", goneAfterStop);
   const left = await ear.event((l) => l.ev === "participant_left" && l.identity.startsWith("__music_bot__") && l.t > 0, "bot leaving");
@@ -379,7 +408,7 @@ try {
   let goneAfter = null;
   for (let i = 0; i < 100 && goneAfter === null; i++) { await sleep(50); if (botOf(await participants(ROOM)) === null) goneAfter = Date.now() - tLeave; }
   raw("bot gone after the last listener left, ms", goneAfter);
-  out.botLeavesWithLastListener = goneAfter !== null && goneAfter < 3000;
+  out.timing.botLeavesWithLastListener = goneAfter !== null && goneAfter < 1000;
   await sleep(800);
   out.stateAfterLeave = sum(await send("GET", M("state"), undefined, "bob"));
 
@@ -392,12 +421,38 @@ try {
   if (stats) raw("receiver stats", stats);
   const played = segs.filter((s) => s.kind !== "silence" && s.windows >= 3);
   const span = (s) => ({ track: s.kind, fromSecond: Math.round(s.from / 10), toSecond: Math.round((s.to + 1) / 10) });
+  // The listener learns a rotated key by asking the server, a moment
+  // after the bot started to use it: the frames in between cannot be
+  // decrypted (the listener reports MissingKey for the bot), and in some
+  // runs the listener's jitter buffer then loses a window or two, so track
+  // C is heard in two runs with 0.1 to 0.3 s between them. That is the
+  // listener's doing, so the two runs count as one span, only there: the
+  // same track, a cut within a second of a MissingKey for the bot, and at
+  // most 0.3 s of the track skipped. Any other cut stays a gap.
+  const missingKey = ear.lines.filter((l) => l.ev === "e2ee" && l.identity.startsWith("__music_bot__") && l.state !== "Ok").map((l) => l.t);
+  const spans = [];
+  for (const s of played) {
+    const p = spans[spans.length - 1];
+    const atRotation = p && p.kind === s.kind && missingKey.some((t) => t >= p.end - 1000 && t <= s.start)
+      && s.start - p.end < 600 && s.from - p.to >= -3 && s.from - p.to <= 3;
+    if (atRotation) { raw("cut at the key rotation, ms", s.start - p.end); p.to = s.to; p.end = s.end; }
+    else spans.push({ kind: s.kind, from: s.from, to: s.to, start: s.start, end: s.end });
+  }
   // In order: A 0-3, A 3-5 (after the pause), A 9-12 (after the seek),
-  // B 0-2, C 0-6 (cut where the key rotated, if the listener got the new
-  // key after the bot used it), C again from 0 (repeat), D 0-2, E 0-2.
-  out.heard = played.map(span);
+  // B 0-2, C 0-6, C again from 0 (repeat), D 0-2, E 0-2.
+  out.heard = spans.map(span);
   out.heardChecks = {
-    everyTrackInStereo: played.every((s) => s.sep >= 20),
+    // Each channel carries its own tone, the other's at least 30 dB lower.
+    everyTrackInStereo: played.every((s) => s.sep >= 30),
+    // No gain anywhere in the chain: every track within 1 dB of what the
+    // source holds, and the median window within 0.5 dB (so the two
+    // servers are within 1 dB of each other).
+    everyTrackWithinOneDbOfTheSource: played.every((s) => near(mean(s.level), SOURCE_DB, 1.0)),
+    medianLevelWithinHalfADbOfTheSource: (() => {
+      const all = played.flatMap((s) => s.level).sort((a, b) => a - b);
+      raw("median level, dBFS", all[all.length >> 1]);
+      return near(all[all.length >> 1] ?? null, SOURCE_DB, 0.5);
+    })(),
     noOtherSound: segs.every((s) => s.kind !== "noise" || s.windows < 3),
     pauseSilenceTwoSeconds: (() => {
       const a = played.filter((s) => s.kind === "440/880");
@@ -415,15 +470,29 @@ try {
   raw("level per track, dBFS", levels);
   raw("least channel separation per segment, dB", played.map((s) => [s.kind, s.sep]));
 
+  // ---- who the room reported as speaking, over the whole run
+  const spoke = new Set(ear.lines.filter((l) => l.ev === "speakers").flatMap((l) => l.identities));
+  raw("speaker updates", ear.lines.filter((l) => l.ev === "speakers").map((l) => ({ t: Math.round(l.t), identities: l.identities })));
+  out.activeSpeakers = {
+    listenerReportedWhileItSpoke: spoke.has(me),
+    botEverReported: [...spoke].some((i) => i.startsWith("__music_bot__")),
+    others: [...spoke].filter((i) => i !== me && !i.startsWith("__music_bot__")).length,
+  };
+
   // ---- what is stored, and what the tools were asked
   out.rows = {
     sessions: view(q(`SELECT channel_id, revision, repeat_mode, queue_json FROM music_sessions ORDER BY channel_id`).split("\n")),
     heads: view(q(`SELECT channel_id, revision FROM music_control_heads ORDER BY channel_id`).split("\n")),
   };
   await sleep(1500);
-  const logs = q(`SELECT level || '|' || category || '|' || message || '|' || COALESCE(metadata::json->>'reason','') || '|' || COALESCE(metadata::json->>'video_id','') FROM app_logs
-    WHERE message LIKE '%music%' OR message LIKE '%playTrack%' OR message LIKE '%pumpOgg%' OR metadata LIKE '%musicbot%' ORDER BY id`).split("\n").filter(Boolean);
-  out.appLogs = logs.sort();
+  const logWhere = `message LIKE '%music%' OR message LIKE '%playTrack%' OR message LIKE '%pumpOgg%' OR message LIKE '%connectBotToRoom%' OR metadata LIKE '%musicbot%'`;
+  raw("app log records", q(`SELECT level || '|' || category || '|' || message || '|' || COALESCE(metadata,'') FROM app_logs WHERE ${logWhere} ORDER BY id`).split("\n").filter(Boolean));
+  // Each record with its reason and its error text (`error` or `err`),
+  // one line each; a process id in a text is masked.
+  const logs = q(`SELECT level || '|' || category || '|' || message || '|' || COALESCE(metadata::json->>'reason','') || '|' || COALESCE(metadata::json->>'video_id','')
+      || '|' || replace(replace(COALESCE(metadata::json->>'error', metadata::json->>'err', ''), E'\\n', ' '), E'\\r', '') FROM app_logs
+    WHERE ${logWhere} ORDER BY id`).split("\n").filter(Boolean);
+  out.appLogs = logs.map((l) => anon(l).replace(/\bpid \d+/g, "pid N")).sort();
   const argv = existsSync(argvLog) ? readFileSync(argvLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const version = (a) => a.length === 2 && /^--?version$/.test(a[1]);
   out.ytDlpCalls = argv.filter((a) => a[0] === "yt-dlp" && !version(a)).map((a) => a.slice(1).join(" "));
