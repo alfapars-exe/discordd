@@ -163,6 +163,8 @@ try {
   const id = (u) => users[u].id;
   const T = `TIMESTAMPTZ '2025-03-04 10:11:12.345678+00'`;
   const lk1 = q(`SELECT id FROM livekit_instances ORDER BY created_at LIMIT 1`);
+  // Labelled now: its number must not depend on what the boot log names.
+  h.label(lk1);
   const BASE = (1 << 12) | (1 << 11) | 64 | 128 | 256;
   q(`INSERT INTO servers(id,name,owner_id,icon_url,created_at,livekit_instance_id) VALUES ('s1','Main','${id("root")}',NULL,${T},'${lk1}')`);
   q(`INSERT INTO server_members(server_id,user_id,position) VALUES ${["root", "alice", "bob", "carol", "dave"].map((u) => `('s1','${id(u)}',1)`).join(",")}`);
@@ -337,7 +339,7 @@ try {
     q(`INSERT INTO channels(id,server_id,name,type,position,created_at) VALUES ('c0','s1','general','text',2,${T})`);
     q(`INSERT INTO messages(id,channel_id,user_id,content,created_at) VALUES ('m1','c0','${id("alice")}','hi',${T})`);
     // Big enough that the build is still running when the stop comes.
-    const SIZE = 1536 * 1024 * 1024;
+    const SIZE = 480 * 1024 * 1024;
     const made0 = h.exec(`mkdir -p /data/uploads && head -c ${SIZE} /dev/zero | tr '\\0' Z > /data/uploads/big.bin && stat -c %s /data/uploads/big.bin`);
     if (made0.stdout.trim() !== String(SIZE)) throw new Error(`big.bin: ${made0.stdout} ${made0.stderr}`);
     q(`INSERT INTO attachments(id,message_id,filename,file_url,file_size,mime_type,created_at) VALUES ('a1','m1','big.bin','/api/uploads/big.bin',${SIZE},NULL,${T})`);
