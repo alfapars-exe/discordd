@@ -6,6 +6,11 @@ Branch `server/w9-p2p`, on top of 7da25cb7. The five P2P WebSocket ops
 `services/p2p_call_service.go`, `ws/client_p2p.go`,
 `ws/p2p_signal_validation.go` and `p2p_callback_wiring.go` do.
 
+Wave 11 (branch `server/w11-p2p`, from e1006b40, then merged with
+a5995b65) answers the review of that port; the section "Review follow-ups
+(wave 11)" below lists each point and what became of it. The rest of this
+note is written for the state after it.
+
 ## What Go's P2P calls are
 
 Read this first, because the task list asked for more than Go has.
@@ -39,7 +44,7 @@ revisions of each call, the ring timers.
 
 | Go | Rust | Behaviour |
 | --- | --- | --- |
-| `InitiateCall` | `initiate` / `initiate_call` | self-call → `bad request: cannot call yourself`; not an accepted friendship, or any lookup failure → `forbidden: not friends`; caller reserved → `bad request: already in a call`; receiver reserved → `p2p_call_busy {"receiver_id"}` to the caller and `bad request: user is busy`; user lookup failure → the call is removed, an `app_logs` error row (category voice) `P2P call initiate: caller lookup failed` / `… receiver lookup failed`; otherwise `p2p_call_initiate` to the receiver, then to the caller, then the 30 s ring timer if the call still rings |
+| `InitiateCall` | `initiate` / `initiate_call` | self-call → `bad request: cannot call yourself`; not an accepted friendship, or a failed friendship read → `forbidden: not friends`; caller reserved → `bad request: already in a call`; receiver reserved → `p2p_call_busy {"receiver_id"}` to the caller and `bad request: user is busy`; user lookup failure → the call is removed, an `app_logs` error row (category voice) `P2P call initiate: caller lookup failed` / `… receiver lookup failed`; otherwise `p2p_call_initiate` to the receiver, then to the caller, then the 30 s ring timer if the call still rings |
 | `AcceptCall` | `accept` | `not found: call not found`, `forbidden: only receiver can accept`, `bad request: call is not ringing`; otherwise active, timer stopped, `p2p_call_accept {"call_id"}` to the caller, then to the receiver (all connections) |
 | `DeclineCall` | `decline` | decline by the receiver or cancel by the caller, ringing only; `p2p_call_decline {"call_id"}` to the other party only |
 | `EndCall` | `end` | `bad request: not in a call`; a named id that is not the user's call → `not found: call not found`; `p2p_call_end {"call_id"}` to the other party only, ringing or active |
@@ -54,6 +59,14 @@ with `area`, `user_id`, `call_id`, `err`; `p2p call end failed` with `area`,
 `user_id`, `err`; `p2p signal relay failed` with `area`, `sender_id`,
 `call_id`, `err`), through `crate::logx`, so they are copied to `app_logs`
 as Go's pipeline copies them.
+
+The service is generic over a `Backend` trait (Go's `FriendChecker`,
+`UserInfoGetter`, `EmailEnqueuer`, `P2PAppLogger`) and carries its ring
+timeout as a field, so the tests run it against a fake backend and the
+real hub. The server's backend, `Db`, takes a pooled connection for each
+of initiate's three reads, as Go does: a pool that cannot give one fails a
+user lookup with `failed to get user by id: <text>`, which is cleaned up
+and logged like any other lookup failure.
 
 ### `crates/server/src/p2p/signal.rs` (new): payloads
 
@@ -78,13 +91,36 @@ as Go's pipeline copies them.
   is dropped without a record. One that decodes but lacks a field is
   dropped with the `ws.dispatch` WARN Go writes (`p2p_call_initiate missing
   fields`, `p2p_call_accept missing call_id`, `p2p_call_decline missing
-  call_id`, `p2p_signal invalid payload`, each with `user_id`). Accepted
-  ops run in the user's ordered callbacks (`HUB.serial`), and none is
-  admitted once the hub shuts down, as `dispatchOwnedCallback`.
+  call_id`, `p2p_signal invalid payload`, each with `user_id`).
+- `dispatch_owned_callback` (Go's `Client.dispatchOwnedCallback`): an
+  accepted op takes its place in the user's ordered callbacks
+  (`HUB.serial`) under Go's callback name (`ws.p2p_call_initiate`, …).
+  The shutdown check and the submit are one step under the hub lock, which
+  `hub::shutdown` takes to set its flag, as Go reserves the ticket under
+  `Hub.mu`: nothing is admitted after shutdown began. A callback admitted
+  before it but still waiting for its turn is discarded, as
+  `presenceCallbackDispatcher.shutdown` drops pending tickets. A panic in
+  the callback ends that callback only and writes Go's `ws.hub` ERROR
+  `presence callback panic recovered` with `user_id` and `callback`.
 - `decode_event_or`: a number that float64 cannot hold anywhere in `d` fails
   the whole message with Go's `invalid message from client` WARN and
   encoding/json's text. This holds for every op, not only the P2P ones;
-  Rust used to dispatch such a frame.
+  Rust used to dispatch such a frame. The check runs on every frame before
+  the rate limiter, so it costs one pass over the bytes of `d` with no
+  allocation (`has_out_of_range`); only a frame that holds such a number is
+  walked again, with an explicit stack, and the path is written once for
+  the number found (`out_of_range`). A unit test bounds the work on a
+  frame nested 10,000 deep.
+- `handle`: the nesting of a frame is counted first (brackets outside
+  strings, one pass). Past encoding/json's 10,000 levels it is refused
+  with Go's `exceeded max depth` text before anything parses it. Up to 128
+  levels it is handled on the connection task. Between the two it is
+  handled on a thread with a 32 MiB stack, because gojson's parser and the
+  walks over its values recurse per level and 10,000 levels overflow a
+  2 MiB worker stack (which ended the process before this change). If no
+  such thread can be started, the frame is dropped with a WARN
+  `deeply nested message dropped` of this server's own; Go has no such
+  case.
 
 ### `crates/server/src/hub/presence.rs`
 
@@ -118,32 +154,54 @@ is kept raw and listed in hub order per step. It walks:
   cancel;
 - one device closing (nothing happens), the last device closing while
   ringing and while active, a caller leaving an offline receiver, a receiver
-  connecting while rung, then accepting, then leaving;
+  connecting while rung, then accepting, then leaving; the caller's last
+  device closing while a connected receiver is rung and while the call is
+  active (`p2p_call_end {reason:"disconnect"}` to the receiver's devices);
 - the 30 s timeout for an online receiver with a verified address, an
-  offline one without, an offline one who turned communication e-mail off;
-  an accepted call outliving its ring deadline; both free afterwards;
+  offline one without, an offline one who turned communication e-mail off,
+  and one whose job a trigger refuses (the `missed call email enqueue
+  failed` record); each `no_answer` frame's arrival counted from its ring
+  and required to fall between 29.5 s and 31.5 s, so a wrong timer reads
+  differently; an accepted call outliving its ring deadline; both free
+  afterwards;
+- frames nested to encoding/json's limit and past it, as heartbeats and
+  through an active call (a signal, an end with a number no float64 holds
+  10,000 levels down, an end whose deep member is valid);
+- a receiver and then a caller whose user row is gone when initiate reads
+  it, under a friendship that is still there: both lookup-failure rows,
+  both parties freed;
 - 80 declines in one burst on one socket (the per-connection bucket);
 - the `app_logs` rows since the start (level, category, user, message,
   metadata, event code, component, error kind, occurrences), the
-  `email_delivery_jobs` rows and the row count of every table.
+  `email_delivery_jobs` rows and the row count of every table. Call ids
+  that only a lookup-failure row names are labelled in call order before
+  the rows are sorted.
 
-Unit tests (`p2p::tests`, `p2p::signal::tests`, 20 tests, and the range
-cases in `hub::inbound::tests`) cover what a script cannot reach or cannot
-time: the state machine in every order, Go's `p2p_call_timeout_test.go` and
-`p2p_signal_test.go` cases, timers stopped by each terminal action, the
-decoder vectors taken from the Go binary's encoding/json, the `Validate`
-table and the marshalled frames.
+Unit tests cover what a script cannot reach or cannot time:
 
-Existing scripts rerun on both servers after the change, each identical
-between Go and Rust: `ws.mjs`, `applog-copy.mjs`, `game.mjs`, `hub-rest.mjs`,
-`email.mjs`, `voice.mjs`.
+- `p2p::tests` (29 with `p2p::signal::tests`): the state machine in every
+  order, Go's `p2p_call_timeout_test.go` and `p2p_signal_test.go` cases,
+  timers stopped by each terminal action, the marshalled frames; and the
+  async half run against a fake backend and the real hub with two devices
+  a side: the ring and its deadline (short timer), an answer on one device
+  outliving the deadline, decline and cancel, either party's last device
+  leaving while ringing and while active, busy and stranger refusals, a
+  failed user lookup (cleanup, row, both freed), a call that ends while its
+  users are read (not announced), the deadline racing an accept with a job
+  that cannot be written, and one pooled connection per read.
+- `p2p::signal::tests`: the decoder vectors taken from the Go binary's
+  encoding/json and the `Validate` table.
+- `hub::inbound::tests`: the range cases, the nesting counter, the range
+  check bounded on a 10,000-deep frame, a frame at Go's limit handled and
+  one past it refused, and the ordered dispatch (run, discarded once
+  shutdown began, panic recovered with Go's record).
 
-`cargo build`, `cargo test` (285 passed), `cargo clippy --all-targets -- -D
-warnings` and `cargo fmt --check`, all `--release --offline`, are clean.
+Existing scripts rerun on both servers after the wave 11 change, each
+identical between Go and Rust: `ws.mjs`, `applog-copy.mjs`, `game.mjs`,
+`hub-rest.mjs`, `email.mjs`, `voice.mjs`.
 
-The wave brief names bbe653af as the newer base. This branch was cut from
-7da25cb7 as its task says; `git merge-tree bbe653af HEAD` reports no
-conflict.
+`cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`
+and `cargo fmt --check`, all `--release --offline`, are clean.
 
 ## What still differs, and why
 
@@ -153,14 +211,55 @@ conflict.
   slog's. They never reach `app_logs` on either server.
 - **Database error text.** `failed to get user by id: <driver text>` in the
   `error` metadata of the lookup-failure row carries sqlx's text where Go
-  has pgx's (through `logx::db_err_text`, as elsewhere). A script cannot
-  reach it: the row needs the database to fail between two reads.
-- **One connection for initiate's three reads.** Go takes a pooled
-  connection per read; Rust holds one for the friendship and the two user
-  reads. Nothing outside the server sees it.
+  has pgx's (through `logx::db_err_text`, as elsewhere). The script reaches
+  the row through a missing user (`not found` on both); the driver text
+  needs the database itself to fail during the read.
+- **Error text order for a malformed deep frame.** A frame nested past
+  10,000 levels is refused as `exceeded max depth` without being parsed.
+  encoding/json reports the first error in reading order, so a syntax error
+  that comes before the 10,001st bracket gives its own text in Go. Rust
+  writes its own text for syntax errors anyway (`logging.md`, "invalid
+  message from client"); only the text of that WARN differs.
+- **Shutdown.** A P2P callback already running when the hub shuts down is
+  not waited for: Go's `presenceCallbackDispatcher.shutdown`
+  (`server/ws/hub_presence_callbacks.go:280-305`) joins in-flight callbacks
+  before main closes the database, and Rust's `hub::shutdown`
+  (`crates/server/src/hub.rs:525-542`) does not stop `HUB.serial`. Queued ones are
+  discarded on both. The shutdown sequence is the shutdown task's
+  (`w11-shutdown.md`), outside this task's files.
 - **`runtime_telemetry`.** `p2p.mjs` removes that table from its row
   counts: Go's runtime stats logger writes a row on its own clock. It is an
   open difference of its own, not a P2P one.
+
+## Review follow-ups (wave 11)
+
+- **Range check cost (major).** The check built a path string per JSON
+  node of every frame before the rate limiter (about 77 ms and 100 MB for a
+  20 KB frame nested 10,000 deep). Fixed: one pass with no allocation on
+  every frame, the path only for a number out of range (see `inbound.rs`
+  above). Measuring it showed a worse problem: a frame nested 10,000 deep,
+  which Go accepts, overflowed the worker stack and ended the Rust
+  process. Fixed with the depth count and the deep-frame thread. Proof:
+  `hub::inbound::tests` and the deep steps of `p2p.mjs`.
+- **Async half untested, transitions unwalked (minor).** Fixed: service
+  tests on the async half (listed above) and the script steps for the
+  caller leaving a connected receiver, the deadline's time, the refused
+  job and the lookup failures.
+- **Shutdown admission not atomic with the submit (minor).** Fixed:
+  `dispatch_owned_callback` checks and submits under the hub lock.
+- **Missed: Hub.Shutdown stops the dispatcher.** Queued callbacks are now
+  discarded once shutdown began. Joining the in-flight ones belongs to the
+  shutdown sequence in `main.rs`/`hub.rs`, outside this task's files; it is
+  listed under "What still differs".
+- **Missed: a panicking callback is recorded.** Fixed: Go's `presence
+  callback panic recovered` record, and the user's queue goes on.
+- **Missed: one connection for three reads.** Fixed: a connection per
+  read, so a pool failure on a user read gives the lookup's own error, the
+  cleanup and the row, as Go.
+- **Missed: INFO lines are eprintln, not slog.** Not changed: they reach
+  `app_logs` on neither server and nothing outside the process's stderr
+  sees them (Go `server/services/p2p_call_service.go:148`, Rust
+  `crates/server/src/p2p/mod.rs:369`).
 
 ## Lines of other notes that are now false
 
