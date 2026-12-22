@@ -42,7 +42,19 @@ livekit = { version = "0.10.0", default-features = false, features = ["tokio", "
 livekit-net = { version = "0.1.4", default-features = false, features = ["native"] }
 livekit-protocol = "0.8.2"
 prost = "0.14.4"
+# Music bot audio: a pure-Rust LiveKit publisher (plan-v2 section 15.2).
+# Exact pins: webrtc-rs is pre-1.0 and its API moves between minor versions.
+# webrtc's default features (runtime-tokio, crypto-ring) stay on; turn-tls
+# gives `turns:` ICE servers as pion has them.
+webrtc = { version = "=0.21.5", features = ["turn-tls"] }
+# Named for MediaEngine, SettingEngine, interceptor and RTCP types;
+# crypto-ring and turn-tls arrive through webrtc.
+rtc = { version = "=0.21.5", default-features = false }
 async-trait = "0.1"
+# Default features include aws_lc_rs: they must stay off (licence gate).
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+# Already in the tree through axum; only WebSocketStream::from_raw_socket is used.
+tokio-tungstenite = { version = "0.29", default-features = false }
 
 [dev-dependencies]
 hex = "0.4"

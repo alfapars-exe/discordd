@@ -18,6 +18,9 @@
 
 pub mod handlers;
 mod livekit_media;
+// The LiveKit publisher (plan-v2); not wired into MusicMedia yet.
+#[allow(dead_code)]
+mod lk;
 pub mod metadata;
 mod pipeline;
 pub mod repo;

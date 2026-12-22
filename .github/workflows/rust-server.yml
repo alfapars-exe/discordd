@@ -56,6 +56,11 @@ jobs:
       # The route table is generated from the Go registrations; a Go route
       # added without regenerating fails here.
       - run: node tools/gen-routes.mjs --check
+      # Licence gate (plan-v2 section 15.4): every crate linked into the
+      # binary for linux-gnu and windows-msvc has a permissive licence, and no
+      # aws-lc, openssl, libwebrtc or livekit crate is in the graph.
+      - name: Licence gate
+        run: node tools/licence-gate.mjs --self-test && node tools/licence-gate.mjs
       - run: cargo fmt -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
