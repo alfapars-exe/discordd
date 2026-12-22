@@ -266,6 +266,47 @@ From the review of this wave (`review-notifier.json`), all matched to Go:
   `shutdown` run for Rust was cut off by the machine restart (empty
   output): a failed run, replaced by the one above.
 
+## Wave 13c (`server/w12-misc`, merge of 8b5372e7)
+
+- **The merge** (530feaf8) had one conflict, `first_connect` in
+  `hub/presence.rs`. Kept from this branch: the notifier's visibility
+  argument. Kept from the base: `visible` (the status was persisted and
+  broadcast) as the condition and `announced` (the status itself) for the
+  closing line. Go: the run at `init_callbacks.go:191-198`, then `user
+  connected with status from pref_status` at `:199`, which is also logged
+  when a reconnect skips the run; the invisible and the failed paths
+  return before both. No other file was changed on both sides.
+- **Check**: `notifier.mjs`, keys `firstConnectLines`,
+  `reconnectInGraceLines`, `connectAsDndLines`, `connectInvisibleLines`
+  (the process log of alice's first connects, in order). Two mutants of
+  `first_connect` were built and fail it: the closing line before the run
+  (the first key's order turns round), and no closing line (three keys
+  differ). Before, no script checked the visible line.
+- **Runs on the merged build** (Go on 9780, Rust on 9800, each alone):
+  `notifier`, `ws`, `friends`, `profile`, `notifications`, `hub-rest`,
+  `game`, `p2p`: identical. `shutdown`, two runs of each: the first
+  differed in one line that only Go logged, the second was identical;
+  Rust's two outputs are the same. 528 unit tests pass, 2 ignored.
+- **`shutdown.mjs` can differ from run to run: worker errors at the stop
+  that only Go logs.** Seen, not changed here (the shutdown and worker
+  files are not this branch's):
+  - `orphan census failed` (`messages: sql: database is closed`, after
+    "server stopped gracefully", section `collector`; the first run
+    above). Go's `stopMaintenance` only closes a channel
+    (`maintenance.go:227`) and the sweep has its own context
+    (`:175`), so a sweep in progress runs on into the closed database and
+    logs (`:206`). Rust cancels the sweeper's task and joins it.
+  - `channel notification batch failed` with `context canceled` or
+    `timeout: context already done: context canceled` (in the verifier's
+    runs, two of three). Go's stop cancels the batch's context and waits;
+    `ProcessNextBatch` returns the error and the loop logs it without
+    looking at the cause (`services/channel_message_notification_worker.go:131-135`,
+    `:140`). Rust's `shutdown::Worker::stop` aborts the task, so
+    `messages/notify_worker.rs` can never log it.
+  In both servers it depends on whether work is in progress at the
+  signal, but the Rust server is silent in either case. That is a
+  difference, not only a race of Go's.
+
 ## How it was verified
 
 `contract/parity/notifier.mjs` (new), Go on 9940 and Rust on 9941:
