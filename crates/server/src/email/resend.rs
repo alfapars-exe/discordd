@@ -279,6 +279,16 @@ impl Client {
         Ok((req, url))
     }
 
+    /// A send whose context was cancelled in flight: net/http's
+    /// `Post "<url>": context canceled` (or the URL's parse error, which
+    /// fails the send before anything is in flight).
+    pub fn canceled_text(&self) -> String {
+        match &self.url {
+            Ok(url) => gohttp::url_error("POST", url, gohttp::Cause::canceled()).text(),
+            Err(e) => e.clone(),
+        }
+    }
+
     pub fn new(api_key: &str, base_url: &str) -> Client {
         let url = gourl::parse(base_url.as_bytes())
             .and_then(|base| base.parse_ref(b"emails"))
@@ -329,7 +339,8 @@ impl Client {
             .unwrap_or_else(|| Instant::now() + CLIENT_TIMEOUT)
             .min(Instant::now() + CLIENT_TIMEOUT)
             + Duration::from_secs(2);
-        match tokio::time::timeout_at(limit.into(), job).await {
+        let finished = tokio::time::timeout_at(limit.into(), job).await;
+        match finished {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => Err(SendError::Failed(e.to_string())),
             Err(_) => {
@@ -793,6 +804,80 @@ mod tests {
             closed.saturating_duration_since(dropped) < Duration::from_secs(2),
             "{:?}",
             closed.saturating_duration_since(dropped)
+        );
+    }
+
+    /// A send whose caller stops waiting (the caller's context cancelled,
+    /// as DiagnosticsHandler.Stop does) ends the exchange in flight: the
+    /// provider sees the connection closed, without waiting for any
+    /// deadline. A send that completes leaves its connection alone.
+    #[tokio::test]
+    async fn an_abandoned_send_closes_its_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (got_request, request_seen) = std::sync::mpsc::channel::<()>();
+        let (closed_tx, closed) = std::sync::mpsc::channel::<Instant>();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let mut seen = Vec::new();
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        seen.extend_from_slice(&buf[..n]);
+                        if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let _ = got_request.send(());
+                            // Never answer; wait for the client to go.
+                            loop {
+                                match sock.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = closed_tx.send(Instant::now());
+        });
+        let none = gohttp::proxy::Env {
+            http_proxy: String::new(),
+            https_proxy: String::new(),
+            no_proxy: String::new(),
+            cgi: false,
+        };
+        let client = Client::for_test(
+            "re_x",
+            &format!("http://127.0.0.1:{port}/"),
+            gohttp::ProxySource::Fixed(Arc::new(gohttp::proxy::Config::new(&none))),
+        );
+        let send = tokio::spawn(async move {
+            client
+                .send_until(
+                    "{}".into(),
+                    None,
+                    Some(Instant::now() + Duration::from_secs(30)),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || request_seen.recv_timeout(Duration::from_secs(10)))
+            .await
+            .expect("join")
+            .expect("the request never arrived");
+        let dropped_at = Instant::now();
+        send.abort();
+        let _ = send.await;
+        let closed_at =
+            tokio::task::spawn_blocking(move || closed.recv_timeout(Duration::from_secs(10)))
+                .await
+                .expect("join")
+                .expect("the connection stayed open");
+        assert!(
+            closed_at.duration_since(dropped_at) < Duration::from_secs(2),
+            "{:?}",
+            closed_at.duration_since(dropped_at)
         );
     }
 

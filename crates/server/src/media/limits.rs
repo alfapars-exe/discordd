@@ -43,9 +43,21 @@ fn env_int(raw: Option<OsString>, fallback: i64) -> Result<i64, String> {
             Ok(s) => parse_int64(&s),
             Err(v) => Err(format!(
                 "strconv.ParseInt: parsing {}: invalid syntax",
-                crate::social::go_quote(&v.to_string_lossy())
+                quote_env(&v, cfg!(unix))
             )),
         },
+    }
+}
+
+/// %q of an environment value that is not Unicode. On Unix Go's string is
+/// the value's bytes, and %q writes each one that is not UTF-8 as \xhh. On
+/// Windows Go has decoded the UTF-16 value before anything reads it, an
+/// unpaired surrogate becoming U+FFFD, which %q keeps.
+fn quote_env(v: &std::ffi::OsStr, raw_bytes: bool) -> String {
+    if raw_bytes {
+        crate::social::go_quote_bytes(v.as_encoded_bytes())
+    } else {
+        crate::social::go_quote(&v.to_string_lossy())
     }
 }
 
@@ -156,6 +168,43 @@ mod tests {
             ])
             .unwrap_err()
             .starts_with("invalid UPLOAD_MAX_SIZE")
+        );
+    }
+
+    /// A value that is not Unicode, as each platform's Go reads it. The
+    /// Unix rule runs here on a value whose bytes are known (valid UTF-8 is
+    /// its own encoding everywhere); bytes that are not UTF-8 go through
+    /// the same `go_quote_bytes`, which the Go vectors cover.
+    #[test]
+    fn quotes_an_environment_value_as_go_reads_it() {
+        let plain = OsString::from("1\u{e9}\u{1}");
+        assert_eq!(quote_env(&plain, true), "\"1\u{e9}\\x01\"");
+        assert_eq!(quote_env(&plain, false), "\"1\u{e9}\\x01\"");
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            // An unpaired surrogate: Go's UTF-16 decoding gives U+FFFD.
+            let odd = OsString::from_wide(&[0x31, 0xD800, 0x32]);
+            assert!(odd.clone().into_string().is_err());
+            assert_eq!(quote_env(&odd, false), "\"1\u{fffd}2\"");
+            assert_eq!(
+                env_int(Some(odd), 7).unwrap_err(),
+                "strconv.ParseInt: parsing \"1\u{fffd}2\": invalid syntax"
+            );
+        }
+    }
+
+    /// A value that is not UTF-8: Go quotes the variable's own bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_quoted_byte_for_byte() {
+        use std::os::unix::ffi::OsStringExt;
+        let err =
+            parse(|k| (k == "UPLOAD_MAX_SIZE").then(|| OsString::from_vec(b"1\xff\xfe2".to_vec())))
+                .unwrap_err();
+        assert_eq!(
+            err,
+            "invalid UPLOAD_MAX_SIZE: strconv.ParseInt: parsing \"1\\xff\\xfe2\": invalid syntax"
         );
     }
 }

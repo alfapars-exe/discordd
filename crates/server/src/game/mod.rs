@@ -38,7 +38,7 @@ static GAME: OnceLock<Game> = OnceLock::new();
 /// the service and its 10 s expiry/reconcile worker.
 pub fn start(pool: PgPool, app: Arc<App>) {
     if GAME.set(Game { pool, app }).is_ok() {
-        tokio::spawn(async {
+        let worker = tokio::spawn(async {
             let mut ticker = tokio::time::interval(Duration::from_secs(10));
             ticker.tick().await;
             loop {
@@ -46,6 +46,18 @@ pub fn start(pool: PgPool, app: Arc<App>) {
                 activity::expire_and_reconcile(Cx::callback()).await;
             }
         });
+        *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
+    }
+}
+
+static WORKER: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// GameActivityService.Stop: the expiry worker is cancelled and waited for.
+pub async fn stop() {
+    let worker = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(worker) = worker {
+        worker.abort();
+        let _ = worker.await;
     }
 }
 

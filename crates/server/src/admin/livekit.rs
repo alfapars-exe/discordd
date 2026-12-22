@@ -6,7 +6,7 @@
 //! series).
 
 use super::internal;
-use crate::auth::handlers::{body_limit, query_get, read_body};
+use crate::auth::handlers::{body_limit, query_get, query_get_bytes, read_body};
 use crate::epoch_micros;
 use crate::gojson::{self, Kind};
 use crate::goresp::{self, GoError, Obj, Sentinel, error_code, error_message};
@@ -742,18 +742,35 @@ pub fn metrics(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-        let now = gotime::now_nanos();
+        let client = crate::ops::hetzner::client();
+        match live_metrics(&url, &hetzner_server_id, client, gotime::now_nanos()).await {
+            Ok(json) => goresp::success(StatusCode::OK, &json),
+            Err(e) => goresp::error(&e, &ctx.request_id),
+        }
+    })
+}
+
+/// GetInstanceMetrics once the instance is known: the /metrics scrape and,
+/// when the instance names a Hetzner server and `client` exists, the
+/// Hetzner read. Ok is the answer's `data`.
+async fn live_metrics(
+    url: &str,
+    hetzner_server_id: &str,
+    client: Option<&crate::ops::hetzner::Client>,
+    now: i128,
+) -> Result<String, GoError> {
+    {
         let fetched_at = gotime::rfc3339_nanos(now);
-        let m = crate::voice::metrics::fetch(&url).await;
+        let m = crate::voice::metrics::fetch(url).await;
         // The Hetzner Cloud API is an independent source for CPU and
         // bandwidth; its failure only leaves hetzner_avail false.
         let mut hetzner = None;
         if !hetzner_server_id.is_empty()
-            && let Some(client) = crate::ops::hetzner::client()
+            && let Some(client) = client
         {
             hetzner = crate::ops::hetzner::realtime_fetch(
                 client,
-                &hetzner_server_id,
+                hetzner_server_id,
                 (now / 1_000_000_000) as i64,
                 std::time::Instant::now() + HETZNER_LIMIT,
             )
@@ -772,11 +789,10 @@ pub fn metrics(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 f if f > 0.0 => "+Inf",
                 _ => "-Inf",
             };
-            let e = GoError::chain(
+            return Err(GoError::chain(
                 Sentinel::Internal,
                 format!("json: unsupported value: {value}"),
-            );
-            return goresp::error(&e, &ctx.request_id);
+            ));
         }
         let number = crate::music::go_float;
         let (streamers, viewers) = crate::voice::screen_share_stats();
@@ -804,27 +820,30 @@ pub fn metrics(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             .str("fetched_at", &fetched_at)
             .bool("available", m.available || hetzner.is_some())
             .finish();
-        goresp::success(StatusCode::OK, &json)
-    })
+        Ok(json)
+    }
 }
 
 /// metricsHistoryService's period check, then the instance lookup.
-async fn history_period(pool: &PgPool, id: &str, raw: String) -> Result<(String, String), GoError> {
-    let mut period = raw;
-    if period.is_empty() {
-        period = "24h".into();
-    }
-    let days = match period.as_str() {
-        "24h" => 1,
-        "7d" => 7,
-        "30d" => 30,
+/// `raw` is the query value's bytes: %q writes one that is not UTF-8 as
+/// \xhh.
+async fn history_period(
+    pool: &PgPool,
+    id: &str,
+    raw: Vec<u8>,
+) -> Result<(String, String), GoError> {
+    let (period, days) = match raw.as_slice() {
+        b"" | b"24h" => ("24h", 1),
+        b"7d" => ("7d", 7),
+        b"30d" => ("30d", 30),
         _ => {
             return Err(bad_request(&format!(
                 "invalid period {} (expected 24h, 7d, or 30d)",
-                crate::voice::state::go_quote(&period)
+                crate::social::go_quote_bytes(&raw)
             )));
         }
     };
+    let period = period.to_string();
     by_id(pool, id).await?;
     // periodCutoff: time.Now() in the local zone, read back as UTC.
     Ok((
@@ -841,7 +860,7 @@ pub fn metrics_history(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Err(resp) => return resp,
         };
         let v = voice();
-        let raw = query_get(ctx.request.uri().query(), "period");
+        let raw = query_get_bytes(ctx.request.uri().query(), "period");
         let (period, cutoff) = match history_period(&v.pool, &id, raw).await {
             Ok(p) => p,
             Err(e) => return goresp::error(&e, &ctx.request_id),
@@ -915,7 +934,7 @@ pub fn metrics_timeseries(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Err(resp) => return resp,
         };
         let v = voice();
-        let raw = query_get(ctx.request.uri().query(), "period");
+        let raw = query_get_bytes(ctx.request.uri().query(), "period");
         let (period, cutoff) = match history_period(&v.pool, &id, raw).await {
             Ok(p) => p,
             Err(e) => return goresp::error(&e, &ctx.request_id),
@@ -973,4 +992,151 @@ pub fn metrics_timeseries(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         };
         goresp::success(StatusCode::OK, &json)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::hetzner::tests::{Fake, METRICS_OK, json, response};
+
+    const SCRAPE: &str = "go_goroutines 42\nprocess_resident_memory_bytes 1.5e+06\n\
+        livekit_room_total 2\nlivekit_participant_total 5\n\
+        livekit_track_published_total{kind=\"audio\"} 3\nlivekit_track_published_total{kind=\"video\"} 1\n\
+        livekit_track_subscribed_total 7\n\
+        livekit_packet_bytes{direction=\"incoming\"} 1000\nlivekit_packet_bytes{direction=\"outgoing\"} 2000\n\
+        livekit_packet_total{direction=\"incoming\"} 10\nlivekit_packet_total{direction=\"outgoing\"} 20\n\
+        livekit_nack_total{a=\"1\"} 4\n";
+
+    fn livekit(status: u16) -> (Fake, String) {
+        let fake = Fake::start(vec![response(
+            status,
+            &[("Content-Type", "text/plain")],
+            SCRAPE,
+        )]);
+        let url = format!("ws://127.0.0.1:{}", fake.port);
+        (fake, url)
+    }
+
+    fn server(id: i64, cores: i64) -> Vec<u8> {
+        json(
+            200,
+            &format!(r#"{{"server":{{"id":{id},"server_type":{{"cores":{cores}}}}}}}"#),
+        )
+    }
+
+    // 2026-12-22T10:11:12.5Z.
+    const NOW: i128 = 1_797_934_272_500_000_000;
+
+    fn expected(counters: bool, cpu: &str, bw_in: &str, bw_out: &str, hetzner: bool) -> String {
+        let numbers = if counters {
+            "\"goroutines\":42,\"memory_used\":1500000,\"room_count\":2,\"participant_count\":5,\
+             \"track_publish_count\":4,\"track_subscribe_count\":7,\"bytes_in\":1000,\"bytes_out\":2000,\
+             \"packets_in\":10,\"packets_out\":20,\"nack_total\":4"
+        } else {
+            "\"goroutines\":0,\"memory_used\":0,\"room_count\":0,\"participant_count\":0,\
+             \"track_publish_count\":0,\"track_subscribe_count\":0,\"bytes_in\":0,\"bytes_out\":0,\
+             \"packets_in\":0,\"packets_out\":0,\"nack_total\":0"
+        };
+        format!(
+            "{{{numbers},\"cpu_pct\":{cpu},\"bw_in_bps\":{bw_in},\"bw_out_bps\":{bw_out},\"hetzner_avail\":{hetzner},\
+             \"screen_share_count\":0,\"screen_share_viewers\":0,\"fetched_at\":\"{}\",\"available\":{}}}",
+            gotime::rfc3339_nanos(NOW),
+            counters || hetzner
+        )
+    }
+
+    /// GetInstanceMetrics with both sources: the scrape's counters and the
+    /// Hetzner numbers of the last five minutes.
+    #[tokio::test]
+    async fn the_route_joins_the_scrape_and_hetzner() {
+        let (lk, url) = livekit(200);
+        let hetzner = Fake::start(vec![server(91_001, 4), json(200, METRICS_OK)]);
+        let got = live_metrics(&url, "91001", Some(&hetzner.client()), NOW).await;
+        assert_eq!(
+            got.map_err(|e| e.message()),
+            Ok(expected(true, "87.5", "1000.5", "7", true))
+        );
+        assert!(lk.requests()[0].starts_with("GET /metrics HTTP/1.1"));
+        let asked = hetzner.requests();
+        assert!(asked[0].starts_with("GET /v1/servers/91001 HTTP/1.1"));
+        assert!(asked[1].starts_with(
+            "GET /v1/servers/91001/metrics?end=2026-12-22T10%3A11%3A12Z&start=2026-12-22T10%3A06%3A12Z&type=cpu&type=network "
+        ));
+    }
+
+    /// Hetzner up, LiveKit down: still available, with zero counters.
+    /// LiveKit up, Hetzner failing or not asked: hetzner_avail false.
+    #[tokio::test]
+    async fn either_source_alone_is_enough() {
+        let (_lk, url) = livekit(503);
+        let hetzner = Fake::start(vec![server(91_002, 2), json(200, METRICS_OK)]);
+        let got = live_metrics(&url, "91002", Some(&hetzner.client()), NOW).await;
+        assert_eq!(
+            got.map_err(|e| e.message()),
+            Ok(expected(false, "175", "1000.5", "7", true))
+        );
+
+        let (_lk, url) = livekit(200);
+        let failing = Fake::start(vec![json(
+            403,
+            r#"{"error":{"code":"forbidden","message":"no"}}"#,
+        )]);
+        let got = live_metrics(&url, "91003", Some(&failing.client()), NOW).await;
+        assert_eq!(
+            got.map_err(|e| e.message()),
+            Ok(expected(true, "0", "0", "0", false))
+        );
+
+        // No server id, or no token: the API is not asked.
+        let (_lk, url) = livekit(200);
+        let unused = Fake::start(vec![json(200, "{}")]);
+        let got = live_metrics(&url, "", Some(&unused.client()), NOW).await;
+        assert_eq!(
+            got.map_err(|e| e.message()),
+            Ok(expected(true, "0", "0", "0", false))
+        );
+        let (_lk, url) = livekit(200);
+        let got = live_metrics(&url, "91004", None, NOW).await;
+        assert_eq!(
+            got.map_err(|e| e.message()),
+            Ok(expected(true, "0", "0", "0", false))
+        );
+        assert!(unused.requests().is_empty());
+
+        // Both down: every number zero, available false.
+        let (_lk, url) = livekit(500);
+        let got = live_metrics(&url, "", None, NOW).await;
+        assert_eq!(
+            got.map_err(|e| e.message()),
+            Ok(expected(false, "0", "0", "0", false))
+        );
+    }
+
+    /// A series value ParseFloat reads as NaN or an infinity cannot be
+    /// encoded: Go's json.Marshal fails and the route answers 500.
+    #[tokio::test]
+    async fn a_value_json_cannot_hold_is_an_internal_error() {
+        // (A server id each: the route caches the vCPU count per server.)
+        for (id, raw, text) in [
+            (91_005, "NaN", "NaN"),
+            (91_006, "Inf", "+Inf"),
+            (91_007, "-Infinity", "-Inf"),
+        ] {
+            let (_lk, url) = livekit(200);
+            let body = format!(
+                r#"{{"metrics":{{"time_series":{{"network.0.bandwidth.in":{{"values":[[1,"{raw}"]]}}}}}}}}"#
+            );
+            let hetzner = Fake::start(vec![server(id, 4), json(200, &body)]);
+            let err = live_metrics(&url, &id.to_string(), Some(&hetzner.client()), NOW)
+                .await
+                .expect_err("an error");
+            assert!(matches!(err.sentinel, Sentinel::Internal), "{raw}");
+            assert!(
+                err.message()
+                    .ends_with(&format!("json: unsupported value: {text}")),
+                "{raw}: {}",
+                err.message()
+            );
+        }
+    }
 }

@@ -93,8 +93,9 @@ vendored), resend-go v3.
   redirect loop, redirect to `ftp:`, garbage, closed without answer, the 60 s timeout), the
   loopback proxy bypass, the HTTP proxy (absolute-form, `Proxy-Authorization`, 407), CONNECT
   (refused, untrusted, tunnel and its reuse), the https proxy and CONNECT through it, and three
-  link previews interrupted by Ctrl-Break (`contract/parity/interrupt-launcher.go` starts the
-  server in its own process group and sends the event): 3 x 503 `PREVIEW_STOPPING`, exit code
+  link previews interrupted by Ctrl-Break (`contract/parity/tools/ctrlrun.rs`, shared with
+  shutdown.mjs, starts the server in a console of its own and raises the event there; see
+  w11-shutdown.md): 3 x 503 `PREVIEW_STOPPING`, exit code
   0, nothing cached. Go and Rust outputs differ in one thing only, the ALPN list (below).
 - A link preview cannot be pointed at a 127.0.0.1 fake through the server binary (loopback is a
   blocked target in both), so its wire behaviour is covered by the vector replay; the blocked

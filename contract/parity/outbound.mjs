@@ -17,22 +17,22 @@
 // Usage: node contract/parity/outbound.mjs <server-exe> <port>
 // The fakes listen on <port>+1 .. <port>+6. Takes about three minutes (the
 // two one-minute timeouts). Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER
-// (harness.mjs), and Go for the launcher (interrupt-launcher.go).
-import { spawn, spawnSync } from "node:child_process";
+// (harness.mjs), and rustc for the launcher (tools/ctrlrun.rs, which
+// shutdown.mjs uses too).
+import { spawn } from "node:child_process";
 import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import tls from "node:tls";
-import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
+import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
 
 const [exe, portArg] = process.argv.slice(2);
 const port = Number(portArg);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const root = fileURLToPath(new URL("../..", import.meta.url));
 const PORTS = { PROVIDER: port + 1, SECOND: port + 2, PROXY: port + 3, TLSPROVIDER: port + 4, TLSPROXY: port + 5, UNTRUSTED: port + 6 };
 
 // ------------------------------------------------------------ certificates
@@ -148,15 +148,11 @@ for (const [name, f] of Object.entries(fakes)) await new Promise((r) => f.server
 
 // ---------------------------------------------------------------- launcher
 const work = mkdtempSync(join(tmpdir(), "hichat-outbound-"));
-const launcher = join(work, "launcher.exe");
-if (spawnSync("go", ["build", "-o", launcher, join(root, "contract", "parity", "interrupt-launcher.go")],
-  { cwd: join(root, "server"), env: { ...process.env, CGO_ENABLED: "0" } }).status !== 0) throw new Error("launcher build");
-const breakFile = join(work, "break");
+const launcher = ctrlrun();
 const roots = join(work, "roots.pem");
 writeFileSync(roots, trusted.cert);
 const at = (name) => `127.0.0.1:${PORTS[name]}`;
 Object.assign(process.env, {
-  HICHAT_PARITY_TARGET: resolve(exe), HICHAT_PARITY_BREAK_FILE: breakFile,
   RESEND_API_KEY: " 're_test_key' ", RESEND_FROM: "noreply@hichat.test", RESEND_BASE_URL: `http://${at("PROVIDER")}/`,
   DIAG_REPORT_TO: "ops@x.io", HTTP_PROXY: "", HTTPS_PROXY: "", NO_PROXY: "", ALL_PROXY: "", SSL_CERT_FILE: roots, SSL_CERT_DIR: "",
   // Off Linux, Go reads SSL_CERT_FILE only with this setting (the server's
@@ -164,7 +160,7 @@ Object.assign(process.env, {
   GODEBUG: "x509sslcertoverrideplatform=1",
 });
 
-const h = await open(launcher, String(port));
+const h = await open(exe, String(port), { wrap: launcher });
 // After the harness's own exit handler, which stops the launcher.
 process.on("exit", () => { try { rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {} });
 const { q, call, anon, users, as } = h;
@@ -354,13 +350,12 @@ try {
     .then((r) => [r.status, r.json?.error ?? null, r.json?.code ?? null, r.type], (e) => `no answer: ${e.cause?.code ?? e.message}`);
   const flights = [preview("stop-a"), preview("stop-a"), preview("stop-b")];
   await sleep(300);
-  writeFileSync(breakFile, "");
+  // CTRL_BREAK at the server's console: os.Interrupt in Go.
+  const proc = h.proc();
+  const exited = new Promise((r) => proc.once("exit", (c) => r(c)));
+  proc.stdin.write("break\n");
   out["interrupted previews"] = await Promise.all(flights);
-  let code = null;
-  for (let i = 0; i < 150 && code === null; i++) {
-    if (existsSync(`${breakFile}.exit`)) code = readFileSync(`${breakFile}.exit`, "utf8");
-    else await sleep(100);
-  }
+  const code = await Promise.race([exited, sleep(15000).then(() => null)]);
   out["server ended after the interrupt"] = code === null ? "still running" : `exit ${code}`;
   locker.stdin.end("ROLLBACK;\n\\q\n");
   await new Promise((r) => locker.on("close", r));

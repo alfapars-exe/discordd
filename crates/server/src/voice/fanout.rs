@@ -3,7 +3,8 @@
 //! channel. One queue of 256; a full queue drops the event.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::mpsc;
 
 pub struct Item {
@@ -15,6 +16,21 @@ pub struct Item {
 }
 
 static QUEUE: OnceLock<mpsc::Sender<Item>> = OnceLock::new();
+/// voiceStateFanout.stopping: submit refuses from here on.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static WORKER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+
+/// voiceStateFanout.shutdown: no further events are taken, what is queued
+/// is dropped, the delivery in flight is cancelled and the worker is waited
+/// for. Later calls return once it has ended.
+pub async fn shutdown() {
+    STOPPING.store(true, Ordering::SeqCst);
+    let worker = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(worker) = worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+}
 
 const QUEUE_LIMIT: usize = 256;
 const MAX_ONLINE: usize = 4096;
@@ -33,6 +49,10 @@ pub fn submit(server: &str, channel: &str, op: &'static str, data: String, revis
         return;
     }
     let Some(tx) = QUEUE.get() else { return };
+    // submit after shutdown: `if f.stopping { return }`, without a line.
+    if STOPPING.load(Ordering::SeqCst) {
+        return;
+    }
     if tx
         .try_send(Item {
             server: server.to_string(),
@@ -60,7 +80,7 @@ pub fn start(pool: sqlx::PgPool) {
     if QUEUE.set(tx).is_err() {
         return;
     }
-    tokio::spawn(async move {
+    let worker = tokio::spawn(async move {
         while let Some(first) = rx.recv().await {
             let mut batch = vec![first];
             while batch.len() < BATCH {
@@ -81,6 +101,7 @@ pub fn start(pool: sqlx::PgPool) {
             }
         }
     });
+    *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
 }
 
 async fn deliver_server(pool: &sqlx::PgPool, run: &[Item]) {

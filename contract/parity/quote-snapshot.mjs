@@ -1,7 +1,9 @@
 // Two things the user lookup and Go's %q decide:
 // - %q (strconv.Quote) in error texts and in audit metadata escapes what
 //   strconv.IsPrint rejects: controls, separators, format characters,
-//   private use and code points Unicode has not assigned;
+//   private use and code points Unicode has not assigned; and a byte that
+//   is not UTF-8, which only a query value can carry that far (a JSON body
+//   has it replaced when it is decoded), is written as \xhh;
 // - a user row Go cannot scan (a NULL platform_ban_reason or
 //   platform_banned_by, an infinite platform_banned_at) cannot sign in or
 //   pass the auth gate, and leaves the audit snapshot of that user empty.
@@ -29,6 +31,19 @@ const odd = {
   noncharacter: "a\ufffeb\u{10ffff}c",
   printable_astral: "a\u{1f600}b\u{20000}c\u{e0100}d",
   tag: "a\u{e0001}b",
+};
+// Query values that are not UTF-8 once unescaped, sent as written here.
+const notUtf8 = {
+  one_byte: "%ff",
+  between_ascii: "a%ffb",
+  cut_short: "%e2%82",
+  surrogate: "%ed%a0%80",
+  overlong: "%c0%af",
+  past_max: "%f4%90%80%80",
+  after_replacement_char: "%ef%bf%bd%ff",
+  after_a_valid_period: "24h%ff",
+  with_escapes: "%ff%22%5c%0a%fe",
+  between_letters: "%c3%a7%c3x",
 };
 const settle = async (sql) => {
   let last = "", stable = 0;
@@ -62,6 +77,17 @@ try {
   q(`INSERT INTO livekit_instances(id,url,api_key,api_secret,is_platform_managed) VALUES ('lk1','ws://127.0.0.1:1','k','s',1)`);
   out.period = {};
   for (const [k, name] of Object.entries(odd)) out.period[k] = sum(await send("GET", `/api/admin/livekit-instances/lk1/metrics/history?period=${encodeURIComponent(name)}`, undefined, "root"));
+  // Both history routes; the body is kept as bytes so that \xff written out
+  // and U+FFFD cannot be taken for each other (the request's own id apart).
+  out.periodBytes = {};
+  for (const [k, escaped] of Object.entries(notUtf8)) {
+    out.periodBytes[k] = [];
+    for (const route of ["metrics/history", "metrics/timeseries"]) {
+      const r = await send("GET", `/api/admin/livekit-instances/lk1/${route}?period=${escaped}`, undefined, "root");
+      const body = r.text.replace(/"correlation_id":"[0-9a-f-]{36}"/, '"correlation_id":"ID"');
+      out.periodBytes[k].push([r.status, r.json?.error ?? null, Buffer.from(body, "utf8").toString("hex")]);
+    }
+  }
   // ---- %q in audit metadata: role and channel names
   out.role = {};
   out.channel = {};

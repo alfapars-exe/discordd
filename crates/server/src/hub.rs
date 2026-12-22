@@ -521,8 +521,17 @@ pub(crate) fn game_connection_with<T>(
     Some(commit())
 }
 
-/// Shutdown: closes admission and every connection.
-pub fn shutdown() {
+/// registerHubCallbacks' stop function, the hub's part of it:
+/// presenceDebouncer.stopAll(). Offline transitions that were waiting out
+/// their grace period are dropped, as in Go; the next start resets stale
+/// presence.
+pub fn stop_callbacks() {
+    HUB.debouncer.stop_all();
+}
+
+/// Shutdown: closes admission and every connection. Returns how many were
+/// closed (the "hub shut down" line's `connections_closed`).
+pub fn shutdown() -> usize {
     let clients: Vec<Arc<Client>> = {
         let mut st = lock();
         st.shutting_down = true;
@@ -535,10 +544,12 @@ pub fn shutdown() {
         st.servers.clear();
         all
     };
+    let closed = clients.len();
     for c in clients {
         c.removed.store(true, Ordering::Relaxed);
         c.kick(Kick::Drop);
     }
+    closed
 }
 
 // ---------------------------------------------------------------- frames

@@ -44,6 +44,17 @@ pub fn parse_go(input: &str) -> Option<Duration> {
     (total <= i64::MAX as f64).then(|| Duration::from_nanos(total.round() as u64))
 }
 
+/// time.Duration.String of a signed count of nanoseconds: a negative one
+/// is its magnitude with a leading "-" (i64::MIN included).
+pub fn format_go_nanos(nanos: i64) -> String {
+    let magnitude = format_go(Duration::from_nanos(nanos.unsigned_abs()));
+    if nanos < 0 {
+        format!("-{magnitude}")
+    } else {
+        magnitude
+    }
+}
+
 /// time.Duration.String: "0s", "1.5s", "3m0s", "1h0m0s", "500ms", "1.5µs".
 pub fn format_go(d: Duration) -> String {
     let nanos = d.as_nanos();
