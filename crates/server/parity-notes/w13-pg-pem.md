@@ -48,12 +48,15 @@ Meant:
   `sslcertmode=require`, `min_protocol_version` above 3.0, a standby or
   read-only `target_session_attrs`, `sslrootcert=system`, an encrypted key
   (`sslpassword`). sqlx cannot do what they ask, and dropping such a setting
-  in silence would be worse.
+  in silence would be worse (`src/pgconfig.rs:332-349`). The live
+  `DATABASE_URL` must have none of them; its owner should look once.
 
-Left, because sqlx 0.9 has no setting for them:
+Left, because sqlx 0.9 has no option for them:
 
 - **sqlx trusts the public (Mozilla) authorities besides the given CA**
-  (sqlx-core `src/net/tls/tls_rustls.rs`); Go trusts the given CA only. A
+  (sqlx-core `src/net/tls/tls_rustls.rs:140,212`, from the Cargo feature
+  `tls-rustls-ring-webpki`; the other ring feature takes the system's
+  authorities instead, neither takes none). Go trusts the given CA only. A
   certificate from a public authority for the same host name would be
   accepted. This was so before with file paths too. The host name is still
   checked.
@@ -62,10 +65,15 @@ Left, because sqlx 0.9 has no setting for them:
 - No TCP keepalive on the connections; Go's dialer sets it.
 - The statement cache holds 100 statements per connection, pgx's 512.
 
+Outside openPostgres, but on the way to it: **`HICHAT_MAINTENANCE=1`
+(`server/main.go:53`) is not ported.** Go then serves a maintenance page and
+never opens the database; Rust ignores the variable and starts in full.
+
 Left, small:
 
 - `connect_timeout` in the DSN is checked but not applied; the connect limit
-  is ten seconds (Go's own value when the DSN has none).
+  is ten seconds (Go's own value when the DSN has none). The first look-up of
+  the host name (`src/db.rs`, `ping`) is outside that limit.
 - `POSTGRES_MAX_IDLE_CONNS` is checked but not applied (PARITY.md).
 - A request waits ten seconds at most for a pool connection; in Go as long
   as its context.
@@ -107,7 +115,9 @@ log for the marker password and for the key and certificate text.
 record which of the secrets they find, by name.
 
 The output of Go and Rust is identical in both scenarios, and
-`startup`, `config-strict`, `ownership` and `shutdown` are still identical.
+`startup`, `config-strict`, `ownership`, `shutdown` and `pool-conn` (three
+connections for Go, two for Rust, as its header says) are still identical.
+`lock-handover` (all chains and single cases) reports no differences.
 
 **The image** (`Dockerfile.rust`) against a PostgreSQL 18.6 set up like
 `deploy/infra` (TLS 1.3, SCRAM password and client certificate), with the
@@ -116,4 +126,9 @@ three secrets as variables and `?sslmode=verify-full` only: healthy,
 no key file in the container, exit 0 on stop. One secret missing, no secrets,
 a wrong password and a wrong CA each end with exit 1 and Go's reason.
 
-Not checked: the real Space and its database.
+Both servers also ran against that database with certificates made as
+`deploy/infra/bootstrap-postgres.sh` makes them (CA RSA 4096, server and client
+RSA 3072).
+
+Not checked: the real Space, its `DATABASE_URL` and its certificates; `ffmpeg`'s
+environment was only read in the code.
