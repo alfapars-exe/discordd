@@ -173,6 +173,9 @@ async fn deliver_next(ctx: &mut CallCtx<'_>) -> bool {
         }
     };
     if publish(ctx, &channel, &event).await.is_err() {
+        // The payload's error may be a broken connection: the retry takes
+        // one the pool has tested, as Go's takes another.
+        ctx.release();
         let retry = ctx
             .call(async |c| {
                 sqlx::query(

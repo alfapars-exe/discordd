@@ -405,6 +405,9 @@ async fn deliver_next(pool: &PgPool, ctx: &mut CallCtx<'_>) -> bool {
     };
     let id: i64 = e.id.parse().unwrap_or(0);
     if publish(pool, ctx, &e).await.is_err() {
+        // The payload's error may be a broken connection: the retry takes
+        // one the pool has tested, as Go's takes another.
+        ctx.release();
         let retry = ctx
             .call(async |c| {
                 sqlx::query("UPDATE channel_delivery_outbox SET lease_until=NULL,available_at=CURRENT_TIMESTAMP+LEAST(attempts::bigint*attempts,300)*INTERVAL '1 second',last_error='publication failed' WHERE event_id=$1")
@@ -464,6 +467,8 @@ async fn publish(pool: &PgPool, ctx: &mut CallCtx<'_>, e: &Event) -> Result<(), 
     // allowedViewers, under services.BroadcastContext and not the tick's
     // context: a stop does not cut it. A failure is
     // the record Go's allowedViewers writes before the retry is scheduled.
+    // It reads on connections of its own, so the tick's goes back first.
+    ctx.release();
     let viewers = match tokio::time::timeout(
         Duration::from_secs(5),
         crate::hub::publish::channel_readers(pool, &e.channel),

@@ -594,6 +594,8 @@ impl Delivery {
                 {
                     Ok(Some(link)) => body.push_str(&footer(&link)),
                     _ => {
+                        // Its cause may be a broken connection.
+                        ctx.release();
                         if ctx
                             .call(async |c| {
                                 Self::retry(
@@ -765,8 +767,10 @@ pub fn start(
         ticker.tick().await;
         loop {
             let started = now_nanos();
-            let mut ctx = CallCtx::new(&delivery.pool, &mut cancel, BATCH_TIMEOUT);
-            let (done, errs) = delivery.deliver_batch(started, &mut ctx).await;
+            let (done, errs) = {
+                let mut ctx = CallCtx::new(&delivery.pool, &mut cancel, BATCH_TIMEOUT);
+                delivery.deliver_batch(started, &mut ctx).await
+            };
             if !errs.is_empty() {
                 crate::logx::Rec::error(
                     "service.email_delivery",

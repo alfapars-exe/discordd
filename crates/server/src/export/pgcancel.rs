@@ -35,9 +35,11 @@
 //! pool's options and closed right after, as pgx dials one for its
 //! CancelRequest: it does not wait for a free pool slot, so an exhausted
 //! pool cannot hold the cancel back. The price is one
-//! `SELECT pg_backend_pid()` when a session takes its connection, and the
-//! cancel's connection is a full session (it counts against
-//! max_connections, where a CancelRequest does not).
+//! `SELECT pg_backend_pid()` when a session takes its connection (sqlx
+//! gives a connection no identity to remember its id by), and the cancel's
+//! connection is a full session (it counts against max_connections, where a
+//! CancelRequest does not). A worker's batch pays that round trip once per
+//! run of calls (`CallCtx`), not once per call.
 
 use crate::shutdown::Cancel;
 use sqlx::pool::PoolConnection;
@@ -143,24 +145,49 @@ pub(crate) async fn under<T, E: From<sqlx::Error>>(
     deadline: Option<tokio::time::Instant>,
     work: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>,
 ) -> Result<Result<T, E>, String> {
-    let mut session = Session::new(pool);
+    let (out, kept) = run_on(Session::new(pool), cancel, deadline, work).await;
+    if let Some(session) = kept {
+        session.finish();
+    }
+    out
+}
+
+/// `under` on `session`, which may already hold a connection from the call
+/// before. It comes back when the call completed without an error, for the
+/// next one. After an error its connection has gone back to the pool, which
+/// tests it: the next call takes one from there, as each of Go's does.
+async fn run_on<T, E: From<sqlx::Error>>(
+    mut session: Session,
+    cancel: &mut Cancel,
+    deadline: Option<tokio::time::Instant>,
+    work: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>,
+) -> (Result<Result<T, E>, String>, Option<Session>) {
+    // Whether the call was begun at all: a context that has already ended
+    // refuses it, and then a connection held from before is not at fault.
+    let mut begun = false;
     let out = tokio::select! {
         biased;
         ended = ended(cancel, deadline) => Err(ended),
         done = async {
+            begun = true;
             let conn = session.conn().await.map_err(E::from)?;
             work(conn).await
         } => Ok(done),
     };
     match out {
-        Ok(done) => {
+        Ok(Ok(done)) => (Ok(Ok(done)), Some(session)),
+        Ok(Err(e)) => {
             session.finish();
-            Ok(done)
+            (Ok(Err(e)), None)
         }
-        Err(ended) => {
+        Err(ended) if begun => {
             let text = ended.text(session.holds());
             session.abort();
-            Err(text)
+            (Err(text), None)
+        }
+        Err(ended) => {
+            session.finish();
+            (Err(ended.text(false)), None)
         }
     }
 }
@@ -169,10 +196,26 @@ pub(crate) async fn under<T, E: From<sqlx::Error>>(
 /// under: the worker's context (cancelled by its stop) with a deadline.
 /// Once it has ended, the call in flight fails with pgconn's text and is
 /// cancelled on the server, and every later one is refused with ctx.Err().
+///
+/// Calls that follow each other share one connection, so a batch asks for
+/// its backend's id once and not once per call. The connection goes back to
+/// the pool when the context is dropped, when a call fails, and before
+/// anything that is not a call (`release`, `alive`): Go holds none there,
+/// and work that takes a second connection while holding this one could
+/// starve a small pool.
 pub(crate) struct CallCtx<'a> {
     pool: &'a PgPool,
     cancel: &'a mut Cancel,
     deadline: tokio::time::Instant,
+    /// The connection the last call left. A call takes it out while it
+    /// runs, so a call dropped halfway still aborts its session.
+    kept: Option<Session>,
+}
+
+impl Drop for CallCtx<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl<'a> CallCtx<'a> {
@@ -181,7 +224,21 @@ impl<'a> CallCtx<'a> {
             pool,
             cancel,
             deadline: tokio::time::Instant::now() + timeout,
+            kept: None,
         }
+    }
+
+    /// Gives the connection between two calls back to the pool. To be
+    /// called before waiting for anything but the next call.
+    pub(crate) fn release(&mut self) {
+        if let Some(session) = self.kept.take() {
+            session.finish();
+        }
+    }
+
+    /// ctx.Deadline().
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
     }
 
     /// One repository call (`under`): Err is the text Go logs for it, the
@@ -190,14 +247,16 @@ impl<'a> CallCtx<'a> {
         &mut self,
         work: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>,
     ) -> Result<T, String> {
-        under(self.pool, self.cancel, Some(self.deadline), work)
-            .await?
-            .map_err(|e| crate::logx::err_text(&e))
+        let session = self.kept.take().unwrap_or_else(|| Session::new(self.pool));
+        let (out, kept) = run_on(session, self.cancel, Some(self.deadline), work).await;
+        self.kept = kept;
+        out?.map_err(|e| crate::logx::err_text(&e))
     }
 
     /// A call that is not a statement (a send): None when the context
-    /// ended first, and the call is dropped.
+    /// ended first, and the call is dropped. It holds no connection.
     pub(crate) async fn alive<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        self.release();
         tokio::select! {
             biased;
             _ = ended(self.cancel, Some(self.deadline)) => None,
@@ -442,6 +501,99 @@ mod tests {
             .execute(&mut holder)
             .await
             .unwrap();
+    }
+
+    /// The calls of one batch follow each other on one connection and ask
+    /// for its backend's id once: the id's prepared statement has run once
+    /// when the third call looks. (With a session per call it has run three
+    /// times.) A pool of one shows who holds the connection: the batch
+    /// between two calls, nobody once it is released or dropped.
+    #[tokio::test]
+    async fn a_batch_asks_for_its_backend_once_and_lets_go_between_other_work() {
+        let Some(pool) = test_pool(1).await else {
+            return;
+        };
+        let short = Duration::from_millis(300);
+        let mut never = Cancel::never();
+        let mut ctx = CallCtx::new(&pool, &mut never, Duration::from_secs(60));
+        let one = async |c: &mut PgConnection| {
+            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(c).await
+        };
+        assert_eq!(ctx.call(one).await, Ok(1));
+        assert_eq!(ctx.call(one).await, Ok(1));
+        let lookups: i64 = ctx
+            .call(async |c| {
+                sqlx::query_scalar(
+                    "SELECT (generic_plans + custom_plans)::bigint FROM pg_prepared_statements
+                     WHERE statement = 'SELECT pg_backend_pid()'",
+                )
+                .fetch_one(c)
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(lookups, 1);
+        // A send holds no connection, and neither does released time.
+        let free = ctx
+            .alive(async { tokio::time::timeout(short, pool.acquire()).await.is_ok() })
+            .await;
+        assert_eq!(free, Some(true));
+        assert_eq!(ctx.call(one).await, Ok(1));
+        ctx.release();
+        assert!(tokio::time::timeout(short, pool.acquire()).await.is_ok());
+        // A failed call gives its connection back too.
+        assert_eq!(ctx.call(one).await, Ok(1));
+        let failed = ctx
+            .call(async |c| sqlx::query("SELECT 1/0").execute(c).await)
+            .await;
+        assert_eq!(
+            failed.err().as_deref(),
+            Some("ERROR: division by zero (SQLSTATE 22012)")
+        );
+        assert!(tokio::time::timeout(short, pool.acquire()).await.is_ok());
+        // The end of the batch: the connection is healthy, so it goes back
+        // and is not closed.
+        let pid = async |c: &mut PgConnection| {
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid() + 0")
+                .fetch_one(c)
+                .await
+        };
+        let mine = ctx.call(pid).await.unwrap();
+        drop(ctx);
+        let mut next = tokio::time::timeout(short, pool.acquire())
+            .await
+            .expect("the batch's connection")
+            .unwrap();
+        assert_eq!(pid(&mut next).await.unwrap(), mine);
+    }
+
+    /// A call refused because its context had ended is ctx.Err() as it is,
+    /// also when the batch still holds the last call's connection: nothing
+    /// was in flight, so there is no "timeout: ", and the connection is
+    /// kept whole.
+    #[tokio::test]
+    async fn a_refused_call_is_not_one_in_flight() {
+        let Some(pool) = test_pool(1).await else {
+            return;
+        };
+        let mut never = Cancel::never();
+        let mut ctx = CallCtx::new(&pool, &mut never, Duration::from_secs(5));
+        let pid = async |c: &mut PgConnection| {
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid() + 0")
+                .fetch_one(c)
+                .await
+        };
+        let mine = ctx.call(pid).await.unwrap();
+        ctx.deadline = tokio::time::Instant::now();
+        assert_eq!(ctx.call(pid).await, Err(EXPIRED.to_string()));
+        ctx.deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(ctx.call(pid).await, Ok(mine));
+        // One that is in flight has the prefix.
+        ctx.deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let cut = ctx
+            .call(async |c| sqlx::query("SELECT pg_sleep(20)").execute(c).await)
+            .await;
+        assert_eq!(cut.err(), Some(format!("timeout: {EXPIRED}")));
     }
 
     /// A session that completed goes back to the pool untouched: the next

@@ -489,8 +489,10 @@ pub fn start(
                 _ = wake.notified() => { poll.cur = poll.base; }
             }
             // workCtx: the worker's context with a 15 s deadline.
-            let mut ctx = CallCtx::new(&pool, &mut cancel, Duration::from_secs(15));
-            let outcome = process_next_batch(&mut ctx).await;
+            let outcome = {
+                let mut ctx = CallCtx::new(&pool, &mut cancel, Duration::from_secs(15));
+                process_next_batch(&mut ctx).await
+            };
             let worked = match outcome {
                 Ok(worked) => worked,
                 Err(e) => {
