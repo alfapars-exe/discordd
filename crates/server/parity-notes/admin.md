@@ -55,10 +55,10 @@ Branch `server/p2-admin`. The code is in `src/admin/`.
 - **Go's slog sink.** Ported later (`logging.md`): warn and error records are copied into `app_logs` as in Go. The scripts of this note still compare only the client rows, and `tables()` leaves `app_logs` out.
 - **Metadata trim ties.** When two metadata values have the same longest length, Go drops one at random (map order). Rust drops the first by key order.
 - **Caches.** Rust has Go's 30 s user cache and 5 s permission cache now, with the same invalidation on ban, unban, set-admin and hard delete (`perf.md`). A flag set directly in SQL takes up to 30 s to apply on both servers.
-- **Voice state in the admin lists.** Go raises `last_activity` to "now" in ListUsers and ListServers for users and servers that are in a voice call (`livekit_admin_service.go`). Rust has voice state now (`voice.md`), but the two lists in `admin/users.rs` do not read it: they return the stored value.
-- **Ban side effects.**
-  - The voice disconnect is done: `hub::publish::disconnect_user` also disconnects the user's voice session, as Go pairs `voiceKit.DisconnectUser` with `hub.DisconnectUser` (`voice.md`).
-  - The ban notice e-mail is not sent. Go sends it when a reason is given, the user has an address and a sender is configured. `send_platform_ban` exists in `email/mod.rs`, but `admin/users.rs` does not call it.
+- **Voice state in the admin lists.** No longer a difference (`w8-admin.md`): `list_users` and `list_servers` in `admin/users.rs` raise `last_activity` to "now" for users and servers with a live voice session, as Go's ListUsers and ListServers do (`livekit_admin_service.go`).
+- **Ban side effects.** No longer a difference (`w8-admin.md`):
+  - The voice session is ended first and the handler waits for it, then the sockets close, in Go's order (`voiceKit.DisconnectUser`, then `hub.DisconnectUser`). A list read right after the answer no longer shows the banned user as active.
+  - The ban notice e-mail is sent when a reason is given, the user has an address and a sender is configured.
 
 ## Hub calls
 Done (`hub-rest.md`): `badge_assign` and `badge_unassign` go to every client, and a platform ban closes the banned user's sockets.
