@@ -742,7 +742,11 @@ impl Users {
                     .execute(&mut *db)
                     .await;
                     if let Err(e) = &created {
-                        errors.push(crate::logx::db_err_text(e));
+                        // notificationRepo.Create wraps its insert error.
+                        errors.push(format!(
+                            "failed to create notification: {}",
+                            crate::logx::db_err_text(e)
+                        ));
                     }
                     // The frame is the struct Create filled. Go never sets
                     // Actor on it, and a failed read-back only leaves

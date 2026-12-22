@@ -15,7 +15,6 @@
 
 use crate::gojson::{self, Value};
 use crate::goresp::json_string;
-use crate::hub::publish;
 use sqlx::{PgConnection, PgPool, Row};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -129,45 +128,40 @@ struct Counts {
     failed: u64,
 }
 
-/// Whether the actor is in the hub's visible-presence set
-/// (containsOnlineID(GetVisibleOnlineUserIDs(), actor)).
-fn visible(actor: &str) -> bool {
-    publish::visible_online_user_ids()
-        .iter()
-        .any(|u| u == actor)
-}
+/// The hub's visible-presence check (containsOnlineID(
+/// GetVisibleOnlineUserIDs(), actor)), given by the presence callbacks.
+pub type Visible = fn(&str) -> bool;
 
 /// notifyOnlineAfterPresence and logOnlineFriendFailure: one bounded run
 /// for a user whose visible presence was just committed and broadcast. A
 /// failure is logged once, with the run's counters.
-pub async fn notify_online_presence(pool: &PgPool, actor: &str) {
+pub async fn notify_online_presence(pool: &PgPool, actor: &str, visible: Visible) {
     let start = Instant::now();
     let mut counts = Counts::default();
     let mut stopped = STOPPED.subscribe();
+    // context.WithTimeout(n.lifecycle, 5*time.Second): every step of the run
+    // looks at this deadline itself, as Go's do at theirs.
+    let deadline = tokio::time::Instant::now() + NOTIFY_TIMEOUT;
     let outcome = if *stopped.borrow() {
-        Err(Failure::Canceled)
+        Err(None)
     } else {
         tokio::select! {
-            r = tokio::time::timeout(NOTIFY_TIMEOUT, notify_online(pool, actor, &mut counts)) => match r {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(text)) => Err(Failure::Internal(text)),
-                Err(_) => Err(Failure::Deadline),
-            },
-            _ = stopped.wait_for(|s| *s) => Err(Failure::Canceled),
+            r = notify_online(pool, actor, &mut counts, deadline, visible) => r.map_err(Some),
+            _ = stopped.wait_for(|s| *s) => Err(None),
         }
     };
-    let (level, kind, cause) = match outcome {
-        Ok(()) | Err(Failure::Canceled) => return,
-        Err(Failure::Deadline) => (
-            crate::admin::applog::Level::Warn,
-            "timeout",
-            "context deadline exceeded".to_string(),
-        ),
-        Err(Failure::Internal(text)) => (crate::admin::applog::Level::Error, "internal", text),
+    // Stop is context.Canceled, which is not logged.
+    let Err(Some(fail)) = outcome else {
+        return;
+    };
+    let (level, kind) = if fail.deadline {
+        (crate::admin::applog::Level::Warn, "timeout")
+    } else {
+        (crate::admin::applog::Level::Error, "internal")
     };
     let err = format!(
-        "online friend notifications failed (processed={} delivered={} skipped={} failed={}): {cause}",
-        counts.processed, counts.delivered, counts.skipped, counts.failed
+        "online friend notifications failed (processed={} delivered={} skipped={} failed={}): {}",
+        counts.processed, counts.delivered, counts.skipped, counts.failed, fail.text
     );
     crate::logx::Rec::new(level, "server", "online friend notification failed")
         .str("area", "presence")
@@ -183,11 +177,96 @@ pub async fn notify_online_presence(pool: &PgPool, actor: &str) {
         .log();
 }
 
-enum Failure {
-    Canceled,
-    Deadline,
-    Internal(String),
+/// A run's error: its text, and whether it wraps the run's
+/// context.DeadlineExceeded (errors.Is), which makes the record a warning
+/// of kind "timeout".
+#[derive(Debug, PartialEq, Eq)]
+struct Fail {
+    text: String,
+    deadline: bool,
 }
+
+impl From<String> for Fail {
+    fn from(text: String) -> Fail {
+        Fail {
+            text,
+            deadline: false,
+        }
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(text: &str) -> Fail {
+        Fail::from(text.to_string())
+    }
+}
+
+impl Fail {
+    /// fmt.Errorf("prefix: %w", err): the deadline still shows through.
+    fn wrap(self, prefix: &str) -> Fail {
+        Fail {
+            text: format!("{prefix}{}", self.text),
+            deadline: self.deadline,
+        }
+    }
+}
+
+/// context.DeadlineExceeded's text.
+const DEADLINE: &str = "context deadline exceeded";
+
+/// errors.Join(firstErr, ctx.Err()) when the run finds its deadline passed
+/// at a recipient: an earlier failure keeps its line.
+fn join_deadline(first: Option<Fail>) -> Fail {
+    Fail {
+        text: match first {
+            None => DEADLINE.to_string(),
+            Some(f) => format!("{}\n{DEADLINE}", f.text),
+        },
+        deadline: true,
+    }
+}
+
+/// How the run's context ends a database call. `waits` is a call that only
+/// waits for a pooled connection (database/sql answers ctx.Err() as it
+/// is); a statement cut while it runs is pgx's "timeout: …". One whose
+/// deadline had already passed never starts.
+async fn bounded<T>(
+    deadline: tokio::time::Instant,
+    waits: bool,
+    step: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, Fail> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(join_deadline(None));
+    }
+    match tokio::time::timeout_at(deadline, step).await {
+        Ok(r) => r.map_err(Fail::from),
+        Err(_) => Err(Fail {
+            text: if waits {
+                DEADLINE.to_string()
+            } else {
+                format!("timeout: {DEADLINE}")
+            },
+            deadline: true,
+        }),
+    }
+}
+
+/// database/sql's connection for one call, waited for under the run's
+/// deadline.
+async fn pooled(
+    pool: &PgPool,
+    deadline: tokio::time::Instant,
+) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, Fail> {
+    bounded(deadline, true, async {
+        pool.acquire()
+            .await
+            .map_err(|e| crate::logx::db_err_text(&e))
+    })
+    .await
+}
+
+/// The NULL that Go's prefs.Get cannot scan into its string field.
+const NULL_UPDATED_AT: &str = "sql: Scan error on column index 2, name \"updated_at\": converting NULL to string is unsupported";
 
 /// onlineFriendNotifier.ObserveOffline: a real offline transition ends the
 /// epoch, so the next visible connection notifies again.
@@ -204,26 +283,34 @@ pub async fn observe_offline(actor: &str) {
 }
 
 /// onlineFriendNotifier.NotifyOnline (the bulk-candidate path, which is the
-/// only one production wires). `Err` is the first failure's text; recipients
-/// after a failed one are still tried.
-async fn notify_online(pool: &PgPool, actor_id: &str, counts: &mut Counts) -> Result<(), String> {
+/// only one production wires). `Err` is the first failure; recipients after
+/// a failed one are still tried, until the deadline, which is looked at
+/// before each recipient and before each guarded write. Every query takes
+/// its own pooled connection, as database/sql gives Go one per call.
+async fn notify_online(
+    pool: &PgPool,
+    actor_id: &str,
+    counts: &mut Counts,
+    deadline: tokio::time::Instant,
+    visible: Visible,
+) -> Result<(), Fail> {
     if actor_id.is_empty() {
         return Err("online friend notifier: actor ID is required".into());
     }
     let db = |e: sqlx::Error| crate::logx::db_err_text(&e);
-    let mut conn = pool
-        .acquire()
+    let actor = {
+        let mut conn = pooled(pool, deadline).await.map_err(|f| {
+            f.wrap("online friend notifier: load actor: failed to get user by id: ")
+        })?;
+        bounded(deadline, false, async {
+            crate::auth::repo::user_by_id(&mut conn, actor_id)
+                .await
+                .map_err(db)
+        })
         .await
-        .map_err(|e| format!("online friend notifier: load actor: {}", db(e)))?;
-    let actor = crate::auth::repo::user_by_id(&mut conn, actor_id)
-        .await
-        .map_err(|e| {
-            format!(
-                "online friend notifier: load actor: failed to get user by id: {}",
-                db(e)
-            )
-        })?
-        .ok_or("online friend notifier: load actor: not found")?;
+        .map_err(|f| f.wrap("online friend notifier: load actor: failed to get user by id: "))?
+        .ok_or("online friend notifier: load actor: not found")?
+    };
     if actor.id != actor_id || actor.status == "offline" || !visible(actor_id) {
         return Ok(());
     }
@@ -235,24 +322,28 @@ async fn notify_online(pool: &PgPool, actor_id: &str, counts: &mut Counts) -> Re
     };
     let mut sent_to = held.epoch.sent_to.lock().await;
 
-    // prefs.Get: no row reads as '{}', and stored data passes the
-    // device-local filter (which refuses anything but an object).
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT data FROM user_preferences WHERE user_id = $1")
+    // prefs.Get: no row reads as '{}'; a NULL updated_at fails its scan;
+    // stored data passes the device-local filter (which refuses anything
+    // but an object).
+    let prefs_err = "online friend notifier: load actor preferences: read preferences: ";
+    let mut conn = pooled(pool, deadline)
+        .await
+        .map_err(|f| f.wrap(prefs_err))?;
+    let stored: Option<(String, Option<String>)> = bounded(deadline, false, async {
+        sqlx::query_as("SELECT data, updated_at::text FROM user_preferences WHERE user_id = $1")
             .bind(actor_id)
             .fetch_optional(&mut *conn)
             .await
-            .map_err(|e| {
-                format!(
-                    "online friend notifier: load actor preferences: read preferences: {}",
-                    db(e)
-                )
-            })?;
+            .map_err(db)
+    })
+    .await
+    .map_err(|f| f.wrap(prefs_err))?;
+    drop(conn);
     let actor_prefs = match stored {
         None => "{}".to_string(),
-        Some(raw) => crate::users::prefs::filter(raw.as_bytes()).ok_or(
-            "online friend notifier: load actor preferences: read preferences: invalid stored preferences",
-        )?,
+        Some((_, None)) => return Err(format!("{prefs_err}{NULL_UPDATED_AT}").into()),
+        Some((raw, Some(_))) => crate::users::prefs::filter(raw.as_bytes())
+            .ok_or_else(|| format!("{prefs_err}invalid stored preferences"))?,
     };
     let share = SHARES
         .decode(actor_prefs.as_bytes())
@@ -261,7 +352,19 @@ async fn notify_online(pool: &PgPool, actor_id: &str, counts: &mut Counts) -> Re
         return Ok(());
     }
 
-    let candidates = list_candidates(&mut conn, actor_id).await?;
+    let mut conn = pooled(pool, deadline)
+        .await
+        .map_err(|f| f.wrap("online friend candidates: "))?;
+    let candidates = bounded(deadline, false, list_candidates(&mut conn, actor_id))
+        .await
+        .map_err(|f| {
+            if f.deadline {
+                f.wrap("online friend candidates: ")
+            } else {
+                f
+            }
+        })?;
+    drop(conn);
     let actor_name = match actor.display_name.as_deref() {
         Some(d) if !d.is_empty() => d,
         _ => actor.username.as_str(),
@@ -272,8 +375,11 @@ async fn notify_online(pool: &PgPool, actor_id: &str, counts: &mut Counts) -> Re
         json_string(&format!("{actor_name} is now online."))
     );
 
-    let mut first_err: Option<String> = None;
+    let mut first_err: Option<Fail> = None;
     for candidate in candidates {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(join_deadline(first_err));
+        }
         counts.processed += 1;
         let recipient = candidate.user_id.as_str();
         if recipient.is_empty() || recipient == actor_id || sent_to.contains(recipient) {
@@ -287,9 +393,9 @@ async fn notify_online(pool: &PgPool, actor_id: &str, counts: &mut Counts) -> Re
             Ok(enabled) => enabled,
             Err(e) => {
                 counts.failed += 1;
-                first_err.get_or_insert(format!(
-                    "online friend notifier: recipient preferences: {e}"
-                ));
+                first_err.get_or_insert(
+                    format!("online friend notifier: recipient preferences: {e}").into(),
+                );
                 continue;
             }
         };
@@ -305,11 +411,14 @@ async fn notify_online(pool: &PgPool, actor_id: &str, counts: &mut Counts) -> Re
         if !visible(actor_id) {
             return first_err.map_or(Ok(()), Err);
         }
-        match create_if_eligible(&mut conn, actor_id, recipient, &payload).await {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(join_deadline(first_err));
+        }
+        match create_if_eligible(pool, actor_id, recipient, &payload, deadline).await {
             Err(e) => {
                 counts.failed += 1;
-                first_err.get_or_insert(format!(
-                    "online friend notifier: create notification: create guarded online friend notification: {e}"
+                first_err.get_or_insert(e.wrap(
+                    "online friend notifier: create notification: create guarded online friend notification: ",
                 ));
             }
             // The transaction saw a stale candidate: nothing is broadcast
@@ -368,32 +477,46 @@ async fn list_candidates(conn: &mut PgConnection, actor: &str) -> Result<Vec<Can
 /// one transaction, under NOWAIT locks, so a stale candidate cannot notify
 /// after an unfriend, block or preference change has committed. `Ok(None)`
 /// is an ineligible pair; `Ok(Some)` is the committed notification as the
-/// frame carries it.
+/// frame carries it. The transaction has a pooled connection of its own
+/// (database.WithTx on the raw *sql.DB), under the run's deadline.
 async fn create_if_eligible(
-    conn: &mut PgConnection,
+    pool: &PgPool,
     actor: &str,
     recipient: &str,
     payload: &str,
-) -> Result<Option<String>, String> {
+    deadline: tokio::time::Instant,
+) -> Result<Option<String>, Fail> {
     use sqlx::Connection;
     let db = |e: sqlx::Error| crate::logx::db_err_text(&e);
     let id = crate::auth::repo::random_hex(8);
-    let mut tx = conn
-        .begin()
+    let begin = "failed to begin transaction: ";
+    let mut conn = pooled(pool, deadline).await.map_err(|f| f.wrap(begin))?;
+    let mut tx = bounded(deadline, false, async { conn.begin().await.map_err(db) })
         .await
-        .map_err(|e| format!("failed to begin transaction: {}", db(e)))?;
-    match guarded_insert(&mut tx, &id, actor, recipient, payload).await {
+        .map_err(|f| f.wrap(begin))?;
+    match bounded(
+        deadline,
+        false,
+        guarded_insert(&mut tx, &id, actor, recipient, payload),
+    )
+    .await
+    {
+        // A statement the deadline cut: database/sql has rolled the
+        // transaction back for the cancelled context, and WithTx drops the
+        // rollback's ErrTxDone. The connection goes back with its
+        // transaction dropped.
+        Err(e) if e.deadline => Err(e),
         Err(e) => {
             // database.WithTx: the rollback's own failure is appended.
             match tx.rollback().await {
                 Ok(()) => Err(e),
-                Err(rb) => Err(format!("{e} (rollback also failed: {})", db(rb))),
+                Err(rb) => Err(format!("{} (rollback also failed: {})", e.text, db(rb)).into()),
             }
         }
         Ok(created) => {
-            tx.commit()
+            bounded(deadline, false, async { tx.commit().await.map_err(db) })
                 .await
-                .map_err(|e| format!("failed to commit transaction: {}", db(e)))?;
+                .map_err(|f| f.wrap("failed to commit transaction: "))?;
             Ok(created.map(|created_at| {
                 super::push::Built {
                     id: &id,
@@ -526,9 +649,307 @@ fn kind(v: &Value) -> &'static str {
     }
 }
 
-/// encoding/json's text for a document that does not parse. Go names the
-/// offending byte; this port does not track it.
+/// What is left if the document passed Go's syntax check and still does
+/// not parse here: not expected to happen.
 const SYNTAX: &str = "invalid character in preferences JSON";
+
+/// json.Unmarshal's syntax check, as Go 1.27.5 runs it (encoding/json on
+/// json/v2 with the v1 options: the whole value is checked before it is
+/// decoded): the first syntax error of `data` in v1's words, None for a
+/// valid document. Bytes that are not UTF-8 pass inside strings, as v1's
+/// AllowInvalidUTF8 lets them; containers nest at most 10000 deep.
+fn unmarshal_syntax(data: &[u8]) -> Option<String> {
+    let b = data;
+    let ws = |mut i: usize| {
+        while matches!(b.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            i += 1;
+        }
+        i
+    };
+    let mut stack: Vec<bool> = Vec::new(); // true: an object
+    let mut i = ws(0);
+    let Some(&first) = b.get(i) else {
+        return Some(SHORT.into());
+    };
+    if first == b',' || first == b':' {
+        return Some(bad_char(b, i, "looking for beginning of value"));
+    }
+    // A value starts at i, which is not past the end.
+    'value: loop {
+        let Some(&c) = b.get(i) else {
+            return Some(SHORT.into());
+        };
+        match c {
+            b'n' | b't' | b'f' => {
+                let word: &str = match c {
+                    b'n' => "null",
+                    b't' => "true",
+                    _ => "false",
+                };
+                for (k, want) in word.bytes().enumerate() {
+                    match b.get(i + k) {
+                        None => return Some(SHORT.into()),
+                        Some(&got) if got != want => {
+                            let wher = format!("in literal {word} (expecting '{}')", want as char);
+                            return Some(bad_char(b, i + k, &wher));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                i += word.len();
+            }
+            b'"' => match scan_string(b, i) {
+                Ok(end) => i = end,
+                Err(e) => return Some(e),
+            },
+            b'-' | b'0'..=b'9' => match scan_number(b, i) {
+                Ok(end) => i = end,
+                Err(e) => return Some(e),
+            },
+            b'{' | b'[' => {
+                // consumeObject / consumeArray at depth maxNestingDepth+1.
+                if stack.len() >= MAX_DEPTH {
+                    return Some("exceeded max depth".into());
+                }
+                let object = c == b'{';
+                stack.push(object);
+                i = ws(i + 1);
+                match b.get(i) {
+                    None => return Some(SHORT.into()),
+                    Some(b'}') if object => {
+                        stack.pop();
+                        i += 1;
+                    }
+                    Some(b']') if !object => {
+                        stack.pop();
+                        i += 1;
+                    }
+                    Some(_) if object => match scan_member_name(b, i, ws) {
+                        Ok(next) => {
+                            i = next;
+                            continue 'value;
+                        }
+                        Err(e) => return Some(e),
+                    },
+                    Some(_) => continue 'value,
+                }
+            }
+            _ => return Some(bad_char(b, i, "looking for beginning of value")),
+        }
+        // After a value: close what ends here, or go on to the next value.
+        loop {
+            i = ws(i);
+            let Some(&object) = stack.last() else {
+                return (i < b.len()).then(|| bad_char(b, i, "after top-level value"));
+            };
+            let Some(&c) = b.get(i) else {
+                return Some(SHORT.into());
+            };
+            match (object, c) {
+                (_, b',') => {
+                    i = ws(i + 1);
+                    if object {
+                        match scan_member_name(b, i, ws) {
+                            Ok(next) => i = next,
+                            Err(e) => return Some(e),
+                        }
+                    }
+                    continue 'value;
+                }
+                (true, b'}') | (false, b']') => {
+                    stack.pop();
+                    i += 1;
+                }
+                (true, _) => return Some(bad_char(b, i, "after object key:value pair")),
+                (false, _) => return Some(bad_char(b, i, "after array element")),
+            }
+        }
+    }
+}
+
+/// maxNestingDepth.
+const MAX_DEPTH: usize = 10_000;
+/// io.ErrUnexpectedEOF as Unmarshal words it.
+const SHORT: &str = "unexpected end of JSON input";
+
+/// A member name, the colon and the white space before its value; returns
+/// where the value starts.
+fn scan_member_name(b: &[u8], i: usize, ws: impl Fn(usize) -> usize) -> Result<usize, String> {
+    let i = ws(i);
+    match b.get(i) {
+        None => return Err(SHORT.into()),
+        Some(b'"') => {}
+        Some(_) => return Err(bad_char(b, i, "looking for beginning of object key string")),
+    }
+    let i = ws(scan_string(b, i)?);
+    match b.get(i) {
+        None => Err(SHORT.into()),
+        Some(b':') => Ok(ws(i + 1)),
+        Some(_) => Err(bad_char(b, i, "after object key")),
+    }
+}
+
+/// jsonwire.ConsumeNumber from `i`; returns the end.
+fn scan_number(b: &[u8], mut i: usize) -> Result<usize, String> {
+    let digits = |i: usize| -> Result<usize, String> {
+        match b.get(i) {
+            None => Err(SHORT.into()),
+            Some(c) if !c.is_ascii_digit() => Err(bad_char(b, i, "in numeric literal")),
+            Some(_) => {
+                let mut j = i;
+                while b.get(j).is_some_and(u8::is_ascii_digit) {
+                    j += 1;
+                }
+                Ok(j)
+            }
+        }
+    };
+    if b[i] == b'-' {
+        i += 1;
+    }
+    i = if b.get(i) == Some(&b'0') {
+        i + 1
+    } else {
+        digits(i)?
+    };
+    if b.get(i) == Some(&b'.') {
+        i = digits(i + 1)?;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        i = digits(i)?;
+    }
+    Ok(i)
+}
+
+/// jsonwire.ConsumeString from the opening quote at `i`, without UTF-8
+/// validation; returns the end past the closing quote.
+fn scan_string(b: &[u8], i: usize) -> Result<usize, String> {
+    let mut n = i + 1;
+    loop {
+        let Some(&c) = b.get(n) else {
+            return Err(SHORT.into());
+        };
+        match c {
+            b'"' => return Ok(n + 1),
+            b'\\' => {
+                let Some(&e) = b.get(n + 1) else {
+                    return Err(SHORT.into());
+                };
+                match e {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => n += 2,
+                    b'u' => {
+                        let rest = &b[n..];
+                        if rest.len() < 6 {
+                            // hasEscapedUTF16Prefix: more input could
+                            // complete it.
+                            if rest[2..].iter().all(u8::is_ascii_hexdigit) {
+                                return Err(SHORT.into());
+                            }
+                            return Err(bad_escape(rest));
+                        }
+                        if !rest[2..6].iter().all(u8::is_ascii_hexdigit) {
+                            return Err(bad_escape(&rest[..6]));
+                        }
+                        n += 6;
+                    }
+                    _ => return Err(bad_escape(&b[n..n + 2])),
+                }
+            }
+            c if c < 0x20 => return Err(bad_char(b, n, "in string")),
+            c if c < 0x80 => n += 1,
+            _ => match rune_len(&b[n..]) {
+                // A rune the end of the input cut is waited for.
+                0 if !full_rune(&b[n..]) => return Err(SHORT.into()),
+                0 => n += 1,
+                len => n += len,
+            },
+        }
+    }
+}
+
+/// The length of the valid UTF-8 sequence `b` starts with, 0 for none.
+fn rune_len(b: &[u8]) -> usize {
+    (1..=4.min(b.len()))
+        .find(|&n| std::str::from_utf8(&b[..n]).is_ok())
+        .unwrap_or(0)
+}
+
+/// utf8.FullRune: false only when `b` starts a sequence more bytes could
+/// complete.
+fn full_rune(b: &[u8]) -> bool {
+    match std::str::from_utf8(&b[..4.min(b.len())]) {
+        Ok(_) => true,
+        Err(e) => e.valid_up_to() > 0 || e.error_len().is_some(),
+    }
+}
+
+/// strconv's escape of one character inside the quote `q`.
+fn quoted_in(c: char, q: char) -> String {
+    if c == '"' || c == '\'' {
+        return if c == q {
+            format!("\\{c}")
+        } else {
+            c.to_string()
+        };
+    }
+    let whole = crate::social::go_quote(c.encode_utf8(&mut [0; 4]));
+    whole[1..whole.len() - 1].to_string()
+}
+
+/// "invalid character X where", X being jsonwire.QuoteRune of the rune at
+/// `at`.
+fn bad_char(b: &[u8], at: usize, wher: &str) -> String {
+    let rest = &b[at..];
+    let quoted = match rune_len(rest) {
+        0 => format!("'\\x{:x}'", rest[0]),
+        n => {
+            let c = std::str::from_utf8(&rest[..n])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .unwrap_or('\u{fffd}');
+            format!("'{}'", quoted_in(c, '\''))
+        }
+    };
+    format!("invalid character {quoted} {wher}")
+}
+
+/// jsonwire's "invalid escape sequence" for the bytes `what`: back quotes,
+/// or strconv.Quote when one of them is a back quote, U+FFFD, white space,
+/// not printable or not UTF-8.
+fn bad_escape(what: &[u8]) -> String {
+    let mut plain = String::new();
+    let mut escaped = String::from("\"");
+    let mut need = false;
+    let mut i = 0;
+    while i < what.len() {
+        match rune_len(&what[i..]) {
+            0 => {
+                need = true;
+                escaped.push_str(&format!("\\x{:02x}", what[i]));
+                i += 1;
+            }
+            n => {
+                let c = std::str::from_utf8(&what[i..i + n])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('\u{fffd}');
+                let q = quoted_in(c, '"');
+                let unprintable = q != c.to_string() && c != '\\' && c != '"';
+                need |= c == '`' || c == '\u{fffd}' || c.is_whitespace() || unprintable;
+                plain.push(c);
+                escaped.push_str(&q);
+                i += n;
+            }
+        }
+    }
+    escaped.push('"');
+    let what = if need { escaped } else { format!("`{plain}`") };
+    format!("invalid escape sequence {what} in string")
+}
 
 /// One boolean preference, `data[section][name]`, and the Go names of the
 /// anonymous struct fields the notifier decodes it into.
@@ -585,6 +1006,9 @@ impl Flag {
     /// another type is the error (the decode still finishes, as
     /// encoding/json's does).
     fn decode(&self, data: &[u8]) -> Result<Option<bool>, String> {
+        if let Some(e) = unmarshal_syntax(data) {
+            return Err(e);
+        }
         let doc = gojson::parse_document(data).ok_or(SYNTAX)?;
         let members = match doc {
             Value::Null => return Ok(None),
@@ -659,6 +1083,9 @@ impl Flag {
                 kind(v)
             )
         };
+        if let Some(e) = unmarshal_syntax(raw.as_bytes()) {
+            return Err(e);
+        }
         let root = match gojson::parse_document(raw.as_bytes()).ok_or(SYNTAX)? {
             Value::Null => return Err("preferences are not an object".into()),
             Value::Object(members) => members,
@@ -744,6 +1171,108 @@ mod tests {
             Err(r#"json: cannot unmarshal array into Go value of type struct { Notifications struct { OnlineFriendNotifications *bool "json:\"onlineFriendNotifications\"" } "json:\"notifications\"" }"#.into())
         );
         assert!(f("{").is_err());
+    }
+
+    /// The run's deadline as Go's context reports it: a call that would
+    /// start after it never runs, a pool wait it ends is ctx.Err(), a
+    /// statement it cuts is pgx's "timeout: …", and a recipient loop that
+    /// meets it keeps its earlier failure on the line above.
+    #[tokio::test]
+    async fn the_deadline_reads_like_gos_context() {
+        let now = tokio::time::Instant::now();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let passed = bounded(now, false, async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<(), String>(())
+        })
+        .await;
+        assert_eq!(
+            passed,
+            Err(Fail {
+                text: "context deadline exceeded".into(),
+                deadline: true
+            })
+        );
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        let slow = || async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<(), String>(())
+        };
+        let soon = || tokio::time::Instant::now() + Duration::from_millis(50);
+        let started = Instant::now();
+        assert_eq!(
+            bounded(soon(), false, slow()).await,
+            Err(Fail {
+                text: "timeout: context deadline exceeded".into(),
+                deadline: true
+            })
+        );
+        assert_eq!(
+            bounded(soon(), true, slow()).await,
+            Err(Fail {
+                text: "context deadline exceeded".into(),
+                deadline: true
+            })
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            bounded(soon(), false, async { Err::<(), _>("boom".to_string()) }).await,
+            Err(Fail::from("boom"))
+        );
+        assert_eq!(
+            join_deadline(Some(Fail::from(
+                "online friend notifier: recipient preferences: x"
+            ))),
+            Fail {
+                text: "online friend notifier: recipient preferences: x\ncontext deadline exceeded"
+                    .into(),
+                deadline: true
+            }
+        );
+        assert_eq!(
+            Fail {
+                text: "timeout: context deadline exceeded".into(),
+                deadline: true
+            }
+            .wrap("failed to begin transaction: "),
+            Fail {
+                text: "failed to begin transaction: timeout: context deadline exceeded".into(),
+                deadline: true
+            }
+        );
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// tools/unmarshal-syntax-vectors.go: json.Unmarshal's own texts for
+    /// hand-picked and generated documents.
+    #[test]
+    fn syntax_errors_read_like_go_unmarshal() {
+        let vectors = include_str!("../../tests/unmarshal_syntax_go_vectors.txt");
+        let mut seen = 0;
+        for line in vectors.lines() {
+            let (doc, want) = line.split_once('\t').expect("tab");
+            let doc = unhex(doc);
+            let want = String::from_utf8(unhex(want)).expect("utf8");
+            let got = unmarshal_syntax(&doc).unwrap_or_default();
+            assert_eq!(got, want, "document {:?}", String::from_utf8_lossy(&doc));
+            seen += 1;
+        }
+        assert!(seen > 6000);
+        // Both readers report it before anything else.
+        assert_eq!(
+            WANTS.decode(b"{\"notifications\":7"),
+            Err("unexpected end of JSON input".into())
+        );
+        assert_eq!(
+            SHARES.stored(Some("{\"privacy\":x}"), true),
+            Err("invalid character 'x' looking for beginning of value".into())
+        );
     }
 
     #[test]

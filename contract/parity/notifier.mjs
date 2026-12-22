@@ -10,7 +10,11 @@
 //    epoch rule (a refused or failed recipient is tried again, a recipient
 //    who had opted out is not), a recipient who is offline, the row, the
 //    frame, the unread counts, the inbox list, and the app_logs record of
-//    a failed run (bad recipient preferences; a lock that cannot be taken).
+//    a failed run (bad recipient preferences; a lock that cannot be taken,
+//    checked to be held while the run goes; a NULL updated_at on the
+//    actor's preferences row; a run whose 5 s run out while its insert
+//    waits on a lock, so one recipient fails with the statement's text and
+//    the next finds the deadline passed).
 // 2. Each notification_create frame as sent, with nothing hidden but ids
 //    and the digits of times: a time keeps its layout ("T" or a space, the
 //    zone as written) and its precision (none, up to microseconds, finer).
@@ -19,6 +23,9 @@
 // 3. Group notifications go out before the delivery transaction commits: a
 //    commit that fails (a deferred trigger refuses it) still delivers the
 //    frames, and the failure is logged.
+// 4. An inbox insert the database refuses, for friend_request and
+//    profile_update: the logged error carries notificationRepo.Create's
+//    "failed to create notification: " prefix.
 // Usage: node contract/parity/notifier.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { spawn } from "node:child_process";
@@ -46,7 +53,7 @@ const J = (method, path, body, u) => call(method, path, body === undefined ? und
 const ws = wsClients(h, port);
 const out = {};
 try {
-  const names = ["alice", "bob", "carol", "dave", "erin", "frank", "hank"];
+  const names = ["alice", "bob", "carol", "dave", "erin", "frank", "hank", "ivan", "judy", "kim"];
   await h.register(names);
   const id = (u) => users[u].id;
   const nameOf = (uid) => names.find((u) => users[u].id === uid) ?? uid;
@@ -62,6 +69,11 @@ try {
   prefs("dave", ON); prefs("erin", ON); prefs("hank", ON);
   prefs("frank", `{"notifications":{"onlineFriendNotifications":"yes"}}`);
   q(`UPDATE users SET is_platform_banned=1 WHERE id='${id("erin")}'`);
+  // ivan's two friends, both opted in: whichever comes first, the run
+  // reads the same.
+  friend("ivan", "judy"); friend("kim", "ivan");
+  const BOTH = `{"notifications":{"onlineFriendNotifications":true,"profileUpdateNotifications":true}}`;
+  prefs("judy", BOTH); prefs("kim", BOTH);
 
   // ---- observation
   const listeners = {};
@@ -209,14 +221,58 @@ try {
   const holder = spawn("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-c",
     "BEGIN; LOCK TABLE friendships IN ROW EXCLUSIVE MODE; SELECT pg_sleep(4); COMMIT;"], { stdio: "ignore" });
   const released = new Promise((r) => holder.on("exit", r));
-  for (let i = 0; i < 40 && q(`SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='friendships' AND l.mode='RowExclusiveLock'`) === "0"; i++) await sleep(50);
+  const held = (table, mode) => q(`SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='${table}' AND l.mode='${mode}' AND l.granted`) !== "0";
+  const waitHeld = async (table, mode) => {
+    for (let i = 0; i < 100; i++) {
+      if (held(table, mode)) return true;
+      await sleep(50);
+    }
+    throw new Error(`the ${mode} on ${table} was never taken`);
+  };
+  n.lockSeen = await waitHeld("friendships", "RowExclusiveLock");
   say(a1, "offline");
   await sleep(500);
   say(a1, "online");
   n.lockHeld = await look(1500);
-  await released;
+  // Still held after the run: the failure above is the lock's.
+  n.lockStillHeldAfterRun = held("friendships", "RowExclusiveLock");
+  if (!n.lockStillHeldAfterRun) throw new Error("the friendships lock ended before the run was seen");
+  const code = await released;
+  if (code !== 0) throw new Error(`the friendships lock holder exited ${code}`);
   say(a1, "idle");
   n.lockReleased = await look();
+
+  // ivan: a first connection tells judy and kim.
+  const iv = await ws.open("ivan");
+  n.ivanFirst = await look();
+  // A NULL updated_at on the actor's own preferences row: prefs.Get cannot
+  // scan it, so the run fails before anyone is tried.
+  prefs("ivan", "{}");
+  q(`UPDATE user_preferences SET updated_at=NULL WHERE user_id='${id("ivan")}'`);
+  say(iv, "offline");
+  await sleep(600);
+  say(iv, "online");
+  n.actorNullUpdatedAt = await look();
+  q(`UPDATE user_preferences SET updated_at=${T} WHERE user_id='${id("ivan")}'`);
+  // The run's 5 s run out while its insert waits behind a lock on the
+  // inbox table: the recipient tried counts as failed with the statement's
+  // text, and the next one meets the passed deadline, which is joined
+  // under it.
+  const holder2 = spawn("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-c",
+    "BEGIN; LOCK TABLE notifications IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(8); COMMIT;"], { stdio: "ignore" });
+  const released2 = new Promise((r) => holder2.on("exit", r));
+  n.deadlineLockSeen = await waitHeld("notifications", "AccessExclusiveLock");
+  say(iv, "offline");
+  await sleep(600);
+  say(iv, "online");
+  await sleep(6000);
+  n.deadlineLockHeldPastRun = held("notifications", "AccessExclusiveLock");
+  if (!n.deadlineLockHeldPastRun) throw new Error("the notifications lock ended before the run's deadline");
+  const code2 = await released2;
+  if (code2 !== 0) throw new Error(`the notifications lock holder exited ${code2}`);
+  n.deadline = await look();
+  iv.end();
+  await sleep(300);
 
   // The counts and the list after all of it, and the acknowledgement.
   n.finalInbox = await inbox("bob");
@@ -280,6 +336,22 @@ try {
   c.seenAfter = await look();
   await sleep(1500);
   c.logs = logs().filter((r) => r.message.startsWith("committed group inbox"));
+
+  // ---- 4. an inbox insert the database refuses
+  const r4 = (out.refusedInsert = {});
+  q(`CREATE FUNCTION parity_refuse_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN RAISE EXCEPTION 'parity: insert refused'; END $$;
+     CREATE TRIGGER parity_refuse_insert BEFORE INSERT ON notifications FOR EACH ROW
+       WHEN (NEW.kind = 'friend_request' OR NEW.payload::text LIKE '%profile_update%') EXECUTE FUNCTION parity_refuse_insert();`);
+  r4.request = sum(await J("POST", "/api/friends/requests", { username: "carol" }, "judy"));
+  r4.rename = sum(await J("PATCH", "/api/users/me/profile", { display_name: "Ivan" }, "ivan"));
+  r4.seen = await look();
+  q(`DROP TRIGGER parity_refuse_insert ON notifications; DROP FUNCTION parity_refuse_insert();`);
+  await sleep(1500);
+  r4.logs = JSON.parse(times(anon(ids(q(`SELECT coalesce(json_agg(t ORDER BY t.message, t.metadata), '[]') FROM (
+    SELECT level, category, user_id, message, metadata, event_code, component, error_kind FROM app_logs
+    WHERE created_at > '${since}'::timestamptz AND message IN ('failed to write friend_request notification', 'failed to notify profile update')) t`) || "[]"))));
+  if (r4.logs.length < 2) throw new Error("the refused inserts were not logged");
 
   // runtime_telemetry belongs to the runtime stats logger.
   out.tables = h.tables().replace(/runtime_telemetry=\d+,/, "");

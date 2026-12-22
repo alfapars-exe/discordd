@@ -54,8 +54,18 @@ Who is told (`notify_online`, `list_candidates`, `guarded_insert`):
   function (a stored `null` flag is "off" there though the first read takes
   it as unset), then the insert and `SELECT CAST(created_at AS TEXT)`. A
   refusal writes nothing and sends nothing.
-- A run is bounded to 5 seconds and is cut off by `online_friends::stop()`,
-  which `main.rs` calls when shutdown begins (Go's `Stop`, `main.go:484`).
+- A run has 5 seconds and is cut off by `online_friends::stop()`, which
+  `main.rs` calls when shutdown begins (Go's `Stop`, `main.go:484`). Since
+  `server/w12-misc` the deadline is accounted for as Go's context does it
+  (see "Follow-ups" below), not by dropping the run.
+- Every statement takes its own pooled connection, as `database/sql` gives
+  Go one per call: the actor, the actor's preferences, the candidates, and
+  one per guarded write. A connection that breaks fails only its own step.
+- Visibility is the hub's client map and invisible set looked up for the one
+  user (`hub/presence.rs` `visibly_online`, passed to the notifier), the set
+  `GetVisibleOnlineUserIDs` lists, without copying and sorting every online
+  user for each recipient. Like Go's list, and unlike `IsVisibleOnline`, it
+  does not look at the hub's shutting-down flag.
 
 What is written and sent, and nothing else (no e-mail, no counter push):
 
@@ -129,6 +139,49 @@ The error this function returns is only logged, so it now carries the
 driver's text (`ERROR: … (SQLSTATE …)`) as Go's does, also for the lock
 statement.
 
+## Follow-ups (`server/w12-misc`)
+
+From the review of this wave (`review-notifier.json`), all matched to Go:
+
+- **NULL `updated_at` on the actor's preferences row.** Go's `prefs.Get`
+  scans `updated_at` into a string (`repository/sqlite_preferences.go:27-33`)
+  and fails; Rust now reads the column too and fails the run with Go's text:
+  `online friend notifier: load actor preferences: read preferences: sql:
+  Scan error on column index 2, name "updated_at": converting NULL to string
+  is unsupported` (error, internal).
+- **The deadline.** `NOTIFY_TIMEOUT` is a deadline every step looks at
+  (`bounded`): a step that would start after it never runs and fails with
+  `context deadline exceeded` (database/sql checks the context first); a
+  wait for a pooled connection that it ends is the same text; a statement
+  it cuts in flight is pgx's `timeout: context deadline exceeded`. Each
+  keeps its step's prefix and still counts as the deadline (`errors.Is`), so
+  the record is a warning of kind `timeout`. The loop looks at the deadline
+  before each recipient and before each guarded write
+  (`online_friend_notifier.go:196-198, 276-278`) and then returns
+  `errors.Join(firstErr, ctx.Err())`: an earlier failure keeps its line
+  above `context deadline exceeded`. The counters stop where Go's do.
+- **Pool texts.** A failed wait for the actor's connection reads
+  `online friend notifier: load actor: failed to get user by id: …`
+  (`sqlite_user_lookup.go:40`), for the preferences `… load actor
+  preferences: read preferences: …`, for the candidates `online friend
+  candidates: …`, for a guarded write `… failed to begin transaction: …`.
+- **Invalid JSON in stored preferences** now gets `json.Unmarshal`'s own
+  text (`unmarshal_syntax`): Go 1.27.5's encoding/json runs on json/v2 with
+  the v1 options, which checks the whole value before decoding and words
+  the error as v1 did (`invalid character 'x' looking for beginning of
+  value`, `unexpected end of JSON input`, `invalid escape sequence `\x` in
+  string`, `exceeded max depth`, …). Checked against 6,131 documents Go
+  answered (`tools/unmarshal-syntax-vectors.go`,
+  `tests/unmarshal_syntax_go_vectors.txt`: hand-picked cases, random token
+  strings and mutations of valid documents).
+- **`failed to create notification: `.** Go's `notificationRepo.Create`
+  wraps its insert error (`sqlite_notification.go:41`); the friend request
+  record (`social/mod.rs`) and the profile update record (`users/profile.rs`,
+  one line per refused recipient) now carry the prefix.
+- **Stream start read-back.** A failed statement in `deliver_tx` is worded
+  by `db_err_text` (`sql: no rows in result set`), not sqlx's text
+  (`voice/stream.rs`).
+
 ## How it was verified
 
 `contract/parity/notifier.mjs` (new), Go on 9940 and Rust on 9941:
@@ -147,7 +200,17 @@ identical. It covers:
   the epoch (not told), a recipient with no socket (row only), a held
   `friendships` lock (every write fails with 55P03, nobody is remembered,
   the same epoch delivers after the lock is released), the inbox list and
-  unread counts, read-all, and the two `app_logs` records.
+  unread counts, read-all, and the two `app_logs` records. Since w12 the
+  lock scenario checks the lock was granted before the run and still held
+  after it (the script throws otherwise), and three more cases run on a
+  fourth user with two opted-in friends: a NULL `updated_at` on his
+  preferences row, a run whose insert waits behind an `ACCESS EXCLUSIVE`
+  lock on `notifications` for 8 s (one recipient fails with `timeout:
+  context deadline exceeded`, the next meets the deadline, joined under it,
+  warn/timeout, processed=1 failed=1), and an inbox insert a trigger
+  refuses for a friend request and a profile update (the two records carry
+  `failed to create notification: `). Go on 9581 and Rust on 9581, one
+  after the other: identical.
 - Frames as sent, with only ids and the digits of times hidden (layout,
   zone and precision kept): friend online, profile update, friend request,
   channel reaction, group reaction, group message.
@@ -171,19 +234,15 @@ encoding/json's rules and error texts, the epoch gate, its TTL and cap,
 
 ## What still differs, and why
 
-- **Invalid JSON in stored preferences.** If a recipient's
-  `user_preferences.data` is not valid JSON, Go's log record names the
-  offending byte (`invalid character 'x' looking for …`); Rust's says
-  `invalid character in preferences JSON`. The counters, level and every
-  other field match. The API never stores such a value; only a row edited
-  by hand reaches this.
-- **A run that hits its 5 s bound.** Go's queries fail one by one with the
-  context's error, so the remaining candidates are counted as failed and
-  the cause carries the failing step's prefix. Rust drops the run at the
-  bound: the counters stop where they were and the cause is `context
-  deadline exceeded`. Level (`warn`), `error_kind=timeout` and the event
-  code match. Not reachable by a script without stalling the database for
-  five seconds.
+- **A statement the deadline cuts keeps running on the server.** pgx sends
+  PostgreSQL a cancel request when the context ends, so Go's blocked insert
+  stops at once and its transaction's `SHARE` locks go. sqlx has no cancel:
+  Rust reports the same text at the same moment, but the backend goes on
+  waiting until whatever blocks it lets go, and only then rolls back; until
+  then its locks on `account_lifecycle`, `friendships` and
+  `user_preferences` stay held. This was so before w12 as well (the run was
+  dropped at the bound). A fix needs a cancel request on a second
+  connection or a `statement_timeout` statement Go does not send.
 - **Shutdown.** Go cancels the notifier's context; Rust drops the run at
   its next await. Neither logs it, and a write in flight is rolled back in
   both.
@@ -206,7 +265,10 @@ encoding/json's rules and error texts, the epoch gate, its TTL and cap,
   (`notifications::online_friends::stop()` after the signal).
 - `crates/server/src/hub/presence.rs`: the three callbacks call the
   notifier (see the table above).
-- `crates/server/src/voice/stream.rs`: the last statement of `deliver_tx`.
+- `crates/server/src/voice/stream.rs`: the last statement of `deliver_tx`;
+  in w12 the text of a `deliver_tx` failure.
+- w12: `crates/server/src/social/mod.rs` and `crates/server/src/users/profile.rs`,
+  the `failed to create notification: ` prefix on a logged insert error.
 
 ## Lines that are now false
 

@@ -94,9 +94,15 @@ async fn user_statuses(pool: &PgPool, user: &str) -> Result<Option<String>, sqlx
         .map(|u| u.pref_status))
 }
 
-/// containsPresenceUser(hub.GetVisibleOnlineUserIDs(), user).
+/// containsPresenceUser(hub.GetVisibleOnlineUserIDs(), user): whether the
+/// user is a key of the client map and not invisible, the set that list is
+/// made of, looked up without copying and sorting every online user under
+/// the hub's lock. Unlike `publish::is_visible_online` (IsVisibleOnline),
+/// a hub that is shutting down still lists its users here, as Go's list
+/// does.
 fn visibly_online(user: &str) -> bool {
-    publish::visible_online_user_ids().iter().any(|u| u == user)
+    let st = super::lock();
+    st.clients.contains_key(user) && !st.invisible.contains(user)
 }
 
 /// userRepo.UpdateStatus: Ok(false) is pkg.ErrNotFound (no row changed).
@@ -196,7 +202,7 @@ pub(super) async fn first_connect(user: String, _status: String) {
         .await
         .unwrap_or(false);
     if announced && !was_reconnect && visibly_online(&user) {
-        online_friends::notify_online_presence(&pool, &user).await;
+        online_friends::notify_online_presence(&pool, &user, visibly_online).await;
     }
 }
 
@@ -301,7 +307,7 @@ pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
         if status == "offline" {
             online_friends::observe_offline(&user).await;
         } else if visibly_online(&user) {
-            online_friends::notify_online_presence(&pool, &user).await;
+            online_friends::notify_online_presence(&pool, &user, visibly_online).await;
         }
     }
 }
