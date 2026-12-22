@@ -60,6 +60,10 @@ impl Request {
     pub fn elapsed_ms(&self) -> u128 {
         self.started.elapsed().as_millis()
     }
+    /// time.Since(start) in RequestLogger.
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
     /// request.Pattern once the mux matched ("unmatched" otherwise).
     pub fn route(&self) -> &str {
         self.route.get().map(String::as_str).unwrap_or("unmatched")

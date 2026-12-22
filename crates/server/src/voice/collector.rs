@@ -1,16 +1,18 @@
 //! services/metrics_collector.go: every 5 minutes (and once at start) each
 //! LiveKit instance's /metrics is scraped into livekit_metrics_history,
 //! snapshots older than 30 days are purged, and a reachable instance marks
-//! /api/health's livekit_reachable. CPU and bandwidth come from counter
-//! deltas between two scrapes; the Hetzner source is not configured in the
-//! Rust server (HETZNER_API_TOKEN is not read).
+//! /api/health's livekit_reachable. CPU and bandwidth come from the Hetzner
+//! Cloud API when HETZNER_API_TOKEN is set and the instance names its
+//! Hetzner server (`ops::hetzner`), else from counter deltas between two
+//! scrapes. The two sources fail independently: a snapshot is "unavailable"
+//! only when both did.
 
 use crate::state::State;
 use crate::web::App;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
 const RETENTION_DAYS: i64 = 30;
@@ -41,30 +43,70 @@ fn log(level: &str, msg: &str) {
     eprintln!("{level} service.metrics {msg}");
 }
 
+/// The collector's state between collections: the last scrape of each
+/// instance and the vCPU count of each Hetzner server.
+#[derive(Default)]
+struct Memory {
+    prev: HashMap<String, Previous>,
+    vcpus: HashMap<i64, i64>,
+}
+
+/// The running collector.
+pub struct Collector {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Collector {
+    /// metricsCollector.Stop: cancels the collection in flight and waits
+    /// for the worker. Repeated calls are fine.
+    pub async fn stop(&self) {
+        self.stop.send_replace(true);
+        if let Some(task) = self.task.lock().await.take() {
+            let _ = task.await;
+        }
+    }
+}
+
 /// metricsCollector.Start: a first collection now, then every interval.
-pub fn start(app: Arc<App>) {
+pub fn start(app: Arc<App>) -> Collector {
     log(
         "INFO",
         &format!("starting interval=5m0s retention_days={RETENTION_DAYS}"),
     );
-    tokio::spawn(async move {
-        let mut prev: HashMap<String, Previous> = HashMap::new();
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut memory = Memory::default();
         let mut ticker = tokio::time::interval(INTERVAL);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = stopped.wait_for(|s| *s) => {
+                    log("INFO", "stopped");
+                    return;
+                }
+                _ = ticker.tick() => {}
+            }
             let state = &app.state;
-            let _ = tokio::time::timeout(
-                Duration::from_secs(60),
-                collect_all(&state.pool, state, &mut prev),
-            )
-            .await;
+            // collectAll's 60 s context, which Stop cancels.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            tokio::select! {
+                _ = stopped.wait_for(|s| *s) => return,
+                _ = tokio::time::timeout_at(
+                    deadline.into(),
+                    collect_all(&state.pool, state, &mut memory, deadline),
+                ) => {}
+            }
         }
     });
+    Collector {
+        stop,
+        task: tokio::sync::Mutex::new(Some(task)),
+    }
 }
 
-async fn collect_all(pool: &PgPool, state: &State, prev: &mut HashMap<String, Previous>) {
-    let instances: Vec<(String, String)> = match sqlx::query_as(
-        "SELECT id, url FROM livekit_instances ORDER BY priority ASC, created_at ASC",
+async fn collect_all(pool: &PgPool, state: &State, memory: &mut Memory, deadline: Instant) {
+    let instances: Vec<(String, String, String)> = match sqlx::query_as(
+        "SELECT id, url, hetzner_server_id FROM livekit_instances ORDER BY priority ASC, created_at ASC",
     )
     .fetch_all(pool)
     .await
@@ -82,8 +124,13 @@ async fn collect_all(pool: &PgPool, state: &State, prev: &mut HashMap<String, Pr
         return;
     }
     let now = SystemTime::now();
-    for (id, url) in &instances {
-        collect_one(pool, state, prev, id, url, now).await;
+    for (id, url, hetzner_server_id) in &instances {
+        let instance = Instance {
+            id,
+            url,
+            hetzner_server_id,
+        };
+        collect_one(pool, state, memory, &instance, now, deadline).await;
     }
     let unix = now
         .duration_since(UNIX_EPOCH)
@@ -108,57 +155,102 @@ async fn collect_all(pool: &PgPool, state: &State, prev: &mut HashMap<String, Pr
     }
 }
 
+struct Instance<'a> {
+    id: &'a str,
+    url: &'a str,
+    hetzner_server_id: &'a str,
+}
+
+/// collectOne: the LiveKit scrape and the Hetzner read are independent;
+/// either can fail and the other is still recorded.
 async fn collect_one(
     pool: &PgPool,
     state: &State,
-    prev: &mut HashMap<String, Previous>,
-    id: &str,
-    url: &str,
+    memory: &mut Memory,
+    instance: &Instance<'_>,
     now: SystemTime,
+    deadline: Instant,
 ) {
-    let scraped = super::metrics::scrape(url, Duration::from_secs(10)).await;
+    let id = instance.id;
+    let scraped = super::metrics::scrape(instance.url, Duration::from_secs(10)).await;
     if scraped.is_some() {
         state.report_livekit_reachable();
     }
-    let Some(m) = scraped else {
+    // CPU and bandwidth: the Hetzner API when it is configured for this
+    // instance, the scrape deltas otherwise or when it fails.
+    let mut hetzner = None;
+    if !instance.hetzner_server_id.is_empty()
+        && let Some(client) = crate::ops::hetzner::client()
+    {
+        let unix = now
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        match crate::ops::hetzner::collector_fetch(
+            client,
+            &mut memory.vcpus,
+            instance.hetzner_server_id,
+            unix,
+            INTERVAL.as_secs() as i64,
+            deadline,
+        )
+        .await
+        {
+            Ok(numbers) => hetzner = Some(numbers),
+            Err(e) => crate::logx::Rec::error("service.metrics", "hetzner API error")
+                .str("instance_id", id)
+                .str("hetzner_server_id", instance.hetzner_server_id)
+                .err("err", &e)
+                .log(),
+        }
+    }
+    if scraped.is_none() && hetzner.is_none() {
         insert(pool, id, &Snapshot::default()).await;
         return;
-    };
+    }
     let mut s = Snapshot {
-        room_count: m.int("livekit_room_total"),
-        participant_count: m.int("livekit_participant_total"),
-        memory_bytes: m.uint64("process_resident_memory_bytes"),
-        goroutines: m.int("go_goroutines"),
-        bytes_in: m.uint64_with_label("livekit_packet_bytes", "direction", "incoming"),
-        bytes_out: m.uint64_with_label("livekit_packet_bytes", "direction", "outgoing"),
         available: true,
         ..Snapshot::default()
     };
-    let cpu_seconds = m.float64("process_cpu_seconds_total");
-    if let Some(p) = prev.get(id) {
-        let elapsed = now.duration_since(p.at).map_or(0.0, |d| d.as_secs_f64());
-        if elapsed > 0.0 {
-            let delta = cpu_seconds - p.cpu_seconds;
-            if delta >= 0.0 {
-                s.cpu_pct = (delta / elapsed) * 100.0;
-            }
-            if s.bytes_in >= p.bytes_in {
-                s.bw_in = (s.bytes_in - p.bytes_in) as f64 / elapsed;
-            }
-            if s.bytes_out >= p.bytes_out {
-                s.bw_out = (s.bytes_out - p.bytes_out) as f64 / elapsed;
+    if let Some((cpu_pct, bw_in, bw_out)) = hetzner {
+        (s.cpu_pct, s.bw_in, s.bw_out) = (cpu_pct, bw_in, bw_out);
+    }
+    if let Some(m) = scraped {
+        s.room_count = m.int("livekit_room_total");
+        s.participant_count = m.int("livekit_participant_total");
+        s.memory_bytes = m.uint64("process_resident_memory_bytes");
+        s.goroutines = m.int("go_goroutines");
+        s.bytes_in = m.uint64_with_label("livekit_packet_bytes", "direction", "incoming");
+        s.bytes_out = m.uint64_with_label("livekit_packet_bytes", "direction", "outgoing");
+        let cpu_seconds = m.float64("process_cpu_seconds_total");
+        if hetzner.is_none()
+            && let Some(p) = memory.prev.get(id)
+        {
+            let elapsed = now.duration_since(p.at).map_or(0.0, |d| d.as_secs_f64());
+            if elapsed > 0.0 {
+                let delta = cpu_seconds - p.cpu_seconds;
+                if delta >= 0.0 {
+                    s.cpu_pct = (delta / elapsed) * 100.0;
+                }
+                if s.bytes_in >= p.bytes_in {
+                    s.bw_in = (s.bytes_in - p.bytes_in) as f64 / elapsed;
+                }
+                if s.bytes_out >= p.bytes_out {
+                    s.bw_out = (s.bytes_out - p.bytes_out) as f64 / elapsed;
+                }
             }
         }
+        // The delta reference moves on every successful scrape, Hetzner or
+        // not.
+        memory.prev.insert(
+            id.to_string(),
+            Previous {
+                cpu_seconds,
+                bytes_in: s.bytes_in,
+                bytes_out: s.bytes_out,
+                at: now,
+            },
+        );
     }
-    prev.insert(
-        id.to_string(),
-        Previous {
-            cpu_seconds,
-            bytes_in: s.bytes_in,
-            bytes_out: s.bytes_out,
-            at: now,
-        },
-    );
     s.screen_shares = super::screen_share_stats().0 as i64;
     insert(pool, id, &s).await;
 }
