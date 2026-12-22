@@ -145,8 +145,8 @@ in every release tag from 1.27.0.9518 to 1.42.0.14460, the newest one:
   "=https" --tlsv1.2 -sSf -L`. Expected to clear. But by this source the old
   lines would not have been reported either: it needs an argument that starts
   with `https`, and theirs starts with the shell variable `${BASE}`. (1.29.0
-  also knows only a separate `-L`, not `-fsSL`.) So SonarCloud runs something
-  newer than the public source, and only its next scan settles this one.
+  also knows only a separate `-L`, not `-fsSL`.) So SonarCloud seems to run a
+  version that is not public, and only its next scan settles this one.
 
 ## How each claim was checked
 
