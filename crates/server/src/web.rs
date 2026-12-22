@@ -382,7 +382,10 @@ fn safe_request_id(id: &str) -> bool {
 
 // ---------------------------------------------------------------- entry point
 
-pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Body> {
+pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Response<Body> {
+    // readRequest returned: the connection's deadlines (linger.rs) follow
+    // this request from here to the last byte of its response.
+    let turn = crate::linger::Turn::begin(&mut request);
     // RequestLogger passes WebSocket paths straight through: no request id.
     let socket = matches!(
         request.uri().path(),
@@ -445,6 +448,7 @@ pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Bo
     // A WebSocket upgrade is hijacked in Go: gorilla writes the 101 itself,
     // without the headers the middleware set.
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        turn.hijacked();
         return response;
     }
     let headers = response.headers_mut();
@@ -454,7 +458,7 @@ pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Bo
     {
         headers.insert(HeaderName::from_static("x-request-id"), v);
     }
-    response
+    turn.respond(response).await
 }
 
 async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Response<Body> {
@@ -658,7 +662,14 @@ pub(crate) async fn finish_unread(
         .headers()
         .get(header::EXPECT)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
-    let close = if expects_continue {
+    // A body declared longer than the limit is not read at all
+    // (body.unreadDataSizeLocked; nothing of it has been read here).
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let close = if expects_continue || declared.is_some_and(|n| n >= MAX_POST_HANDLER_READ as u64) {
         true
     } else {
         let body = std::mem::replace(request.body_mut(), Body::empty());

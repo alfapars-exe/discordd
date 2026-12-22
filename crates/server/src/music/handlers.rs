@@ -1,8 +1,8 @@
 //! handlers/music.go, music_control.go and music_access_scope.go.
 //!
 //! Go extends the per-response write deadline for Play (45 s) and Search
-//! (25 s) past the server's 15 s WriteTimeout. The Rust server has no write
-//! timeout, so nothing needs extending.
+//! (25 s) past the server's 15 s WriteTimeout, and so do these handlers
+//! (linger.rs keeps the deadlines).
 
 use super::service::{AccessScope, Call, Command};
 use super::{
@@ -22,6 +22,10 @@ type Res = Response<Body>;
 
 /// maxMusicQueueMutationItems.
 const MAX_MUTATION_ITEMS: usize = 200;
+
+/// playWriteDeadline and searchWriteDeadline.
+const PLAY_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+const SEARCH_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(25);
 
 fn ok_status() -> Res {
     goresp::success(StatusCode::OK, "{\"status\":\"ok\"}")
@@ -438,7 +442,7 @@ async fn guarded(app: &App, ctx: &mut Ctx, action: &str, permission: i64) -> Res
         }
     } else {
         body = read_body(ctx, (64 << 10) + 1).await;
-        if body.len() > 64 << 10 {
+        if body.len() > 64 << 10 || crate::linger::body_failed(&ctx.request) {
             return Err(goresp::error(
                 &GoError::bare(Sentinel::BadRequest),
                 &ctx.request_id,
@@ -491,6 +495,7 @@ async fn guarded(app: &App, ctx: &mut Ctx, action: &str, permission: i64) -> Res
         return Err(go_error(ctx, &e));
     }
     if action == "play" {
+        crate::linger::set_write_deadline(&ctx.request, PLAY_WRITE_DEADLINE);
         command.url = command.url.trim().to_string();
         if !command.url.starts_with("https://") && !command.url.starts_with("http://") {
             return Err(goresp::error(
@@ -563,6 +568,7 @@ pub fn search(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 "search query must be 1-100 characters",
             );
         }
+        crate::linger::set_write_deadline(&ctx.request, SEARCH_WRITE_DEADLINE);
         match metadata::search(query).await {
             Ok(tracks) => goresp::success(
                 StatusCode::OK,
@@ -616,6 +622,7 @@ pub fn play(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         if let Err(e) = require_perm(&app, &Req::of(&ctx), &channel_id, PERM_SPEAK).await {
             return go_error(&ctx, &e);
         }
+        crate::linger::set_write_deadline(&ctx.request, PLAY_WRITE_DEADLINE);
         let call = match access_context(&app, &ctx, &channel_id, PERM_SPEAK) {
             Ok(c) => c,
             Err(e) => return go_error(&ctx, &e),
