@@ -1251,7 +1251,7 @@ fn equip_limited(app: &App, user: &str) -> Option<Response<Body>> {
 /// io.ReadAll(http.MaxBytesReader(w, r.Body, 4096)).
 async fn read_cosmetic_body(ctx: &mut Ctx) -> Option<Vec<u8>> {
     let body = crate::auth::handlers::read_body(ctx, 4097).await;
-    (body.len() <= 4096).then_some(body)
+    (body.len() <= 4096 && !crate::linger::body_failed(&ctx.request)).then_some(body)
 }
 
 fn no_user() -> Response<Body> {

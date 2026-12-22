@@ -142,7 +142,7 @@ pub fn create_group_session(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         // io.ReadAll over MaxBytesReader(1 MiB): a longer body is an error.
         let limit = body_limit(&ctx).min(MAX_GROUP_SESSION_BODY);
         let body = read_body(&mut ctx, limit.saturating_add(1)).await;
-        if body.len() > limit {
+        if body.len() > limit || crate::linger::body_failed(&ctx.request) {
             return invalid_body();
         }
         // The legacy sniff: a whole-document object (or null) with an exact
