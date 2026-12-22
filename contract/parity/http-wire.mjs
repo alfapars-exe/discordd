@@ -16,6 +16,10 @@
 // order (time masked, the duration as under or over a second).
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import net from "node:net";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { open } from "./harness.mjs";
 
 const [exe, port] = process.argv.slice(2);
@@ -135,8 +139,16 @@ try {
     ["Expect other", `GET /api/nope HTTP/1.1\r\n${H}Expect: something\r\n\r\n`],
     ["Expect 100-continue no body", `GET /api/nope HTTP/1.1\r\n${H}Expect: 100-continue\r\n\r\n`],
     ["150 headers", `GET /api/nope HTTP/1.1\r\n${H}${Array.from({ length: 150 }, (_, i) => `X-H${i}: v\r\n`).join("")}\r\n`],
+    ["99 headers and Host", `GET /api/nope HTTP/1.1\r\n${H}${Array.from({ length: 99 }, (_, i) => `X-H${i}: v\r\n`).join("")}\r\n`],
+    ["100 headers and Host", `GET /api/nope HTTP/1.1\r\n${H}${Array.from({ length: 100 }, (_, i) => `X-H${i}: v\r\n`).join("")}\r\n`],
+    ["150 headers around a request id and a login", `GET /api/bots HTTP/1.1\r\n${Array.from({ length: 150 }, (_, i) => `X-H${i}: v\r\n`).join("")}${H}X-Request-Id: after-150\r\n${auth}\r\n`],
+    ["header of 1000000 bytes", `GET /api/nope HTTP/1.1\r\n${H}X-Big: ${"b".repeat(1000000)}\r\n\r\n`],
     ["header of 8000 bytes", `GET /api/nope HTTP/1.1\r\n${H}X-Big: ${"b".repeat(8000)}\r\n\r\n`],
     ["header of 500000 bytes", `GET /api/nope HTTP/1.1\r\n${H}X-Big: ${"b".repeat(500000)}\r\n\r\n`],
+    // What a large head carries besides its size still counts.
+    ["header of 500000 bytes, then a request id and a login", `GET /api/bots HTTP/1.1\r\n${H}X-Big: ${"b".repeat(500000)}\r\nX-Request-Id: after-the-big-one\r\n${auth}\r\n`],
+    ["499 headers and Host", `GET /api/nope HTTP/1.1\r\n${H}${Array.from({ length: 499 }, (_, i) => `X-H${i}: v\r\n`).join("")}\r\n`],
+    ["500 headers and Host", `GET /api/nope HTTP/1.1\r\n${H}${Array.from({ length: 500 }, (_, i) => `X-H${i}: v\r\n`).join("")}\r\n`],
     ["header of 1100000 bytes", `GET /api/nope HTTP/1.1\r\n${H}X-Big: ${"b".repeat(1100000)}\r\n\r\n`],
     ["headers of 1100000 bytes in many lines", `GET /api/nope HTTP/1.1\r\n${H}${Array.from({ length: 110 }, (_, i) => `X-B${i}: ${"b".repeat(10000)}\r\n`).join("")}\r\n`],
   ]) out.headers[name] = await run(raw);
@@ -228,6 +240,48 @@ try {
     out.after["stalled body after a whole value (second Decode)"] = await run([`POST /api/users/me/disable HTTP/1.1\r\n${H}${auth}Content-Type: application/json\r\nContent-Length: ${json.length + 10}\r\n`, `\r\n${json}`], { gap: 1000, limit: 25000 });
   }
 
+  // The same stall on the other handlers that read to io.EOF: a second
+  // Decode, or ParseForm (email unsubscribe). Every value is one the handler
+  // would act on or refuse with another answer, so a 400 "bad request" or
+  // "invalid request body" comes from the failed read alone, and the rows
+  // show that nothing was done.
+  {
+    const id = h.users.alice.id;
+    const secret = Buffer.alloc(32, 7);
+    h.q(`UPDATE users SET is_platform_admin=1, email_verified_at=1700000000 WHERE id='${id}'`);
+    h.q(`INSERT INTO servers(id,name,owner_id) VALUES ('s1','S','${id}')`);
+    h.q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${id}')`);
+    h.q(`INSERT INTO channels(id,server_id,name,type,position) VALUES ('t1','s1','general','text',0)`);
+    h.q(`INSERT INTO messages(id,channel_id,user_id,content) VALUES ('m1','t1','${id}','hi')`);
+    h.q(`INSERT INTO email_unsubscribe_tokens(token_hash,user_id,category,email_generation,issued_at,expires_at) SELECT '${createHash("sha256").update(secret).digest("hex")}',id,'tips',email_generation,extract(epoch from now())::bigint-10,extract(epoch from now())::bigint+86400 FROM users WHERE id='${id}'`);
+    const ref = { source_kind: "channel", channel_id: "t1", message_id: "m1", revision: "original" };
+    const day = (n) => new Date(Date.now() + n * 86_400_000).toISOString().replace(/\.\d+/, "");
+    const cases = {
+      "group create": ["POST", "/api/group-dms", { name: "stalled", user_ids: ["nobody"] }],
+      preferences: ["PATCH", "/api/users/me/preferences", { expected_user_id: "someone-else", data: {} }],
+      spam: ["POST", "/api/users/me/spam", { ...ref, reasons: ["credential-link"] }],
+      manifest: ["PUT", "/api/bots/nobot/manifest", {}],
+      "game identity": ["POST", "/api/bots/nobot/game-identity", {}],
+      "bot create": ["POST", "/api/bots", { username: "stalledbot" }],
+      "transfer request": ["POST", "/api/bots/nobot/transfer-requests", { recipient_username: "alice" }],
+      "verify email": ["POST", "/api/auth/verify-email", { token: "x" }],
+      campaign: ["POST", "/api/admin/email-campaigns", { category: "tips", subject: "s", body: "b", expires_at: day(2) }],
+      "media label": ["PUT", "/api/users/me/media-label", { ...ref, fingerprint: "a".repeat(64), label: "sexual", expected_version: "" }],
+      event: ["POST", "/api/servers/s1/events", { name: "Stalled", starts_at: day(2) }],
+      unsubscribe: ["POST", "/api/email/unsubscribe", `token=${secret.toString("base64url")}`],
+    };
+    const stall = async ([method, path, value]) => {
+      const form = typeof value === "string";
+      const body = form ? value : JSON.stringify(value);
+      const type = form ? "application/x-www-form-urlencoded" : "application/json";
+      const r = await run([`${method} ${path} HTTP/1.1\r\n${H}${auth}Content-Type: ${type}\r\nContent-Length: ${body.length + 10}\r\n`, `\r\n${body}`], { gap: 1000, limit: 25000 });
+      return { status: r.status, close: r.headers.includes("connection: close"), body: r.body, connection: r.connection };
+    };
+    const got = await Promise.all(Object.values(cases).map(stall));
+    out.stalled = Object.fromEntries(Object.keys(cases).map((k, i) => [k, got[i]]));
+    out.stalledRows = h.q(`SELECT (SELECT count(*) FROM group_dm_channels),(SELECT count(*) FROM spam_inbox),(SELECT count(*) FROM users WHERE is_bot=1),(SELECT count(*) FROM email_campaigns),(SELECT count(*) FROM server_events),(SELECT count(*) FROM email_unsubscribe_tokens WHERE used_at IS NOT NULL)`);
+  }
+
   // ---- RequestLogger's access line ("http request"), one per request
   // that reaches the middleware. Its fields and their order, the level,
   // and whether the duration stayed under a second: the trickled body is
@@ -241,7 +295,34 @@ try {
   await run(`GET * HTTP/1.1\r\n${H}\r\n`);
   await run([`POST /api/access-trickle HTTP/1.1\r\n${H}Content-Length: 200000\r\n\r\n`, ...Array(10).fill("x".repeat(20000))], { gap: 200 });
   await run([`POST /api/servers HTTP/1.1\r\n${H}Content-Type: application/json\r\nContent-Length: 200000\r\n\r\n`, ...Array(10).fill("x".repeat(20000))], { gap: 200 });
+  // A streamed file: its bytes are counted, and none for a HEAD.
+  mkdirSync(join(h.runDir, "data", "landing"), { recursive: true });
+  writeFileSync(join(h.runDir, "data", "landing", "blob.bin"), Buffer.alloc(300_000, 1));
+  await run(`GET /static/landing/blob.bin HTTP/1.1\r\n${H}\r\n`);
+  await run(`HEAD /static/landing/blob.bin HTTP/1.1\r\n${H}\r\n`);
+  await run(`GET /static/landing/blob.bin HTTP/1.1\r\n${H}Range: bytes=10-99\r\n\r\n`);
+  // Text that slog quotes.
+  await run(`GET /api/access-quoted/%22a%20b%5C%C3%BC%01%E2%80%8B HTTP/1.1\r\n${H}\r\n`);
+  // A client that leaves while the session gate's query waits for a lock:
+  // Go's query is cancelled, nothing is written, and the line says 499.
+  {
+    const db = h.q("SELECT current_database()");
+    const psql = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", db, "-At"], { stdio: ["pipe", "pipe", "inherit"] });
+    const ended = new Promise((r) => psql.on("close", r));
+    const locked = new Promise((r) => psql.stdout.on("data", (d) => String(d).includes("locked") && r()));
+    psql.stdin.end("BEGIN; LOCK TABLE auth_sessions IN ACCESS EXCLUSIVE MODE; SELECT 'locked'; SELECT pg_sleep(4); COMMIT;\n");
+    await locked;
+    const sock = net.connect(Number(port), "127.0.0.1");
+    sock.on("error", () => {});
+    sock.write(`GET /api/bots HTTP/1.1\r\n${H}${auth}X-Request-Id: gone\r\n\r\n`);
+    await sleep(700);
+    sock.destroy();
+    await ended;
+  }
   await sleep(500);
+  // strconv.Quote's form is JSON's but for \x01 and the like: those stay as
+  // written.
+  const unquote = (v) => { try { return v.startsWith('"') ? JSON.parse(v) : v; } catch { return v; } };
   // slog's JSON or text form, as a list of [key, value].
   const fields = (line) => {
     const t = line.trim();
@@ -249,12 +330,12 @@ try {
     const out = [];
     const re = /([A-Za-z_]+)=("(?:[^"\\]|\\.)*"|\S*)/g;
     let m;
-    while ((m = re.exec(t))) out.push([m[1], m[2].startsWith('"') ? JSON.parse(m[2]) : m[2]]);
+    while ((m = re.exec(t))) out.push([m[1], unquote(m[2])]);
     return out;
   };
-  const wanted = new Set(["/api/access-probe", "/api/version", "/api/users/me", "/api/access-escaped/invite/{code}", "*", "/api/access-trickle", "/api/servers"]);
+  const wanted = new Set(["/api/access-probe", "/api/version", "/api/users/me", "/api/access-escaped/invite/{code}", "*", "/api/access-trickle", "/api/servers", "/static/landing/blob.bin", "/api/bots"]);
   out.access = h.log().split(/\r?\n/).filter((l) => l.includes("http request")).map(fields)
-    .filter((f) => f.some(([k, v]) => k === "msg" && v === "http request") && f.some(([k, v]) => k === "path" && wanted.has(v)))
+    .filter((f) => f.some(([k, v]) => k === "msg" && v === "http request") && f.some(([k, v]) => k === "path" && (wanted.has(v) || v.includes("/api/access-quoted"))))
     .map((f) => f.map(([k, v]) => {
       if (k === "time") return "time";
       if (k === "duration_ms") return `duration_ms ${Number(v) < 1000 ? "under 1 s" : "1 s or more"}`;

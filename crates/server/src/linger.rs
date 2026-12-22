@@ -67,7 +67,7 @@ use std::time::Duration;
 use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Request};
-use axum::http::{HeaderValue, Response, Version, header};
+use axum::http::{HeaderName, HeaderValue, Response, Version, header};
 use axum::serve::{IncomingStream, Listener};
 use futures_util::Stream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -386,6 +386,8 @@ struct Deadlines {
     /// The head gate's word on the next request: its target is absolute
     /// with no path (r.URL.Path ""), which the http crate reads as "/".
     empty_path: bool,
+    /// The header lines of the next request that went around hyper.
+    aside: Vec<(HeaderName, HeaderValue)>,
 }
 
 /// One connection's deadlines, shared by its stream and `web::entry`.
@@ -416,6 +418,7 @@ impl Conn {
                 read_waker: None,
                 write_waker: None,
                 empty_path: false,
+                aside: Vec::new(),
             }),
             accepted: unix_now(),
             server: server.cloned(),
@@ -610,12 +613,18 @@ impl Conn {
     }
 
     /// The gate's word on the head it let through (see `Deadlines`).
-    fn set_empty_path(&self, empty: bool) {
-        self.lock().empty_path = empty;
+    fn set_head(&self, empty_path: bool, aside: Vec<(HeaderName, HeaderValue)>) {
+        let mut d = self.lock();
+        d.empty_path = empty_path;
+        d.aside = aside;
     }
 
-    fn take_empty_path(&self) -> bool {
-        std::mem::take(&mut self.lock().empty_path)
+    fn take_head(&self) -> (bool, Vec<(HeaderName, HeaderValue)>) {
+        let mut d = self.lock();
+        (
+            std::mem::take(&mut d.empty_path),
+            std::mem::take(&mut d.aside),
+        )
     }
 
     fn read_deadline(&self) -> Option<Instant> {
@@ -723,6 +732,8 @@ struct HeadGate {
     after_post: bool,
     /// A head went through and its answer is not on the socket yet.
     in_flight: bool,
+    /// How many of the pending bytes were judged to be an unfinished head.
+    judged: usize,
 }
 
 impl HeadGate {
@@ -734,7 +745,22 @@ impl HeadGate {
             eof: false,
             after_post: false,
             in_flight: false,
+            judged: 0,
         }
+    }
+
+    /// The pending bytes were judged unfinished, and what came since cannot
+    /// change that: no line ended in it, and no line starts with it. Keeps a
+    /// long line that arrives in many small pieces from being read from its
+    /// start each time.
+    fn settled(&self) -> bool {
+        let (judged, rest) = self.pending.split_at(self.judged.min(self.pending.len()));
+        // The first four bytes are looked at as a whole after a POST, and
+        // the byte after a line end decides whether the line goes on.
+        judged.len() >= 4
+            && !self.eof
+            && self.pending.len() < crate::conn_head::READ_LIMIT
+            && (rest.is_empty() || (judged.last() != Some(&b'\n') && !rest.contains(&b'\n')))
     }
 }
 
@@ -987,6 +1013,11 @@ impl LingerStream {
                         ready!(self.fill(cx))?;
                         continue;
                     }
+                    // Without a new line end nothing about the head changed.
+                    if self.gate.settled() {
+                        ready!(self.fill(cx))?;
+                        continue;
+                    }
                     let verdict = crate::conn_head::judge(
                         &self.gate.pending,
                         self.gate.after_post,
@@ -994,9 +1025,11 @@ impl LingerStream {
                     );
                     match verdict {
                         crate::conn_head::Verdict::More => {
+                            self.gate.judged = self.gate.pending.len();
                             ready!(self.fill(cx))?;
                         }
                         crate::conn_head::Verdict::Accept(head) => {
+                            self.gate.judged = 0;
                             let rest = self.gate.pending.split_off(head.consumed);
                             let raw = std::mem::replace(&mut self.gate.pending, rest);
                             self.gate.out = head.rewritten.unwrap_or(raw);
@@ -1007,7 +1040,7 @@ impl LingerStream {
                                 None => Gate::Chunked(Chunk::new()),
                                 some => Gate::Body(some),
                             };
-                            self.conn.set_empty_path(head.empty_path);
+                            self.conn.set_head(head.empty_path, head.aside);
                         }
                         crate::conn_head::Verdict::Refuse(refusal) => {
                             // Go reads the next request only once the
@@ -1223,8 +1256,12 @@ impl Turn {
             return Turn(None);
         };
         request.extensions_mut().insert(ConnectInfo(peer.addr));
-        if peer.conn.take_empty_path() {
+        let (empty_path, aside) = peer.conn.take_head();
+        if empty_path {
             request.extensions_mut().insert(EmptyPath);
+        }
+        for (name, value) in aside {
+            request.headers_mut().append(name, value);
         }
         let turn = peer.conn.request_started();
         let body = if request.body().is_end_stream() {
@@ -1968,6 +2005,73 @@ mod tests {
         client.write_all(b"BAD\r\n\r\n").await.unwrap();
         let held = tokio::time::timeout(Duration::from_millis(200), read_some(&mut server)).await;
         assert!(held.is_err(), "the refusal waits for the first answer");
+    }
+
+    /// A head that arrives a byte at a time is judged as one that came
+    /// whole, wherever the pieces end: accepted, folded, or refused.
+    #[tokio::test]
+    async fn a_head_in_single_bytes_is_judged_like_a_whole_one() {
+        let (mut server, mut client) = pair().await;
+        client.set_nodelay(true).unwrap();
+        let send = tokio::spawn(async move {
+            for b in b"GET /a HTTP/1.1\r\nHost: x\r\nX-A: a\r\n b\r\n\r\n" {
+                client.write_all(&[*b]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            client
+        });
+        let want = b"GET /a HTTP/1.1\r\nHost: x\r\nX-A: a b\r\n\r\n";
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        while got.len() < want.len() {
+            let n = server.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, want);
+        drop(send.await.unwrap());
+
+        // A line with no colon is refused as soon as it ends.
+        let (mut server, mut client) = pair().await;
+        client.set_nodelay(true).unwrap();
+        let send = tokio::spawn(async move {
+            for b in b"GET /a HTTP/1.1\r\nHost\r\n" {
+                client.write_all(&[*b]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        assert_eq!(read_some(&mut server).await.unwrap(), 0);
+        drop(server);
+        assert_eq!(
+            send.await.unwrap(),
+            crate::conn_head::Refusal::BadRequest.answer()
+        );
+    }
+
+    /// The header lines that went around hyper are on the request.
+    #[tokio::test]
+    async fn lines_put_aside_are_back_on_the_request() {
+        let conn = Arc::new(Conn::new(SERVER, None));
+        let name = HeaderName::from_static("x-one");
+        conn.set_head(
+            false,
+            vec![
+                (name.clone(), HeaderValue::from_static("1")),
+                (name, HeaderValue::from_static("2")),
+            ],
+        );
+        let mut request = Request::new(Body::empty());
+        request.extensions_mut().insert(ConnectInfo(Peer {
+            addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+            conn: conn.clone(),
+        }));
+        let _turn = Turn::begin(&mut request);
+        let values: Vec<_> = request.headers().get_all("x-one").iter().collect();
+        assert_eq!(values, ["1", "2"]);
+        assert!(conn.take_head().1.is_empty(), "taken once");
     }
 
     #[test]

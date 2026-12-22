@@ -48,12 +48,14 @@ pub fn register_game_identity(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             Ok(u) => u,
             Err(res) => return res,
         };
-        // An empty body (io.EOF) or one empty object / null, nothing else.
+        // An empty body (io.EOF) or one empty object / null, nothing else;
+        // a body whose read failed is neither.
         let body = crate::auth::handlers::read_body(&mut ctx, 1025).await;
         let blank = body
             .iter()
             .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
         let ok = body.len() <= 1024
+            && !crate::linger::body_failed(&ctx.request)
             && (blank
                 || match gojson::parse_document(&body) {
                     Some(Value::Null) => true,

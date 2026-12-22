@@ -157,6 +157,11 @@ pub fn update_preferences(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         let limit = body_limit(&ctx).min(PREFERENCES_BODY_LIMIT + 1);
         let raw = read_body(&mut ctx, limit).await;
         let end = tri!(preferences_envelope(&raw));
+        // The second Decode reads on to io.EOF: a body whose read failed is
+        // a plain 400.
+        if crate::linger::body_failed(&ctx.request) {
+            return error_message(StatusCode::BAD_REQUEST, "invalid request body");
+        }
         let value = &raw[..end];
         let (f, _) = gojson::decode(value, &[("expected_user_id", Kind::Str)]);
         tri!(preferences_account(&user, &f[0].string()));

@@ -445,7 +445,6 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
         req.set_ip(client_ip(&app, &request));
         let pending = crate::ops::http_stats::Pending::new(req.clone());
         crate::logx::scope(req, async move {
-            let _pending = pending;
             let res = match AssertUnwindSafe(dispatch(app, request, request_id))
                 .catch_unwind()
                 .await
@@ -467,6 +466,7 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
             // RequestLogger's HTTPStatsSink and access line: every request
             // it sees, timed to where `next.ServeHTTP` returns.
             let res = crate::ops::http_stats::observe(res);
+            pending.done();
             if res.status().is_server_error() {
                 crate::logx::unreported(res.status().as_u16());
             }

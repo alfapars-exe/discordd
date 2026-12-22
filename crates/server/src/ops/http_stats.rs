@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 /// latencyBounds, in milliseconds; a twelfth bucket holds what is slower.
 const BOUNDS: [i64; 11] = [25, 50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000];
 const MAX_ROUTES: usize = 512;
+/// RequestLogger's status for a request that was given no answer because
+/// its client left.
+const CLIENT_GONE: u16 = 499;
 const REPORTED_ROUTES: usize = 32;
 
 #[derive(Default, Clone)]
@@ -364,21 +367,36 @@ impl Drop for Waiting {
 
 /// Held by `web::entry` for the whole request: dropped before the request
 /// was observed (hyper dropped it with the connection while it was not
-/// waiting for a handler's task, e.g. in an unread body's discard), the
-/// answer it already had is observed.
-pub struct Pending(std::sync::Arc<crate::logx::Request>);
+/// waiting for a handler's task), the answer it already had is observed (in
+/// an unread body's discard), or, with none yet (a gate's query was still
+/// running), a 499: Go's cancelled query makes pkg.ErrorCtxErr return
+/// without writing, and RequestLogger's `rec.status == 0` with ctx.Err()
+/// set becomes 499 (request_logger.go:193-196).
+pub struct Pending(Option<std::sync::Arc<crate::logx::Request>>);
 
 impl Pending {
     pub fn new(request: std::sync::Arc<crate::logx::Request>) -> Pending {
-        Pending(request)
+        Pending(Some(request))
+    }
+
+    /// The answer went through `observe`: a streamed one is observed by its
+    /// body, at its end, and not here.
+    pub fn done(mut self) {
+        self.0 = None;
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if !self.0.stats.abandoned.load(Ordering::SeqCst) {
-            finish_abandoned(&self.0);
+        let Some(request) = self.0.take() else {
+            return;
+        };
+        if request.stats.abandoned.load(Ordering::SeqCst) {
+            return;
         }
+        finish_abandoned(&request);
+        // No-op once observed.
+        record(&request, CLIENT_GONE, 0, Instant::now());
     }
 }
 
@@ -495,6 +513,43 @@ mod tests {
             1,
             "the discard is not timed"
         );
+    }
+
+    /// A request dropped with no answer (its client left while a gate's
+    /// query ran) is a 499 with no bytes, observed once; one that `observe`
+    /// has seen is not observed by `Pending`, streamed answers included.
+    #[tokio::test]
+    async fn a_request_dropped_before_any_answer_is_a_499() {
+        let pattern = "/stats-gate-gone";
+        let route = format!("TEST {pattern}");
+        let req = request(pattern);
+        crate::logx::scope(req.clone(), async {
+            crate::logx::set_route("TEST", pattern);
+        })
+        .await;
+        drop(Pending::new(req.clone()));
+        assert_eq!(seen(&route), (1, 0));
+        record(&req, 200, 0, Instant::now());
+        assert_eq!(seen(&route), (1, 0));
+
+        let pattern = "/stats-stream-kept";
+        let route = format!("TEST {pattern}");
+        let req = request(pattern);
+        let pending = Pending::new(req.clone());
+        let response = crate::logx::scope(req.clone(), async {
+            crate::logx::set_route("TEST", pattern);
+            let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(
+                axum::body::Bytes::from_static(b"abc"),
+            )]);
+            let work = async { Answer::new(Body::from_stream(chunks)) };
+            let response = observe(handler(work).await);
+            pending.done();
+            response
+        })
+        .await;
+        assert_eq!(seen(&route), (0, 0), "its body is not written yet");
+        drop(response);
+        assert_eq!(seen(&route), (1, 0));
     }
 
     /// A streamed answer is observed when its last byte was handed on,

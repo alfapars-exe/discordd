@@ -488,6 +488,10 @@ pub fn unsubscribe(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         if body.len() > MAX_FORM_BYTES {
             return page_error(StatusCode::PAYLOAD_TOO_LARGE);
         }
+        // ParseForm reads the body with io.ReadAll: a failed read is a 400.
+        if crate::linger::body_failed(&ctx.request) {
+            return page_error(StatusCode::BAD_REQUEST);
+        }
         let text_body = String::from_utf8_lossy(&body).into_owned();
         // ParseForm reports the first bad escape or ';' in the body or in
         // the URL query.

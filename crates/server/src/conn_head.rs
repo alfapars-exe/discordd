@@ -19,12 +19,34 @@
 //!   next to `chunked` dropped (both as readTransfer deletes them).
 //! - [`Verdict::More`]: not a whole head yet.
 
+use axum::http::{HeaderName, HeaderValue};
+
 /// conn.serve's errorHeaders.
 const ERROR_HEADERS: &str =
     "\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n";
 
 /// Server.initialReadLimitSize: DefaultMaxHeaderBytes (1 MiB) + 4096.
 pub const READ_LIMIT: usize = (1 << 20) + 4096;
+
+/// hyper refuses a head that does not fit its read buffer (8 KiB + 400 KiB,
+/// which axum::serve gives no way to raise) with a 431 of its own, where Go
+/// reads up to READ_LIMIT. Past this size, the header lines hyper has no use
+/// for go around it (`Accepted::aside`).
+const HYPER_HEAD: usize = 256 << 10;
+
+/// hyper's DEFAULT_MAX_HEADERS: more header lines than this get its 431,
+/// where Go takes MAX_HEADER_VALUES. They go around it as well.
+const HYPER_HEADERS: usize = 100;
+
+/// The headers hyper frames the message and the connection by.
+const FRAMING: [&str; 6] = [
+    "Host",
+    "Connection",
+    "Content-Length",
+    "Transfer-Encoding",
+    "Expect",
+    "Upgrade",
+];
 
 /// DefaultMaxHeaderValueCount.
 const MAX_HEADER_VALUES: i64 = 500;
@@ -97,6 +119,10 @@ pub struct Accepted {
     /// The request body's length as readTransfer frames it: None for a
     /// chunked one (its end is only known once it is read).
     pub body: Option<u64>,
+    /// Header lines left out of a head too large for hyper (its read buffer,
+    /// or its number of lines),
+    /// in their order: `linger::Turn::begin` puts them on the request.
+    pub aside: Vec<(HeaderName, HeaderValue)>,
 }
 
 /// One header line as readMIMEHeader keeps it.
@@ -321,7 +347,9 @@ pub fn judge(buf: &[u8], after_post: bool, eof: bool) -> Verdict {
     let drop_length = chunked && !lengths.is_empty();
     let version_11 = (major == 1 && minor > 1) || h2_upgrade;
     let folded = fields.iter().any(|f| f.folded);
-    let rewritten = (drop_te || drop_length || version_11 || folded).then(|| {
+    let large = head_end - start > HYPER_HEAD || fields.len() > HYPER_HEADERS;
+    let mut aside = Vec::new();
+    let rewritten = (drop_te || drop_length || version_11 || folded || large).then(|| {
         let mut out = Vec::with_capacity(head_end - start);
         out.extend_from_slice(method);
         out.push(b' ');
@@ -334,6 +362,16 @@ pub fn judge(buf: &[u8], after_post: bool, eof: bool) -> Verdict {
                 || (drop_length && f.key == "Content-Length")
             {
                 continue;
+            }
+            if large && !FRAMING.contains(&f.key.as_str()) {
+                // Header.Get's values have both ends trimmed, as hyper's do.
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(f.raw),
+                    HeaderValue::from_bytes(trim(&f.value)),
+                ) {
+                    aside.push((name, value));
+                    continue;
+                }
             }
             out.extend_from_slice(f.raw);
             out.extend_from_slice(b": ");
@@ -359,6 +397,7 @@ pub fn judge(buf: &[u8], after_post: bool, eof: bool) -> Verdict {
                     .unwrap_or(0),
             )
         },
+        aside,
     })
 }
 
@@ -1058,6 +1097,38 @@ mod tests {
             b"HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nUnsupported transfer encoding"
         );
         assert!(Refusal::TooLarge.lingers() && !Refusal::BadRequest.lingers());
+    }
+
+    /// Go reads a head up to 1 MiB + 4096; the part hyper's buffer has no
+    /// room for goes around it.
+    #[test]
+    fn a_large_head_goes_around_hyper() {
+        let big = "b".repeat(500_000);
+        let a = accepted(&format!(
+            "POST /a HTTP/1.1\r\nHost: x\r\nX-Big: {big}\r\nContent-Length: 2\r\nx-one: 1\r\nX-One: 2\r\n\r\n"
+        ));
+        assert_eq!(
+            a.rewritten.as_deref(),
+            Some(&b"POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n"[..])
+        );
+        let aside: Vec<(&str, usize)> =
+            a.aside.iter().map(|(n, v)| (n.as_str(), v.len())).collect();
+        assert_eq!(aside, [("x-big", 500_000), ("x-one", 1), ("x-one", 1)]);
+        assert_eq!(a.aside[2].1, "2");
+        // More lines than hyper takes: 100 with Host stay, 101 do not.
+        let lines = |n: usize| {
+            let lines: String = (0..n).map(|i| format!("X-H{i}: v\r\n")).collect();
+            accepted(&format!("GET /a HTTP/1.1\r\nHost: x\r\n{lines}\r\n"))
+        };
+        assert!(lines(99).rewritten.is_none());
+        let a = lines(100);
+        assert_eq!(a.aside.len(), 100);
+        assert_eq!(
+            a.rewritten.as_deref(),
+            Some(&b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n"[..])
+        );
+        let a = accepted("GET /a HTTP/1.1\r\nHost: x\r\nX-One: 1\r\n\r\n");
+        assert!(a.rewritten.is_none() && a.aside.is_empty());
     }
 
     #[test]

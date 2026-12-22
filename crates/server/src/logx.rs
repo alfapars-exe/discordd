@@ -285,18 +285,17 @@ fn log_time() -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{millis:03}{zone_text}")
 }
 
-/// slog TextHandler's quoting: a value that is empty or holds a space, a
-/// quote, an equals sign or a non-printing character is quoted.
+/// slog TextHandler's quoting (text_handler.go needsQuoting): a value that
+/// is empty or holds a space, a quote, an equals sign, U+FFFD or a
+/// non-printing character is written with strconv.Quote.
 fn text_value(v: &str) -> String {
+    let quoted = crate::social::go_quote_bytes(v.as_bytes());
+    // strconv.Quote leaves a printing character as it is, and escapes every
+    // other one; a backslash alone does not make slog quote.
     let plain = !v.is_empty()
-        && v.chars().all(|c| {
-            !c.is_whitespace() && !c.is_control() && c != '"' && c != '=' && c != '\u{fffd}'
-        });
-    if plain {
-        v.to_string()
-    } else {
-        format!("{v:?}")
-    }
+        && !v.contains([' ', '=', '"', '\u{fffd}'])
+        && quoted[1..quoted.len() - 1] == v.replace('\\', "\\\\");
+    if plain { v.to_string() } else { quoted }
 }
 
 /// The access line in slog's form.
@@ -803,6 +802,15 @@ mod tests {
         assert_eq!(access_level("/api/users/me", 200, ms(7)), INFO);
         assert_eq!(text_value("GET /api/health"), "\"GET /api/health\"");
         assert_eq!(text_value("/api/health"), "/api/health");
+        // needsQuoting and strconv.Quote, as the Go binary's log has them.
+        assert_eq!(text_value(""), "\"\"");
+        assert_eq!(text_value("/a\\b"), "/a\\b");
+        assert_eq!(text_value("/a\\ b"), "\"/a\\\\ b\"");
+        assert_eq!(text_value("/\u{fc}"), "/\u{fc}");
+        assert_eq!(text_value("/\u{8}'"), "\"/\\b'\"");
+        assert_eq!(text_value("/\u{1}"), "\"/\\x01\"");
+        assert_eq!(text_value("/\u{200b}"), "\"/\\u200b\"");
+        assert_eq!(text_value("/\u{a0}"), "\"/\\u00a0\"");
         // As Go's JSONHandler wrote them (path "/api/a<b>").
         assert_eq!(slog_json_string("/api/a<b>&"), "\"/api/a<b>&\"");
         assert_eq!(slog_json_string("a\u{8}b\u{2028}"), "\"a\\u0008b\\u2028\"");
