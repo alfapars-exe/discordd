@@ -11,10 +11,17 @@
 //!   and the decryptor (the test listener's), `bytes_read`, the
 //!   packetizer, `TrackWriter`, `PacketSink` and `ReadyGate`;
 //! - the whole of `url`, `ws`, `validate`, `proto` and `proto_schema`: the
-//!   signalling transport (§5, §6).
+//!   signalling transport (§5, §6);
+//! - the whole of `engine`, `pc` and `xr`: the RTC engine and its peer
+//!   connections (§8), joined by examples/lk-join.rs (dev only, never shipped) until
+//!   media.rs's connectBotToRoom calls them (step 8).
 
 pub(crate) mod e2ee;
+#[allow(dead_code)]
+pub mod engine;
 pub mod ogg;
+#[allow(dead_code)]
+pub mod pc;
 #[allow(dead_code)]
 pub mod proto;
 #[allow(dead_code)]
@@ -26,3 +33,5 @@ pub mod url;
 pub mod validate;
 #[allow(dead_code)]
 pub mod ws;
+#[allow(dead_code)]
+pub mod xr;
