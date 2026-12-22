@@ -66,7 +66,7 @@ const ORPHAN_CHECKS: [(&str, &str, &str); 8] = [
 ];
 
 /// Starts the sweeper; errors are logged, never fatal.
-pub fn start(pool: PgPool) {
+pub fn start(pool: PgPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // The first tick fires at once: Go sweeps at boot.
         let mut ticker = tokio::time::interval(INTERVAL);
@@ -76,7 +76,7 @@ pub fn start(pool: PgPool) {
                 eprintln!("ERROR maintenance sweep exceeded its one-minute deadline");
             }
         }
-    });
+    })
 }
 
 /// The `fetched_at` cutoff Go binds: a week ago, UTC, cut to the second.

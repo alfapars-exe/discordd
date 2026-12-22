@@ -285,9 +285,56 @@ pub async fn run(user: String, info: crate::hub::UserInfo, op: Op) {
 
 static ACTIVITY: OnceLock<mpsc::Sender<(String, String)>> = OnceLock::new();
 
+/// voiceActivityWriter's lifecycle: `stopped` closes admission, `drain`
+/// tells the worker to finish what is queued and end.
+struct ActivityControl {
+    stopped: std::sync::atomic::AtomicBool,
+    drain: tokio::sync::Notify,
+    worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+static ACTIVITY_CONTROL: ActivityControl = ActivityControl {
+    stopped: std::sync::atomic::AtomicBool::new(false),
+    drain: tokio::sync::Notify::const_new(),
+    worker: std::sync::Mutex::new(None),
+};
+
+/// voiceActivityBudget.
+const ACTIVITY_BUDGET: Duration = Duration::from_secs(5);
+
 fn enqueue_activity(user: &str, channel: &str) {
+    if ACTIVITY_CONTROL
+        .stopped
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
     if let Some(tx) = ACTIVITY.get() {
         let _ = tx.try_send((user.to_string(), channel.to_string()));
+    }
+}
+
+/// voiceActivityWriter.stop: admission closes and the queued updates are
+/// written within one budget of five seconds; past it the write in flight
+/// is cancelled and the rest is discarded. Returns when the worker is gone.
+pub async fn stop_activity_writer() {
+    let control = &ACTIVITY_CONTROL;
+    control
+        .stopped
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let worker = control
+        .worker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(mut worker) = worker else { return };
+    control.drain.notify_one();
+    if tokio::time::timeout(ACTIVITY_BUDGET, &mut worker)
+        .await
+        .is_err()
+    {
+        worker.abort();
+        let _ = worker.await;
     }
 }
 
@@ -297,8 +344,19 @@ pub fn start_activity_writer(v: Arc<Voice>) {
     if ACTIVITY.set(tx).is_err() {
         return;
     }
-    tokio::spawn(async move {
-        while let Some((user, channel)) = rx.recv().await {
+    let worker = tokio::spawn(async move {
+        loop {
+            // Queued updates first; once told to drain, the queue is closed
+            // and what it still holds is written before the loop ends.
+            let next = tokio::select! {
+                biased;
+                next = rx.recv() => next,
+                _ = ACTIVITY_CONTROL.drain.notified() => {
+                    rx.close();
+                    continue;
+                }
+            };
+            let Some((user, channel)) = next else { break };
             let pool = v.pool.clone();
             let _ = tokio::time::timeout(Duration::from_secs(5), async move {
                 if let Err(e) =
@@ -351,4 +409,8 @@ pub fn start_activity_writer(v: Arc<Voice>) {
             .await;
         }
     });
+    *ACTIVITY_CONTROL
+        .worker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(worker);
 }

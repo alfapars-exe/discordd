@@ -193,6 +193,20 @@ impl Drop for Waiter<'_> {
 }
 
 impl LinkPreviews {
+    /// Stop: admission closes under the lock that registers flights, and
+    /// every flight in the air is cancelled; its waiters get
+    /// context.Canceled (503 PREVIEW_STOPPING). The closed fetch semaphore
+    /// is the cancelled lifecycle (`s.lifecycle.Err() != nil`).
+    pub fn stop(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.sem.close();
+        for (_, flight) in pending.drain() {
+            if let Some(task) = flight.lock().unwrap_or_else(|e| e.into_inner()).task.take() {
+                task.abort();
+            }
+        }
+    }
+
     pub fn new(pool: PgPool) -> Self {
         LinkPreviews {
             pool,
@@ -212,6 +226,9 @@ impl LinkPreviews {
         };
         let (flight, mut rx) = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.sem.is_closed() {
+                return Err(PreviewErr::Canceled);
+            }
             let flight = match pending.get(&key) {
                 Some(f) => f.clone(),
                 None => {
@@ -576,6 +593,42 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    /// linkPreviewService.Stop: the flight in the air ends with
+    /// context.Canceled for its waiter, and nothing is admitted afterwards.
+    #[tokio::test]
+    async fn stop_cancels_flights_and_closes_admission() {
+        // The cache lookup of a flight hangs on this pool (nothing listens
+        // behind the accepted socket), within its one second.
+        let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = held.local_addr().unwrap().port();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/d"))
+            .unwrap();
+        let previews = Arc::new(LinkPreviews::new(pool));
+        let waiter = {
+            let previews = previews.clone();
+            tokio::spawn(async move { previews.get(b"https://example.com/a").await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(previews.pending.lock().unwrap().len(), 1);
+        let started = Instant::now();
+        previews.stop();
+        assert!(matches!(waiter.await.unwrap(), Err(PreviewErr::Canceled)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(previews.pending.lock().unwrap().is_empty());
+        // After the stop: context.Canceled at once, for a valid URL only.
+        assert!(matches!(
+            previews.get(b"https://example.com/b").await,
+            Err(PreviewErr::Canceled)
+        ));
+        assert!(matches!(
+            previews.get(b"not a url").await,
+            Err(PreviewErr::Failure { status: 400, .. })
+        ));
+        assert!(previews.pending.lock().unwrap().is_empty());
+        drop(held);
+    }
 
     /// A one-shot local server for each scripted reply, in order.
     fn serve(replies: Vec<Vec<u8>>) -> u16 {

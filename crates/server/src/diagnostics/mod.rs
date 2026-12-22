@@ -20,6 +20,10 @@ const MAX_DESCRIPTION: usize = 4000;
 const MAX_CONCURRENT: usize = 4;
 /// diagnosticsEmailTimeout.
 const EMAIL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A send the stop cancelled: `failed to send diagnostics report: %w` over
+/// net/http's error for a cancelled context.
+const CANCELLED: &str =
+    "failed to send diagnostics report: Post \"https://api.resend.com/emails\": context canceled";
 /// The attachment's fixed name.
 const FILENAME: &str = "hichat-diagnostics.json.gz";
 
@@ -29,6 +33,10 @@ pub struct Diagnostics {
     /// cfg.Upload.MaxSize: the bundle's cap.
     max_size: i64,
     emails: Arc<Semaphore>,
+    /// h.stopped, under the lock queueEmail holds.
+    stopped: std::sync::Mutex<bool>,
+    /// h.lifecycle's cancellation.
+    cancel: tokio::sync::watch::Sender<bool>,
 }
 
 impl Diagnostics {
@@ -37,7 +45,19 @@ impl Diagnostics {
             report_to: std::env::var("DIAG_REPORT_TO").unwrap_or_default(),
             max_size,
             emails: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            stopped: std::sync::Mutex::new(false),
+            cancel: tokio::sync::watch::channel(false).0,
         }
+    }
+
+    /// DiagnosticsHandler.Stop: no further mail is queued, the sends in
+    /// flight are cancelled (each records `diagnostics_email_failed`), and
+    /// the call returns when every worker has ended.
+    pub async fn stop(&self) {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cancel.send_replace(true);
+        // h.workers.Wait(): every permit is back.
+        let _all = self.emails.acquire_many(MAX_CONCURRENT as u32).await;
     }
 }
 
@@ -103,6 +123,10 @@ fn queue_email(
     data: Vec<u8>,
 ) {
     let d = &app.diagnostics;
+    let stopped = d.stopped.lock().unwrap_or_else(|e| e.into_inner());
+    if *stopped {
+        return;
+    }
     let Some(sender) = app.email.sender.clone() else {
         return;
     };
@@ -121,16 +145,35 @@ fn queue_email(
         );
         return;
     };
+    let mut cancelled = d.cancel.subscribe();
+    drop(stopped);
     let app = app.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let to = app.diagnostics.report_to.clone();
-        let sent = tokio::time::timeout(
-            EMAIL_TIMEOUT,
-            sender.send_diagnostics(&to, &reporter, &description, FILENAME, &data),
-        )
-        .await;
+        let sent = tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|c| *c) => None,
+            sent = tokio::time::timeout(
+                EMAIL_TIMEOUT,
+                sender.send_diagnostics(&to, &reporter, &description, FILENAME, &data),
+            ) => Some(sent),
+        };
         let log = &app.admin.app_log;
+        let Some(sent) = sent else {
+            // The lifecycle context was cancelled under the request: the
+            // HTTP client's error, wrapped by SendDiagnosticsReport.
+            log.log(
+                Level::Error,
+                "general",
+                Some(&uid),
+                None,
+                "diagnostics_email_failed",
+                &meta(&[("error", CANCELLED.to_string())]),
+                "",
+            );
+            return;
+        };
         match sent {
             Ok(Ok(())) => log.log(
                 Level::Info,
@@ -161,4 +204,36 @@ fn queue_email(
             ),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DiagnosticsHandler.Stop: the lifecycle is cancelled under the mails
+    /// in flight, and Stop returns only when their workers have ended.
+    #[tokio::test]
+    async fn stop_cancels_and_waits_for_the_mails_in_flight() {
+        let d = Arc::new(Diagnostics::new(1024));
+        let permit = d.emails.clone().try_acquire_owned().expect("a free slot");
+        let mut cancelled = d.cancel.subscribe();
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            cancelled.wait_for(|c| *c).await.expect("the stop");
+            // The failed send's record is written before the worker ends.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!worker.is_finished(), "nothing cancels a send before Stop");
+        let started = std::time::Instant::now();
+        d.stop().await;
+        assert!(worker.is_finished());
+        assert!(started.elapsed() >= Duration::from_millis(70));
+        // queueEmail returns before anything else from now on.
+        assert!(*d.stopped.lock().unwrap());
+        // A second Stop finds nothing to wait for.
+        let again = std::time::Instant::now();
+        d.stop().await;
+        assert!(again.elapsed() < Duration::from_millis(50));
+    }
 }

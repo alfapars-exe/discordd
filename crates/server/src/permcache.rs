@@ -437,7 +437,7 @@ pub async fn channel_bulk(
 
 /// The caches' cleanup workers: Go's one-minute sweep for the user and
 /// server caches, five minutes for the channel cache.
-pub fn start_sweeper() {
+pub fn start_sweeper() -> tokio::task::JoinHandle<()> {
     tokio::spawn(async {
         let mut minute = tokio::time::interval(Duration::from_secs(60));
         let mut five = tokio::time::interval(Duration::from_secs(300));
@@ -452,7 +452,7 @@ pub fn start_sweeper() {
                 _ = five.tick() => CHANNEL_PERMS.entries.evict_expired(),
             }
         }
-    });
+    })
 }
 
 // ---------------------------------------------------------------- fenced fresh reads
