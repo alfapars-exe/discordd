@@ -224,8 +224,8 @@ From the review of this wave (`review-notifier.json`), all matched to Go:
   (`$SP/misc/dbg-rs-3.err`, a copy of the script as `zz-dbg-notifier.mjs`)
   failed on the script's own guard ("the friendships lock ended before
   the run was seen", a timing failure of the script on the 4 s holder of
-  that time), and its output is empty. It is a failed run, not a result. `friends`, `profile`, `notifications`, `ws`,
-  `hub-rest`, `voice-gaps`, `messages-core2`: identical.
+  that time), and its output is empty. It is a failed run, not a result.
+  `friends`, `profile`, `notifications`, `ws`, `hub-rest`, `voice-gaps`, `messages-core2`: identical.
 
 ## Wave 13b (`server/w12-misc`, verifier's points)
 
@@ -255,6 +255,16 @@ From the review of this wave (`review-notifier.json`), all matched to Go:
 - **`dbg-rs-3`** is now listed as a failed run (see "Wave 13", Runs).
 - **Cross-reference**: "What still differs" pointed to "Wave 13" as below;
   it is above.
+- **Runs on the final build** (Go on 9780, Rust on 9800, each alone):
+  `notifier`, `shutdown`, `messages-core2`, `friends`, `profile`,
+  `notifications`, `hub-rest`, `voice-gaps`: identical. `ws`: the first
+  run differed in 40 lines, all one thing: Go's automatic `idle` presence
+  frame of carol reached the four sockets after the script's `autoIdle`
+  window and was recorded in the next one (`ownerInvisible`). Rust's
+  output was byte-equal to Go's earlier one, and two reruns of both
+  servers were identical, so it is read as timing on Go's side. An earlier
+  `shutdown` run for Rust was cut off by the machine restart (empty
+  output): a failed run, replaced by the one above.
 
 ## How it was verified
 
