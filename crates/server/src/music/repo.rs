@@ -1,7 +1,9 @@
 //! repository/music_session_repository.go, music_control_repository.go and
 //! music_requester_privacy.go (the PostgreSQL branch of each query).
 
+use super::lk::pump::CtxErr;
 use super::{Head, MusicErr, Session, Track, decode_tracks, tracks_json};
+use crate::export::pgcancel::Session as DbSession;
 use crate::goresp::Sentinel;
 use sqlx::{PgConnection, PgPool, Row};
 
@@ -193,6 +195,42 @@ async fn read_head(conn: &mut PgConnection, channel_id: &str) -> Result<Option<H
 pub async fn head(pool: &PgPool, channel_id: &str) -> Result<Option<Head>, MusicErr> {
     let mut conn = pool.acquire().await.map_err(db)?;
     read_head(&mut conn, channel_id).await
+}
+
+/// MusicControlHead under a caller's context. database/sql refuses a context
+/// that is over, or that ends before a connection is free, with the
+/// context's own text; one that ends the query is pgx's (`timeout: ` in front
+/// of a deadline, pgconn/errors.go normalizeTimeoutError) and the statement
+/// is cancelled on the server.
+pub async fn head_in(
+    pool: &PgPool,
+    ctx: &super::service::CallerCtx,
+    channel_id: &str,
+) -> Result<Option<Head>, MusicErr> {
+    let ended = |e: String| MusicErr::Internal(format!("read music control head: {e}"));
+    if let Some(e) = ctx.err() {
+        return Err(ended(e.to_string()));
+    }
+    let mut session = DbSession::new(pool);
+    let mut asked = false;
+    let out = tokio::select! {
+        r = async {
+            let conn = session.conn().await.map_err(db)?;
+            asked = true;
+            read_head(conn, channel_id).await
+        } => Ok(r),
+        e = ctx.done() => Err(e),
+    };
+    match out {
+        Ok(r) => r,
+        Err(e) => {
+            session.abort();
+            Err(ended(match e {
+                CtxErr::DeadlineExceeded if asked => format!("timeout: {e}"),
+                _ => e.to_string(),
+            }))
+        }
+    }
 }
 
 /// AdoptMusicControl: insert once, then return the stored head.

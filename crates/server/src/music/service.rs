@@ -194,15 +194,34 @@ pub struct Pending {
 }
 
 impl Call {
-    /// RecheckMusicAccess.
+    /// RecheckMusicAccess (music_access_scope.go:25-32): the context's own
+    /// error first, with or without a scope; then the scope's check, which
+    /// ends with the context or after sessionRepoTimeout.
     pub async fn recheck(&self) -> Result<(), MusicErr> {
+        if let Some(e) = self.ctx.err() {
+            return Err(MusicErr::Internal(e.to_string()));
+        }
         let Some(scope) = &self.access else {
             return Ok(());
         };
-        match tokio::time::timeout(SESSION_REPO_TIMEOUT, (scope.check)()).await {
-            Ok(r) => r,
-            Err(_) => Err(MusicErr::Internal("context deadline exceeded".into())),
+        tokio::select! {
+            r = (scope.check)() => r,
+            e = self.ctx.done() => Err(MusicErr::Internal(e.to_string())),
+            _ = tokio::time::sleep(SESSION_REPO_TIMEOUT) => {
+                Err(MusicErr::Internal(CtxErr::DeadlineExceeded.to_string()))
+            }
         }
+    }
+
+    /// The call under beginMusicWork's context: the caller's, ended too by
+    /// StopAll. The guard is `defer finish()`.
+    fn owned(&self, lifetime: &CancelToken) -> (Call, ForwardGuard) {
+        let (ctx, guard) = self.ctx.child_of(lifetime);
+        let call = Call {
+            ctx,
+            ..self.clone()
+        };
+        (call, guard)
     }
     fn mark_created(&self, bot: &Arc<Bot>) {
         if let Some(scope) = &self.access {
@@ -563,10 +582,33 @@ pub struct Service {
     work_done: Notify,
     lifetime: CancelToken,
     me: Weak<Service>,
+    timing: Timing,
+    /// A test's database without a control head.
+    #[cfg(test)]
+    no_heads: AtomicBool,
+}
+
+/// The service's waits; tests shorten them.
+struct Timing {
     idle_after: Duration,
     reconnect_delays: Vec<Duration>,
-    /// The context of one reconnect attempt (12 s).
+    /// The context of one reconnect attempt.
     reconnect_timeout: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            idle_after: IDLE_LEAVE_AFTER,
+            reconnect_delays: vec![
+                Duration::ZERO,
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            ],
+            reconnect_timeout: Duration::from_secs(12),
+        }
+    }
 }
 
 /// A request identity's lock and its waiter count.
@@ -597,14 +639,14 @@ impl Service {
         voice: Arc<dyn MusicVoice>,
         media: Arc<dyn MusicMedia>,
     ) -> Arc<Service> {
-        Self::build(pool, voice, media, IDLE_LEAVE_AFTER).await
+        Self::build(pool, voice, media, Timing::default()).await
     }
 
     async fn build(
         pool: PgPool,
         voice: Arc<dyn MusicVoice>,
         media: Arc<dyn MusicMedia>,
-        idle_after: Duration,
+        timing: Timing,
     ) -> Arc<Service> {
         let mut restored = HashMap::new();
         match repo::list(&pool).await {
@@ -639,14 +681,9 @@ impl Service {
             work_done: Notify::new(),
             lifetime: CancelToken::default(),
             me: me.clone(),
-            idle_after,
-            reconnect_delays: vec![
-                Duration::ZERO,
-                Duration::from_millis(500),
-                Duration::from_secs(1),
-                Duration::from_secs(2),
-            ],
-            reconnect_timeout: Duration::from_secs(12),
+            timing,
+            #[cfg(test)]
+            no_heads: AtomicBool::new(false),
         })
     }
 
@@ -714,9 +751,28 @@ impl Service {
 
     // ------------------------------------------------------------ protocol 2
 
-    /// CheckLegacyControl.
+    /// MusicControlHead under the caller's context.
+    async fn head(&self, ctx: &CallerCtx, channel_id: &str) -> Result<Option<Head>, MusicErr> {
+        #[cfg(test)]
+        if self.no_heads.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        repo::head_in(&self.pool, ctx, channel_id).await
+    }
+
+    /// CheckLegacyControl for a caller whose context never ends.
     pub async fn check_legacy_control(&self, channel_id: &str) -> Result<(), MusicErr> {
-        if repo::head(&self.pool, channel_id).await?.is_some() {
+        self.check_legacy_control_in(&CallerCtx::default(), channel_id)
+            .await
+    }
+
+    /// CheckLegacyControl.
+    async fn check_legacy_control_in(
+        &self,
+        ctx: &CallerCtx,
+        channel_id: &str,
+    ) -> Result<(), MusicErr> {
+        if self.head(ctx, channel_id).await?.is_some() {
             return Err(MusicErr::ProtocolRequired);
         }
         Ok(())
@@ -849,7 +905,8 @@ impl Service {
     ) -> Result<(), MusicErr> {
         call.recheck().await?;
         let Some(pending) = &call.pending else {
-            self.check_legacy_control(&bot.channel_id).await?;
+            self.check_legacy_control_in(&call.ctx, &bot.channel_id)
+                .await?;
             repo::save_enqueue(&self.pool, &self.session_snapshot(bot), actor).await?;
             self.refresh_requester_cache(bot).await;
             return Ok(());
@@ -1217,9 +1274,10 @@ impl Service {
         let Some(_work) = self.begin_work() else {
             return Err(stopped_explicitly());
         };
+        let (call, _forward) = &call.owned(&self.lifetime);
         call.recheck().await?;
         if call.pending.is_none() {
-            self.check_legacy_control(channel_id).await?;
+            self.check_legacy_control_in(&call.ctx, channel_id).await?;
         }
         eprintln!(
             "INFO service.musicbot enqueue request channel_id={channel_id} user_id={user_id}"
@@ -2032,9 +2090,10 @@ impl Service {
         let Some(_work) = self.begin_work() else {
             return Err(stopped_explicitly());
         };
+        let (call, _forward) = &call.owned(&self.lifetime);
         call.recheck().await?;
         if !call.reconnect {
-            self.check_legacy_control(channel_id).await?;
+            self.check_legacy_control_in(&call.ctx, channel_id).await?;
         }
         let Some(session) = self.restored(channel_id) else {
             return Err(MusicErr::bare(Sentinel::NotFound));
@@ -2053,7 +2112,7 @@ impl Service {
             .lock_live_bot(call, &session.server_id, channel_id)
             .await?;
         if !call.reconnect
-            && let Err(e) = self.check_legacy_control(channel_id).await
+            && let Err(e) = self.check_legacy_control_in(&call.ctx, channel_id).await
         {
             return Err(e);
         }
@@ -2094,7 +2153,7 @@ impl Service {
 
     /// recoverDisconnectedBot.
     async fn recover_disconnected(self: Arc<Self>, channel_id: String) {
-        for (attempt, delay) in self.reconnect_delays.clone().into_iter().enumerate() {
+        for (attempt, delay) in self.timing.reconnect_delays.clone().into_iter().enumerate() {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
@@ -2106,7 +2165,7 @@ impl Service {
             // the deadline (music_bot_service.go:1060-1062).
             let call = Call {
                 reconnect: true,
-                ctx: CallerCtx::with_timeout(self.reconnect_timeout),
+                ctx: CallerCtx::with_timeout(self.timing.reconnect_timeout),
                 ..Call::default()
             };
             let result = self.restore(&call, &channel_id).await;
@@ -2138,7 +2197,7 @@ impl Service {
         );
         crate::logx::Rec::error("service.musicbot", "music publisher reconnect exhausted")
             .str("channel_id", &channel_id)
-            .raw("attempts", self.reconnect_delays.len())
+            .raw("attempts", self.timing.reconnect_delays.len())
             .forward();
     }
 
@@ -2211,12 +2270,11 @@ impl Service {
         let Some(_work) = self.begin_work() else {
             return Err(stopped_explicitly());
         };
-        // ctx = owned: the caller's context, ended too by StopAll.
-        let (ctx, _forward) = call.ctx.child_of(&self.lifetime);
+        let (call, _forward) = &call.owned(&self.lifetime);
         let mut err = bot_stopping();
         for _ in 0..2 {
             let lifecycle = self.lifecycle(channel_id).lock().await;
-            let head = repo::head(&self.pool, channel_id).await?;
+            let head = self.head(&call.ctx, channel_id).await?;
             if let Some(p) = &call.pending {
                 let matches = head.as_ref().is_some_and(|h| {
                     h.session_id == p.op.session_id && h.revision == p.op.expected_revision
@@ -2258,7 +2316,7 @@ impl Service {
                 Ok(bot) => bot,
                 Err(existing) => {
                     drop(lifecycle);
-                    match existing.wait_ready(&ctx).await {
+                    match existing.wait_ready(&call.ctx).await {
                         Ok(()) => {
                             call.recheck().await?;
                             return Ok(existing);
@@ -2275,7 +2333,7 @@ impl Service {
                 }
             };
             drop(lifecycle);
-            match self.connect_created_bot(call, &ctx, &bot).await {
+            match self.connect_created_bot(call, &bot).await {
                 Attempt::Ready(bot) => return Ok(bot),
                 Attempt::Failed(e) => return Err(e),
                 Attempt::Retry(e) => err = e,
@@ -2288,11 +2346,11 @@ impl Service {
     /// (music_bot_service.go:1272-1305): the connect under the caller's
     /// context, then the bot is handed out or abandoned, which releases
     /// every waiter on `ready`.
-    async fn connect_created_bot(&self, call: &Call, ctx: &CallerCtx, bot: &Arc<Bot>) -> Attempt {
+    async fn connect_created_bot(&self, call: &Call, bot: &Arc<Bot>) -> Attempt {
         let channel_id = bot.channel_id.as_str();
         let mut cerr = call.recheck().await.err();
         if cerr.is_none() {
-            cerr = self.connect_bot(call, ctx, bot).await.err();
+            cerr = self.connect_bot(call, bot).await.err();
         }
         if cerr.is_none() {
             cerr = call.recheck().await.err();
@@ -2337,7 +2395,6 @@ impl Service {
     fn connect_bot<'a>(
         &'a self,
         call: &'a Call,
-        ctx: &'a CallerCtx,
         bot: &'a Arc<Bot>,
     ) -> super::BoxFut<'a, Result<(), MusicErr>> {
         Box::pin(async move {
@@ -2353,7 +2410,7 @@ impl Service {
                 server_id: bot.server_id.clone(),
                 channel_id: bot.channel_id.clone(),
                 room_name: bot.room_name.clone(),
-                ctx: ctx.clone(),
+                ctx: call.ctx.clone(),
                 // A refusal marks the bot before the media leaves the room
                 // (music_bot_pipeline.go:73-77, 84-88): the server's answer
                 // to that Leave must not start a recovery.
@@ -2389,9 +2446,10 @@ impl Service {
                 }),
             };
             // The context is observed where Go observes it and nowhere else:
-            // the instance lookup and the join (music_bot_pipeline.go:45,
-            // 78). PublishTrack has its own 10 s; a context that ends in it
-            // leaves the room at the next re-check or not at all. The task
+            // the instance lookup, the join and every re-check
+            // (music_bot_pipeline.go:45, 73, 78, 85, 102, 119). PublishTrack
+            // has its own 10 s; a context that ends in it leaves the room at
+            // the re-check after it. The task
             // is only there to catch a panic. This future is always polled
             // to its end (web::detached, launch), so nobody can be left
             // with a room without an owner.
@@ -3030,7 +3088,7 @@ impl Service {
         let generation = st.idle_gen;
         let svc = self.arc();
         let b = bot.clone();
-        let delay = self.idle_after;
+        let delay = self.timing.idle_after;
         let task = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let s2 = svc.clone();
@@ -3240,7 +3298,7 @@ mod tests {
             Arc::new(super::super::LiveVoice),
             // No connect happens here: the media layer is never asked.
             Arc::new(super::super::media::LiveKitMedia),
-            IDLE_LEAVE_AFTER,
+            Timing::default(),
         )
         .await;
         let track = |item: &str, user: &str, name: &str, title: &str| Track {
@@ -3529,7 +3587,7 @@ mod tests {
             pool,
             Arc::new(super::super::LiveVoice),
             media,
-            IDLE_LEAVE_AFTER,
+            Timing::default(),
         )
         .await
     }
@@ -3556,7 +3614,7 @@ mod tests {
         };
         let attempt = tokio::time::timeout(
             Duration::from_secs(5),
-            service.connect_created_bot(&call, &call.ctx, &bot),
+            service.connect_created_bot(&call, &bot),
         )
         .await
         .expect("the attempt must end with its context");
@@ -3582,11 +3640,12 @@ mod tests {
     }
 
     /// PublishTrack does not observe the context (localparticipant.go:
-    /// 196-206), nor does anything after it: a context that ends while the
-    /// track is being published leaves a bot in the room, ready
-    /// (music_bot_pipeline.go:101-139, music_bot_service.go:1286-1297).
+    /// 196-206), but the re-check after it does, with or without an access
+    /// scope (music_access_scope.go:26-28, music_bot_service.go:1277-1279):
+    /// a context that ended while the track was being published abandons
+    /// the bot and leaves the room.
     #[tokio::test]
-    async fn a_context_that_ends_in_the_publication_keeps_the_room() {
+    async fn a_context_that_ends_in_the_publication_leaves_the_room() {
         let left = Arc::new(AtomicBool::new(false));
         let service = service_with(Arc::new(LateMedia(left.clone()))).await;
         let bot = Arc::new(Bot::new("chan", "srv"));
@@ -3596,11 +3655,191 @@ mod tests {
             ctx: CallerCtx::with_timeout(Duration::from_millis(50)),
             ..Call::default()
         };
-        let attempt = service.connect_created_bot(&call, &call.ctx, &bot).await;
-        assert!(matches!(attempt, Attempt::Ready(_)));
-        assert!(call.ctx.err().is_some());
-        assert!(!left.load(Ordering::SeqCst));
-        assert!(bot.st().room.is_some());
+        match service.connect_created_bot(&call, &bot).await {
+            Attempt::Failed(e) => {
+                assert_eq!(
+                    e.text(),
+                    "livekit connect failed: context deadline exceeded"
+                );
+            }
+            _ => panic!("the attempt must fail"),
+        }
+        assert!(left.load(Ordering::SeqCst));
+        assert!(bot.stopping());
+        assert!(!service.maps().bots.contains_key("chan"));
+    }
+
+    /// A context that is over before the join fails at the re-check in
+    /// front of it, as Go's bare context error, and marks the bot
+    /// (music_bot_pipeline.go:73-77). A check in progress ends with it too.
+    #[tokio::test]
+    async fn a_recheck_ends_with_the_context() {
+        let seen = Arc::new(Mutex::new(None));
+        let bot = Arc::new(Bot::new("chan", "srv"));
+        let service = service_with(Arc::new(RecheckMedia(seen.clone(), bot.clone()))).await;
+        let over = Call {
+            ctx: CallerCtx::with_timeout(Duration::ZERO),
+            ..Call::default()
+        };
+        let want = Err(MusicErr::Internal("context deadline exceeded".into()));
+        assert_eq!(service.connect_bot(&over, &bot).await, want);
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+
+        let call = Call {
+            access: Some(AccessScope::new(Box::new(|| {
+                Box::pin(std::future::pending())
+            }))),
+            ..Call::default()
+        };
+        let cancel = call.ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel.cancel();
+        });
+        let r = tokio::time::timeout(Duration::from_secs(2), call.recheck())
+            .await
+            .expect("the check must end with the context");
+        assert_eq!(r, Err(MusicErr::Internal("context canceled".into())));
+    }
+
+    fn fast() -> Timing {
+        Timing {
+            reconnect_delays: vec![Duration::ZERO, Duration::from_millis(20)],
+            reconnect_timeout: Duration::from_millis(200),
+            ..Timing::default()
+        }
+    }
+
+    /// A paused session of a channel, as a disconnect leaves it; without a
+    /// queue, so that the recovery has nothing to play.
+    fn pause(service: &Service, channel: &str) {
+        let session = Session {
+            session_id: String::new(),
+            channel_id: channel.into(),
+            server_id: "srv".into(),
+            queue: Vec::new(),
+            repeat_mode: "off".into(),
+            revision: 0,
+        };
+        service.maps_mut().restored.insert(channel.into(), session);
+    }
+
+    /// recoverDisconnectedBot (music_bot_service.go:1047-1084) against a
+    /// database that accepts and never answers: getOrCreateBot reads the
+    /// control head under the attempt's context and with the channel's
+    /// lifecycle stripe held (music_bot_service.go:1201-1206), so each
+    /// attempt, and the stripe with it, ends with those 12 s.
+    #[tokio::test]
+    async fn a_recovery_ends_with_its_context_when_the_database_hangs() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        // The listing at the start gives up with the pool.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(4))
+            .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/none"))
+            .expect("lazy pool");
+        let voice = Arc::new(super::super::LiveVoice);
+        let service = Service::build(pool, voice, Arc::new(WaitingMedia), fast()).await;
+        pause(&service, "chan");
+        let started = std::time::Instant::now();
+        let recovery = tokio::spawn(service.clone().recover_disconnected("chan".into()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(service.lifecycle("chan").try_lock().is_err());
+        tokio::time::timeout(Duration::from_secs(2), recovery)
+            .await
+            .expect("two attempts of 200 ms each")
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert!(service.lifecycle("chan").try_lock().is_ok());
+        assert!(service.restored("chan").is_some());
+    }
+
+    /// repo's text for a head read whose context is over before it starts.
+    #[tokio::test]
+    async fn a_head_read_reports_the_context() {
+        let service = service_with(Arc::new(WaitingMedia)).await;
+        let ctx = CallerCtx::with_timeout(Duration::ZERO);
+        assert_eq!(
+            service.head(&ctx, "chan").await.err(),
+            Some(MusicErr::Internal(
+                "read music control head: context deadline exceeded".into()
+            ))
+        );
+    }
+
+    /// Joins fail until the `.1`th; each notes the time its context has.
+    struct FlakyMedia(Mutex<Vec<Duration>>, usize);
+
+    impl MusicMedia for FlakyMedia {
+        fn connect(
+            &self,
+            req: ConnectRequest,
+        ) -> super::super::BoxFut<'_, Result<Arc<dyn MediaRoom>, ConnectErr>> {
+            let left = req.ctx.deadline.expect("a recovery's context has one")
+                - tokio::time::Instant::now();
+            let n = {
+                let mut seen = self.0.lock().unwrap();
+                seen.push(left);
+                seen.len()
+            };
+            let ok = n == self.1;
+            Box::pin(async move {
+                if ok {
+                    return Ok(Arc::new(LateRoom(Arc::default())) as Arc<dyn MediaRoom>);
+                }
+                Err(ConnectErr::Failed {
+                    text: "livekit connect: no".into(),
+                    deadline: false,
+                })
+            })
+        }
+    }
+
+    /// The attempts of recoverDisconnectedBot: a new context for each, the
+    /// next one after a failure, none after a success or without a paused
+    /// queue, and the queue kept when all of them failed.
+    #[tokio::test]
+    async fn recovery_tries_again_until_it_joins() {
+        for (joins_at, attempts) in [(2, 2), (1, 1), (9, 2)] {
+            let media = Arc::new(FlakyMedia(Mutex::default(), joins_at));
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(50))
+                .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+                .expect("lazy pool");
+            let voice = Arc::new(super::super::LiveVoice);
+            let service = Service::build(pool, voice, media.clone(), fast()).await;
+            service.no_heads.store(true, Ordering::SeqCst);
+            service.clone().recover_disconnected("chan".into()).await;
+            assert!(media.0.lock().unwrap().is_empty(), "nothing to recover");
+
+            pause(&service, "chan");
+            service.clone().recover_disconnected("chan".into()).await;
+            let seen = media.0.lock().unwrap().clone();
+            assert_eq!(seen.len(), attempts);
+            for left in seen {
+                assert!(
+                    left > Duration::from_millis(100),
+                    "a used context: {left:?}"
+                );
+            }
+            let joined = joins_at <= attempts;
+            assert_eq!(service.lookup_bot("chan").is_some(), joined);
+            assert_eq!(service.restored("chan").is_none(), joined);
+        }
+        let real = Timing::default();
+        let ms: Vec<u128> = real
+            .reconnect_delays
+            .iter()
+            .map(|d| d.as_millis())
+            .collect();
+        assert_eq!(ms, [0, 500, 1000, 2000]);
+        assert_eq!(real.reconnect_timeout, Duration::from_secs(12));
     }
 
     /// A media layer that asks for the re-check as the real one does, and
@@ -3634,7 +3873,7 @@ mod tests {
             }))),
             ..Call::default()
         };
-        let e = service.connect_bot(&call, &call.ctx, &bot).await;
+        let e = service.connect_bot(&call, &bot).await;
         assert_eq!(e, Err(MusicErr::bare(Sentinel::Forbidden)));
         assert_eq!(*seen.lock().unwrap(), Some(true));
     }
@@ -3644,7 +3883,7 @@ mod tests {
     #[tokio::test]
     async fn the_music_lifetime_cancels_the_join() {
         let service = service_with(Arc::new(WaitingMedia)).await;
-        let (ctx, _guard) = CallerCtx::default().child_of(&service.lifetime);
+        let (call, _guard) = Call::default().owned(&service.lifetime);
         let bot = Arc::new(Bot::new("chan", "srv"));
         service.maps_mut().bots.insert("chan".into(), bot.clone());
         let s2 = service.clone();
@@ -3654,7 +3893,7 @@ mod tests {
         });
         let attempt = tokio::time::timeout(
             Duration::from_secs(5),
-            service.connect_created_bot(&Call::default(), &ctx, &bot),
+            service.connect_created_bot(&call, &bot),
         )
         .await
         .expect("the lifetime must end the attempt");
