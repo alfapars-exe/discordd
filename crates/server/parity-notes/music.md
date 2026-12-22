@@ -217,17 +217,17 @@ The LiveKit Rust SDK listener on libwebrtc is gone. `subscriber.rs` now runs on 
 | P6 | Payload bytes of the two uncut runs, with either ffmpeg. | equal |
 | P7 | The track's `mid`, and of its codec entry mime type, mid, cid and layers, besides the fields compared before. | equal |
 
-The plan's bound for P5 was 6 packets in 100 ms. That is what the schedule itself gives (a packet late by less than a frame, then five on time; music_bot_clock.go:43-48), and the network's jitter makes it 7 now and then, for Go as for Rust. `codecs[].fmtp` of P7 does not exist: LiveKit's SimulcastCodecInfo has no such field. The offer's fmtp is in `received`.
+The plan's bounds for P5 were 6 packets in 100 ms and a mean within 0.5 ms in every track. Both were widened after runs failed them, Go's first. Six is what the schedule itself gives (a packet late by less than a frame, then five on time; music_bot_clock.go:43-48): at the bot's write neither server went above it, at the listener jitter adds one. Of 147 tracks heard from Go (21 runs) 8 had 7 packets and 2 a mean off by more than 0.5 ms; of 133 from Rust (19 runs) 2 had 7 and one 10, and one mean was off. Those were made while the machine was building. The Rust track with 10 (real ffmpeg, v1.9.12) had seven gaps over 40 ms in a row, and the one off the mean was 28 ms because the script was changed under that run; such a stall fails the check as it stands now, too. The pairs made last, with the script as committed, hold every bound of the table. `codecs[].fmtp` of P7 does not exist: LiveKit's SimulcastCodecInfo has no such field. The offer's fmtp is in `received`.
 
 **Seen to fail**, with a Rust bot broken for the purpose and v1.9.12: one page not sent (P1: "packet 499 ... is page 93 of run 2"); a timestamp step of 961, and a packet written over by the next (P3: steps [961] and [960, 1920]); no pause gate (P2: `nonePaused` false, last packet 2,025 ms after the answer). `music-packets.test.mjs` has the rest.
 
-**Read again by Go.** `tools/lk-packets-ref.go decrypt` opens the raw frames of a recorded run with the SDK's DecryptGCMAudioSample: in five runs (Go and Rust bot, stand-in and real ffmpeg, both LiveKit versions) all 5,481 hashes are the listener's, and the 12 frames it took for injected ones are.
+**Read again by Go.** `tools/lk-packets-ref.go decrypt` opens the raw frames of a recorded run with the SDK's DecryptGCMAudioSample: in five runs (Go and Rust bot, stand-in and real ffmpeg, both LiveKit versions) all 5,481 hashes are the listener's, and the 12 frames it took for injected ones are. `ogghash` gives the pages of a stand-in stream (300) and of one of the real ffmpeg (301) with pion's oggreader: the hashes are those of the page log, in order.
 
 **After the last listener left.** The voice service then drops the room's key (voice_e2ee.go:74-95), and until StopAllForChannel, a goroutine of its own, has the bot leave, a bot that still sends makes a new one with index 0 (voice_e2ee.go:45-53, music_bot_e2ee.go:31-48). One Rust run sent two such packets; Go's code has the same window, but the runs did not show one. What arrives after that moment is not compared.
 
 **The 26.5 dB window.** After B1, one run of Rust on v1.13.11 had a 100 ms window of track D with 26.5 dB between the channels where the script asks 30. The listener did that, not the bot. libwebrtc's jitter buffer stretches time: that run inserted 12,134 samples and removed 1,737 with no packet lost. A splice takes one lag for both channels, and a whole number of periods of the left channel's 660 Hz is not one of the right's 880 Hz.
 
-- The old listener again on v1.13.11, 20 runs a server: the least of track D was 28.3 to 39.2 dB for Go (one run of 20 below 30) and 33.3 to 56.3 for Rust (none; one of its other tracks was below 30 once).
+- The old listener again on v1.13.11, 20 whole runs a server (a 21st of Rust stopped on a failed DNS lookup, see below): the least of track D was 28.3 to 39.2 dB for Go (one run of 20 below 30) and 33.3 to 56.3 for Rust (none; one of its other tracks was below 30 once).
 - The new listener, which plays the packets as they are: 51.7 to 62.2 dB for track D in every run of either server, with P1 saying that the packets are ffmpeg's.
 - Offline (`tools/music-audio/tests/stretch.rs`): D's packets decoded after C's, at all five positions of the window among the packets, never below 51.7 dB; with one splice of 2, 4, 5, 7 or 8 periods of 660 Hz 33.7 to 35.5 dB, with 3, 6 or 9 (whole periods of 880 Hz too) above 53. Values below 30 were only seen live; they take more than the one clean splice modelled there.
 
@@ -250,8 +250,10 @@ On Linux the server, LiveKit and the listener share one network namespace, so "a
 
 **Tools.** `sniff.py` (RTP headers, DTLS profiles, ICE-TCP; ports and interface are arguments) and `blackhole.py` (drops LiveKit's UDP) come from the gates; `music-packets.mjs <lines> <pages> [sniff [writes]]` does what their `compare.py` did, on a recorded run, and `lk-packets-ref.go` has their Go modes `decrypt` and `ogghash`.
 
-### Difference for plan section 20
+### Differences for plan section 20
 
+- On Windows a lookup that fails for the moment is asked once more by Go (GetAddrInfoW, WSATRY_AGAIN, two attempts: net/lookup_windows.go:127-133, dnsconfig_windows.go:16-17); std's `to_socket_addrs` asks once. The URL guard (music_url_guard.go:190, `metadata.rs` validate_url_network; 5 s at playback and the same error text in both, music_bot_pipeline.go:478) can so refuse a track in Rust that Go would play. One of about 45 Rust runs lost a track to "DNS lookup failed", none of about 55 of Go. Whether that lookup's error was WSATRY_AGAIN was not logged, so the cause is likely, not shown. Not changed here.
+- A queued Play is answered later in Rust, see "Linux" above.
 - On Windows ffmpeg runs further ahead of the bot. Its pipe takes less in Go than in Rust: when A was cut by the seek the test's ffmpeg was 13 to 14 pages ahead of the bot with Go (about 5 KB) and 147 with Rust, which is as far as its own pace lets it. On Linux both are at 148. Nothing outside shows it: a seek, skip or stop throws the pages away.
 
 ## Binary size
@@ -332,7 +334,7 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 - parity notes: this file (the wave-7 history), `w12-linux.md`, `w13-lk-deps.md`;
 - the licence gate's forbidden names (`tools/licence-gate.mjs`), and the comment of its CI step and the README text about it;
-- `Dockerfile.rust:94-99`, a "not included yet" comment (a deploy file, not edited here);
+- `Dockerfile.rust:107-111`, a "not included yet" comment (a deploy file, not edited here);
 - `migration/` (the Flutter client's libwebrtc.dll evidence; not the server).
 
 **Wave 2.**

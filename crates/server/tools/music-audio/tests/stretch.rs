@@ -1,4 +1,4 @@
-//! Why the listener does not stretch time. The one on libwebrtc did, as a
+//! Why the listener does not stretch time. The one before it did, as a
 //! browser does: its jitter buffer now and then took a pitch period out of
 //! the sound or put one in, faded over that period. Track D, more than 50 dB
 //! between the channels in every 100 ms window when its packets are played
