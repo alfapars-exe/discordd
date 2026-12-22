@@ -1910,6 +1910,13 @@ impl Transport {
     /// connection, else into the pool unless the host has its idle share.
     fn put_idle(self: &Arc<Self>, mut conn: Conn) {
         conn.reused = true;
+        // tryPutIdleConn decides first (transport.go:2618-2623): a
+        // connection no request waits for and the pool has no room for
+        // (errTooManyIdleHost, :1208-1210) ends the read loop there, and
+        // nothing looks at it again, so nothing is logged.
+        if !self.keeps() {
+            return;
+        }
         // The read loop looks at the connection as soon as nothing is
         // expected on it: bytes that are already there are an answer nobody
         // asked for, logged, and the connection is closed.
@@ -1943,6 +1950,13 @@ impl Transport {
             conn,
             _watch: watch,
         });
+    }
+
+    /// Whether tryPutIdleConn would keep a connection now: a request that
+    /// still waits takes it, else the pool has room for it.
+    fn keeps(&self) -> bool {
+        let pool = self.pool.lock().expect("pool");
+        pool.waiters.iter().any(|w| w.waiting()) || pool.idle.len() < MAX_IDLE
     }
 
     /// Transport.CloseIdleConnections.

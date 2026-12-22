@@ -3,8 +3,9 @@
 // Writes vectors for crates/server/src/uploads/httpproxy.rs: what
 // golang.org/x/net/http/httpproxy (the package http.ProxyFromEnvironment
 // uses) answers for a list of HTTPS_PROXY, HTTP_PROXY and NO_PROXY values
-// and request URLs. Host names are ASCII only: the Rust port does no IDNA.
-// Run from server/:
+// and request URLs, non-ASCII names included, and the name net/http dials
+// for a proxy URL (canonicalAddr's idnaASCIIFromURL, transport.go). Run from
+// server/:
 //
 //	GOFLAGS=-mod=mod GOPROXY=off go run ../crates/server/tools/httpproxy-vectors.go > ../crates/server/tests/httpproxy_go_vectors.json
 package main
@@ -14,8 +15,10 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"unicode/utf8"
 
 	"golang.org/x/net/http/httpproxy"
+	"golang.org/x/net/idna"
 )
 
 type vector struct {
@@ -47,6 +50,9 @@ var noProxy = []string{
 	// contract/parity/gif.mjs: entries that look like api.klipy.com and do
 	// not name it.
 	"*.klipy.org, klipy.com:8443 ,.api.klipy.com,10.0.0.0/8,[::1],api.klipy.com.evil.test,api.klipy.com:80",
+	// Names that are not ASCII: compared in their IDNA form.
+	"bücher.example", "*.bücher.example", ".BÜCHER.example", "xn--bcher-kva.example", "bücher.example:8443",
+	"ⓑücher.example", "a\u200db.example", "例え.テスト", "xn--r8jz45g.xn--zckzah", "bü_cher.example", "-bücher.example",
 }
 
 var targets = []string{
@@ -59,6 +65,38 @@ var targets = []string{
 	"https://LOCALHOST/", "https://localhost./", "https://127.0.0.1/", "https://127.9.9.9:1/",
 	"https://[::1]/", "https://[::1]:80/", "https://[::ffff:127.0.0.1]/", "https://10.1.2.3/",
 	"https://[fe80::1%25eth0]/", "ftp://api.klipy.com/", "https://com/",
+	"https://bücher.example/", "https://xn--bcher-kva.example/", "https://sub.bücher.example/",
+	"https://BÜCHER.example/", "https://bücher.example:8443/", "https://a\u200db.example/",
+	"https://例え.テスト/", "https://bü_cher.example/", "https://-bücher.example/",
+}
+
+// Proxy URLs whose host net/http converts before it dials.
+var hopProxies = []string{
+	"http://proxy.test:3128", "http://bücher.example:3128", "https://BÜCHER.example", "socks5://例え.テスト",
+	"http://ⓑücher.example:1", "http://a\u200db.example:1", "http://bü_cher.example:1", "http://-bücher.example:1",
+	"http://xn--bcher-kva.example:1", "http://[2001:db8::2]:3128", "http://1.2.3.4:3128",
+}
+
+type hop struct {
+	Proxy string `json:"proxy"`
+	Host  string `json:"host"`
+}
+
+// net/http's idnaASCII.
+func idnaASCII(v string) string {
+	ascii := true
+	for i := 0; i < len(v); i++ {
+		if v[i] >= utf8.RuneSelf {
+			ascii = false
+		}
+	}
+	if ascii {
+		return v
+	}
+	if a, err := idna.Lookup.ToASCII(v); err == nil {
+		return a
+	}
+	return v
 }
 
 var proxies = []string{
@@ -102,7 +140,21 @@ func main() {
 			add(p, p, "", true, t)
 		}
 	}
-	os.Stdout.WriteString("{\"vectors\":[\n")
+	var hops []hop
+	for _, p := range hopProxies {
+		u, err := url.Parse(p)
+		if err != nil {
+			panic(err)
+		}
+		hops = append(hops, hop{Proxy: p, Host: idnaASCII(u.Hostname())})
+	}
+	hopLine, err := json.Marshal(hops)
+	if err != nil {
+		panic(err)
+	}
+	os.Stdout.WriteString("{\"hops\":")
+	os.Stdout.Write(hopLine)
+	os.Stdout.WriteString(",\n\"vectors\":[\n")
 	for i, v := range out {
 		line, err := json.Marshal(v)
 		if err != nil {

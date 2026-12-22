@@ -210,14 +210,21 @@ impl<U: Wire> Tls<U> {
         let n = self.session.read_tls(&mut rest).map_err(failed)?;
         self.pos += n;
         if let Err(e) = self.session.process_new_packets() {
-            // The alert goes out if the socket takes it at once. A peer
+            // The alert goes out if the socket takes it at once. A first
+            // record of type 0x80 (an SSLv2 hello) gets crypto/tls's
+            // protocol_version alert, in a TLS 1.0 record as nothing was
+            // negotiated yet (conn.go:645-648, :1014-1018). Any other peer
             // whose first bytes are not a TLS record gets none: crypto/tls
             // only closes on "first record does not look like a TLS
-            // handshake".
-            let stranger = self.session.protocol_version().is_none()
+            // handshake" (:664-670).
+            let first = self.session.protocol_version().is_none();
+            let sslv2 = first && self.start.first() == Some(&0x80);
+            let stranger = first
                 && matches!(self.start[..], [kind, major, _] if !matches!(kind, 0x15 | 0x16) || major >= 0x10);
             let out = self.outgoing();
-            if !stranger {
+            if sslv2 {
+                self.under.try_write(&SSLV2_ALERT);
+            } else if !stranger {
                 self.under.try_write(&out);
             }
             return Err(Stop::Failed(e.to_string()));
@@ -730,6 +737,11 @@ async fn socks5<W: Wire>(
     read_exact(wire, &mut rest, deadline).await
 }
 
+/// crypto/tls's sendAlert(alertProtocolVersion) before any version was
+/// agreed: an alert record (21) of version 3.1, fatal (2), protocol_version
+/// (70).
+const SSLV2_ALERT: [u8; 7] = [0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x46];
+
 // ---------------------------------------------------------------- trust
 
 /// crypto/x509's certFiles and certDirectories for Linux.
@@ -780,19 +792,27 @@ pub(super) fn pem_roots(files: &[String], directories: &[String]) -> rustls::Roo
 /// uses webpki-roots there, as the server's other outbound clients do.
 pub(super) fn system_roots() -> rustls::RootCertStore {
     if cfg!(target_os = "linux") {
-        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let files: Vec<String> = match env("SSL_CERT_FILE") {
-            Some(file) => vec![file],
-            None => CERT_FILES.iter().map(|f| f.to_string()).collect(),
-        };
-        let directories: Vec<String> = match env("SSL_CERT_DIR") {
-            Some(list) => list.split(':').map(str::to_string).collect(),
-            None => CERT_DIRECTORIES.iter().map(|d| d.to_string()).collect(),
-        };
-        pem_roots(&files, &directories)
+        let env = |name: &str| std::env::var(name).ok();
+        linux_roots(env("SSL_CERT_FILE"), env("SSL_CERT_DIR"))
     } else {
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
     }
+}
+
+/// root_unix.go loadSystemRoots for the values of SSL_CERT_FILE and
+/// SSL_CERT_DIR: a file that is set replaces the list of usual files, a
+/// directory list that is set (":"-separated) replaces the usual
+/// directories; an empty value counts as unset.
+pub(super) fn linux_roots(file: Option<String>, dirs: Option<String>) -> rustls::RootCertStore {
+    let files: Vec<String> = match file.filter(|v| !v.is_empty()) {
+        Some(file) => vec![file],
+        None => CERT_FILES.iter().map(|f| f.to_string()).collect(),
+    };
+    let directories: Vec<String> = match dirs.filter(|v| !v.is_empty()) {
+        Some(list) => list.split(':').map(str::to_string).collect(),
+        None => CERT_DIRECTORIES.iter().map(|d| d.to_string()).collect(),
+    };
+    pem_roots(&files, &directories)
 }
 
 // ---------------------------------------------------------------- dialConn
@@ -976,10 +996,12 @@ fn handshake_error(stop: Stop) -> String {
     }
 }
 
-/// net/http's canonicalAddr for a proxy URL: its host, and its port or the
-/// one its scheme implies ("" for a scheme net/http does not know).
-fn hop(proxy: &Url) -> (String, String) {
-    let host = String::from_utf8_lossy(&proxy.hostname()).into_owned();
+/// net/http's canonicalAddr for a proxy URL: its host in its IDNA form
+/// (idnaASCIIFromURL, transport.go:3215-3229), which is the name dialled and
+/// the server name of an https proxy's handshake, and its port or the one
+/// its scheme implies ("" for a scheme net/http does not know).
+pub(super) fn hop(proxy: &Url) -> (String, String) {
+    let host = httpproxy::idna_ascii(&String::from_utf8_lossy(&proxy.hostname()));
     let mut port = String::from_utf8_lossy(&proxy.port()).into_owned();
     if port.is_empty() {
         port = httpproxy::scheme_port(&proxy.scheme).to_string();
