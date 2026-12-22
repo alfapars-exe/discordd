@@ -321,13 +321,15 @@ async function orphan(kind) {
   // the database, so on a shared cluster it may name (and wait on) another
   // database's live owner instead of the orphan. The verdict therefore goes
   // by log order: once a busy record names the orphan, the next record must
-  // be the reclaim, never before 60 s; if no busy record ever named the
-  // orphan, the run is inconclusive rather than a difference.
+  // be the reclaim, never before 60 s; if no busy record named the orphan
+  // once it was idle for 60 s, nothing could reclaim it and the run is
+  // inconclusive rather than a difference.
   const seq = events(s).filter((e) => e.name === "busy" || e.name === "reclaimed");
   const pidOf = (e) => Number(e.line.match(/holder_pid=(\d+)/)?.[1] ?? 0);
   const busyHolders = seq.filter((e) => e.name === "busy").map(pidOf);
   const others = busyHolders.filter((pid) => pid !== h0?.pid).length;
-  const sawOrphan = busyHolders.includes(h0?.pid);
+  const idleMs = (e) => Date.parse(e.line.match(/time=(\S+)/)?.[1]) - Date.parse(e.line.match(/holder_last_change=(\S+)/)?.[1]);
+  const sawOrphan = seq.some((e) => e.name === "reclaimed" || (e.name === "busy" && pidOf(e) === h0?.pid && idleMs(e) >= 62000));
   const ri = seq.findIndex((e) => e.name === "reclaimed");
   const verdict = !sawOrphan ? "inconclusive: only other databases' owners named"
     : ri > 0 && seq[ri - 1].name === "busy" && pidOf(seq[ri - 1]) === h0?.pid && pidOf(seq[ri]) === h0?.pid && sinceIdle >= 60000 ? "reclaimed right after a busy record naming the orphan"

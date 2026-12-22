@@ -16,7 +16,14 @@ POSTGRES_CONN_MAX_IDLE_SECONDS, TRUSTED_PROXIES, a non-PostgreSQL
 DATABASE_URL, sslmode without TLS, HICHAT_BACKEND_OWNER_WAIT,
 BACKUP_DAILY_KEEP, ALLOW_LIVEKIT_*, a dead database port, UPLOAD_DIR over a
 file), and `portBusy` (another listener holds SERVER_PORT; the bind fails
-after the boot). Go and Rust are run one after the other and the two JSON
+after the boot). Added at the end of the branch: `providers` (email and
+Hetzner enabled), `livekit` (the platform instance seeded, then its
+credentials rotated; nothing listens on LIVEKIT_URL), `families` (what
+answers on 127.0.0.1 and [::1] for SERVER_HOST 0.0.0.0, empty and
+localhost), `maintenance` (HICHAT_MAINTENANCE=1), `minute` (the `runtime
+stats` record after one minute), `sweep` (the boot sweep with an old link
+preview and an orphaned attachment) and 13 more `config.*` cases (paths,
+export storage, TRUSTED_PROXIES forms, port and host values). Go and Rust are run one after the other and the two JSON
 outputs are compared scenario by scenario: every scenario is equal. The
 build before this branch printed `FATAL could not bind SERVER_HOST:SERVER_PORT`
 on stderr where Go prints `server listening` and then
@@ -75,8 +82,8 @@ LIVEKIT_URL empty, as the harness does); net/http's server has no ErrorLog,
 and the standard logger would carry only `http: panic serving` and TLS
 handshake errors, which these scenarios do not cause. Rust prints no
 library line either: sqlx, hyper and the other crates log through the
-`log`/`tracing` facades, and no logger or subscriber is installed. A LiveKit-enabled
-start and a handler panic were not compared.
+`log`/`tracing` facades, and no logger or subscriber is installed. A handler
+panic was not compared.
 
 Legacy `msg k=v` lines (startup.rs, voice/collector.rs, ops/backup.rs)
 go through `logx::line`, which splits the message from the attributes; an
@@ -87,17 +94,59 @@ update server livekit refs`; without this they were left out). Runtime
 lines outside these scenarios that other modules still print with
 `eprintln!` in the older `LEVEL component msg` form were not converted.
 
-Not ported, documented:
+Known difference: Rust prints one extra stderr line (BOOT_NOTE) when pprof
+is requested, because there is no pprof in Rust.
 
-- HICHAT_MAINTENANCE's listener (main.go:53-57): not used by any deploy
-  here; Rust ignores the variable.
-- EnsureDataExportStorage at boot (main.go:158-161): the export storage is
-  checked when an export runs.
-- The pprof BOOT_NOTE line Rust prints on stderr when pprof is requested
-  (there is no pprof in Rust); Go prints nothing extra.
-- netip.ParseAddr's text for a bad single address in TRUSTED_PROXIES:
-  prefixes are ported (bad bits / prefix length out of range), the bare
-  address form is not.
+### Records of the running process
+
+- `runtime stats` (server/health.go:347-376), one per minute, was an
+  `INFO metrics ...` line on stderr. It is a record on stdout now;
+  `http_routes` is a map (`logx::Val::Map`): `map[route:map[...]]` in text,
+  an object in JSON. `maps_print_like_go` compares two lines Go printed
+  (`tests/logx_map_go_vectors.txt`), and `minute` compares the record. Its
+  numbers are masked (they are the runtime's own); sqlx has no counterpart
+  for the db wait and closed counters, which stay 0.
+- The sweep's records (server/maintenance.go), the queue waker's warning,
+  the export purge, `email service enabled` and the Hetzner record.
+- `readiness degraded` / `readiness recovered` (server/health.go:247-257)
+  did not exist in Rust. `readiness_logs_only_its_transitions`.
+
+## Listener, maintenance mode, storage, signals
+
+- Listening (`src/listen.rs`). Go's `net.Listen("tcp", host:port)` opens one
+  dual-stack socket for an empty, 0.0.0.0 or :: host. Rust answered only on
+  IPv4 for the default SERVER_HOST=0.0.0.0. Names use their first IPv4
+  address. Error texts are net's (`listen tcp: address 70000: invalid
+  port`). An IPv4 peer of the dual-stack socket is unmapped, so client
+  addresses read as before. `a_wildcard_host_listens_on_both_families`,
+  `listen_errors_read_like_go`, `families`. Not checked: the text of a
+  failed host name lookup.
+- HICHAT_MAINTENANCE=1 (server/main.go:53-58, maintenance_mode.go):
+  `src/maintenance_mode.rs`, `only_the_health_check_is_answered`.
+- EnsureDataExportStorage at boot (main.go:158-161): a bad DATA_EXPORT_DIR
+  is fatal at boot. The directories are made with Go's modes (upload 0750,
+  export 0700).
+- TRUSTED_PROXIES addresses: `src/netip.rs`, a port of netip.ParseAddr with
+  43 vectors from Go 1.27.5 (`tests/netip_go_vectors.jsonl`).
+- SIGTERM or SIGINT before the stop handlers are installed, as PID 1:
+  the kernel ignores a default action for PID 1, and Go's dieFromSignal
+  (runtime/signal_unix.go:963-996) then exits with 128+signal.
+  `die_from_signal_as_init` (`src/main.rs`) does the same. Run in a Linux
+  container without network, HICHAT_MAINTENANCE=1, both binaries: PID 1
+  SIGTERM 143, SIGINT 130; under `--init` SIGTERM 143. Equal. There is no
+  automatic check for this one; a build that exited 2 was caught by this
+  run.
+
+## Left as it is
+
+- About 200 `eprintln!` lines of other modules (runtime errors, not in any
+  scenario above) still print `LEVEL component msg` on stderr where Go logs
+  a record on stdout. They are outside this branch's files.
+- Go refuses a dial to a dead loopback port at once on Windows (net turns
+  SYN retransmission off for it), Rust after about 2 s. A stop within those
+  2 s therefore cuts the metrics collector's first collection in Rust, which
+  ends without `stopped`, as Go's does when it is cut there.
+- HICHAT_MUSIC_WORKER_TOKEN's bridge is not ported.
 
 ## Startup database work
 
@@ -157,7 +206,7 @@ keeps the session well inside its own 30 s idle_session_timeout.
 
 ## Pool (item 4)
 
-| setting | Go database/sql | Rust sqlx 0.8 |
+| setting | Go database/sql | Rust sqlx 0.9.0 |
 | --- | --- | --- |
 | POSTGRES_MAX_OPEN_CONNS (8, 2..256) | SetMaxOpenConns: hard cap, owner included | max_connections, owner included |
 | POSTGRES_MAX_IDLE_CONNS (= open) | SetMaxIdleConns: putConnDBLocked closes a returned connection when the idle list is full; 0 keeps none | `after_release` returns false when `num_idle() >= max_idle`: the connection is closed instead of kept. Was ignored before this branch. |
@@ -259,13 +308,44 @@ branch's files; not done. Windows is not affected.
 - `a_mime_types_file_with_stray_bytes_loads` (src/landing.rs): loadMimeFile
   on a file with 0xE9/0xFF/0xFE bytes still loads its entries.
 
-The Unix-only cases were run in a Linux container (local `rust` image,
-`--network none`, the offline registry mounted read-only): `cargo test
---release --offline` filtered to the eight tests of this branch's items 4-6
+The whole suite was run in a Linux container (local `rust` image,
+`--network none`, the offline registry mounted read-only): 519 passed, 0
+failed, 2 ignored. An earlier run was filtered to the eight tests of this branch's items 4-6
 (`look_path_and_run_errors_follow_go`, `a_non_utf8_upload_dir_is_not_kept`,
 `a_missing_program_reads_like_go`, `a_refused_dial_reads_like_go`,
 `a_mime_types_file_with_stray_bytes_loads`,
 `a_utf8_upload_dir_reaches_the_filesystem_unchanged`,
 `the_idle_cap_counts_connections_on_their_way_back`,
-`legacy_lines_split_into_message_and_attributes`): 8 passed. The rest of
-the suite was not run on Linux.
+`legacy_lines_split_into_message_and_attributes`): 8 passed.
+
+## Parity runs on the final build
+
+2026-12-22, Go then Rust, one script at a time, while other parity runs
+loaded the same machine and PostgreSQL cluster. Every script in
+contract/parity was run; no differing line except:
+
+- `outbound` 3 lines (ALPN `h2`), `forms` 8 lines and `frontend` 112 lines
+  (`none`: 146, Go's API-only build): the known differences of those
+  scripts. The frontend output is identical to that of the build before
+  this branch, in both modes.
+- `path-ids` 4 lines, 8 in a second run: only the seconds left in `please
+  wait N second(s)`, one apart in either direction. `dms` showed one such
+  pair in its first run and none in the second.
+- `shutdown`: in its first run Go printed two more records after `server
+  stopped gracefully` (`data export archive worker recovery failed` and
+  `link preview sweep failed`, `sql: database is closed`). Go does not wait
+  for a sweep that is still running when it stops (maintenance.go:239);
+  Rust aborts it. Two reruns: no difference. The stop sequence is not this
+  branch's.
+- `lock-handover` (65 s, all scenarios): no difference in the chains,
+  refuse, zero, lost and probe. `orphan` could not be compared in one run:
+  singleton.go's holder lookup is not scoped to the database, so both
+  servers mostly saw the live owners of other runs. Go reclaimed the orphan
+  after 62.7 s in the full run; Rust after 61.9 s in two of four reruns and
+  after 157 s in a third, always right after the busy record naming it.
+  The script used to call a server that saw the orphan only before its 60 s
+  a difference; it now calls that inconclusive.
+
+`mfa-login` (Go and Rust) and `reverse` (both directions) are equal.
+Negative control: the build before the last conversion differs in `minute`
+and `sweep`.
