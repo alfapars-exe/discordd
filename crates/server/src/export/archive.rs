@@ -1710,18 +1710,99 @@ mod tests {
         }
     }
 
+    impl Recorder {
+        /// `n` zero bytes, as `write` would record them one chunk at a
+        /// time, without the bytes.
+        fn zeros(&mut self, n: u64) {
+            self.total += n;
+            if n >= 98 {
+                self.tail.clear();
+                self.tail.resize(98, 0);
+            } else {
+                self.tail.extend(std::iter::repeat_n(0u8, n as usize));
+                let cut = self.tail.len().saturating_sub(98);
+                self.tail.drain(..cut);
+            }
+            self.zeros += n;
+        }
+    }
+
+    impl Zip<Recorder> {
+        /// `put` of `n` zero bytes without the bytes: what is buffered goes
+        /// out first, as a write larger than the buffer makes it.
+        fn put_zeros(&mut self, n: u64) -> std::io::Result<()> {
+            self.out.flush()?;
+            self.out.get_mut().zeros(n);
+            self.count += n;
+            Ok(())
+        }
+    }
+
+    /// The CRC-32 of `n` zero bytes, in about 32 * log2(n) steps: the
+    /// register after one zero bit is a linear map of the register before
+    /// it, so the map for n bytes is that one raised to the power 8n.
+    fn crc32_of_zeros(n: u64) -> u32 {
+        fn apply(map: &[u32; 32], mut v: u32) -> u32 {
+            let mut sum = 0;
+            for row in map {
+                if v & 1 != 0 {
+                    sum ^= row;
+                }
+                v >>= 1;
+            }
+            sum
+        }
+        fn square(map: &[u32; 32]) -> [u32; 32] {
+            std::array::from_fn(|i| apply(map, map[i]))
+        }
+        // One zero bit: shift right, and the bit shifted out brings in the
+        // reflected polynomial.
+        let mut map: [u32; 32] = std::array::from_fn(|i| match i {
+            0 => 0xedb8_8320,
+            _ => 1 << (i - 1),
+        });
+        for _ in 0..3 {
+            map = square(&map);
+        }
+        let (mut register, mut left) = (0xffff_ffffu32, n);
+        while left != 0 {
+            if left & 1 != 0 {
+                register = apply(&map, register);
+            }
+            map = square(&map);
+            left >>= 1;
+        }
+        !register
+    }
+
+    #[test]
+    fn crc32_of_zeros_is_the_crc_of_the_bytes() {
+        for n in [0usize, 1, 2, 7, 8, 9, 255, 4096, 65_535, 65_536, 1_000_003] {
+            let mut crc = flate2::Crc::new();
+            crc.update(&vec![0u8; n]);
+            assert_eq!(crc32_of_zeros(n as u64), crc.sum(), "{n}");
+        }
+    }
+
     /// The archives of tools/zip64-vectors.go, written here and compared
     /// with what archive/zip wrote: the whole stream where it is short, its
     /// digest, its length and its last records everywhere. They sit at the
     /// sizes, offsets and entry counts where the zip64 records begin.
-    #[test]
-    fn zip64_records_match_go() {
+    ///
+    /// The layout depends on an entry's size and offset, never on its
+    /// bytes, so `real_bytes` false tells the writer and the recorder how
+    /// many zeros an entry holds without handing them over, and takes the
+    /// entry's CRC from `crc32_of_zeros`. Headers, data descriptors, the
+    /// central directory and the end records are written by the same code
+    /// either way.
+    fn zip64_cases(real_bytes: bool) {
         const MODIFIED: i128 = 1_709_214_359 * 1_000_000_000;
         let zeros = vec![0u8; 64 << 10];
         let mut lines = include_str!("../../tests/zip64_go_vectors.txt")
             .lines()
             .peekable();
         let mut cases = 0;
+        let mut large = 0;
         while let Some(line) = lines.next() {
             let head: Vec<&str> = line.split(' ').collect();
             assert_eq!(head[0], "case", "{line}");
@@ -1734,23 +1815,30 @@ mod tests {
                 match f[0] {
                     "entry" => {
                         zip.header(f[1], MODIFIED).unwrap();
-                        let mut crc = flate2::Crc::new();
-                        let size = if f[2] == "text" {
+                        let (crc, size) = if f[2] == "text" {
+                            let mut crc = flate2::Crc::new();
                             crc.update(f[3].as_bytes());
                             zip.put(f[3].as_bytes()).unwrap();
-                            f[3].len() as u64
+                            (crc.sum(), f[3].len() as u64)
                         } else {
                             let size: u64 = f[3].parse().unwrap();
-                            let mut left = size;
-                            while left > 0 {
-                                let n = left.min(zeros.len() as u64) as usize;
-                                crc.update(&zeros[..n]);
-                                zip.put(&zeros[..n]).unwrap();
-                                left -= n as u64;
+                            large += u64::from(size > U32_MAX / 2);
+                            if real_bytes {
+                                let mut crc = flate2::Crc::new();
+                                let mut left = size;
+                                while left > 0 {
+                                    let n = left.min(zeros.len() as u64) as usize;
+                                    crc.update(&zeros[..n]);
+                                    zip.put(&zeros[..n]).unwrap();
+                                    left -= n as u64;
+                                }
+                                (crc.sum(), size)
+                            } else {
+                                zip.put_zeros(size).unwrap();
+                                (crc32_of_zeros(size), size)
                             }
-                            size
                         };
-                        zip.finish_entry(crc.sum(), size).unwrap();
+                        zip.finish_entry(crc, size).unwrap();
                     }
                     "entries" => {
                         for i in 0..f[1].parse::<usize>().unwrap() {
@@ -1778,6 +1866,22 @@ mod tests {
             cases += 1;
         }
         assert_eq!(cases, 8);
+        // The fixture still holds its entries of about 4 GiB.
+        assert_eq!(large, 5);
+    }
+
+    #[test]
+    fn zip64_records_match_go() {
+        zip64_cases(false);
+    }
+
+    /// The same eight archives with every entry's bytes written and summed:
+    /// about 21 GiB through the writer, minutes without optimization.
+    /// `cargo test --release --offline -- --ignored zip64` runs it.
+    #[test]
+    #[ignore = "writes about 21 GiB of zeros; the layout is proved by zip64_records_match_go"]
+    fn zip64_records_match_go_with_every_byte_written() {
+        zip64_cases(true);
     }
 
     #[tokio::test]
@@ -1840,16 +1944,10 @@ mod tests {
     /// the worker's context, so a short wait runs out.
     #[tokio::test]
     async fn stop_cancels_a_worker_that_is_waiting_on_the_database() {
-        let listener = {
-            let mut bound = None;
-            for port in 9990..=9999u16 {
-                if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-                    bound = Some(l);
-                    break;
-                }
-            }
-            bound.expect("a free port in 9990-9999")
-        };
+        // A port the system picks: nothing a parity run could be using.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("an ephemeral port");
         let port = listener.local_addr().unwrap().port();
         let held = tokio::spawn(async move {
             let mut open = Vec::new();
