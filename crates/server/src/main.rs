@@ -57,6 +57,7 @@ mod notifications;
 mod ops;
 mod owner;
 mod ownership;
+mod p2p;
 mod permcache;
 mod pprof;
 mod ratelimit;
@@ -347,6 +348,8 @@ async fn main() {
         audit.clone(),
         app_log.clone(),
     ));
+    // initCommunicationServices: the P2P call service.
+    p2p::init(pool.clone(), app_log.clone());
     let pool_e2ee = pool.clone();
     let pool_game = pool.clone();
     let pool_stats = pool.clone();
