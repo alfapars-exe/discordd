@@ -707,7 +707,7 @@ fn footer(link: &str) -> String {
 }
 
 /// EmailDeliveryService.Start: a batch now, then one a minute.
-pub fn start(delivery: Arc<Delivery>) {
+pub fn start(delivery: Arc<Delivery>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         loop {
@@ -742,7 +742,7 @@ pub fn start(delivery: Arc<Delivery>) {
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

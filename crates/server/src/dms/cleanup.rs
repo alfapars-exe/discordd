@@ -19,7 +19,7 @@ fn staged_name(name: &str) -> bool {
         && b[16] == b'_'
 }
 
-pub fn start(pool: PgPool, upload_dir: String) {
+pub fn start(pool: PgPool, upload_dir: String) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(3600));
         loop {
@@ -34,7 +34,7 @@ pub fn start(pool: PgPool, upload_dir: String) {
                 }
             }
         }
-    });
+    })
 }
 
 async fn cleanup(pool: &PgPool, dir: &str, before: SystemTime) -> Result<(), String> {

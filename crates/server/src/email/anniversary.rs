@@ -335,7 +335,7 @@ async fn drain(pool: &PgPool, c: &mut Cursor) -> Result<(), String> {
 }
 
 /// FriendAnniversaryWorker.Start: a drain now, then every 15 minutes.
-pub fn start(pool: PgPool) {
+pub fn start(pool: PgPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut cursor = Cursor::default();
         let mut ticker = tokio::time::interval(INTERVAL);
@@ -367,7 +367,7 @@ pub fn start(pool: PgPool) {
                 Ok(Ok(())) => {}
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

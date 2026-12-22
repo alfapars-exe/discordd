@@ -292,7 +292,7 @@ impl IdlePoll {
 
 /// The delivery worker: drains the outbox, sweeps abandoned preparations
 /// every 10 seconds and published events older than a week every 5 minutes.
-pub fn start(pool: PgPool, wake: Arc<Notify>) {
+pub fn start(pool: PgPool, wake: Arc<Notify>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut poll = IdlePoll {
             base: Duration::from_millis(500),
@@ -313,7 +313,7 @@ pub fn start(pool: PgPool, wake: Arc<Notify>) {
                 _ = retention.tick() => clean(&pool).await,
             }
         }
-    });
+    })
 }
 
 /// deliveryTick: up to 32 events, then a self-wake if there may be more.

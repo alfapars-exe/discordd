@@ -84,8 +84,16 @@ impl Cleanup {
     }
 }
 
+impl Cleanup {
+    /// The worker ended (the stop function `Start` returned was called):
+    /// `status.Running = false`, which /api/health reports.
+    pub fn stopped(&self) {
+        self.update(|s| s.running = false);
+    }
+}
+
 /// AccountAssetCleanup.Start: the first pass now, then once a minute.
-pub fn start(app: Arc<App>) {
+pub fn start(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     let cleanup = app.uploads.cleanup.clone();
     cleanup.update(|s| {
         s.running = true;
@@ -140,7 +148,7 @@ pub fn start(app: Arc<App>) {
                 .forward();
             }
         }
-    });
+    })
 }
 
 /// RunOnce: counts each finished URL into `result` and returns the error
