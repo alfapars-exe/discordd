@@ -204,7 +204,7 @@ Every script in contract/parity, Go then Rust, never both at once on this branch
 
 After the pipelining change these were run again, Go then Rust each alone, with the numbers above or 0: http-wire, timeouts, gate-body, shutdown, ws, ranges, uploads-serve, multipart-sends, ops, landing, applog-http, frontend (big, none), path-ids, forms, hub-rest, media-uploads, messages, lifecycle, bots, groups, email, verification, account, outbound, music, voice. The other scripts were not. Of three timeouts runs one was equal, and two differed by one rounded second in one case (`readerBack13` 14 against 13, where Go gives both; `drippedJson` 16 against 15 while other builds were running). outbound once had a second row of a timeout's text differ (5 lines), then 3 again.
 
-Negative controls: the build of 05f4a781 differs in 40-odd http-wire cases of `headers`, `targets`, `bytes`, `pipelined` and `closing`; the build from before large heads went around hyper answers 431 to the 1000000-byte case. With the hold and the kept place taken out, four unit tests fail (`the_next_head_waits_for_the_answer`, `half_a_next_head_...`, `the_head_gate_answers_...`, `a_head_in_pieces_is_read_once`).
+Negative controls: the build of 05f4a781 differs in 40 http-wire cases of `headers`, `targets`, `bytes`, `pipelined` and `closing`; the build from before large heads went around hyper answers 431 to the 1000000-byte case. With the hold and the kept place taken out, four unit tests fail (`the_next_head_waits_for_the_answer`, `half_a_next_head_...`, `the_head_gate_answers_...`, `a_head_in_pieces_is_read_once`).
 
 The pair scripts mfa-login and lock-handover (Go, Rust) and reverse (both directions) exit 0.
 
