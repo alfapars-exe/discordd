@@ -15,8 +15,13 @@ JWT_SECRET, ENCRYPTION_KEY, POSTGRES_MAX_OPEN_CONNS,
 POSTGRES_CONN_MAX_IDLE_SECONDS, TRUSTED_PROXIES, a non-PostgreSQL
 DATABASE_URL, sslmode without TLS, HICHAT_BACKEND_OWNER_WAIT,
 BACKUP_DAILY_KEEP, ALLOW_LIVEKIT_*, a dead database port, UPLOAD_DIR over a
-file). Go and Rust are run one after the other and the two JSON outputs are
-compared scenario by scenario: every scenario is equal.
+file), and `portBusy` (another listener holds SERVER_PORT; the bind fails
+after the boot). Go and Rust are run one after the other and the two JSON
+outputs are compared scenario by scenario: every scenario is equal. The
+build before this branch printed `FATAL could not bind SERVER_HOST:SERVER_PORT`
+on stderr where Go prints `server listening` and then
+`level=ERROR msg="server error" component=server err="listen tcp
+127.0.0.1:<port>: bind: <system text>"` on stdout.
 
 How Go prints, and where Rust does the same (`src/logx.rs`):
 
@@ -165,16 +170,36 @@ idle-time and about twice idle-time after its release (the cleaner's and
 the reaper's period). sqlx hands out the longest-idle connection and
 database/sql the most recently returned one: under light load Go keeps
 reusing one connection and lets the others age out, Rust rotates through
-them and keeps them all warm (crates/server/tools/statement-log.mjs
-`backends`). This is sqlx's queue and is not changed here.
+them and keeps them all warm. This is sqlx's queue and is not changed
+here. `crates/server/tools/statement-log.mjs`, run for both on the final
+build: the statement shapes of all 16 samples are equal; the backends a
+request ran on:
+
+| request | Go | Rust |
+| --- | --- | --- |
+| servers, history, historyAround, me (cold and warm) | 1 | 1 |
+| channels (cold, warm) | 1, 1 | 2, 2 |
+| bans (cold, warm) | 1, 1 | 2, 2 |
+| send (cold, warm) | 2, 2 | 6, 6 |
+| sendKeyed (cold, warm) | 2, 1 | 6, 2 |
+
+Go checks out per statement and gets the connection it just returned;
+sqlx gives each checkout the longest-idle one, so Rust's count is its
+number of checkouts.
 
 `pool-conn.mjs` now runs with POOL_OPEN=3 for both servers (both keep the
 owner in the pool) and adds `idle`: open 8, idle 2, idle time 3 s, six
 requests parked on a table lock, then the server's sessions counted every
-500 ms for 7 s (owner included).
+500 ms for 7 s (owner included). The script compares a shape (every
+sample at most 3 sessions, the owner held) and prints the raw counts on
+stderr: the order differs (below) and a Go run against a Go run differs
+too (`before` read 2 or 3 depending on when an idle connection aged out).
 
-Run 2026-12-22, `POOL_OPEN=3 node contract/parity/pool-conn.mjs <exe> <port>`:
-every step equal except `idle.series`.
+First run 2026-12-22, `POOL_OPEN=3 node contract/parity/pool-conn.mjs <exe> <port>`
+(raw series then still compared): every step equal except `idle`. With the
+shape, on the final build: no difference; raw series Go
+`3 3 3 3 2 2 2 2 3 3 3 3 3 3 3`, Rust `3 3 3 3 3 3 3 3 3 3 3 3 3 3 3`.
+Rust before the fix below fails the shape (8 sessions after the burst).
 
 | | before | 6 parked (sessions) | after the lock goes, every 500 ms |
 | --- | --- | --- | --- |
@@ -234,5 +259,13 @@ branch's files; not done. Windows is not affected.
 - `a_mime_types_file_with_stray_bytes_loads` (src/landing.rs): loadMimeFile
   on a file with 0xE9/0xFF/0xFE bytes still loads its entries.
 
-The Unix-only cases (FIFO, ETXTBSY, `no such file or directory`) were not
-run here (Windows host); they compile under `cfg(unix)`.
+The Unix-only cases were run in a Linux container (local `rust` image,
+`--network none`, the offline registry mounted read-only): `cargo test
+--release --offline` filtered to the eight tests of this branch's items 4-6
+(`look_path_and_run_errors_follow_go`, `a_non_utf8_upload_dir_is_not_kept`,
+`a_missing_program_reads_like_go`, `a_refused_dial_reads_like_go`,
+`a_mime_types_file_with_stray_bytes_loads`,
+`a_utf8_upload_dir_reaches_the_filesystem_unchanged`,
+`the_idle_cap_counts_connections_on_their_way_back`,
+`legacy_lines_split_into_message_and_attributes`): 8 passed. The rest of
+the suite was not run on Linux.

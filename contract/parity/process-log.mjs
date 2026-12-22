@@ -19,18 +19,21 @@
 //                limits, TRUSTED_PROXIES, the owner wait)
 //   migration    a migration that fails: the ledger row of the first
 //                migration is removed, so it runs again on existing tables
+//   portBusy     another listener holds SERVER_PORT: the bind fails after
+//                the boot (main.go:476 `server error`)
 // Only the time, process ids, the port and the run directory are masked.
 // Usage: node contract/parity/process-log.mjs <server-exe> <port> [scenarios,comma,separated]
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and
 // rustc for the launcher (tools/ctrlrun.rs).
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
 
 const [exe, port, onlyArg] = process.argv.slice(2);
-const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration"];
+const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration", "portBusy"];
 const only = new Set((onlyArg ?? all.join(",")).split(","));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const container = process.env.HICHAT_E2E_PG_CONTAINER;
@@ -191,6 +194,13 @@ try {
     q(`DELETE FROM postgres_schema_migrations WHERE filename = '${first}'`);
     out.migration = await run({}, { stopAfterHealthy: false, timeoutMs: 30000 });
     q(`INSERT INTO postgres_schema_migrations(filename) VALUES ('${first}')`);
+  }
+  if (only.has("portBusy")) {
+    // Answers 503 so the health wait never takes it for the server.
+    const holder = createServer((_, res) => { res.statusCode = 503; res.end(); });
+    await new Promise((r) => holder.listen(Number(port), "127.0.0.1", r));
+    out.portBusy = await run({}, { stopAfterHealthy: false, timeoutMs: 60000 });
+    await new Promise((r) => holder.close(r));
   }
 } finally {
   h.done(out);

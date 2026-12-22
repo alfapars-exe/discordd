@@ -23,9 +23,10 @@
 // Then `idle`: POSTGRES_MAX_OPEN_CONNS=8, POSTGRES_MAX_IDLE_CONNS=2,
 // POSTGRES_CONN_MAX_IDLE_SECONDS=3. Six requests are parked on a table lock
 // (six pool connections busy), the lock goes, and the server's sessions in
-// pg_stat_activity are counted every 500 ms for 7 s: the idle cap closes
-// what comes back beyond two, the idle time closes the rest, the owner
-// stays (`idle.owner`).
+// pg_stat_activity are counted every 500 ms for 7 s. Compared: every sample
+// at most 1 + POSTGRES_MAX_IDLE_CONNS sessions (the owner and two idle; the
+// cap closes what comes back beyond two) and the owner still held. The raw
+// series depends on the pool's queue order and goes to stderr.
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -158,7 +159,8 @@ INSERT INTO messages(id,channel_id,user_id,content,created_at) SELECT 'h'||g,'t1
   const sessions = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='hichat' AND query NOT ILIKE 'LISTEN%'";
   const ownerPid = "SELECT l.pid FROM pg_locks l WHERE l.locktype='advisory' AND l.classid=7341982 AND l.objid=30 AND l.granted AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())";
   await sleep(4000); // the startup connections age out first
-  out.idle = { before: q(sessions) };
+  console.error(`idle before: ${q(sessions)}`);
+  out.idle = {};
   lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-v", "ON_ERROR_STOP=1"], { stdio: ["pipe", "ignore", "inherit"] });
   lock.stdin.write("BEGIN;\nLOCK TABLE server_stickers IN ACCESS EXCLUSIVE MODE;\n");
   for (let i = 0; i < 100 && q(locked) !== "1"; i++) await sleep(100);
@@ -172,7 +174,8 @@ INSERT INTO messages(id,channel_id,user_id,content,created_at) SELECT 'h'||g,'t1
   out.idle.answers = await Promise.all(six);
   const series = [];
   for (let i = 0; i <= 14; i++) { series.push(q(sessions)); await sleep(500); }
-  out.idle.series = series.join(" ");
+  console.error(`idle series: ${series.join(" ")}`);
+  out.idle.capped = series.every((n) => Number(n) <= 3) ? "at most 3 sessions after the burst" : `over 3: ${series.join(" ")}`;
   out.idle.owner = q(ownerPid) ? "held" : "none";
 } catch (e) {
   out.error = String(e.stack || e);
