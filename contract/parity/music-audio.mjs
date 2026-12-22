@@ -322,6 +322,17 @@ try {
   ear.mark("seek");
   out.seek = sum(await send("POST", M("seek"), { seconds: 9 }, "alice"));
   out.seekFrames = await frames(1200);
+  // Seek broadcasts after it lets the session go, and the play loop takes
+  // the session to set the position (prepareSeekReplay): whichever runs
+  // first decides whether Seek's own frame shows the old position (with
+  // started_at) or the target. Go gives either (seen on v1.9.12), so that
+  // frame's position is not compared; the replay's frame after it is.
+  const own = out.seekFrames[0]?.d?.state;
+  if (own) {
+    raw("seek's own frame: elapsed, started_at", [own.elapsed_seconds, own.started_at ?? null]);
+    delete own.started_at;
+    own.elapsed_seconds = "old position or the target";
+  }
   await ear.until((l) => tones(l) === "660/1320", "track B");
   out.advanceFrames = await frames(700);
   out.repeat = sum(await send("PUT", M("repeat"), { mode: "all" }, "alice"));
@@ -419,7 +430,14 @@ try {
   raw("marks", ear.lines.filter((l) => l.ev === "mark" || l.ev === "key_set" || l.ev === "e2ee").map((l) => ({ ...l, t: Math.round(l.t / 100) * 100 })));
   raw("elapsed_seconds seen", elapsed);
   if (stats) raw("receiver stats", stats);
-  const played = segs.filter((s) => s.kind !== "silence" && s.windows >= 3);
+  // The listener's decoder conceals for a moment after packets stop (a
+  // skip, a stop, the end of a track): it repeats the last sound, fading,
+  // so the position does not move and the level is far below the track's.
+  // That is not audio the bot sent. A run of such windows is left out;
+  // audio that stops in the middle of a track still splits what was heard.
+  const fade = (s) => s.from === s.to && mean(s.level) !== null && mean(s.level) < SOURCE_DB - 10;
+  raw("concealment after the sender stopped", segs.filter((s) => s.kind !== "silence" && s.windows >= 3 && fade(s)).map((s) => ({ kind: s.kind, at: s.from, windows: s.windows, level: mean(s.level).toFixed(1) })));
+  const played = segs.filter((s) => s.kind !== "silence" && s.windows >= 3 && !fade(s));
   const span = (s) => ({ track: s.kind, fromSecond: Math.round(s.from / 10), toSecond: Math.round((s.to + 1) / 10) });
   // The listener learns a rotated key by asking the server, a moment
   // after the bot started to use it: the frames in between cannot be
@@ -440,7 +458,17 @@ try {
   }
   // In order: A 0-3, A 3-5 (after the pause), A 9-12 (after the seek),
   // B 0-2, C 0-6, C again from 0 (repeat), D 0-2, E 0-2.
-  out.heard = spans.map(span);
+  // The repeat of C is heard until the skip to D reaches the listener:
+  // how long that is depends on how fast the Play of D and the skip are
+  // answered (1.2 to 1.5 s measured, up to 1.9 s on a busy machine, on
+  // either server), not on the audio. Its end is checked against 0.8 to
+  // 2.6 s, not rounded.
+  out.heard = spans.map((s, i) => {
+    const repeat = s.kind === "440/1320" && s.from <= 3 && spans.slice(0, i).some((p) => p.kind === "440/1320");
+    if (!repeat) return span(s);
+    raw("repeat of C heard until, s", (s.to + 1) / 10);
+    return { track: s.kind, fromSecond: Math.round(s.from / 10), heardUntilTheSkip: s.to >= 7 && s.to <= 25 };
+  });
   out.heardChecks = {
     // Each channel carries its own tone, the other's at least 30 dB lower.
     everyTrackInStereo: played.every((s) => s.sep >= 30),
