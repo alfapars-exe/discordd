@@ -171,6 +171,7 @@ Checks:
 ## Left as they are
 
 - **A target over 65534 bytes.** The http crate cannot hold it (`MAX_URI_LEN`), and hyper answers 414 with an empty body; Go serves it (404 here). It is the one difference in http-wire (`long target 70000`, 21 lines).
+- **Over 100 framing lines.** Host, Connection, Content-Length, Transfer-Encoding, Expect and Upgrade always go to hyper, so more than 100 lines of those alone are still hyper's 431. Read from the code, not measured.
 - **Bytes hyper already read.** A head the gate passed on can be followed in the same packet by the next one. hyper may read both before its service runs. The gate still judges the second from its first byte, because it hands hyper only one body at a time. The exception is a chunked body whose framing the gate could not follow (Bad): the rest passes unjudged until the answer is flushed.
 - **Large answers of known length.** For these, the duration ends when the handler returns. Go's handler blocks in Write once its 4 KiB buffer and the socket are full, so a client that reads slowly makes Go's duration longer. hyper takes the whole body at once. Answers this server builds in memory are small JSON and text. Files and other large bodies are streamed, and their span ends with the last frame.
 - **A client that leaves while its handler runs.** One record on both sides, but Go's handler is cancelled at its next database call and often ends as a 499, where Rust's handler runs to its end and its status is recorded (w6-conn.md). Also, a gone client whose cancelled query is the users row (auth.go GetByID) is a 401 in Go's line and a 499 in Rust's.
@@ -178,3 +179,20 @@ Checks:
   - Go answers 200 with runtime data; Rust answers 501 with a JSON error. Routes: `GET /debug/pprof/` (index), `GET /debug/pprof/profile`, `GET|POST /debug/pprof/symbol`, `GET /debug/pprof/trace`, `GET|HEAD /debug/pprof/heap`, `GET /debug/pprof/goroutine` (also `?debug=2`), `GET /debug/pprof/allocs`, `GET /debug/pprof/block`, `GET /debug/pprof/mutex`, `GET /debug/pprof/threadcreate`.
   - `GET /debug/pprof/cmdline` answers in both.
   - An unknown profile name is a 404 in both.
+
+## Parity sweep
+
+Every script in contract/parity, Go then Rust, never both at once on this branch's side; other work ran on the machine and the test database meanwhile. All are equal except:
+
+| Script | Lines | Why |
+| --- | --- | --- |
+| http-wire | 21 | `long target 70000`, above |
+| frontend big, none | 60 each | `pprofAdmin` only, above |
+| forms | 8 | Go leaves a temp file and closes after it; known before this branch |
+| path-ids | 4 | cooldown 31 s (Go) against 30 s: the Windows clock tick, known before this branch (admin.md) |
+| outbound | 3 | Go offers h2 in its TLS ALPN; known before this branch |
+| export-bound | 6 | the script orders two rows by job id, one of them random; differs from run to run |
+
+The pair scripts mfa-login and lock-handover (Go, Rust) and reverse (both directions) exit 0.
+
+Not equal the first time, equal when run again: timeouts (the Rust server's connections were all reset at 6 s; cause not found, two later runs equal), game, startup, viewers-errors, messages and ops (a wait or a second count that fell differently), gif (its port was taken).
