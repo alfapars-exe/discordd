@@ -168,6 +168,9 @@ Checks:
   failed three of four (LNK1104) and returned a missing path for the
   fourth. The new one gave four successes and one binary.
 
+**`export-bound.mjs`** lists reservations sorted by name, since the export ids
+are random (see Parity).
+
 **Waiting-session counts are scoped to the run's own database.**
 `shutdown.mjs` lacked the scope in three places
 (`datname = current_database()`). `export-bound.mjs` and
@@ -200,8 +203,17 @@ the session. No API raises them at one console.
 
 ## Parity
 
-See the report for each script's result on this branch (Go on 9860..,
-Rust on 9870..).
+Each script was run alone: Go (`hichat-go.exe`) on 9860, then Rust on 9880.
+
+| Script | Result |
+| --- | --- |
+| shutdown | identical, with the new `collectorStatements` and `close` scenarios. Both servers log `insert failed` / `purge failed` with `context canceled`, leave no statement waiting, and write no row. Under `close`, both exit 0 with the idle stop's records. |
+| export-bound | identical once its reservations are listed in the names' order. Before that it differed in 6 lines: the list was ordered by the random export id, so its order changed between runs. |
+| uploads-cleanup-bound, pool-conn, lifecycle, diagnostics, ws, startup, voice, email, messages | identical |
+| ops, notifier, messages-extras, dms | identical on a second run. The first run, on a loaded machine, differed in timing-bound steps on either side: Go's backup cycle and Rust's telemetry tick (ops), Go's friend notification lock timeout (notifier), the Rust server unreachable in one step (messages-extras), and a 4 s against 5 s rate-limit wait (dms). |
+| lock-handover | PASS |
+| outbound | 3 lines (known: Go offers ALPN h2) |
+| voice-gaps | 1 line (known) |
 
 ## What still differs
 

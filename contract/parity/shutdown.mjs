@@ -438,7 +438,7 @@ try {
       return { ready: async () => { for (let i = 0; i < 100 && !outText.includes("locked"); i++) await sleep(100); return outText.includes("locked"); },
         release: async () => { p.stdin.end("ROLLBACK;\n\\q\n"); await closed; } };
     };
-    const waitingFor = (prefix) => q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '${prefix}%'`);
+    const waitingFor = (prefix) => q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND regexp_replace(query, '\\s+', ' ', 'g') ILIKE '%${prefix}%'`);
     const untilWaiting = async (prefix) => { let n = "0"; for (let i = 0; i < 100 && n === "0"; i++) { n = waitingFor(prefix); if (n === "0") await sleep(100); } return n; };
     const appRows = (msg) => JSON.parse(anon(q(`SELECT coalesce(json_agg(t), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE message = '${msg}') t`) || "[]"))
       .map((x) => ({ ...x, metadata: typeof x.metadata === "string" ? JSON.parse(x.metadata) : x.metadata }));
