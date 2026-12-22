@@ -22,6 +22,7 @@
 
 use super::http_stats;
 use crate::admin::applog::AppLog;
+use crate::logx::{Rec, Val};
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -162,42 +163,77 @@ impl Sample {
         )
     }
 
-    /// The "runtime stats" line, with Go's attribute names in Go's order.
-    fn log_line(&self) -> String {
+    /// The "runtime stats" attributes, in Go's order (health.go:347-376).
+    fn attributes(&self) -> Vec<(&'static str, String)> {
         let h = &self.log_health;
-        format!(
-            "INFO metrics runtime stats db_max_open={} db_wait_count_delta=0 db_wait_duration_ms_delta=0 \
-             db_max_idle_closed_delta=0 db_max_idle_time_closed_delta=0 db_max_lifetime_closed_delta=0 \
-             http_routes={} app_log_error_queue={} app_log_normal_queue={} app_log_dropped_error={} \
-             app_log_dropped_warn={} app_log_dropped_info={} app_log_write_failures={} goroutines={} \
-             heap_alloc_bytes={} online_users={} db_open_conns={} db_in_use={} db_idle={} db_wait_count={} \
-             ws_dispatch_total={} ws_rate_limit_drops_total={} ws_unregister_queue_drops_total=0 \
-             ws_unregister_queue_len=0 http_requests={} http_5xx={} http_max_latency_ms={} \
-             http_avg_latency_ms={} uptime_seconds={}",
-            self.db_max_open,
-            self.http.routes,
-            h.error_queue,
-            h.normal_queue,
-            h.dropped_error,
-            h.dropped_warn,
-            h.dropped_info,
-            h.write_failures,
-            self.goroutines,
-            self.heap_alloc_bytes,
-            self.online_users,
-            self.db_open_conns,
-            self.db_in_use,
-            self.db_idle,
-            self.db_wait_count,
-            self.ws_dispatch_total,
-            self.ws_rate_limit_drops_total,
-            self.http.requests,
-            self.http.server_errs,
-            self.http.max_latency_ms,
-            self.http.avg_latency_ms,
-            self.uptime_seconds,
+        vec![
+            ("db_max_open", self.db_max_open.to_string()),
+            ("db_wait_count_delta", "0".into()),
+            ("db_wait_duration_ms_delta", "0".into()),
+            ("db_max_idle_closed_delta", "0".into()),
+            ("db_max_idle_time_closed_delta", "0".into()),
+            ("db_max_lifetime_closed_delta", "0".into()),
+            ("http_routes", self.http.routes.clone()),
+            ("app_log_error_queue", h.error_queue.to_string()),
+            ("app_log_normal_queue", h.normal_queue.to_string()),
+            ("app_log_dropped_error", h.dropped_error.to_string()),
+            ("app_log_dropped_warn", h.dropped_warn.to_string()),
+            ("app_log_dropped_info", h.dropped_info.to_string()),
+            ("app_log_write_failures", h.write_failures.to_string()),
+            ("goroutines", self.goroutines.to_string()),
+            ("heap_alloc_bytes", self.heap_alloc_bytes.to_string()),
+            ("online_users", self.online_users.to_string()),
+            ("db_open_conns", self.db_open_conns.to_string()),
+            ("db_in_use", self.db_in_use.to_string()),
+            ("db_idle", self.db_idle.to_string()),
+            ("db_wait_count", self.db_wait_count.to_string()),
+            ("ws_dispatch_total", self.ws_dispatch_total.to_string()),
+            (
+                "ws_rate_limit_drops_total",
+                self.ws_rate_limit_drops_total.to_string(),
+            ),
+            ("ws_unregister_queue_drops_total", "0".into()),
+            ("ws_unregister_queue_len", "0".into()),
+            ("http_requests", self.http.requests.to_string()),
+            ("http_5xx", self.http.server_errs.to_string()),
+            ("http_max_latency_ms", self.http.max_latency_ms.to_string()),
+            ("http_avg_latency_ms", self.http.avg_latency_ms.to_string()),
+            ("uptime_seconds", self.uptime_seconds.to_string()),
+        ]
+    }
+
+    fn record(&self) -> Rec {
+        self.attributes().into_iter().fold(
+            Rec::info("metrics", "runtime stats"),
+            |rec, (key, value)| match key {
+                "http_routes" => rec.map(key, routes_value(&value)),
+                _ => rec.raw(key, value),
+            },
         )
     }
+}
+
+/// The routes object (sorted keys, http_stats::summarize_routes) as slog
+/// gets it: map[string]any of map[string]any of int64.
+fn routes_value(json: &str) -> Vec<(String, Val)> {
+    fn entries(v: &serde_json::Value) -> Vec<(String, Val)> {
+        let mut out: Vec<(String, Val)> = v
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| {
+                let value = if v.is_object() {
+                    Val::Map(entries(v))
+                } else {
+                    Val::Raw(v.to_string())
+                };
+                (k.clone(), value)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+    entries(&serde_json::from_str(json).unwrap_or_default())
 }
 
 /// now.UTC().Truncate(time.Minute).Format("2006-01-02 15:04:05").
@@ -281,7 +317,7 @@ async fn tick(pool: &PgPool, app_log: &AppLog, started: Instant, tick: u64, rete
         .map_or(0, |d| d.as_nanos() as i128);
     let unix = (now_nanos / 1_000_000_000) as i64;
     let sample = Sample::take(pool, app_log, started);
-    eprintln!("{}", sample.log_line());
+    sample.record().log();
     if let Err(e) = insert(pool, &bucket_at(unix), &sample).await {
         crate::logx::Rec::warn("metrics", "runtime telemetry insert failed")
             .err("err", &e)
@@ -292,9 +328,10 @@ async fn tick(pool: &PgPool, app_log: &AppLog, started: Instant, tick: u64, rete
             Err(e) => crate::logx::Rec::warn("metrics", "runtime telemetry purge failed")
                 .err("err", &e)
                 .log(),
-            Ok(deleted) if deleted > 0 => eprintln!(
-                "INFO metrics runtime telemetry purged count={deleted} retention_days={retention_days}"
-            ),
+            Ok(deleted) if deleted > 0 => Rec::info("metrics", "runtime telemetry purged")
+                .raw("count", deleted)
+                .raw("retention_days", retention_days)
+                .log(),
             Ok(_) => {}
         }
     }
@@ -453,12 +490,8 @@ mod tests {
 
     #[test]
     fn the_log_line_carries_every_attribute_in_gos_order() {
-        let line = sample().log_line();
-        let keys: Vec<&str> = line
-            .split(' ')
-            .filter_map(|part| part.split_once('=').map(|(k, _)| k))
-            .filter(|k| !k.starts_with('{') && !k.contains('"'))
-            .collect();
+        let attributes = sample().attributes();
+        let keys: Vec<&str> = attributes.iter().map(|(k, _)| *k).collect();
         assert_eq!(
             keys,
             [
@@ -493,7 +526,8 @@ mod tests {
                 "uptime_seconds",
             ]
         );
-        assert!(line.starts_with("INFO metrics runtime stats db_max_open=8 "));
+        let text: Vec<String> = attributes.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let line = text.join(" ");
         assert!(line.contains(" app_log_error_queue=1 app_log_normal_queue=2 app_log_dropped_error=3 app_log_dropped_warn=4 app_log_dropped_info=5 app_log_write_failures=6 goroutines=12 heap_alloc_bytes=3456 "));
         assert!(line.ends_with(" http_requests=4 http_5xx=1 http_max_latency_ms=30 http_avg_latency_ms=10.25 uptime_seconds=61"));
     }

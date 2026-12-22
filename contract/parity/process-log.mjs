@@ -27,6 +27,8 @@
 //                the client address the access log names for each
 //   maintenance  HICHAT_MAINTENANCE=1: the maintenance listener's answers,
 //                raw, its families, and its listen failures
+//   minute       one minute of uptime: the "runtime stats" record
+//   sweep        orphaned and expired rows: the boot sweep's records
 // Only the time, process ids, the port and the run directory are masked.
 // Usage: node contract/parity/process-log.mjs <server-exe> <port> [scenarios,comma,separated]
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and
@@ -40,7 +42,7 @@ import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
 
 const [exe, port, onlyArg] = process.argv.slice(2);
-const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration", "portBusy", "providers", "families", "maintenance"];
+const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration", "portBusy", "providers", "families", "maintenance", "minute", "sweep"];
 const only = new Set((onlyArg ?? all.join(",")).split(","));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const container = process.env.HICHAT_E2E_PG_CONTAINER;
@@ -234,6 +236,29 @@ try {
       });
       out.families[host || "empty"] = { answers, ...r };
     }
+  }
+  if (only.has("minute")) {
+    // Counters of the runtime itself (goroutines, heap, pool, latencies)
+    // differ from run to run; the names, their order and the rest do not.
+    const numbers = /"(goroutines|heap_alloc_bytes|db_open_conns|db_in_use|db_idle|db_wait_count|db_\w+_delta|p\d\d_ms_upper|http_(?:max|avg)_latency_ms|uptime_seconds)":[\d.]+/g;
+    const r = await run({ LOG_FORMAT: "json" }, {
+      timeoutMs: 120000,
+      during: async (_p, text, healthy) => {
+        for (let i = 0; i < 600 && !healthy(); i++) await sleep(100);
+        for (const path of ["/api/version", "/api/version", "/api/users/me"]) await fetch(`${base}${path}`);
+        await waitFor(/runtime stats/, text, 80000);
+      },
+    });
+    out.minute = r.stdout.filter((l) => l.includes("runtime stats")).map((l) => l.replace(numbers, '"$1":<N>'));
+  }
+  if (only.has("sweep")) {
+    q(`INSERT INTO link_previews(url, fetched_at) VALUES ('https://old.parity.test/', now() - interval '30 days');
+SET session_replication_role = replica;
+INSERT INTO user_roles(user_id, role_id, server_id) VALUES ('gone', 'gone', 'gone');
+INSERT INTO attachments(id, message_id, filename, file_url) VALUES ('orphan-at', 'gone', 'x', '/api/uploads/x')`);
+    const r = await run({});
+    out.sweep = [...r.stdout, ...r.stderr].filter((l) => l.includes("component=maintenance"));
+    q(`DELETE FROM attachments WHERE id='orphan-at'; DELETE FROM user_roles WHERE user_id='gone'`);
   }
   if (only.has("maintenance")) {
     // Raw exchanges: what the client sees byte for byte, Date masked.

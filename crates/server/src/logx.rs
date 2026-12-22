@@ -263,6 +263,37 @@ pub enum Val {
     Dur(i64),
     /// A []string (KindAny): `fmt.Sprintf("%+v")` in text, a JSON array.
     Strs(Vec<String>),
+    /// A map[string]any (KindAny), its keys in byte order: `%+v` in text, a
+    /// JSON object.
+    Map(Vec<(String, Val)>),
+}
+
+/// safeAttr and safeAny for one value.
+fn safe_value(key: &str, value: Val) -> Val {
+    if is_secret_key(key) {
+        return Val::Str("***".into());
+    }
+    match value {
+        Val::Str(v) => Val::Str(safe_log_string(&v, 4096)),
+        // At most 64 elements, each bounded.
+        Val::Strs(v) => Val::Strs(
+            v.iter()
+                .take(64)
+                .map(|e| safe_log_string(e, 4096))
+                .collect(),
+        ),
+        Val::Map(v) => Val::Map(
+            v.into_iter()
+                .take(64)
+                .map(|(k, v)| {
+                    let k = safe_log_string(&k, 128);
+                    let v = safe_value(&k, v);
+                    (k, v)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// One attribute: its key and value.
@@ -345,6 +376,10 @@ impl Rec {
     pub fn list(self, key: &str, values: &[String]) -> Rec {
         self.push(key, Val::Strs(values.to_vec()))
     }
+    /// A map[string]any attribute; `entries` in key order.
+    pub fn map(self, key: &str, entries: Vec<(String, Val)>) -> Rec {
+        self.push(key, Val::Map(entries))
+    }
     /// An error attribute: pkg.ErrText (redacted text).
     pub fn err(self, key: &str, text: &str) -> Rec {
         let text = crate::redact::redact_secrets(text);
@@ -399,21 +434,7 @@ impl Rec {
                 "skip_app_log" => skip = matches!(a.value, Val::Raw(_)) && text == "true",
                 _ => {}
             }
-            let value = if is_secret_key(&a.key) {
-                Val::Str("***".into())
-            } else {
-                match a.value {
-                    Val::Str(v) => Val::Str(safe_log_string(&v, 4096)),
-                    // safeAny: at most 64 elements, each bounded.
-                    Val::Strs(v) => Val::Strs(
-                        v.iter()
-                            .take(64)
-                            .map(|e| safe_log_string(e, 4096))
-                            .collect(),
-                    ),
-                    other => other,
-                }
-            };
+            let value = safe_value(&a.key, a.value);
             if sev >= Sev::Warn {
                 // json.Marshal(map[string]any{key: value}): {"key":value}
                 let encoded = json_string(&a.key).len() + value.marshal_len() + 3;
@@ -642,6 +663,13 @@ impl Val {
             Val::Str(s) | Val::Raw(s) => s.clone(),
             Val::Dur(n) => crate::duration::format_go_nanos(*n),
             Val::Strs(v) => format!("[{}]", v.join(" ")),
+            Val::Map(v) => {
+                let entries: Vec<String> = v
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{}", v.plain()))
+                    .collect();
+                format!("map[{}]", entries.join(" "))
+            }
         }
     }
     /// Its length in json.Marshal's form (HTML escaped), for the budget.
@@ -654,6 +682,13 @@ impl Val {
                 2 + v.iter().map(|e| json_string(e).len()).sum::<usize>()
                     + v.len().saturating_sub(1)
             }
+            Val::Map(v) => {
+                2 + v
+                    .iter()
+                    .map(|(k, v)| json_string(k).len() + 1 + v.marshal_len())
+                    .sum::<usize>()
+                    + v.len().saturating_sub(1)
+            }
         }
     }
     /// appendTextValue.
@@ -663,7 +698,7 @@ impl Val {
             Val::Raw(s) => out.push_str(s),
             Val::Dur(n) => out.push_str(&crate::duration::format_go_nanos(*n)),
             // fmt.Sprintf("%+v", v), then appendString.
-            Val::Strs(v) => text_string(out, &format!("[{}]", v.join(" "))),
+            Val::Strs(_) | Val::Map(_) => text_string(out, &self.plain()),
         }
     }
     /// appendJSONValue.
@@ -682,6 +717,21 @@ impl Val {
                     encoding_json_string(out, e);
                 }
                 out.push(']');
+            }
+            Val::Map(v) => {
+                out.push('{');
+                for (i, (k, v)) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    encoding_json_string(out, k);
+                    out.push(':');
+                    match v {
+                        Val::Str(s) => encoding_json_string(out, s),
+                        other => other.json(out),
+                    }
+                }
+                out.push('}');
             }
         }
     }
@@ -1254,6 +1304,32 @@ mod tests {
             checked += 1;
         }
         assert_eq!(checked, 236);
+    }
+
+    // slog.Any of a map[string]any of map[string]any, as the runtime stats
+    // record's http_routes; both lines printed by Go 1.27.5 through
+    // logx.Init's handlers (process-log.mjs `minute` compares the record).
+    #[test]
+    fn maps_print_like_go() {
+        let route = |n: u32| Val::Map(vec![("requests".into(), Val::Raw(n.to_string()))]);
+        let attrs = vec![(
+            "http_routes".to_string(),
+            safe_value(
+                "http_routes",
+                Val::Map(vec![
+                    ("GET /a<b>".into(), route(4)),
+                    ("POST /api/auth/reset-password".into(), route(1)),
+                ]),
+            ),
+        )];
+        let [text, json] = include_str!("../tests/logx_map_go_vectors.txt")
+            .lines()
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("two lines")
+        };
+        assert_eq!(text_line(None, Sev::Info, "m", &attrs).trim_end(), text);
+        assert_eq!(json_line(None, Sev::Info, "m", &attrs).trim_end(), json);
     }
 
     #[test]

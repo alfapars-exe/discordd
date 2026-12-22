@@ -55,15 +55,12 @@ impl QueueWaker {
             let mut backoff = Duration::from_secs(1);
             loop {
                 if let Err(e) = self.listen(&options).await {
-                    eprintln!(
-                        "WARN boot queue wake listener disconnected; workers fall back to idle polling err={e}"
-                    );
                     crate::logx::Rec::warn(
                         "boot",
                         "queue wake listener disconnected; workers fall back to idle polling",
                     )
                     .err("err", &crate::logx::err_text(&e))
-                    .forward();
+                    .log();
                 }
                 tokio::time::sleep(backoff).await;
                 if backoff < Duration::from_secs(30) {
