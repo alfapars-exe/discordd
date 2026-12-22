@@ -418,6 +418,8 @@ async fn main() {
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
+        // svcs.OnlineFriendNotifier.Stop: first thing after the signal.
+        notifications::online_friends::stop();
     })
     .await
     .unwrap_or_else(|_| fatal("server error"));
