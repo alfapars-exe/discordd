@@ -532,11 +532,11 @@ fn invite_page(preview: Option<&Preview>, app_url: &str, path: &str) -> Vec<Vec<
 async fn invite_og(app: &Arc<App>, method: &str, path: &str, code: &str) -> Response<Body> {
     // The JSON the public preview route answers with; parsed back here so
     // the lookup stays the one servers::invites has.
+    // Go drops GetPreview's error here, so a failed lookup is not printed.
     let preview = app
         .servers
-        .invite_preview(code)
+        .invite_preview_unlogged(code)
         .await
-        .ok()
         .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
         .map(|v| Preview {
             server_name: v["server_name"].as_str().unwrap_or_default().to_string(),
