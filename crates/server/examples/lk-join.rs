@@ -117,6 +117,8 @@ mod ownership;
 mod p2p;
 #[path = "../src/permcache.rs"]
 mod permcache;
+#[path = "../src/pgconfig.rs"]
+mod pgconfig;
 #[path = "../src/pprof.rs"]
 mod pprof;
 #[path = "../src/ratelimit.rs"]
