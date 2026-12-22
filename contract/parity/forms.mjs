@@ -5,11 +5,18 @@
 // multipart or the JSON path, the stored files (bytes on disk, names, rows),
 // the app-log rows of failed feedback uploads, what the owner and an admin
 // read back, how the files are served and to whom, and their removal with
-// the ticket. Run once per server and diff.
+// the ticket; the form's temp file while a large upload is on its way; and,
+// for a body over the cap, whether the answer says `Connection: close` and
+// the connection is closed. Run once per server and diff: everything is the
+// same except `knownDifferences`, whose two entries are explained where they
+// are filled in (crates/server/parity-notes/w8-forms.md has the reasons).
+// A request that gets no answer fails the run (exit 1): it is never a value
+// to compare.
 // Usage: node contract/parity/forms.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import http from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { open } from "./harness.mjs";
@@ -23,6 +30,12 @@ process.env.UPLOAD_DIR = uploads;
 // 64 KiB a file: the form cap is 5 x 64 KiB + 1 MiB.
 const MAX = 65536;
 process.env.UPLOAD_MAX_SIZE = String(MAX);
+// The servers' temp directory, where mime/multipart puts the files that do
+// not fit its memory budget ("multipart-{number}").
+const temp = join(area, "tmp");
+mkdirSync(temp, { recursive: true });
+process.env.TMP = process.env.TEMP = process.env.TMPDIR = temp;
+const spools = () => readdirSync(temp).filter((n) => n.startsWith("multipart-"));
 process.on("exit", () => rmSync(area, { recursive: true, force: true }));
 const h = await open(exe, port);
 const { q, anon, users, as } = h;
@@ -42,18 +55,51 @@ const norm = (v) => (v === undefined ? null : JSON.parse(mask(anon(hex(paths(JSO
 // On Windows, Go's coarse clock can report a fresh 30-second cooldown as 31
 // seconds (PARITY.md); the cooldown is normalized.
 const cool = (s) => (typeof s === "string" ? s.replace(/\b3[01]\b/g, "30") : s);
+// A request that gets no answer (a reset, a refused connection) throws: the
+// run fails instead of comparing two failures.
 const send = async (method, path, body, headers = {}) => {
-  // A server that answers before it has read a large body may reset the
-  // connection under the client: that is reported, not thrown.
+  let r;
   try {
-    const r = await fetch(base + path, { method, headers, body });
-    const text = await r.text();
-    let json = null; try { json = JSON.parse(text); } catch {}
-    return { status: r.status, json, text, retry: r.headers.get("retry-after") };
+    r = await fetch(base + path, { method, headers, body });
   } catch (e) {
-    return { status: 0, json: null, text: `fetch failed: ${e.cause?.code ?? e.message}`, retry: null };
+    throw new Error(`${method} ${path}: no answer: ${e.cause?.code ?? e.message}`);
   }
+  const text = await r.text();
+  let json = null; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, json, text, retry: r.headers.get("retry-after") };
 };
+// One request on a keep-alive connection of its own, the body written in
+// `pieces` with `between(i)` awaited before piece i. Besides the answer:
+// its Connection header, and whether the server closed the connection
+// within a second and a half of answering.
+const wire = (method, path, headers, pieces, between) => new Promise((resolve, reject) => {
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  const fail = (e) => { agent.destroy(); reject(new Error(`${method} ${path}: no answer: ${e.code ?? e.message}`)); };
+  const length = pieces.reduce((n, p) => n + p.length, 0);
+  const req = http.request({ host: "127.0.0.1", port, method, path, agent, headers: { ...headers, "Content-Length": length } });
+  let closed = false;
+  req.on("socket", (s) => s.on("close", () => { closed = true; }));
+  req.on("error", fail);
+  req.on("response", (res) => {
+    const chunks = [];
+    res.on("error", fail);
+    res.on("data", (c) => chunks.push(c));
+    res.on("end", async () => {
+      const text = Buffer.concat(chunks).toString();
+      let json = null; try { json = JSON.parse(text); } catch {}
+      for (let i = 0; i < 15 && !closed; i++) await sleep(100);
+      agent.destroy();
+      resolve({ status: res.statusCode, json, text, retry: res.headers["retry-after"] ?? null, connection: res.headers.connection ?? null, closed });
+    });
+  });
+  (async () => {
+    for (let i = 0; i < pieces.length; i++) {
+      if (i > 0 && between) await between(i);
+      await new Promise((done) => req.write(pieces[i], done));
+    }
+    req.end();
+  })().catch(fail);
+});
 const sum = (r) => [r.status, cool(anon(r.json?.error ?? null)), r.json?.code ?? null, cool(r.retry ?? null),
   r.json === null ? anon(r.text) : norm(r.json?.data)];
 
@@ -108,7 +154,7 @@ const feedbackLogs = async () => {
 
 const out = {};
 try {
-  const names = ["root", "owner", "peer", "third", "rep", "tgt", "oth", ...Array.from({ length: 34 }, (_, i) => `usr${i + 1}`)];
+  const names = ["root", "owner", "peer", "third", "rep", "tgt", "oth", ...Array.from({ length: 40 }, (_, i) => `usr${i + 1}`)];
   await h.register(names);
   const id = (u) => users[u].id;
   q(`UPDATE users SET is_platform_admin=1 WHERE id='${id("root")}'`);
@@ -143,6 +189,32 @@ try {
     tooLarge: await fb(form(...fields({ ...good, subject: "too large" }), file("big.png", PNG(MAX + 1)), file("fits.png", PNG(MAX, 9)))),
     // Over the form cap (5 x 64 KiB + 1 MiB).
     overCap: await fb(form(...fields({ ...good, subject: "over cap" }), file("huge.png", PNG(5 * MAX + (1 << 20) + 1)))),
+  };
+  // What the connection is told when a body passes the cap, next to a
+  // refusal that read the whole body (six files): [status, error,
+  // Connection header, closed by the server]. The limit itself says nothing
+  // in Go (its MaxBytesReader gets the request logger's ResponseWriter, not
+  // net/http's): the connection closes, and the answer says so, only when
+  // 256 KiB or more of the body are still unread once the handler answers.
+  const limit = async (u, path, body, type = MP) => { const r = await wire("POST", path, { ...as(u), ...type }, [body]); return [r.status, r.json?.error ?? null, r.connection, r.closed]; };
+  const overBy = (n) => file("huge.png", PNG(5 * MAX + (1 << 20) + n));
+  const HUGE = overBy(1);
+  const SIX = Array.from({ length: 6 }, (_, i) => file(`f${i}.png`, PNG(600, i)));
+  out.limitConnection = {
+    ticketOverCap: await limit(next(), "/api/feedback", form(...fields({ ...good, subject: "over cap wire" }), HUGE)),
+    ticketSixFiles: await limit(next(), "/api/feedback", form(...fields({ ...good, subject: "six files wire" }), ...SIX)),
+    ticketOver200k: await limit(next(), "/api/feedback", form(...fields({ ...good, subject: "over cap by 200k" }), overBy(200 << 10))),
+    ticketOver2m: await limit(next(), "/api/feedback", form(...fields({ ...good, subject: "over cap by 2m" }), overBy(2 << 20))),
+    // A JSON body over its own limit (4 KiB), for comparison.
+    jsonOverLimit: await limit(next(), "/api/auth/verify-email", buf(JSON.stringify({ token: "x".repeat(5000) })), JSONH),
+  };
+  // Just past those 256 KiB. Go counts from the byte where its reader
+  // stopped (the cap plus one). The Rust server has taken the whole piece
+  // of the body that crossed the cap, so it sees less left unread, reads it
+  // and keeps the connection, unless that piece happened to end within a
+  // few hundred bytes of the cap.
+  out.knownDifferences = {
+    ticketOver257k: await limit(next(), "/api/feedback", form(...fields({ ...good, subject: "over cap by 257k" }), overBy(257 << 10))),
   };
   out.ticketValidation = {
     type: await fb(form(...fields({ ...good, type: "Bug" }))),
@@ -187,9 +259,43 @@ try {
     endsAfterBoundary: await fb(Buffer.concat([...fields({ ...good, subject: "ends after boundary" }), raw(`--${B}\n`)])),
     // It ends inside a part's data: refused.
     endsInData: await fb(Buffer.concat([...fields({ ...good, subject: "ends in data" }), raw(`--${B}\nContent-Disposition: form-data; name="files"; filename="cut.png"\n\n`), PNG()])),
+    // It ends in the blanks of a header continuation: the header reader
+    // meets the end of the input before it looks at the pair it collected,
+    // however wrong that pair is, and the form ends there.
+    endsInContinuation: await fb(Buffer.concat([...fields({ ...good, subject: "ends in continuation" }), raw(`--${B}\nX-Bad@Key: \u0001\n \t`)])),
+    endsInContinuationValid: await fb(Buffer.concat([...fields({ ...good, subject: "ends in valid continuation" }), raw(`--${B}\nContent-Disposition: form-data; name="files"; filename="cut.png"\n  `)])),
+    // With text after the blanks, or a line end, the pair is looked at.
+    endsInContinuationText: await fb(Buffer.concat([...fields({ ...good, subject: "ends in continuation text" }), raw(`--${B}\nX-Bad@Key: v\n more`)])),
+    endsInContinuationLine: await fb(Buffer.concat([...fields({ ...good, subject: "ends in continuation line" }), raw(`--${B}\nX-Bad@Key: v\n \n`)])),
+    endsInBadHeader: await fb(Buffer.concat([...fields({ ...good, subject: "ends in bad header" }), raw(`--${B}\nX-Bad@Key: v`)])),
+    foldedHeader: await fb(form(raw(`--${B}\nContent-Disposition: form-data;\n \t name="subject"\n\nfolded header\n`), ...fields({ type: "bug", content: "0123456789" }))),
     badHeader: await fb(Buffer.concat([raw(`--${B}\nno colon here\n\nv\n`), END])),
     noName: await fb(form(raw(`--${B}\nContent-Disposition: form-data; filename="anon.png"\n\n`), PNG(), buf("\r\n"), ...fields({ ...good, subject: "no name" }))),
     emptyFilename: await fb(form(...fields({ ...good, subject: "empty filename" }), file("", PNG()))),
+  };
+  // Quoted-printable parts, as mime/quotedprintable reads them.
+  const qpPart = (name, data, extra = "") => Buffer.concat([buf(`--${B}\r\nContent-Disposition: form-data; name="${name}"${extra}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n`), buf(data), buf("\r\n")]);
+  const qp = (subject, content = "0123456789") => fb(form(qpPart("subject", subject), field("type", "bug"), ...(Buffer.isBuffer(content) ? [content] : [field("content", content)])));
+  out.ticketQuoted = {
+    // "=" without two hex digits is itself, lower-case hex is accepted.
+    literal: await qp("q=ZZ lit =4 =c3=a9=C3=A9"),
+    softEnd: await qp("soft end="),
+    softBreaks: await qp("soft =\r\nbreak =\nlf = \t\r\nblanks"),
+    loneEquals: await qp("lone ="),
+    doubleEquals: await qp("double =="),
+    equalsBeforeLineEnd: await qp("abc", qpPart("content", "0123456789=A\r\nnext")),
+    // A bare LF stays a bare LF, trailing blanks of a line are dropped.
+    lineEnds: await qp("abc", qpPart("content", "line one\nline two \t\r\nline three\rstill three")),
+    controlByte: await qp("ctl \u0001 byte"),
+    delByte: await qp("del \u007f byte"),
+    highBytes: await qp(Buffer.from("caf\u00e9 high", "utf8")),
+    // The decoder's line buffer is 4096 bytes.
+    line4095: await qp("abc", qpPart("content", `${"a".repeat(4095)}\nfits`)),
+    line4097: await qp("abc", qpPart("content", `${"a".repeat(4097)}\nover`)),
+    // A file part is decoded too; a part without a name is passed over
+    // undecoded, whatever it holds.
+    file: await fb(form(...fields({ ...good, subject: "quoted file" }), qpPart("files", "GIF89a=00=01=FFquoted=\r\n gif", `; filename="quoted.gif"`))),
+    noName: await fb(form(buf(`--${B}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n==\u0001\r\n`), ...fields({ ...good, subject: "quoted no name" }))),
   };
   out.ticketNames = {
     names: await fb(form(...fields({ ...good, subject: "names" }),
@@ -227,6 +333,8 @@ try {
     edge: await adm(form(field("content", "z".repeat(5000)))),
     sixFiles: await adm(form(field("content", "six"), ...Array.from({ length: 6 }, (_, i) => file(`s${i}.png`, PNG(600, i))))),
     overCap: await adm(form(field("content", "cap"), file("huge.png", PNG(5 * MAX + (1 << 20) + 1)))),
+    overCapWire: await limit("root", `/api/admin/feedback/${t1}/reply`, form(field("content", "cap"), HUGE)),
+    sixFilesWire: await limit("root", `/api/admin/feedback/${t1}/reply`, form(field("content", "six"), ...SIX)),
     mixedType: await adm(form(field("content", "x")), { "Content-Type": `multipart/mixed; boundary=${B}` }),
     noBoundary: await adm(form(field("content", "x")), { "Content-Type": "multipart/form-data" }),
     jsonInForm: await adm(JSON.stringify({ content: "x" }), MP),
@@ -356,6 +464,8 @@ try {
     sixFiles: await rp(tgt, rf({ reason: "spam", description: D }, ...Array.from({ length: 6 }, (_, i) => file(`e${i}.png`, PNG(600, i))))),
     overCap: await rp(tgt, rf({ reason: "spam", description: D }, file("huge.png", PNG(5 * MAX + (1 << 20) + 1)))),
     badQuery: await rp(tgt, rf({ reason: "spam", description: D }), MP, "rep", "?x=%zz"),
+    overCapWire: await limit("rep", `/api/users/${tgt}/report`, rf({ reason: "spam", description: D }, HUGE)),
+    sixFilesWire: await limit("rep", `/api/users/${tgt}/report`, rf({ reason: "spam", description: D }, ...SIX)),
   };
   out.reportsBefore = q(`SELECT count(*) FROM reports`);
 
@@ -370,6 +480,12 @@ try {
     wrongAuthor: await rp(id("oth"), rf(dm())),
     ownMessage: await rp(tgt, rf(dm({ source_message_id: "dm2" }))),
     messageBytes: await rp(tgt, form(...fields({ reason: "spam", description: D, source_kind: "dm", source_channel_id: "d1" }), field("source_message_id", Buffer.from([0x64, 0xff])))),
+    // Bytes that are not UTF-8 in each of the other fields.
+    kindBytes: await rp(tgt, form(...fields({ reason: "spam", description: D, source_channel_id: "d1", source_message_id: "dm1" }), field("source_kind", Buffer.from([0x64, 0x6d, 0xff])))),
+    channelBytes: await rp(tgt, form(...fields({ reason: "spam", description: D, source_kind: "dm", source_message_id: "dm1" }), field("source_channel_id", Buffer.from([0x64, 0x31, 0xff])))),
+    serverBytes: await rp(tgt, form(...fields(dm()), field("source_server_id", Buffer.from([0x73, 0xff])))),
+    evidenceBytes: await rp(tgt, form(...fields(dm({ evidence_consent: "true" })), field("evidence_content", Buffer.from([0x65, 0xff, 0x76])))),
+    consentBytes: await rp(tgt, form(...fields(dm({ evidence_content: "said" })), field("evidence_consent", Buffer.from([0x74, 0x72, 0x75, 0x65, 0xff])))),
     // Metadata only: consent is false, so the evidence fields stay empty.
     ok: await rp(tgt, rf(dm({ description: `  ${D} <dm>  ` }))),
     again: await rp(tgt, rf(dm({ reason: "spam" }))),
@@ -426,6 +542,16 @@ try {
   out.adminReports = { all: await admin("?limit=100"), pending: await admin("?status=pending&limit=2") };
   const evidenceId = q(`SELECT id FROM reports WHERE source_message_id='dm3'`);
   out.adminStatus = sum(await send("PATCH", `/api/admin/reports/${evidenceId}/status`, JSON.stringify({ status: "resolved" }), { ...as("root"), ...JSONH }));
+  // The feedback status text goes through the same masking as the type's.
+  const fbStatus = async (status, t = "tp") => sum(await send("PATCH", `/api/admin/feedback/${t}/status`, JSON.stringify({ status }), { ...as("root"), ...JSONH }));
+  out.feedbackStatus = {
+    secret: await fbStatus("token=abcdef&x=1"),
+    password: await fbStatus("password: hunter2"),
+    unknown: await fbStatus("Open"),
+    missingTicket: await fbStatus("closed", "nope"),
+    ok: await fbStatus("in_progress"),
+    row: q(`SELECT status FROM feedback_tickets WHERE id='tp'`),
+  };
   // Resolved: the same message can be reported again.
   out.reportDmAfterResolve = await rp(tgt, rf(dm({ source_message_id: "dm3" })));
   out.reportRows = q(`SELECT (SELECT username FROM users WHERE id=reporter_id), (SELECT username FROM users WHERE id=reported_user_id), reason, description, status,
@@ -473,8 +599,71 @@ try {
   out.budgetLogs = await feedbackLogs();
   out.budgetFiles = q(`SELECT a.filename, a.file_size, a.mime_type FROM feedback_attachments a JOIN feedback_tickets t ON t.id=a.ticket_id WHERE t.subject='exact file'`).split("\n");
   out.budgetStored = stored(q(`SELECT file_url FROM feedback_attachments WHERE filename='exact3.png'`));
+
+  // ================= the form's temp file =================
+  // Files stay in memory while they fit in 3 MiB together; each one past
+  // that is written to one temp file, "multipart-{number}", which is gone
+  // when the request is over. Four files of a ticket: the first (2 MiB)
+  // stays in memory, the second and the third (2 MiB each) go to the temp
+  // file one after the other, the last (300 bytes) fits in memory again.
+  // The body stops in the middle of the third file until the temp file
+  // holds the second.
+  const TWO = 2 << 20;
+  const big = [PNG(TWO, 51), JPG(TWO, 52), GIF(TWO, 53), WEBP(300, 54)];
+  const spoolNames = ["mem.png", "disk1.jpg", "disk2.gif", "small.webp"];
+  const spoolBody = form(...fields({ ...good, subject: "temp file" }), ...big.map((b, i) => file(spoolNames[i], b)));
+  const cutAt = spoolBody.indexOf(big[2].subarray(0, 64)) + (1 << 20);
+  // Earlier requests of this run may have left temp files behind (see
+  // below): only the ones that appear from here on are looked at.
+  let old = new Set(spools());
+  const fresh = () => spools().filter((n) => !old.has(n));
+  const left = async () => { for (let i = 0; i < 30 && fresh().length > 0; i++) await sleep(100); return fresh().length; };
+  const seen = { during: null, holdsSecondFile: false };
+  const spoolReply = await wire("POST", "/api/feedback", { ...as(next()), ...MP }, [spoolBody.subarray(0, cutAt), spoolBody.subarray(cutAt)], async () => {
+    for (let i = 0; i < 100; i++) {
+      const now = fresh();
+      seen.during = now.map((n) => n.replace(/^multipart-\d+$/, "multipart-N"));
+      seen.holdsSecondFile = now.length === 1 && statSync(join(temp, now[0])).size >= TWO;
+      if (seen.holdsSecondFile) break;
+      await sleep(100);
+    }
+  });
+  const spoolUrls = (spoolReply.json?.data?.attachments ?? []).map((a) => a.file_url);
+  out.tempFile = {
+    reply: sum(spoolReply),
+    ...seen,
+    stored: spoolUrls.map((u, i) => [u.replace(/[0-9a-f]{16}_/, "HEX_"), stored(u), stored(u) === sha(big[i])]),
+  };
+  // The temp file once the request is over. net/http removes the form's
+  // files when a request ends, but looks for the form on the request it
+  // created, and the handler parsed a copy of it (the middleware's
+  // r.WithContext): the Go server leaves the file in the temp directory
+  // for good. The Rust server removes it.
+  out.knownDifferences.tempFilesLeftByTicket = await left();
+  old = new Set(spools());
+  // The same through a report (no pause): the second file is the one on
+  // the temp file, and a third is over the size limit there.
+  const evidence = [PNG(TWO, 55), JPG(TWO, 56), GIF(MAX2 + 1, 57), WEBP(400, 58)];
+  const spoolReport = await send("POST", `/api/users/${id("usr30")}/report`, rf({ reason: "other", description: `${D} temp file` },
+    ...evidence.map((b, i) => file(`ev${i}.img`, b))), { ...as("usr31"), ...MP });
+  const reportUrls = (spoolReport.json?.data?.attachments ?? []).map((a) => a.file_url);
+  out.knownDifferences.tempFilesLeftByReport = await left();
+  out.tempFileReport = {
+    reply: sum(spoolReport),
+    stored: reportUrls.map((u) => [u.replace(/[0-9a-f]{16}_/, "HEX_"), stored(u), evidence.findIndex((b) => sha(b) === stored(u))]),
+  };
+  // A form that fails after a file went to the temp file: ReadForm removes
+  // the file itself, and so does the Rust server.
+  old = new Set(spools());
+  const spoolFailed = await send("POST", "/api/feedback", Buffer.concat([...fields({ ...good, subject: "temp file then a bad part" }),
+    file("a.png", big[0]), file("b.jpg", big[1]), raw(`--${B}\nno colon here\n\nv\n`), END]), { ...as(next()), ...MP });
+  out.tempFileFailed = { reply: sum(spoolFailed), left: await left() };
+  out.tempFileLogs = await feedbackLogs();
   out.tablesEnd = h.tables();
 } catch (e) {
   out.error = String(e.stack || e);
 }
-h.done(JSON.parse(anon(JSON.stringify(out))));
+// A run that did not get through is a failure, whatever it printed.
+if (out.error) process.exitCode = 1;
+console.log(JSON.stringify(JSON.parse(anon(JSON.stringify(out))), null, 1));
+process.exit(out.error ? 1 : 0);
