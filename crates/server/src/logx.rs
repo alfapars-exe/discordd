@@ -24,10 +24,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 static SINK: OnceLock<AppLog> = OnceLock::new();
+/// logx.SetAppSink(nil) was called: records are printed, not copied.
+static SINK_CLEARED: AtomicBool = AtomicBool::new(false);
 
 /// logx.SetAppSink.
 pub fn set_app_sink(log: AppLog) {
     let _ = SINK.set(log);
+}
+
+/// logx.SetAppSink(nil), at shutdown before the app log writer stops.
+pub fn clear_app_sink() {
+    SINK_CLEARED.store(true, Ordering::SeqCst);
 }
 
 // ---------------------------------------------------------------- request
@@ -43,6 +50,8 @@ pub struct Request {
     started: Instant,
     reported: AtomicBool,
     route: OnceLock<String>,
+    /// The request's one HTTP-window observation (ops/http_stats.rs).
+    pub stats: crate::ops::http_stats::Slot,
 }
 
 impl Request {
@@ -54,6 +63,7 @@ impl Request {
             started: Instant::now(),
             reported: AtomicBool::new(false),
             route: OnceLock::new(),
+            stats: Default::default(),
         })
     }
     /// pkg.RequestElapsedMillis.
@@ -316,7 +326,9 @@ impl Rec {
         {
             return;
         }
-        if let Some(sink) = SINK.get() {
+        if let Some(sink) = SINK.get()
+            && !SINK_CLEARED.load(Ordering::SeqCst)
+        {
             consume_record(sink, level, &message, kept, &request_id);
         }
     }
