@@ -32,6 +32,7 @@ mod duration;
 mod e2ee;
 mod email;
 mod export;
+mod frontend;
 mod game;
 mod gocrypto;
 mod gojson;
@@ -51,10 +52,12 @@ mod migrate;
 mod msgextras;
 mod music;
 mod mux;
+mod nethttp;
 mod notifications;
 mod owner;
 mod ownership;
 mod permcache;
+mod pprof;
 mod ratelimit;
 mod redact;
 mod routes;
@@ -350,6 +353,35 @@ async fn main() {
                 .all(|k| env(k).is_some_and(|v| !v.is_empty())),
         },
     );
+    // registerPprofRoutes, then initFrontendFS: the boot logger's records.
+    let frontend::Loaded {
+        frontend,
+        files: frontend_files,
+        refused: frontend_refused,
+    } = frontend::Frontend::from_env(env)
+        .unwrap_or_else(|e| fatal(&format!("failed to access embedded frontend: {e}")));
+    if frontend.pprof {
+        logx::warn("boot", pprof::BOOT_MESSAGE, &[]);
+        eprintln!("WARN boot {}", pprof::BOOT_NOTE);
+    }
+    if frontend.has_client() {
+        eprintln!(
+            "INFO boot embedded frontend detected, SPA serving enabled dir={} files={frontend_files}",
+            env("HICHAT_FRONTEND_DIR").unwrap_or_default()
+        );
+    } else {
+        eprintln!(
+            "INFO boot no embedded frontend, API-only mode (use Vite dev server for frontend)"
+        );
+    }
+    if !frontend_refused.is_empty() {
+        // Go's build stops on these names; here they are left out.
+        logx::warn(
+            "boot",
+            "frontend files with names go:embed refuses were left out",
+            &[("files", &frontend_refused.join(", "))],
+        );
+    }
     let cors = web::Cors::from_env(env);
     let app = Arc::new(web::App::new(
         handlers::registry(),
@@ -376,6 +408,7 @@ async fn main() {
             e2ee: e2ee::E2ee::new(pool_e2ee.clone(), encryption_key),
             spam: spam::Spam::new(pool_e2ee),
             diagnostics: diagnostics::Diagnostics::new(media::max_upload_from_env()),
+            frontend,
         },
     ));
     // metricsCollector.Start.

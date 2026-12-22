@@ -73,6 +73,7 @@ pub struct App {
     pub e2ee: crate::e2ee::E2ee,
     pub spam: crate::spam::Spam,
     pub diagnostics: crate::diagnostics::Diagnostics,
+    pub frontend: crate::frontend::Frontend,
 }
 
 /// The domain services the handlers call.
@@ -96,6 +97,7 @@ pub struct Domains {
     pub e2ee: crate::e2ee::E2ee,
     pub spam: crate::spam::Spam,
     pub diagnostics: crate::diagnostics::Diagnostics,
+    pub frontend: crate::frontend::Frontend,
 }
 
 impl App {
@@ -106,7 +108,11 @@ impl App {
         state: crate::state::State,
         domains: Domains,
     ) -> Self {
-        let table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
+        let mut table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
+        // registerPprofRoutes: on the mux only with HICHAT_PPROF=1.
+        if domains.frontend.pprof {
+            table.extend(crate::pprof::ROUTES.iter().map(|r| (r.method, r.pattern)));
+        }
         App {
             mux: Mux::new(&table),
             handlers,
@@ -132,6 +138,7 @@ impl App {
             e2ee: domains.e2ee,
             spam: domains.spam,
             diagnostics: domains.diagnostics,
+            frontend: domains.frontend,
         }
     }
 }
@@ -386,6 +393,11 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     // readRequest returned: the connection's deadlines (linger.rs) follow
     // this request from here to the last byte of its response.
     let turn = crate::linger::Turn::begin(&mut request);
+    // net/http refuses a malformed path before any handler or middleware.
+    // The answer carries Connection: close, so no unread body is waited for.
+    if let Some(refused) = crate::nethttp::refuse(&request) {
+        return turn.respond(refused).await;
+    }
     // RequestLogger passes WebSocket paths straight through: no request id.
     let socket = matches!(
         request.uri().path(),
@@ -458,6 +470,7 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     {
         headers.insert(HeaderName::from_static("x-request-id"), v);
     }
+    crate::nethttp::status_text(&mut response);
     turn.respond(response).await
 }
 
@@ -466,6 +479,11 @@ async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Respon
     // WebSocket upgrades bypass CORS; ws.CheckOrigin does its own validation.
     if path == "/ws" {
         return route(app, request, request_id).await;
+    }
+    // finalHandler: outside /api/ and /static/ a server with a web client
+    // answers with the invite page for crawlers or the client, without CORS.
+    if crate::frontend::handles(&app, &request) {
+        return crate::frontend::serve(&app, request, &request_id).await;
     }
     let headers = request.headers().clone();
     let method = request.method().clone();
@@ -589,7 +607,9 @@ async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Respo
             finish_unread(&mut request, res).await
         }
         Outcome::Route(index, params) => {
-            let route = &ROUTES[index];
+            let route = ROUTES
+                .get(index)
+                .unwrap_or_else(|| crate::pprof::route_at(index - ROUTES.len()));
             crate::logx::set_route(route.method, route.pattern);
             let ctx = Ctx {
                 request,

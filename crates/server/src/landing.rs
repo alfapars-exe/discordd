@@ -205,15 +205,30 @@ fn localize_ok(path: &str) -> bool {
     }
 }
 
-/// filepathlite.IsReservedName (Windows).
-fn is_reserved_name(name: &str) -> bool {
-    let mut base = name.as_bytes();
+/// filepathlite.isReservedName (Windows, Go 1.27): a device name, alone or
+/// followed by trailing spaces, a colon or an extension. With something
+/// after the base name Go asks ntdll whether this Windows still reserves
+/// it (since Windows 11 "nul.txt" is an ordinary file name).
+pub(crate) fn is_reserved_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut base = bytes;
     if let Some(i) = base.iter().position(|c| *c == b':' || *c == b'.') {
         base = &base[..i];
     }
     while let [rest @ .., b' '] = base {
         base = rest;
     }
+    if !is_reserved_base_name(base) {
+        return false;
+    }
+    if base.len() == bytes.len() {
+        return true;
+    }
+    is_dos_device_name(name)
+}
+
+/// filepathlite.isReservedBaseName.
+fn is_reserved_base_name(base: &[u8]) -> bool {
     let upper = |b: &[u8]| -> Vec<u8> { b.iter().map(u8::to_ascii_uppercase).collect() };
     if base.len() == 3 && matches!(upper(base).as_slice(), b"CON" | b"PRN" | b"AUX" | b"NUL") {
         return true;
@@ -225,6 +240,29 @@ fn is_reserved_name(name: &str) -> bool {
         return matches!(&base[3..], [0xC2, 0xB2 | 0xB3 | 0xB9]);
     }
     upper(base) == b"CONIN$" || upper(base) == b"CONOUT$"
+}
+
+/// windows.RtlIsDosDeviceName_U(name) > 0; a name with a NUL is not asked
+/// (syscall.UTF16PtrFromString fails on it).
+#[cfg(windows)]
+fn is_dos_device_name(name: &str) -> bool {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlIsDosDeviceName_U(name: *const u16) -> u32;
+    }
+    if name.contains('\0') {
+        return false;
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: wide is NUL-terminated and outlives the call, which only
+    // reads it.
+    unsafe { RtlIsDosDeviceName_U(wide.as_ptr()) > 0 }
+}
+
+/// Only Windows has device names; elsewhere Go never calls this.
+#[cfg(not(windows))]
+fn is_dos_device_name(_name: &str) -> bool {
+    false
 }
 
 fn mod_secs(meta: &std::fs::Metadata) -> Option<i64> {
@@ -242,7 +280,7 @@ fn header_get<'a>(req: Req<'a>, name: &str) -> &'a str {
 }
 
 /// path.Base.
-fn path_base(p: &str) -> String {
+pub(crate) fn path_base(p: &str) -> String {
     if p.is_empty() {
         return ".".into();
     }
@@ -315,7 +353,7 @@ async fn serve_file(req: Req<'_>, dir: &Path, url: &str, name: &str) -> Response
 }
 
 /// filepath.Ext.
-fn ext(name: &str) -> &str {
+pub(crate) fn ext(name: &str) -> &str {
     for (i, c) in name.char_indices().rev() {
         if c == '.' {
             return &name[i..];
@@ -328,7 +366,7 @@ fn ext(name: &str) -> &str {
 }
 
 /// net/http htmlReplacer.
-fn html_escape(s: &str) -> String {
+pub(crate) fn html_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -345,7 +383,7 @@ fn html_escape(s: &str) -> String {
 
 /// url.URL{Path: name}.String(): the path escaped as encodePath does, with
 /// "./" before a first segment holding a colon.
-fn url_path_string(name: &str) -> String {
+pub(crate) fn url_path_string(name: &str) -> String {
     let mut out = String::new();
     for b in name.bytes() {
         let keep = b.is_ascii_alphanumeric()
@@ -674,7 +712,7 @@ fn load_os_types(t: &mut MimeTable) {
 }
 
 /// mime.TypeByExtension.
-fn type_by_extension(ext: &str) -> String {
+pub(crate) fn type_by_extension(ext: &str) -> String {
     static TABLE: OnceLock<MimeTable> = OnceLock::new();
     let t = TABLE.get_or_init(|| {
         let mut t = MimeTable::builtin();
@@ -836,11 +874,13 @@ mod tests {
     #[test]
     fn names_and_paths() {
         assert!(is_reserved_name("CON"));
-        assert!(is_reserved_name("con.txt"));
-        assert!(is_reserved_name("COM1.log"));
+        // With an extension the answer is ntdll's (Windows 11 frees them).
+        assert!(is_reserved_base_name(b"con"));
+        assert!(is_reserved_base_name(b"COM1"));
+        assert!(!is_reserved_name("contxt"));
         assert!(is_reserved_name("lpt\u{b9}"));
         assert!(is_reserved_name("CONIN$"));
-        assert!(is_reserved_name("nul "));
+        assert_eq!(is_reserved_name("nul "), cfg!(windows));
         assert!(!is_reserved_name("COM0"));
         assert!(!is_reserved_name("console"));
         assert_eq!(url_path_string("100%(x)!.txt"), "100%25%28x%29%21.txt");

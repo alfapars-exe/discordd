@@ -249,7 +249,12 @@ pub fn redirect_307(method: &str, location: &str) -> Response<Body> {
     } else {
         String::new()
     };
-    let mut res = Response::new(Body::from(body));
+    // A HEAD is answered by WriteHeader alone: no Content-Length.
+    let mut res = Response::new(if method == "HEAD" {
+        crate::servecontent::no_body(method)
+    } else {
+        Body::from(body)
+    });
     *res.status_mut() = StatusCode::TEMPORARY_REDIRECT;
     let h = res.headers_mut();
     if let Ok(v) = HeaderValue::from_str(location) {
