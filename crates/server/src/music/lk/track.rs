@@ -202,40 +202,62 @@ mod tests {
         assert_ne!(guid("TR_"), guid("TR_"));
     }
 
-    /// U7, the binding half (localtrack.go:210-269): an unbound track takes
+    /// U7, the binding half (localtrack.go:210-269), step by step as Go's
+    /// LocalTrack did it (tools/lk-bind-vectors.go): an unbound track takes
     /// samples and sends nothing; a binding stamps its SSRC and payload type
-    /// and opens the gate; the next binding draws new numbers; songs share
-    /// one sequence.
+    /// and opens the gate; songs share one sequence; the next binding draws
+    /// new numbers. The steps without a binding after the first one are
+    /// webrtc-rs' own (the next test).
     #[test]
-    fn a_binding_stamps_ssrc_and_payload_type() {
+    fn bindings_match_go_local_track() {
+        let vectors = include_str!("../../../tests/lk_bind_go_vectors.txt");
         let track = MusicTrack::new(Box::new(Plain));
         let gate = ReadyGate::default();
         let mut packets = lock(&track.waiting).take().unwrap();
-        let mut song = track.output();
-        song.write_sample(&[1; 4], FRAME).unwrap();
-        song.flush();
-        assert!(packets.try_recv().is_err());
-        assert!(!gate.bound.load(Ordering::SeqCst));
-
-        track.bind(109, &gate);
-        assert!(gate.bound.load(Ordering::SeqCst));
-        song.write_sample(&[2; 4], FRAME).unwrap();
-        song.flush();
-        let a = packets.try_recv().unwrap().header;
-        assert_eq!((a.ssrc, a.payload_type), (track.ssrc, 109));
-        let mut next_song = track.output();
-        next_song.write_sample(&[3; 4], FRAME).unwrap();
-        next_song.flush();
-        let b = packets.try_recv().unwrap().header;
-        assert_eq!(b.sequence_number, a.sequence_number.wrapping_add(1));
-        assert_eq!(b.timestamp, a.timestamp.wrapping_add(960));
-
-        track.bind(111, &gate);
-        song.write_sample(&[4; 4], FRAME).unwrap();
-        song.flush();
-        let c = packets.try_recv().unwrap().header;
-        assert_eq!((c.ssrc, c.payload_type), (track.ssrc, 111));
-        assert_ne!(c.timestamp, b.timestamp.wrapping_add(960));
+        let mut last: Option<(u16, u32)> = None;
+        let mut steps = Vec::new();
+        for line in vectors.lines() {
+            let want: Vec<&str> = line.split('\t').collect();
+            match want[0] {
+                "bound" => track.bind(109, &gate),
+                "rebound" => track.bind(111, &gate),
+                "after-unbind" | "closed-pipe" => continue,
+                _ => {}
+            }
+            assert_eq!(gate.bound.load(Ordering::SeqCst), want[0] != "unbound");
+            // A song of its own for every step.
+            let mut song = track.output();
+            assert_eq!(want[1], "<nil>");
+            song.write_sample(&[1, 2, 3, 4], FRAME).unwrap();
+            song.flush();
+            let Ok(packet) = packets.try_recv() else {
+                assert_eq!(want[2], "0", "{line}");
+                steps.push(want[0]);
+                continue;
+            };
+            let h = packet.header;
+            assert_eq!(want[2], "1", "{line}");
+            assert_eq!(h.ssrc, track.ssrc);
+            assert_eq!(h.payload_type.to_string(), want[4], "{line}");
+            assert_eq!(h.marker.to_string(), want[5], "{line}");
+            let next = last.is_some_and(|(s, t)| {
+                (s.wrapping_add(1), t.wrapping_add(960)) == (h.sequence_number, h.timestamp)
+            });
+            assert_eq!(if next { "next" } else { "new" }, want[6], "{line}");
+            last = Some((h.sequence_number, h.timestamp));
+            assert!(packets.try_recv().is_err());
+            steps.push(want[0]);
+        }
+        assert_eq!(
+            steps,
+            [
+                "unbound",
+                "bound",
+                "bound-again",
+                "rebound",
+                "rebound-again"
+            ]
+        );
     }
 
     /// U7, webrtc-rs' own failures: a track that is on no sender ("track is

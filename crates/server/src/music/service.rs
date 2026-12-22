@@ -34,7 +34,6 @@ const SESSION_REPO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTIONS: usize = 4;
 /// maxConsecutiveTrackFailures.
 const MAX_TRACK_FAILURES: u32 = 3;
-#[allow(dead_code)]
 const DELETED_REQUESTER: &str = "Deleted User";
 
 fn errf(s: Sentinel, detail: &str) -> MusicErr {
@@ -3158,7 +3157,6 @@ async fn requester_name(pool: &PgPool, user_id: &str) -> String {
 }
 
 /// stripMusicRequester.
-#[allow(dead_code)]
 fn strip_requester(tracks: &mut [Track], id: &str) -> bool {
     let mut matched = false;
     for t in tracks.iter_mut() {
