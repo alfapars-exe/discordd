@@ -837,7 +837,8 @@ async fn create(
     }
     let id = random_id();
     let dir = std::path::Path::new(upload_dir).join(kind.subdir());
-    crate::gofs::mkdir_all(&dir, 0o750)
+    crate::gofs::mkdir_all_async(&dir, 0o750)
+        .await
         .map_err(|e| internal(format!("failed to create {} directory: {e}", kind.word())))?;
     let mut e = Expr {
         id: id.clone(),

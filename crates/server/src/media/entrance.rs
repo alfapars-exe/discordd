@@ -356,7 +356,7 @@ impl Media {
         let canonical = encode_canonical_wav(pcm.data, pcm.channels, pcm.sample_rate);
         let id = random_hex(8);
         let dir = join_upload(&self.upload_dir, "entrance");
-        if let Err(e) = crate::gofs::mkdir_all(&dir, 0o750) {
+        if let Err(e) = crate::gofs::mkdir_all_async(&dir, 0o750).await {
             return Err(internal("create entrance dir", e).into());
         }
         let Some(dest) = crate::uploads::safe_join(&dir.to_string_lossy(), &format!("{id}.wav"))
