@@ -527,7 +527,7 @@ impl Backup {
         if self.cancelled() {
             return Err("context canceled".into());
         }
-        if std::fs::metadata(src).is_err() {
+        if tokio::fs::metadata(src).await.is_err() {
             self.line(format!("source dir missing, skipping src_dir={src}"));
             return Ok(());
         }
