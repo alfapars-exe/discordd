@@ -6,7 +6,7 @@
 //! series).
 
 use super::internal;
-use crate::auth::handlers::{body_limit, query_get, read_body};
+use crate::auth::handlers::{body_limit, query_get, query_get_bytes, read_body};
 use crate::epoch_micros;
 use crate::gojson::{self, Kind};
 use crate::goresp::{self, GoError, Obj, Sentinel, error_code, error_message};
@@ -809,22 +809,25 @@ pub fn metrics(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
 }
 
 /// metricsHistoryService's period check, then the instance lookup.
-async fn history_period(pool: &PgPool, id: &str, raw: String) -> Result<(String, String), GoError> {
-    let mut period = raw;
-    if period.is_empty() {
-        period = "24h".into();
-    }
-    let days = match period.as_str() {
-        "24h" => 1,
-        "7d" => 7,
-        "30d" => 30,
+/// `raw` is the query value's bytes: %q writes one that is not UTF-8 as
+/// \xhh.
+async fn history_period(
+    pool: &PgPool,
+    id: &str,
+    raw: Vec<u8>,
+) -> Result<(String, String), GoError> {
+    let (period, days) = match raw.as_slice() {
+        b"" | b"24h" => ("24h", 1),
+        b"7d" => ("7d", 7),
+        b"30d" => ("30d", 30),
         _ => {
             return Err(bad_request(&format!(
                 "invalid period {} (expected 24h, 7d, or 30d)",
-                crate::voice::state::go_quote(&period)
+                crate::social::go_quote_bytes(&raw)
             )));
         }
     };
+    let period = period.to_string();
     by_id(pool, id).await?;
     // periodCutoff: time.Now() in the local zone, read back as UTC.
     Ok((
@@ -841,7 +844,7 @@ pub fn metrics_history(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Err(resp) => return resp,
         };
         let v = voice();
-        let raw = query_get(ctx.request.uri().query(), "period");
+        let raw = query_get_bytes(ctx.request.uri().query(), "period");
         let (period, cutoff) = match history_period(&v.pool, &id, raw).await {
             Ok(p) => p,
             Err(e) => return goresp::error(&e, &ctx.request_id),
@@ -915,7 +918,7 @@ pub fn metrics_timeseries(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Err(resp) => return resp,
         };
         let v = voice();
-        let raw = query_get(ctx.request.uri().query(), "period");
+        let raw = query_get_bytes(ctx.request.uri().query(), "period");
         let (period, cutoff) = match history_period(&v.pool, &id, raw).await {
             Ok(p) => p,
             Err(e) => return goresp::error(&e, &ctx.request_id),

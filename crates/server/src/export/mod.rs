@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod handlers;
+pub(crate) mod pgcancel;
 
 use crate::gojson::{Value, field_index, go_int, parse_document};
 use crate::goresp::{GoError, Sentinel, json_string};
@@ -556,8 +557,9 @@ impl Exports {
 
     /// cleanupSupersededArchive.
     async fn cleanup_superseded(&self, id: &str) {
+        let mut sess = pgcancel::Session::new(&self.pool);
         let work = async {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = sqlx::Connection::begin(sess.conn().await?).await?;
             sqlx::query(
                 "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1",
             )
@@ -569,7 +571,12 @@ impl Exports {
                 .await?;
             tx.commit().await
         };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), work).await;
+        // Five seconds; a statement still waiting then is cancelled, as
+        // pgx cancels it when cleanupCtx ends.
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), work)
+            .await
+            .ok();
+        pgcancel::settle(done, sess);
     }
 
     /// sqliteDataExportRepo.Get, on `conn`.

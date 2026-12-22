@@ -39,8 +39,28 @@ fn err(sentinel: Sentinel, detail: impl Into<String>) -> GoError {
 /// else is written as \a \b \f \n \r \t \v, \xhh for the other controls,
 /// \uhhhh or \Uhhhhhhhh.
 pub fn go_quote(s: &str) -> String {
+    go_quote_bytes(s.as_bytes())
+}
+
+/// strconv.Quote of a Go string that need not be UTF-8 (a query value, an
+/// environment variable on Unix): a byte that does not begin a valid
+/// sequence is written as \xhh and the scan goes on at the next byte, as
+/// utf8.DecodeRuneInString's (RuneError, 1) makes appendQuotedWith do.
+pub fn go_quote_bytes(s: &[u8]) -> String {
     let mut out = String::from("\"");
-    for c in s.chars() {
+    let mut i = 0;
+    while i < s.len() {
+        // The shortest valid sequence at `i`, if there is one: UTF-8 is
+        // prefix-free, so it is the one DecodeRune reads.
+        let rune = (1..=4.min(s.len() - i))
+            .find_map(|len| std::str::from_utf8(&s[i..i + len]).ok())
+            .and_then(|seq| seq.chars().next());
+        let Some(c) = rune else {
+            out.push_str(&format!("\\x{:02x}", s[i]));
+            i += 1;
+            continue;
+        };
+        i += c.len_utf8();
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -607,18 +627,36 @@ mod tests {
         assert_eq!(go_quote("\u{378}\u{10ffff}"), r#""\u0378\U0010ffff""#);
     }
 
-    /// strconv.Quote over Go's vectors: every edge of strconv.IsPrint.
+    /// strconv.Quote over Go's vectors: every edge of strconv.IsPrint, and
+    /// inputs that are not UTF-8.
     #[test]
     fn quotes_like_go_vectors() {
         let vectors = include_str!("../../tests/quote_go_vectors.txt");
-        let mut n = 0;
+        let (mut n, mut invalid) = (0, 0);
         for line in vectors.lines() {
             let (input, want) = line.split_once(' ').unwrap();
-            let input = String::from_utf8(hex::decode(input).unwrap()).unwrap();
+            let input = hex::decode(input).unwrap();
             let want = String::from_utf8(hex::decode(want).unwrap()).unwrap();
-            assert_eq!(go_quote(&input), want, "{input:?}");
+            assert_eq!(go_quote_bytes(&input), want, "{input:x?}");
+            match std::str::from_utf8(&input) {
+                Ok(s) => assert_eq!(go_quote(s), want, "{s:?}"),
+                Err(_) => invalid += 1,
+            }
             n += 1;
         }
-        assert!(n >= 20);
+        assert!(n >= 40 && invalid >= 20, "{n} {invalid}");
+    }
+
+    #[test]
+    fn quotes_bytes_that_are_not_utf8() {
+        assert_eq!(go_quote_bytes(b"\xff"), r#""\xff""#);
+        assert_eq!(go_quote_bytes(b"a\xffb"), r#""a\xffb""#);
+        // A sequence cut short: each of its bytes on its own.
+        assert_eq!(go_quote_bytes(b"\xe2\x82"), r#""\xe2\x82""#);
+        // A surrogate and an overlong form are not UTF-8 either.
+        assert_eq!(go_quote_bytes(b"\xed\xa0\x80"), r#""\xed\xa0\x80""#);
+        assert_eq!(go_quote_bytes(b"\xc0\xaf"), r#""\xc0\xaf""#);
+        // U+FFFD itself is a valid, printable character.
+        assert_eq!(go_quote_bytes(b"\xef\xbf\xbd\xfe"), "\"\u{fffd}\\xfe\"");
     }
 }
