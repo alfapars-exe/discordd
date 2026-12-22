@@ -124,20 +124,42 @@ port gap.
   `not_found` rule, and the retry policy (codes `conflict`,
   `rate_limit_exceeded`, `bad_gateway`, `timeout` and plain 502/504; five
   retries; exponential backoff with jitter capped at 60 s) are hcloud-go's.
-- `HTTPS_PROXY` / `NO_PROXY` are honoured as Go's default transport does.
+- Proxies (corrected in wave 11): `HTTPS_PROXY` / `NO_PROXY` are honoured
+  only in part. Rust's one-shot client (`email/resend.rs` `proxy_for`) takes
+  a plain `http://` proxy without credentials and NO_PROXY host suffixes.
+  Go's default transport, which hcloud-go uses, also takes proxies with
+  credentials, `https://` and `socks5` proxies, and CIDR or port entries in
+  NO_PROXY. With any of those, every Hetzner call fails in Rust ("hetzner
+  API error") and the collector falls back to the LiveKit deltas. The
+  CONNECT also lacks Go's `User-Agent: Go-http-client/1.1`. Not fixed: the
+  proxy code belongs to the e-mail client's owner (see "What still
+  differs").
+- `HETZNER_API_TOKEN` with trailing blanks: the header writer trims them,
+  as Go's `textproto.TrimString` does (wave 11).
 
 ### Start and stop
 
 Start (`main.go:277-294` → `main.rs`): the Hetzner client and the metrics
 collector, then (after the app and audit log writers) `Backup.Start`, then
 the runtime stats logger, then the remaining workers. The backup and
-telemetry settings are read in `config.Load`'s position: after the upload
-and export limits, before the encryption key check and the database.
+telemetry settings are read in `config.Load`'s position. As corrected in
+wave 11, that is after the port, the JWT expiries and the upload and export
+limits, and before the JWT_SECRET and ENCRYPTION_KEY checks and LOG_LEVEL /
+LOG_FORMAT. DATABASE_URL is checked after `config.Load` returns. So with
+JWT_SECRET missing and a bad backup interval, both servers name the
+interval, and the telemetry and keep warnings are printed before the
+JWT_SECRET failure. `config-strict.mjs` has cases for these.
 
-Stop (`main.go:496-557` → `main.rs`): music `StopAll`, **runtime stats
-stop**, **collector stop** (it was never stopped before; it now ends its
-loop and prints "stopped"), hub shutdown, voice shutdown, **`Backup.Stop`**
-(cancels and joins), app log stop, audit stop, **`Backup.Shutdown`** last.
+Stop: the whole sequence of `main.go:480-558`, now on SIGINT, SIGTERM and
+the Windows console events, is in `w11-shutdown.md`. The parts from this
+wave:
+
+- runtime stats stop before the HTTP drain;
+- the collector's stop cancels a Hetzner request in flight, and prints
+  "stopped" only where Go's worker does;
+- `Backup.Stop` (cancels and joins) and `Backup.Shutdown` last.
+
+`contract/parity/shutdown.mjs` compares the stop with Go's.
 
 ## Parity
 
@@ -209,9 +231,11 @@ scripts cannot reach:
   pool and the sqlx pool open and close connections on different rules), so
   `db_open_conns` / `db_idle` differ in value. The parity script checks that
   they are positive and add up.
-- **A request the client abandons** is not added to the HTTP window: Go's
-  middleware still runs to the end and counts it; axum drops the handler,
-  and the observation is made where the response is returned.
+- (Fixed in wave 11.) The HTTP window now observes a request when the last
+  byte of its response is on the socket, as RequestLogger does after
+  `next.ServeHTTP` returns, so streamed bodies count their write time. A
+  request the client abandoned is counted when its handler, which runs to
+  completion in its own task, ends (`ops/http_stats.rs`, unit-tested).
 - **Process log layout**: Go writes slog lines (`msg=… key=value`), Rust
   writes `LEVEL component message key=value` as the rest of the Rust server
   does. Messages, attribute names and values are the same; the scripts
@@ -219,7 +243,10 @@ scripts cannot reach:
 - **Hetzner transport errors**: the text after `Get "https://…": ` is the
   HTTP stack's own (Go: `Forbidden` from the proxy, dial and TLS texts;
   Rust: its own wording). Go's client also retries a dial or TLS-handshake
-  timeout; Rust has only the caller's deadline.
+  timeout; Rust has only the caller's deadline and, for the collector, its
+  stop. That stop ends a request in flight at once with Go's `Get "…":
+  context canceled`. The blocking exchange's socket stays open until its
+  deadline or the end of the process.
 - **Hetzner answers are checked only for the fields HiChat reads**
   (`server.server_type.cores`; `metrics.time_series.*.values`). hcloud-go
   decodes the whole schema, so a malformed field elsewhere in the answer
@@ -235,19 +262,37 @@ scripts cannot reach:
 - **Hetzner value strings**: hexadecimal floats and digit-separating
   underscores, which `strconv.ParseFloat` also reads, count as unreadable
   (the value stays 0). A "NaN" or "Inf" value makes the admin route answer
-  500 as Go's JSON encoder does (`json: unsupported value: NaN`); that
-  branch is by reading the code, no test reaches it.
+  500 as Go's JSON encoder does (`json: unsupported value: NaN`). Since
+  wave 11 a unit test drives the route against the local fake for this
+  case, for both sources answering and for each source alone
+  (`admin::livekit::tests`). The collector's measurement has the same
+  tests (`voice::collector::tests`).
 - **`mkdir` failure text on Windows** is the system's message for the code
   Go maps `ENOTDIR` to; both servers print it in the system's language. On
   Linux it is "not a directory".
 - **A `hf` that cannot be started for another reason than "not found"**
   (for example not executable) has the operating system's text without
   Go's `fork/exec <path>: ` prefix.
-- **Graceful shutdown** (the stop order, "stopped", the two "shutdown backup
-  skipped" lines, a sync killed by Stop) is not covered by a parity script:
-  the harness ends servers with `taskkill /F`. The backup service's stop and
-  shutdown are unit-tested; the order was checked by reading both `main`
-  functions.
+- (Fixed in wave 11.) **Graceful shutdown** is covered by
+  `contract/parity/shutdown.mjs`, which stops both servers with a console
+  event: the stop's records in order, "stopped", "shutdown backup skipped"
+  and the drain. The backup service's stop and shutdown (a sync killed by
+  Stop) are unit-tested.
+- (Fixed in wave 11.) **TELEMETRY_RETENTION_DAYS above 106751** wraps as
+  Go's `time.Duration(days) * 24 * time.Hour` does. For example, 999999
+  puts the cutoff in the future, so a purge deletes every row, as in Go.
+  Unit test with vectors from Go. `BACKUP_INTERVAL_HOURS` and
+  `BACKUP_INTERVAL_MINUTES` wrap the same way (they used to saturate):
+  - the "enabled" line prints Go's Duration string, negative ones included;
+  - a wrapped positive value is the schedule;
+  - a zero or negative value ends the periodic loop after its first cycle,
+    with logx.Go's "goroutine panic recovered" record (`panic_type`
+    `*errors.errorString`; Go's goroutine stack has no Rust equivalent and
+    is left empty).
+- (Fixed in wave 11.) **A killed `hf`'s signal** is named from Go's full
+  table (`zerrors_linux_*.go`; macOS has its own), for example "bus error"
+  or "illegal instruction". Before, eight signals had names and the rest
+  read "signal N".
 - Seen while here, not changed (outside this task): the collector's own
   failures ("failed to list instances", "purge failed", "insert failed") are
   printed by Rust but, unlike Go's `Error` records, not copied to app_logs.
