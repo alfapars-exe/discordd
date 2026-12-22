@@ -29,6 +29,8 @@
 //	open    <key> <trailer> <sample> <result>         (DecryptGCMAudioSampleCustomCipher; sample "nil" is a nil slice)
 //	openkey <key> <trailer> <sample> <result>         (DecryptGCMAudioSample)
 //	script  <name> <op> <arg> <result> <reads>        (one step of a scripted scenario)
+//	gcmj0   <key> <iv> <j0>                           (a 16-byte IV whose GCM J0 ends in fffffffe/ffffffff: the CTR counter wraps)
+//	randfatal <exit code> <first stderr line>         (crypto/rand failing inside EncryptGCMAudioSample, in a child process)
 //
 // <trailer> is "nil", "empty" or hex. <result> is "ok:<hex>", "nil" (a
 // dropped server-injected frame), "err:<text>" or "panic:<text>" (Go
@@ -37,13 +39,18 @@
 package services
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,6 +153,115 @@ func e2eeVecFrame(key, iv []byte, kid byte, frame []byte) []byte {
 	return append(out, byte(len(iv)), kid)
 }
 
+// e2eeVecGF is an element of GF(2^128) in GCM's bit order (hi holds the
+// first 8 bytes, big-endian). It is used only to pick IVs; the frames are
+// sealed by Go's GCM, and each picked IV is checked against Go's GCM output.
+type e2eeVecGF struct{ hi, lo uint64 }
+
+func e2eeVecGFMul(x, y e2eeVecGF) e2eeVecGF {
+	var z e2eeVecGF
+	v := y
+	for i := 0; i < 128; i++ {
+		var bit uint64
+		if i < 64 {
+			bit = x.hi >> (63 - i) & 1
+		} else {
+			bit = x.lo >> (127 - i) & 1
+		}
+		if bit == 1 {
+			z.hi ^= v.hi
+			z.lo ^= v.lo
+		}
+		lsb := v.lo & 1
+		v.lo = v.lo>>1 | v.hi<<63
+		v.hi >>= 1
+		if lsb == 1 {
+			v.hi ^= 0xe1 << 56
+		}
+	}
+	return z
+}
+
+func (x e2eeVecGF) bytes() []byte {
+	out := make([]byte, 16)
+	binary.BigEndian.PutUint64(out[:8], x.hi)
+	binary.BigEndian.PutUint64(out[8:], x.lo)
+	return out
+}
+
+// e2eeVecWrapIV returns the 16-byte IV whose GCM pre-counter block J0 is
+// j0. For a 16-byte IV, J0 = GHASH_H(IV) = IV*H^2 + L*H with L the length
+// block (0, 128), so IV = (J0 + L*H) * H^-2, and H^-1 = H^(2^128-2).
+// It then proves with Go's own GCM (cipher.NewGCMWithNonceSize) that the
+// keystream follows that J0 with a 32-bit counter: block i is
+// AES(J0[:12] || uint32(low word + 1 + i)), and the low word wraps inside
+// the sealed message.
+func e2eeVecWrapIV(t *testing.T, key []byte, j0 e2eeVecGF) []byte {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hb := make([]byte, 16)
+	block.Encrypt(hb, hb)
+	h := e2eeVecGF{binary.BigEndian.Uint64(hb[:8]), binary.BigEndian.Uint64(hb[8:])}
+	one := e2eeVecGF{hi: 1 << 63}
+	inv, sq := one, h
+	for i := 1; i < 128; i++ {
+		sq = e2eeVecGFMul(sq, sq)
+		inv = e2eeVecGFMul(inv, sq)
+	}
+	if e2eeVecGFMul(inv, h) != one {
+		t.Fatal("H^-1 is wrong")
+	}
+	lh := e2eeVecGFMul(e2eeVecGF{lo: 128}, h)
+	iv := e2eeVecGFMul(e2eeVecGFMul(e2eeVecGF{j0.hi ^ lh.hi, j0.lo ^ lh.lo}, inv), inv).bytes()
+
+	g, err := cipher.NewGCMWithNonceSize(block, len(iv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const blocks = 5
+	stream := g.Seal(nil, iv, make([]byte, 16*blocks), nil)[:16*blocks]
+	wrapped := false
+	j0b := j0.bytes()
+	low := binary.BigEndian.Uint32(j0b[12:])
+	for i := 0; i < blocks; i++ {
+		ctr := append([]byte(nil), j0b...)
+		n := low + 1 + uint32(i)
+		if n < low {
+			wrapped = true
+		}
+		binary.BigEndian.PutUint32(ctr[12:], n)
+		want := make([]byte, 16)
+		block.Encrypt(want, ctr)
+		if !bytes.Equal(stream[16*i:16*i+16], want) {
+			t.Fatalf("Go's GCM keystream block %d does not follow J0 %x with a 32-bit counter", i, j0b)
+		}
+	}
+	if !wrapped {
+		t.Fatalf("J0 %x does not wrap within %d blocks", j0b, blocks)
+	}
+	return iv
+}
+
+type e2eeVecFailReader struct{}
+
+func (e2eeVecFailReader) Read([]byte) (int, error) {
+	return 0, errors.New("injected entropy failure")
+}
+
+// TestMusicE2EERandFatalChild runs only as TestMusicE2EEVectors' child: it
+// makes crypto/rand fail and calls EncryptGCMAudioSample, which then ends
+// the process (crypto/rand.Read calls runtime fatal).
+func TestMusicE2EERandFatalChild(t *testing.T) {
+	if os.Getenv("MUSIC_E2EE_RAND_FATAL_CHILD") != "1" {
+		t.Skip("child of TestMusicE2EEVectors")
+	}
+	rand.Reader = e2eeVecFailReader{}
+	out, err := lksdk.EncryptGCMAudioSample([]byte{0xf8, 1, 2}, make([]byte, 16), 0)
+	t.Fatalf("EncryptGCMAudioSample returned %x, %v", out, err)
+}
+
 func TestMusicE2EEVectors(t *testing.T) {
 	path := os.Getenv("MUSIC_E2EE_VECTORS")
 	if path == "" {
@@ -244,6 +360,19 @@ func TestMusicE2EEVectors(t *testing.T) {
 	ivBad[len(ivBad)-3] ^= 1
 	kidOther := append([]byte(nil), good...)
 	kidOther[len(kidOther)-1] = 200 // the kid is not authenticated
+	// The any-length-nonce path across the 32-bit counter wrap: J0's low
+	// word is fffffffe (the second block's counter wraps) and ffffffff (the
+	// first block's counter wraps). The 32 bits above are all ones too, so a
+	// wider increment would carry into them.
+	var wrapFrames [][]byte
+	for _, j0 := range []e2eeVecGF{
+		{hi: 0x0123456789abcdef, lo: 0xfffffffffffffffe},
+		{hi: 0xfedcba9876543210, lo: 0xffffffffffffffff},
+	} {
+		iv := e2eeVecWrapIV(t, key, j0)
+		line("gcmj0", hex.EncodeToString(key), hex.EncodeToString(iv), hex.EncodeToString(j0.bytes()))
+		wrapFrames = append(wrapFrames, e2eeVecFrame(key, iv, 3, e2eeVecBytes(81, 0x41)))
+	}
 	opens := [][]byte{
 		nil,
 		{},
@@ -265,6 +394,7 @@ func TestMusicE2EEVectors(t *testing.T) {
 		e2eeVecFrame(key, e2eeVecBytes(13, 0x34), 3, frames[0]),
 		e2eeVecFrame(key, e2eeVecBytes(255, 0x35), 3, frames[6]),
 		e2eeVecFrame(key, e2eeVecBytes(12, 0x36), 3, frames[5]),
+		wrapFrames[0], wrapFrames[1],
 	}
 	for _, tr := range [][]byte{nil, {}, sif} {
 		for _, s := range opens {
@@ -491,6 +621,21 @@ func TestMusicE2EEVectors(t *testing.T) {
 			line("script", sc.name, op, shown, res, strconv.Itoa(reads))
 		}
 	}
+	// crypto/rand failing: Go 1.27's crypto/rand.Read never returns an
+	// error; it ends the process through runtime fatal.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMusicE2EERandFatalChild$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "MUSIC_E2EE_RAND_FATAL_CHILD=1", "MUSIC_E2EE_VECTORS=")
+	var stderr bytes.Buffer
+	cmd.Stdout = io.Discard
+	cmd.Stderr = &stderr
+	_ = cmd.Run()
+	first, _, _ := strings.Cut(stderr.String(), "\n")
+	first = strings.TrimSuffix(first, "\r")
+	if !strings.HasPrefix(first, "fatal error: ") {
+		t.Fatalf("child did not end in runtime fatal: %q", stderr.String())
+	}
+	line("randfatal", strconv.Itoa(cmd.ProcessState.ExitCode()), first)
+
 	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}

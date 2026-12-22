@@ -1,6 +1,8 @@
 # w13-lk-e2ee: per-frame E2EE of the music bot
 
 Branch `server/w13-lk-e2ee`, cut from `server/w13-lk-deps` at 64d413e0.
+Review fixes were made on `server/w13-lk-e2ee-fix` (see "Review findings"
+at the end).
 Scope: plan-v2 section 11 (per-frame E2EE), step 4, and unit tests U1 of
 section 19.1. No other part of the publisher is written here.
 
@@ -46,7 +48,7 @@ server already has:
 5. GCM Open; a failure gives `cipher: message authentication failed`.
 - IVs of any length 1–255 are opened as Go's `NewGCMWithNonceSize` opens them:
   - a 12-byte IV goes through aes-gcm;
-  - any other length goes through a small SP 800-38D GCM (GHASH-derived J0, then CTR and GHASH), written on the AES block cipher.
+  - any other length goes through a small SP 800-38D GCM (GHASH-derived J0, then CTR with a 32-bit `inc32` counter, and GHASH), written on the AES block cipher.
 
 **`GCMFrameEncryptor` (Opus) → `GcmFrameEncryptor`.**
 - `new`: `CurrentKeyIndex`, then `GetKey`; a failure gives `get initial key: <e>`.
@@ -106,7 +108,7 @@ The unit tests (`cargo test music::lk`), all passing:
   - 32 bytes.
 
   For each: Rust's bytes equal Go's, Rust opens Go's frame, the any-length GCM path opens it too, and the result equals `DecryptGCMAudioSample`'s.
-- **`open_matches_go`**: 80 cases of `DecryptGCMAudioSampleCustomCipher` and `DecryptGCMAudioSample`, with a nil, empty and 8-byte SIF trailer. Inputs:
+- **`open_matches_go`**: 86 cases of `DecryptGCMAudioSampleCustomCipher` and `DecryptGCMAudioSample`, with a nil, empty and 8-byte SIF trailer. Inputs:
   - nil, empty, 1 and 2 bytes;
   - an IV length of 0;
   - a short IV;
@@ -115,7 +117,19 @@ The unit tests (`cargo test music::lk`), all passing:
   - a changed kid, which is not authenticated and still opens;
   - trailing SIF bytes;
   - a bare SIF, and a partial SIF;
-  - IVs of 1, 8, 12, 13, 16 and 255 bytes, sealed by Go's `cipher.NewGCMWithNonceSize`.
+  - IVs of 1, 8, 12, 13, 16 and 255 bytes, sealed by Go's `cipher.NewGCMWithNonceSize`;
+  - two 16-byte IVs whose J0 crosses the 32-bit counter wrap (see `gcm_counter_wrap_matches_go`), 81-byte frames.
+- **`gcm_counter_wrap_matches_go`** (line kind `gcmj0`): against Go's `cipher.NewGCMWithNonceSize` across the CTR counter wrap.
+  - The Go program solves J0 = IV·H² ⊕ L·H for two 16-byte IVs. The J0 values are `0123456789abcdef_ffffffff_fffffffe` (the second block's counter wraps) and `fedcba9876543210_ffffffff_ffffffff` (the first block's counter wraps).
+  - Its own GF(2¹²⁸) code only picks the IVs. Go then proves with its own GCM output that each keystream block is `AES(J0[:12] || low+1+i mod 2³²)` and that the low word wraps; otherwise the program fails.
+  - Rust checks:
+    - its GHASH gives the same J0;
+    - `inc32` wraps only the low word;
+    - the two 5-block frames Go sealed with these IVs open through the any-length path to Go's plaintext and Go's result.
+  - Mutation check: replacing `inc32` with a 128-bit increment makes this test and `open_matches_go` fail.
+- **`rand_fatal_matches_go`** (line kind `randfatal`): what happens when the random source fails inside the encrypt function.
+  - Go: the vector program re-runs its test binary as a child that sets `crypto/rand.Reader` to a failing reader and calls `lksdk.EncryptGCMAudioSample`. The child dies in runtime fatal with exit status 2, and the first stderr line is `fatal error: crypto/rand: failed to read random data (see https://go.dev/issue/66821): injected entropy failure`.
+  - Rust: the test re-runs its own binary (`rand_fatal_child`) with a failing `IvSource` that returns the same error text. It requires the same exit status and the same first stderr line.
 - **`scripts_match_go`**: 15 scenarios replayed step by step against Go's run of the provider, the SDK encryptor and decryptor, and `prepareMusicFrameEncryptor`. For every step, the result and the number of `MusicRoomKey` reads match. Scenarios:
   - **`index-rule`**: +256 on the same epoch with a new passphrase; epochs 256 and 512 with `GetKey(epoch % 256)`; stale indexes; a source error in both calls.
   - **`error-before-init`**: a source error before the first success keeps index 0.
@@ -145,11 +159,10 @@ The unit tests (`cargo test music::lk`), all passing:
   - **`decrypt-sif`** and **`decrypt-empty-sif`**: see "Go behaviour kept" below.
 - **`stale_race_text`**: the full pump text `write sample: frame encryption: get key for index 2: music room key index 2 is stale (current 3)`, then recovery with kid 3.
 - **`os_iv_round_trip`**: the OS IV source gives fresh IVs, a 30-byte overhead and the trailer `0c 07`.
-- **`iv_failure_text`**: an IV failure gives `errors.Join`'s two-line text.
 
 Build on this branch, all release and offline:
 - `cargo build`: clean;
-- `cargo test`: 463 passed, 0 failed, 1 ignored (456 before, plus these 7);
+- `cargo test`: 465 passed, 0 failed, 1 ignored (456 before, plus these 9: `rand_fatal_child` only acts as the child of `rand_fatal_matches_go`);
 - `cargo clippy --all-targets -- -D warnings`: clean;
 - `cargo fmt -- --check`: clean.
 
@@ -178,7 +191,10 @@ Build on this branch, all release and offline:
 
   Rust returns `frame too short to decrypt` (a nil or empty sample gives "nil", as Go's nil does). `DecryptFrame` already rejects anything shorter than 2 bytes, so only the IV-length case is reachable through the decryptor.
 - **An empty frame.** `EncryptFrame` on a nil frame gives nil, and on a non-nil empty frame Go crashes. Rust has no nil, so an empty frame gives an empty result. Go's pump skips empty pages before `WriteSample` (`music_bot_pipeline.go:931`), so neither case is reached.
-- **IV failure.** Go 1.27's `crypto/rand.Read` never returns an error, so Go cannot produce `unable to generate iv for encryption\n<e>`. Rust maps an `IvSource` error to that text.
+- **IV failure.** Go 1.27's `crypto/rand.Read` never returns an error (`crypto/rand/rand.go` `Read`, and `crypto/internal/sysrand` for the default reader). It calls runtime fatal, which ends the process with exit status 2, so the SDK's `ErrUnableGenerateIV` branch is never taken.
+  - Rust does the same: an `IvSource` error writes Go's first line to stderr and calls `std::process::exit(2)`.
+  - Go's goroutine trace after that line is not reproduced.
+  - A real OS failure's error text comes from getrandom, not from Go's sysrand.
 - **Key length.** Go's `ErrIncorrectKeyLength` and `create cipher:` cannot occur: keys are `[u8; 16]` by type, and the provider only returns 16-byte keys.
 - **Locking.** Go's lock-free fast path (`atomic.Pointer`) is a mutex here. Nothing outside can see the difference: every read and every result is in the same order.
 
@@ -190,3 +206,31 @@ Build on this branch, all release and offline:
   - the `frame encryption:` / `write sample:` prefixes (track.rs and the pump);
   - the decryptor in the test listener (§17).
 - The Rust → Go decrypt direction is proven by byte equality with Go's frames for the same IV. No separate Go "decrypt" run over Rust output was made.
+
+## Review findings (branch `server/w13-lk-e2ee-fix`)
+
+1. **`MusicRoomKey` after voice shutdown: left, outside this task's files.**
+   - In Go, `MusicRoomKey` returns `context.Canceled` once `sessionsFinalized` is set (`voice_e2ee.go:18`). The flag is set in `clearFinalVoiceMetadata` (`voice_shutdown.go:81`).
+   - The Rust `Voice::shutdown` (`voice/state.rs`) only clears the maps, so a later `music_room_key` creates a fresh epoch-0 passphrase.
+   - The fix belongs to the voice owner:
+     - set a `finalized` flag at the end of `Voice::shutdown`, after the clears;
+     - check it where `room_media_key` would create a passphrase;
+     - return `context canceled`;
+     - make `Voice::music_room_key` fallible.
+
+     The `impl MusicRoomKeySource for Voice` here then only forwards the error.
+   - The provider's handling of a failing source is already proven against Go by the `error-before-init` and `encrypt-rotation` scripts.
+2. **Go panics where Rust returns a value: left, documented above.**
+   - Reachability was checked again:
+     - Go's pump skips `len(page) == 0` (`music_bot_pipeline.go:931`), so the empty-sample cases never reach `EncryptFrame`;
+     - `DecryptFrame` rejects anything under 2 bytes (`e2ee/frameencryptor.go:134`);
+     - nothing in `server/` outside tests calls `NewFrameDecryptor` or `DecryptGCM*`, so the decrypt-side cases, including `ivStart == 0`, cannot be seen from outside the shipped server.
+   - A Rust panic would also not match Go: it would end only the task, while an unrecovered Go panic ends the process.
+3. **IV failure: fixed.** See "IV failure" above and `rand_fatal_matches_go`. The Rust-only test `iv_failure_text` and the `ERR_UNABLE_GENERATE_IV` text were removed.
+4. **`inc32` wraparound unproven: proven.** See `gcm_counter_wrap_matches_go` and its mutation check.
+5. **`NoMedia::connect`'s text: left, outside this task's files** (`music/mod.rs`, which predates this branch).
+   - Go returns `music room E2EE key source is unavailable` with no prefix (`music_bot_connection_setup.go:18`), and `connectBotToRoom` returns it unwrapped (`music_bot_pipeline.go:41-43`).
+   - Today the Rust text is seen only in the log line `connectBotToRoom failed err=…` (`music/service.rs:2226`), and only when the voice service is not initialised. The HTTP answer is the generic 500 either way.
+   - The wiring task should return `prepare_music_frame_encryptor`'s error as it is.
+
+The vector file was regenerated by the extended Go program. Every `seal`, `open` and `script` frame changed because Go's IVs are random; the Rust tests take each IV from Go's frame, so the comparison is unchanged in kind.

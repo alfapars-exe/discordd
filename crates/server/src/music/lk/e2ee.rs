@@ -50,7 +50,6 @@ pub type FrameKey = [u8; KEY_SIZE_BYTES];
 
 // Go's error texts.
 const ERR_INCORRECT_IV_LENGTH: &str = "incorrect iv length";
-const ERR_UNABLE_GENERATE_IV: &str = "unable to generate iv for encryption";
 const ERR_ZERO_NONCE: &str = "cipher: the nonce can't have zero length";
 const ERR_OPEN: &str = "cipher: message authentication failed";
 const ERR_FRAME_TOO_SHORT: &str = "frame too short to decrypt";
@@ -105,9 +104,27 @@ pub fn derive_key(passphrase: &str) -> FrameKey {
 }
 
 /// Where the encryptor's IVs come from. Go reads 12 bytes of crypto/rand
-/// for every frame; tests give fixed IVs.
+/// for every frame; tests give fixed IVs. An error is a failure of the
+/// random source: the encryptor then ends the process as Go does (see
+/// [`crypto_rand_fatal`]).
 pub trait IvSource: Send + Sync {
     fn fill(&self, iv: &mut [u8; IV_LENGTH]) -> Result<(), String>;
+}
+
+/// Go 1.27's crypto/rand.Read never returns an error: when the random
+/// source fails it calls runtime fatal, which writes this line (and then a
+/// goroutine trace, not reproduced) to stderr and exits with status 2.
+/// Nothing is unwound and no deferred code runs, so the process ends here
+/// too.
+fn crypto_rand_fatal(err: &str) -> ! {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "fatal error: crypto/rand: failed to read random data (see https://go.dev/issue/66821): {err}"
+    );
+    let _ = stderr.flush();
+    std::process::exit(2)
 }
 
 /// The operating system's random generator (Go's crypto/rand).
@@ -243,11 +260,11 @@ pub fn encrypt_gcm_audio_sample_custom_cipher(
     }
     let (header, plain) = sample.split_at(UNENCRYPTED_AUDIO_BYTES);
     let mut iv = [0u8; IV_LENGTH];
-    // errors.Join(ErrUnableGenerateIV, err). Go 1.27's crypto/rand.Read
-    // never returns an error, so Go cannot produce this text.
-    iv_source
-        .fill(&mut iv)
-        .map_err(|e| format!("{ERR_UNABLE_GENERATE_IV}\n{e}"))?;
+    // Go's rand.Read(iv) ends the process on a failure; its
+    // ErrUnableGenerateIV branch is never taken.
+    if let Err(e) = iv_source.fill(&mut iv) {
+        crypto_rand_fatal(&e);
+    }
     let sealed = cipher
         .gcm
         .encrypt(
@@ -579,7 +596,8 @@ mod tests {
         unhex(s).try_into().unwrap()
     }
 
-    /// An IV source that hands out queued IVs and fails when it has none.
+    /// An IV source that hands out queued IVs. Running out is a bug in the
+    /// test, so it panics (an error would end the test process).
     #[derive(Default)]
     struct QueueIv(Mutex<VecDeque<[u8; IV_LENGTH]>>);
 
@@ -596,8 +614,17 @@ mod tests {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .ok_or("no IV queued in the test")?;
+                .expect("no IV queued in the test");
             Ok(())
+        }
+    }
+
+    /// A random source that fails, as the Go vector's crypto/rand.Reader.
+    struct FailIv;
+
+    impl IvSource for FailIv {
+        fn fill(&self, _: &mut [u8; IV_LENGTH]) -> Result<(), String> {
+            Err("injected entropy failure".to_string())
         }
     }
 
@@ -730,7 +757,102 @@ mod tests {
             check_decrypt(line, &sample, f[4], &got);
             n += 1;
         }
-        assert_eq!(n, 3 * 24 + 8);
+        assert_eq!(n, 3 * 26 + 8);
+    }
+
+    /// The any-length-nonce GCM across the 32-bit counter wrap. Go picked
+    /// two 16-byte IVs whose J0 ends in fffffffe and ffffffff and proved
+    /// with its own GCM that the keystream wraps the low word only; the
+    /// frames sealed with them are among the `open` vectors. Here: Rust's
+    /// GHASH gives the same J0, inc32 wraps it as Go's counter does, and the
+    /// frames open to Go's plaintext through the any-length path.
+    #[test]
+    fn gcm_counter_wrap_matches_go() {
+        let mut n = 0;
+        for line in GO_VECTORS.lines().filter(|l| l.starts_with("gcmj0\t")) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let cipher = FrameCipher::new(&key16(f[1]));
+            let iv = unhex(f[2]);
+            assert_eq!(iv.len(), 16, "{line}");
+            let j0 = ghash(cipher.encrypt_block(0), &[], &iv);
+            assert_eq!(format!("{j0:032x}"), f[3], "{line}");
+            assert!(j0 as u32 >= 0xffff_fffe, "{line}");
+            let wrapped = inc32(inc32(j0));
+            assert_eq!(wrapped as u32, (j0 as u32).wrapping_add(2), "{line}");
+            assert_eq!(wrapped >> 32, j0 >> 32, "{line}");
+            // The frame Go sealed with this IV, opened as Go opened it.
+            let mut opened = 0;
+            for o in GO_VECTORS.lines().filter(|l| l.starts_with("open\t")) {
+                let g: Vec<&str> = o.split('\t').collect();
+                if g[2] != "nil" || !g[3].contains(f[2]) {
+                    continue;
+                }
+                let sample = unhex(g[3]);
+                assert_eq!(&sample[sample.len() - 2..], &[16, 3], "{o}");
+                let got = decrypt_gcm_audio_sample_custom_cipher(&sample, None, &cipher);
+                assert_eq!(show(&got), g[4], "{o}");
+                let want = (0..81u32)
+                    .map(|i| 0x41u8.wrapping_add((i * 7) as u8))
+                    .collect::<Vec<u8>>();
+                assert_eq!(got.unwrap().unwrap(), want, "{o}");
+                opened += 1;
+            }
+            assert_eq!(opened, 1, "{line}");
+            n += 1;
+        }
+        assert_eq!(n, 2);
+    }
+
+    /// The test binary's path of a test in this module, for re-running it
+    /// in a child process.
+    fn this_test(name: &str) -> String {
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+        format!("{module}::{name}")
+    }
+
+    /// Run only as `rand_fatal_matches_go`'s child: the random source fails
+    /// inside the encrypt function, which must end the process.
+    #[test]
+    fn rand_fatal_child() {
+        if std::env::var_os("MUSIC_E2EE_RAND_FATAL_CHILD").is_none() {
+            return;
+        }
+        let r = encrypt_gcm_audio_sample_custom_cipher(
+            &[0xf8, 1, 2],
+            0,
+            &FrameCipher::new(&[0; 16]),
+            &FailIv,
+        );
+        panic!("the encrypt function returned {r:?}");
+    }
+
+    /// A failing random source ends the process as Go's crypto/rand does:
+    /// the same first stderr line and exit status as Go's child process.
+    #[test]
+    fn rand_fatal_matches_go() {
+        let line = GO_VECTORS
+            .lines()
+            .find(|l| l.starts_with("randfatal\t"))
+            .unwrap();
+        let f: Vec<&str> = line.split('\t').collect();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &this_test("rand_fatal_child"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MUSIC_E2EE_RAND_FATAL_CHILD", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code().map(|c| c.to_string()).as_deref(),
+            Some(f[1]),
+            "{stderr}"
+        );
+        assert_eq!(stderr.lines().next(), Some(f[2]), "{stderr}");
     }
 
     /// The scripted source: one-shot answers first, then the standing one.
@@ -929,17 +1051,5 @@ mod tests {
                 vec![0xf8, 1, 2, 3]
             );
         }
-    }
-
-    /// A failing IV source gives errors.Join's two-line text.
-    #[test]
-    fn iv_failure_text() {
-        let cipher = FrameCipher::new(&[0; 16]);
-        let err = encrypt_gcm_audio_sample_custom_cipher(&[1, 2], 0, &cipher, &QueueIv::default())
-            .unwrap_err();
-        assert_eq!(
-            err,
-            "unable to generate iv for encryption\nno IV queued in the test"
-        );
     }
 }
