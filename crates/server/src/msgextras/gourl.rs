@@ -323,7 +323,7 @@ fn parse_authority(scheme: &[u8], authority: &[u8]) -> Result<(Option<Userinfo>,
 }
 
 impl Url {
-    fn set_path(&mut self, p: &[u8]) -> Result<(), ()> {
+    pub(crate) fn set_path(&mut self, p: &[u8]) -> Result<(), ()> {
         let path = unescape(p, Mode::Path)?;
         self.raw_path = if escape(&path, Mode::Path) == p {
             Vec::new()

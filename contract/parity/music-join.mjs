@@ -7,6 +7,11 @@
 // record "connectBotToRoom: livekit dial failed" is logged with that
 // text, and the half-joined participant leaves the room at once.
 //
+// Then the signal join itself fails, once for a wrong API secret and once
+// for a port nobody listens on: lksdk asks <url>/rtc/validate and reports
+// what that request gives ("unauthorized: " and the server's text, or the
+// dial error with the validate URL), in the same log record.
+//
 // Run once per server and diff the two outputs. Raw timings go to stderr.
 //
 // Usage: node contract/parity/music-join.mjs <server-exe> <port>
@@ -83,11 +88,15 @@ try {
      ('every','s1','@everyone','#99AAB5',0,${(1 << 12) | (1 << 11) | 64 | 128},1,0,0,${T}), ('owner1','s1','Owner','#FF0000',9,512,0,1,1,${T})`);
   q(`INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${id("alice")}','owner1','s1'),('${id("alice")}','every','s1')`);
   q(`INSERT INTO channels(id,server_id,name,type,position,created_at) VALUES ('v1','s1','Lounge','voice',0,${T})`);
-  const alice = await ws.open("alice");
-  await sleep(500);
-  alice.send({ op: "voice_join", d: { channel_id: "v1", is_muted: false, is_deafened: false } });
-  await sleep(1200);
-  alice.take();
+  const inVoice = async () => {
+    const c = await ws.open("alice");
+    await sleep(500);
+    c.send({ op: "voice_join", d: { channel_id: "v1", is_muted: false, is_deafened: false } });
+    await sleep(1200);
+    c.take();
+    return c;
+  };
+  const alice = await inVoice();
 
   // The bot shows up in the room while it tries (the signalling works),
   // and is gone when the Play has failed.
@@ -121,6 +130,44 @@ try {
   raw("app log records", q(`SELECT level || '|' || category || '|' || message || '|' || COALESCE(metadata,'') FROM app_logs WHERE ${where} ORDER BY id`).split("\n").filter(Boolean));
   out.appLogs = q(`SELECT level || '|' || category || '|' || message || '|' || COALESCE(metadata::json->>'url','') || '|' || COALESCE(metadata::json->>'error', metadata::json->>'err', '')
     FROM app_logs WHERE ${where} ORDER BY id`).split("\n").filter(Boolean).map(anon);
+
+  // ---- the signal join itself fails. lksdk then asks <url>/rtc/validate
+  // (its own query, the token) and reports what that request gives: the
+  // server's 401 and its text for a wrong secret, the dial error for a
+  // port nobody listens on (17881 is not published in this setup).
+  const other = async (env) => {
+    q(`UPDATE servers SET livekit_instance_id = NULL WHERE id = 's1'`);
+    q(`DELETE FROM livekit_instances`);
+    await h.restart(env);
+    q(`UPDATE servers SET livekit_instance_id = (SELECT id FROM livekit_instances ORDER BY created_at LIMIT 1) WHERE id = 's1'`);
+    return inVoice();
+  };
+  out.signalJoinFails = {};
+  for (const [name, env] of [
+    ["wrongSecret", { LIVEKIT_URL: LK, LIVEKIT_API_KEY: LK_KEY, LIVEKIT_API_SECRET: `wrong${LK_SECRET}` }],
+    ["refused", { LIVEKIT_URL: "ws://127.0.0.1:17881", LIVEKIT_API_KEY: LK_KEY, LIVEKIT_API_SECRET: LK_SECRET }],
+  ]) {
+    q(`DELETE FROM app_logs`);
+    const c = await other(env);
+    const t = Date.now();
+    const r = sum(await send("POST", M("play"), { url: "https://www.youtube.com/watch?v=t12L044R088" }, "alice"));
+    raw(`${name}: play answered after ms`, Date.now() - t);
+    await sleep(1000);
+    const logs = q(`SELECT level || '|' || category || '|' || message || '|' || COALESCE(metadata,'') FROM app_logs WHERE ${where} ORDER BY id`).split("\n").filter(Boolean);
+    raw(`${name}: app log records`, logs);
+    out.signalJoinFails[name] = {
+      play: r,
+      // The query names the server's OS (runtime.GOOS), and Windows words
+      // a refused connection in the system's language: both stay as they
+      // are, as both servers print them. LiveKit quotes the token it
+      // refused, whose times differ from run to run: it is compared as
+      // "a JWT".
+      appLogs: q(`SELECT level || '|' || category || '|' || message || '|' || COALESCE(metadata::json->>'url','') || '|' || COALESCE(metadata::json->>'err', '')
+        FROM app_logs WHERE ${where} ORDER BY id`).split("\n").filter(Boolean).map(anon)
+        .map((l) => l.replace(/eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+/g, "JWT")),
+      frames: c.take().filter((f) => typeof f.op === "string" && f.op.startsWith("music_")).map((f) => view({ op: f.op, d: f.d })),
+    };
+  }
 } catch (e) {
   out.failed = String(e?.stack ?? e);
   raw("server log tail", h.log().split("\n").slice(-60).join("\n"));

@@ -42,6 +42,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// lksdk's ErrConnectionTimeout and ErrCannotConnectSignal.
 const ERR_CONNECTION_TIMEOUT: &str = "could not connect after timeout";
 const ERR_CANNOT_CONNECT_SIGNAL: &str = "could not establish signal connection";
+/// lksdk's cValidateTimeout: the validate request after a failed signal
+/// join.
+const VALIDATE_TIMEOUT: Duration = Duration::from_secs(3);
+/// lksdk's Version and PROTOCOL, which its validate request names.
+const LKSDK_VERSION: &str = "2.19.0";
+const LKSDK_PROTOCOL: u32 = 17;
 /// How long the Leave of a join that ran out of time may take to write.
 const ABANDON_TIMEOUT: Duration = Duration::from_secs(1);
 /// The bound on the SDK's own close of a room (it has none).
@@ -207,6 +213,117 @@ impl MusicMedia for LiveKitMedia {
     }
 }
 
+/// What lksdk's join reports when its signal join failed (engine.go): it
+/// asks `<url>/rtc/validate` with its own query and the token, and reports
+/// that request's error, the status the server answered with its body, or
+/// ErrCannotConnectSignal when the server says the token is fine. `sdk`
+/// is kept only for a URL that lksdk could not have dialed at all.
+async fn signal_join_failed(url: &str, token: &str, sdk: String) -> String {
+    let Some(target) = validate_url(url) else {
+        return sdk;
+    };
+    let bearer = format!("Bearer {token}");
+    tokio::task::spawn_blocking(move || validate(target, &bearer))
+        .await
+        .unwrap_or_else(|_| ERR_CANNOT_CONNECT_SIGNAL.to_string())
+}
+
+/// buildURL(ToHttpURL(url), "/rtc/validate", ConnectQueryParams(...)) for
+/// a first join: auto-subscribe on (lksdk's default), no reconnect, no
+/// attributes. `None` for a URL lksdk refuses before any request.
+fn validate_url(url: &str) -> Option<crate::msgextras::gourl::Url> {
+    // ToHttpURL: the first "ws" of a URL that starts with it.
+    let http = match url.strip_prefix("ws") {
+        Some(rest) => format!("http{rest}"),
+        None => url.to_string(),
+    };
+    let mut u = crate::msgextras::gourl::parse(http.as_bytes())?;
+    if u.host.is_empty() {
+        return None;
+    }
+    // URL.JoinPath(u.EscapedPath(), "/rtc/validate").
+    let base = String::from_utf8_lossy(&u.escaped_path()).into_owned();
+    let joined = if base.starts_with('/') {
+        crate::mux::path_clean(&format!("{base}//rtc/validate"))
+    } else {
+        crate::mux::path_clean(&format!("/{base}//rtc/validate"))[1..].to_string()
+    };
+    u.set_path(joined.as_bytes()).ok()?;
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    u.raw_query = format!(
+        "version={LKSDK_VERSION}&protocol={LKSDK_PROTOCOL}&&auto_subscribe=1&sdk=go&os={os}"
+    )
+    .into_bytes();
+    // buildURL returns u.String(), which http.NewRequest parses again: a
+    // path that JoinPath left relative ("rtc/validate" under a bare host)
+    // gets its slash there.
+    crate::msgextras::gourl::parse(&u.string())
+}
+
+/// RTCEngine.validate over http.DefaultClient, under its own 3 s.
+fn validate(url: crate::msgextras::gourl::Url, bearer: &str) -> String {
+    use crate::gohttp;
+    use std::io::Read;
+    static TRANSPORT: std::sync::OnceLock<Arc<gohttp::Transport>> = std::sync::OnceLock::new();
+    let transport = TRANSPORT
+        .get_or_init(|| {
+            // http.DefaultTransport.
+            let mut t = gohttp::Transport::new(
+                gohttp::default_dial(Duration::from_secs(30), Duration::from_secs(30)),
+                gohttp::ProxySource::Environment,
+                gohttp::roots::system(),
+                true,
+            );
+            t.tls_handshake_timeout = Some(Duration::from_secs(10));
+            Arc::new(t)
+        })
+        .clone();
+    let client = gohttp::Client {
+        transport,
+        timeout: None,
+        check_redirect: None,
+        wrapped_transport: false,
+    };
+    let ctx = gohttp::Ctx {
+        deadline: Some(std::time::Instant::now() + VALIDATE_TIMEOUT),
+        cancel: gohttp::Cancel::new(),
+    };
+    let request = gohttp::Request::get(url, &[("Authorization", bearer.as_bytes())]);
+    let mut response = match client.do_(request, &ctx) {
+        Ok(r) => r,
+        Err(e) => return e.text(),
+    };
+    validate_text(response.status, || {
+        let mut body = Vec::new();
+        response.body.read_to_end(&mut body).ok().map(|_| body)
+    })
+}
+
+/// The error RTCEngine.validate makes of a response: none for 200 (the
+/// join then reports ErrCannotConnectSignal), a prefix for 401, 404 and
+/// 503, and the body for every status but 404 when it could be read.
+fn validate_text(status: u16, body: impl FnOnce() -> Option<Vec<u8>>) -> String {
+    if status == 200 {
+        return ERR_CANNOT_CONNECT_SIGNAL.to_string();
+    }
+    let mut text = match status {
+        401 => "unauthorized: ",
+        404 => "not found",
+        503 => "unavailable: ",
+        _ => "",
+    }
+    .to_string();
+    if status != 404
+        && let Some(body) = body()
+    {
+        text.push_str(&String::from_utf8_lossy(&body));
+    }
+    text
+}
+
 /// Room.Disconnect. lksdk writes the Leave and returns; its transports
 /// close in a goroutine. The callers hold the channel's locks, so this
 /// waits for the same thing and no longer: the Leave being written. The
@@ -342,19 +459,35 @@ async fn connect(req: ConnectRequest) -> Result<Arc<LiveRoom>, ConnectErr> {
         let (url, token) = (instance.url.clone(), token.clone());
         tokio::spawn(async move { Room::connect(&url, &token, options).await })
     };
-    let dialed = match tokio::time::timeout(CONNECT_TIMEOUT, &mut dial).await {
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let dialed = match tokio::time::timeout_at(deadline, &mut dial).await {
         Ok(Ok(Ok(joined))) => Ok(joined),
-        Ok(Ok(Err(e))) => Err(e.to_string()),
-        Ok(Err(e)) => Err(e.to_string()),
+        Ok(failed) => {
+            let sdk_text = match failed {
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+                Ok(Ok(_)) => String::new(),
+            };
+            if link.answered() {
+                // The SDK gave up on the transports early; lksdk waits for
+                // them until its bound (waitUntilConnected).
+                tokio::time::sleep_until(deadline).await;
+                Err(ERR_CONNECTION_TIMEOUT.to_string())
+            } else {
+                Err(signal_join_failed(&instance.url, &token, sdk_text).await)
+            }
+        }
         Err(_) => {
             // With the join response in hand lksdk is waiting for the
             // transports (waitUntilConnected): ErrConnectionTimeout, then
             // cleanupConnection sends a Leave and closes the socket. Before
-            // it, the signal join itself ran out of time.
+            // it, the signal join itself ran out of time, and lksdk asks
+            // the validate endpoint first.
             let text = if link.answered() {
-                ERR_CONNECTION_TIMEOUT
+                ERR_CONNECTION_TIMEOUT.to_string()
             } else {
-                ERR_CANNOT_CONNECT_SIGNAL
+                signal_join_failed(&instance.url, &token, ERR_CANNOT_CONNECT_SIGNAL.to_string())
+                    .await
             };
             let _ = tokio::time::timeout(ABANDON_TIMEOUT, link.abandon()).await;
             tokio::spawn(async move {
@@ -362,7 +495,7 @@ async fn connect(req: ConnectRequest) -> Result<Arc<LiveRoom>, ConnectErr> {
                     let _ = tokio::time::timeout(CLOSE_TIMEOUT, room.close()).await;
                 }
             });
-            Err(text.to_string())
+            Err(text)
         }
     };
     let (room, events) = match dialed {
@@ -574,6 +707,58 @@ mod tests {
             bound()
         ]));
         assert!(!publisher_up(&[bound()]));
+    }
+
+    /// The validate request lksdk sends after a failed signal join.
+    #[test]
+    fn validate_url_like_lksdk() {
+        let os = match std::env::consts::OS {
+            "macos" => "darwin",
+            other => other,
+        };
+        let q = format!("?version=2.19.0&protocol=17&&auto_subscribe=1&sdk=go&os={os}");
+        let url = |u: &str| validate_url(u).map(|v| String::from_utf8(v.string()).unwrap());
+        // The request line names the path with its slash.
+        assert_eq!(
+            validate_url("ws://127.0.0.1:7880").map(|v| v.request_uri()),
+            Some(format!("/rtc/validate{q}").into_bytes())
+        );
+        assert_eq!(
+            url("ws://127.0.0.1:7880"),
+            Some(format!("http://127.0.0.1:7880/rtc/validate{q}"))
+        );
+        assert_eq!(
+            url("wss://lk.example.com/"),
+            Some(format!("https://lk.example.com/rtc/validate{q}"))
+        );
+        assert_eq!(
+            url("wss://lk.example.com/base/./x/../"),
+            Some(format!("https://lk.example.com/base/rtc/validate{q}"))
+        );
+        assert_eq!(
+            url("https://lk.example.com"),
+            Some(format!("https://lk.example.com/rtc/validate{q}"))
+        );
+        assert_eq!(url("localhost:7880"), None);
+        assert_eq!(url(""), None);
+    }
+
+    /// RTCEngine.validate's texts.
+    #[test]
+    fn validate_texts_like_lksdk() {
+        let body = |b: &str| {
+            let b = b.as_bytes().to_vec();
+            move || Some(b)
+        };
+        assert_eq!(validate_text(200, body("x")), ERR_CANNOT_CONNECT_SIGNAL);
+        assert_eq!(
+            validate_text(401, body("invalid token: x\n")),
+            "unauthorized: invalid token: x\n"
+        );
+        assert_eq!(validate_text(404, body("ignored")), "not found");
+        assert_eq!(validate_text(503, body("busy")), "unavailable: busy");
+        assert_eq!(validate_text(500, body("boom")), "boom");
+        assert_eq!(validate_text(401, || None), "unauthorized: ");
     }
 
     #[test]
