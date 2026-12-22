@@ -2,9 +2,10 @@
 //
 // The harness ends servers with taskkill /F, which is no stop at all. Here
 // the server runs under tools/ctrlrun.rs, which gives it a console of its
-// own and raises a console control event at that console only: CTRL_BREAK
-// or CTRL_C. Go's runtime turns both into os.Interrupt, the signal main.go
-// waits for; the unix signals (SIGINT, SIGTERM) cannot be raised here.
+// own and raises a console control event at that console only: CTRL_BREAK,
+// CTRL_C, or CTRL_CLOSE (by closing it). Go's runtime turns the first two
+// into os.Interrupt and the third into SIGTERM, the signals main.go waits
+// for; the unix signals themselves cannot be raised here.
 //
 // Each scenario starts the server, sets a situation up, raises the event
 // and records what the stop does:
@@ -40,6 +41,14 @@
 //   collector   a metrics collection hanging on its first Hetzner request
 //               (through a proxy that never answers): the stop does not
 //               wait for it, and the worker ends without its "stopped" line
+//   collectorStatements  the first collection's insert, then its purge,
+//               held on a lock when the stop comes: the record Go logs for
+//               the cancelled statement and its app_logs row, and whether
+//               the statement still lands once the lock is released
+//   close       CTRL_CLOSE_EVENT (the console closed), raised by closing
+//               the server's own pseudoconsole (ctrlrun with CTRLRUN_PTY=1)
+// CTRL_LOGOFF_EVENT and CTRL_SHUTDOWN_EVENT are not raised: Windows sends
+// them only on a real logoff or shutdown, to every process of the session.
 // Run once per server and diff.
 // Usage: node contract/parity/shutdown.mjs <server-exe> <port>
 //   The fakes listen on <port>+2 (LiveKit) and <port>+3 (proxy).
@@ -249,7 +258,7 @@ try {
     for (let i = 0; i < 100 && !lockOut.includes("locked"); i++) await sleep(100);
     alice.send({ op: "voice_join", d: { channel_id: "v1", is_muted: false, is_deafened: false } });
     await sleep(1000);
-    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
+    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
     alice.take();
     const fresh = async (path, headers = {}) => {
       const extra = Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join("");
@@ -292,13 +301,13 @@ try {
     for (let i = 0; i < 100 && !lockOut.includes("locked"); i++) await sleep(100);
     alice.send({ op: "voice_join", d: { channel_id: "v1", is_muted: false, is_deafened: false } });
     await sleep(1000);
-    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
+    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
     alice.take();
     const r = await stopWith("break", async (t0) => {
       // The write started about a second before the event; its five
       // seconds end about four seconds into the stop.
       await sleep(8000);
-      const waitingAt8s = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
+      const waitingAt8s = q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
       return { waitingAt8s, releasedAt: Date.now() - t0 };
     });
     locker.stdin.end("ROLLBACK;\n\\q\n");
@@ -408,6 +417,74 @@ try {
     const rows = JSON.parse(anon(q(`SELECT coalesce(json_agg(t), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE message = 'hetzner API error') t`) || "[]"));
     out.collector = { exit: r.exit, records: r.records, connectInFlight: inFlight, quick: r.end.ms < 4000,
       proxyConnectionsClosed: proxied.filter((p) => p.line).every((p) => p.closedAt !== null), appLogRows: rows };
+  }
+
+  // ================= the collector's statements cut off by the stop =================
+  // The first collection's insert, then (in a second run) its purge, waits
+  // for a lock another session holds; the stop cancels the collector. Go
+  // logs the failed statement ("insert failed" / "purge failed", with the
+  // driver's "context canceled"), and the statement is cancelled on the
+  // server: once the lock is released it has not landed.
+  {
+    const LKENV = { LIVEKIT_URL: LK, LIVEKIT_API_KEY: "devkey", LIVEKIT_API_SECRET: "devsecret-0123456789abcdef0123456789", ALLOW_LIVEKIT_INSTANCE_CREATION: "true" };
+    q(`UPDATE livekit_instances SET hetzner_server_id=''`);
+    const db = q(`SELECT current_database()`);
+    const locker = (sql) => {
+      const p = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", db, "-At"], { stdio: ["pipe", "pipe", "ignore"] });
+      const closed = new Promise((res) => p.on("close", res));
+      let outText = "";
+      p.stdout.on("data", (d) => { outText += d; });
+      p.stdin.write(`${sql}\nSELECT 'locked';\n`);
+      return { ready: async () => { for (let i = 0; i < 100 && !outText.includes("locked"); i++) await sleep(100); return outText.includes("locked"); },
+        release: async () => { p.stdin.end("ROLLBACK;\n\\q\n"); await closed; } };
+    };
+    const waitingFor = (prefix) => q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '${prefix}%'`);
+    const untilWaiting = async (prefix) => { let n = "0"; for (let i = 0; i < 100 && n === "0"; i++) { n = waitingFor(prefix); if (n === "0") await sleep(100); } return n; };
+    const appRows = (msg) => JSON.parse(anon(q(`SELECT coalesce(json_agg(t), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE message = '${msg}') t`) || "[]"))
+      .map((x) => ({ ...x, metadata: typeof x.metadata === "string" ? JSON.parse(x.metadata) : x.metadata }));
+    out.collectorStatements = {};
+    for (const step of ["insert", "purge"]) {
+      // A plain start first, so the instance row exists; then the stop.
+      await h.restart(LKENV);
+      await stopWith("break");
+      const inst = q(`SELECT id FROM livekit_instances ORDER BY created_at LIMIT 1`);
+      q(`DELETE FROM livekit_metrics_history`);
+      q(`DELETE FROM app_logs WHERE message IN ('insert failed', 'insert unavailable snapshot failed', 'purge failed')`);
+      let lock;
+      let prefix;
+      if (step === "insert") {
+        lock = locker("BEGIN;\nLOCK TABLE livekit_metrics_history IN SHARE MODE;");
+        prefix = "INSERT INTO livekit_metrics_history";
+      } else {
+        q(`INSERT INTO livekit_metrics_history(instance_id, collected_at) VALUES ('${inst}', now() - interval '40 days')`);
+        lock = locker("BEGIN;\nSELECT id FROM livekit_metrics_history FOR UPDATE;");
+        prefix = "DELETE FROM livekit_metrics_history";
+      }
+      const locked = await lock.ready();
+      await h.restart(LKENV);
+      const waiting = await untilWaiting(prefix);
+      const r = await stopWith("break");
+      const waitingAfterStop = waitingFor(prefix);
+      await lock.release();
+      await sleep(1500);
+      out.collectorStatements[step] = { locked, waiting, exit: r.exit, records: r.records, quick: r.end.ms < 4000, waitingAfterStop,
+        appLogs: [...appRows("insert failed"), ...appRows("insert unavailable snapshot failed"), ...appRows("purge failed")],
+        rows: q(`SELECT count(*)||' rows, '||count(*) FILTER (WHERE collected_at < now() - interval '30 days')||' old' FROM livekit_metrics_history`) };
+    }
+  }
+
+  // ================= CTRL_CLOSE_EVENT (the console closed) =================
+  // ctrlrun starts the server on a pseudoconsole of its own and closes it.
+  // Go's runtime maps the event to SIGTERM and blocks the handler, so the
+  // stop runs until Windows ends the process (about five seconds); an idle
+  // stop finishes well before that and exits 0.
+  {
+    await h.restart({ CTRLRUN_PTY: "1" });
+    const before = h.tables();
+    const r = await stopWith("close");
+    let health = "answered";
+    try { await fetch(`${h.base}/api/health`); } catch { health = "refused"; }
+    out.close = { exit: r.exit, records: r.records, quick: r.end.ms < 4000, tablesUnchanged: h.tables() === before, healthAfter: health };
   }
 } catch (e) {
   out.error = String(e?.stack ?? e);

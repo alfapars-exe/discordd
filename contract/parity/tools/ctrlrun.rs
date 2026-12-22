@@ -13,6 +13,7 @@
 //   c      CTRL_C_EVENT      (Go: os.Interrupt)
 //   break  CTRL_BREAK_EVENT  (Go: os.Interrupt)
 //   kill   TerminateProcess, exit code 137
+//   close  CTRL_CLOSE_EVENT, only with CTRLRUN_PTY=1 (see the end of the file)
 // A line "sent <command> <ok|error N>" is written to stdout's sibling, the
 // file named by CTRLRUN_ACK when set. The helper exits with the child's exit
 // code when the child exits (stdin closing does not end it). The child is
@@ -141,6 +142,9 @@ fn main() {
         SetConsoleCtrlHandler(None, 0);
         SetConsoleCtrlHandler(Some(swallow), 1);
     }
+    if std::env::var_os("CTRLRUN_PTY").is_some_and(|v| v == "1") {
+        pty::run(program, args.collect());
+    }
     let mut child = match Command::new(&program)
         .args(args)
         .stdin(Stdio::null())
@@ -186,4 +190,242 @@ fn main() {
     let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
     ack(&format!("exited {code}"));
     std::process::exit(code);
+}
+
+// ---- CTRL_CLOSE_EVENT through a pseudoconsole (CTRLRUN_PTY=1)
+//
+// GenerateConsoleCtrlEvent raises only CTRL_C_EVENT and CTRL_BREAK_EVENT.
+// CTRL_CLOSE_EVENT comes from the console host when its console goes away.
+// With CTRLRUN_PTY=1 the child is started on a pseudoconsole of its own
+// (CreatePseudoConsole), headless and shared with no other process, and the
+// command "close" closes it (ClosePseudoConsole): the console host then
+// sends CTRL_CLOSE_EVENT to the processes attached to it, which is the
+// child alone, and ends them if they are still there after the system's
+// grace period. The child's stdout and stderr are this helper's, as in the
+// default mode; the pseudoconsole's own output is read and discarded.
+// CTRL_LOGOFF_EVENT and CTRL_SHUTDOWN_EVENT come only from a real logoff or
+// shutdown of the machine; nothing here raises them.
+
+mod pty {
+    use super::{CTRL_BREAK_EVENT, CTRL_C_EVENT, GetLastError, TerminateProcess, ack, kill_with_helper, raise};
+    use core::ffi::c_void;
+    use std::io::BufRead;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_count_chars: u32,
+        y_count_chars: u32,
+        fill_attribute: u32,
+        flags: u32,
+        show_window: u16,
+        cb_reserved2: u16,
+        reserved2: *mut u8,
+        std_input: Handle,
+        std_output: Handle,
+        std_error: Handle,
+    }
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        info: StartupInfoW,
+        attributes: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        process: Handle,
+        thread: Handle,
+        pid: u32,
+        tid: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(read: *mut Handle, write: *mut Handle, attributes: *const c_void, size: u32) -> i32;
+        fn CreatePseudoConsole(size: Coord, input: Handle, output: Handle, flags: u32, pc: *mut Handle) -> i32;
+        fn ClosePseudoConsole(pc: Handle);
+        fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
+        fn UpdateProcThreadAttribute(list: *mut c_void, flags: u32, attribute: usize, value: *const c_void, size: usize, previous: *mut c_void, returned: *mut usize) -> i32;
+        fn CreateProcessW(app: *const u16, command: *mut u16, pa: *const c_void, ta: *const c_void, inherit: i32, flags: u32, env: *const c_void, cwd: *const u16, startup: *const StartupInfoW, info: *mut ProcessInformation) -> i32;
+        fn GetStdHandle(which: u32) -> Handle;
+        fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+        fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+        fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
+        fn ReadFile(h: Handle, buf: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void) -> i32;
+        fn CloseHandle(h: Handle) -> i32;
+    }
+
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const STARTF_USESTDHANDLES: u32 = 0x100;
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+
+    /// One argument as CommandLineToArgvW reads it back.
+    fn quote(arg: &std::ffi::OsStr) -> String {
+        let s = arg.to_string_lossy();
+        if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+            return s.into_owned();
+        }
+        let mut out = String::from("\"");
+        let mut slashes = 0;
+        for c in s.chars() {
+            match c {
+                '\\' => slashes += 1,
+                '"' => {
+                    out.push_str(&"\\".repeat(slashes * 2 + 1));
+                    out.push('"');
+                    slashes = 0;
+                }
+                _ => {
+                    out.push_str(&"\\".repeat(slashes));
+                    out.push(c);
+                    slashes = 0;
+                }
+            }
+        }
+        out.push_str(&"\\".repeat(slashes * 2));
+        out.push('"');
+        out
+    }
+
+    pub fn run(program: std::ffi::OsString, args: Vec<std::ffi::OsString>) -> ! {
+        unsafe {
+            let mut in_read: Handle = std::ptr::null_mut();
+            let mut in_write: Handle = std::ptr::null_mut();
+            let mut out_read: Handle = std::ptr::null_mut();
+            let mut out_write: Handle = std::ptr::null_mut();
+            if CreatePipe(&mut in_read, &mut in_write, std::ptr::null(), 0) == 0
+                || CreatePipe(&mut out_read, &mut out_write, std::ptr::null(), 0) == 0
+            {
+                eprintln!("ctrlrun: CreatePipe: {}", GetLastError());
+                std::process::exit(2);
+            }
+            let mut pc: Handle = std::ptr::null_mut();
+            let hr = CreatePseudoConsole(Coord { x: 120, y: 30 }, in_read, out_write, 0, &mut pc);
+            if hr != 0 {
+                eprintln!("ctrlrun: CreatePseudoConsole: {hr:#x}");
+                std::process::exit(2);
+            }
+            // The pseudoconsole holds its own references to these.
+            CloseHandle(in_read);
+            CloseHandle(out_write);
+            // What the console host writes is read and dropped, or it
+            // blocks (and ClosePseudoConsole with it).
+            let out_read = out_read as usize;
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut n = 0u32;
+                while ReadFile(out_read as Handle, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) != 0 && n > 0 {}
+            });
+            let mut size = 0usize;
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+            let mut list = vec![0u8; size];
+            if InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), 1, 0, &mut size) == 0
+                || UpdateProcThreadAttribute(
+                    list.as_mut_ptr().cast(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    pc as *const c_void,
+                    std::mem::size_of::<Handle>(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) == 0
+            {
+                eprintln!("ctrlrun: attribute list: {}", GetLastError());
+                std::process::exit(2);
+            }
+            let stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+            let stderr = GetStdHandle(STD_ERROR_HANDLE);
+            SetHandleInformation(stdout, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetHandleInformation(stderr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            let mut info: StartupInfoExW = std::mem::zeroed();
+            info.info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+            info.info.flags = STARTF_USESTDHANDLES;
+            info.info.std_output = stdout;
+            info.info.std_error = stderr;
+            info.attributes = list.as_mut_ptr().cast();
+            let mut line = quote(&program);
+            for a in &args {
+                line.push(' ');
+                line.push_str(&quote(a));
+            }
+            let mut wide: Vec<u16> = line.encode_utf16().chain([0]).collect();
+            let mut pi: ProcessInformation = std::mem::zeroed();
+            if CreateProcessW(
+                std::ptr::null(),
+                wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT,
+                std::ptr::null(),
+                std::ptr::null(),
+                &info.info,
+                &mut pi,
+            ) == 0
+            {
+                eprintln!("ctrlrun: cannot start {program:?}: {}", GetLastError());
+                std::process::exit(2);
+            }
+            CloseHandle(pi.thread);
+            let pid = pi.pid;
+            ack(&format!("started {pid}"));
+            kill_with_helper(pi.process);
+            let process = pi.process as usize;
+            let pc = pc as usize;
+            std::thread::spawn(move || {
+                let stdin = std::io::stdin();
+                for line in stdin.lock().lines() {
+                    let Ok(line) = line else { break };
+                    let command = line.trim().to_string();
+                    let result = match command.as_str() {
+                        "c" => raise(pid, CTRL_C_EVENT),
+                        "break" => raise(pid, CTRL_BREAK_EVENT),
+                        "close" => {
+                            // ClosePseudoConsole may wait for the console
+                            // host to end: off this thread.
+                            std::thread::spawn(move || ClosePseudoConsole(pc as Handle));
+                            Ok(())
+                        }
+                        "kill" => {
+                            if TerminateProcess(process as Handle, 137) == 0 {
+                                Err(GetLastError())
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        "" => continue,
+                        _ => Err(0),
+                    };
+                    match result {
+                        Ok(()) => ack(&format!("sent {command} ok")),
+                        Err(code) => ack(&format!("sent {command} error {code}")),
+                    }
+                }
+            });
+            WaitForSingleObject(process as Handle, u32::MAX);
+            let mut code = 1u32;
+            GetExitCodeProcess(process as Handle, &mut code);
+            ack(&format!("exited {code}"));
+            std::process::exit(code as i32);
+        }
+    }
 }
