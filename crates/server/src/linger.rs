@@ -2054,7 +2054,7 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0u8; 64];
-        server.read(&mut buf).await.unwrap();
+        assert_eq!(server.read(&mut buf).await.unwrap(), 27);
         serve_one(&mut server).await;
         let began = Instant::now();
         // The line that was cut short is answered, a 400.

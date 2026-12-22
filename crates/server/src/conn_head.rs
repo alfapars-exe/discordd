@@ -123,8 +123,8 @@ pub struct Accepted {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Beside {
     /// r.URL.Path is "" although the target is not empty: an absolute-form
-    /// target with no path (`GET http://host HTTP/1.1`). The http crate
-    /// reads such a target as "/".
+    /// target with no path (`GET http://host HTTP/1.1`), or `CONNECT *`.
+    /// The http crate reads such a target as "/", or as "*".
     pub empty_path: bool,
     /// r.URL.RawQuery, where hyper gets it escaped (`escaped_query`): what a
     /// redirect repeats.
@@ -543,7 +543,7 @@ impl HeadReader {
                 )
             },
             beside: Beside {
-                empty_path: !connect && url.path.is_empty(),
+                empty_path: url.path.is_empty() && (!connect || target == b"*"),
                 raw_query: url
                     .query
                     .clone()
@@ -1040,31 +1040,20 @@ fn parse_host(scheme: &[u8], host: &[u8]) -> Option<Vec<u8>> {
     match host.iter().rposition(|b| *b == b'[') {
         Some(i) if i > 0 => return None,
         Some(_) => {
-            let Some(close) = host.iter().rposition(|b| *b == b']') else {
-                return None;
-            };
+            let close = host.iter().rposition(|b| *b == b']')?;
             let colon_port = &host[close + 1..];
             if !valid_optional_port(colon_port) || unescape(colon_port, Mode::Host).is_none() {
                 return None;
             }
-            let Some(name) = host.get(1..close) else {
-                return None;
-            };
+            let name = host.get(1..close)?;
             let zone = name.windows(3).position(|w| w == b"%25");
             let unescaped = match zone {
                 Some(z) => {
-                    let (Some(h), Some(zp)) = (
-                        unescape(&name[..z], Mode::Host),
-                        unescape(&name[z..], Mode::Zone),
-                    ) else {
-                        return None;
-                    };
+                    let h = unescape(&name[..z], Mode::Host)?;
+                    let zp = unescape(&name[z..], Mode::Zone)?;
                     [h, zp].concat()
                 }
-                None => match unescape(name, Mode::Host) {
-                    Some(h) => h,
-                    None => return None,
-                },
+                None => unescape(name, Mode::Host)?,
             };
             // netip.ParseAddr, IPv6 only (a zone after '%').
             let whole = [b"[", unescaped.as_slice(), b"]", colon_port].concat();
@@ -1230,7 +1219,7 @@ mod tests {
                 Some("/api/nope"),
             ),
             ("CONNECT /api/nope HTTP/1.1", false, None),
-            ("CONNECT * HTTP/1.1", false, None),
+            ("CONNECT * HTTP/1.1", true, None),
             ("GET * HTTP/1.1", false, None),
         ] {
             let a = accepted(&format!("{line}\r\n{H}\r\n"));

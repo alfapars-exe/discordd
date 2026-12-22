@@ -438,11 +438,11 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     } else {
         // RequestLogger's context: the request id, method, diagnostic path,
         // start time and the "error reported" state.
-        let req = crate::logx::Request::new(
-            request_id.clone(),
-            request.method().as_str(),
-            request.uri().path(),
-        );
+        let path = match request.extensions().get::<crate::linger::EmptyPath>() {
+            Some(_) => "",
+            None => request.uri().path(),
+        };
+        let req = crate::logx::Request::new(request_id.clone(), request.method().as_str(), path);
         req.set_ip(client_ip(&app, &request));
         let pending = crate::ops::http_stats::Pending::new(req.clone());
         crate::logx::scope(req, async move {

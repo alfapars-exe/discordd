@@ -432,6 +432,8 @@ try {
   await run(`GET /api/users/me HTTP/1.1\r\n${H}${auth}X-Forwarded-For: 203.0.113.9\r\n\r\n`);
   await run(`GET /api/%61ccess-escaped/invite/secret HTTP/1.1\r\n${H}\r\n`);
   await run(`GET * HTTP/1.1\r\n${H}\r\n`);
+  await run(`CONNECT * HTTP/1.1\r\n${H}X-Request-Id: no-path\r\n\r\n`);
+  await run(`GET http://127.0.0.1:${port} HTTP/1.1\r\n${H}X-Request-Id: no-path\r\n\r\n`);
   await run([`POST /api/access-trickle HTTP/1.1\r\n${H}Content-Length: 200000\r\n\r\n`, ...Array(10).fill("x".repeat(20000))], { gap: 200 });
   await run([`POST /api/servers HTTP/1.1\r\n${H}Content-Type: application/json\r\nContent-Length: 200000\r\n\r\n`, ...Array(10).fill("x".repeat(20000))], { gap: 200 });
   // A streamed file: its bytes are counted, and none for a HEAD.
@@ -472,7 +474,7 @@ try {
   };
   const wanted = new Set(["/api/access-probe", "/api/version", "/api/users/me", "/api/access-escaped/invite/{code}", "*", "/api/access-trickle", "/api/servers", "/static/landing/blob.bin", "/api/bots"]);
   out.access = h.log().split(/\r?\n/).filter((l) => l.includes("http request")).map(fields)
-    .filter((f) => f.some(([k, v]) => k === "msg" && v === "http request") && f.some(([k, v]) => k === "path" && (wanted.has(v) || v.includes("/api/access-quoted"))))
+    .filter((f) => f.some(([k, v]) => k === "msg" && v === "http request") && f.some(([k, v]) => k === "path" && (wanted.has(v) || f.some(([, id]) => id === "no-path") || v.includes("/api/access-quoted"))))
     .map((f) => f.map(([k, v]) => {
       if (k === "time") return "time";
       if (k === "duration_ms") return `duration_ms ${Number(v) < 1000 ? "under 1 s" : "1 s or more"}`;
