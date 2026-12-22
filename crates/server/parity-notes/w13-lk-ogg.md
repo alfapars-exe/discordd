@@ -160,19 +160,19 @@ the suite has 470 passed, 0 failed and 1 ignored.
 |---|---|---|
 | `ogg::pages_and_errors_match_pions_oggreader` | U2 reader: same init result, pages (granule, len, SHA-256) and final error, text and variant, for all 90 streams | pion `oggreader.NewWith` + `ParseNextPage` |
 | `ogg::error_texts` | every `OggError` text was printed by Go, including the trailing space | same |
-| `ogg::opus_head_fields` | OpusHead fields; the family 2 mapping bytes; 47 bytes read | pion `parseBasicHeaderFields`, `parseExtendedChannelMapping` |
-| `ogg::short_reads_and_interrupts` | 1-byte reads with interrupts give the same pages | `io.ReadFull` semantics |
+| `ogg::opus_head_fields` | OpusHead fields; the family 2 mapping bytes; 47 bytes read | none, Rust-only: hand-checked from pion `parseBasicHeaderFields` and `parseExtendedChannelMapping`, no vector |
+| `ogg::short_reads_and_interrupts` | 1-byte reads with interrupts give the same pages | none, Rust-only: hand-checked from `io.ReadFull`, no vector |
 | `pump::ogg_loop_matches_go_pump` | U2 loop: same samples written (SHA-256), log records, `onPage` count and returned text, for all 90 streams | copy of `pumpOggToTrack` |
 | `pump::clock_matches_go_controller` | U8: the same trace for all 26 scripts | copy of `musicSampleController.WriteSample` |
-| `pump::rtp_write_matches_go_local_track` | the non-PC half of U7: the limit text, results, seq/ts steps, marker, v2, no padding or extension; the wraps | `LocalTrack.WriteSample` + `LimitSizeInterceptor`; pion `Packetize` |
-| `pump::random_origins` | the first seq is in 1..=32767 | `rtp.NewRandomSequencer` |
-| `pump::disconnected_track_drops_packets` | `disconnected`: the numbers advance, nothing is sent, no size check | `localtrack.go:544` (read, not a vector) |
+| `pump::rtp_write_matches_go_local_track` | the non-PC half of U7: the limit text, results, seq/ts deltas, marker, payload length; the wraps. The version, padding, extension, SSRC and PT columns are written by the test itself, because `RtpPacket` has no such fields, so they prove nothing | `LocalTrack.WriteSample` + `LimitSizeInterceptor`; pion `Packetize` |
+| `pump::random_origins` | the first seq is in 1..=32767 | none, Rust-only: hand-checked from `rtp.NewRandomSequencer`, no vector |
+| `pump::disconnected_track_drops_packets` | `disconnected`: the numbers advance, nothing is sent, no size check | none, Rust-only: hand-checked from `localtrack.go:544`, no vector |
 | `pump::exit_texts_match_go` | U13: the exit-code rule for every code; on Windows, real children equal Go's texts; signal names -1 to 66 | os/exec `ProcessState.String`, `Signal.String` |
 | `pump::signalled_child` (unix only) | a real signalled status gives `signal: killed` / `(core dumped)` | the same rule; **does not run on Windows** |
 | `pump::ffmpeg_argv_is_gos` | the argv | `playTrackFFmpegArgs` |
 | `pump::real_stream_through_the_pump_thread` | step 5's check. The real ffmpeg stream goes through `spawn_pump` + `SampleController` + `ThreadClock` + `TrackWriter`. All 76 packets arrive in Go's order with Go's payloads, seq +1, ts +960, 77 progress calls, a median gap of 18–22 ms, a span within −5/+60 ms of 75 × 20 ms, and `elapsed` = 76 × 20 ms | the Go pump's `write` lines for `ffmpeg-whole` |
-| `pump::cancel_is_seen_within_a_frame_while_paused` | U8: the blocking driver returns `Canceled` within 45 ms of a cancel while paused | `waitFor` / ctx |
-| `pump::ready_gate_needs_all_three` | the three-condition gate | `music_bot_pipeline.go:689-700` (read) |
+| `pump::cancel_is_seen_within_a_frame_while_paused` | U8: the blocking driver returns `Canceled` within 45 ms of a cancel while paused | none, Rust-only (`waitFor`); timing-sensitive, so it may be flaky on a loaded runner. The fake-clock vectors prove the logic |
+| `pump::ready_gate_needs_all_three` | the three-condition gate | none, Rust-only: hand-checked from `music_bot_pipeline.go:689-700`, no vector |
 
 A mutation check was run and then reverted. Changing the catch-up `<` to `<=`
 fails the clock test, and making a partial read `EOF` fails both Ogg tests.
@@ -236,6 +236,12 @@ fails the clock test, and making a partial read `EOF` fails both Ogg tests.
   - `PumpLog::emit` and `on_page` to the stall watchdog;
   - `ffmpeg_args` in `pipeline.rs`;
   - the `#[allow(dead_code)]` on `mod lk;`.
+- **Lock contract for step 8.** The `ready` closure and `TrackSink::write_sample`
+  run while the bot lock is held (as in Go). Neither may take `st`:
+  `std::sync::Mutex` is not reentrant, so that would deadlock.
+- Step 8 must check the version (2), padding (none), extension (none), SSRC
+  and PT when it converts `RtpPacket` into `rtc::rtp::Packet`. No Go vector
+  covers them here.
 - `RtpPacket` carries no SSRC or PT. The binding sets them, as pion's
   `writeRTP` does. The vector test checks the rest of the packet against Go,
   and the SSRC/PT columns are the fake binding's.
