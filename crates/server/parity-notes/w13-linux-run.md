@@ -296,11 +296,18 @@ link-preview lookup in `src/msgextras/fetch.rs` uses it too).
 - On Unix Rust now reads resolv.conf the same way; elsewhere the text is
   unchanged.
 - An empty host keeps `lookup : no such host` without a server, as
-  `net/lookup.go:195-197` returns before asking any.
+  `net/lookup.go:313-315` returns before asking any.
+- Only names Go sends to a server get one (settled after review, below).
 - Checks:
   - unit test `first_nameserver_follows_dns_read_config`, with cases from
     `dnsReadConfig`'s rules: comments, a refused address, a leading zero,
-    IPv6 with and without a zone, no server;
+    IPv6 with and without a zone, no server. Go 1.27.4 on Linux named the
+    same server for each text: each was mounted as `/etc/resolv.conf` in a
+    `--network none` container and a valid name looked up, which prints
+    `lookup x on S: dial udp S: ...`. For the three without a server Go
+    tries defaultNS in order, `127.0.0.1:53` then `[::1]:53`; offline both
+    fail and the text names the last, `[::1]:53`. An NXDOMAIN from the
+    first names `127.0.0.1:53`, which is Rust's fallback;
   - the `no such host` case of `linux-texts.mjs errno`, for `default_dial`
     (the base build differs, this build matches);
   - the `link preview, no such host` case, for `fetch.rs` `lookup` (the
@@ -314,6 +321,76 @@ link-preview lookup in `src/msgextras/fetch.rs` uses it too).
   diagnostics texts matched the 1.27.4 build. Only the link preview case
   differed, because that older build predates the preview's correlation
   id and record.
+
+**Fixed after review: names Go refuses before asking a server**
+(`src/gohttp/transport.rs` `lookup_host`, `refused_before_dns`,
+`is_domain_name`; `default_dial` and `src/msgextras/fetch.rs` `lookup`, which
+also serves the CheckRedirect lookup on the host as written).
+- The fix above added ` on <server>` to every failed lookup. Go adds it only
+  after a DNS exchange. `goLookupIPCNAMEOrder` returns
+  `newDNSError(errNoSuchHost, name, "")` when `!isDomainName(name)`, before
+  any server is asked (`net/dnsclient_unix.go:657-660`). `isDomainName`
+  (`net/dnsclient.go:89-146`) refuses: empty labels; a '-' after a dot or
+  before one, or at the end; labels over 63 bytes; names over 253 bytes
+  (254 with a final dot); any byte outside `[A-Za-z0-9_.-]`, so any
+  non-ASCII name; and all-digit names. `DNSError.Error` prints ` on S` only
+  when `Server != ""` (`net/net.go`).
+- The previous Rust build, on Linux: `lookup a..b on 127.0.0.1:53: no such
+  host` in the diagnostics row and in the link preview's `server error` row.
+  Go and the base build print `lookup a..b: no such host`.
+- It was worse for numeric names. glibc `getaddrinfo` reads `2130706433`,
+  `127.1` or `0x7f.1` as IPv4 addresses (inet_aton; `getent ahosts` in
+  `debian:bookworm-slim` gives 127.0.0.1 for all three). For `2130706433`:
+  - Go: `dial tcp: lookup 2130706433: no such host`, and the link preview
+    answers 502 `PREVIEW_UPSTREAM`;
+  - Rust, this branch before and the base alike: dialled 127.0.0.1:80
+    (`connect: connection refused`), and the preview answered 403
+    `PREVIEW_BLOCKED` with no app_logs row.
+- Now, on Unix only, `lookup_host` applies Go's `isDomainName` before
+  getaddrinfo is called. A refused name gets `lookup H: no such host` with
+  no server and no lookup; any other name keeps the resolv.conf server on
+  failure. An IPv6 literal with a zone is an address to Go
+  (`netip.ParseAddr`, `net/lookup.go:316`), so it still goes to
+  getaddrinfo. Windows is unchanged: Go asks `GetAddrInfoW` for any name
+  there (`net/lookup_windows.go:93-118`, hostLookupCgo unless `netdns=go`),
+  as Rust does.
+- Checks:
+  - unit test `is_domain_name_matches_go`: 45 names, with the answers Go
+    1.27.5 gave through `//go:linkname isDomainName net.isDomainName`
+    (allowed; `dnsclient.go:85-88`), among them `.`, `a..b`,
+    `foo-.example`, `-x.example`, `çiçek.example`, `1234567`, `127.1`,
+    `0x7f.1`, `_srv.example`, `foo.onion`, 63/64-byte labels and
+    253/254/255-byte names with and without a final dot. The program is
+    `$SP/w13-linux-run-settle/vec/main.go`;
+  - unit test `names_go_refuses_name_no_server` (cfg(unix)): ten names with
+    the texts Go 1.27.4 printed on Linux (`LookupIPAddr` in a `--network
+    none` container). Negative control on Linux
+    (`tools/linux-run/negctl-lookup.sh`, which takes the gate out): it
+    FAILS with `left: "lookup a..b on 192.168.65.7:53: no such host"`;
+    with the gate restored it passes;
+  - unit test `an_empty_name_is_no_such_host` (every platform);
+  - `linux-texts.mjs errno`, new cases: diagnostics with
+    `RESEND_BASE_URL=http://a..b/` and `http://2130706433/`, and link
+    previews of `https://a..b/x`, `https://foo-.example/x` and
+    `http://2130706433/x`. The previous build differs from Go on all five;
+    this build matches on all five.
+- Not followed, with the reason:
+  - a non-domain name listed in `/etc/hosts`: Go's resolver reads the files
+    before the check (`dnsclient_unix.go:639-655`). Rust refuses it;
+  - `hosts: files` alone in nsswitch.conf: Go asks no server for any name
+    and prints none. Rust still names the server;
+  - `0x7f.1`, `0x7f000001` and other inet_aton forms that are domain names:
+    Go sends them to DNS (`lookup 0x7f.1 on S: ...`), while glibc reads them
+    as 127.0.0.1. Matching this needs a DNS client or an inet_aton
+    classifier. The base build has the same difference;
+  - `*.onion`: Go's `nameList` drops the name (`avoidDNS`,
+    `dnsclient_unix.go:518-524`), so `LookupIPAddr` returns no addresses and
+    a nil error. Go's link-preview dialer then reads `ips[0]` of an empty
+    list (`server/services/link_preview_service.go:91-102`): an index
+    panic in the transport's dial goroutine, which has no recover
+    (`net/http/transport.go:1692-1700`). That was read, not run. Rust does
+    not copy a crash: getaddrinfo fails and the text is `lookup x.onion on
+    S: no such host`. This is outside this branch.
 
 Not fixed:
 - **A resolver that does not answer.** Go's own DNS client reports the UDP
@@ -396,6 +473,33 @@ The Windows runs used `hichat-go.exe` and this branch's Windows release
 build. Ports 9940-9959 were published by my PostgreSQL container, so the
 Windows runs used 9960 (Go) and 9970 (Rust).
 
+### After review (the isDomainName fix, commit after a2bfa246)
+
+Rebuilt from scratch in the same setup (`tools/linux-run/setup.sh` steps
+1 to 4, then `negctl-lookup.sh`), with Go's 1.27.4 Linux build from the
+first run, because `server/` is unchanged.
+
+| Check | Where | Result |
+|---|---|---|
+| `cargo build --release --locked --offline` | Linux | clean, 4 min 9 s |
+| `cargo test --release --locked --offline` | Linux | 505 passed, 2 ignored |
+| `negctl-lookup.sh` (gate taken out) | Linux | `names_go_refuses_name_no_server` FAILED; passes again with the gate restored |
+| clippy | Linux | not run (no clippy component, as before) |
+| `cargo build/test/clippy --release --offline`, `cargo fmt` | Windows | clean; 499 passed, 2 ignored; clippy clean |
+| `linux-texts.mjs errno` | Linux, 9940 | 12 cases. Go against this build: 1 difference, the resolver that does not answer (as before). Go against the previous build: 6 differences, that one and the 5 new cases. |
+| `messages-extras` | Windows, 9960/9970 | identical |
+| `diagnostics` | Windows | identical |
+| `email` | Windows | identical |
+| `outbound` | Windows | 3 lines: Go offers ALPN `h2` (as listed) |
+| `verification-provider` (env as above) | Windows | identical |
+
+Not rerun after review:
+- `shutdown-linux.mjs`, `shutdown` and `linux-texts.mjs mime tz signal`.
+  `lookup_host` serves only the Resend client (`email/resend.rs`, through
+  `default_dial`) and the link preview (`msgextras/fetch.rs`). Those
+  scripts send no e-mail and fetch no preview by host name; their fake
+  LiveKit is an IP literal.
+
 ## Not run
 
 - clippy on Linux (no clippy in the local rust image; see section 1).
@@ -418,5 +522,8 @@ Windows runs used 9960 (Go) and 9970 (Rust).
 
 Containers, volumes and the image list are back as they were; the report
 lists what was removed. Scratch files are in `$SP/w13-linux-run/`: the
-scripts, the Linux binaries and the JSON outputs. No secrets: the test
+scripts, the Linux binaries and the JSON outputs. The review round's are
+in `$SP/w13-linux-run-settle/`: the Go vector program (`vec/`), the
+Linux build log, the Linux binary (`rs/`) and the errno and Windows
+outputs. No secrets: the test
 database's certificates were only copied into a volume, which is removed.
