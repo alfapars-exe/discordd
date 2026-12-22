@@ -180,7 +180,7 @@ Checks:
 
 - **A target over 65534 bytes.** The http crate cannot hold it (`MAX_URI_LEN`), and hyper answers 414 with an empty body; Go serves it (404 here). It is the one difference in http-wire (`long target 70000`, 21 lines).
 - **One framing value over hyper's buffer** (a Connection or Host value of over about 400 KB) is still hyper's 431. Read from the code, not measured. The same limit of 65534 bytes holds for a target that grows past it when its bytes are escaped.
-- **A chunked body with broken framing.** The gate cannot follow it, so the rest passes to hyper unjudged until the answer is flushed. Both sides close after it.
+- **A chunked body with broken framing.** The gate cannot follow it, so the rest passes to hyper unjudged until the answer is flushed.
 - **How a connection ends after its last answer.** After `Connection: close` or HTTP/1.0 with an unread 300000-byte body, Go drops the socket and the client may see a reset; here it is a FIN. After an HTTP/1.1 `Expect: 100-continue` whose body never comes, the answer is the same and says `Connection: close`, but Go keeps the socket until the body or the read deadline (body.Close, `transfer.go:1019`), and here it closes at once. http-wire `closing` leaves both out of the comparison.
 - **Large answers of known length.** For these, the duration ends when the handler returns. Go's handler blocks in Write once its 4 KiB buffer and the socket are full, so a client that reads slowly makes Go's duration longer. hyper takes the whole body at once. Answers this server builds in memory are small JSON and text. Files and other large bodies are streamed, and their span ends with the last frame.
 - **A client that leaves while its handler runs.** One record on both sides, but Go's handler is cancelled at its next database call and often ends as a 499, where Rust's handler runs to its end and its status is recorded (w6-conn.md). Also, a gone client whose cancelled query is the users row (auth.go GetByID) is a 401 in Go's line and a 499 in Rust's.
@@ -201,6 +201,10 @@ Every script in contract/parity, Go then Rust, never both at once on this branch
 | path-ids | 4 | cooldown 31 s (Go) against 30 s: the Windows clock tick, known before this branch (admin.md) |
 | outbound | 3 | Go offers h2 in its TLS ALPN; known before this branch |
 | export-bound | 6 | the script orders two rows by job id, one of them random; differs from run to run |
+
+After the pipelining change these were run again, Go then Rust each alone, with the numbers above or 0: http-wire, timeouts, gate-body, shutdown, ws, ranges, uploads-serve, multipart-sends, ops, landing, applog-http, frontend (big, none), path-ids, forms, hub-rest, media-uploads, messages, lifecycle, bots, groups, email, verification, account, outbound, music, voice. The other scripts were not. Of three timeouts runs one was equal, and two differed by one rounded second in one case (`readerBack13` 14 against 13, where Go gives both; `drippedJson` 16 against 15 while other builds were running). outbound once had a second row of a timeout's text differ (5 lines), then 3 again.
+
+Negative controls: the build of 05f4a781 differs in 40-odd http-wire cases of `headers`, `targets`, `bytes`, `pipelined` and `closing`; the build from before large heads went around hyper answers 431 to the 1000000-byte case. With the hold and the kept place taken out, four unit tests fail (`the_next_head_waits_for_the_answer`, `half_a_next_head_...`, `the_head_gate_answers_...`, `a_head_in_pieces_is_read_once`).
 
 The pair scripts mfa-login and lock-handover (Go, Rust) and reverse (both directions) exit 0.
 
