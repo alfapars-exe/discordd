@@ -47,7 +47,7 @@ const triple = opt.triple ?? triples[`${process.platform}/${process.arch}`];
 if (!triple) fail(`no default archive for ${process.platform}/${process.arch}; pass --triple`);
 
 // ---- the recorded tag and hashes
-const sums = readFileSync(join(crate, "libwebrtc.sha256"), "utf8");
+const sums = readFileSync(join(crate, "libwebrtc.sha256"), "utf8").replace(/\r\n/g, "\n");
 const tag = /^# tag: (\S+)$/m.exec(sums)?.[1];
 const builder = /^# webrtc-sys-build: (\S+)$/m.exec(sums)?.[1];
 if (!tag || !builder) fail("libwebrtc.sha256 names no tag or no webrtc-sys-build version");
