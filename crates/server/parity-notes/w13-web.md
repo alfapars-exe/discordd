@@ -43,7 +43,7 @@ complete, and judges it first by Go's rules:
   - "malformed Host header" (`:1071`);
   - "invalid header name" (`:1075`).
 
-The verdict is one of three:
+The verdict is one of these:
 
 - **Refuse.** conn.serve's answer (`server.go:2091-2125`) is written raw:
   - `HTTP/1.1 400 Bad Request` with `Content-Type: text/plain; charset=utf-8`, `Connection: close` and the body `400 Bad Request`;
@@ -51,27 +51,34 @@ The verdict is one of three:
   - `501 Not Implemented` with "Unsupported transfer encoding" (`:2111`);
   - `431`, followed by closeWriteAndWait.
 
-  None of them carries a Date or a Content-Length. The connection then closes. A partial head followed by EOF is a 400 (measured on the Go binary); EOF with nothing read, and a read timeout, close silently (isCommonNetReadError `:2114`). Go reads the next request only after the previous answer is out, so a refusal of a pipelined head waits until that answer is flushed.
-- **Accept.** The head goes on to hyper, rewritten only where hyper would read it differently:
+  None of them carries a Date or a Content-Length. The connection then closes. A partial head followed by EOF is a 400 (measured on the Go binary); EOF with nothing read closes silently, and so does EOF with under 4 bytes of a next request (Peek(4)). A read timeout also closes silently (isCommonNetReadError `:2114`), but bufio's ReadLine hands out a line that was cut short before it gives the error, so a half line is judged as if it had ended there: `GET /api/n` and then nothing is a 400 at 15 s, `GET /api/n HTTP/1.1` and then nothing is silence (`HeadReader::cut_off`).
+- **Accept.** The head goes on to hyper, rewritten where hyper would read it differently or refuse it:
   - a folded line is joined with one space;
   - `HTTP/1.x` with x > 1 becomes HTTP/1.1 (Go: ProtoAtLeast(1,1));
   - `PRI * HTTP/2.0` without headers becomes HTTP/1.1, and the mux then answers 400;
   - Transfer-Encoding is dropped on HTTP/1.0;
   - Content-Length is dropped next to `chunked`, as readTransfer deletes it. Before this, hyper closed the connection after such a request.
 
-  - A head hyper would refuse for its size goes on without the lines hyper has no use for, and `Turn::begin` puts them back on the request (`Accepted::aside`). hyper takes at most 100 header lines (DEFAULT_MAX_HEADERS) and has a read buffer of about 400 KB; axum::serve gives no way to raise either. Go takes 500 header values and 1 MiB + 4096 bytes. Everything but Host, Connection, Content-Length, Transfer-Encoding, Expect and Upgrade goes around hyper once a head has over 100 lines or 256 KiB. Before this, 101 header lines were a 431 where Go answers.
+  - The target is written so that the http crate takes it (`Target::for_hyper`): in origin form, the path as URL.EscapedPath gives it (`net/url/url.go:687`), and the bytes the http crate refuses in a query as %XX. Go takes every byte from 0x21 to 0xff but 0x7f in a target; the http crate refuses `<`, `>`, a backtick, lone 0x80-0xff and more. The query as sent goes beside the head ([`linger::RawQuery`]), because redirects repeat it (`server.go:2443` Redirect, `fs.go:787` localRedirect) with non-ASCII bytes as lower-case %xx (`http.go:156`). `http:/x`, `http:///x`, `mailto:x` and `CONNECT a:1/x` go the same way. An absolute target's host replaces the Host line, as r.Host is that host (`request.go:1101`); the WebSocket origin check compares it (`server/ws/handler.go:95`).
+  - A header name over 65535 bytes, which the http crate cannot hold, is left out. No handler asks for one.
+  - A head hyper would refuse for its size goes on without the lines hyper has no use for, and `Turn::begin` puts them back on the request (`Beside::aside`). hyper takes at most 100 header lines (DEFAULT_MAX_HEADERS) and has a read buffer of about 400 KB; axum::serve gives no way to raise either. Go takes 500 header values and 1 MiB + 4096 bytes. Everything but Host, Connection, Content-Length, Transfer-Encoding, Expect and Upgrade goes around hyper once a head has over 100 lines or 256 KiB. Repeated Connection and Upgrade lines are joined into one, and only the first Expect goes to hyper.
 
   After the head comes the body: a Content-Length body passes byte for byte, and a chunked body passes as far as its framing is followed (chunk sizes, extensions, data, the last chunk and its trailer). The next head is judged from its own first byte.
-- **More.** The head is not complete yet. It stays under the read deadlines, as before. It is judged again only when a line has ended since (`HeadGate::settled`), so a long line sent in small pieces is not read from its start each time.
+- **More.** The head is not complete yet. It stays under the read deadlines, as before. `HeadReader` keeps its place: each line is judged once, when it has ended, and nothing before it is read again, folded lines included.
 
-The gate also tells `Turn::begin` when an absolute-form target had no path (`GET http://host HTTP/1.1`). Go's r.URL.Path is "" there, and the mux redirects to `/` (or `/?x=1`). The http crate reads that path as `/`, so `web::route` gives the mux "" ([`linger::EmptyPath`]).
+**One request at a time.** conn.serve (`server.go:2070-2215`) reads the next request after the answer to the last one. hyper reads on while a handler runs, and before its service has begun. So once a head has gone to hyper, the gate gives hyper nothing of the next one, accepted or refused, until the answer is flushed (`HeadGate::in_flight`). What goes beside a head (empty path, raw query, lines put aside) can then only meet its own request, and a refusal comes after every answer owed. Before this, a pipelined request got the empty path, the login or the request id of its neighbour, and a refused third head replaced the second answer. Bytes of a next head that came in the same read count for its deadline: 15 s from the answer.
+
+The gate also tells `Turn::begin` when a target had no path (`GET http://host HTTP/1.1`, `CONNECT *`). Go's r.URL.Path is "" there, and the mux redirects to `/` (or `/?x=1`). The http crate reads that path as `/`, so `web::route` gives the mux "" ([`linger::EmptyPath`]), and the access line has path="".
 
 Tests:
 - `conn_head::tests`, with vectors as the Go binary answered them on the wire;
 - `linger::tests::the_head_gate_answers_and_rewrites_as_go_reads`;
 - `the_chunked_framing_is_followed_to_its_end`;
 - `a_head_in_single_bytes_is_judged_like_a_whole_one`;
-- `conn_head::tests::a_large_head_goes_around_hyper` and `linger::tests::lines_put_aside_are_back_on_the_request`; on the wire, http-wire `headers`: 99, 100, 150, 499 and 500 lines, and a request id and a login behind a 500000-byte header and behind 150 lines;
+- `conn_head::tests::a_large_head_goes_around_hyper` and `linger::tests::lines_put_aside_are_back_on_the_request`; on the wire, http-wire `headers`: 99, 100, 150, 499 and 500 lines, 150 Connection lines, a 70000-byte name, 5000 folded lines, and a request id and a login behind a 1000000-byte header and behind 150 lines (500000 bytes, as the case was at first, passes without the lines put aside: hyper's buffer had room);
+- `linger::tests::the_next_head_waits_for_the_answer`, `half_a_next_head_in_the_same_read_has_the_read_timeout`; on the wire, http-wire `pipelined` (every kind of answer followed by a second request, and heads that never end);
+- `conn_head::tests::every_byte_go_takes_gets_to_the_handler`, `goresp::tests::a_redirect_repeats_the_query_as_sent`; on the wire, http-wire `bytes` (all 256 values in a path and in a query) and `targets`;
+- `conn_head::tests::a_head_in_pieces_is_read_once` counts the bytes looked at;
 - `a_head_after_a_chunked_body_is_judged_from_its_start`;
 - http-wire.mjs sections `requestLine`, `headers`, `framing`, `cut`, and `after` (two-fault ordering, pipelining).
 
@@ -86,6 +93,7 @@ Tests:
   - with no body it changes nothing. It used to close the connection here (`finish_unread`).
 
   Checked by http-wire `Expect other` and `Expect 100-continue no body`, and by `conn_head::tests::has_token_is_net_https`.
+- **A connection that closes anyway.** chunkWriter.writeHeader discards an unread body only when the connection would be reused (`server.go:1447`), and writes `Connection: close` only for HTTP/1.1 (`:1535-1548`). So a request with `Connection: close`, or HTTP/1.0 without keep-alive, is answered at once whatever its body does, and the HTTP/1.0 answer has no Connection header. Expect counts only from HTTP/1.1 on (`:2131`). Checked by http-wire `closing`.
 - **`OPTIONS *` with a chunked body.** globalOptionsHandler (`server.go:4191`) reads the body through a 4 KiB MaxBytesReader on the server's own writer. Past the limit, requestTooLarge (`server.go:566`) closes the connection. Checked by frontend `notMatched` "OPTIONS * chunked body 5000".
 
 ## requestTooLarge behind RequestLogger: already equal
@@ -171,8 +179,9 @@ Checks:
 ## Left as they are
 
 - **A target over 65534 bytes.** The http crate cannot hold it (`MAX_URI_LEN`), and hyper answers 414 with an empty body; Go serves it (404 here). It is the one difference in http-wire (`long target 70000`, 21 lines).
-- **Over 100 framing lines.** Host, Connection, Content-Length, Transfer-Encoding, Expect and Upgrade always go to hyper, so more than 100 lines of those alone are still hyper's 431. Read from the code, not measured.
-- **Bytes hyper already read.** A head the gate passed on can be followed in the same packet by the next one. hyper may read both before its service runs. The gate still judges the second from its first byte, because it hands hyper only one body at a time. The exception is a chunked body whose framing the gate could not follow (Bad): the rest passes unjudged until the answer is flushed.
+- **One framing value over hyper's buffer** (a Connection or Host value of over about 400 KB) is still hyper's 431. Read from the code, not measured. The same limit of 65534 bytes holds for a target that grows past it when its bytes are escaped.
+- **A chunked body with broken framing.** The gate cannot follow it, so the rest passes to hyper unjudged until the answer is flushed. Both sides close after it.
+- **How a connection ends after its last answer.** After `Connection: close` or HTTP/1.0 with an unread 300000-byte body, Go drops the socket and the client may see a reset; here it is a FIN. After an HTTP/1.1 `Expect: 100-continue` whose body never comes, the answer is the same and says `Connection: close`, but Go keeps the socket until the body or the read deadline (body.Close, `transfer.go:1019`), and here it closes at once. http-wire `closing` leaves both out of the comparison.
 - **Large answers of known length.** For these, the duration ends when the handler returns. Go's handler blocks in Write once its 4 KiB buffer and the socket are full, so a client that reads slowly makes Go's duration longer. hyper takes the whole body at once. Answers this server builds in memory are small JSON and text. Files and other large bodies are streamed, and their span ends with the last frame.
 - **A client that leaves while its handler runs.** One record on both sides, but Go's handler is cancelled at its next database call and often ends as a 499, where Rust's handler runs to its end and its status is recorded (w6-conn.md). Also, a gone client whose cancelled query is the users row (auth.go GetByID) is a 401 in Go's line and a 499 in Rust's.
 - **Debug routes, by design** (frontend `pprofAdmin`). pprof is not ported. With HICHAT_PPROF=1 and a platform admin:
