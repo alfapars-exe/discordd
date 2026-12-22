@@ -220,7 +220,7 @@ This is cosmetic, so it has no check.
   | one DM event, then the empty claim (4 calls) | 8 | 12 | 6 |
 
   (A call that sends several statements counts as one here.) **An idle poll
-  still costs one round trip more than Go's.** The connection goes back to
+  still costs one round trip more than before this branch.** The connection goes back to
   the pool before anything that is not a call (the viewers' lookup, an
   e-mail send), after a failed call, and at the end of the batch, so no
   worker holds one while it waits for another.
