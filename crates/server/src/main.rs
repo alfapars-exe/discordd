@@ -587,8 +587,8 @@ async fn main() {
     voice::stop_maintenance().await;
     collector.stop().await;
     voice::shutdown_fanout().await;
-    // hub.Shutdown.
-    let closed = hub::shutdown();
+    // hub.Shutdown: the running hub callbacks end before the pool closes.
+    let closed = hub::shutdown().await;
     eprintln!("INFO ws.hub hub shut down connections_closed={closed}");
 
     // srv.Shutdown within five seconds: the listener closes, idle
