@@ -1,4 +1,6 @@
-//! The pure-Rust LiveKit publisher of the music bot (plan-v2): the only code
-//! that names webrtc-rs types. Not wired into the service yet.
+//! The music bot's LiveKit publisher (plan-v2 §2): the only code that names
+//! webrtc-rs or rtc types.
 
 pub(crate) mod e2ee;
+pub mod ogg;
+pub mod pump;
