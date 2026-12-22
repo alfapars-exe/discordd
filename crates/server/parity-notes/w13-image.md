@@ -57,10 +57,12 @@ bucket). Root, as the last resort, is only asked to create and delete.
 The two directories may be symlinks: the walk starts at the target (`find
 -H`). Links further down are not followed, so one that leads to a place the
 server cannot write is not found at start. The server itself wants real
-directories: with a symlinked `DATA_EXPORT_DIR` it runs but refuses every
-export and logs `export directory must be a real directory`, and its upload
-cleanup refuses a symlinked `UPLOAD_DIR` (`src/uploads/cleanup.rs`). Both are
-its own rules; the start script does not repeat them.
+directories: with a symlinked `DATA_EXPORT_DIR` it starts healthy and logs
+`export directory must be a real directory` for its export recovery and
+cleanup. By the source, not run: building an archive has the same check
+(`src/export/archive.rs`), and the upload cleanup refuses a symlinked
+`UPLOAD_DIR` (`src/uploads/cleanup.rs`). These are the server's own rules; the
+start script does not repeat them.
 
 The `FATAL` line gives the advice that fits its reason: for a read-only file
 system, to mount it read-write; for a refused permission, the chown or
