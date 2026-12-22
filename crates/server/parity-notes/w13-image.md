@@ -1,0 +1,161 @@
+# W13: hardening the Rust image (`Dockerfile.rust`)
+
+Branch `server/w13-image-harden`, from 8b5372e7. Only the Rust image changed;
+`./Dockerfile` (Go, production) stays as it is. No server code changed.
+
+**Cutover blocker found on the way (server, not image):** the Rust server
+does not read `HICHAT_PG_CA_PEM`, `HICHAT_PG_CERT_PEM` and
+`HICHAT_PG_KEY_PEM`, which is how the Space supplies its PostgreSQL TLS
+material (`deploy/infra/README.md:27`; Go: `server/database/postgres.go:35`).
+`crates/server/src/db.rs:33-41` accepts only file paths in the DSN. With the
+three variables set and a DSN of `?sslmode=verify-full`, the image ends with
+`FATAL PostgreSQL requires sslmode=verify-full, sslrootcert, sslcert and
+sslkey`. The build preflight does not catch it, because that is the Go probe.
+
+## What changed
+
+| Finding | Change |
+|---|---|
+| docker:S6505 | `npm ci --ignore-scripts` |
+| docker:S6506 (two) | `curl --proto '=https' --proto-redir '=https' --tlsv1.2` on both yt-dlp downloads. There is no other curl or wget download in the file; the health check calls localhost and follows no redirect |
+| docker:S6471 | final `USER ${HICHAT_RUN_UID}`, default 1000 |
+
+- `deploy/rust-image/start.sh` (in the image: `/usr/local/bin/hichat-start`,
+  owned by root) is the `CMD`. It checks the data directories, then `exec`s
+  the server, which stays PID 1.
+- `Dockerfile.rust.dockerignore` lets that one directory through; it excluded
+  all of `deploy`.
+- `/data/{uploads,exports,landing}` exist in the image, owned by uid 1000, so
+  a fresh named volume works without any step.
+
+## The user: design and reasons
+
+The default is non-root from the first process. Root is an explicit build
+argument, `HICHAT_RUN_UID=0`, and even then the start script uses it only if
+it has to:
+
+| Started as | Data directories | Result |
+|---|---|---|
+| 1000 (default) | usable | server as uid 1000 |
+| 1000 | not usable | one `FATAL` line, exit 1 |
+| root | usable by uid 1000 | drops to uid 1000 with setpriv |
+| root | usable by root only | stays root, one `WARNING` line |
+| root | usable by neither | one `FATAL` line, exit 1 |
+
+"Usable" means that a file can be created and deleted in `UPLOAD_DIR` and
+`DATA_EXPORT_DIR`, and that nothing below them is closed to that user. The
+second half matters: the server only creates `UPLOAD_DIR`
+(`src/main.rs:274`), so with one root-owned subdirectory it would start and
+fail later, upload by upload. `/data` itself is not checked, because the
+server writes nothing else there. The walk stops after 30 s per directory and
+says so; 100,000 files took 0.5 s.
+
+Why not plain A (USER 1000, root by build argument, no script)? A data mount
+that is not writable would be found only in part, and the root build would
+never give root up.
+
+Why not plain B (start as root, chown the mount, drop)?
+- Everyone would start as root, including the deployments that do not need it.
+- The chown does not suit the one mount it would be for. hf-mount documents
+  chown as "in-memory only, lost on unmount", so it would repeat over the
+  whole bucket at every boot, and entries loaded later would have the mount's
+  owner again. Whether chown works at all on the Space's idmapped mount could
+  not be confirmed. So the script never changes ownership.
+
+What each design does to the findings: S6505 and S6506 do not depend on it.
+For S6471, by the rule's public source (below):
+- **A, and the design here:** cleared. The rule resolves the argument's
+  default, 1000. It does not see that a build can pass 0.
+- **B with `USER root`:** not cleared.
+- **B without `USER`:** the newest source stays silent if a `RUN` calls
+  `useradd` or `setpriv`. That is a heuristic; the image would still start as
+  root.
+
+## Hugging Face facts
+
+| Fact | Source |
+|---|---|
+| "The container runs with user ID 1000" | https://huggingface.co/docs/hub/spaces-sdks-docker#permissions |
+| Space Variables are passed as build args to a Docker Space; an `ARG` reads them | same page, "Buildtime" |
+| `/data` is not available during the build, so no build step can fix its owner | same page, "Data Persistence" |
+| Buckets are mounted into the container at run time, read-write by default | https://huggingface.co/docs/hub/spaces-storage |
+| Dev Mode needs `/app` owned by uid 1000, a `CMD`, and bash, curl, wget, procps, git, git-lfs. Its example uses `USER 1000` | https://huggingface.co/docs/hub/spaces-dev-mode |
+| On a Docker Space with a bucket at `/data`, uid 1000 cannot write: the mount is `idmapped,user_id=0,group_id=0,default_permissions`, seen as `65534:65534` mode 755. The Gradio twin, running as root, can write | one user's probe Space, last changed 2026-04-08, not HF documentation: https://huggingface.co/spaces/davanstrien/bucket-sqlite-probe-docker |
+| hf-mount sets `DefaultPermissions`; owner defaults to the mounting user, modes to 0755/0644; chown is in memory only | https://github.com/huggingface/hf-mount (README; `src/fuse.rs`, at d5d038e5) |
+
+The probe agrees with this repository's own history (commit 5802c321: `mkdir
+/data/uploads: permission denied` for a non-root user). So **expect the Space
+to need `HICHAT_RUN_UID=0` and to stay root** until HF mounts buckets for uid
+1000. From then on the same image drops to 1000 by itself.
+
+Not confirmed:
+- how the user's Space mounts `/data` today, and who owns it;
+- that HF honours the image's `USER`. The docs say 1000; the Go image has no
+  `USER` and, by commit 5802c321, runs as root;
+- whether changing a Variable alone rebuilds the image;
+- which version of the rule SonarCloud runs. S6471 was read in
+  https://github.com/SonarSource/sonar-iac (`PrivilegedUserCheck.java`, at
+  56b90847). The checks for S6505 and S6506 were not found in that tree.
+
+## How each claim was checked
+
+Docker Desktop on Windows, linux/amd64, own PostgreSQL 18.6 container with
+verify-full mutual TLS. The user is read from `/proc/1/status`. Health checks
+ran with `--health-start-interval 3s` to shorten the wait.
+
+- **npm:** the `frontend` stage built with and without the flag. All 241 files
+  of `client/dist` have the same sha256.
+- **yt-dlp:** the build log has both curl calls with the new flags, then
+  `/usr/local/bin/yt-dlp: OK` from the checksum check.
+- **Default image, fresh named volume:** PID 1 is `hichat-server`, uid and gid
+  1000, no effective capabilities; healthy; `/api/health` answers `status ok`,
+  `database true`; `/` serves the client; an avatar upload answers 200 and its
+  file belongs to 1000; `docker stop` exits 0.
+- **Tools as uid 1000:** yt-dlp 2026.10.21, ffmpeg 5.1.9, deno 2.9.8, hf
+  1.26.0 and sqlite3 3.40.1 answer. ffmpeg encodes Opus, deno runs a script,
+  yt-dlp finds deno. The Go helpers start (without their settings,
+  `hichat-media-exec` and `hichat-music-worker` end with their own error).
+- **Children:** the backup cycle ran a stand-in `hf` that records its caller:
+  `child hf sync /data/uploads uid=1000 HOME=/home/hichat`. yt-dlp and ffmpeg
+  were not started by the server itself; they inherit the same user.
+- **Mounts** (bind mounts inside the Linux VM, `volume-nocopy`; without it
+  Docker gives an empty volume the image's owner, which hides the case):
+
+| Mount | Default image | `HICHAT_RUN_UID=0` |
+|---|---|---|
+| root-owned, empty | exit 1, `cannot create /data/uploads (Permission denied)` | healthy, uid 0, warning |
+| root-owned, with files | exit 1, `cannot create a file in /data/uploads (Permission denied)` | healthy, uid 0, warning |
+| owned by 1000 | healthy, uid 1000 | healthy, dropped to 1000, `HOME=/home/hichat`, no_new_privs |
+| read-only | exit 1, `(Read-only file system)` | exit 1, same reason |
+| one root-owned subdirectory | exit 1, names it | healthy, uid 0, warning |
+| one root file, mode 0600 | exit 1, names it | healthy, uid 0, warning |
+| root-owned `lost+found` beside the data | healthy | healthy, dropped to 1000 |
+
+  Also: `UPLOAD_DIR` with a space works; without the SETUID and SETGID
+  capabilities the root image stays root with the warning.
+
+Not run: a real bucket mount or any FUSE mount, Dev Mode, linux/arm64, real
+music playback, a real backup upload, shellcheck, a SonarCloud scan.
+
+## Cutover checks on the real Space (the owner's)
+
+1. Settle the PEM blocker above first.
+2. Set `HICHAT_RUN_UID=0` as a Space **Variable** (not a Secret) before the
+   build, and see in the build log that it was used.
+3. The Space builds a file named `Dockerfile`. If `Dockerfile.rust` is renamed
+   to that, `Dockerfile.rust.dockerignore` must become
+   `Dockerfile.dockerignore`; the plain `.dockerignore` excludes `deploy`, and
+   the `COPY` of the start script would fail.
+4. Read the first `hichat-start:` line: "dropping to it" means uid 1000,
+   "WARNING: running as root" means root. `FATAL` means that nothing started.
+5. In a shell on the Space: `grep ^Uid /proc/1/status` (in Dev Mode the server
+   is not PID 1: use `pgrep hichat-server`), `ls -lan /data` and `grep /data
+   /proc/self/mountinfo`. Keep the output; it settles the open points above.
+6. Upload a file; open and delete one that is older than the cutover; request
+   a data export. Restart the Space and repeat.
+7. Play a track, and let one backup cycle run if backups are enabled.
+8. Roll back to the Go image once and check that it can write to the same data.
+9. Later, if the first line says "dropping to it", the Variable can be removed.
+
+For a self-hosted volume that a root container filled: `docker run --rm --user
+0 -v <volume>:/data --entrypoint chown <image> -R 1000:1000 /data`, once.
