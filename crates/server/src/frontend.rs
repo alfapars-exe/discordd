@@ -673,6 +673,16 @@ async fn file_server(
     raw_path: &str,
     cache_control: &'static str,
 ) -> Response<Body> {
+    // fileHandler.ServeHTTP: a path without its leading slash gets one, in
+    // r.URL.Path too. Only the empty path of an authority-form target
+    // (`CONNECT host:port`) arrives here that way; it is "/" from here on.
+    let slashed;
+    let url = if url.starts_with('/') {
+        url
+    } else {
+        slashed = format!("/{url}");
+        slashed.as_str()
+    };
     if url.ends_with("/index.html") {
         return local_redirect(req, raw_path, cache_control, "./");
     }
@@ -824,7 +834,73 @@ pub async fn serve(app: &Arc<App>, request: Request, request_id: &str) -> Respon
     };
     // Neither handler reads the request body.
     let mut request = Request::from_parts(parts, body);
+    let res = if method == "CONNECT" {
+        connect_answer(&mut request, res)
+    } else {
+        res
+    };
     crate::web::finish_unread(&mut request, res).await
+}
+
+// ---------------------------------------------------------------- CONNECT
+
+/// http.Server.WriteTimeout (main.go): how long the bytes after a tunnel's
+/// head may take.
+const TUNNEL_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The answer to a CONNECT as chunkWriter.writeHeader frames it (net/http
+/// server.go, `isCONNECT`). serveFrontend and serveInviteOG do not look at
+/// the method, so `CONNECT host:port` (whose path is empty: the index) and
+/// `CONNECT /robots.txt` are answered like a GET, and then:
+///
+/// - the connection is never used again ("even if we reject it"): an answer
+///   that is not 2xx carries `Connection: close`;
+/// - a 2xx is a tunnel ("connection is no longer HTTP"): no Content-Length
+///   and no Transfer-Encoding, the body bytes follow the head as they are,
+///   and the connection closes after them.
+///
+/// hyper agrees on the head of a 2xx (it refuses to send one that has a
+/// length) and never writes a body after it; it hands the connection over
+/// instead. So the body is written to the upgraded connection here.
+fn connect_answer(request: &mut Request, mut res: Response<Body>) -> Response<Body> {
+    if !res.status().is_success() {
+        crate::nethttp::connect_refused(&mut res);
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    if let Some(upgrade) = request
+        .extensions_mut()
+        .remove::<hyper::upgrade::OnUpgrade>()
+    {
+        tokio::spawn(async move {
+            // Resolves once hyper has written the head.
+            let Ok(io) = upgrade.await else { return };
+            let _ = tokio::time::timeout(TUNNEL_WRITE_TIMEOUT, tunnel_body(io, body)).await;
+        });
+    }
+    Response::from_parts(parts, Body::empty())
+}
+
+/// Writes `body` to the connection as it is and closes the connection.
+async fn tunnel_body(mut io: hyper::upgrade::Upgraded, body: Body) {
+    use futures_util::StreamExt;
+    use hyper::rt::Write;
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    let mut frames = body.into_data_stream();
+    'body: while let Some(Ok(frame)) = frames.next().await {
+        let mut rest: &[u8] = &frame;
+        while !rest.is_empty() {
+            match poll_fn(|cx| Pin::new(&mut io).poll_write(cx, rest)).await {
+                Ok(n) if n > 0 => rest = &rest[n..],
+                _ => break 'body,
+            }
+        }
+    }
+    let _ = poll_fn(|cx| Pin::new(&mut io).poll_flush(cx)).await;
+    let _ = poll_fn(|cx| Pin::new(&mut io).poll_shutdown(cx)).await;
 }
 
 #[cfg(test)]
@@ -1620,6 +1696,68 @@ mod tests {
                     assert_eq!(*bytes, &std::fs::read(path).unwrap()[..], "{name}");
                 }
             }
+        }
+    }
+
+    /// An authority-form target (`CONNECT host:port`) has an empty path:
+    /// serveFrontend takes it for index.html and http.FileServer puts the
+    /// slash back, so it is the index as built, like "/".
+    #[tokio::test]
+    async fn an_empty_path_is_the_root() {
+        let root = temp_tree(
+            "emptypath",
+            &[
+                ("index.html", b"<a href=\"./x\">x</a>"),
+                ("robots.txt", b"r"),
+            ],
+        );
+        let (dist, _, _) = load(&root).unwrap();
+        let dist = dist.unwrap();
+        let none = HeaderMap::new();
+        let at_root = serve_frontend(&dist, req("GET", &none, None), "/", "/").await;
+        let empty = serve_frontend(&dist, req("CONNECT", &none, None), "", "").await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(empty.headers(), at_root.headers());
+        assert_eq!(text(&empty, "cache-control"), NO_CACHE);
+        assert_eq!(text(&empty, "accept-ranges"), "bytes");
+        // The index as built, not the rewritten one.
+        assert_eq!(body(empty).await, b"<a href=\"./x\">x</a>");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// net/http's framing of an answer to CONNECT.
+    #[tokio::test]
+    async fn connect_answers() {
+        let answer = |status: StatusCode| {
+            let mut res = Response::new(Body::from("0123456789"));
+            *res.status_mut() = status;
+            res.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_CACHE));
+            let mut request = Request::new(Body::empty());
+            connect_answer(&mut request, res)
+        };
+        // Refused: the answer as it is, and the connection closes.
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::MOVED_PERMANENTLY,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let res = answer(status);
+            assert_eq!(text(&res, "connection"), "close", "{status}");
+            assert_eq!(text(&res, "content-length"), "10");
+            assert_eq!(body(res).await, b"0123456789");
+        }
+        // Accepted: a tunnel's head has no length and no Connection header;
+        // the bytes go to the connection once hyper hands it over.
+        for status in [StatusCode::OK, StatusCode::PARTIAL_CONTENT] {
+            let res = answer(status);
+            assert_eq!(text(&res, "connection"), "", "{status}");
+            assert_eq!(text(&res, "content-length"), "");
+            assert_eq!(text(&res, "transfer-encoding"), "");
+            assert_eq!(text(&res, "cache-control"), NO_CACHE);
+            assert!(body(res).await.is_empty());
         }
     }
 

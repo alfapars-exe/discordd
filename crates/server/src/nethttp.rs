@@ -1,6 +1,7 @@
 //! What Go's net/http server does around the handlers, where hyper differs:
 //! the requests it answers itself before any handler runs (`OPTIONS *`, a
-//! request line it cannot parse), and the text of the status line.
+//! request line it cannot parse), the end of a connection that carried a
+//! CONNECT, and the text of the status line.
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -86,6 +87,15 @@ pub fn refuse(request: &Request) -> Option<Response<Body>> {
     );
     headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
     Some(res)
+}
+
+/// chunkWriter.writeHeader for a CONNECT that was not accepted (any status
+/// but 2xx): "Don't reuse a connection after a CONNECT, even if we reject
+/// it". The answer says `Connection: close` and the connection ends.
+pub fn connect_refused(response: &mut Response<Body>) {
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
 }
 
 /// http.StatusText where it is not the text hyper writes.
