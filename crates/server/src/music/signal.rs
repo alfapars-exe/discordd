@@ -114,9 +114,9 @@ impl Drop for Link {
 }
 
 impl Link {
-    /// Whether the signalling got as far as the server's first message
-    /// (the join response). lksdk's join has two halves under one
-    /// deadline: the signal join, then the wait for the transports.
+    /// Whether the signalling got as far as the server's join response.
+    /// lksdk's join has two halves under one deadline: the signal join,
+    /// then the wait for the transports.
     pub fn answered(&self) -> bool {
         self.answered.load(Ordering::SeqCst)
     }
@@ -199,7 +199,10 @@ impl WsConnection for Connection {
 
     async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
         let frame = self.inner.recv().await;
-        if let (Ok(Some(_)), Some(link)) = (&frame, &self.link) {
+        if let (Ok(Some(bytes)), Some(link)) = (&frame, &self.link)
+            && !link.answered()
+            && is_join_response(bytes)
+        {
             link.answered.store(true, Ordering::SeqCst);
         }
         frame
@@ -208,6 +211,17 @@ impl WsConnection for Connection {
     async fn close(&self) {
         self.inner.close().await
     }
+}
+
+/// Whether a frame from the server is the join response: where lksdk's
+/// signal join returns (a Leave or an error in its place fails the join).
+fn is_join_response(frame: &[u8]) -> bool {
+    matches!(
+        proto::SignalResponse::decode(frame),
+        Ok(proto::SignalResponse {
+            message: Some(proto::signal_response::Message::Join(_))
+        })
+    )
 }
 
 /// One frame from the SDK to the server, a `SignalRequest`: the frame to
@@ -469,7 +483,12 @@ mod tests {
             Ok(())
         }
         async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-            Ok(Some(vec![1]))
+            let join = proto::SignalResponse {
+                message: Some(proto::signal_response::Message::Join(
+                    proto::JoinResponse::default(),
+                )),
+            };
+            Ok(Some(join.encode_to_vec()))
         }
         async fn close(&self) {
             self.0.lock().unwrap().push("close".to_string());
@@ -563,6 +582,23 @@ mod tests {
             }])
             .is_none()
         );
+    }
+
+    /// Only the join response counts: a Leave in its place (the server
+    /// refused the participant) or anything else does not.
+    #[test]
+    fn only_the_join_response_answers_the_join() {
+        use proto::signal_response::Message as R;
+        let frame = |m| proto::SignalResponse { message: Some(m) }.encode_to_vec();
+        assert!(is_join_response(&frame(R::Join(
+            proto::JoinResponse::default()
+        ))));
+        assert!(!is_join_response(&frame(R::Leave(
+            proto::LeaveRequest::default()
+        ))));
+        assert!(!is_join_response(&frame(R::Pong(1))));
+        assert!(!is_join_response(&[0xff, 0xff]));
+        assert!(!is_join_response(&[]));
     }
 
     /// A join that ran out of time ends as Go's cleanupConnection does: a
