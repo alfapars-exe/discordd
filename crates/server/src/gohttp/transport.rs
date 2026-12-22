@@ -329,14 +329,15 @@ struct Timed {
     ctl: Arc<Ctl>,
 }
 
-/// How long one wait on the socket lasts while a cancel can come: the
+/// How long one wait for incoming bytes lasts while a cancel can come: the
 /// shutdown a cancel sends does not end a blocked receive on Windows (it
 /// does only once the peer answers it), so the wait is cut into slices and
-/// the cancel is looked at between them.
+/// the cancel is looked at between them. Writes keep one timeout, the
+/// deadline: a send that timed out part way is not tried again.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 impl Timed {
-    /// One read or write under the deadline and the cancel.
+    /// One read under the deadline and the cancel.
     fn wait<T>(
         &mut self,
         set: fn(&TcpStream, Option<Duration>) -> io::Result<()>,
@@ -382,7 +383,11 @@ impl Read for Timed {
 
 impl Write for Timed {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.wait(TcpStream::set_write_timeout, |s| s.write(buf))
+        self.sock.set_write_timeout(self.ctl.left()?)?;
+        match self.sock.write(buf) {
+            Err(e) if is_timeout(&e) => Err(io::Error::new(io::ErrorKind::TimedOut, "deadline")),
+            r => r,
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
         self.sock.flush()

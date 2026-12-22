@@ -335,9 +335,10 @@ the base's `canceled_text` and `diagnostics_canceled_text`, both abandonment tes
 - **The one-shot path** in `email/resend.rs` (Target, exchange, proxy_for, ProxyEnv,
   head_field, its TLS config) and `voice::livekit::target`/`http` are removed.
 - **Cancellation on Windows** (`gohttp/transport.rs` `Timed`): the shutdown a cancel sends
-  does not end a blocked receive on Windows while the peer keeps the connection, so a read or
-  write under a cancel waits in 50 ms slices and looks at the cancel between them. Check:
-  `a_request_in_flight_ends_when_its_context_is_cancelled` (20 s without, under 2 s with).
+  does not end a blocked receive on Windows while the peer keeps the connection, so a read
+  under a cancel waits in 50 ms slices and looks at the cancel between them (writes keep one
+  timeout, the deadline, so a send cut part way is never sent again). Check:
+  `a_request_in_flight_ends_when_its_context_is_cancelled` (19.9 s without, under 2 s with).
 - **stopEmailDelivery** (`email/delivery.rs`, `main.rs`): `EmailDeliveryService.Start`
   (`services/email_delivery.go:291-311`) runs under a worker context that the stop cancels;
   every statement and the send of a batch run under it, so a batch in flight fails through its
@@ -357,6 +358,10 @@ the base's `canceled_text` and `diagnostics_canceled_text`, both abandonment tes
   `net/http: request canceled while waiting for connection`, with or without the suffix,
   from the same binary.
 - **`LIVEKIT_INSECURE_TLS`** is not ported: the metrics clients always verify.
+- **The read slices on Windows** rely on a receive that timed out (`SO_RCVTIMEO`) being
+  usable again, which Winsock's documentation leaves undefined. In practice the receive is
+  retried as it is; Linux, the production target, needs no slices for the cancel (a shutdown
+  ends a blocked `recv` there) but takes them the same way, harmlessly.
 - **`metricsCollector.Stop`'s `CloseIdleConnections`** is not called (`voice/collector.rs` is
   outside this task); the idle connections go when the process does.
 
@@ -371,9 +376,14 @@ Each script alone, Go (`hichat-go.exe`) then Rust, on 9740-9773, diffed:
   `lifecycle`, `verification-provider` (with dummy `RESEND_API_KEY`/`RESEND_FROM` and
   `HTTPS_PROXY` at a closed port): identical.
 - `voice-gaps`: identical (the documented line did not appear).
-- `w8-admin`: identical, `undecodable2xx` included. A first run differed in one count,
-  `livekit_metrics_history` 2 against 3: the collector's passes during the run, a matter of
-  how long the run took; the second run was identical.
+- `w8-admin`: identical, `undecodable2xx` included (9740/9741, fakes up to 9749). A first run
+  (9750/9751) differed in one count, `livekit_metrics_history` 2 against 3: the collector's
+  passes during the run, a matter of how long the run took. A second run on 9772/9773 was
+  identical but put its fakes on 9776-9781, two ports past this task's range; the third,
+  in-range run is the one reported.
+- `music`, `verification`, `campaign`, `notifications`, `friends` (the scripts that reach the
+  e-mail delivery tables): identical.
+- `outbound` again after the read-only slicing: the same 3 `h2` lines.
 - `ops`: identical, with the Hetzner transport text no longer masked (`Get
   "https://api.hetzner.cloud/v1/servers/N": Forbidden` from both), the proxy's whole CONNECT
   head, and the new `lkHeads` (`GET /metrics HTTP/1.1 | Host | User-Agent:

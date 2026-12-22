@@ -196,7 +196,7 @@ The review's points and what was done:
 9664/9674 (Resend) and 9668/9678 (LiveKit). **Result then: identical except
 the `undecodable2xx` key** (see "What still differs"). Three Go runs gave the
 same bytes. Since the e-mail client moved onto `gohttp` (w9/w12, merged at
-8bd70514) the `undecodable2xx` key is identical too (w13 run, 9750/9751).
+8bd70514) the `undecodable2xx` key is identical too (w13 run on 9740/9741, fakes 9744-9749).
 
 Run against the build before the fixes (bbe653af), the same script
 differs in the time-limit case as well: the deletion answers after 14 s
