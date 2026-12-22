@@ -1,7 +1,7 @@
 // P2P calls over the WebSocket (p2p_call_initiate / accept / decline / end,
-// p2p_signal, p2p_call_busy) on a fresh database, with nine users, two
-// devices for alice and for bob, one user who connects late and one who
-// never connects.
+// p2p_signal, p2p_call_busy) on a fresh database, with twelve users, two
+// devices for alice and for bob, one user who connects late, one who never
+// connects and two whose rows are deleted under a live call attempt.
 //
 // Every step lists the frames it produced in the hub's seq order, each with
 // the set of connections that received it, so the audience (all devices of
@@ -17,10 +17,16 @@
 // relay (legacy and v1 revisions, answer relations, glare, ICE shapes,
 // every Validate refusal, decode failures that are dropped without a
 // record, a number no float64 holds), a partial and a full disconnect while
-// ringing and while active, a receiver who connects while being rung, the
-// 30 s ring timeout for an online and two offline receivers with the
+// ringing and while active by either party (the caller's last device too,
+// with the receiver connected), a receiver who connects while being rung,
+// the 30 s ring timeout for an online and three offline receivers with the
 // missed-call e-mail job (written only for a verified address that keeps
-// communication e-mail on), an accepted call outliving the ring deadline,
+// communication e-mail on; one write is refused by a trigger, for the
+// error record), when the no-answer frame arrives counted from the ring
+// (29.5 s to 31.5 s), an accepted call outliving the ring deadline, frames
+// nested as deep as encoding/json reads and one level deeper (through an
+// active call: a signal, a hang-up, a number out of range at the bottom),
+// a caller and a receiver whose user row is gone when the call is set up,
 // and the per-connection rate limit. At the end: the app_logs rows written
 // since the start, the e-mail jobs and every table's row count.
 // Usage: node contract/parity/p2p.mjs <server-exe> <port>
@@ -68,7 +74,7 @@ function connect(path) {
           if (buf.length < off + len) return;
           const p = buf.subarray(off, off + len);
           buf = buf.subarray(off + len);
-          if (op === 1) { const raw = p.toString("utf8"); c.frames.push({ raw, json: JSON.parse(raw) }); }
+          if (op === 1) { const raw = p.toString("utf8"); c.frames.push({ raw, json: JSON.parse(raw), at: Date.now() }); }
           else if (op === 8) c.closed = { code: p.length >= 2 ? p.readUInt16BE(0) : null };
           else if (op === 9) socket.write(frameOut(10, p));
         }
@@ -144,16 +150,19 @@ const lastCall = () => {
 
 const out = {};
 try {
-  await h.register(["alice", "bob", "carol", "dave", "erin", "frank", "gina", "hank", "ivy"]);
+  await h.register(["alice", "bob", "carol", "dave", "erin", "frank", "gina", "hank", "ivy", "jack", "kim", "lena"]);
   const id = (u) => users[u].id;
   const fr = (n, a, b, status) => `('pf${n}','${id(a)}','${id(b)}','${status}')`;
   q(`INSERT INTO friendships(id,user_id,friend_id,status) VALUES ${[fr(1, "alice", "bob", "accepted"), fr(2, "carol", "alice", "accepted"),
     fr(3, "bob", "carol", "accepted"), fr(4, "alice", "dave", "pending"), fr(5, "erin", "alice", "blocked"), fr(6, "alice", "frank", "accepted"),
     fr(7, "frank", "alice", "blocked"), fr(8, "dave", "carol", "accepted"), fr(9, "erin", "frank", "accepted"), fr(10, "gina", "alice", "accepted"),
-    fr(11, "hank", "ivy", "accepted")].join(",")}`);
-  // bob can be mailed; ivy turned communication e-mail off; the others
-  // have no verified address.
-  q(`UPDATE users SET email_verified_at=1 WHERE id IN ('${id("bob")}','${id("ivy")}')`);
+    fr(11, "hank", "ivy", "accepted"), fr(12, "jack", "kim", "accepted"), fr(13, "lena", "jack", "accepted")].join(",")}`);
+  // bob can be mailed; ivy turned communication e-mail off; lena can be
+  // mailed but her job cannot be written; the others have no verified
+  // address.
+  q(`UPDATE users SET email_verified_at=1 WHERE id IN ('${id("bob")}','${id("ivy")}','${id("lena")}')`);
+  q(`CREATE FUNCTION p2p_parity_refuse_job() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'p2p parity: job refused'; END $$;
+     CREATE TRIGGER p2p_parity_refuse_job BEFORE INSERT ON email_delivery_jobs FOR EACH ROW WHEN (NEW.user_id = '${id("lena")}') EXECUTE FUNCTION p2p_parity_refuse_job()`);
   q(`INSERT INTO user_preferences(user_id,data) VALUES ('${id("ivy")}','{"email_preferences":{"communication":false}}')`);
   q(`UPDATE users SET display_name='Bob <B> & "Co"', avatar_url='/api/uploads/avatars/bob.png' WHERE id='${id("bob")}'`);
   q(`UPDATE users SET display_name='' WHERE id='${id("carol")}'`);
@@ -163,7 +172,7 @@ try {
   await openAs("a1", "alice"); await openAs("a2", "alice");
   await openAs("b1", "bob"); await openAs("b2", "bob");
   await openAs("c1", "carol"); await openAs("e1", "erin"); await openAs("f1", "frank"); await openAs("g1", "gina");
-  await openAs("h1", "hank");
+  await openAs("h1", "hank"); await openAs("j1", "jack");
   await step(800);
 
   const init = (to, type = "voice") => ev("p2p_call_initiate", { receiver_id: to, call_type: type });
@@ -392,26 +401,61 @@ try {
   out.callerLeavesOfflineReceiver = await step();
   await openAs("c1", "carol");
   await step(800);
+  // The caller's last device closes while a connected receiver is being
+  // rung, then while the call is active: the receiver's devices hear it.
+  await act("c1", init(id("bob")));
+  out.ring5 = await step();
+  await close("c1");
+  out.callerLeavesRinging = await step();
+  await act("b1", { op: "p2p_call_end" });             // nothing left to end
+  await openAs("c1", "carol");
+  await step(800);
+  await act("c1", init(id("bob")));
+  await step();
+  CALL = lastCall();
+  await act("b2", withId("p2p_call_accept", CALL));
+  out.acceptBeforeCallerLeaves = await step();
+  await close("c1");
+  out.callerLeavesActive = await step();
+  await act("b2", { op: "p2p_call_end" });
+  out.afterCallerLeft = await step();
+  await openAs("c1", "carol");
+  await step(800);
 
   // ---- the 30 s ring deadline
   const t0 = Date.now();
   await act("a1", init(id("bob")));                    // online, mailable receiver
   const ringTimeout = await step();
   const TIMED = lastCall();
+  const timed = [TIMED];
   await act("c1", init(id("dave")));                   // offline receiver without a verified address
   const ringTimeout2 = await step();
+  timed.push(lastCall());
   await act("h1", init(id("ivy")));                    // offline receiver who turned the e-mail off
   const ringTimeout3 = await step();
+  timed.push(lastCall());
+  await act("j1", init(id("lena")));                   // offline receiver whose e-mail job cannot be written
+  const ringTimeout4 = await step();
+  timed.push(lastCall());
   await act("e1", init(id("frank")));                  // accepted in time: outlives the deadline
   await step();
   const KEPT = lastCall();
   await act("f1", withId("p2p_call_accept", KEPT));
-  out.ringTimeout = [ringTimeout, ringTimeout2, ringTimeout3, await step()];
+  out.ringTimeout = [ringTimeout, ringTimeout2, ringTimeout3, ringTimeout4, await step()];
   await act("g1", init(id("alice")));                  // busy while the timed call rings
   out.busyDuringRing = await step();
   out.beforeDeadline = { elapsedUnder25s: Date.now() - t0 < 25000, frames: await step(200) };
   await sleep(Math.max(0, 35500 - (Date.now() - t0)));
   out.timeout = await step();
+  // The deadline is the server's: each no_answer frame came 30 s after the
+  // ring's own frame (the first arrival of each, on any socket).
+  const arrival = (match) => Math.min(...raws.filter(match).map((f) => f.at));
+  out.ringDeadline = timed.map((callId) => {
+    const waited = arrival((f) => f.json.op === "p2p_call_end" && f.json.d.call_id === callId && f.json.d.reason === "no_answer")
+      - arrival((f) => f.json.op === "p2p_call_initiate" && f.json.d.id === callId);
+    console.error(`ring deadline: no_answer after ${waited} ms`);
+    return waited >= 29500 && waited <= 31500 ? "30 s after the ring" : `after ${waited} ms`;
+  });
   await act("e1", sig(KEPT, "offer", { sdp: "still active" }));
   out.acceptedOutlivesDeadline = await step();
   await act("f1", withId("p2p_call_end", KEPT));
@@ -422,6 +466,52 @@ try {
   await step();
   await act("g1", { op: "p2p_call_end" });
   out.freeAgain = await step();
+
+  // ---- frames nested as deep as encoding/json reads (10,000 containers,
+  // the frame's own object and d's among them), and deeper
+  const nest = (n, inner = "") => "[".repeat(n) + inner + "]".repeat(n);
+  await act("g1", init(id("alice")));
+  await step();
+  CALL = lastCall();
+  await act("a1", withId("p2p_call_accept", CALL));
+  await step();
+  await act("g1", `{"op":"p2p_signal","d":{"call_id":"${CALL}","type":"offer","sdp":"deep","junk":${nest(9998, "0")}}}`);
+  out.deepSignal = await step();
+  await act("a1", `{"op":"heartbeat","d":${nest(9999)}}`);
+  await act("a1", `{"op":"heartbeat","d":${nest(9999, "1e308")}}`);
+  await act("a1", `{"op":"heartbeat","d":${nest(10000)}}`);         // one container too many
+  await act("a1", `{"op":"heartbeat","d":${nest(10000, "0")}}`);
+  await act("a1", `{"op":"heartbeat","d":${nest(16000)}}`);
+  out.deepHeartbeat = await step();
+  // A number no float64 holds at the bottom: refused with its whole path.
+  await act("a2", `{"op":"p2p_call_end","d":{"call_id":"${CALL}","n":${nest(9998, "1e999")}}}`);
+  await act("a2", `{"op":"p2p_call_end","d":{"n":{"m":${nest(300, "0,-1e999")}},"call_id":"${CALL}"}}`);
+  out.deepRefused = await step();
+  await act("a2", `{"op":"p2p_call_end","d":{"junk":${nest(9998, "1e308")},"call_id":"${CALL}"}}`);
+  out.deepEnd = await step();
+  await act("a1", { op: "heartbeat" });
+  await act("g1", { op: "p2p_call_end" });             // the deep frame ended the call
+  out.afterDeep = await step();
+
+  // ---- a user row that is gone when InitiateCall reads it, under a
+  // friendship that is still there (the row alone is deleted, on a session
+  // that skips the foreign keys)
+  await close("j1");
+  await openAs("j1", "jack"); await openAs("l1", "lena");
+  await step(800);
+  const gone = (u) => q(`SET session_replication_role = replica; DELETE FROM users WHERE id='${id(u)}'`);
+  gone("kim");
+  await act("j1", init(id("kim")));                    // the receiver cannot be read
+  out.receiverLookupFails = await step();
+  await act("j1", init(id("lena")));                   // the caller was freed by it
+  out.ringAfterFailedLookup = await step();
+  await act("j1", { op: "p2p_call_end" });
+  await step();
+  gone("jack");
+  await act("j1", init(id("lena")));                   // the caller cannot be read
+  out.callerLookupFails = await step();
+  await act("l1", init(id("jack")));                   // lena was freed: this fails on jack's row, not on a call of hers
+  out.afterCallerLookupFails = await step();
 
   // ---- rate limit: 30 at once, then one per 50 ms, per connection and op
   const before = Number(q(`SELECT coalesce(sum(occurrence_count),0) FROM app_logs WHERE message='p2p call decline failed' AND user_id='${id("gina")}'`));
