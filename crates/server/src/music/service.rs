@@ -3073,6 +3073,113 @@ mod tests {
         assert!(!live.published_active.load(Ordering::SeqCst));
     }
 
+    /// A service on a database that lets clients log in and then never
+    /// answers a statement (the first connection, the startup load, is
+    /// closed at once), with bots `(channel, queue requester, last
+    /// requester)` installed.
+    async fn service_on_a_silent_database(bots: &[(&str, &str, &str)]) -> Arc<Service> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if first {
+                    first = false;
+                    drop(stream);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    // The startup message, then AuthenticationOk,
+                    // BackendKeyData and ReadyForQuery; after that, silence.
+                    let mut len = [0u8; 4];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut rest = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+                    if stream.read_exact(&mut rest).await.is_err() {
+                        return;
+                    }
+                    let mut hello = vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0];
+                    hello.extend_from_slice(&[b'K', 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 2]);
+                    hello.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                    if stream.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    let mut sink = [0u8; 1024];
+                    while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_lazy(&format!(
+                "postgres://u:p@127.0.0.1:{port}/none?sslmode=disable"
+            ))
+            .expect("lazy pool");
+        let service = Service::build(
+            pool,
+            Arc::new(super::super::LiveVoice),
+            Arc::new(super::super::NoMedia),
+            IDLE_LEAVE_AFTER,
+        )
+        .await;
+        for (channel, queued, last) in bots {
+            let bot = Arc::new(Bot::new(channel, "s"));
+            {
+                let mut st = bot.st();
+                if !queued.is_empty() {
+                    st.queue = vec![Track {
+                        queue_item_id: format!("{channel}-q"),
+                        requested_by_user_id: queued.to_string(),
+                        requested_by_name: "Name".into(),
+                        ..Track::default()
+                    }];
+                }
+                st.user = Some((last.to_string(), "Name".into()));
+            }
+            service.maps_mut().bots.insert(channel.to_string(), bot);
+        }
+        service
+    }
+
+    /// sessionRepoTimeout is one context for every channel the retirement
+    /// touched: two channels whose sanitizing reads hang take 5 s together,
+    /// the second failing at once, not 5 s each (and not the pool's 30 s).
+    #[tokio::test]
+    async fn the_channels_share_one_deadline() {
+        let service = service_on_a_silent_database(&[("a", "gone", "x"), ("b", "gone", "x")]).await;
+        let start = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(20), service.anonymize_requester("gone"))
+            .await
+            .expect("bounded");
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(4500) && took < Duration::from_millis(8000),
+            "{took:?}"
+        );
+    }
+
+    /// broadcastMusicAudience has its own sessionRepoTimeout: a channel
+    /// whose state needs no statement (the retired user is only its last
+    /// requester, no track names anybody) still has its publication cut at
+    /// 5 s, not left to the pool's 30 s.
+    #[tokio::test]
+    async fn the_broadcast_has_its_own_time_limit() {
+        let service = service_on_a_silent_database(&[("c", "", "gone")]).await;
+        let start = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(20), service.anonymize_requester("gone"))
+            .await
+            .expect("bounded");
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(4500) && took < Duration::from_millis(8000),
+            "{took:?}"
+        );
+        let bot = service.lookup_bot("c").unwrap();
+        assert!(!bot.published_active.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn canonical_command_like_go() {
         let c = Command {

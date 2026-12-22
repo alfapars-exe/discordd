@@ -204,7 +204,8 @@ both listeners then get a `music_bot_state`, and no log record is
 written. The reads right after a ban and a deletion in voice do not
 differ on that build: its separate task nearly always ran before the next
 request arrived. They guard the behaviour; they did not catch the old
-code, and nothing a client can observe reliably would.
+code, and nothing a client can observe reliably would. Since
+`server/w12-misc` unit tests do (see "Follow-ups" below).
 
 The script ends with exit code 1 and a `preconditionsFailed` list when a
 voice or music precondition did not hold: the listeners are in voice, the
@@ -301,6 +302,48 @@ password, reset and MFA state, Go reads it) passes.
 
 `cargo clippy --release --offline --all-targets -- -D warnings` and
 `cargo fmt --check` are clean.
+
+## Follow-ups (`server/w12-misc`)
+
+From the verification of this wave:
+
+- **The voice-disconnect await now has checks that fail without it.**
+  `account::after_bound_session_revocation` is `revoke_bound_sessions`
+  with the voice service passed in, and the ban's three steps are
+  `admin::users::end_banned_sessions`. `the_voice_session_is_gone_when_
+  revocation_returns` and `a_ban_ends_the_voice_session_before_it_goes_on`
+  seat a user in a voice service of their own and check the state is gone
+  when the call returns; they run on a one-thread runtime, where a
+  disconnect left to a task of its own has not run yet. Both fail when the
+  `.await` is replaced by `tokio::spawn` (checked).
+- **The two time limits of the requester anonymisation now have checks
+  that fail without them** (`music::service::tests`, on a fake database
+  that lets the pool log in and then never answers a statement):
+  `the_channels_share_one_deadline` (two channels whose requester reads
+  hang take 5 s together, the second failing at once; with a deadline per
+  channel it takes 10 s, checked) and `the_broadcast_has_its_own_time_limit`
+  (a channel touched only through the bot's last requester: its
+  publication is cut at 5 s; without that limit the call waits for the
+  pool's 30 s, checked). The tests live in `music/service.rs`; the code
+  under test is unchanged.
+- **Found on the way, not fixed (music code is outside this change):**
+  `music::repo::sanitize_pool` takes a pooled connection before
+  `sanitize` looks at the tracks, so a state where no track names a
+  requester still waits for a connection. Go's `sanitizeMusicTracks`
+  makes no database call then. In the anonymisation that wait is outside
+  the shared deadline (the step counts as one that reads no database), so
+  with an exhausted pool it can last the pool's 30 s where Go goes on at
+  once. Two lines in `music/repo.rs` (return before the acquire when no
+  track has a requester id) would close it.
+- **`mfa-login` and `reverse`** take other arguments than the one-server
+  scripts: `mfa-login.mjs <go-exe> <exe> <port>` (Go always enables MFA;
+  the second binary is the server under test) and `reverse.mjs
+  <writer-exe> <reader-exe> <port>`. Their header comments now give the
+  exact runs: `mfa-login` Go/Go against Go/Rust; `reverse` Go/Go against
+  Rust/Go and Go/Rust. They were not rerun in w12: the session's
+  PostgreSQL fixture lost its client certificate files (the scratchpad was
+  emptied during the work), and no new fixture container may be started
+  from this change.
 
 ## What still differs, and why
 

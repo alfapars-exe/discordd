@@ -1,6 +1,13 @@
 // Rollback check: <writer-exe> creates MFA, password and reset state, then
 // <reader-exe> must accept it on the same database (Rust writes, Go reads).
 // Usage: node contract/parity/reverse.mjs <writer-exe> <reader-exe> <port>
+// From the repository root, with GO the Go server binary and RS
+// crates/server/target/release/hichat-server.exe; every line must match the
+// Go-only baseline:
+//   node contract/parity/reverse.mjs $GO $GO 9591 > rev-go-go.json
+//   node contract/parity/reverse.mjs $RS $GO 9591 > rev-rs-go.json   (Rust writes, Go reads)
+//   node contract/parity/reverse.mjs $GO $RS 9591 > rev-go-rs.json   (Go writes, Rust reads)
+//   diff rev-go-go.json rev-rs-go.json; diff rev-go-go.json rev-go-rs.json
 // Needs HICHAT_E2E_POSTGRES_DSN (contract/README.md) and
 // HICHAT_E2E_PG_CONTAINER, the fixture container's name, for psql.
 import { spawn, spawnSync } from "node:child_process";

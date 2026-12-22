@@ -396,19 +396,7 @@ pub fn ban(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     }
                 }
             }
-            // voiceKit.DisconnectUser, then hub.DisconnectUser
-            // (admin_user_service.go:110-111). Go's voice call returns with
-            // the session removed, so it is awaited here, before the
-            // sockets close: the publish helper would only start it in a
-            // task of its own (its second attempt then finds nothing). The
-            // lists read `all_states`, so a read right after the answer no
-            // longer shows the banned user as active.
-            if let Some(voice) = crate::voice::get() {
-                voice.disconnect_user(&target_id).await;
-            }
-            crate::hub::publish::disconnect_user(&target_id);
-            // Drop the HTTP auth cache so the ban applies on the next call.
-            crate::permcache::invalidate_user(&target_id);
+            end_banned_sessions(crate::voice::get(), &target_id).await;
             // The ban notice: only with a reason, an address and a
             // configured sender. A failed send is logged and the ban stands.
             if !reason.is_empty()
@@ -512,9 +500,33 @@ pub fn set_admin(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     })
 }
 
+/// voiceKit.DisconnectUser, then hub.DisconnectUser
+/// (admin_user_service.go:110-111). Go's voice call returns with the
+/// session removed, so it is awaited here, before the sockets close: the
+/// publish helper would only start it in a task of its own (its second
+/// attempt then finds nothing). The lists read `all_states`, so a read
+/// right after the answer no longer shows the banned user as active. Then
+/// the HTTP auth cache goes, so the ban applies on the next call.
+async fn end_banned_sessions(voice: Option<std::sync::Arc<crate::voice::Voice>>, target: &str) {
+    if let Some(voice) = voice {
+        voice.disconnect_user(target).await;
+    }
+    crate::hub::publish::disconnect_user(target);
+    crate::permcache::invalidate_user(target);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ban's voice step is done when it returns (a disconnect left to
+    /// a task would not have run yet on this one-thread runtime).
+    #[tokio::test]
+    async fn a_ban_ends_the_voice_session_before_it_goes_on() {
+        let voice = crate::auth::account::tests::voice_with_seated("banned-user");
+        end_banned_sessions(Some(voice.clone()), "banned-user").await;
+        assert!(voice.user_state("banned-user").is_none());
+    }
 
     #[test]
     fn voice_now_is_gos_space_separated_utc_form() {
