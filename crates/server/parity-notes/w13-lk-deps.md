@@ -137,6 +137,12 @@ cfg evaluator. Both triples ship 270 crates.
 - Windows only: windows-sys, winapi, windows-link and etcetera.
 - Shipped on neither triple: winapi-x86_64/i686-pc-windows-gnu, cfg_aliases,
   rustc_version, semver and autocfg.
+- Which way the walk errs: cargo keeps every dep_kinds entry of an edge it
+  keeps. On the Windows triple, an entry for
+  `cfg(all(tokio_unstable, target_os = "linux"))` survives, for example.
+  - So an edge whose only normal entry is for another target, but which another
+    entry keeps, is counted as shipped.
+  - This errs toward checking too much, never too little.
 
 ### Every licence expression in the lock and the decision
 

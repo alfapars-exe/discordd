@@ -482,6 +482,12 @@ function selfTest() {
       writeFileSync(join(dir, "b", "LICENSE"), "b text");
       eq(writeNotices(out, [meta], new Map()), true);
       eq(readFileSync(out, "utf8").includes("## b 1.0.0"), true);
+      // A crate with only a REUSE LICENSES/ directory (crc-catalog) has its texts.
+      mkdirSync(join(dir, "c", "LICENSES"), { recursive: true });
+      writeFileSync(join(dir, "c", "LICENSES", "MIT.txt"), "c mit text");
+      const meta2 = fakeMeta([["c", "MIT", { manifest_path: join(dir, "c", "Cargo.toml") }]], [["root", "c", [null]]]);
+      eq(writeNotices(out, [meta2], new Map()), true);
+      eq(readFileSync(out, "utf8").includes("c mit text"), true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
