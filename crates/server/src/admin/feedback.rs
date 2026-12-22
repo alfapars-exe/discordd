@@ -761,9 +761,10 @@ pub fn admin_status(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 status.as_str(),
                 "open" | "in_progress" | "resolved" | "closed"
             ) {
+                // The service's pkg.ErrText of the validation error.
                 return Err(GoError::new(
                     Sentinel::BadRequest,
-                    format!("invalid feedback status: {status}"),
+                    crate::redact::redact_secrets(&format!("invalid feedback status: {status}")),
                 ));
             }
             let r = sqlx::query(
