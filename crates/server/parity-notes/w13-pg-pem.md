@@ -105,7 +105,11 @@ but another key, as after a second run of the bootstrap script with a new CA,
 is sent by both servers and ends as `(network_connection)` after two retries;
 so does an expired one. Left: "accepted by the server" is taken from the given
 CA, not from the server's own list, which only matters if the server uses one
-authority for itself and another for its clients.
+authority for itself and another for its clients: a connection reset at the
+very first ping would then end the start with `(authentication)`, where Go
+tries again. And sqlx takes `PGSSLCERT` and `PGSSLKEY` from the environment
+where it is given no client certificate (here, and with
+`sslcertmode=disable`), which pgx would not; it has no way to clear them.
 
 ### Every DSN setting
 
@@ -191,7 +195,7 @@ The output of Go and Rust is identical in both scenarios, and
 connections for Go, two for Rust, as its header says) are still identical.
 `lock-handover` (all chains and single cases) reports no differences.
 
-**The image** (`Dockerfile.rust`) against a PostgreSQL 18.6 set up like
+**The image** (`Dockerfile.rust`), built from `42548383`'s server code, against a PostgreSQL 18.6 set up like
 `deploy/infra` (TLS 1.3, SCRAM password and client certificate), with the
 three secrets as variables and `?sslmode=verify-full` only: healthy,
 `"database":true`, eight sessions all TLS 1.3 with the client certificate,
@@ -205,14 +209,16 @@ RSA 3072).
 The settings Rust refuses and Go does not are not in the script; they are unit
 tests of `src/pgconfig.rs`. The certificate tables were measured by hand.
 
-Not checked: the real Space, its `DATABASE_URL` and its certificates; a
+Not checked: the image with the later changes (password files, client
+certificates of another authority, `target_session_attrs`), which ran on
+Windows only; the real Space, its `DATABASE_URL` and its certificates; a
 certificate from a public authority against the Rust server; `ffmpeg`'s
 environment was only read in the code.
 
 ## Merging with `server/w13-startup`
 
 Conflicts in `db.rs`, `main.rs`, `migrate.rs` and `owner.rs` (tried with
-`git merge-tree` at `89def0cd`): both branches wrote the ping with its
+`git merge-tree` at `b9b29085`): both branches wrote the ping with its
 retries, the categories and the 90 seconds. No other open branch conflicts.
 Not merged here. Take
 
