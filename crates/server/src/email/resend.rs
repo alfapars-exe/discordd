@@ -239,7 +239,7 @@ fn proxy_env() -> &'static ProxyEnv {
 /// without a leading dot; ports and CIDR entries are not interpreted). Only
 /// http:// proxies without credentials are supported; any other proxy
 /// setting fails the request instead of bypassing the proxy.
-fn proxy_for(target: &Target) -> Result<Option<(String, u16)>, String> {
+pub(crate) fn proxy_for(target: &Target) -> Result<Option<(String, u16)>, String> {
     let env = proxy_env();
     let raw = if target.tls { &env.https } else { &env.http };
     if raw.is_empty() {

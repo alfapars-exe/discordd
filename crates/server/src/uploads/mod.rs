@@ -10,6 +10,7 @@ pub mod cleanup;
 pub mod expressions;
 pub mod gif;
 pub mod image;
+pub mod klipy;
 pub mod multipart;
 pub mod serve;
 pub mod sniff;
