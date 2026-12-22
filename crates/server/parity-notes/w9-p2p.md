@@ -8,8 +8,10 @@ Branch `server/w9-p2p`, on top of 7da25cb7. The five P2P WebSocket ops
 
 Wave 11 (branch `server/w11-p2p`, from e1006b40, then merged with
 a5995b65) answers the review of that port; the section "Review follow-ups
-(wave 11)" below lists each point and what became of it. The rest of this
-note is written for the state after it.
+(wave 11)" below lists each point and what became of it. Wave 13 (the same
+branch, merged with 8bd70514) answers the review of wave 11: see "Review
+follow-ups (wave 13)". The rest of this note is written for the state after
+both.
 
 ## What Go's P2P calls are
 
@@ -29,8 +31,10 @@ Read this first, because the task list asked for more than Go has.
   connection of the receiver, not a frame of its own.
 - A reconnect restores nothing: a receiver who connects while being rung
   gets no frame, but the call is still his to accept.
-- `Hub.Shutdown` (`server/ws/hub.go:261`) does nothing for calls. Timers and
-  calls end with the process.
+- `Hub.Shutdown` (`server/ws/hub.go:261`) has nothing of its own for calls:
+  timers and calls end with the process. It does stop the ordered callback
+  dispatcher the P2P callbacks run on, and waits for the running ones (see
+  `hub.rs` below).
 - What reaches the database: the friendship and user reads of initiate, one
   `email_delivery_jobs` row for an unanswered ring, and `app_logs` rows.
 
@@ -121,6 +125,54 @@ and logged like any other lookup failure.
   such thread can be started, the frame is dropped with a WARN
   `deeply nested message dropped` of this server's own; Go has no such
   case.
+- `game_join_offer` (wave 13): Go decodes `d` inside the queued callback
+  (`gameJoinOfferCallback`, `server/game_join_offer_adapter.go:17-31`).
+  That decode walks the whole client-supplied value, and the queued
+  callback runs on a tokio worker with a 2 MiB stack, so a `d` nested
+  thousands of levels deep ended the Rust process there (reproduced: the
+  server log ends with `thread 'tokio-rt-worker' has overflowed its
+  stack`). The decode (`game::decode_offer_data`: re-marshal, the 2048-byte
+  bound, the strict decode) now runs in the handler, on the thread that
+  read the frame, and only the decoded `OfferInput` goes into the queue;
+  `game::hub_offer` takes that input. The decode has no side effects, so
+  running it earlier changes nothing outside; one that fails gives no
+  answer, as Go's callback returns nil.
+- The other inbound ops were checked for the same thing, a raw nested
+  value handed to a queued job: `voice_*`, `presence_update`, `typing`,
+  `dm_typing_start` and `game_activity_update` decode in the handler and
+  queue only strings, booleans and the decoded game. The P2P ops decode in
+  the handler too; the one value kept raw is a signal's `candidate`, and
+  `Signal::valid` (also in the handler) accepts it only as an object whose
+  members are strings, numbers or null, so what is queued is at most two
+  levels deep, and `relay` copies it into the frame as text without
+  parsing it again.
+
+### `crates/server/src/hub.rs` (wave 13)
+
+`Hub.Shutdown` stops the ordered callback dispatcher before it closes the
+connections, and main closes the database only after that
+(`server/ws/hub.go:261-276`, `server/ws/hub_presence_callbacks.go:279-305`,
+`server/main.go:520` then `:564`). `HUB.serial` now does the same for the
+user keys, which hold the callbacks Go runs on that dispatcher
+(`Serial::stop`): admission stops (a later submit is dropped, as `reserve`
+gives no ticket), the queued callbacks are discarded without running, and
+the running ones are waited for. `hub::shutdown` sets the hub's flag, then
+waits on `Serial::stop`, then closes the connections, in Go's order, so a
+running callback's frames still reach the connections. Like Go's, the wait
+has no bound of its own ("a callback that never returns cannot be
+canceled", `hub_presence_callbacks.go:277-278`); each callback is bounded
+by its own contexts and timeouts. The per-server keys of `HUB.serial`
+order this hub's own server broadcasts; Go has no dispatcher for them, and
+`stop` leaves them running.
+
+`main.rs` awaits it: `let closed = hub::shutdown().await;` in the same
+place of the stop sequence (after `voice::shutdown_fanout`, before the
+HTTP drain, long before `close_pool`).
+
+### `crates/server/src/game/mod.rs` (wave 13, outside the task's files)
+
+`decode_offer_data` (the decode `hub_offer` used to do) is split out, and
+`hub_offer` takes the decoded `OfferInput`. Nothing else changed there.
 
 ### `crates/server/src/hub/presence.rs`
 
@@ -166,7 +218,8 @@ is kept raw and listed in hub order per step. It walks:
   afterwards;
 - frames nested to encoding/json's limit and past it, as heartbeats and
   through an active call (a signal, an end with a number no float64 holds
-  10,000 levels down, an end whose deep member is valid);
+  10,000 levels down, an end whose deep member is valid). These do not
+  include a deep `game_join_offer`; that step is in `game.mjs` (below);
 - a receiver and then a caller whose user row is gone when initiate reads
   it, under a friendship that is still there: both lookup-failure rows,
   both parties freed;
@@ -187,14 +240,47 @@ Unit tests cover what a script cannot reach or cannot time:
   outliving the deadline, decline and cancel, either party's last device
   leaving while ringing and while active, busy and stranger refusals, a
   failed user lookup (cleanup, row, both freed), a call that ends while its
-  users are read (not announced), the deadline racing an accept with a job
-  that cannot be written, and one pooled connection per read.
+  users are read (not announced). Two of them were described too
+  generously before wave 13 and are now named for what they check:
+  `the_deadline_ends_a_ringing_call_once_and_reports_a_job_that_was_not_written`
+  calls the deadline directly, twice (the second finds the call stale),
+  with and without a job that cannot be written; it has no accept in it.
+  `a_read_without_a_pool_connection_fails_as_gos_does` checks the error
+  each of `Db`'s reads gives when the pool has no connection to give; it
+  does not count acquires, so that `Db` takes one connection per read rests
+  on its code (`Db::friends` and `Db::user` each pass the pool), not on a
+  test. Added in wave 13: `an_accept_racing_the_deadline_has_one_winner`
+  runs an accept and the deadline at the same instant 200 times on a
+  four-thread runtime and requires exactly one winner each time (either
+  the call is active, both parties got `p2p_call_accept` and the deadline
+  found it stale, or it ended unanswered, both got `p2p_call_end` and the
+  accept was refused with `not found: call not found`); both outcomes
+  occur (one run: the accept won 2 times, the deadline 198).
 - `p2p::signal::tests`: the decoder vectors taken from the Go binary's
   encoding/json and the `Validate` table.
 - `hub::inbound::tests`: the range cases, the nesting counter, the range
   check bounded on a 10,000-deep frame, a frame at Go's limit handled and
   one past it refused, and the ordered dispatch (run, discarded once
-  shutdown began, panic recovered with Go's record).
+  shutdown began, panic recovered with Go's record; the record's message
+  and attributes are checked, not that it is written). Wave 13:
+  `a_deep_game_join_offer_is_decoded_before_it_is_queued` decodes a `d`
+  nested 9,998, 1,000 and 129 levels deep on the deep-frame thread (no
+  answer, as Go) and a valid offer. It shows the decode's result; the check
+  that fails without the fix is the `game.mjs` step, because the overflow
+  ends the process and a unit test cannot catch that.
+- `hub::tests::stop_waits_for_the_running_callback_and_discards_the_queued`
+  (wave 13): a user callback that runs for 300 ms is finished when
+  `Serial::stop` returns, the two queued behind it never run, one
+  submitted afterwards never runs, and a server broadcast still runs.
+  Checked against the change: with the wait in `stop` removed the test
+  fails ("returned before the running callback ended").
+- `game.mjs` (wave 13): after the replayed offer, alice sends a
+  `game_join_offer` whose `d` is nested 9,998 arrays deep (9,999 levels
+  with the frame, about 20 KB), then the replayed offer again. Go answers
+  the deep one with nothing and the replay as before; the connection stays
+  open (`offers.deep`, `offers.replayedAfterDeep`,
+  `offers.aliceAfterDeep`). Before the fix the Rust server died at the
+  deep frame and the script failed with ECONNREFUSED.
 
 Existing scripts rerun on both servers after the wave 11 change and again
 after the merge with a5995b65, each identical between Go and Rust:
@@ -222,13 +308,14 @@ and `cargo fmt --check`, all `--release --offline`, are clean.
   that comes before the 10,001st bracket gives its own text in Go. Rust
   writes its own text for syntax errors anyway (`logging.md`, "invalid
   message from client"); only the text of that WARN differs.
-- **Shutdown.** A P2P callback already running when the hub shuts down is
-  not waited for: Go's `presenceCallbackDispatcher.shutdown`
-  (`server/ws/hub_presence_callbacks.go:280-305`) joins in-flight callbacks
-  before main closes the database, and Rust's `hub::shutdown`
-  (`crates/server/src/hub.rs:525-542`) does not stop `HUB.serial`. Queued ones are
-  discarded on both. The shutdown sequence is the shutdown task's
-  (`w11-shutdown.md`), outside this task's files.
+- **Deeply nested HTTP bodies (not P2P, not fixed here).** The crash that
+  the deep-frame thread prevents for WebSocket frames still happens for
+  HTTP bodies: `POST /api/auth/login` with `{"email":` and 9,998 nested
+  arrays (no account needed) ends the Rust process (the connection is
+  reset, then refused), where Go answers 400 `bad request: username is
+  required`; `/api/auth/register` likewise (Go: 400 `invalid request
+  body`). gojson's parser recurses per level on a 2 MiB worker. The fix
+  belongs in `gojson.rs` or the body readers, outside this branch's files.
 - **`runtime_telemetry`.** `p2p.mjs` removes that table from its row
   counts: Go's runtime stats logger writes a row on its own clock. It is an
   open difference of its own, not a P2P one.
@@ -294,3 +381,31 @@ the "Not routed" list:
 ```
   directory creation, p2p calls, JoinChannel cleanup and MoveUser
 ```
+
+## Review follow-ups (wave 13)
+
+The review of wave 11 (`reviews/w12-p2p.json`) found the branch not ready
+for one defect and one overstatement, and wave 11 had handed over the
+shutdown join.
+
+- **A deep `game_join_offer` ended the process (major).** Fixed: the
+  offer is decoded where the frame is read and only the decoded input is
+  queued (`hub/inbound.rs` `game_join_offer`, `game/mod.rs`). Go:
+  `server/ws/game_join.go:57-77`, `server/game_join_offer_adapter.go:17-31`.
+  Check: the deep step of `game.mjs` (fails without the fix: the server
+  dies), and a unit test of the decode on the deep-frame thread. The other
+  inbound ops were checked; none queues a raw nested value (see
+  `inbound.rs` above).
+- **In-flight callbacks were not waited for at shutdown (handed over in
+  wave 11).** Fixed now that the shutdown port is merged: `Serial::stop`
+  and `hub::shutdown` (see `hub.rs` above). Go:
+  `server/ws/hub.go:261-276`, `server/ws/hub_presence_callbacks.go:279-305`,
+  `server/main.go:520`. Check: the unit test
+  `stop_waits_for_the_running_callback_and_discards_the_queued`, which
+  fails with the wait removed. `shutdown.mjs` runs the whole stop sequence
+  on both servers; it has no callback in flight when the signal comes, so
+  it shows the sequence still ends as Go's, not the wait itself.
+- **The note claimed coverage the tests did not give (minor).** Fixed:
+  the two tests are renamed for what they check and the text above says
+  so; the race of an accept with the deadline now has a test of its own.
+  One connection per read is still proved by reading the code only.
