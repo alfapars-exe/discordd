@@ -27,6 +27,7 @@
 //                the client address the access log names for each
 //   maintenance  HICHAT_MAINTENANCE=1: the maintenance listener's answers,
 //                raw, its families, and its listen failures
+//   livekit      the platform LiveKit instance seeded, then rotated
 //   minute       one minute of uptime: the "runtime stats" record
 //   sweep        orphaned and expired rows: the boot sweep's records
 // Only the time, process ids, the port and the run directory are masked.
@@ -42,7 +43,7 @@ import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
 
 const [exe, port, onlyArg] = process.argv.slice(2);
-const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration", "portBusy", "providers", "families", "maintenance", "minute", "sweep"];
+const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration", "portBusy", "providers", "livekit", "families", "maintenance", "minute", "sweep"];
 const only = new Set((onlyArg ?? all.join(",")).split(","));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const container = process.env.HICHAT_E2E_PG_CONTAINER;
@@ -66,6 +67,7 @@ const mask = (line) => line
   .replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /, "<D> ")
   .replace(/time=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}(Z|[+-]\d\d:\d\d) /g, "time=<T> ")
   .replace(/"time":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{0,8}[1-9])?(Z|[+-]\d\d:\d\d)"/g, '"time":"<T>"')
+  .replace(/livekit_instance_id=[0-9a-f]{16}\b/g, "livekit_instance_id=<ID>")
   .replace(/\b(holder_(?:pid|app|client|state|since|last_change))=("(?:[^"\\]|\\.)*"|\S*)/g, "$1=<H>")
   .replace(/"(holder_(?:pid|app|client|state|since|last_change))":("(?:[^"\\]|\\.)*"|[^,}]*)/g, '"$1":"<H>"')
   .replace(/held by pid \d+ \(application \\?"(?:[^"\\]|\\.)*?\\?", client \\?"(?:[^"\\]|\\.)*?\\?", state \\?"(?:[^"\\]|\\.)*?\\?", since \S+, last change \S+\)/g, "held by <HOLDER>")
@@ -215,6 +217,21 @@ try {
   if (only.has("providers")) {
     out.providers = await run({ RESEND_API_KEY: "re_parity", RESEND_FROM: "no-reply@parity.test",
       RESEND_BASE_URL: "http://127.0.0.1:1/", HETZNER_API_TOKEN: "parity-token" });
+  }
+  if (only.has("livekit")) {
+    // The platform instance is seeded, then its credentials rotate. Nothing
+    // listens on the port. The stop waits for the metrics collector's first
+    // collection (a stop during it ends without the "stopped" record).
+    const opts = { during: async (_p, _text, healthy) => {
+      for (let i = 0; i < 600 && !healthy(); i++) await sleep(100);
+      await sleep(5000);
+    } };
+    const lk = { LIVEKIT_URL: "ws://127.0.0.1:1", LIVEKIT_API_KEY: "parity-key" };
+    out.livekit = {
+      seed: await run({ ...lk, LIVEKIT_API_SECRET: "parity-secret-parity-secret-1234" }, opts),
+      rotate: await run({ ...lk, LIVEKIT_API_SECRET: "parity-secret-parity-secret-5678" }, opts),
+    };
+    q(`DELETE FROM livekit_instances`);
   }
   const families = async (path) => {
     const got = {};

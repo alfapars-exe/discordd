@@ -209,7 +209,7 @@ fn config_bool(key: &str, fallback: bool) -> bool {
 /// SIGINT and SIGTERM before signal.Notify. Go's runtime has a handler from
 /// the start; it ends the process by the signal's default action
 /// (runtime/signal_unix.go dieFromSignal). For PID 1 the kernel ignores
-/// that action, and dieFromSignal then exits with status 2. Without a
+/// that action, and dieFromSignal then exits with 128+signal. Without a
 /// handler the kernel would drop the signal itself for PID 1, and a
 /// container stop during the ownership wait would last until SIGKILL. Any
 /// other process has the default action already.
@@ -218,10 +218,15 @@ fn die_from_signal_as_init() -> Option<tokio::task::JoinHandle<()>> {
     if std::process::id() != 1 {
         return None;
     }
-    let mut signals = shutdown::Signals::install().ok()?;
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).ok()?;
+    let mut terminate = signal(SignalKind::terminate()).ok()?;
     Some(tokio::spawn(async move {
-        signals.recv().await;
-        std::process::exit(2);
+        let number = tokio::select! {
+            _ = interrupt.recv() => SignalKind::interrupt().as_raw_value(),
+            _ = terminate.recv() => SignalKind::terminate().as_raw_value(),
+        };
+        std::process::exit(128 + number);
     }))
 }
 
