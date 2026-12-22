@@ -73,7 +73,10 @@ gojson now.
   message table. `the_schema_bounds_the_recursion` proves that no message
   contains itself and that the longest chain is at most 8.
 - `export/mod.rs` `J::indent` writes a document this server builds; its
-  shape is fixed. Text from users is a string in it.
+  shape is fixed. A stored document in it (preferences, a notification's
+  payload) is a string and not JSON, as in Go
+  (`server/repository/sqlite_data_export.go:93-98`), and queue tracks are
+  decoded field by field.
 - `mux.rs` `match_path` goes down one pattern of the route table.
 - serde_json has its own limit of 128 and recurses below that. It reads
   the header and claims of access tokens (`jwt.rs`) and LiveKit tokens
@@ -98,11 +101,20 @@ gojson now.
 - `PATCH /api/users/me/preferences` kept its database connection while
   `game::policy_changed` took another. Forty at once waited for each other
   until the pool's 10 s limit, and every other request with them: 500 or a
-  closed connection. Go gives the connection back at the commit. This was
+  closed connection. Go gives the connection back when its transaction ends
+  (`server/repository/postgres_preferences.go:62`), before PolicyChanged
+  (`server/services/preferences_service.go:74`). This was
   not a depth problem; the parallel run found it.
 
 A document only gets that deep through the database: the preferences patch
 knows every key, so no request stores a deep value.
+
+Other stored JSON goes into frames and answers as text, with only the
+brackets outside strings compacted: `dms/delivery.rs`,
+`messages/delivery.rs`, `notifications/push.rs`, the receipts in
+`music/handlers.rs`. The server writes these rows itself from typed values
+a few levels deep. Go would not send one that is too deep; that case is not
+built here.
 
 ## Body limits, and where 10,000 levels fit
 
@@ -149,10 +161,13 @@ even when optimized.
   `deep_text_frames_are_refused`, `the_schema_bounds_the_recursion`.
   `auth::anonymize`: `a_deep_music_queue_is_retired_like_go`. `music::repo`:
   `queues_are_equal_as_gos_any_is`. `hub::inbound`: the deep-frame tests.
-- Each of these was put back on its own, optimized and not, on Linux, and
-  the gojson tests failed each time: the derived drop, `==` and clone
-  (`has overflowed its stack`), a limit of 10,001, the cut-token fix, the
-  RawMessage limit.
+- Taken out one at a time, optimized and not, on Linux, and the gojson
+  tests failed each time: the drop, `==` and clone without recursion
+  (`has overflowed its stack`), the limit (10,001 instead), the cut-token
+  fix, the RawMessage limit. The other tests were not tried that way. What
+  speaks for them: the old walkers of preferences, Hetzner and email need
+  2.5 MiB and more in either profile (the table above) and the tests give
+  them 256 KiB, and serde_json refuses the 200 levels of the queue tests.
 - `contract/parity/json-depth.mjs`: 13 request forms in four shapes at
   depths 1, 3,000, 6,000, 9,998 to 10,001 and 100,000, unclosed bodies, an
   8 MiB body of values at the limit, hub frames, tokens, stored preferences
@@ -194,6 +209,11 @@ vary with the allocator more than between the two versions.
 
 ## Not covered
 
+- The close frame of an oversized hub frame. With 200,000 bytes sent, Go's
+  client saw the connection end without one three times of three and
+  Rust's saw 1009 three times of three. The likely cause is the reset that
+  unread bytes bring about in Go's close. The script compares only that the
+  connection ended. Older than this change.
 - The LiveKit webhook with a valid signature over a deep body: unit tests
   of its reader only.
 - A syntax error before the 10,001st bracket of a hub frame, or of a
