@@ -425,6 +425,14 @@ async fn main() {
     .unwrap_or_else(|_| fatal("server error"));
     // svcs.MusicBot.StopAll: keep the queues as paused sessions.
     music_shutdown.stop_all().await;
+    // repos.DataExport.StopArchiveWorker, bounded by three minutes.
+    if let Some(archive) = export::archive::installed()
+        && let Err(e) = archive.stop(std::time::Duration::from_secs(180)).await
+    {
+        logx::Rec::warn("boot", "data export archive worker shutdown failed")
+            .err("err", e)
+            .log();
+    }
     hub::shutdown();
     voice::shutdown().await;
     app_log.stop().await;
