@@ -656,9 +656,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The same on Unix, where fdatasync on a read-only file succeeds: the
+    /// write end of a pipe closes fine, and fdatasync on it fails with
+    /// EINVAL, so a finalize that flushed would fail here.
+    #[cfg(unix)]
+    #[test]
+    fn finalize_is_the_close_on_a_pipe() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let file = std::fs::File::from(std::os::fd::OwnedFd::from(writer));
+        file.finalize().unwrap();
+        drop(reader);
+    }
+
     /// A stored file is whole after its close.
     #[test]
-    fn a_stored_file_is_flushed() {
+    fn a_stored_file_is_whole_after_its_close() {
         let (dir, _) = temp_dir("flush");
         let dest = dir.join("out.png");
         let guard = write_upload_file(&dest, &mut &PNG[..], None, |path| {

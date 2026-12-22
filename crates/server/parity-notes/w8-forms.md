@@ -288,13 +288,51 @@ Not seen by the script:
   the failing line ends the part (also for a line that fills the 4096
   bytes exactly with no line end: the reader has then taken all of it).
   Between those two, how much Go's reader had taken depends on the reads
-  that fed it, so on how the body arrived and where the part sits in it
-  (with the whole body in memory, a part of 4096 bytes whose 4-byte first
-  line fails is refused, because the first read handed the decoder less
-  than the part); Rust keeps the form there. Go-produced vectors for both
+  that fed it, and Rust keeps the form there. Go-produced vectors for both
   clear sides (`qp_no_name_*` in `uploads/multipart.rs`) and `forms.mjs`
   `ticketQuoted.noNameLong` / `noNameLongLastLine` (a part over 8 KiB
   whose first or last line fails) check it.
+
+  **The middle zone, measured (wave 13).** The zone is: the part goes on
+  after the line the decoder failed on, but ends no more than 4096 bytes
+  after that line's start. Go's answer there is not a property of the
+  form, even for a request written in one piece. The decoder's first
+  fill is `partReader.Read` (`mime/multipart/multipart.go:206-239`), which
+  hands over only what `mr.bufReader` (`multipart.go:134`, 4096 bytes)
+  already holds before the boundary. That buffer is filled from the body,
+  and the body's first bytes come out of the connection's own 4096-byte
+  `bufio.Reader` after the request head (net/http `server.go:2059` and
+  `:897-906`, `bufio.NewReader`; `bufio.Reader.Read` returns only what is
+  buffered). So the split depends on the length of the request head,
+  on the fields before the part, and on how the bytes arrived. The probe
+  `misc/qp-zone-probe.mjs` (kept with the session's scratch files, not
+  in the repository) sends a feedback ticket whose form starts with a
+  nameless quoted-printable part of N body bytes and a failing 5-byte
+  first line (`==\x01\r\n`), to hichat-go.exe and to Rust, on a raw
+  socket. Go's answers (201 = kept, 400 = refused); Rust gave 201 in
+  every cell:
+
+  | N | one write | + 1500-byte header | + 3000-byte header | + 2000-byte field first | 512-byte writes | head, 60 bytes, rest |
+  |---|---|---|---|---|---|---|
+  | 200 | 201 | 201 | 201 | 201 | 201 | 201 |
+  | 2000 | 201 | 201 | 400 | 400 | 400 | 201 |
+  | 3500 | 201 | 400 | 400 | 400 | 400 | 201 |
+  | 4000 | 400 | 400 | 400 | 400 | 400 | 201 |
+  | 4096 | 400 | 400 | 400 | 400 | 400 | 400 |
+
+  The same body flips between 201 and 400 with nothing but a longer
+  header, so a rule computed from the multipart body alone cannot match
+  Go, and Rust does not see the request head's byte length (hyper parses
+  it away). Not ported; the difference is this zone. In practice: a
+  client that sends a nameless quoted-printable part (browsers never do)
+  with an undecodable line, a part no longer than 4096 bytes past that
+  line. A part of exactly 4096 bytes from the failing line's start was
+  refused in every way it was sent to Go. Go keeps it only when the one
+  read that brought the failing line's end also brought the rest of the
+  part, which needs `mr.bufReader`'s 4096-byte window to line up with the
+  part exactly (`scanUntilBoundary`, `multipart.go:251-293`, may hand over
+  everything it holds when no boundary is in view). That is possible, so
+  it belongs to the zone too, and Rust keeps it.
 - **A handler that is no longer waited for.** Every handler runs in its own
   task now (`web::detached`, `parity-notes/w6-conn.md`), so a client that
   goes away no longer drops a handler between the file and its row. In Go

@@ -1075,8 +1075,9 @@ impl Sink for Skip {
 /// the line it failed on, and has always taken that line whole, so a part
 /// that goes on past that line's start plus 4096 is refused, and one that
 /// ends with the failing line is not. In between, what Go's reader had
-/// taken depends on how the body arrived (`w8-forms.md`); there the form
-/// is kept.
+/// taken depends on the length of the request head, on the fields before
+/// the part and on how the body arrived, measured against hichat-go.exe
+/// in `w8-forms.md`; there the form is kept.
 #[derive(Default)]
 struct QuotedSkip {
     line: Vec<u8>,
