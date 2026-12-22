@@ -1,7 +1,7 @@
-# Hot-path caches and pool settings (`server/w5-perf`)
+# Hot-path caches and pool settings (`server/w5-perf`, `server/w6-pool`)
 
 Load comparison: `implementation/verification/phase2-load-2026-12-21.md`,
-section "after w5-perf".
+sections "After w5-perf" and "After w6-pool".
 
 ## Pool (`db.rs`)
 
@@ -18,7 +18,127 @@ sqlx 0.9.0 also pings every connection when it goes back to the pool
 (`sqlx-core/src/pool/connection.rs`, `Floating::return_to_pool`). No option
 turns that off: `after_release` runs before it, and returning `false` closes
 the connection. Go does nothing on release. Each Rust checkout therefore
-still costs one extra round trip that Go does not pay (see the table below).
+still costs one extra round trip that Go does not pay, and the pool slot
+stays taken until the ping is answered.
+
+### One checkout per request (`server/w6-pool`)
+
+Go checks a connection out for every statement and pays nothing for it. With
+the release ping, a Rust request that checked out three times paid three
+extra round trips and waited three times for a pool slot under load. The
+statements stay Go's, in Go's order; the checkouts are fewer.
+
+- **The gates share one connection.** `web::require_auth` keeps the
+  connection the session read ran on (`Auth::validate_session_conn`). The
+  user read on an identity-cache miss, `is_member` and the role read on a
+  permission-cache miss run on it (`Ctx::conn`).
+- **The permission gate must not check out again.** With a connection
+  already held, `permcache::server_permissions(&pool, ..)` would take a
+  second one on every cache miss. With one connection free, such a request
+  cannot finish: it waits for a connection while it holds the only one,
+  until the 10 s acquire timeout. `permcache::server_permissions_on` reads
+  on the held connection.
+- **Handing it on is a property of the route.** `web::gate` returns the
+  connection to the pool before it answers a refusal (which first reads
+  what is left of the body) and before every handler, except the handlers
+  of the routes in `routes::GATE_CONN`: `GET /api/servers`
+  (`Servers::user_servers`) and the channel history (`Messages::list_on`).
+  Those two run all their reads on it. An unported handler, a handler that
+  reads a body, serves a file or calls out, and the WebSocket upgrade never
+  see it. The rules for listing a route are on `GATE_CONN`. The route table
+  itself is generated from the Go registrations, so the flag is a list
+  beside the `Route` type, not a column.
+- **A bot token is unchanged.** `require_bot` keeps its own checkouts and
+  leaves `Ctx::conn` empty, so the gates and the handler behind a bot token
+  check out for themselves (`db::held_or_acquire`).
+- **A send uses one connection.** `Messages::create` used three: one for the
+  checks, `pool.begin()` for the write, and one more for the reads after
+  the commit. It keeps the first and opens the transaction on it. The
+  request body is read before `create` is called.
+
+A request never holds a connection while it waits on anything that is not
+the database.
+
+Checkouts per request, from `crates/server/tools/statement-log.mjs`. On a
+lone request every checkout lands on a different backend, because sqlx hands
+out the longest-idle connection, so the tool counts backends. Each checkout
+is one release ping. In brackets: the user's first request, when the
+identity and permission caches miss.
+
+| request | statements, Go and Rust | checkouts before | after the gates | after the send |
+| --- | ---: | ---: | ---: | ---: |
+| `GET /api/servers` | 2 (3) | 2 (3) | 1 (1) | 1 (1) |
+| `GET .../channels/t1/messages?limit=50` | 10 (14) | 3 (4) | 1 (1) | 1 (1) |
+| `GET .../messages?around=h30&limit=10` | 13 (17) | 3 (4) | 1 (1) | 1 (1) |
+| `GET .../channels` | 6 (7) | 3 (4) | 2 (2) | 2 (2) |
+| `GET /api/users/me` | 1 (2) | 1 (2) | 1 (1) | 1 (1) |
+| `GET .../bans` (permission gate) | 3 (5) | 3 (5) | 2 (2) | 2 (2) |
+| `POST .../messages`, replayed `client_message_id` | 16 | 5 | 4 | 2 |
+
+A first send goes through the same three checkouts in `create`, now one.
+The tool cannot count its total, because the delivery worker's statements
+fall into the same window (26 statements with warm caches, on Go and Rust).
+
+The statements are the same on Go, on the Rust build before this branch and
+on both steps of it: the reads in the same order, the sends as the same set
+(a send races the delivery worker in the log). The comparison with Go is by
+verb and table, because the port's SQL text differs where it selects a
+timestamp as microseconds or binds a list as an array. The three Rust builds
+send the same text.
+
+One statement is left out of the comparison. `ValidateSession` writes
+`last_active_at` at most once a minute per session. Go queues that write
+for a background writer (`auth_session_touch_writer.go`), and Rust sends it
+from the gate, after the session read and before the user read. This
+predates the branch.
+
+### Measured
+
+Load doc, "After w6-pool": 32 workers alternate the history read and the
+server list for 60 s on 8 connections, a fresh database per run, Go and Rust
+alternated. Other agents were using the same machine and PostgreSQL, and
+Go's own runs spread from 975 to 1301 req/s, so differences of 10% between
+two runs mean nothing here.
+
+| build | runs | req/s | p50 ms | p95 ms | history p50 | server list p50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Go | 6 | 975–1301 | 22.7–27.9 | 54.6–72.5 | 39.6–44.7 | 7.2–8.3 |
+| Rust before (`server/w6-conn`) | 2 | 1025, 1053 | 32.5, 31.9 | 47.1, 44.6 | 37.9, 36.8 | 21.0, 20.3 |
+| Rust, the gates' connection | 2 | 1037, 1238 | 27.7, 25.4 | 55.8, 36.3 | 30.9, 28.7 | 22.9, 21.2 |
+| Rust, plus the send | 2 | 1303, 1302 | 24.4, 24.0 | 32.5, 33.6 | 27.7, 27.4 | 20.5, 20.3 |
+
+The last two rows measure the same read path: the second step changes only
+sends, which the HTTP phase does not make.
+
+- The history read's p50 fell from 37–38 ms to 27–31 ms. Go's is 40–45 ms.
+- Throughput went from 1025–1053 req/s to 1037–1303 req/s, which is inside
+  Go's range in the same session. Three of the four runs after the change
+  are above every Rust run before it; the fourth (1037) ran with a p95 of
+  56 ms where the others have 33–36 ms, so something else was loading the
+  machine. These runs do not show whether Rust is now ahead of Go.
+- The server list's p50 did not move: 20–23 ms against Go's 7–8 ms. This
+  fits how the two pools queue, but it was not isolated: a Rust request
+  waits once for a connection and keeps it, and sqlx serves waiters in
+  order, so a two-statement request stands behind histories. Go checks out
+  per statement, so a short request gets in between another request's
+  statements.
+- p95 is 33–36 ms in the three undisturbed runs, against Go's 55–73 ms.
+- The review's forecast was 1050–1100 req/s, derived from the hold time per
+  request. The undisturbed runs are at 1238–1303.
+- **Sends.** The fan-out phase (20 senders, about 33 sends a second) does
+  not fill the pool. Send p50 is 32.5–45.6 ms before, 32.6–33.9 ms with the
+  gates' connection and 29.2–30.4 ms with the send's; Go's six runs are at
+  24.5–45.0 ms. The steps are inside that spread.
+- **Sends under overload.** With 100 senders for 30 s, neither server keeps
+  its fan-out up, and the send p50 is about 0.8 s on all three. The build
+  with the gates' connection accepted 1726 and 2799 sends, with a send p95
+  of 4.4 s and 2.4 s. The build with the send on one connection accepted
+  3396 and 3468, with a p95 of 1.1 s and 1.3 s. Go accepted 2883 and 4294,
+  with a p95 of 2.3 s and 1.0 s. That is two runs each on a busy machine:
+  it points the way the review expected and does not give the size.
+
+The release ping itself is still there, once per checkout. Removing it
+needs a patched sqlx-core.
 
 ## Caches (`permcache.rs`)
 
@@ -46,9 +166,10 @@ answers 500 `failed to get user roles`, and the channel resolver returns a
   row. Session validation, the bot path and the WebSocket connect stay
   uncached, as in Go.
 - **Permission gate (`web.rs` `check_permission`).** It calls
-  `permcache::server_permissions`. The membership gate (`IsMember`) and the
-  audit list's role read (`Servers::effective_permissions`) stay uncached, as
-  in Go.
+  `permcache::server_permissions_on` with the gates' connection, or
+  `permcache::server_permissions` behind a bot token. The membership gate
+  (`IsMember`) and the audit list's role read
+  (`Servers::effective_permissions`) stay uncached, as in Go.
 - **Channel permissions (`permcache::channel` / `channel_bulk`).** These are
   used at every site where Go calls the cached `ResolveChannelPermissions` or
   `ResolveChannelPermissionsBulk`:
@@ -101,7 +222,7 @@ answers 500 `failed to get user roles`, and the channel resolver returns a
   removes the channel's entries, and every entry whose policy channel is that
   channel (its threads).
 
-## Round trips per request (statements per request, `log_statement=all` on a fresh database)
+## Round trips per request at `server/w5-perf` (statements per request, `log_statement=all` on a fresh database)
 
 | request | Go | Rust before | Rust after |
 | --- | ---: | ---: | ---: |
@@ -116,10 +237,14 @@ they are counted from the checkouts. Go pings only after more than 1 s idle,
 which never happens under load. Rust's statements now match Go's on these
 paths.
 
-The release ping is the one structural difference per checkout that is left.
-The checkouts per request are: session validation, `is_member` where gated,
-and the handler's `acquire()`. How much of the remaining HTTP gap under load
-the release ping accounts for was not isolated (see the load doc).
+This table is the state of `server/w5-perf`; "Rust after" means after that
+branch. Counted by backend (`statement-log.mjs`), the channel list made 3
+checkouts at that point, not 2; the other rows agree. The counts since
+`server/w6-pool` are in the table under "One checkout per request" above.
+The statements did not change.
+
+What the release ping costs under load was not isolated at `server/w5-perf`.
+"Measured" above has what fewer checkouts changed.
 
 ## Unit tests
 
@@ -136,6 +261,12 @@ the release ping accounts for was not isolated (see the load doc).
 - the global composite invalidators.
 
 `db::tests::pings_only_after_a_second_idle` covers the pool ping rule.
+
+`routes::tests::the_gate_connection_goes_to_the_listed_read_routes_only` and
+`web::tests::the_gate_connection_is_handed_on_only_to_a_flagged_ported_handler`
+cover which routes keep the gates' connection: the two listed GET routes,
+and neither after a refusal nor without a ported handler. What needs a
+database is in `contract/parity/pool-conn.mjs` (see Parity).
 
 ## Known differences
 
@@ -166,3 +297,31 @@ and `verification-provider`, ran on 5c6f6b63. The contract suites
 Go-recorded snapshots on 5c6f6b63. All are identical except `path-ids`. Its four differing lines are the rate-limit countdown ("please wait
 31 second(s)" in Go against 30 in Rust for group actions and replies). The base
 commit 62296d8f shows the same lines, so this predates the branch.
+
+### `server/w6-pool`
+
+`contract/parity/pool-conn.mjs` is new. It restarts the server with two
+usable pooled connections and parks one request on a table lock, so one
+connection is left. Then it runs the server list, the history with three
+cursors, the permission gate on a cold cache (allowed, refused, admin), a
+stranger at the membership gate, `/users/me`, the channel list, sends
+(plain, keyed, replayed, reply), the same through a bot token, a refused and
+an accepted send whose body arrives late while another request runs, and
+all of the reads at once. Every step has five seconds.
+
+- Go and Rust are identical (Go with `POOL_OPEN=3`, because its ownership
+  session is in the pool; Rust with `POOL_OPEN=2`).
+- A build that parks the gates' connection and still calls
+  `permcache::server_permissions(&pool, ..)` stalls on the three
+  permission-gate steps. That is the nested checkout the script is there to
+  catch.
+- The Rust build before this branch passes as well: it had no nested
+  checkout either. The script guards the rule; it does not show the change.
+
+Go against Rust at 6a6b3439, identical: `servers`, `server-core`, `members`,
+`member-roles`, `roles`, `channels`, `messages`, `messages-core2`,
+`messages-extras`, `multipart-sends`, `dms`, `groups`, `admin`,
+`admin-badges-users`, `admin-delete`, `admin-feedback`, `account`,
+`lifecycle`, `devices`, `bots`, `ws`, `hub-rest`, `gate-body` and
+`pool-conn`. `path-ids` differs in the same two countdown lines as before
+(31 seconds in Go, 30 in Rust).
