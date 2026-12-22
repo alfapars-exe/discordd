@@ -1,0 +1,197 @@
+// The process's own log stream: what the server writes to stdout and to
+// stderr from start to exit, line by line, per stream (main.go, pkg/logx,
+// database/singleton.go, config.Load). Go writes slog records: before
+// logx.Init through the standard log package's default handler on stderr,
+// after it through slog's TextHandler (LOG_FORMAT=text, the development
+// default) or JSONHandler (json, the production default) on stdout.
+//
+// Scenarios, each a fresh process on one database:
+//   normal       start, /api/health, CTRL_BREAK (os.Interrupt), exit
+//   json         the same with LOG_FORMAT=json and LOG_LEVEL=debug
+//   warnLevel    the same with LOG_LEVEL=warn (info records dropped)
+//   waitTake     a psql session holds the ownership lock; the server waits,
+//                the session lets go, the server takes the lock and serves
+//   refused      the lock stays held past HICHAT_BACKEND_OWNER_WAIT=6s
+//   lost         the owner session is terminated while serving
+//   reclaim      an idle `hichat` session holds the lock for over 60 s and is
+//                terminated by the booting server (only with "reclaim")
+//   config.*     one bad configuration value each (config.Load, the pool
+//                limits, TRUSTED_PROXIES, the owner wait)
+//   migration    a migration that fails: the ledger row of the first
+//                migration is removed, so it runs again on existing tables
+// Only the time, process ids, the port and the run directory are masked.
+// Usage: node contract/parity/process-log.mjs <server-exe> <port> [scenarios,comma,separated]
+// Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and
+// rustc for the launcher (tools/ctrlrun.rs).
+import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { ctrlrun } from "./ctrlrun.mjs";
+import { open } from "./harness.mjs";
+
+const [exe, port, onlyArg] = process.argv.slice(2);
+const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration"];
+const only = new Set((onlyArg ?? all.join(",")).split(","));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const container = process.env.HICHAT_E2E_PG_CONTAINER;
+const launcher = ctrlrun();
+const h = await open(exe, port);
+const { q } = h;
+// The harness's first boot migrated the database; its output is not part of
+// any scenario.
+spawnSync("taskkill", ["/PID", String(h.proc().pid), "/T", "/F"], { stdio: "ignore" });
+await sleep(1500);
+const url = JSON.parse(readFileSync(join(h.runDir, "hichat-e2e-postgres.json"), "utf8")).url;
+const dbName = new URL(url.replace(/^postgres(ql)?:/, "http:")).pathname.slice(1);
+const base = `http://127.0.0.1:${port}`;
+
+// Times are masked by shape, so a wrong format stays visible: the standard
+// log prefix (Ldate|Ltime), the text handler's RFC 3339 with milliseconds
+// and the JSON handler's RFC3339Nano (trailing zeros trimmed). The holder a
+// busy record names is whoever holds the lock on the cluster (singleton.go's
+// lookup is not scoped to the database), so only its keys are compared.
+const mask = (line) => line
+  .replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d /, "<D> ")
+  .replace(/time=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}(Z|[+-]\d\d:\d\d) /g, "time=<T> ")
+  .replace(/"time":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{0,8}[1-9])?(Z|[+-]\d\d:\d\d)"/g, '"time":"<T>"')
+  .replace(/\b(holder_(?:pid|app|client|state|since|last_change))=("(?:[^"\\]|\\.)*"|\S*)/g, "$1=<H>")
+  .replace(/"(holder_(?:pid|app|client|state|since|last_change))":("(?:[^"\\]|\\.)*"|[^,}]*)/g, '"$1":"<H>"')
+  .replace(/held by pid \d+ \(application \\?"(?:[^"\\]|\\.)*?\\?", client \\?"(?:[^"\\]|\\.)*?\\?", state \\?"(?:[^"\\]|\\.)*?\\?", since \S+, last change \S+\)/g, "held by <HOLDER>")
+  .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<UUID>")
+  .replace(/\b(duration_ms[=":]+)\d+/g, "$1<MS>")
+  .replace(/run-\d+-\d+-[0-9a-f]+/g, "<RUN>")
+  .replace(new RegExp(dbName, "g"), "<DB>")
+  .replace(new RegExp(`\\b${port}\\b`, "g"), "<PORT>");
+
+// One process under the launcher with stdout and stderr kept apart.
+const run = (env, { until, stopAfterHealthy = true, timeoutMs = 60000, during } = {}) => new Promise((done) => {
+  const proc = spawn(resolve(launcher), [resolve(exe)], {
+    cwd: h.runDir,
+    env: { ...process.env, SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
+      JWT_SECRET: "hichat-playwright-e2e-secret-key-not-for-production-use", ENCRYPTION_KEY: "0123456789abcdef".repeat(4),
+      LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development",
+      HICHAT_PG_CA_PEM: "", HICHAT_PG_CERT_PEM: "", HICHAT_PG_KEY_PEM: "", ...env },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const streams = { stdout: "", stderr: "" };
+  proc.stdout.on("data", (d) => { streams.stdout += d; });
+  proc.stderr.on("data", (d) => { streams.stderr += d; });
+  let healthy = false;
+  const timer = setTimeout(() => { proc.stdin.write("kill\n"); }, timeoutMs);
+  proc.on("exit", (code) => {
+    clearTimeout(timer);
+    setTimeout(() => {
+      const lines = (s) => s.split(/\r?\n/).filter((l) => l !== "").map(mask);
+      done({ exit: code, healthy, stdout: lines(streams.stdout), stderr: lines(streams.stderr) });
+    }, 300);
+  });
+  (async () => {
+    // `during` runs beside the health wait (a waiting server is not healthy
+    // until the lock is free).
+    const side = during ? during(proc, () => streams.stdout + streams.stderr, () => healthy) : Promise.resolve();
+    for (let i = 0; i < 600 && proc.exitCode === null; i++) {
+      try { if ((await fetch(`${base}/api/health`)).ok) { healthy = true; break; } } catch {}
+      await sleep(100);
+    }
+    await side;
+    if (healthy && stopAfterHealthy && proc.exitCode === null) {
+      await sleep(1500);
+      proc.stdin.write("break\n");
+    }
+    if (until) await until(proc);
+  })();
+});
+
+// A psql session in the fixture container that takes the ownership lock and
+// keeps it until `release()`.
+const holdLock = (appName = "psql") => {
+  const p = spawn("docker", ["exec", "-i", "-e", `PGAPPNAME=${appName}`, container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-q"], { stdio: ["pipe", "pipe", "pipe"] });
+  let outText = "";
+  p.stdout.on("data", (d) => { outText += d; });
+  p.stdin.write("SELECT pg_advisory_lock(7341982,30);\nSELECT 'held';\n");
+  return {
+    ready: async () => { for (let i = 0; i < 100 && !outText.includes("held"); i++) await sleep(100); },
+    release: () => new Promise((r) => { p.on("exit", r); p.stdin.end("SELECT pg_advisory_unlock(7341982,30);\n\\q\n"); }),
+  };
+};
+const waitFor = async (text, get, ms = 30000) => { for (let i = 0; i < ms / 100 && !text.test(get()); i++) await sleep(100); };
+
+const out = {};
+try {
+  if (only.has("normal")) out.normal = await run({});
+  if (only.has("json")) out.json = await run({ LOG_FORMAT: "json", LOG_LEVEL: "debug" });
+  if (only.has("warnLevel")) out.warnLevel = await run({ LOG_LEVEL: "warn" });
+  // Ordinary requests: RequestLogger's access record (Info, Debug for a
+  // health check that succeeded).
+  if (only.has("request")) {
+    out.request = await run({}, {
+      during: async (_p, _text, healthy) => {
+        for (let i = 0; i < 600 && !healthy(); i++) await sleep(100);
+        await fetch(`${base}/api/users/me`, { headers: { "X-Request-Id": "req-users-me" } });
+        await fetch(`${base}/api/version`);
+        await fetch(`${base}/api/invites/abc%20def`, { headers: { "X-Forwarded-For": "203.0.113.9" } });
+      },
+    });
+  }
+  if (only.has("waitTake")) {
+    const lock = holdLock();
+    await lock.ready();
+    out.waitTake = await run({ HICHAT_BACKEND_OWNER_WAIT: "40s" }, {
+      during: async (_p, text) => { await waitFor(/ownership busy/, text); await sleep(6000); await lock.release(); },
+    });
+  }
+  if (only.has("refused")) {
+    const lock = holdLock();
+    await lock.ready();
+    out.refused = await run({ HICHAT_BACKEND_OWNER_WAIT: "6s" }, { stopAfterHealthy: false });
+    await lock.release();
+  }
+  if (only.has("lost")) {
+    out.lost = await run({}, {
+      stopAfterHealthy: false,
+      during: async (_p, _text, healthy) => {
+        for (let i = 0; i < 600 && !healthy(); i++) await sleep(100);
+        await sleep(1500);
+        q(`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND classid=7341982 AND objid=30 AND objsubid=2 AND granted`);
+      },
+    });
+  }
+  if (only.has("reclaim")) {
+    const lock = holdLock("hichat");
+    await lock.ready();
+    await sleep(62000);
+    out.reclaim = await run({});
+    await lock.release().catch(() => {});
+  }
+  if (only.has("config")) {
+    const bad = {
+      logLevel: { LOG_LEVEL: "infos" },
+      logFormat: { LOG_FORMAT: "xml" },
+      port: { SERVER_PORT: "x9" },
+      jwt: { JWT_SECRET: "short" },
+      encryption: { ENCRYPTION_KEY: "abc" },
+      maxOpen: { POSTGRES_MAX_OPEN_CONNS: "1" },
+      maxIdleTime: { POSTGRES_CONN_MAX_IDLE_SECONDS: "0" },
+      trustedProxies: { TRUSTED_PROXIES: "10.0.0.0/33" },
+      notPostgres: { DATABASE_URL: "data/hichat.db" },
+      noTls: { DATABASE_URL: url.replace(/sslmode=verify-full/, "sslmode=require") },
+      ownerWait: { HICHAT_BACKEND_OWNER_WAIT: "forever" },
+      backupKeep: { BACKUP_DAILY_KEEP: "-3", TELEMETRY_RETENTION_DAYS: "x" },
+      liveKitBool: { ALLOW_LIVEKIT_INSTANCE_CREATION: "maybe" },
+      // Nothing listens on port 1: the startup ping's two retries, then the
+      // category-only failure.
+      deadDb: { DATABASE_URL: url.replace(/@([^/:]+):\d+\//, "@$1:1/") },
+      uploadDirIsFile: { UPLOAD_DIR: "server.log" },
+    };
+    out.config = {};
+    for (const [name, env] of Object.entries(bad)) out.config[name] = await run(env, { timeoutMs: 30000 });
+  }
+  if (only.has("migration")) {
+    const first = q(`SELECT filename FROM postgres_schema_migrations ORDER BY filename LIMIT 1`);
+    q(`DELETE FROM postgres_schema_migrations WHERE filename = '${first}'`);
+    out.migration = await run({}, { stopAfterHealthy: false, timeoutMs: 30000 });
+    q(`INSERT INTO postgres_schema_migrations(filename) VALUES ('${first}')`);
+  }
+} finally {
+  h.done(out);
+}
