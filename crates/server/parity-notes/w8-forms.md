@@ -324,8 +324,10 @@ Not seen by the script:
   `:897-906`, `bufio.NewReader`; `bufio.Reader.Read` returns only what is
   buffered). So the split depends on the length of the request head,
   on the fields before the part, and on how the bytes arrived. The probe
-  `misc/qp-zone-probe.mjs` (kept with the session's scratch files, not
-  in the repository) sends a feedback ticket whose form starts with a
+  `C:/Users/PARS/Desktop/PROJELER/HiChat/.deps/scratch-backup/misc/qp-zone-probe.mjs`
+  (a scratch file, not in the repository; copy it next to `harness.mjs`
+  to run it; its outputs `qp-go.json` and `qp-rs.json` are beside it)
+  sends a feedback ticket whose form starts with a
   nameless quoted-printable part of N body bytes and a failing 5-byte
   first line (`==\x01\r\n`), to hichat-go.exe and to Rust, on a raw
   socket. Go's answers (201 = kept, 400 = refused); Rust gave 201 in

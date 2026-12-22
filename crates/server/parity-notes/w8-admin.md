@@ -392,10 +392,11 @@ From the verification of this wave:
     the final build.
   - `hub-rest`, `music`, `admin-delete`, `account`, `ownership`,
     `lifecycle`, `admin`, `admin-badges-users`, `admin-feedback`: identical
-    on the final build. A first `hub-rest` run on the merge build had a
-    Go output ending in `"error": "TypeError: fetch failed"` (the Go server
-    stopped answering while another probe ran beside it); run again alone
-    it was identical.
+    on the final build. A first `hub-rest` run on the merge build is a
+    failed run: the Go server stopped answering about 17 s in and the
+    output ends in `"error": "TypeError: fetch failed"` (cause unknown;
+    the Windows Application log has no fault for it). Run again alone it
+    was identical.
 
 ## What still differs, and why
 

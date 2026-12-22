@@ -214,6 +214,14 @@ From the review of this wave (`review-notifier.json`), all matched to Go:
   ("the lock ended before …") fired once each with the shorter times,
   for Go as well as for Rust. The compared output does not depend on how
   long they hold.
+- **Runs** (Go on 9780, Rust on 9800, each alone): `notifier` identical
+  twice on the final build (after the holder change). Before that, two
+  failed runs, not counted as results: once the Rust server stopped
+  answering about 70 s in (`ECONNREFUSED`; cause unknown, no fault in the
+  Windows Application log, not seen again in six more Rust runs, one of
+  them with the server log kept), and once Go's run hit the script's
+  guard on the 8 s holder. `friends`, `profile`, `notifications`, `ws`,
+  `hub-rest`, `voice-gaps`, `messages-core2`: identical.
 
 ## How it was verified
 
