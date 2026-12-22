@@ -42,7 +42,8 @@ const cleanup = async () => {
 const rows = () => q(`SELECT string_agg(file_url||' attempts='||attempts||' retired='||(retired_at IS NOT NULL)||' completed='||(completed_at IS NOT NULL), E'\n' ORDER BY requested_at) FROM account_asset_cleanup`);
 const files = () => Object.fromEntries(NAMES.map((n) => [n, existsSync(join(dir, n))]));
 // What the server's sessions hold or wait for in this database: sessions
-// waiting for a lock, and holders of the cleanup's advisory lock.
+// waiting for a lock, and advisory locks held. One is always held, the
+// server's ownership lock; a pass in progress holds a second.
 const locks = () => {
   const [waiting, advisory] = q(`SELECT
       (SELECT count(DISTINCT l.pid) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE a.datname=current_database() AND NOT l.granted),

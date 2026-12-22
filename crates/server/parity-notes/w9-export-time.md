@@ -73,7 +73,10 @@ bound fires (see "A statement its bound or context abandons" below). Before,
 it stayed queued for the lock with the advisory lock every pass takes first
 (`7341982002`), so each later pass stopped there with all counts at zero and
 one more pool connection pinned, for as long as the other session held its
-row. Go's next pass gets the advisory lock, counts the URLs ordered before
+row. The same lock is taken by export creation, account anonymization,
+ownership transfer, the music session writes and (shared) the message
+notification worker and server deletion, which all queued behind the dead
+pass. Go's next pass gets the advisory lock, counts the URLs ordered before
 the held row again and waits on the row in its turn; Rust now does the same.
 
 ### A statement its bound or context abandons (`src/export/pgcancel.rs`, new)
@@ -257,7 +260,7 @@ machine runs at +03:00, so local time and UTC are told apart:
 | Script | What it shows |
 |---|---|
 | `localtime.mjs` (new) | an edit's `edited_at` is `+03:00` and the same instant as the stored row; create, list and an emoji's `created_at` are `Z`; the cleanup times are `+03:00`; the 24 h history reaches 21 hours back and the 7 d history 3 hours less than seven days |
-| `uploads-cleanup-bound.mjs` (new) | four URLs due, the first still referenced, the third's row locked by another session across two passes. Pass 1 at its bound: `Removed: 1, Referenced: 1`, one failure, no success time, the warning logged, no session of the server left waiting for a lock and nobody holding the advisory lock. Pass 2 a minute later: the referenced URL counted again (`attempts=2`), waiting on the held row, then `Referenced: 1`, two failures. Pass 3 after the release: everything done. The Rust binary of `e1006b40` differs from Go in nine lines (sessions left waiting, two holders of the advisory lock, the second pass with `Referenced: 0` and `attempts=1`) |
+| `uploads-cleanup-bound.mjs` (new) | four URLs due, the first still referenced, the third's row locked by another session across two passes. Pass 1 at its bound: `Removed: 1, Referenced: 1`, one failure, no success time, the warning logged, no session of the server left waiting for a lock and the pass's advisory lock free (one advisory lock stays held throughout: the server's ownership lock). Pass 2 a minute later: the referenced URL counted again (`attempts=2`), waiting on the held row, then `Referenced: 1`, two failures. Pass 3 after the release: everything done. The Rust binary of `e1006b40` differs from Go in nine lines (sessions left waiting, two holders of the advisory lock, the second pass with `Referenced: 0` and `attempts=1`) |
 | `export-bound.mjs` (new) | with the archive budget row locked by another session: replacing an export answers 201 after about five seconds and leaves no session waiting for the lock; the archive worker's thirty-second look for expired leases waits, and eight seconds later nothing waits. The Rust binary of `e1006b40` leaves one session waiting each time |
 | `quote-snapshot.mjs` (new) | `%q` over twelve kinds of input in "user … not found", in `invalid period`, and in stored channel and role audit metadata; ten `period` values that are not UTF-8 on both history routes, the answer compared byte for byte (the Rust binary of `e1006b40` differs in all twenty); the gate, login and audit snapshots for user rows Go cannot scan |
 | `export`, `uploads-cleanup`, `uploads-expressions`, `localtime`, `messages`, `voice`, `media`, `friends`, `users`, `account`, `lifecycle`, `admin`, `w8-admin`, `config-strict`, `maintenance`, `startup`, `applog-http` | unchanged, identical |
