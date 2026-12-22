@@ -409,3 +409,19 @@ shutdown join.
   the two tests are renamed for what they check and the text above says
   so; the race of an accept with the deadline now has a test of its own.
   One connection per read is still proved by reading the code only.
+
+Wave 13 runs, Go (`hichat-go.exe`) against this branch's release build,
+each script alone on ports 9700-9739, after the merge of 8bd70514 and the
+changes above: `game.mjs`, `p2p.mjs`, `shutdown.mjs`, `ws.mjs`,
+`hub-rest.mjs`, `voice.mjs`, `notifier.mjs`, `applog-copy.mjs`,
+`email.mjs` and `voice-gaps.mjs` identical; `outbound.mjs` differs only in
+the three ALPN `h2` lines and `path-ids.mjs` only in its four retry-after
+lines, both already documented. Three first runs are not counted: in
+`ws.mjs`, `notifier.mjs` and one `game.mjs` the Go server stopped
+answering partway through (ECONNREFUSED) while the Rust one did not;
+the Go server log of one such run ends without a stop record. Rerun with a
+copy of the same Go binary under another file name, all three matched. One
+`shutdown.mjs` run differed in `writeHeld` (Go 2, Rust 1): that count reads
+`pg_stat_activity` for the whole shared test cluster, so another run's
+blocked UPDATE counts too. Rerun, it matched, and the pre-change build gave
+the same value.
