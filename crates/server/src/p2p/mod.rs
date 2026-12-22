@@ -1684,7 +1684,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_deadline_has_one_winner_and_reports_a_job_that_was_not_written() {
+    async fn the_deadline_ends_a_ringing_call_once_and_reports_a_job_that_was_not_written() {
         for enqueue_fails in [false, true] {
             let svc = service(
                 Fake {
@@ -1726,11 +1726,79 @@ mod tests {
         }
     }
 
+    /// An accept and the ring deadline at the same instant: exactly one
+    /// wins, as p2pCallService.mu orders AcceptCall and expireRingingCall
+    /// (p2p_call_service.go): either the call is active and the deadline
+    /// finds it stale, or it ended unanswered and the accept is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_accept_racing_the_deadline_has_one_winner() {
+        let svc = service(Fake::default(), NEVER);
+        let (mut a, mut b) = (device("race-a"), device("race-b"));
+        let (mut accepted, mut expired) = (0, 0);
+        for _ in 0..200 {
+            svc.initiate_call("race-a", "race-b", "voice")
+                .await
+                .unwrap();
+            let id = call_of(&svc, "race-a").unwrap().id;
+            svc.lock().timers.remove(&id).unwrap().abort();
+            a.take();
+            b.take();
+            let gate = Arc::new(tokio::sync::Barrier::new(2));
+            let (s1, g1, i1) = (svc.clone(), gate.clone(), id.clone());
+            let accept = tokio::spawn(async move {
+                g1.wait().await;
+                s1.accept_call("race-b", &i1)
+            });
+            let (s2, g2, i2) = (svc.clone(), gate.clone(), id.clone());
+            let expire = tokio::spawn(async move {
+                g2.wait().await;
+                s2.expire_ringing_call(&i2).await
+            });
+            let (accept, expire) = (accept.await.unwrap(), expire.await.unwrap());
+            let ops = |frames: Vec<Got>| {
+                frames
+                    .into_iter()
+                    .map(|g| g.op)
+                    .collect::<Vec<String>>()
+                    .join(",")
+            };
+            let (to_a, to_b) = (ops(a.take()), ops(b.take()));
+            match (accept, expire) {
+                (Ok(()), Expiry::Stale) => {
+                    accepted += 1;
+                    assert_eq!(
+                        (to_a, to_b),
+                        ("p2p_call_accept".to_string(), "p2p_call_accept".to_string())
+                    );
+                    svc.end_call("race-a", &id).unwrap();
+                    b.take();
+                }
+                (Err(e), Expiry::Ended) => {
+                    expired += 1;
+                    assert_eq!(e.message(), "not found: call not found");
+                    assert_eq!(
+                        (to_a, to_b),
+                        ("p2p_call_end".to_string(), "p2p_call_end".to_string())
+                    );
+                }
+                other => panic!("both or neither won: {other:?}"),
+            }
+            assert!(call_of(&svc, "race-a").is_none() && call_of(&svc, "race-b").is_none());
+        }
+        // Which side wins is the scheduler's; both are expected to occur.
+        eprintln!("accept won {accepted}, deadline won {expired}");
+        assert_eq!(accepted + expired, 200);
+    }
+
     #[tokio::test]
-    async fn every_read_takes_its_own_connection() {
-        // Nothing listens on port 1. A pool that cannot give a connection
-        // is "not friends" for the friendship read and GetByID's own error
-        // for a user read, which InitiateCall cleans up after and logs.
+    async fn a_read_without_a_pool_connection_fails_as_gos_does() {
+        // What this covers: the error each of Db's reads gives when the
+        // pool cannot hand out a connection. Nothing listens on port 1: the
+        // friendship read is "not friends" and a user read is GetByID's own
+        // error, which InitiateCall cleans up after and logs. It does not
+        // count acquires: that Db takes one connection per read is in its
+        // code (Db::friends and Db::user each pass the pool), not proved
+        // here.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(2))
             .connect_lazy("postgres://u:p@127.0.0.1:1/none")
