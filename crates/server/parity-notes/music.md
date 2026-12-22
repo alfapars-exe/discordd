@@ -36,7 +36,7 @@ The parts behind them:
   - the transition retry backoff, Stop and StopAll at shutdown (paused queues are kept);
   - reconnect after a disconnect, publisher ownership and the per-request cleanup of a bot that an attempt created.
 
-## The media connection (w13: webrtc-rs base, publisher not built yet)
+## The media connection (w13: webrtc-rs base, publishing not built yet)
 
 `MusicMedia` / `MediaRoom` (`music/mod.rs`) are implemented by `music/media.rs` (the connect), `music/pipeline.rs` (yt-dlp | ffmpeg for one track) and `music/lk/` (the pure-Rust LiveKit client of plan-v2: signalling, E2EE, the Ogg pump). The wave-7 publisher on the LiveKit Rust SDK and libwebrtc (`livekit_media.rs`, `signal.rs`, commit 83104715) is gone, and with it the `livekit`, `livekit-net`, `livekit-protocol` and `prost` crates, `.cargo/config.toml` (`crt-static`), `LICENSE-MUSIC-AUDIO`, `libwebrtc.sha256`, `tools/fetch-libwebrtc.mjs`, the CI steps that fetched libwebrtc and the `LK_CUSTOM_WEBRTC` guard of `contract/with-rust-server.mjs`. `Cargo.lock` is phase A's (309 packages); phase2-contracts added none. `cargo tree -i` finds no `aws-lc-sys`, `openssl-sys`, `webrtc-sys` or `livekit`.
 
@@ -62,6 +62,59 @@ Unit tests: `a_join_that_never_returns_ends_with_the_context` (a MusicMedia whos
 **`tools/music-audio`** (the listener and the stand-in yt-dlp and ffmpeg of the audio scripts) is unchanged: it still links libwebrtc through the LiveKit Rust SDK, needs `LK_CUSTOM_WEBRTC`, and is test-only. It is never part of the server build or of the shipped binary.
 
 **Binary size**: 51,464,704 bytes with libwebrtc (83104715), 24,672,256 bytes now; see "Binary size" below.
+
+## The join (w13 step 7: lk/pc.rs, lk/xr.rs, lk/engine.rs)
+
+Built and compared with Go, called by nothing yet (step 8 calls it). SDK paths are server-sdk-go v2.19.0; pion is webrtc v4.2.26, ice v4.4.8, dtls v3.1.15, interceptor v0.1.51.
+
+| Piece | Go |
+| --- | --- |
+| Connection manager: states, attempts, regions, back-off | manager.go:101-572 |
+| Join: 10 s connect timeout, region attempts, validate's text, wait for the primary connection | engine.go:207-345, services/music_bot_pipeline.go:78 |
+| OnJoinResponse; the two connections; offer / answer / trickle handling | engine.go:1466-1585, 424-562 |
+| First publisher offer 20 ms after the join response (fast_publish); `hasPublish` is set when an offer goes out, not when a track is published | engine.go:510-519 |
+| PCTransport: debounce, deferred offers, ICE restart, queued candidates | transport.go:147-503 |
+| RTT from XR, the receiver-reference answers | rttfromxr.go |
+| Codec preferences of the audio track | localparticipant.go:100-126 |
+| Leave, Disconnect, Close | engine.go:355-389, 1626-1648, room.go:522-532 |
+
+There is **no ping timer**: the SDK sends no ping and reads neither the ping interval nor the timeout. There is **no ICE-TCP**: pion's default network types are UDP4 and UDP6 (webrtc networktype.go:12-19) and it dials a passive TCP candidate only when a TCP type is set (ice agent.go:1314-1322). No bot trickles a TCP candidate, on either side.
+
+Settings that differ from webrtc-rs' defaults on purpose: SRTP profiles AEAD_AES_128_GCM then AES128_CM_SHA1_80 with the server's preference; pion's own codec table (webrtc-rs' video payload types are others); DTLS flights repeat without a limit; every candidate line carries the bundle section's mid and ends with `ufrag <u> generation <n>` (webrtc peerconnection.go:1212-1215, ice agent.go:1468-1484).
+
+**Dialing.** Go turns SYN retries off for loopback destinations on Windows (net/fd_windows.go:131-165); a refused port then fails at once, where a plain connect takes about 2 s. gohttp and lk/ws.rs do the same. Of several addresses the first one's error is reported (net/dial.go dialSerial, dialParallel); gohttp used to report the last.
+
+**Leave.** LiveKit answers our Leave with its own. Go has no wait for it, but its connections take 2.5-4 ms to close before the socket does, the answer comes in about 2 ms, and the room then reports OnDisconnected ("bot disconnected"). Our connections close faster, so the engine keeps the socket for the answer, 20 ms at most.
+
+### Checks
+
+Unit tests on vectors from the SDK itself (`tools/lk-engine-vectors.go`, `tests/lk_engine_go_vectors.txt`): 280 connection-manager lines (U9), 12 XR lines (U10), the offer rules (U11), three SDPs, the ClientHello gaps.
+
+Live, on livekit-server v1.9.12 and v1.13.11, `examples/lk-join.rs` (feature `dev-examples`, never shipped) against `tools/lk-join-ref.go`; the results are the same on both versions:
+
+- Join returns once the subscriber is connected and before the publisher is, in both.
+- First offer, answer and audio offer: codecs, their order, feedback, extmap ids and mids are equal. What differs is listed below.
+- LiveKit's own record of the join (client info: sdk, version, protocol, os; options; grants) and ListParticipants, alone (27 fields) and with the track (57 fields): equal but for ids and times. The same signal requests in the same numbers; the same candidates.
+- SRTP_AEAD_AES_128_GCM selected on both connections, from the DTLS handshake on the wire and from get_stats.
+- RTCP on the wire: SR and RR 1 s apart, XR both ways 1 s apart, each with Go's sizes and counts.
+- ClientHellos nobody answers: 100, 200, 400 ... 12800 ms apart in Go, within 14 ms of that in Rust (in-process, through a relay that drops DTLS).
+- Failed joins, texts equal: refused port, `localhost`, reset, bad URL, no host, 500 / 404 / 503 with validate's answer, a server silent before the 101 (13.0 s in both), silent during validate (3.0 s), wrong secret, unknown key and garbage token (401). A server silent after the 101 leaves both waiting. A refused port takes 6-8 ms in Go and 7-27 ms in Rust.
+
+Not run: a TURN or TURN/TLS relay (the settings are built, no relay was at hand), several LiveKit regions, Linux.
+
+### Differences for plan section 20
+
+- `a=max-message-size` is 262144, pion's 1073741823. webrtc-rs has no setting. The bot sends nothing on the data channels.
+- `a=msid-semantic:WMS *` is missing while no track is there, and `a=cryptex` is missing from audio offers.
+- The order of `a=extmap` and `a=msid` lines. pion's extmap order is a Go map's and changes from run to run.
+- The session version in `o=` is random; pion's is the Unix time.
+- The SR, RR and XR timers start with the first packet; pion's start with the connection. The interval is the same, the phase is not: up to one report fewer in ten seconds.
+- No RTT input for the NACK generator, and no RTT interceptor (webrtc-rs has neither). The bot's subscriber side only.
+- The 20 ms wait for the Leave answer: over a link slower than about 4 ms Go closes first and does not log "bot disconnected"; Rust does up to 20 ms.
+
+### Left for later steps
+
+Publishing (step 8) and recovery (plan 8.6-8.8). Until recovery is built, a lost connection ends the way Go's ends when it gives up: OnDisconnected(SIGNAL_CLOSE), then Close.
 
 ## Binary size
 
