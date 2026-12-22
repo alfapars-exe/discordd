@@ -7,12 +7,18 @@
 //! - `SignalResponse` decoding with `proto.Unmarshal`'s rules where the
 //!   engine can see them: unknown fields and fields of the wrong wire type
 //!   are skipped, a singular message seen twice is merged, the last oneof
-//!   member wins, and a malformed message or a string that is not UTF-8 is
-//!   an error;
+//!   member wins (every member of the oneof is known, with its wire type:
+//!   a member of another wire type is an unknown field), and a malformed
+//!   message or a string that is not UTF-8 is an error. The wire rules are
+//!   protowire's: field numbers 1 to 2^29-1, a varint's 10th byte 0 or 1,
+//!   groups consumed to their matching end (a lone end group, wire types 6
+//!   and 7 and a mismatched end are errors);
 //! - the TrackInfo echoed in `SyncState` re-encoded as Go re-marshals a
 //!   parsed message: known fields in number order, unknown ones after them;
 //! - the trickle `candidateInit` JSON of pion's `ICECandidateInit` (§6.2);
-//! - the protojson text frame subset (§6.3).
+//! - protojson text frames (§6.3) over the whole SignalResponse schema,
+//!   with protojson's errors for unknown names, duplicate fields and a
+//!   second oneof member, positions included.
 //!
 //! Vectors from Go: tests/lk_signal_go_vectors.txt, made by
 //! tools/lk-signal-vectors.go.
@@ -31,17 +37,129 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
+/// protowire.ConsumeVarint: at most 10 bytes, and the 10th must be 0 or 1.
 fn get_varint(b: &[u8], i: &mut usize) -> Option<u64> {
     let mut v = 0u64;
-    for shift in (0..64).step_by(7) {
+    for k in 0..10 {
         let byte = *b.get(*i)?;
         *i += 1;
-        v |= u64::from(byte & 0x7f) << shift;
+        if k == 9 && byte > 1 {
+            return None;
+        }
+        v |= u64::from(byte & 0x7f) << (7 * k);
         if byte < 0x80 {
             return Some(v);
         }
     }
     None
+}
+
+/// protowire.MaxValidNumber.
+const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
+/// The wire type of a group's start and end.
+const START_GROUP: u8 = 3;
+const END_GROUP: u8 = 4;
+
+/// One field off the wire as proto.Unmarshal reads it: the tag (number 1 to
+/// 2^29-1; an end group or wire type 6 or 7 is an error), then the value.
+/// A group (only ever an unknown field: proto3 has none) is consumed up to
+/// its matching end and kept whole, end tag included, as wire type 3.
+fn next_field(b: &[u8], i: &mut usize) -> Result<Field, String> {
+    let bad = || ERR_WIRE.to_string();
+    let key = get_varint(b, i).ok_or_else(bad)?;
+    let (number, wire) = (key >> 3, (key & 7) as u8);
+    if number == 0 || number > MAX_FIELD_NUMBER || wire == END_GROUP {
+        return Err(bad());
+    }
+    let mut f = Field {
+        number,
+        wire,
+        varint: 0,
+        bytes: Vec::new(),
+    };
+    let start = *i;
+    match wire {
+        0 => f.varint = get_varint(b, i).ok_or_else(bad)?,
+        1 | 5 => {
+            let n = if wire == 1 { 8 } else { 4 };
+            f.bytes = b.get(*i..*i + n).ok_or_else(bad)?.to_vec();
+            *i += n;
+        }
+        2 => {
+            let n = usize::try_from(get_varint(b, i).ok_or_else(bad)?).map_err(|_| bad())?;
+            let end = i.checked_add(n).ok_or_else(bad)?;
+            f.bytes = b.get(*i..end).ok_or_else(bad)?.to_vec();
+            *i = end;
+        }
+        START_GROUP => {
+            skip_group(b, i, number)?;
+            f.bytes = b[start..*i].to_vec();
+        }
+        _ => return Err(bad()),
+    }
+    Ok(f)
+}
+
+/// protowire's consumeFieldValueD for a group: fields up to the end tag of
+/// the same number (ConsumeTag: number 0 refused; numbers up to 2^31-1
+/// accepted inside a group), nested groups included, without recursion.
+fn skip_group(b: &[u8], i: &mut usize, number: u64) -> Result<(), String> {
+    let bad = || ERR_WIRE.to_string();
+    let mut open = vec![number];
+    while let Some(&top) = open.last() {
+        let key = get_varint(b, i).ok_or_else(bad)?;
+        let (n, wire) = (key >> 3, (key & 7) as u8);
+        if n == 0 || n > i32::MAX as u64 {
+            return Err(bad());
+        }
+        match wire {
+            0 => {
+                get_varint(b, i).ok_or_else(bad)?;
+            }
+            1 | 5 => {
+                let len = if wire == 1 { 8 } else { 4 };
+                b.get(*i..*i + len).ok_or_else(bad)?;
+                *i += len;
+            }
+            2 => {
+                let len = usize::try_from(get_varint(b, i).ok_or_else(bad)?).map_err(|_| bad())?;
+                let end = i.checked_add(len).ok_or_else(bad)?;
+                b.get(*i..end).ok_or_else(bad)?;
+                *i = end;
+            }
+            START_GROUP => {
+                // DefaultRecursionLimit.
+                if open.len() > 10_000 {
+                    return Err(bad());
+                }
+                open.push(n);
+            }
+            END_GROUP => {
+                if n != top {
+                    return Err(bad());
+                }
+                open.pop();
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(())
+}
+
+/// Every field of one message, in wire order, with proto.Unmarshal's wire
+/// rules (see `next_field`).
+fn parse_wire(b: &[u8]) -> Result<Fields, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        out.push(next_field(b, &mut i)?);
+    }
+    Ok(Fields(out))
+}
+
+/// `parse_wire` for bytes already validated: their fields, or none.
+fn fields_of(b: &[u8]) -> Fields {
+    parse_wire(b).unwrap_or_default()
 }
 
 /// Functions added to the server's protobuf helper for the signal messages.
@@ -98,7 +216,14 @@ impl Fields {
         if parts.is_empty() {
             return None;
         }
-        Fields::decode(&parts.concat())
+        parse_wire(&parts.concat()).ok()
+    }
+
+    /// Every element of a repeated message field, decoded with
+    /// proto.Unmarshal's wire rules (a group in an unknown field is
+    /// skipped, not a failure as in `messages`).
+    pub fn messages_go(&self, number: u64) -> Vec<Fields> {
+        self.all_bytes(number).into_iter().map(fields_of).collect()
     }
 
     /// The bytes of a length-delimited field, last occurrence.
@@ -154,6 +279,9 @@ pub struct FieldDesc {
     /// A member of a oneof (proto3 optional included): its zero value is
     /// still written.
     pub oneof: bool,
+    /// The oneof's full name ("" for none), for protojson's "oneof ... is
+    /// already set".
+    pub oneof_name: &'static str,
 }
 
 pub struct MsgDesc {
@@ -198,30 +326,44 @@ pub fn enum_name(enum_name: &str, v: i32) -> String {
 pub const ERR_WIRE: &str = "proto: cannot parse invalid wire-format data";
 pub const ERR_UTF8: &str = "string field contains invalid UTF-8";
 
-/// The fields of one message on the wire: (number, wire, value bytes or
-/// varint). Groups (wire types 3 and 4) are refused, as Fields does.
-fn wire_fields(b: &[u8]) -> Result<Fields, String> {
-    Fields::decode(b).ok_or_else(|| ERR_WIRE.to_string())
-}
-
-/// What proto.Unmarshal checks of message `msg`'s known fields, at every
-/// depth: their wire format and that strings are UTF-8.
+/// What proto.Unmarshal checks of message `msg`, in one pass in wire
+/// order so that the first fault is the one Go reports: the wire format of
+/// every field, and of known fields at every depth their values (a known
+/// message is checked where it stands, strings must be UTF-8, packed
+/// scalars must parse). A known field of another wire type is unknown.
 fn validate(b: &[u8], msg: usize) -> Result<(), String> {
-    let fields = wire_fields(b)?;
     let desc = &MESSAGES[msg];
-    for f in &fields.0 {
+    let mut i = 0;
+    while i < b.len() {
+        let f = next_field(b, &mut i)?;
         let Some(fd) = desc.fields.iter().find(|d| d.number == f.number) else {
             continue;
         };
-        if f.wire != 2 {
-            continue;
-        }
-        match fd.kind {
-            Kind::String if std::str::from_utf8(&f.bytes).is_err() => {
-                return Err(ERR_UTF8.to_string());
+        let want = wire_of(fd.kind);
+        if f.wire == want {
+            match fd.kind {
+                Kind::String if std::str::from_utf8(&f.bytes).is_err() => {
+                    return Err(ERR_UTF8.to_string());
+                }
+                Kind::Message(m) => validate(&f.bytes, m)?,
+                _ => {}
             }
-            Kind::Message(m) => validate(&f.bytes, m)?,
-            _ => {}
+        } else if fd.repeated && want != 2 && f.wire == 2 {
+            // Packed: varints that parse, or whole fixed-size values.
+            let mut j = 0;
+            while j < f.bytes.len() {
+                match want {
+                    0 => {
+                        get_varint(&f.bytes, &mut j).ok_or_else(|| ERR_WIRE.to_string())?;
+                    }
+                    w => {
+                        j += if w == 5 { 4 } else { 8 };
+                        if j > f.bytes.len() {
+                            return Err(ERR_WIRE.to_string());
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -249,7 +391,7 @@ type Known<'a> = (&'a FieldDesc, Vec<Scalar>, Vec<Vec<u8>>);
 /// fields in the order they came. Map entries go out sorted by key, as
 /// Deterministic marshalling has them.
 pub fn canonical(b: &[u8], msg: usize) -> Result<Vec<u8>, String> {
-    let fields = wire_fields(b)?;
+    let fields = parse_wire(b)?;
     let desc = &MESSAGES[msg];
     let mut known: Vec<Known> = Vec::new();
     let mut unknown: Vec<&Field> = Vec::new();
@@ -313,7 +455,7 @@ pub fn canonical(b: &[u8], msg: usize) -> Result<Vec<u8>, String> {
                 let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
                 for e in &blobs {
                     let enc = canonical(e, m)?;
-                    let ef = wire_fields(&enc)?;
+                    let ef = parse_wire(&enc)?;
                     let k =
                         ef.0.iter()
                             .find(|x| x.number == 1)
@@ -695,7 +837,7 @@ pub struct TrackInfo {
 
 impl TrackInfo {
     fn parse(raw: Vec<u8>) -> TrackInfo {
-        let f = Fields::decode(&raw).unwrap_or_default();
+        let f = fields_of(&raw);
         TrackInfo {
             sid: f.string(1),
             kind: f.varint(2) as i32,
@@ -731,7 +873,7 @@ pub struct ParticipantInfo {
 impl ParticipantInfo {
     fn parse(f: &Fields) -> ParticipantInfo {
         let mut attributes: Vec<(String, String)> = Vec::new();
-        for e in f.messages(15) {
+        for e in f.messages_go(15) {
             let (k, v) = (e.string(1), e.string(2));
             attributes.retain(|(kk, _)| *kk != k);
             attributes.push((k, v));
@@ -767,7 +909,7 @@ fn ice_servers(f: &Fields, number: u64) -> Vec<IceServer> {
     f.all_bytes(number)
         .into_iter()
         .map(|b| {
-            let s = Fields::decode(b).unwrap_or_default();
+            let s = fields_of(b);
             IceServer {
                 urls: s
                     .all_bytes(1)
@@ -841,7 +983,7 @@ pub struct JoinResponse {
 fn participants(f: &Fields, number: u64) -> Vec<ParticipantInfo> {
     f.all_bytes(number)
         .into_iter()
-        .map(|b| ParticipantInfo::parse(&Fields::decode(b).unwrap_or_default()))
+        .map(|b| ParticipantInfo::parse(&fields_of(b)))
         .collect()
 }
 
@@ -889,7 +1031,7 @@ impl LeaveRequest {
             reason: f.varint(2) as i32,
             action: f.varint(3) as i32,
             regions: f.merged(4).map(|r| {
-                r.messages(1)
+                r.messages_go(1)
                     .iter()
                     .map(|g| RegionInfo {
                         region: g.string(1),
@@ -962,29 +1104,31 @@ pub enum Response {
 /// proto.Unmarshal into a SignalResponse.
 pub fn decode_response(b: &[u8]) -> Result<Response, String> {
     validate(b, 0)?;
-    let fields = wire_fields(b)?;
-    // The oneof: every field 1..=31 is a member. A member seen again is
-    // merged into the one held; a different member replaces it.
-    let mut member: Option<(u64, u8, Vec<u8>, u64)> = None;
+    let fields = parse_wire(b)?;
+    // The oneof: every field of SignalResponse is a member (the schema has
+    // them all; 7 is not one). A member with another wire type is an
+    // unknown field. A message member seen again is merged into the one
+    // held; a scalar or string member replaces it, and so does a different
+    // member.
+    let mut member: Option<(u64, Vec<u8>)> = None;
     for f in &fields.0 {
-        if !(1..=31).contains(&f.number) {
+        let Some(fd) = MESSAGES[0].fields.iter().find(|d| d.number == f.number) else {
             continue;
-        }
-        let wire = if matches!(f.number, 14 | 18) { 0 } else { 2 };
-        if f.wire != wire {
+        };
+        if f.wire != wire_of(fd.kind) {
             continue;
         }
         match &mut member {
-            Some((n, _, bytes, _)) if *n == f.number && wire == 2 && f.number != 16 => {
+            Some((n, bytes)) if *n == f.number && matches!(fd.kind, Kind::Message(_)) => {
                 bytes.extend(&f.bytes)
             }
-            _ => member = Some((f.number, f.wire, f.bytes.clone(), f.varint)),
+            _ => member = Some((f.number, f.bytes.clone())),
         }
     }
-    let Some((number, _, bytes, _)) = member else {
+    let Some((number, bytes)) = member else {
         return Ok(Response::None);
     };
-    let m = || Fields::decode(&bytes).unwrap_or_default();
+    let m = || fields_of(&bytes);
     Ok(match number {
         1 => Response::Join(JoinResponse::parse(&m())),
         2 => Response::Answer(SessionDescription::parse(&m())),
@@ -1011,9 +1155,9 @@ pub fn decode_response(b: &[u8]) -> Result<Response, String> {
             let t = m();
             Response::Mute(t.string(1), t.flag(2))
         }
-        10 => Response::SpeakersChanged(m().messages(1)),
+        10 => Response::SpeakersChanged(m().messages_go(1)),
         11 => Response::RoomUpdate(m().merged(1).map(|r| Room::parse(&r))),
-        12 => Response::ConnectionQuality(m().messages(1)),
+        12 => Response::ConnectionQuality(m().messages_go(1)),
         16 => Response::RefreshToken(String::from_utf8_lossy(&bytes).into_owned()),
         17 => Response::TrackUnpublished(m().string(1)),
         19 => {
@@ -1041,31 +1185,168 @@ pub fn decode_response(b: &[u8]) -> Result<Response, String> {
 
 // ---------------------------------------------------------------- protojson
 
-/// protojson.Unmarshal of a text frame into a SignalResponse, for the
-/// members the engine handles (plan-v2 §6.3): the JSON is turned into the
-/// protobuf bytes Go would marshal, then decoded as a binary frame. Field
-/// names may be the JSON (lowerCamel) or the proto name; enums are names or
-/// numbers; 64-bit integers may be strings; bytes are base64. Unlike
-/// protojson, an unknown field name is skipped, not an error.
+/// protojson.Unmarshal of a text frame into a SignalResponse (plan-v2
+/// §6.3): the JSON is turned into the protobuf bytes Go would marshal,
+/// then decoded as a binary frame. Field names may be the JSON (lowerCamel)
+/// or the proto name; enums are names or numbers; 64-bit integers may be
+/// strings; bytes are base64. As in protojson, a name the schema does not
+/// know is an error, and so is a field given twice or a second member of a
+/// oneof; those errors carry protojson's `(line L:C)` position and the raw
+/// token.
 pub fn from_json(text: &[u8]) -> Result<Response, String> {
     decode_response(&json_to_proto(text)?)
 }
 
-/// The protobuf encoding of a protojson SignalResponse (the subset).
+/// The protobuf encoding of a protojson SignalResponse.
 pub fn json_to_proto(text: &[u8]) -> Result<Vec<u8>, String> {
     if std::str::from_utf8(text).is_err() {
         return Err("proto: syntax error: invalid UTF-8".to_string());
     }
     let v = gojson::parse_document(text).ok_or_else(|| "proto: syntax error".to_string())?;
-    json_message(&v, 0)
+    let mut i = 0;
+    let pos = scan_json(text, &mut i);
+    json_message(&v, &pos, 0).map_err(|e| e.text(text))
 }
 
-fn json_err(fd: &FieldDesc, what: &str) -> String {
-    format!(
-        "proto: invalid value for {} field {}: {what}",
-        kind_name(fd.kind),
-        fd.json
-    )
+/// Where a JSON value stands in the text: its first byte and the end of
+/// its token (for an object or array, of the whole value), with the key
+/// tokens of an object's members and the positions of its member values or
+/// array elements, in document order.
+#[derive(Default)]
+struct JPos {
+    start: usize,
+    end: usize,
+    keys: Vec<(usize, usize)>,
+    items: Vec<JPos>,
+}
+
+fn skip_ws(t: &[u8], i: &mut usize) {
+    while *i < t.len() && matches!(t[*i], b' ' | b'\t' | b'\n' | b'\r') {
+        *i += 1;
+    }
+}
+
+/// The end of the string token that starts at `i`.
+fn scan_string(t: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < t.len() {
+        match t[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    t.len()
+}
+
+/// The positions of the JSON value at `i` (the text already parsed).
+fn scan_json(t: &[u8], i: &mut usize) -> JPos {
+    skip_ws(t, i);
+    let mut p = JPos {
+        start: *i,
+        ..JPos::default()
+    };
+    match t.get(*i) {
+        Some(b'{') | Some(b'[') => {
+            let object = t[*i] == b'{';
+            *i += 1;
+            loop {
+                skip_ws(t, i);
+                if matches!(t.get(*i), Some(b'}') | Some(b']') | None) {
+                    *i += 1;
+                    break;
+                }
+                if object {
+                    let end = scan_string(t, *i);
+                    p.keys.push((*i, end));
+                    *i = end;
+                    skip_ws(t, i);
+                    *i += 1; // ':'
+                }
+                p.items.push(scan_json(t, i));
+                skip_ws(t, i);
+                if t.get(*i) == Some(&b',') {
+                    *i += 1;
+                }
+            }
+        }
+        Some(b'"') => *i = scan_string(t, *i),
+        _ => {
+            while *i < t.len()
+                && !matches!(t[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+            {
+                *i += 1;
+            }
+        }
+    }
+    p.end = *i;
+    p
+}
+
+/// A protojson error: where its token is, and what is wrong.
+struct JErr {
+    start: usize,
+    end: usize,
+    kind: JErrKind,
+}
+
+enum JErrKind {
+    UnexpectedToken,
+    UnknownField,
+    DuplicateField,
+    OneofSet(&'static str),
+    /// (kind, JSON name)
+    InvalidValue(&'static str, &'static str),
+    DuplicateMapKey,
+    InvalidMapKey(&'static str),
+}
+
+impl JErr {
+    fn at_key(keys: &[(usize, usize)], k: usize, kind: JErrKind) -> JErr {
+        let (start, end) = keys.get(k).copied().unwrap_or_default();
+        JErr { start, end, kind }
+    }
+
+    fn at_value(p: &JPos, kind: JErrKind) -> JErr {
+        JErr {
+            start: p.start,
+            end: p.end,
+            kind,
+        }
+    }
+
+    /// decoder.newError / syntaxError: the line and the column (runes,
+    /// from 1) of the token, and its raw text (`{` or `[` for an object or
+    /// array).
+    fn text(&self, t: &[u8]) -> String {
+        let before = &t[..self.start.min(t.len())];
+        let line = before.iter().filter(|b| **b == b'\n').count() + 1;
+        let from = before
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |n| n + 1);
+        let col = String::from_utf8_lossy(&before[from..]).chars().count() + 1;
+        let raw = match t.get(self.start) {
+            Some(b'{') | Some(b'[') => String::from_utf8_lossy(&t[self.start..self.start + 1]),
+            _ => String::from_utf8_lossy(&t[self.start..self.end.min(t.len())]),
+        };
+        let what = match &self.kind {
+            JErrKind::UnexpectedToken => {
+                return format!("proto: syntax error (line {line}:{col}): unexpected token {raw}");
+            }
+            JErrKind::UnknownField => format!("unknown field {raw}"),
+            JErrKind::DuplicateField => format!("duplicate field {raw}"),
+            JErrKind::OneofSet(name) => {
+                format!("error parsing {raw}, oneof {name} is already set")
+            }
+            JErrKind::InvalidValue(kind, json) => {
+                format!("invalid value for {kind} field {json}: {raw}")
+            }
+            JErrKind::DuplicateMapKey => format!("duplicate map key {raw}"),
+            JErrKind::InvalidMapKey(kind) => format!("invalid value for {kind} key: {raw}"),
+        };
+        format!("proto: (line {line}:{col}): {what}")
+    }
 }
 
 fn kind_name(k: Kind) -> &'static str {
@@ -1090,22 +1371,25 @@ fn kind_name(k: Kind) -> &'static str {
     }
 }
 
-fn json_message(v: &Value, msg: usize) -> Result<Vec<u8>, String> {
+/// decoder.unmarshalMessage: members in document order; an unknown name,
+/// a field given twice and a second member of a oneof are errors; null
+/// leaves a field unset.
+fn json_message(v: &Value, p: &JPos, msg: usize) -> Result<Vec<u8>, JErr> {
     let Value::Object(members) = v else {
-        return Err(format!(
-            "proto: syntax error: unexpected token for {}",
-            MESSAGES[msg].name
-        ));
+        return Err(JErr::at_value(p, JErrKind::UnexpectedToken));
     };
     let desc = &MESSAGES[msg];
     let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut seen: Vec<u64> = Vec::new();
-    for (key, val) in members {
+    let mut seen_oneofs: Vec<&str> = Vec::new();
+    let none = JPos::default();
+    for (k, (key, val)) in members.iter().enumerate() {
+        let vp = p.items.get(k).unwrap_or(&none);
         let Some(fd) = desc.fields.iter().find(|f| f.json == key || f.proto == key) else {
-            continue;
+            return Err(JErr::at_key(&p.keys, k, JErrKind::UnknownField));
         };
         if seen.contains(&fd.number) {
-            return Err(format!("proto: duplicate field {key:?}"));
+            return Err(JErr::at_key(&p.keys, k, JErrKind::DuplicateField));
         }
         seen.push(fd.number);
         if matches!(val, Value::Null) {
@@ -1113,35 +1397,43 @@ fn json_message(v: &Value, msg: usize) -> Result<Vec<u8>, String> {
         }
         let mut buf = Vec::new();
         if fd.map {
-            let Value::Object(entries) = val else {
-                return Err(json_err(fd, "not an object"));
-            };
-            let Kind::Message(entry) = fd.kind else {
-                return Err(json_err(fd, "map"));
+            let (Value::Object(entries), Kind::Message(entry)) = (val, fd.kind) else {
+                return Err(JErr::at_value(vp, JErrKind::UnexpectedToken));
             };
             let edesc = &MESSAGES[entry];
             let (kd, vd) = (&edesc.fields[0], &edesc.fields[1]);
-            for (k, ev) in entries {
-                let mut e = Vec::new();
+            let mut keys_seen: Vec<&str> = Vec::new();
+            for (j, (mk, ev)) in entries.iter().enumerate() {
+                let key_err =
+                    || JErr::at_key(&vp.keys, j, JErrKind::InvalidMapKey(kind_name(kd.kind)));
                 let key_value = match kd.kind {
-                    Kind::String => Value::Str(k.clone()),
-                    Kind::Bool => Value::Bool(k == "true"),
-                    _ => Value::Str(k.clone()),
+                    Kind::String => Value::Str(mk.clone()),
+                    Kind::Bool => match mk.as_str() {
+                        "true" => Value::Bool(true),
+                        "false" => Value::Bool(false),
+                        _ => return Err(key_err()),
+                    },
+                    _ => Value::Num(mk.clone()),
                 };
-                json_field(&mut e, kd, &key_value, true)?;
-                json_field(&mut e, vd, ev, true)?;
+                let mut e = Vec::new();
+                json_field(&mut e, kd, &key_value, &none, true).map_err(|_| key_err())?;
+                if keys_seen.contains(&mk.as_str()) {
+                    return Err(JErr::at_key(&vp.keys, j, JErrKind::DuplicateMapKey));
+                }
+                keys_seen.push(mk);
+                json_field(&mut e, vd, ev, vp.items.get(j).unwrap_or(&none), true)?;
                 put_varint(&mut buf, (fd.number << 3) | 2);
                 put_varint(&mut buf, e.len() as u64);
                 buf.extend(e);
             }
         } else if fd.repeated {
             let Value::Array(items) = val else {
-                return Err(json_err(fd, "not an array"));
+                return Err(JErr::at_value(vp, JErrKind::UnexpectedToken));
             };
             if fd.packed {
                 let mut body = Vec::new();
-                for it in items {
-                    json_scalar(&mut body, fd, it)?;
+                for (j, it) in items.iter().enumerate() {
+                    json_scalar(&mut body, fd, it, vp.items.get(j).unwrap_or(&none))?;
                 }
                 if !items.is_empty() {
                     put_varint(&mut buf, (fd.number << 3) | 2);
@@ -1149,12 +1441,18 @@ fn json_message(v: &Value, msg: usize) -> Result<Vec<u8>, String> {
                     buf.extend(body);
                 }
             } else {
-                for it in items {
-                    json_field(&mut buf, fd, it, true)?;
+                for (j, it) in items.iter().enumerate() {
+                    json_field(&mut buf, fd, it, vp.items.get(j).unwrap_or(&none), true)?;
                 }
             }
         } else {
-            json_field(&mut buf, fd, val, fd.oneof)?;
+            if !fd.oneof_name.is_empty() {
+                if seen_oneofs.contains(&fd.oneof_name) {
+                    return Err(JErr::at_key(&p.keys, k, JErrKind::OneofSet(fd.oneof_name)));
+                }
+                seen_oneofs.push(fd.oneof_name);
+            }
+            json_field(&mut buf, fd, val, vp, fd.oneof)?;
         }
         out.push((fd.number, buf));
     }
@@ -1163,16 +1461,22 @@ fn json_message(v: &Value, msg: usize) -> Result<Vec<u8>, String> {
 }
 
 /// One field with its key; a zero scalar is left out unless `keep_zero`.
-fn json_field(out: &mut Vec<u8>, fd: &FieldDesc, v: &Value, keep_zero: bool) -> Result<(), String> {
+fn json_field(
+    out: &mut Vec<u8>,
+    fd: &FieldDesc,
+    v: &Value,
+    p: &JPos,
+    keep_zero: bool,
+) -> Result<(), JErr> {
     if let Kind::Message(m) = fd.kind {
-        let body = json_message(v, m)?;
+        let body = json_message(v, p, m)?;
         put_varint(out, (fd.number << 3) | 2);
         put_varint(out, body.len() as u64);
         out.extend(body);
         return Ok(());
     }
     let mut body = Vec::new();
-    json_scalar(&mut body, fd, v)?;
+    json_scalar(&mut body, fd, v, p)?;
     let zero = match fd.kind {
         Kind::String | Kind::Bytes => body.len() == 1 && body[0] == 0,
         Kind::Float
@@ -1234,8 +1538,8 @@ fn base64_any(s: &str) -> Option<Vec<u8>> {
 }
 
 /// A scalar's wire value, without its key.
-fn json_scalar(out: &mut Vec<u8>, fd: &FieldDesc, v: &Value) -> Result<(), String> {
-    let bad = || json_err(fd, &format!("{v:?}"));
+fn json_scalar(out: &mut Vec<u8>, fd: &FieldDesc, v: &Value, p: &JPos) -> Result<(), JErr> {
+    let bad = || JErr::at_value(p, JErrKind::InvalidValue(kind_name(fd.kind), fd.json));
     match fd.kind {
         Kind::Bool => match v {
             Value::Bool(b) => put_varint(out, u64::from(*b)),
@@ -1783,11 +2087,6 @@ pub(crate) mod tests {
                 let got = json_to_proto(&json).unwrap_or_else(|e| {
                     panic!("{}: {e}: {}", f[1], String::from_utf8_lossy(&json))
                 });
-                if ["pong", "pong-resp"].contains(&f[1]) {
-                    // Not handled: the subset leaves them out.
-                    assert!(got.is_empty(), "{}", f[1]);
-                    continue;
-                }
                 assert_eq!(
                     hexs(&got),
                     hexs(&want),
@@ -1799,6 +2098,47 @@ pub(crate) mod tests {
                 assert_eq!(summary(&r), sum_of(f[1]), "{}", f[1]);
             }
         }
+    }
+
+    /// protojson.Unmarshal of texts Go refuses or reads (tools/
+    /// lk-signal-vectors.go jsonOut): unknown names at any depth, a second
+    /// oneof member, positions on later lines, and members the bot does
+    /// not use (pong, pongResp, subscribedQualityUpdate, a uint32-keyed
+    /// map).
+    #[test]
+    fn protojson_errors_like_go() {
+        let all = lines("json");
+        assert_eq!(all.len(), 10);
+        for f in all {
+            let (json, err, sum) = (unhex(f[2]), text(f[3]), text(f[4]));
+            match from_json(&json) {
+                Ok(r) => {
+                    assert!(err.is_empty(), "{}: Go says {err}", f[1]);
+                    assert_eq!(summary(&r), sum, "{}", f[1]);
+                }
+                Err(e) => assert_eq!(e, err.replace('\u{a0}', " "), "{}", f[1]),
+            }
+        }
+    }
+
+    /// The wire scanner follows protowire: the 10th byte of a varint is 0
+    /// or 1, field number 0 and an end group alone are errors, groups nest
+    /// and must close with their own number.
+    #[test]
+    fn wire_rules_like_protowire() {
+        let mut i = 0;
+        let ten = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert_eq!(get_varint(&ten, &mut i), Some(u64::MAX));
+        let mut i = 0;
+        let bad = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02];
+        assert_eq!(get_varint(&bad, &mut i), None);
+        assert!(parse_wire(&[0x00, 0x00]).is_err());
+        assert!(parse_wire(&[0x0c]).is_err());
+        // group 9 { group 10 { } } then field 1
+        let f = parse_wire(&[0x4b, 0x53, 0x54, 0x4c, 0x08, 0x01]).unwrap();
+        assert_eq!(f.0.len(), 2);
+        assert_eq!(f.0[0].bytes, [0x53, 0x54, 0x4c]);
+        assert!(parse_wire(&[0x4b, 0x54]).is_err());
     }
 
     /// The schema generated from Go's descriptors matches the field numbers

@@ -12,8 +12,16 @@
 //!   most 4096 bytes (gorilla's write buffer); a ping is answered with a
 //!   pong carrying its payload; a close with the code alone (nothing for a
 //!   close without a status); protocol errors are answered with a 1002
-//!   close carrying gorilla's text; no read limit; text frames are not
-//!   checked for UTF-8.
+//!   close carrying gorilla's text; no read limit, but a frame length past
+//!   2^63-1 and a message length that overflows int64 are "websocket: read
+//!   limit exceeded"; a data payload is read as it arrives, never allocated
+//!   from the length the frame claims; text frames are not checked for
+//!   UTF-8; the end of the connection, TLS without close_notify included,
+//!   is a 1006 "unexpected EOF".
+//! - writes: a message's frames go out together (the SDK's SendMessage
+//!   lock, signaltransport_websocket.go:164-166), control frames between
+//!   them as gorilla's WriteControl may; the first write error is sticky
+//!   (gorilla's writeErr), a sent close makes it "websocket: close sent".
 //! - close: like `Conn.Close` it sends no close frame; over TLS a
 //!   close_notify goes out first.
 //!
@@ -22,7 +30,7 @@
 //! gorilla does neither.
 
 use crate::gohttp::proxy;
-use crate::msgextras::gourl::{self, Url};
+use crate::msgextras::gourl::Url;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use std::net::SocketAddr;
@@ -62,6 +70,8 @@ pub enum Proxies {
     Environment,
     /// A fixed configuration (tests).
     Fixed(Arc<proxy::Config>),
+    /// http.ProxyURL: this proxy for every request (tests).
+    Url(Arc<Url>),
     /// No proxy.
     None,
 }
@@ -112,7 +122,7 @@ impl From<String> for DialError {
 /// gorilla's checks of the URL it is given: parsed, ws or wss, no user
 /// info.
 pub fn check_url(raw: &str) -> Result<Url, String> {
-    let u = gourl::parse(raw.as_bytes()).ok_or_else(|| format!("parse {raw:?}: invalid URL"))?;
+    let u = super::url::parse_url(raw)?;
     if !matches!(u.scheme.as_slice(), b"ws" | b"wss") || u.user.is_some() {
         return Err(ERR_MALFORMED_URL.into());
     }
@@ -150,6 +160,46 @@ fn host_port(u: &Url) -> (String, String) {
         };
         (format!("{host}{port}"), host)
     }
+}
+
+/// The address the proxy is dialed at. gorilla's proxyFromURL: an http
+/// or https proxy through httpProxyDialer at hostPortNoPort (80 or 443 by
+/// scheme); anything else through x/net proxy.FromURL, where socks5 and
+/// socks5h are `net.JoinHostPort(u.Hostname(), port)` with port 1080 when
+/// the URL has none (x/net proxy/proxy.go:93-98).
+pub fn proxy_addr(p: &Url) -> Result<String, String> {
+    match p.scheme.as_slice() {
+        b"http" | b"https" => Ok(host_port(p).0),
+        b"socks5" | b"socks5h" => {
+            let host = String::from_utf8_lossy(&p.hostname()).into_owned();
+            let mut port = String::from_utf8_lossy(&p.port()).into_owned();
+            if port.is_empty() {
+                port = "1080".into();
+            }
+            Ok(join_host_port(&host, &port))
+        }
+        s => Err(format!(
+            "proxy: unknown scheme: {}",
+            String::from_utf8_lossy(s)
+        )),
+    }
+}
+
+/// net.JoinHostPort.
+fn join_host_port(host: &str, port: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Request.Write's header values: CR and LF become spaces
+/// (headerNewlineToSpace), then textproto.TrimString.
+fn wire_header_value(v: &str) -> String {
+    v.replace(['\r', '\n'], " ")
+        .trim_matches([' ', '\t', '\r', '\n'])
+        .to_string()
 }
 
 fn io_text(e: &std::io::Error) -> String {
@@ -414,7 +464,9 @@ async fn connect_proxy(
     let (head, _dropped) = read_head(io, addrs, deadline).await?;
     let head = parse_head(&head)?;
     if head.status != 200 {
-        // strings.SplitN(resp.Status, " ", 2)[1]
+        // strings.SplitN(resp.Status, " ", 2)[1]. A status line with no
+        // reason phrase makes gorilla panic (index out of range); here it
+        // is an empty error text instead.
         return Err(head
             .status_text
             .split_once(' ')
@@ -424,105 +476,184 @@ async fn connect_proxy(
     Ok(())
 }
 
-/// golang.org/x/net/proxy's SOCKS5 CONNECT (no auth, or user/password when
-/// the proxy URL has user info). The host is sent as a name unless it is
-/// an IP.
-async fn connect_socks5(
+/// x/net internal/socks Addr.String of a "host:port": the IP in Go's form
+/// (an IPv4-mapped address as IPv4) or the name. None when splitHostPort
+/// fails (pathAddrs then leaves both addresses out of the error).
+fn socks_addr(hostport: &str) -> Option<String> {
+    let (host, port) = socks_split(hostport).ok()?;
+    let host = match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        },
+        Ok(ip) => ip.to_string(),
+        Err(_) => host,
+    };
+    Some(join_host_port(&host, &port.to_string()))
+}
+
+/// internal/socks splitHostPort: net.SplitHostPort, then strconv.Atoi and
+/// the 1..=65535 check.
+fn socks_split(hostport: &str) -> Result<(String, u16), String> {
+    let (host, port) = crate::gohttp::idna::split_host_port(hostport.as_bytes())
+        .ok_or_else(|| format!("address {hostport}: missing port in address"))?;
+    let port = String::from_utf8_lossy(&port).into_owned();
+    let n: i64 = port
+        .parse()
+        .map_err(|_| format!("strconv.Atoi: parsing {port:?}: invalid syntax"))?;
+    if !(1..=0xffff).contains(&n) {
+        return Err(format!("port number out of range {port}"));
+    }
+    Ok((String::from_utf8_lossy(&host).into_owned(), n as u16))
+}
+
+/// The net.OpError internal/socks wraps every failure in: `socks connect
+/// tcp <proxy>-><target>: <err>`, or `socks connect tcp: <err>` when an
+/// address does not split.
+fn socks_error(proxy: &str, target: &str, err: &str) -> String {
+    match (socks_addr(proxy), socks_addr(target)) {
+        (Some(p), Some(t)) => format!("socks connect tcp {p}->{t}: {err}"),
+        _ => format!("socks connect tcp: {err}"),
+    }
+}
+
+/// io.ReadFull: "EOF" when nothing came, "unexpected EOF" when part did.
+async fn read_full(io: &mut BoxIo, addrs: Addrs, buf: &mut [u8]) -> Result<(), String> {
+    let mut n = 0;
+    while n < buf.len() {
+        match io.read(&mut buf[n..]).await {
+            Ok(0) => return Err(if n == 0 { "EOF" } else { "unexpected EOF" }.into()),
+            Ok(k) => n += k,
+            Err(e) => return Err(addrs.op("read", &io_text(&e))),
+        }
+    }
+    Ok(())
+}
+
+/// golang.org/x/net v0.64.0 internal/socks Dialer.connect with the
+/// UsernamePassword authenticator of proxy.SOCKS5: methods [0] without
+/// user info in the URL, [0, 2] with it (even an empty user name); the
+/// method the server picks is then authenticated only when there is user
+/// info (0: nothing; 2: user/password; anything else is refused). The
+/// target goes as an IPv4 (IPv4-mapped included), IPv6 or name; the reply
+/// is checked field by field with x/net's texts. Errors are not wrapped
+/// here (see `socks_error`).
+async fn socks_connect(
     io: &mut BoxIo,
     addrs: Addrs,
     proxy_url: &Url,
     target: &str,
-    deadline: Instant,
 ) -> Result<(), String> {
-    let fail = |what: &str| {
-        format!(
-            "socks connect tcp {}->{target}: {what}",
-            addrs.remote.map(|a| a.to_string()).unwrap_or_default()
-        )
+    let (host, port) = socks_split(target)?;
+    let auth = proxy_url
+        .user
+        .as_ref()
+        .map(|u| (u.username.clone(), u.password.clone().unwrap_or_default()));
+    let write = |e: std::io::Error| addrs.op("write", &io_text(&e));
+    let methods: &[u8] = if auth.is_some() {
+        &[5, 2, 0, 2]
+    } else {
+        &[5, 1, 0]
     };
-    let (host, port) = crate::gohttp::idna::split_host_port(target.as_bytes())
-        .ok_or_else(|| fail("invalid address"))?;
-    let port: u16 = String::from_utf8_lossy(&port)
-        .parse()
-        .map_err(|_| fail("invalid port"))?;
-    let user = proxy_url.user.clone();
-    until(
-        deadline,
-        async {
-            let rw = |e: std::io::Error| fail(&io_text(&e));
-            let methods: &[u8] = if user.is_some() {
-                &[5, 2, 0, 2]
-            } else {
-                &[5, 1, 0]
-            };
-            io.write_all(methods).await.map_err(rw)?;
-            let mut r = [0u8; 2];
-            io.read_exact(&mut r).await.map_err(rw)?;
-            if r[0] != 5 {
-                return Err(fail(&format!("unexpected protocol version {}", r[0])));
-            }
-            match r[1] {
-                0 => {}
-                2 => {
-                    let u = user.clone().unwrap_or(gourl::Userinfo {
-                        username: Vec::new(),
-                        password: None,
-                    });
-                    let pw = u.password.unwrap_or_default();
-                    let mut m = vec![1, u.username.len() as u8];
-                    m.extend(&u.username);
-                    m.push(pw.len() as u8);
-                    m.extend(&pw);
-                    io.write_all(&m).await.map_err(rw)?;
-                    io.read_exact(&mut r).await.map_err(rw)?;
-                    if r[1] != 0 {
-                        return Err(fail("username/password authentication failed"));
-                    }
+    io.write_all(methods).await.map_err(write)?;
+    let mut b = [0u8; 2];
+    read_full(io, addrs, &mut b).await?;
+    if b[0] != 5 {
+        return Err(format!("unexpected protocol version {}", b[0]));
+    }
+    if b[1] == 0xff {
+        return Err("no acceptable authentication methods".into());
+    }
+    if let Some((user, pw)) = &auth {
+        match b[1] {
+            0 => {}
+            2 => {
+                if user.is_empty() || user.len() > 255 || pw.len() > 255 {
+                    return Err("invalid username/password".into());
                 }
-                0xff => return Err(fail("no acceptable authentication methods")),
-                m => return Err(fail(&format!("unsupported authentication method {m}"))),
-            }
-            let mut m = vec![5, 1, 0];
-            let h = String::from_utf8_lossy(&host).into_owned();
-            match h.parse::<std::net::IpAddr>() {
-                Ok(std::net::IpAddr::V4(v4)) => {
-                    m.push(1);
-                    m.extend(v4.octets());
+                let mut m = vec![1, user.len() as u8];
+                m.extend(user);
+                m.push(pw.len() as u8);
+                m.extend(pw);
+                io.write_all(&m).await.map_err(write)?;
+                read_full(io, addrs, &mut b).await?;
+                if b[0] != 1 {
+                    return Err("invalid username/password version".into());
                 }
-                Ok(std::net::IpAddr::V6(v6)) => {
-                    m.push(4);
-                    m.extend(v6.octets());
-                }
-                Err(_) => {
-                    m.push(3);
-                    m.push(h.len() as u8);
-                    m.extend(h.as_bytes());
+                if b[1] != 0 {
+                    return Err("username/password authentication failed".into());
                 }
             }
-            m.extend(port.to_be_bytes());
-            io.write_all(&m).await.map_err(rw)?;
-            let mut rep = [0u8; 4];
-            io.read_exact(&mut rep).await.map_err(rw)?;
-            if rep[1] != 0 {
-                return Err(fail(&format!("unknown error {}", rep[1])));
+            m => return Err(format!("unsupported authentication method {m}")),
+        }
+    }
+    let mut m = vec![5, 1, 0];
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            m.push(1);
+            m.extend(v4.octets());
+        }
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => {
+                m.push(1);
+                m.extend(v4.octets());
             }
-            let skip = match rep[3] {
-                1 => 4,
-                4 => 16,
-                3 => {
-                    let mut l = [0u8; 1];
-                    io.read_exact(&mut l).await.map_err(rw)?;
-                    usize::from(l[0])
-                }
-                _ => return Err(fail("unknown address type")),
-            };
-            let mut rest = vec![0u8; skip + 2];
-            io.read_exact(&mut rest).await.map_err(rw)?;
-            Ok(())
+            None => {
+                m.push(4);
+                m.extend(v6.octets());
+            }
         },
-        || fail("i/o timeout"),
-    )
-    .await
+        Err(_) => {
+            if host.len() > 255 {
+                return Err("FQDN too long".into());
+            }
+            m.push(3);
+            m.push(host.len() as u8);
+            m.extend(host.as_bytes());
+        }
+    }
+    m.extend(port.to_be_bytes());
+    io.write_all(&m).await.map_err(write)?;
+    let mut rep = [0u8; 4];
+    read_full(io, addrs, &mut rep).await?;
+    if rep[0] != 5 {
+        return Err(format!("unexpected protocol version {}", rep[0]));
+    }
+    if rep[1] != 0 {
+        return Err(format!("unknown error {}", socks_reply(rep[1])));
+    }
+    if rep[2] != 0 {
+        return Err("non-zero reserved field".into());
+    }
+    let len = match rep[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        3 => {
+            let mut l = [0u8; 1];
+            read_full(io, addrs, &mut l).await?;
+            usize::from(l[0]) + 2
+        }
+        t => return Err(format!("unknown address type {t}")),
+    };
+    let mut rest = vec![0u8; len];
+    read_full(io, addrs, &mut rest).await
+}
+
+/// internal/socks Reply.String.
+fn socks_reply(code: u8) -> String {
+    match code {
+        0 => "succeeded",
+        1 => "general SOCKS server failure",
+        2 => "connection not allowed by ruleset",
+        3 => "network unreachable",
+        4 => "host unreachable",
+        5 => "connection refused",
+        6 => "TTL expired",
+        7 => "command not supported",
+        8 => "address type not supported",
+        n => return format!("unknown code: {n}"),
+    }
+    .to_string()
 }
 
 impl Dialer {
@@ -558,6 +689,7 @@ impl Dialer {
             Proxies::None => None,
             Proxies::Environment => proxy::Config::from_environment().proxy_for(&u)?.cloned(),
             Proxies::Fixed(c) => c.proxy_for(&u)?.cloned(),
+            Proxies::Url(p) => Some((**p).clone()),
         };
         let (target, target_host) = host_port(&u);
         let (mut io, addrs): (BoxIo, Addrs) = match &proxy_url {
@@ -566,24 +698,28 @@ impl Dialer {
                 (Box::new(s), a)
             }
             Some(p) => {
-                let (paddr, phost) = host_port(p);
-                let (s, a) = tcp(&paddr, deadline).await?;
+                let paddr = proxy_addr(p)?;
+                let socks = matches!(p.scheme.as_slice(), b"socks5" | b"socks5h");
+                let (s, a) = match tcp(&paddr, deadline).await {
+                    Ok(c) => c,
+                    Err(e) if socks => return Err(socks_error(&paddr, &target, &e).into()),
+                    Err(e) => return Err(e.into()),
+                };
                 let mut io: BoxIo = Box::new(s);
-                match p.scheme.as_slice() {
-                    b"http" => connect_proxy(&mut io, a, p, &target, deadline).await?,
-                    b"https" => {
+                if socks {
+                    // The proxy connection carries the context's deadline
+                    // (gorilla sets it on the forward dial's connection).
+                    until(deadline, socks_connect(&mut io, a, p, &target), || {
+                        a.op("read", "i/o timeout")
+                    })
+                    .await
+                    .map_err(|e| socks_error(&paddr, &target, &e))?;
+                } else {
+                    if p.scheme == b"https" {
+                        let phost = host_port(p).1;
                         io = tls(io, &phost, &self.roots, deadline).await?;
-                        connect_proxy(&mut io, a, p, &target, deadline).await?;
                     }
-                    b"socks5" | b"socks5h" => {
-                        connect_socks5(&mut io, a, p, &target, deadline).await?
-                    }
-                    s => {
-                        return Err(DialError::new(format!(
-                            "proxy: unknown scheme: {}",
-                            String::from_utf8_lossy(s)
-                        )));
-                    }
+                    connect_proxy(&mut io, a, p, &target, deadline).await?;
                 }
                 (io, a)
             }
@@ -593,13 +729,14 @@ impl Dialer {
         }
 
         // Request.Write: the request line, Host, User-Agent, then the
-        // header sorted by name.
+        // header sorted by name, values with CR/LF as spaces and trimmed.
         let host =
             crate::gohttp::idna::punycode_host_port(&u.host).unwrap_or_else(|_| u.host.clone());
         let head = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Go-http-client/1.1\r\nAuthorization: Bearer {token}\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUpgrade: websocket\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Go-http-client/1.1\r\nAuthorization: {}\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUpgrade: websocket\r\n\r\n",
             String::from_utf8_lossy(&u.request_uri()),
             String::from_utf8_lossy(&host),
+            wire_header_value(&format!("Bearer {token}")),
         );
         until(
             deadline,
@@ -611,7 +748,7 @@ impl Dialer {
             || addrs.op("write", "i/o timeout"),
         )
         .await?;
-        let (raw, mut rest) = read_head(&mut io, addrs, deadline).await?;
+        let (raw, rest) = read_head(&mut io, addrs, deadline).await?;
         let resp = parse_head(&raw)?;
         if resp.status != 101
             || !token_list_contains(&resp, "Upgrade", "websocket")
@@ -637,10 +774,11 @@ impl Dialer {
         let (closed_tx, closed_rx) = watch::channel(false);
         let writer = Writer(Arc::new(WriterInner {
             io: Mutex::new(Some(w)),
-            close_sent: Mutex::new(false),
+            message: Mutex::new(()),
+            err: std::sync::Mutex::new(None),
+            addrs,
             closed: closed_tx,
         }));
-        rest.reserve(4096);
         Ok(Conn {
             reader: Reader {
                 io: r,
@@ -651,6 +789,7 @@ impl Dialer {
                 closed: closed_rx,
                 err: None,
                 read_final: true,
+                read_length: 0,
             },
             writer,
         })
@@ -707,12 +846,18 @@ pub struct Conn {
 
 struct WriterInner {
     io: Mutex<Option<WriteHalf<BoxIo>>>,
-    close_sent: Mutex<bool>,
+    /// Held for a whole message: the SDK's SendMessage lock.
+    message: Mutex<()>,
+    /// gorilla's writeErr: the first write error, or ErrCloseSent once a
+    /// close went out.
+    err: std::sync::Mutex<Option<String>>,
+    addrs: Addrs,
     closed: watch::Sender<bool>,
 }
 
-/// The writing side: whole frames under one lock, as gorilla's write
-/// mutex does.
+/// The writing side: a message's frames together (the SDK's SendMessage
+/// lock), each frame under gorilla's write mutex, so that a pong or close
+/// may go out between two frames of a message as WriteControl allows.
 #[derive(Clone)]
 pub struct Writer(Arc<WriterInner>);
 
@@ -743,13 +888,40 @@ fn frame(fin: bool, op: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 impl Writer {
-    async fn write_frame(&self, bytes: &[u8]) -> Result<(), String> {
+    fn sticky(&self) -> Option<String> {
+        self.0.err.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Conn.write: the sticky error, else the frame; a failed write is
+    /// fatal (`write tcp L->R: ...`) and a sent close makes every later
+    /// write "websocket: close sent".
+    async fn write_frame(&self, op: u8, bytes: &[u8]) -> Result<(), String> {
         let mut io = self.0.io.lock().await;
-        let Some(w) = io.as_mut() else {
-            return Err("use of closed network connection".into());
+        if let Some(e) = self.sticky() {
+            return Err(e);
+        }
+        let addrs = self.0.addrs;
+        let r = match io.as_mut() {
+            None => Err(addrs.op("write", "use of closed network connection")),
+            Some(w) => match w.write_all(bytes).await {
+                Ok(()) => w.flush().await.map_err(|e| addrs.op("write", &io_text(&e))),
+                Err(e) => Err(addrs.op("write", &io_text(&e))),
+            },
         };
-        w.write_all(bytes).await.map_err(|e| e.to_string())?;
-        w.flush().await.map_err(|e| e.to_string())
+        match r {
+            Err(e) => {
+                let mut err = self.0.err.lock().unwrap_or_else(|e| e.into_inner());
+                err.get_or_insert(e.clone());
+                Err(e)
+            }
+            Ok(()) => {
+                if op == CLOSE {
+                    let mut err = self.0.err.lock().unwrap_or_else(|e| e.into_inner());
+                    err.get_or_insert(ERR_CLOSE_SENT.to_string());
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Conn.WriteMessage(BinaryMessage, data): frames of up to 4096 bytes,
@@ -759,8 +931,9 @@ impl Writer {
     }
 
     pub async fn write_message(&self, op: u8, data: &[u8]) -> Result<(), String> {
-        if *self.0.close_sent.lock().await {
-            return Err(ERR_CLOSE_SENT.into());
+        let _message = self.0.message.lock().await;
+        if let Some(e) = self.sticky() {
+            return Err(e);
         }
         let chunks: Vec<&[u8]> = if data.is_empty() {
             vec![&[]]
@@ -770,22 +943,15 @@ impl Writer {
         let last = chunks.len() - 1;
         for (i, c) in chunks.into_iter().enumerate() {
             let op = if i == 0 { op } else { 0 };
-            self.write_frame(&frame(i == last, op, c)).await?;
+            self.write_frame(op, &frame(i == last, op, c)).await?;
         }
         Ok(())
     }
 
-    /// WriteControl: errors are the caller's to ignore. A close marks the
-    /// connection so that later messages fail with "websocket: close sent".
+    /// WriteControl: errors are the caller's to ignore.
     async fn write_control(&self, op: u8, payload: &[u8]) -> Result<(), String> {
-        if *self.0.close_sent.lock().await {
-            return Err(ERR_CLOSE_SENT.into());
-        }
-        if op == CLOSE {
-            *self.0.close_sent.lock().await = true;
-        }
         let f = frame(true, op, payload);
-        let w = tokio::time::timeout(Duration::from_secs(1), self.write_frame(&f));
+        let w = tokio::time::timeout(Duration::from_secs(1), self.write_frame(op, &f));
         w.await.unwrap_or_else(|_| Err("i/o timeout".into()))
     }
 
@@ -875,28 +1041,63 @@ pub struct Reader {
     err: Option<ReadError>,
     /// No data message is in progress.
     read_final: bool,
+    /// gorilla's readLength: the bytes the current message's frames claim.
+    read_length: i64,
 }
 
 impl Reader {
-    /// Makes `n` bytes available at `pos`.
+    /// Makes `n` bytes available at `pos`, reading at most 64 KiB at a
+    /// time: what is allocated follows what arrives.
     async fn fill(&mut self, n: usize) -> Result<(), ReadError> {
         while self.buf.len() - self.pos < n {
             if self.pos > 0 {
                 self.buf.drain(..self.pos);
                 self.pos = 0;
             }
-            let mut chunk = vec![0u8; (n - self.buf.len()).max(4096)];
+            let have = self.buf.len();
+            let want = (n - have).clamp(4096, 65536);
+            self.buf.resize(have + want, 0);
             let read = tokio::select! {
-                r = self.io.read(&mut chunk) => r,
+                r = self.io.read(&mut self.buf[have..]) => r,
                 _ = self.closed.wait_for(|c| *c) => {
+                    self.buf.truncate(have);
                     return Err(ReadError::Other(self.addrs.op("read", "use of closed network connection")));
                 }
             };
             match read {
-                Ok(0) => return Err(unexpected_eof()),
-                Ok(k) => self.buf.extend_from_slice(&chunk[..k]),
-                Err(e) => return Err(ReadError::Other(self.addrs.op("read", &io_text(&e)))),
+                Ok(0) => {
+                    self.buf.truncate(have);
+                    return Err(unexpected_eof());
+                }
+                Ok(k) => self.buf.truncate(have + k),
+                // rustls: the peer closed without close_notify. Go's
+                // crypto/tls gives io.EOF there and gorilla a 1006.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    self.buf.truncate(have);
+                    return Err(unexpected_eof());
+                }
+                Err(e) => {
+                    self.buf.truncate(have);
+                    return Err(ReadError::Other(self.addrs.op("read", &io_text(&e))));
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// A data frame's payload, appended to `out` as it arrives (gorilla's
+    /// messageReader): a length the bytes never meet ends in an unexpected
+    /// EOF, not in an allocation of that length.
+    async fn read_payload(&mut self, len: u64, out: &mut Vec<u8>) -> Result<(), ReadError> {
+        let mut left = len;
+        while left > 0 {
+            if self.pos == self.buf.len() {
+                self.fill(1).await?;
+            }
+            let k = ((self.buf.len() - self.pos) as u64).min(left) as usize;
+            out.extend_from_slice(&self.buf[self.pos..self.pos + k]);
+            self.pos += k;
+            left -= k as u64;
         }
         Ok(())
     }
@@ -917,9 +1118,9 @@ impl Reader {
         ReadError::Other(format!("websocket: {message}"))
     }
 
-    /// advanceFrame: the next data frame's (opcode, fin, payload), control
-    /// frames answered on the way.
-    async fn next_frame(&mut self) -> Result<(u8, bool, Vec<u8>), ReadError> {
+    /// advanceFrame: the next data frame's (opcode, fin, payload length),
+    /// its payload still to be read; control frames answered on the way.
+    async fn next_frame(&mut self) -> Result<(u8, bool, u64), ReadError> {
         loop {
             let h = self.take(2).await?;
             let op = h[0] & 0x0f;
@@ -973,6 +1174,18 @@ impl Reader {
                     return Err(ReadError::Other("websocket: read limit exceeded".into()));
                 }
             }
+            if matches!(op, TEXT | BINARY | 0) {
+                // NextReader starts a message at zero; a sum past int64 is
+                // ErrReadLimit (conn.go advanceFrame, step 5).
+                if op != 0 {
+                    self.read_length = 0;
+                }
+                self.read_length = self
+                    .read_length
+                    .checked_add(len as i64)
+                    .ok_or_else(|| ReadError::Other("websocket: read limit exceeded".into()))?;
+                return Ok((op, fin, len));
+            }
             let payload = self.take(len as usize).await?;
             match op {
                 PONG => continue,
@@ -1008,7 +1221,7 @@ impl Reader {
                     let _ = self.writer.write_control(CLOSE, &reply).await;
                     return Err(ReadError::Close(code, text));
                 }
-                _ => return Ok((op, fin, payload)),
+                _ => unreachable!("control frames only"),
             }
         }
     }
@@ -1030,20 +1243,23 @@ impl Reader {
         // NextReader skips continuation frames left from an abandoned
         // message; ReadMessage always reads messages whole, so there are
         // none.
-        let (op, mut fin, mut data) = loop {
-            let (op, fin, p) = self.next_frame().await?;
+        let (op, mut fin, len) = loop {
+            let (op, fin, len) = self.next_frame().await?;
             if op == TEXT || op == BINARY {
-                break (op, fin, p);
+                break (op, fin, len);
             }
+            self.read_payload(len, &mut Vec::new()).await?;
         };
+        let mut data = Vec::new();
+        self.read_payload(len, &mut data).await?;
         while !fin {
-            let (op, f, p) = self.next_frame().await?;
+            let (op, f, len) = self.next_frame().await?;
             if op != 0 {
                 return Err(ReadError::Other(
                     "websocket: internal error, unexpected text or binary in Reader".into(),
                 ));
             }
-            data.extend(p);
+            self.read_payload(len, &mut data).await?;
             fin = f;
         }
         Ok((op, data))
@@ -1298,7 +1514,7 @@ mod tests {
     #[tokio::test]
     async fn ws_scenarios_like_go() {
         let all = scenarios();
-        assert_eq!(all.len(), 19);
+        assert_eq!(all.len(), 25);
         for sc in all {
             let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = ln.local_addr().unwrap().port().to_string();
@@ -1479,6 +1695,444 @@ mod tests {
             assert_eq!(got, p.got, "{}", p.proxy);
             assert_eq!(result, p.result, "{}", p.proxy);
         }
+    }
+
+    /// tools/lk-signal-vectors.go proxyAddrs: the address gorilla dials for
+    /// each proxy URL (http.ProxyURL, the dial recorded and refused), and
+    /// the error that refusal comes back as (x/net wraps it for SOCKS5).
+    #[test]
+    fn proxy_addr_like_go() {
+        let mut n = 0;
+        for f in VECTORS
+            .lines()
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .filter(|f| f[0] == "proxy-addr")
+        {
+            let (pu, dialed, err) = (text(f[1]), text(f[2]), text(f[3]));
+            let p = super::super::url::parse_url(&pu).unwrap();
+            assert_eq!(proxy_addr(&p).unwrap(), dialed, "{pu}");
+            let got = if p.scheme.starts_with(b"socks") {
+                socks_error(&dialed, "lk.test:7880", "recorded")
+            } else {
+                "recorded".to_string()
+            };
+            assert_eq!(got, err, "{pu}");
+            n += 1;
+        }
+        assert_eq!(n, 13);
+    }
+
+    /// tools/lk-signal-vectors.go socksScenarios: x/net's SOCKS5 client
+    /// as gorilla reaches it, against the same scripted fake: every byte
+    /// it sent, and the join's result or error text.
+    #[tokio::test]
+    async fn socks5_like_go() {
+        struct S {
+            name: String,
+            proxy: String,
+            dial: String,
+            steps: Vec<(String, Vec<u8>)>,
+            got: Vec<String>,
+            result: String,
+        }
+        let mut all: Vec<S> = Vec::new();
+        for l in VECTORS.lines() {
+            let f: Vec<&str> = l.split('\t').collect();
+            match f[0] {
+                "socks" => all.push(S {
+                    name: f[1].into(),
+                    proxy: text(f[2]),
+                    dial: text(f[3]),
+                    steps: Vec::new(),
+                    got: Vec::new(),
+                    result: String::new(),
+                }),
+                "socks-step" => all
+                    .last_mut()
+                    .unwrap()
+                    .steps
+                    .push((f[1].into(), unhex(f[2]))),
+                "socks-got" => all.last_mut().unwrap().got.push(text(f[1])),
+                "socks-result" => all.last_mut().unwrap().result = text(f[1]),
+                _ => {}
+            }
+        }
+        assert_eq!(all.len(), 29);
+        let join = join_frame();
+        for sc in all {
+            let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = ln.local_addr().unwrap().port().to_string();
+            let closed = sc.steps.is_empty();
+            let ln = (!closed).then_some(ln);
+            let (steps, join) = (sc.steps.clone(), join.clone());
+            let fake = tokio::spawn(async move {
+                let mut got: Vec<String> = Vec::new();
+                let Some(ln) = ln else {
+                    return got;
+                };
+                let Ok((c, _)) = ln.accept().await else {
+                    return got;
+                };
+                let (r, mut w) = c.into_split();
+                let mut r = tokio::io::BufReader::new(r);
+                let three = Duration::from_secs(3);
+                for (kind, arg) in steps {
+                    match kind.as_str() {
+                        "read" => {
+                            let mut b = vec![0u8; usize::from(arg[0])];
+                            let mut n = 0;
+                            while n < b.len() {
+                                match tokio::time::timeout(three, r.read(&mut b[n..])).await {
+                                    Ok(Ok(k)) if k > 0 => n += k,
+                                    _ => break,
+                                }
+                            }
+                            if n < b.len() {
+                                got.push(format!("short {}", hex::encode(&b[..n])));
+                                return got;
+                            }
+                            got.push(hex::encode(&b));
+                        }
+                        "read-eof" => {
+                            let mut b = [0u8; 1];
+                            match tokio::time::timeout(three, r.read(&mut b)).await {
+                                Ok(Ok(0)) => got.push("eof".into()),
+                                Ok(Ok(_)) => got.push("not-eof <nil>".into()),
+                                Ok(Err(e)) => got.push(format!("not-eof {e}")),
+                                Err(_) => got.push("not-eof i/o timeout".into()),
+                            }
+                        }
+                        "write" => {
+                            let _ = w.write_all(&arg).await;
+                        }
+                        "ws" => {
+                            let (head, ok) = read_head_srv(&mut r).await;
+                            let k = header_value(&head, "Sec-WebSocket-Key");
+                            got.push(format!("head {}", head.replace(&k, "KEY")));
+                            if !ok {
+                                return got;
+                            }
+                            let mut reply = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                                accept_key(&k)
+                            )
+                            .into_bytes();
+                            reply.extend(&join);
+                            let _ = w.write_all(&reply).await;
+                            let mut sink = Vec::new();
+                            let _ = r.read_to_end(&mut sink).await;
+                        }
+                        "close" => return got,
+                        k => panic!("{k}"),
+                    }
+                }
+                got
+            });
+            let proxy = super::super::url::parse_url(&sc.proxy.replace("PORT", &port)).unwrap();
+            let dialer = Dialer {
+                proxies: Proxies::Url(Arc::new(proxy)),
+                ..Dialer::default()
+            };
+            let ws_url = super::super::url::join_url(&sc.dial).unwrap();
+            let deadline = Some(Instant::now() + Duration::from_secs(10));
+            let result = match dialer.dial(&ws_url, "tok", deadline).await {
+                Err(e) => format!("error {}", e.text),
+                Ok(Conn { mut reader, writer }) => {
+                    let (op, payload) = reader.read_message().await.unwrap();
+                    let r = decode(op, &payload).unwrap();
+                    writer.close().await;
+                    drop(reader);
+                    format!("ok {}", summary(&r).replace('\n', "|"))
+                }
+            };
+            let got = fake.await.unwrap();
+            let got: Vec<String> = got.iter().map(|g| mask(g, &port, None)).collect();
+            assert_eq!(got, sc.got, "{}", sc.name);
+            let result = mask(&result, &port, None);
+            if sc.name == "proxy-closed" {
+                // The OS's text after "dial tcp ...: " is localized.
+                let cut = sc.result.find("connectex:").unwrap();
+                assert!(
+                    result.starts_with(&sc.result[..cut]),
+                    "{result} vs {}",
+                    sc.result
+                );
+            } else {
+                assert_eq!(result, sc.result, "{}", sc.name);
+            }
+        }
+    }
+
+    fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match content.len() {
+            n @ 0..=127 => out.push(n as u8),
+            n @ 128..=255 => out.extend([0x81, n as u8]),
+            n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// A self-signed Ed25519 certificate for `host` and its key (the
+    /// builder of uploads/klipy_tests.rs).
+    fn identity(
+        host: &str,
+    ) -> (
+        rustls::pki_types::CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let mut pkcs8 = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).expect("random");
+        pkcs8.extend_from_slice(&seed);
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8));
+        let key = rustls::crypto::ring::sign::any_supported_type(&key_der).expect("key");
+        let spki = key.public_key().expect("public key");
+        let algorithm = der(0x30, &der(0x06, &[0x2b, 0x65, 0x70]));
+        let common_name = [der(0x06, &[0x55, 0x04, 0x03]), der(0x0c, host.as_bytes())].concat();
+        let name = der(0x30, &der(0x31, &der(0x30, &common_name)));
+        let validity = der(
+            0x30,
+            &[der(0x17, b"200101000000Z"), der(0x17, b"491231235959Z")].concat(),
+        );
+        let alt_names = der(0x30, &der(0x82, host.as_bytes()));
+        let san = der(
+            0x30,
+            &[der(0x06, &[0x55, 0x1d, 0x11]), der(0x04, &alt_names)].concat(),
+        );
+        let tbs = der(
+            0x30,
+            &[
+                der(0xa0, &der(0x02, &[2])),
+                der(0x02, &[1]),
+                algorithm.clone(),
+                name.clone(),
+                validity,
+                name,
+                spki.as_ref().to_vec(),
+                der(0xa3, &der(0x30, &san)),
+            ]
+            .concat(),
+        );
+        let signature = key
+            .choose_scheme(&[rustls::SignatureScheme::ED25519])
+            .expect("scheme")
+            .sign(&tbs)
+            .expect("sign");
+        let bits = [&[0u8][..], &signature].concat();
+        let cert = der(0x30, &[tbs, algorithm, der(0x03, &bits)].concat());
+        (CertificateDer::from(cert), key_der)
+    }
+
+    /// tools/lk-signal-vectors.go tlsEOF: over wss, the server's TCP
+    /// connection ends after a frame with no TLS close_notify; gorilla's
+    /// next ReadMessage is a 1006 "unexpected EOF".
+    #[tokio::test]
+    async fn tls_eof_without_close_notify_like_go() {
+        let f: Vec<&str> = VECTORS
+            .lines()
+            .find(|l| l.starts_with("tls-eof\t"))
+            .unwrap()
+            .split('\t')
+            .collect();
+        let (first, want) = (unhex(f[1]), text(f[2]));
+        let (cert, key) = identity("localhost");
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let payload = first.clone();
+        let fake = tokio::spawn(async move {
+            let (c, _) = ln.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let s = acceptor.accept(c).await.unwrap();
+            let (r, mut w) = tokio::io::split(s);
+            let mut r = tokio::io::BufReader::new(r);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                tokio::io::AsyncBufReadExt::read_line(&mut r, &mut line)
+                    .await
+                    .unwrap();
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let k = header_value(&head, "Sec-WebSocket-Key");
+            let mut reply = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept_key(&k)
+            )
+            .into_bytes();
+            reply.extend([0x82, payload.len() as u8]);
+            reply.extend(&payload);
+            w.write_all(&reply).await.unwrap();
+            w.flush().await.unwrap();
+            // Drop the TCP connection under TLS: no close_notify.
+            let s = r.into_inner().unsplit(w);
+            let (tcp, _) = s.into_inner();
+            drop(tcp);
+        });
+        let dialer = Dialer {
+            proxies: Proxies::None,
+            roots: Arc::new(roots),
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        };
+        let Conn { mut reader, writer } = dialer
+            .dial(&format!("wss://localhost:{port}/rtc"), "t", None)
+            .await
+            .unwrap();
+        assert_eq!(reader.read_message().await.unwrap(), (BINARY, first));
+        let e = reader.read_message().await.unwrap_err();
+        assert_eq!(e.text(), want);
+        writer.close().await;
+        fake.await.unwrap();
+    }
+
+    /// A writer over one end of a pipe, and the other end.
+    fn pipe_writer() -> (Writer, tokio::io::DuplexStream) {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let io: BoxIo = Box::new(a);
+        let (_r, w) = tokio::io::split(io);
+        let (closed, _) = watch::channel(false);
+        let addrs = Addrs {
+            local: Some("127.0.0.1:1".parse().unwrap()),
+            remote: Some("127.0.0.1:2".parse().unwrap()),
+        };
+        let writer = Writer(Arc::new(WriterInner {
+            io: Mutex::new(Some(w)),
+            message: Mutex::new(()),
+            err: std::sync::Mutex::new(None),
+            addrs,
+            closed,
+        }));
+        (writer, b)
+    }
+
+    /// Reads client frames off `r`: (fin, opcode, payload).
+    async fn client_frames(
+        r: &mut tokio::io::DuplexStream,
+        want: usize,
+    ) -> Vec<(bool, u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        while out.len() < want {
+            let mut h = [0u8; 2];
+            r.read_exact(&mut h).await.unwrap();
+            let mut n = u64::from(h[1] & 0x7f);
+            if n == 126 {
+                let mut l = [0u8; 2];
+                r.read_exact(&mut l).await.unwrap();
+                n = u64::from(u16::from_be_bytes(l));
+            } else if n == 127 {
+                let mut l = [0u8; 8];
+                r.read_exact(&mut l).await.unwrap();
+                n = u64::from_be_bytes(l);
+            }
+            let mut key = [0u8; 4];
+            r.read_exact(&mut key).await.unwrap();
+            let mut p = vec![0u8; n as usize];
+            r.read_exact(&mut p).await.unwrap();
+            for (i, b) in p.iter_mut().enumerate() {
+                *b ^= key[i % 4];
+            }
+            out.push((h[0] & 0x80 != 0, h[0] & 0x0f, p));
+        }
+        out
+    }
+
+    /// signaltransport_websocket.go:164-166: SendMessage holds the
+    /// transport's lock around WriteMessage, so messages sent at once from
+    /// many tasks never interleave their frames; a pong (WriteControl) may
+    /// go between two frames of one message, as gorilla allows.
+    #[tokio::test]
+    async fn concurrent_messages_do_not_interleave() {
+        let (writer, mut peer) = pipe_writer();
+        let messages: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 3 * WRITE_CHUNK + 7]).collect();
+        let mut tasks = Vec::new();
+        for m in messages.clone() {
+            let w = writer.clone();
+            tasks.push(tokio::spawn(async move { w.write_binary(&m).await }));
+        }
+        let w = writer.clone();
+        tasks.push(tokio::spawn(
+            async move { w.write_control(PONG, b"p").await },
+        ));
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        let frames = client_frames(&mut peer, 8 * 4 + 1).await;
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        let mut current: Option<Vec<u8>> = None;
+        for (fin, op, p) in frames {
+            match op {
+                PONG => {
+                    assert_eq!(p, b"p");
+                    continue;
+                }
+                BINARY => {
+                    assert!(current.is_none(), "a message began inside another");
+                    current = Some(p);
+                }
+                0 => current
+                    .as_mut()
+                    .expect("continuation outside a message")
+                    .extend(p),
+                op => panic!("opcode {op}"),
+            }
+            if fin {
+                got.push(current.take().unwrap());
+            }
+        }
+        got.sort();
+        assert_eq!(got, messages);
+    }
+
+    /// gorilla's write: the first write error is sticky and has net.Conn's
+    /// `write tcp L->R:` form; after a close goes out every write is
+    /// "websocket: close sent" (conn.go write / writeFatal).
+    #[tokio::test]
+    async fn write_errors_are_sticky_like_gorilla() {
+        let (writer, peer) = pipe_writer();
+        writer
+            .write_control(CLOSE, &1000u16.to_be_bytes())
+            .await
+            .unwrap();
+        assert_eq!(writer.write_binary(b"x").await.unwrap_err(), ERR_CLOSE_SENT);
+        assert_eq!(
+            writer.write_control(PING, b"").await.unwrap_err(),
+            ERR_CLOSE_SENT
+        );
+        drop(peer);
+
+        let (writer, peer) = pipe_writer();
+        writer.close().await;
+        drop(peer);
+        let e = writer.write_binary(b"x").await.unwrap_err();
+        assert_eq!(
+            e,
+            "write tcp 127.0.0.1:1->127.0.0.1:2: use of closed network connection"
+        );
+        assert_eq!(writer.write_control(CLOSE, b"").await.unwrap_err(), e);
+    }
+
+    /// Request.Write's header values (the ws token-crlf and token-empty
+    /// scenarios check the same on the wire).
+    #[test]
+    fn header_values_like_go() {
+        assert_eq!(wire_header_value("Bearer  a\r\nb\t"), "Bearer  a  b");
+        assert_eq!(wire_header_value("Bearer "), "Bearer");
     }
 
     /// The join frame of the Go tool's fake (taken from the "ok" scenario's

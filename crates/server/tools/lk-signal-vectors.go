@@ -33,17 +33,26 @@
 //	ws-msg <hex>                                what the client's signal handler got, in order
 //	ws-result <hex error text or empty>
 //	ws-end
-//	val <scenario> <hex url> <hex error text> <deadline 0|1> <canceled 0|1>
+//	val <scenario> <hex url> <hex error text> <deadline 0|1> <canceled 0|1> <hex token>
 //	val-reply <hex bytes the fake answers /rtc/validate with> <close-after 0|1> <silent 0|1>
 //	val-got <hex validate request head>
 //	val-end
+//	json <name> <hex protojson text> <hex error or empty> <hex summary when ok>
+//	proxy-addr, socks*: see proxyAddrs and socksScenarios
+//	tls-eof: see tlsEOF
 package main
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha1"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -51,6 +60,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -210,20 +220,20 @@ func requests() {
 
 func participant(sid, identity string, tracks ...*livekit.TrackInfo) *livekit.ParticipantInfo {
 	return &livekit.ParticipantInfo{
-		Sid:        sid,
-		Identity:   identity,
-		Name:       "Name " + identity,
-		State:      livekit.ParticipantInfo_ACTIVE,
-		Tracks:     tracks,
-		Metadata:   `{"m":1}`,
-		JoinedAt:   1766400000,
-		JoinedAtMs: 1766400000123,
-		Version:    3,
-		Permission: &livekit.ParticipantPermission{CanSubscribe: true, CanPublish: true, CanPublishSources: []livekit.TrackSource{livekit.TrackSource_MICROPHONE}},
-		Region:     "local",
+		Sid:         sid,
+		Identity:    identity,
+		Name:        "Name " + identity,
+		State:       livekit.ParticipantInfo_ACTIVE,
+		Tracks:      tracks,
+		Metadata:    `{"m":1}`,
+		JoinedAt:    1766400000,
+		JoinedAtMs:  1766400000123,
+		Version:     3,
+		Permission:  &livekit.ParticipantPermission{CanSubscribe: true, CanPublish: true, CanPublishSources: []livekit.TrackSource{livekit.TrackSource_MICROPHONE}},
+		Region:      "local",
 		IsPublisher: len(tracks) > 0,
-		Kind:       livekit.ParticipantInfo_STANDARD,
-		Attributes: map[string]string{"b": "2", "a": "1"},
+		Kind:        livekit.ParticipantInfo_STANDARD,
+		Attributes:  map[string]string{"b": "2", "a": "1"},
 	}
 }
 
@@ -312,7 +322,23 @@ func responses() []struct {
 		{"track-subscribed", &livekit.SignalResponse{Message: &livekit.SignalResponse_TrackSubscribed{TrackSubscribed: &livekit.TrackSubscribed{TrackSid: "TR_AMkqhUTrVQ8a"}}}},
 		{"room-moved", &livekit.SignalResponse{Message: &livekit.SignalResponse_RoomMoved{RoomMoved: &livekit.RoomMovedResponse{Room: &livekit.Room{Sid: "RM_new", Name: "voice:ch2"}, Token: "eyJ.moved.tok", Participant: self, OtherParticipants: []*livekit.ParticipantInfo{other}}}}},
 		{"pong", &livekit.SignalResponse{Message: &livekit.SignalResponse_Pong{Pong: 1766400000123}}},
+		{"pong-negative", &livekit.SignalResponse{Message: &livekit.SignalResponse_Pong{Pong: -1}}},
 		{"pong-resp", &livekit.SignalResponse{Message: &livekit.SignalResponse_PongResp{PongResp: &livekit.Pong{LastPingTimestamp: 5, Timestamp: 6}}}},
+		// Every other member: the decoder must know its wire type (each is
+		// a message) and hand it on as "other".
+		{"stream-state-update", &livekit.SignalResponse{Message: &livekit.SignalResponse_StreamStateUpdate{StreamStateUpdate: &livekit.StreamStateUpdate{StreamStates: []*livekit.StreamStateInfo{{ParticipantSid: "PA_h", TrackSid: "TR_h", State: livekit.StreamState_PAUSED}}}}}},
+		{"subscribed-quality-update", &livekit.SignalResponse{Message: &livekit.SignalResponse_SubscribedQualityUpdate{SubscribedQualityUpdate: &livekit.SubscribedQualityUpdate{TrackSid: "TR_x", SubscribedQualities: []*livekit.SubscribedQuality{{Quality: livekit.VideoQuality_HIGH, Enabled: true}}}}}},
+		{"subscribed-quality-update-min", &livekit.SignalResponse{Message: &livekit.SignalResponse_SubscribedQualityUpdate{SubscribedQualityUpdate: &livekit.SubscribedQualityUpdate{TrackSid: "TR_x"}}}},
+		{"subscription-permission-update", &livekit.SignalResponse{Message: &livekit.SignalResponse_SubscriptionPermissionUpdate{SubscriptionPermissionUpdate: &livekit.SubscriptionPermissionUpdate{ParticipantSid: "PA_h", TrackSid: "TR_h", Allowed: true}}}},
+		{"subscription-response", &livekit.SignalResponse{Message: &livekit.SignalResponse_SubscriptionResponse{SubscriptionResponse: &livekit.SubscriptionResponse{TrackSid: "TR_h", Err: livekit.SubscriptionError_SE_CODEC_UNSUPPORTED}}}},
+		{"request-response", &livekit.SignalResponse{Message: &livekit.SignalResponse_RequestResponse{RequestResponse: &livekit.RequestResponse{RequestId: 7, Reason: livekit.RequestResponse_NOT_FOUND, Message: "no", Request: &livekit.RequestResponse_Mute{Mute: &livekit.MuteTrackRequest{Sid: "TR_x", Muted: true}}}}}},
+		{"media-sections-requirement", &livekit.SignalResponse{Message: &livekit.SignalResponse_MediaSectionsRequirement{MediaSectionsRequirement: &livekit.MediaSectionsRequirement{NumAudios: 2, NumVideos: 1}}}},
+		{"subscribed-audio-codec-update", &livekit.SignalResponse{Message: &livekit.SignalResponse_SubscribedAudioCodecUpdate{SubscribedAudioCodecUpdate: &livekit.SubscribedAudioCodecUpdate{TrackSid: "TR_a", SubscribedAudioCodecs: []*livekit.SubscribedAudioCodec{{Codec: "opus", Enabled: true}}}}}},
+		{"publish-data-track-response", &livekit.SignalResponse{Message: &livekit.SignalResponse_PublishDataTrackResponse{PublishDataTrackResponse: &livekit.PublishDataTrackResponse{Info: &livekit.DataTrackInfo{PubHandle: 3, Sid: "DT_1", Name: "d"}}}}},
+		{"unpublish-data-track-response", &livekit.SignalResponse{Message: &livekit.SignalResponse_UnpublishDataTrackResponse{UnpublishDataTrackResponse: &livekit.UnpublishDataTrackResponse{Info: &livekit.DataTrackInfo{Sid: "DT_1"}}}}},
+		{"data-track-subscriber-handles", &livekit.SignalResponse{Message: &livekit.SignalResponse_DataTrackSubscriberHandles{DataTrackSubscriberHandles: &livekit.DataTrackSubscriberHandles{SubHandles: map[uint32]*livekit.DataTrackSubscriberHandles_PublishedDataTrack{9: {PublisherIdentity: "u", PublisherSid: "PA_u", TrackSid: "DT_9"}, 2: {TrackSid: "DT_2"}}}}}},
+		{"store-data-blob-response", &livekit.SignalResponse{Message: &livekit.SignalResponse_StoreDataBlobResponse{StoreDataBlobResponse: &livekit.StoreDataBlobResponse{RequestId: 4, Key: &livekit.DataBlobKey{Key: &livekit.DataBlobKey_Generic{Generic: "k"}}}}}},
+		{"get-data-blob-response", &livekit.SignalResponse{Message: &livekit.SignalResponse_GetDataBlobResponse{GetDataBlobResponse: &livekit.GetDataBlobResponse{RequestId: 5, Blob: &livekit.DataBlob{Key: &livekit.DataBlobKey{Key: &livekit.DataBlobKey_Generic{Generic: "k"}}, Contents: []byte{0, 1, 0xfe}}}}}},
 		{"empty", &livekit.SignalResponse{}},
 	}
 	return out
@@ -474,12 +500,23 @@ func responsesOut() {
 	// wins).
 	join := mustMarshal(&livekit.SignalResponse{Message: &livekit.SignalResponse_Join{Join: &livekit.JoinResponse{Room: &livekit.Room{Name: "a", Sid: "RM_1"}, SubscriberPrimary: true}}})
 	extra := [][]byte{
-		append(append([]byte{}, join...), 0xb8, 0x06, 0x01),                                   // field 103 varint
-		append(append([]byte{}, join...), 0x0a, 0x04, 0x0a, 0x02, 0x10, 0x01),                 // join again: room{name? no: sid... merged}
-		append([]byte{0x30, 0x05}, join...),                                                   // field 6 (track_published) as a varint: unknown
+		append(append([]byte{}, join...), 0xb8, 0x06, 0x01),                   // field 103 varint
+		append(append([]byte{}, join...), 0x0a, 0x04, 0x0a, 0x02, 0x10, 0x01), // join again: room{name? no: sid... merged}
+		append([]byte{0x30, 0x05}, join...),                                   // field 6 (track_published) as a varint: unknown
 		append(append([]byte{}, join...), mustMarshal(&livekit.SignalResponse{Message: &livekit.SignalResponse_RefreshToken{RefreshToken: "t2"}})...),
-		{0x82, 0x01, 0x02, 'x', 'y'},                                                          // refresh_token, field 16
-		{0x9a, 0x01, 0x00},                                                                    // reconnect, empty
+		{0x82, 0x01, 0x02, 'x', 'y'},                 // refresh_token, field 16
+		{0x9a, 0x01, 0x00},                           // reconnect, empty
+		{0x72, 0x06, 0x0a, 0x04, 'T', 'R', '_', 'x'}, // subscribed_quality_update (14): a message
+		{0x3a, 0x00},                                 // field 7: not a member
+		append([]byte{0x3a, 0x00}, join...),          // field 7, then join
+		{0x90, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01},            // pong -1: a 10-byte varint ending in 1
+		{0x0a, 0x04, 0xa3, 0x06, 0xa4, 0x06},                                                // a group in an unknown field of JoinResponse
+		{0x0a, 0x0c, 0x12, 0x0a, 0xa3, 0x06, 0xa4, 0x06, 0x0a, 0x04, 'P', 'A', '_', '1'},    // a group inside ParticipantInfo, then its sid
+		append([]byte{0xa3, 0x06, 0x08, 0x01, 0xab, 0x06, 0xac, 0x06, 0xa4, 0x06}, join...), // nested groups at the top, then join
+		{0x82, 0x01, 0x01, 'a', 0x82, 0x01, 0x01, 'b'},                                      // refresh_token twice: the last wins
+		append(append([]byte{}, join...), 0x82, 0x01, 0x01, 'a', 0x0a, 0x02, 0x10, 0x01),    // join, token, join: a new join, not merged
+		{0x0a, 0x02, 0x40, 0x02, 0x0a, 0x02, 0x40, 0x00},                                    // join twice: subscriber_primary 2, then 0
+		{0x18, 0x05, 0x0a, 0x02, 0x40, 0x01},                                                // offer (3) as a varint: unknown; then join
 	}
 	for i, b := range extra {
 		var m livekit.SignalResponse
@@ -496,6 +533,22 @@ func responsesOut() {
 		{0x0a},                         // key without value
 		{0x0a, 0x02, 0x0a, 0x7f},       // nested truncated
 		{0x82, 0x01, 0x02, 0xff, 0xfe}, // refresh_token not UTF-8
+		{0x0a, 0x0b, 0x30, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02}, // a 10-byte varint ending above 1
+		{0x0a, 0x02, 0x00, 0x01},             // field number 0 inside join
+		{0x00, 0x01},                         // field number 0 at the top
+		{0x80, 0x80, 0x80, 0x80, 0x10, 0x00}, // field number 2^29: above the maximum
+		{0xa4, 0x06},                         // an end group with no start
+		{0xa3, 0x06, 0xac, 0x06},             // a group ended by another number
+		{0xa3, 0x06},                         // a group never ended
+		{0x0e},                               // wire type 6
+		{0x0f, 0x00},                         // wire type 7
+		{0x0a, 0x04, 0xa3, 0x06, 0xa4, 0x07}, // a mismatched group inside join
+		{0x82, 0x01, 0x02, 0xff, 0xfe, 0x0a, 0x05, 0x01},                               // bad UTF-8, then a truncated field: the first error wins
+		{0x72, 0x04, 0x0a, 0x02, 0xff, 0xfe},                                           // bad UTF-8 inside subscribed_quality_update
+		{0xca, 0x01, 0x02, 0x08, 0x80},                                                 // truncated varint inside media_sections_requirement
+		{0x0a, 0x03, 0x0a, 0x01, 0x0a},                                                 // truncated room inside join
+		{0x0a, 0x0a, 0x12, 0x08, 0x0a, 0x00, 0x22, 0x04, 0xa3, 0x06, 0xa4, 0x07},       // a mismatched group inside a TrackInfo of the participant
+		{0x90, 0x01, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00}, // an 11-byte varint
 	}
 	for i, b := range bad {
 		var m livekit.SignalResponse
@@ -505,6 +558,32 @@ func responsesOut() {
 			t = err.Error()
 		}
 		line("resp-bad", fmt.Sprintf("bad-%d", i), hx(b), hs(t))
+	}
+	// protojson text frames: names protojson does not know are an error
+	// (readResponse then stops the read worker); names it knows decode.
+	//	json <name> <hex text> <hex error or empty> <hex summary when ok>
+	texts := []string{
+		`{"foo":1}`,
+		`{"join":{"bogus":true}}`,
+		`{"join":{"room":{"name":"r","nope":"x"}}}`,
+		`{"pongResp":{"lastPingTimestamp":"5","timestamp":"6"}}`,
+		`{"pong":"-1"}`,
+		`{"subscribedQualityUpdate":{"trackSid":"TR_x"}}`,
+		`{"subscribed_quality_update":{"track_sid":"TR_x","subscribedQualities":[{"quality":"HIGH","enabled":true}]}}`,
+		`{"dataTrackSubscriberHandles":{"subHandles":{"9":{"trackSid":"DT_9"},"2":{}}}}`,
+		`{"refreshToken":"a","join":{}}`,
+		"{\n  \"join\": {},\n  \"x\": 1}",
+	}
+	for i, t := range texts {
+		var m livekit.SignalResponse
+		err := protojson.Unmarshal([]byte(t), &m)
+		e, sum := "", ""
+		if err != nil {
+			e = err.Error()
+		} else {
+			sum = summary(&m)
+		}
+		line("json", fmt.Sprintf("json-%d", i), hs(t), hs(e), hs(sum))
 	}
 }
 
@@ -601,6 +680,13 @@ func urlsOut() {
 		"http://h:7880", "https://h", "ws://h/", "wss://h/base/", "http://h//a/../b", "http://h?x=1",
 		"localhost:7880", "http://h#frag", "http://h/a%2Fb/", "https://h/base", "wss://h/./x/./", "HTTP://h",
 		"http://[::1]:7880/p", "http://user:pw@h/", "http://h/a b", "ws://h:7880/rtc", "",
+		// url.Parse failures: each reason as Go words it.
+		"http://exa mple.com", "http://h:port", "http://h\x01", "http://[::1", "://x", "http://h/%zz",
+		"http://h/a?b#c%zz", "http://[zz]", "http://[1.2.3.4]", "http://h:1:2", "ws://h:1:2", "http://a[b]",
+		"http://[fe80::1%25]", "http://[::1]x", "http://u ser@h", "http://us%zzer@h", "http://h%41",
+		"http://[::1%25%zz]", "http://[1:2:3:4:5:6:7:8:9]", "http://[::ffff:1.2.3.256]", "http://[1::2::3]",
+		"1http://h", "http://[1:2]", "http://[12345::]", "http://[::1.2.3]", "http://[%31::]", "wss://h:99999999999999999999",
+		"http://[1:2:3:4:5:6:7:8]:80/x", "http://h\x7f", "http://\u00e9.example/", "http://[::1]:", "http://h%c3%a9/",
 	}
 	var captured string
 	websocket.DefaultDialer.Proxy = func(req *http.Request) (*url.URL, error) {
@@ -615,12 +701,19 @@ func urlsOut() {
 	}
 	sig := signalling.NewSignalling(signalling.SignallingParams{Logger: logger.GetLogger()})
 	for _, in := range inputs {
-		for _, form := range []string{"join", "resume", "resume-nosid", "validate"} {
+		for _, form := range []string{"join", "resume", "resume-nosid", "validate", "validate-after-resume"} {
 			captured = ""
 			var res string
 			switch form {
-			case "validate":
-				req, err := sig.HTTPRequestForValidate(context.Background(), lksdk.Version, lksdk.PROTOCOL, in, "tok", &signalling.ConnectParams{AutoSubscribe: true}, "")
+			case "validate", "validate-after-resume":
+				// After a failed resume, engine.go resumeConnection calls
+				// validate with getConnectParams() (Reconnect false) and the
+				// participant's SID.
+				sid := ""
+				if form == "validate-after-resume" {
+					sid = "PA_abc"
+				}
+				req, err := sig.HTTPRequestForValidate(context.Background(), lksdk.Version, lksdk.PROTOCOL, in, "tok", &signalling.ConnectParams{AutoSubscribe: true}, sid)
 				if err != nil {
 					res = "!" + err.Error()
 				} else {
@@ -960,6 +1053,44 @@ func wsScenarios() {
 			{"read-head", nil},
 			{"sleep", []byte{60}},
 		}},
+		// A data frame that claims 2^40 bytes and brings three: gorilla
+		// reads the payload as it comes, so the end of the connection is
+		// an unexpected EOF, not an allocation of the claimed length.
+		{name: "huge-length-eof", token: "t", steps: []step{
+			{"read-head", nil},
+			{"reply", append(b(upgradeOK), 0x82, 0x7f, 0, 0, 1, 0, 0, 0, 0, 0, 'a', 'b', 'c')},
+			{"close", nil},
+		}},
+		// The same after the join, in the read worker, then a second
+		// fragment that would overflow the message length.
+		{name: "huge-length-after-join", token: "t", steps: []step{
+			{"read-head", nil},
+			{"reply", append(append(b(upgradeOK), joinFrame()...), 0x82, 0x7f, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 'a')},
+			{"close", nil},
+		}},
+		// A 64-bit length with the top bit set.
+		{name: "length-top-bit", token: "t", steps: []step{
+			{"read-head", nil},
+			{"reply", append(b(upgradeOK), 0x82, 0x7f, 0x80, 0, 0, 0, 0, 0, 0, 0)},
+			{"read-eof", nil},
+		}},
+		// Two fragments whose lengths add up past 2^63.
+		{name: "length-sum-overflow", token: "t", steps: []step{
+			{"read-head", nil},
+			{"reply", append(append(b(upgradeOK), 0x02, 0x01, 'x'), 0x80, 0x7f, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff)},
+			{"read-eof", nil},
+		}},
+		// Header values: Request.Write turns CR and LF into spaces and trims.
+		{name: "token-empty", token: "", steps: []step{
+			{"read-head", nil},
+			{"reply", append(b(upgradeOK), joinFrame()...)},
+			{"close", nil},
+		}},
+		{name: "token-crlf", token: " a\r\nb\t", steps: []step{
+			{"read-head", nil},
+			{"reply", append(b(upgradeOK), joinFrame()...)},
+			{"close", nil},
+		}},
 	}
 	for _, sc := range scenarios {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1049,6 +1180,7 @@ func validateScenarios() {
 		close  bool
 		silent bool
 		url    string // empty: the fake's URL
+		token  string // empty: "tok"
 	}
 	scenarios := []scenario{
 		{name: "200", reply: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"},
@@ -1067,6 +1199,9 @@ func validateScenarios() {
 		{name: "refused", url: "http://127.0.0.1:CLOSED"},
 		{name: "no-host", url: "localhost:7880"},
 		{name: "empty-url", url: ""},
+		// A token with a newline: the WebSocket upgrade writes it with a
+		// space (Request.Write), net/http's Transport refuses it.
+		{name: "token-newline", reply: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", token: "a\nb"},
 	}
 	for _, sc := range scenarios {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1121,8 +1256,12 @@ func validateScenarios() {
 				}(c)
 			}
 		}()
+		token := sc.token
+		if token == "" {
+			token = "tok"
+		}
 		r := lksdk.NewRoom(lksdk.NewRoomCallback())
-		err = r.JoinWithContextAndToken(context.Background(), u, "tok", lksdk.WithConnectTimeout(10*time.Second))
+		err = r.JoinWithContextAndToken(context.Background(), u, token, lksdk.WithConnectTimeout(10*time.Second))
 		close(stop)
 		ln.Close()
 		text := ""
@@ -1142,7 +1281,7 @@ func validateScenarios() {
 		if errors.Is(err, context.Canceled) {
 			cn = "1"
 		}
-		line("val", sc.name, hs(msk(u)), hs(msk(text)), dl, cn)
+		line("val", sc.name, hs(msk(u)), hs(msk(text)), dl, cn, hs(token))
 		c, s := "0", "0"
 		if sc.close {
 			c = "1"
@@ -1256,13 +1395,202 @@ func childProxy(dialURL string) {
 	h.mu.Unlock()
 }
 
+// ---------------------------------------------------------------- socks
+
+// The address gorilla dials for a proxy URL (http.ProxyURL), and the
+// join's error when that dial fails with "recorded":
+//
+//	proxy-addr <hex proxy URL> <hex address dialed or empty> <hex error>
+func proxyAddrs() {
+	for _, pu := range []string{
+		"socks5://h", "socks5h://h", "socks5://h:9", "socks5://[::1]", "socks5://h:", "socks5://u:p@h",
+		"socks5://1.2.3.4", "http://h", "https://h", "http://h:3128", "http://[::1]", "http://h:", "https://u:p@h:8443",
+	} {
+		u, err := url.Parse(pu)
+		if err != nil {
+			panic(err)
+		}
+		var dialed string
+		websocket.DefaultDialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialed = addr
+			return nil, errors.New("recorded")
+		}
+		websocket.DefaultDialer.Proxy = http.ProxyURL(u)
+		tr := newTransport(&nopHandler{}, &closeHandler{closed: make(chan struct{})})
+		err = tr.Join(context.Background(), "http://lk.test:7880", "tok", signalling.ConnectParams{AutoSubscribe: true}, nil, webrtc.SessionDescription{})
+		line("proxy-addr", hs(pu), hs(dialed), hs(err.Error()))
+	}
+	websocket.DefaultDialer.NetDialContext = nil
+	websocket.DefaultDialer.Proxy = http.ProxyFromEnvironment
+}
+
+// The SOCKS5 client of golang.org/x/net/proxy as gorilla reaches it
+// (proxyFromURL -> proxy.FromURL), against a scripted fake: what the fake
+// read, and the join's result.
+//
+//	socks <scenario> <hex proxy URL> <hex dial URL>
+//	socks-step <read|write|ws|close> <hex arg>   read's arg is the byte count
+//	socks-got <hex what was read, or "eof"/"short <hex>">
+//	socks-result <hex "ok <summary>" or "error <text>">
+//	socks-end
+func socksScenarios() {
+	type st struct {
+		kind string
+		arg  []byte
+	}
+	rd := func(n int) st { return st{"read", []byte{byte(n)}} }
+	wr := func(b ...byte) st { return st{"write", b} }
+	ok4 := wr(5, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+	ws := st{"ws", nil}
+	cl := st{"close", nil}
+	// CONNECT lk.test:7880 is 5 1 0 3 7 "lk.test" 0x1e 0xc8: 14 bytes. A
+	// reply the client stops reading in the middle of is followed by a
+	// close, not a read: the reset that follows has an OS-specific text.
+	type scenario struct {
+		name  string
+		user  string
+		proxy string // "socks5" or "socks5h"; "closed" dials a closed port
+		dial  string
+		steps []st
+	}
+	scenarios := []scenario{
+		{name: "noauth", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), ok4, ws}},
+		{name: "noauth-socks5h", proxy: "socks5h", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), ok4, ws}},
+		{name: "noauth-server-picks-2", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 2), rd(14), ok4, ws}},
+		{name: "noauth-server-picks-1", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 1), rd(14), ok4, ws}},
+		{name: "auth", user: "user:pw@", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(4), wr(5, 2), rd(9), wr(1, 0), rd(14), ok4, ws}},
+		{name: "auth-escaped", user: "us%20er:p%40w@", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(4), wr(5, 2), rd(11), wr(1, 0), rd(14), ok4, ws}},
+		{name: "auth-server-picks-0", user: "user:pw@", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(4), wr(5, 0), rd(14), ok4, ws}},
+		{name: "user-only", user: "user@", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(4), wr(5, 2), rd(7), wr(1, 0), rd(14), ok4, ws}},
+		{name: "auth-fail", user: "user:pw@", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(4), wr(5, 2), rd(9), wr(1, 1), st{"read-eof", nil}}},
+		{name: "auth-bad-version", user: "user:pw@", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(4), wr(5, 2), rd(9), wr(2, 0), st{"read-eof", nil}}},
+		{name: "auth-empty-user", user: ":pw@", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(4), wr(5, 2), st{"read-eof", nil}}},
+		{name: "auth-method-1", user: "user:pw@", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(4), wr(5, 1), st{"read-eof", nil}}},
+		{name: "no-acceptable", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0xff), st{"read-eof", nil}}},
+		{name: "bad-version", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(4, 0), st{"read-eof", nil}}},
+		{name: "reply-refused", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), wr(5, 5, 0, 1, 0, 0, 0, 0, 0, 0), cl}},
+		{name: "reply-code-42", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), wr(5, 42, 0, 1, 0, 0, 0, 0, 0, 0), cl}},
+		{name: "reply-bad-version", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), wr(4, 0, 0, 1, 0, 0, 0, 0, 0, 0), cl}},
+		{name: "reply-reserved", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), wr(5, 0, 1, 1, 0, 0, 0, 0, 0, 0), cl}},
+		{name: "reply-addr-type", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), wr(5, 0, 0, 9), st{"read-eof", nil}}},
+		{name: "reply-fqdn", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), wr(5, 0, 0, 3, 3, 'a', 'b', 'c', 0, 80), ws}},
+		{name: "reply-ipv6", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), wr(5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80), ws}},
+		{name: "target-ipv4", proxy: "socks5", dial: "http://10.0.0.2:7880", steps: []st{rd(3), wr(5, 0), rd(10), ok4, ws}},
+		{name: "target-mapped", proxy: "socks5", dial: "http://[::ffff:10.0.0.2]:7880", steps: []st{rd(3), wr(5, 0), rd(10), ok4, ws}},
+		{name: "target-ipv6", proxy: "socks5", dial: "http://[2001:db8::1]:7880", steps: []st{rd(3), wr(5, 0), rd(22), ok4, ws}},
+		{name: "target-default-port", proxy: "socks5", dial: "http://lk.test", steps: []st{rd(3), wr(5, 0), rd(14), ok4, ws}},
+		{name: "eof-after-greeting", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), cl}},
+		{name: "short-method-reply", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5), cl}},
+		{name: "short-connect-reply", proxy: "socks5", dial: "http://lk.test:7880", steps: []st{rd(3), wr(5, 0), rd(14), wr(5, 0, 0, 1, 0, 0), cl}},
+		{name: "proxy-closed", proxy: "closed", dial: "http://lk.test:7880"},
+	}
+	for _, sc := range scenarios {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			panic(err)
+		}
+		port := fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+		scheme := sc.proxy
+		if scheme == "closed" {
+			scheme = "socks5"
+			ln.Close()
+		}
+		proxyURL := scheme + "://" + sc.user + "127.0.0.1:" + port
+		var got []string
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if sc.proxy == "closed" {
+				return
+			}
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			br := bufio.NewReader(c)
+			for _, s := range sc.steps {
+				c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				switch s.kind {
+				case "read":
+					b := make([]byte, int(s.arg[0]))
+					n, err := io.ReadFull(br, b)
+					if err != nil {
+						got = append(got, "short "+hex.EncodeToString(b[:n]))
+						return
+					}
+					got = append(got, hex.EncodeToString(b))
+				case "read-eof":
+					_, err := br.ReadByte()
+					if err == io.EOF {
+						got = append(got, "eof")
+					} else {
+						got = append(got, fmt.Sprintf("not-eof %v", err))
+					}
+				case "write":
+					c.Write(s.arg)
+				case "ws":
+					head, err := readHead(br)
+					k := headerValue(head, "Sec-WebSocket-Key")
+					got = append(got, "head "+strings.ReplaceAll(string(head), k, "KEY"))
+					if err != nil {
+						return
+					}
+					c.Write(append([]byte(strings.ReplaceAll(upgradeOK, "ACCEPT", acceptKey(k))), joinFrame()...))
+					io.Copy(io.Discard, br)
+				case "close":
+					return
+				}
+			}
+		}()
+		u, err := url.Parse(proxyURL)
+		if err != nil {
+			panic(err)
+		}
+		websocket.DefaultDialer.Proxy = http.ProxyURL(u)
+		h := &nopHandler{got: make(chan struct{}, 4)}
+		tr := newTransport(h, &closeHandler{closed: make(chan struct{})})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err = tr.Join(ctx, sc.dial, "tok", signalling.ConnectParams{AutoSubscribe: true}, nil, webrtc.SessionDescription{})
+		cancel()
+		result := ""
+		if err != nil {
+			result = "error " + err.Error()
+		} else {
+			tr.Close()
+			h.mu.Lock()
+			result = "ok " + strings.ReplaceAll(h.msgs[0], "\n", "|")
+			h.mu.Unlock()
+		}
+		tr.Close()
+		<-done
+		ln.Close()
+		websocket.DefaultDialer.Proxy = http.ProxyFromEnvironment
+		line("socks", sc.name, hs(strings.ReplaceAll(proxyURL, port, "PORT")), hs(sc.dial))
+		for _, s := range sc.steps {
+			line("socks-step", s.kind, hx(s.arg))
+		}
+		for _, g := range got {
+			line("socks-got", hs(mask(g)))
+		}
+		line("socks-result", hs(strings.ReplaceAll(result, port, "PORT")))
+		line("socks-end")
+	}
+}
+
 // ---------------------------------------------------------------- schema
 
-// The protojson names, field numbers and kinds of the messages a text
-// frame can carry for the handled SignalResponse members, as Rust source.
+// The protojson names, field numbers and kinds of SignalResponse and of
+// every message reachable from it, as Rust source.
 func schema() {
 	resp := (&livekit.SignalResponse{}).ProtoReflect().Descriptor()
-	handled := []protoreflect.FieldNumber{1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 16, 17, 19, 23, 24}
+	// Every member of the oneof, so that the decoder knows each member's
+	// wire type and validates its contents as proto.Unmarshal does, and so
+	// that protojson knows every name Go knows.
+	var handled []protoreflect.FieldNumber
+	for i := 0; i < resp.Fields().Len(); i++ {
+		handled = append(handled, resp.Fields().Get(i).Number())
+	}
 	var msgs []protoreflect.MessageDescriptor
 	idx := map[protoreflect.FullName]int{}
 	var enums []protoreflect.EnumDescriptor
@@ -1291,7 +1619,7 @@ func schema() {
 			}
 		}
 	}
-	// Index 0 is SignalResponse itself, with the handled members only.
+	// Index 0 is SignalResponse itself.
 	idx[resp.FullName()] = 0
 	msgs = append(msgs, resp)
 	for _, n := range handled {
@@ -1317,8 +1645,8 @@ func schema() {
 		return "K::" + names[f.Kind()]
 	}
 	fmt.Println("// Generated by crates/server/tools/lk-signal-vectors.go (`schema`) from")
-	fmt.Println("// livekit/protocol v1.53.2's descriptors: the messages a protojson text frame")
-	fmt.Println("// can carry for the SignalResponse members the engine handles. Do not edit.")
+	fmt.Println("// livekit/protocol v1.53.2's descriptors: SignalResponse and every message")
+	fmt.Println("// reachable from it. Do not edit.")
 	fmt.Println()
 	fmt.Println("use super::proto::{EnumDesc, FieldDesc, Kind as K, MsgDesc};")
 	fmt.Println()
@@ -1328,19 +1656,12 @@ func schema() {
 		fs := m.Fields()
 		for j := 0; j < fs.Len(); j++ {
 			f := fs.Get(j)
-			if i == 0 {
-				keep := false
-				for _, n := range handled {
-					if f.Number() == n {
-						keep = true
-					}
-				}
-				if !keep {
-					continue
-				}
+			oneof := ""
+			if od := f.ContainingOneof(); od != nil {
+				oneof = string(od.FullName())
 			}
-			fmt.Printf("            FieldDesc { number: %d, json: %q, proto: %q, kind: %s, repeated: %t, packed: %t, map: %t, oneof: %t },\n",
-				f.Number(), f.JSONName(), f.Name(), kind(f), f.Cardinality() == protoreflect.Repeated && !f.IsMap(), f.IsPacked(), f.IsMap(), f.ContainingOneof() != nil)
+			fmt.Printf("            FieldDesc { number: %d, json: %q, proto: %q, kind: %s, repeated: %t, packed: %t, map: %t, oneof: %t, oneof_name: %q },\n",
+				f.Number(), f.JSONName(), f.Name(), kind(f), f.Cardinality() == protoreflect.Repeated && !f.IsMap(), f.IsPacked(), f.IsMap(), f.ContainingOneof() != nil, oneof)
 		}
 		fmt.Println("        ],\n    },")
 	}
@@ -1362,6 +1683,69 @@ func schema() {
 	fmt.Println("];")
 }
 
+// A wss server that sends the 101 and one frame, then closes its TCP
+// connection without a TLS close_notify: gorilla's ReadMessage after the
+// frame. The certificate is made here for "localhost" and trusted through
+// DefaultDialer.TLSClientConfig.
+//
+//	tls-eof <hex first message> <hex error of the second ReadMessage>
+func tlsEOF() {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		panic(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		panic(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer ln.Close()
+	go func() {
+		raw, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		c := tls.Server(raw, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
+		br := bufio.NewReader(c)
+		head, _ := readHead(br)
+		k := headerValue(head, "Sec-WebSocket-Key")
+		c.Write([]byte(strings.ReplaceAll(upgradeOK, "ACCEPT", acceptKey(k))))
+		c.Write(frame(true, 2, []byte("one")))
+		// The TCP connection ends with no close_notify.
+		raw.Close()
+	}()
+	d := *websocket.DefaultDialer
+	d.TLSClientConfig = &tls.Config{RootCAs: pool}
+	port := fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+	conn, _, err := d.Dial("wss://localhost:"+port+"/rtc", nil)
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+	_, first, err := conn.ReadMessage()
+	if err != nil {
+		panic(err)
+	}
+	_, _, err = conn.ReadMessage()
+	line("tls-eof", hx(first), hs(err.Error()))
+}
+
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -1380,4 +1764,7 @@ func main() {
 	wsScenarios()
 	validateScenarios()
 	proxyScenarios()
+	proxyAddrs()
+	socksScenarios()
+	tlsEOF()
 }

@@ -12,12 +12,42 @@
 //!   `unavailable: ` or "" (Go ignores the read error);
 //! - a transport failure: the url.Error text, `Get "<url>": <cause>`;
 //! - a URL that does not build: the buildURL / "URL was not provided" text.
+//!
+//! The query is always the join's, even after a failed resume: the engine
+//! passes getConnectParams(), whose Reconnect is false (engine.go:969-975),
+//! so no `reconnect=1` and no `sid` (signalling.go ConnectQueryParams adds
+//! them only when Reconnect is set).
 
 use crate::gohttp::{self, Cancel, Ctx};
-use crate::msgextras::gourl;
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// errors.go ErrCannotConnectSignal: what the engine reports when the join
+/// or resume failed but validate passed (engine.go:316, 344, 983, 1026).
+pub const ERR_CANNOT_CONNECT_SIGNAL: &str = "could not establish signal connection";
+
+/// connection_manager.go:401 getConnectionPlan with no URL: the engine
+/// fails before any attempt, so validate is never called.
+pub const ERR_ORIGINAL_URL_NOT_SET: &str = "original url not set";
+
+/// The error an attempt reports after its join or resume failed
+/// (engine.go:972-984): validate's error, or ErrCannotConnectSignal when
+/// validate passes.
+pub fn attempt_error(validated: Result<(), ValidateError>) -> ValidateError {
+    validated
+        .err()
+        .unwrap_or_else(|| ValidateError::plain(ERR_CANNOT_CONNECT_SIGNAL))
+}
+
+/// The engine's check before any attempt: an empty URL is
+/// ERR_ORIGINAL_URL_NOT_SET.
+pub fn connection_plan(url_prefix: &str) -> Result<(), ValidateError> {
+    if url_prefix.is_empty() {
+        return Err(ValidateError::plain(ERR_ORIGINAL_URL_NOT_SET));
+    }
+    Ok(())
+}
 
 /// connection_manager.go cValidateTimeout.
 pub const VALIDATE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -73,22 +103,33 @@ fn client(transport: Arc<gohttp::Transport>) -> gohttp::Client {
     }
 }
 
-/// validate on the calling thread (gohttp is blocking): `reconnect` and
-/// `participant_sid` are the resume's query parameters (false and "" for a
-/// join).
+/// validate on the calling thread (gohttp is blocking), after a failed
+/// join or resume alike.
 pub fn validate_blocking(
     client: &gohttp::Client,
     url_prefix: &str,
     token: &str,
-    reconnect: bool,
-    participant_sid: &str,
     ctx: &Ctx,
 ) -> Result<(), ValidateError> {
-    let url = super::url::validate_url(url_prefix, reconnect, participant_sid)
-        .map_err(ValidateError::plain)?;
-    let url = gourl::parse(url.as_bytes())
-        .ok_or_else(|| ValidateError::plain(format!("parse {url:?}: invalid URL")))?;
+    let url = super::url::validate_url(url_prefix).map_err(ValidateError::plain)?;
+    let url = super::url::parse_url(&url).map_err(ValidateError::plain)?;
     let auth = format!("Bearer {token}");
+    // Transport.roundTrip refuses a header value with a control byte other
+    // than tab (httpguts.ValidHeaderFieldValue) before dialing; the value
+    // is left out of the text.
+    if auth.bytes().any(|b| (b < b' ' && b != b'\t') || b == 0x7f) {
+        let mut shown = url.clone();
+        if let Some(user) = &mut shown.user
+            && user.password.is_some()
+        {
+            // stripPassword
+            user.password = Some(b"***".to_vec());
+        }
+        return Err(ValidateError::plain(format!(
+            "Get {}: net/http: invalid header field value for \"Authorization\"",
+            crate::social::go_quote(&String::from_utf8_lossy(&shown.string()))
+        )));
+    }
     let req = gohttp::Request::get(url, &[("Authorization", auth.as_bytes())]);
     let mut resp = client.do_(req, ctx).map_err(|e| ValidateError {
         text: e.text(),
@@ -112,25 +153,13 @@ pub fn validate_blocking(
 
 /// validate as the engine calls it: a 3 s context and the default client,
 /// off the async runtime.
-pub async fn validate(
-    url_prefix: String,
-    token: String,
-    reconnect: bool,
-    participant_sid: String,
-) -> Result<(), ValidateError> {
+pub async fn validate(url_prefix: String, token: String) -> Result<(), ValidateError> {
     let ctx = Ctx {
         deadline: Some(Instant::now() + VALIDATE_TIMEOUT),
         cancel: Cancel::new(),
     };
     tokio::task::spawn_blocking(move || {
-        validate_blocking(
-            &default_client(),
-            &url_prefix,
-            &token,
-            reconnect,
-            &participant_sid,
-            &ctx,
-        )
+        validate_blocking(&default_client(), &url_prefix, &token, &ctx)
     })
     .await
     .unwrap_or_else(|e| Err(ValidateError::plain(format!("validate: {e}"))))
@@ -154,6 +183,7 @@ mod tests {
         close: bool,
         silent: bool,
         heads: Vec<String>,
+        token: String,
     }
 
     fn scenarios() -> Vec<Scenario> {
@@ -171,6 +201,7 @@ mod tests {
                     close: false,
                     silent: false,
                     heads: Vec::new(),
+                    token: text(f[6]),
                 }),
                 "val-reply" => {
                     let s = out.last_mut().unwrap();
@@ -248,7 +279,7 @@ mod tests {
     #[test]
     fn validate_like_go() {
         let all = scenarios();
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 17);
         let client = client(Arc::new(transport(gohttp::ProxySource::None)));
         for sc in all {
             let ln = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -267,7 +298,9 @@ mod tests {
                 deadline: Some(Instant::now() + VALIDATE_TIMEOUT),
                 cancel: Cancel::new(),
             };
-            let got = validate_blocking(&client, &url, "tok", false, "", &ctx);
+            // The engine's step before the attempt, then validate.
+            let got = connection_plan(&url)
+                .and_then(|_| validate_blocking(&client, &url, &sc.token, &ctx));
             let msk = |s: &str| {
                 let s = if closed.is_empty() {
                     s.to_string()
@@ -277,14 +310,13 @@ mod tests {
                 mask(&s, &port)
             };
             match sc.name.as_str() {
-                // The engine's own texts around validate.
-                "200" => assert_eq!(got, Ok(()), "{}", sc.name),
-                "empty-url" => {
-                    assert_eq!(
-                        got.unwrap_err().text,
-                        super::super::url::ERR_URL_NOT_PROVIDED
-                    )
+                // validate passes; the attempt reports the engine's error.
+                "200" => {
+                    assert_eq!(got, Ok(()));
+                    assert_eq!(attempt_error(got).text, sc.err);
                 }
+                // The engine stops before validate.
+                "empty-url" => assert_eq!(got.unwrap_err().text, sc.err),
                 "refused" => {
                     // The OS's text after "connectex:" is localized.
                     let e = got.unwrap_err();
