@@ -162,7 +162,9 @@ pub(super) async fn first_connect(user: String, _status: String) {
     // pending offline transition is dropped and friends are not told again.
     let was_reconnect = HUB.debouncer.cancel(&user);
     let Some(pool) = pool() else { return };
-    // true once a visible status was persisted and broadcast.
+    // true once a visible status was persisted and broadcast; the status
+    // is kept for the closing line.
+    let mut announced: Option<String> = None;
     let run = async {
         let pref = match user_statuses(&pool, &user).await {
             Ok(Some(p)) => p,
@@ -189,6 +191,10 @@ pub(super) async fn first_connect(user: String, _status: String) {
         };
         if target == "offline" {
             broadcast_presence(&user, "offline", false);
+            // init_callbacks.go:175.
+            eprintln!(
+                "INFO server user connected as invisible (pref_status=offline) area=presence user_id={user}"
+            );
             return false;
         }
         match update_status(&pool, &user, &target).await {
@@ -210,13 +216,20 @@ pub(super) async fn first_connect(user: String, _status: String) {
             }
         }
         broadcast_presence(&user, &target, false);
+        announced.replace(target);
         true
     };
-    let announced = tokio::time::timeout(BROADCAST_TIMEOUT, run)
+    let visible = tokio::time::timeout(BROADCAST_TIMEOUT, run)
         .await
         .unwrap_or(false);
-    if announced && !was_reconnect && visibly_online(&user) {
+    if visible && !was_reconnect && visibly_online(&user) {
         online_friends::notify_online_presence(&pool, &user).await;
+    }
+    // init_callbacks.go:199, after the notifier.
+    if let Some(status) = announced {
+        eprintln!(
+            "INFO server user connected with status from pref_status area=presence user_id={user} status={status}"
+        );
     }
 }
 

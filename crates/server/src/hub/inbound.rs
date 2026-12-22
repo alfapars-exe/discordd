@@ -1125,6 +1125,45 @@ mod tests {
         assert!(input.recipe.is_none());
     }
 
+    /// The handler, not just the decode: a deep `d` from a game connection
+    /// is decoded where the frame is read and nothing is queued, so no job
+    /// walks it on a 2 MiB runtime worker. Before the fix the raw `d` was
+    /// queued here and the job decoded it later. A valid offer is queued
+    /// (the control). On a current-thread runtime a queued job cannot have
+    /// run before `busy` is read.
+    #[tokio::test]
+    async fn a_deep_game_join_offer_from_a_game_connection_queues_nothing() {
+        const USER: &str = "deep-offer-queue";
+        let (client, _rx) = Client::new(USER.into(), String::new(), false);
+        assert!(super::super::add_client(&client, vec![], "", None));
+        let drained = || async {
+            for _ in 0..200 {
+                if !HUB.serial.busy(USER) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the connect callbacks did not finish");
+        };
+        drained().await;
+        let mut limiter = RateLimiter::default();
+        let depth = MAX_NESTING - 2;
+        let deep = format!(
+            r#"{{"op":"game_join_offer","d":{}0{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        assert!(nesting(deep.as_bytes()) > INLINE_NESTING);
+        handle(&client, &mut limiter, deep.as_bytes());
+        assert!(!HUB.serial.busy(USER), "the deep offer was queued");
+        let offer = r#"{"op":"game_join_offer","d":{"request_id":"33333333-3333-4333-8333-333333333333","activity_epoch":"e","source_game_id":"g","canonical_game_id":"steam:730","offer_revision":2,"recipe":null}}"#;
+        handle(&client, &mut limiter, offer.as_bytes());
+        assert!(HUB.serial.busy(USER), "a valid offer is queued");
+        drained().await;
+        super::super::remove_client(&client);
+        drained().await;
+    }
+
     #[tokio::test]
     async fn owned_callbacks_run_are_discarded_or_recover_like_gos_dispatcher() {
         use std::sync::atomic::{AtomicBool, Ordering};
