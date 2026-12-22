@@ -273,8 +273,11 @@ Not seen by the script:
   read-only file succeeds on Linux), so wave 13 adds
   `finalize_is_the_close_on_a_pipe` (`#[cfg(unix)]`): the write end of a
   pipe closes fine, and fdatasync on it fails with EINVAL, so a finalize
-  that flushed fails there. It has not been compiled or run here (no
-  Linux target on this machine). The form's temp file is closed by tokio; its
+  that flushed fails there. Run on Linux (local `rust:1.99.1-bookworm`
+  container, no network, wave 13b): the whole suite passes, 516 passed and
+  2 ignored; with `finalize` changed back to `sync_data()` this test alone
+  fails, with `Os { code: 22, kind: InvalidInput }`, while
+  `finalize_is_the_close` still passes. The form's temp file is closed by tokio; its
   `flush` reports a failed write, which refuses the form as Go's
   `file.Close()` error does.
 - **Database error text in a log row.** If the attachment row cannot be
