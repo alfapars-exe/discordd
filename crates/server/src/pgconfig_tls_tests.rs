@@ -145,17 +145,21 @@ async fn server(identity: &Identity) -> u16 {
     port
 }
 
-fn target(port: u16, ca: &str, client: &Identity) -> Target {
+/// The server with this DSN and the three secrets.
+fn target_of(dsn: &str, ca: &str, client: &Identity) -> Result<Target, ConfigError> {
     let env = [
         ("HICHAT_PG_CA_PEM", ca.to_string()),
         ("HICHAT_PG_CERT_PEM", client.cert_pem()),
         ("HICHAT_PG_KEY_PEM", client.key_pem()),
     ];
-    connect_options(
-        &format!("postgres://u:p@127.0.0.1:{port}/d?sslmode=verify-full"),
-        |name| Some(env.iter().find(|(n, _)| *n == name)?.1.clone()),
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
+    connect_options(dsn, |name| {
+        Some(env.iter().find(|(n, _)| *n == name)?.1.clone())
+    })
+}
+
+fn target(port: u16, ca: &str, client: &Identity) -> Target {
+    let dsn = format!("postgres://u:p@127.0.0.1:{port}/d?sslmode=verify-full");
+    target_of(&dsn, ca, client).unwrap_or_else(|e| panic!("{e}"))
 }
 
 async fn connect(target: Target) -> Result<(), sqlx::Error> {
@@ -203,5 +207,39 @@ async fn a_server_of_another_authority_is_refused() {
             ))
         )),
         other => panic!("{other:?}"),
+    }
+}
+
+/// Go's stand-in is the path of a temporary file nobody can guess.
+#[test]
+fn a_fragment_cannot_name_the_secrets() {
+    let ca = Identity::new("ca", None);
+    let with = |fragment: &str| {
+        let dsn = format!("postgres://u:p@h/d?sslmode=verify-full{fragment}");
+        target_of(&dsn, &ca.cert_pem(), &ca).map_or_else(|e| e.0, |_| "ok")
+    };
+    assert_eq!(with(""), "ok");
+    assert_eq!(with("#a&sslrootcert=pem"), INVALID.0);
+    assert_eq!(with("#a&sslrootcert=pem&sslcert=pem&sslkey=pem"), INVALID.0);
+    // A file the fragment names is read, as pgx reads it.
+    let name = format!("hichat-pgconfig-{}.crt", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    std::fs::write(&file, ca.cert_pem()).unwrap();
+    let path = String::from_utf8(gourl::query_escape(file.to_str().unwrap().as_bytes())).unwrap();
+    let result = with(&format!("#a&sslrootcert={path}"));
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(result, "ok");
+}
+
+/// There is no getter, and the options must never be formatted: these hold a
+/// key made for this test.
+#[test]
+fn the_statement_cache_has_pgxs_size() {
+    let ca = Identity::new("ca", None);
+    for (query, want) in [("", 512), ("&statement_cache_capacity=7", 7)] {
+        let dsn = format!("postgres://u:p@h/d?sslmode=verify-full{query}");
+        let target = target_of(&dsn, &ca.cert_pem(), &ca).unwrap_or_else(|e| panic!("{e}"));
+        let text = format!("{:?}", target.options);
+        assert!(text.contains(&format!("statement_cache_capacity: {want},")));
     }
 }

@@ -86,11 +86,13 @@ pub fn connect_options(
         _ => return Err(PEMS_INCOMPLETE),
     };
     let mut dsn = dsn.to_string();
-    if pems.is_some() {
-        // q.Set for the three paths, then the URL written out again. The
-        // values only have to be there: the files are never opened.
-        url.raw_query = with_pem_paths(&url.raw_query);
+    let mut secrets = None;
+    if let Some(pems) = pems {
+        // q.Set for the three paths, then the URL written out again.
+        let path = pem_path().ok_or(INVALID)?;
+        url.raw_query = with_pem_paths(&url.raw_query, &path);
         dsn = String::from_utf8(url.string()).map_err(|_| INVALID)?;
+        secrets = Some((path, pems));
     }
     // url.Values.Get: the first value of a repeated key. pgx uses the last.
     let query = String::from_utf8(url.raw_query).map_err(|_| INVALID)?;
@@ -106,7 +108,7 @@ pub fn connect_options(
     let from_dsn = url_settings(&dsn).ok_or(INVALID)?;
     let mut settings = env_settings(&raw_env);
     settings.extend(from_dsn.clone());
-    let config = parse_config(&settings, pems).ok_or(INVALID)?;
+    let config = parse_config(&settings, secrets).ok_or(INVALID)?;
     let [(host, port)] = config.hosts.as_slice() else {
         return Err(FALLBACK);
     };
@@ -159,9 +161,9 @@ pub fn connect_options(
     };
     options = options.password(&password);
     let no_statements = config.statement_cache.is_some_and(|n| n <= 0);
-    if let Some(capacity) = config.statement_cache.filter(|n| *n > 0) {
-        options = options.statement_cache_capacity(capacity as usize);
-    }
+    // pgx's default (pgx v5.12.0 conn.go:172); sqlx's is 100.
+    let capacity = config.statement_cache.filter(|n| *n > 0).unwrap_or(512);
+    options = options.statement_cache_capacity(capacity as usize);
     // Every parameter pgx does not know is one for the server.
     options = options.options(
         config
@@ -224,11 +226,16 @@ fn find_password(file: &str, wanted: [&str; 4]) -> Option<String> {
     })
 }
 
-/// Stands for the path of a temporary file, which only Go has.
-const PEM_PATH: &str = "pem";
+/// Stands for the path of Go's temporary files. Theirs cannot be guessed
+/// either (os.MkdirTemp), so no DSN can name one.
+fn pem_path() -> Option<String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).ok()?;
+    Some(format!("pem-{:032x}", u128::from_ne_bytes(random)))
+}
 
 /// url.Values.Set of the three paths and Encode: sorted by key.
-fn with_pem_paths(raw: &[u8]) -> Vec<u8> {
+fn with_pem_paths(raw: &[u8], path: &str) -> Vec<u8> {
     let raw = String::from_utf8_lossy(raw);
     let mut values: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     for pair in raw.split('&') {
@@ -241,7 +248,7 @@ fn with_pem_paths(raw: &[u8]) -> Vec<u8> {
         }
     }
     for name in ["sslrootcert", "sslcert", "sslkey"] {
-        values.insert(name.into(), vec![PEM_PATH.into()]);
+        values.insert(name.into(), vec![path.into()]);
     }
     let mut out = Vec::new();
     for (k, list) in &values {
@@ -418,7 +425,7 @@ fn default_host() -> String {
 /// pgx.ParseConfig: None for everything it refuses, and for the settings
 /// that ask for something sqlx cannot do and that must not be ignored
 /// silently (parity-notes/w13-pg-pem.md).
-fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Config> {
+fn parse_config(settings: &Settings, secrets: Option<(String, [Vec<u8>; 3])>) -> Option<Config> {
     let get = |key: &str| settings.get(key).map(String::as_str).unwrap_or("");
     // sqlx has no service files, no channel binding, no choice of
     // authentication method, no protocol above 3.0, and always asks for TLS
@@ -492,30 +499,22 @@ fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Confi
         ) {
             return None;
         }
-        let [ca, cert, key] = match pems {
-            // The DSN's fragment is part of the last value to pgx, which
-            // then looks for a file of another name.
-            Some(pems) => {
-                let moved = |name: &str| get(name) != PEM_PATH;
-                if moved("sslrootcert")
-                    || certmode != "disable" && (moved("sslcert") || moved("sslkey"))
-                {
-                    return None;
-                }
-                pems
-            }
-            None => {
-                let read = |name: &str| std::fs::read(get(name)).ok();
-                // "system" is a file name to std::fs, so it is refused unless
-                // there is such a file: sqlx cannot use the system's roots.
-                let client = |name: &str| match certmode {
-                    "disable" => Some(Vec::new()),
-                    _ => read(name),
-                };
-                [read("sslrootcert")?, client("sslcert")?, client("sslkey")?]
-            }
+        // A secret where its path still stands. The DSN's fragment is part
+        // of the last value to pgx, or sets the paths anew: then it is a
+        // file like any other, there or not. "system" is a file name to
+        // std::fs, so it is refused unless there is such a file: sqlx cannot
+        // use the system's roots.
+        let read = |i: usize, name: &str| match &secrets {
+            Some((path, pems)) if get(name) == path => Some(pems[i].clone()),
+            _ => std::fs::read(get(name)).ok(),
         };
-        let material = Material::new(&ca, (certmode != "disable").then_some((&cert, &key)))?;
+        let ca = read(0, "sslrootcert")?;
+        let client = match certmode {
+            "disable" => None,
+            _ => Some((read(1, "sslcert")?, read(2, "sslkey")?)),
+        };
+        let client = client.as_ref().map(|(cert, key)| (&cert[..], &key[..]));
+        let material = Material::new(&ca, client)?;
         tls = (sslmode == "verify-full").then_some(material);
     }
     let int32 = |key: &str| match settings.get(key) {
@@ -1040,7 +1039,10 @@ mod tests {
     #[test]
     fn secrets_rewrite_the_query_as_go_encodes_it() {
         assert_eq!(
-            with_pem_paths(b"sslmode=verify-full&sslkey=/x&ssl=true&o=a%20b&bad=%zz&x;y=1"),
+            with_pem_paths(
+                b"sslmode=verify-full&sslkey=/x&ssl=true&o=a%20b&bad=%zz&x;y=1",
+                "pem"
+            ),
             b"o=a+b&ssl=true&sslcert=pem&sslkey=pem&sslmode=verify-full&sslrootcert=pem"
         );
     }
