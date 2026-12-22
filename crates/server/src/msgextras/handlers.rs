@@ -347,25 +347,26 @@ pub fn link_preview(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                     "PREVIEW_STOPPING",
                 )
             }
-            Err(PreviewErr::Failure { status, code, kind }) => {
+            Err(PreviewErr::Failure {
+                status,
+                code,
+                kind,
+                cause,
+            }) => {
                 let status =
                     StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 if kind == "cached" {
                     crate::logx::claim_request_error();
                     error_code(status, MSG, code)
                 } else {
-                    // ErrorCtxCode with the handler's extras. The upstream
-                    // cause's text is not kept (only the timeout's is fixed).
+                    // ErrorCtxCode with the handler's extras; the error is
+                    // previewFailure's `code: cause`.
                     if status.is_server_error()
                         && let Some(rec) = crate::logx::diagnostic_rec(
                             status.as_u16(),
                             code,
                             kind,
-                            &if kind == "timeout" {
-                                format!("{code}: preview upstream timed out")
-                            } else {
-                                format!("{code}: ")
-                            },
+                            &format!("{code}: {cause}"),
                         )
                     {
                         let host = super::gourl::parse(&raw)

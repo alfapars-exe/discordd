@@ -661,6 +661,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "hyper",
+ "idna",
  "image",
  "regex",
  "rustls",
