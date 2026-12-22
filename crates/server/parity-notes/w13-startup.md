@@ -73,6 +73,15 @@ library line either: sqlx, hyper and the other crates log through the
 `log`/`tracing` facades, and no logger or subscriber is installed. A LiveKit-enabled
 start and a handler panic were not compared.
 
+Legacy `msg k=v` lines (startup.rs, voice/collector.rs, ops/backup.rs)
+go through `logx::line`, which splits the message from the attributes; an
+unquoted `err=` takes the rest of the line, so a database error with spaces
+and quotes stays one attribute as in Go's record (startup.mjs reads the
+message of `failed to update empty-ID livekit instance` and `failed to
+update server livekit refs`; without this they were left out). Runtime
+lines outside these scenarios that other modules still print with
+`eprintln!` in the older `LEVEL component msg` form were not converted.
+
 Not ported, documented:
 
 - HICHAT_MAINTENANCE's listener (main.go:53-57): not used by any deploy

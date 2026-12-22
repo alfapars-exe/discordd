@@ -854,6 +854,11 @@ fn parse_attrs(mut rest: &str) -> Option<Vec<(String, Val)>> {
             let quoted = &rest[..=end];
             rest = &rest[end + 1..];
             Val::Str(unquote_debug(quoted)?)
+        } else if key == "err" {
+            // An unquoted error text (`err={e}`, always last) runs to the
+            // end of the line: a database error has spaces and quotes.
+            let v = std::mem::take(&mut rest);
+            Val::Str(v.to_string())
         } else {
             let end = rest.find(' ').unwrap_or(rest.len());
             let v = &rest[..end];
@@ -1271,6 +1276,20 @@ mod tests {
         assert_eq!(a[1].1, Val::Str("b=c".into()));
         // A space-separated tail that is not all key=value stays in the message.
         assert_eq!(split_line("a b=c d").0, "a b=c d");
+        // startup.rs's `err={e}` with a database error: Go's record has the
+        // message alone and the whole text under err.
+        let (m, a) = split_line(
+            r#"failed to update server livekit refs table=servers err=error returned from database: update or delete on table "livekit_instances" violates foreign key constraint"#,
+        );
+        assert_eq!(m, "failed to update server livekit refs");
+        assert_eq!(a[0].1, Val::Str("servers".into()));
+        assert_eq!(
+            a[1],
+            (
+                "err".to_string(),
+                Val::Str(r#"error returned from database: update or delete on table "livekit_instances" violates foreign key constraint"#.into())
+            )
+        );
     }
 
     #[test]
