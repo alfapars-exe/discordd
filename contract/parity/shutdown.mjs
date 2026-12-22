@@ -13,6 +13,14 @@
 //   ws          WebSocket clients, two of them in a voice channel on a fake
 //               LiveKit: how each socket ends (close frame or not), the
 //               LiveKit calls the stop makes, the presence rows it leaves
+//   window      the server still serves between the signal and the drain:
+//               a voice activity write is held on a locked servers row, so
+//               the stop waits in stopHubCallbacks (up to its five seconds)
+//               with the listener open; a new connection's link preview
+//               answers 503 PREVIEW_STOPPING (LinkPreview.Stop ran) and
+//               /api/health answers as usual; once the row is released the
+//               stop goes on. A server that stops accepting at the signal
+//               refuses both.
 //   drain       a request whose body is still arriving: more events during
 //               the drain (ignored), the listener closed, an idle
 //               keep-alive connection closed at once, the answer once the
@@ -34,6 +42,7 @@
 // and rustc to build the launcher (tools/ctrlrun.rs) on first use.
 import http from "node:http";
 import net from "node:net";
+import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ctrlrun } from "./ctrlrun.mjs";
@@ -216,6 +225,50 @@ try {
     out.ws = { exit: r.exit, records: r.records, voiceStatesBefore: voiceBefore, statusBefore, statusAfter: q(`SELECT username, status FROM users ORDER BY username`),
       sockets: Object.fromEntries(Object.entries(ends).map(([u, e]) => [u, { closeFrame: c[u].closed, socket: e.socket, frames: c[u].take().map((f) => f.op).sort() }])),
       livekit: [...livekitCalls].sort(), tables: h.tables() };
+  }
+
+  // ================= serving between the signal and the drain =================
+  await h.restart({ LIVEKIT_URL: LK, LIVEKIT_API_KEY: "devkey", LIVEKIT_API_SECRET: "devsecret-0123456789abcdef0123456789", ALLOW_LIVEKIT_INSTANCE_CREATION: "true" });
+  {
+    const ws = wsClients(h, port);
+    const alice = await ws.open("alice");
+    await sleep(500);
+    // The servers row the activity write updates last is held by another
+    // session; reads of it are not blocked.
+    const locker = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q(`SELECT current_database()`), "-At"],
+      { stdio: ["pipe", "pipe", "ignore"] });
+    const lockerClosed = new Promise((res) => locker.on("close", res));
+    let lockOut = "";
+    locker.stdout.on("data", (d) => { lockOut += d; });
+    locker.stdin.write("BEGIN;\nSELECT id FROM servers WHERE id = 's1' FOR UPDATE;\nSELECT 'locked';\n");
+    for (let i = 0; i < 100 && !lockOut.includes("locked"); i++) await sleep(100);
+    alice.send({ op: "voice_join", d: { channel_id: "v1", is_muted: false, is_deafened: false } });
+    await sleep(1000);
+    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
+    alice.take();
+    const fresh = async (path, headers = {}) => {
+      const extra = Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join("");
+      let c;
+      try { c = await rawConn(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${P}\r\n${extra}\r\n`); } catch (e) { return `no connection: ${e.code}`; }
+      for (let i = 0; i < 60 && !c.data.includes("\r\n\r\n"); i++) await sleep(50);
+      const a = answerOf(c);
+      const body = c.data.split("\r\n\r\n").slice(1).join("\r\n\r\n");
+      let code = null;
+      try { code = JSON.parse(body.slice(body.indexOf("{"), body.lastIndexOf("}") + 1)).code ?? null; } catch {}
+      c.sock.destroy();
+      return a ? { status: a.status, connection: a.connection, code } : `no answer (${c.ended ?? "open"})`;
+    };
+    const previewPath = `/api/link-preview?url=${encodeURIComponent("https://example.com/window")}`;
+    const r = await stopWith("break", async (t0, proc) => {
+      await sleep(1000);
+      const during = { preview: await fresh(previewPath, as("carol")), health: await fresh("/api/health"), alive: proc.exitCode === null };
+      const releasedAt = Date.now() - t0;
+      locker.stdin.end("ROLLBACK;\n\\q\n");
+      return { during, releasedAt };
+    });
+    await lockerClosed;
+    out.window = { writeHeld: held, exit: r.exit, records: r.records, during: r.during, exitedAfterRelease: r.end.ms >= r.releasedAt,
+      quickAfterRelease: r.end.ms - r.releasedAt < 3000, lastVoiceActivitySet: q(`SELECT last_voice_activity IS NOT NULL FROM servers WHERE id='s1'`) };
   }
 
   // ================= the drain: a request in flight that completes =================
