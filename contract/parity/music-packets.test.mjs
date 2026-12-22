@@ -30,6 +30,10 @@ test("injected frames are left out and late records find their place", () => {
   const [a, b, c] = lines("a0", "a1", "a2");
   assert.deepEqual(played([a, { ...line(undefined, 9), sif: true, n: undefined }, c, { ...b, late: true }], [run("a", 3)]), [null, [[0, 0, 3, 0]]]);
 });
+test("what the bot sends after the last listener left does not count", () => {
+  const mark = { ev: "mark", label: "leave", at_us: 30000 };
+  assert.deepEqual(played([...lines("a0", "a1"), mark, line(null, 2, { kid: 0 })], [run("a", 3)]), [null, [[0, 0, 2, 1]]]);
+});
 test("headers", () => {
   const good = headers(publications(lines("a0", "a1", "a2")));
   assert.deepEqual([good.sequenceSteps, good.timestampSteps, good.markers, good.headerExtensions, good.e2ee.overheads, good.e2ee.kids], [[1], [960], [false], [], [30], [0]]);

@@ -117,7 +117,8 @@ fn main() {
             .open(path)
     {
         let line: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
-        let _ = writeln!(f, "[\"ffmpeg\",{}]", line.join(","));
+        // One write: both tools append to the log at once.
+        let _ = f.write_all(format!("[\"ffmpeg\",{}]\n", line.join(",")).as_bytes());
     }
     if let Some(ffmpeg) = std::env::var_os("MUSIC_AUDIO_FFMPEG_REAL") {
         real(&ffmpeg, &args);

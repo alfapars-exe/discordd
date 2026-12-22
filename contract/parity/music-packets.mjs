@@ -31,10 +31,17 @@ export function readRuns(dir) {
 // The bot's packets by publication (track sid), without the frames the
 // LiveKit server injects, in the order they came. A packet that waited for
 // its key is written later, so `n` decides.
+//
+// Nothing after a `leave` mark counts (`afterLeave`): when the last
+// listener leaves the channel its room key is dropped, and until the bot is
+// gone both servers' bots may still send under a new one with index 0 that
+// nobody is told (voice_e2ee.go:74-95, music_bot_e2ee.go:31-48).
+const leaveMark = (lines) => lines.find((l) => l.ev === "mark" && l.label === "leave")?.at_us ?? Infinity;
+export const afterLeave = (lines) => { const t = leaveMark(lines); return lines.filter((l) => l.ev === "packet" && !l.sif && l.at_us > t); };
 export function publications(lines) {
-  const by = new Map();
+  const by = new Map(), until = leaveMark(lines);
   for (const l of lines) {
-    if (l.ev !== "packet" || l.sif || !l.identity.startsWith("__music_bot__")) continue;
+    if (l.ev !== "packet" || l.sif || l.at_us > until || !l.identity.startsWith("__music_bot__")) continue;
     if (!by.has(l.sid)) by.set(l.sid, []);
     by.get(l.sid).push(l);
   }
@@ -123,9 +130,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const pubs = publications(lines), runs = readRuns(dir);
   const { played, problem } = follow(pubs, runs);
+  // Where a second or more passed between two packets of a run: a pause.
+  const pauses = (packets) => packets.slice(1).flatMap((p, i) => (p.at_us - packets[i].at_us > 1e6 ? [p.at_us - 5e5] : []));
   for (const c of played) {
     const { packets, ...rest } = c;
-    console.log(JSON.stringify({ ...rest, ...rounded(pacing(packets)) }));
+    console.log("received", JSON.stringify({ ...rest, ...rounded(pacing(packets, pauses(packets))) }));
   }
   console.log(JSON.stringify(headers(pubs)));
   // The same runs seen elsewhere, where the bot's first and last packets
@@ -140,7 +149,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       }).join(" "));
     }
   };
-  const pauses = (packets) => packets.slice(1).flatMap((p, i) => (p.at_us - packets[i].at_us > 1e6 ? [p.at_us - 5e5] : []));
   if (sniff) {
     const by = new Map();
     for (const l of readFileSync(sniff, "utf8").split("\n").filter(Boolean).map((x) => JSON.parse(x))) {
@@ -151,7 +159,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     // SRTP adds a tag of 16 to the frame: the sizes tell which stream is
     // which publication, and where the listener's first packet is in it.
     const first = (s, pub) => s.findIndex((_, k) => pub.length + k <= s.length && pub.every((p, i) => s[k + i].srtp_len === p.len + 16));
-    const streams = pubs.map((pub) => [...by.values()].find((s) => first(s, pub) >= 0) ?? []);
+    const streams = [];
+    for (const pub of pubs) streams.push([...by.values()].find((s) => !streams.includes(s) && first(s, pub) >= 0) ?? []);
     elsewhere("sniffed", streams, first);
     for (const s of streams) console.log("sniffed headers:", JSON.stringify({ markers: distinct(s.map((p) => p.m)), pt: distinct(s.map((p) => p.pt)), ext: distinct(s.flatMap((p) => p.ext_ids)),
       sequenceSteps: distinct(s.slice(1).map((p, i) => (p.seq - s[i].seq) & 0xffff)), timestampSteps: distinct(s.slice(1).map((p, i) => (p.ts - s[i].ts) >>> 0)) }));

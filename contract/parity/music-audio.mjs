@@ -46,6 +46,8 @@
 //                               so that its pages are logged too
 //   MUSIC_AUDIO_PAGE_LOG        optional: a directory that keeps the page logs
 //                               (emptied first)
+//   MUSIC_AUDIO_KEEP_LINES      optional: a file that keeps the listener's lines
+//   MUSIC_AUDIO_KEEP_LOG        optional: a file that keeps the server's log
 //   MUSIC_AUDIO_CONTAINER       optional: a running Linux container of your own in
 //                               which the server (<server-exe> is its path there),
 //                               the tools and the listener run instead (harness.mjs,
@@ -53,13 +55,13 @@
 //                               network, so MUSIC_AUDIO_LIVEKIT_URL is the same
 //                               inside and outside. MUSIC_AUDIO_TOOLS is then the
 //                               directory there with yt-dlp, ffmpeg, music-subscriber
-//                               and an empty `deno`, and MUSIC_AUDIO_SHARED="here=there"
-//                               a directory both see, for the logs
+//                               and an empty `deno`; the logs are written in its own
+//                               /tmp and copied out
 // yt-dlp is always the stand-in (the servers accept only YouTube URLs, and
 // nothing here may fetch from the network). Both servers resolve
 // www.youtube.com through the system resolver before a track plays (their
 // URL guard); that lookup is the only thing that leaves this machine.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import dns from "node:dns/promises";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -67,7 +69,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { open } from "./harness.mjs";
-import { follow, headers, pacing, publications, readRuns, rounded } from "./music-packets.mjs";
+import { afterLeave, follow, headers, pacing, publications, readRuns, rounded } from "./music-packets.mjs";
 import { wsClients } from "./wsclient.mjs";
 
 const [exe, port, mode] = process.argv.slice(2);
@@ -80,7 +82,6 @@ if (!LK_KEY || !LK_SECRET) throw new Error("set MUSIC_AUDIO_LIVEKIT_KEY and MUSI
 if (!/^ws:\/\/(127\.0\.0\.1|localhost):/.test(LK)) throw new Error("MUSIC_AUDIO_LIVEKIT_URL must be a LiveKit on this machine");
 const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(root, "crates", "server", "tools", "music-audio", "target", "release");
 const container = process.env.MUSIC_AUDIO_CONTAINER ?? null;
-const [sharedHere, sharedThere] = (process.env.MUSIC_AUDIO_SHARED ?? "=").split("=");
 if (!container) for (const t of ["yt-dlp.exe", "ffmpeg.exe", "music-subscriber.exe"]) {
   if (!existsSync(join(tools, t))) throw new Error(`${join(tools, t)} is missing: build crates/server/tools/music-audio (crates/server/README.md) or set MUSIC_AUDIO_TOOLS`);
 }
@@ -90,7 +91,7 @@ const raw = (name, v) => process.stderr.write(`${name}: ${typeof v === "string" 
 try { await dns.lookup("www.youtube.com"); } catch { throw new Error("www.youtube.com does not resolve: the servers' URL guard would refuse every track"); }
 
 // ---- the tools first on PATH
-const bin = join(container ? sharedHere : tmpdir(), `hichat-parity-music-audio-${process.pid}`);
+const bin = join(tmpdir(), `hichat-parity-music-audio-${process.pid}`);
 rmSync(bin, { recursive: true, force: true });
 mkdirSync(bin, { recursive: true });
 process.on("exit", () => rmSync(bin, { recursive: true, force: true }));
@@ -114,9 +115,14 @@ const argvLog = join(bin, "argv.log");
 process.env.MUSIC_AUDIO_ARGV_LOG = argvLog;
 delete process.env.HICHAT_MUSIC_WORKER_TOKEN;
 
-const there = (p) => p.replace(sharedHere, sharedThere).replaceAll("\\", "/");
+// The logs of a server in a container: a shared directory would do, but its
+// writes are slow and two programs' lines in one file overwrite each other.
+const INSIDE = "/tmp/music-audio";
+const docker = (...args) => { const r = spawnSync("docker", args, { encoding: "utf8" }); if (r.status !== 0) throw new Error(`docker ${args[0]}: ${r.stderr}`); };
+const fetchLogs = () => { if (container) { docker("cp", `${container}:${INSIDE}/pages/.`, pageLog); docker("cp", `${container}:${INSIDE}/argv.log`, argvLog); } };
+if (container) docker("exec", container, "sh", "-c", `rm -rf ${INSIDE}; mkdir -p ${INSIDE}/pages; : > ${INSIDE}/argv.log`);
 const h = await open(exe, port, container ? { container: { name: container, env: { PATH: `${tools}:/usr/local/bin:/usr/bin:/bin`,
-  MUSIC_AUDIO_ARGV_LOG: there(argvLog), MUSIC_AUDIO_PAGE_LOG: there(pageLog), HICHAT_PUMP_LOG: process.env.HICHAT_PUMP_LOG ?? "" } } } : {});
+  MUSIC_AUDIO_ARGV_LOG: `${INSIDE}/argv.log`, MUSIC_AUDIO_PAGE_LOG: `${INSIDE}/pages`, HICHAT_PUMP_LOG: process.env.HICHAT_PUMP_LOG ?? "" } } } : {});
 const { q, call, anon, users, as } = h;
 const ws = wsClients(h, port);
 
@@ -241,6 +247,7 @@ const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
 // ---- the packets against ffmpeg's pages
 const heardPackets = () => publications(ear.lines);
 const samePages = (what) => {
+  fetchLogs();
   const pubs = heardPackets(), runs = readRuns(pageLog);
   const f = follow(pubs, runs);
   if (f.problem) {
@@ -496,6 +503,7 @@ try {
   };
   out.packets.e2ee.everyKidIsItsEpoch = [out.key0, out.key1, out.key2].every((k) => k.index === k.epoch % 256)
     && JSON.stringify(out.packets.e2ee.kids) === JSON.stringify([out.key0, out.key1, out.key2].map((k) => k.index));
+  raw("packets after the last listener left, with their key index", afterLeave(ear.lines).map((l) => l.kid));
   raw("packets per run", got.map(({ packets, ...g }, i) => ({ run: RUNS[i]?.[0], ...g, packets: packets.length, bytesPerSecond: Math.round(bytes(packets) / packets.length * 50) })));
   // The first publication's times around the pause. A packet sent before
   // Pause was answered may still be under way for a moment.
@@ -618,6 +626,7 @@ try {
       || '|' || replace(replace(COALESCE(metadata::json->>'error', metadata::json->>'err', ''), E'\\n', ' '), E'\\r', '') FROM app_logs
     WHERE ${logWhere} ORDER BY id`).split("\n").filter(Boolean);
   out.appLogs = logs.map((l) => anon(l).replace(/\bpid \d+/g, "pid N")).sort();
+  fetchLogs();
   const argv = existsSync(argvLog) ? readFileSync(argvLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const version = (a) => a.length === 2 && /^--?version$/.test(a[1]);
   out.ytDlpCalls = argv.filter((a) => a[0] === "yt-dlp" && !version(a)).map((a) => a.slice(1).join(" "));
@@ -639,5 +648,6 @@ try {
   if (ear) await ear.quit();
   ws.closeAll();
 }
+if (process.env.MUSIC_AUDIO_KEEP_LINES && ear) writeFileSync(process.env.MUSIC_AUDIO_KEEP_LINES, ear.lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
 if (process.env.MUSIC_AUDIO_KEEP_LOG) writeFileSync(process.env.MUSIC_AUDIO_KEEP_LOG, h.log());
 h.done(out);

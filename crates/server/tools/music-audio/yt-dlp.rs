@@ -81,7 +81,8 @@ fn main() {
             .open(path)
     {
         let line: Vec<String> = args.iter().map(|a| json_string(a)).collect();
-        let _ = writeln!(f, "[\"yt-dlp\",{}]", line.join(","));
+        // One write: both tools append to the log at once.
+        let _ = f.write_all(format!("[\"yt-dlp\",{}]\n", line.join(",")).as_bytes());
     }
     if args.iter().any(|a| a == "--version") {
         println!("2026.10.21");

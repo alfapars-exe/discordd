@@ -18,7 +18,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // `opts.container`: the server is a Linux program in a running container of
 // your own that has the port published (0.0.0.0 inside, 127.0.0.1 here);
 // `exe` is its path in there. `{ name, env }`: `env` is what it gets besides
-// the server's settings.
+// the server's settings. The database's certificates name 127.0.0.1: the
+// container needs their directory mounted at /pg and the database's port
+// relayed to the host on its own 127.0.0.1.
 export async function open(exe, port, opts = {}) {
   const container = process.env.HICHAT_E2E_PG_CONTAINER;
   if (!container) throw new Error("set HICHAT_E2E_PG_CONTAINER");
@@ -53,8 +55,8 @@ export async function open(exe, port, opts = {}) {
       LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development", ...opts.env, ...extraEnv };
     let [cmd, args] = opts.wrap ? [resolve(opts.wrap), [resolve(exe)]] : [resolve(exe), []];
     if (opts.container) {
-      const inside = { ...env, SERVER_HOST: "0.0.0.0", DATABASE_URL: url.replace(/@(127\.0\.0\.1|localhost):/, "@host.docker.internal:"), ...opts.container.env };
-      [cmd, args] = ["docker", ["exec", ...Object.keys(inside).flatMap((k) => ["-e", k]), "-w", "/tmp", opts.container.name, "sh", "-c", "echo $$ > /tmp/server.pid; exec \"$0\"", exe]];
+      const inside = { ...env, SERVER_HOST: "0.0.0.0", DATABASE_URL: url.replace(/(sslrootcert|sslcert|sslkey)=[^&]*(\/|%2F)/g, "$1=/pg/"), ...opts.container.env };
+      [cmd, args] = ["docker", ["exec", ...Object.keys(inside).flatMap((k) => ["-e", k]), ...(opts.container.env?.PATH ? ["-e", `PATH=${opts.container.env.PATH}`] : []), "-w", "/tmp", opts.container.name, "sh", "-c", "echo $$ > /tmp/server.pid; exec \"$0\"", exe]];
       Object.assign(env, inside);
     }
     server = spawn(cmd, args, { cwd: runDir, env: { ...process.env, ...env, ...(opts.container ? { PATH: process.env.PATH } : {}) }, stdio: [opts.wrap ? "pipe" : "ignore", fd, fd] });
