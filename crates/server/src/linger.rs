@@ -383,9 +383,9 @@ struct Deadlines {
     /// The tasks blocked in a read and in a write, woken by `kill`.
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
-    /// What to run when the request in hand is over: its response is on
-    /// the socket, or the connection is gone ([`at_request_end`]).
-    at_end: Option<Box<dyn FnOnce() + Send>>,
+    /// The head gate's word on the next request: its target is absolute
+    /// with no path (r.URL.Path ""), which the http crate reads as "/".
+    empty_path: bool,
 }
 
 /// One connection's deadlines, shared by its stream and `web::entry`.
@@ -415,7 +415,7 @@ impl Conn {
                 closing: false,
                 read_waker: None,
                 write_waker: None,
-                at_end: None,
+                empty_path: false,
             }),
             accepted: unix_now(),
             server: server.cloned(),
@@ -444,16 +444,13 @@ impl Conn {
 
     /// c.rwc.Close() from the server's side.
     fn kill(&self) {
-        let (read, write, at_end) = {
+        let (read, write) = {
             let mut d = self.lock();
             d.killed = true;
-            (d.read_waker.take(), d.write_waker.take(), d.at_end.take())
+            (d.read_waker.take(), d.write_waker.take())
         };
         for waker in [read, write].into_iter().flatten() {
             waker.wake();
-        }
-        if let Some(f) = at_end {
-            f();
         }
     }
 
@@ -486,35 +483,9 @@ impl Conn {
             .is_some_and(|s| s.shutting_down.load(Ordering::SeqCst))
     }
 
-    /// Runs `f` when the request in hand is over (see `Deadlines::at_end`);
-    /// at once when it already is.
-    fn at_request_end(&self, turn: u64, f: Box<dyn FnOnce() + Send>) {
-        let mut d = self.lock();
-        if d.turn == turn && d.phase == Phase::Request && !d.killed && !d.hijacked {
-            let previous = d.at_end.replace(f);
-            drop(d);
-            if let Some(previous) = previous {
-                previous();
-            }
-        } else {
-            drop(d);
-            f();
-        }
-    }
-
-    /// The connection is gone (its stream was dropped).
-    fn gone(&self) {
-        let at_end = self.lock().at_end.take();
-        if let Some(f) = at_end {
-            f();
-        }
-    }
-
     /// readRequest returned: the head is parsed and the handler is about to
     /// run. Returns the request's turn for the later reports.
     pub fn request_started(&self) -> u64 {
-        // A previous request's end that no flush reported.
-        self.gone();
         let mut d = self.lock();
         let now = Instant::now();
         // A request whose head the stream never saw arrive on its own (it
@@ -583,16 +554,10 @@ impl Conn {
 
     /// The connection was hijacked (a 101): no HTTP deadline applies again.
     pub fn hijack(&self) {
-        let at_end = {
-            let mut d = self.lock();
-            d.hijacked = true;
-            d.read = None;
-            d.write = None;
-            d.at_end.take()
-        };
-        if let Some(f) = at_end {
-            f();
-        }
+        let mut d = self.lock();
+        d.hijacked = true;
+        d.read = None;
+        d.write = None;
     }
 
     /// `n` bytes arrived.
@@ -631,12 +596,26 @@ impl Conn {
             d.phase = Phase::Idle;
             d.read = Some(now + d.timeouts.idle);
         }
-        let (read, at_end) = (d.read, d.at_end.take());
+        let (read, waker) = (d.read, d.read_waker.take());
         drop(d);
-        if let Some(f) = at_end {
-            f();
+        // A refusal of the next head waits for this answer (`HeadGate`).
+        if let Some(waker) = waker {
+            waker.wake();
         }
         read
+    }
+
+    fn is_hijacked(&self) -> bool {
+        self.lock().hijacked
+    }
+
+    /// The gate's word on the head it let through (see `Deadlines`).
+    fn set_empty_path(&self, empty: bool) {
+        self.lock().empty_path = empty;
+    }
+
+    fn take_empty_path(&self) -> bool {
+        std::mem::take(&mut self.lock().empty_path)
     }
 
     fn read_deadline(&self) -> Option<Instant> {
@@ -674,6 +653,21 @@ fn arm(timer: &mut Option<Pin<Box<Sleep>>>, at: Instant, cx: &mut Context<'_>) -
 
 // ---------------------------------------------------------------- the stream
 
+/// net.ListenConfig's keep-alive on an accepted socket (newTCPConn with
+/// KeepAlive 0, KeepAliveConfig unset: net/dial.go defaultTCPKeepAliveIdle
+/// and Interval 15 s, Count 9; tcpsockopt_windows.go sets all three).
+const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(15);
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const KEEP_ALIVE_COUNT: u32 = 9;
+
+fn set_keep_alive(stream: &TcpStream) {
+    let keep_alive = socket2::TcpKeepalive::new()
+        .with_time(KEEP_ALIVE_IDLE)
+        .with_interval(KEEP_ALIVE_INTERVAL)
+        .with_retries(KEEP_ALIVE_COUNT);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keep_alive);
+}
+
 enum State {
     Open,
     Waiting(Pin<Box<Sleep>>),
@@ -688,6 +682,165 @@ pub struct LingerStream {
     tracked: Option<u64>,
     read_timer: Option<Pin<Box<Sleep>>>,
     write_timer: Option<Pin<Box<Sleep>>>,
+    gate: HeadGate,
+}
+
+/// Where the head gate is in the byte stream (see `conn_head`).
+enum Gate {
+    /// The next bytes are a request head: they are held until it is
+    /// complete and judged.
+    Head,
+    /// A head went through: this many bytes of its body go on to hyper
+    /// before the next head; None until the end of the response (a
+    /// chunked body whose framing the gate could not follow).
+    Body(Option<u64>),
+    /// A chunked body: it goes on to hyper as far as its framing is
+    /// followed, and the next head starts after its last chunk and
+    /// trailer.
+    Chunked(Chunk),
+    /// Go's answer to a refused head is being written.
+    Refusing {
+        answer: Vec<u8>,
+        written: usize,
+        lingers: bool,
+    },
+    /// After a refusal: the connection reads as ended.
+    Refused,
+    /// A CONNECT went through, or the connection was hijacked: the gate
+    /// stands aside for good.
+    Off,
+}
+
+struct HeadGate {
+    at: Gate,
+    /// Bytes read from the socket and not handed on yet.
+    pending: Vec<u8>,
+    /// Bytes for hyper (a head as it came, or as rewritten).
+    out: Vec<u8>,
+    /// The client closed its side.
+    eof: bool,
+    /// The last request was a POST (leading CR/LF after it are skipped).
+    after_post: bool,
+    /// A head went through and its answer is not on the socket yet.
+    in_flight: bool,
+}
+
+impl HeadGate {
+    fn new() -> HeadGate {
+        HeadGate {
+            at: Gate::Head,
+            pending: Vec::new(),
+            out: Vec::new(),
+            eof: false,
+            after_post: false,
+            in_flight: false,
+        }
+    }
+}
+
+/// Where a chunked body (net/http/internal/chunked.go) is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chunk {
+    /// In a chunk-size line: the size so far, and whether its digits ended
+    /// (an extension or the line end follows).
+    Size {
+        size: u64,
+        digits: usize,
+        ended: bool,
+    },
+    /// In a chunk's data: this many bytes left.
+    Data(u64),
+    /// After a chunk's data, up to its line end.
+    DataEnd,
+    /// In the trailer: the length of the line so far (an empty line ends
+    /// the body).
+    Trailer(usize),
+    Done,
+    /// The framing is not one a reader accepts: hyper finds that out.
+    Bad,
+}
+
+impl Chunk {
+    fn new() -> Chunk {
+        Chunk::Size {
+            size: 0,
+            digits: 0,
+            ended: false,
+        }
+    }
+
+    /// Follows the framing through `bytes`: how many of them belong to the
+    /// body (all of them unless it ended inside them).
+    fn advance(&mut self, bytes: &[u8]) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            match *self {
+                Chunk::Done | Chunk::Bad => return i,
+                Chunk::Data(left) => {
+                    // A whole run of data at once.
+                    let take = (bytes.len() - i).min(usize::try_from(left).unwrap_or(usize::MAX));
+                    let left = left - take as u64;
+                    *self = if left == 0 {
+                        Chunk::DataEnd
+                    } else {
+                        Chunk::Data(left)
+                    };
+                    i += take;
+                    continue;
+                }
+                _ => {}
+            }
+            let b = bytes[i];
+            *self = match *self {
+                Chunk::Size {
+                    size,
+                    digits,
+                    ended,
+                } => match b {
+                    b'\n' if digits == 0 => Chunk::Bad,
+                    b'\n' if size == 0 => Chunk::Trailer(0),
+                    b'\n' => Chunk::Data(size),
+                    _ if !ended && b.is_ascii_hexdigit() && digits < 16 => Chunk::Size {
+                        size: size << 4 | u64::from((b as char).to_digit(16).unwrap_or(0)),
+                        digits: digits + 1,
+                        ended,
+                    },
+                    _ if digits == 0 || (!ended && b.is_ascii_hexdigit()) => Chunk::Bad,
+                    _ => Chunk::Size {
+                        size,
+                        digits,
+                        ended: true,
+                    },
+                },
+                Chunk::DataEnd => match b {
+                    b'\n' => Chunk::new(),
+                    b'\r' => Chunk::DataEnd,
+                    _ => Chunk::Bad,
+                },
+                Chunk::Trailer(len) => match b {
+                    b'\n' if len == 0 => Chunk::Done,
+                    b'\n' => Chunk::Trailer(0),
+                    b'\r' => Chunk::Trailer(len),
+                    _ => Chunk::Trailer(len + 1),
+                },
+                other => other,
+            };
+            i += 1;
+            if *self == Chunk::Done {
+                return i;
+            }
+        }
+        i
+    }
+}
+
+/// Hands as much of `from` to hyper as fits (at most `limit`); what was
+/// handed over is removed.
+fn hand_over(from: &mut Vec<u8>, buf: &mut ReadBuf<'_>, limit: usize) -> usize {
+    let n = from.len().min(buf.remaining()).min(limit);
+    buf.put_slice(&from[..n]);
+    from.drain(..n);
+    n
 }
 
 impl Drop for LingerStream {
@@ -695,7 +848,6 @@ impl Drop for LingerStream {
         if let (Some(id), Some(server)) = (self.tracked, &self.conn.server) {
             server.conns().remove(&id);
         }
-        self.conn.gone();
     }
 }
 
@@ -703,6 +855,7 @@ impl LingerStream {
     fn new(inner: TcpStream, timeouts: Timeouts, server: Option<&Arc<Server>>) -> Self {
         // newTCPConn: setNoDelay(fd, true).
         let _ = inner.set_nodelay(true);
+        set_keep_alive(&inner);
         let conn = Arc::new(Conn::new(timeouts, server));
         let tracked = server.map(|s| s.track(&conn));
         LingerStream {
@@ -712,6 +865,178 @@ impl LingerStream {
             tracked,
             read_timer: None,
             write_timer: None,
+            gate: HeadGate::new(),
+        }
+    }
+
+    /// A read from the socket under the read deadline.
+    fn poll_socket(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.conn.is_killed() {
+            return Poll::Ready(Err(closed()));
+        }
+        let deadline = self.conn.read_deadline();
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return Poll::Ready(Err(timed_out()));
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let n = buf.filled().len() - before;
+                if n > 0 {
+                    self.conn.received(n);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => match deadline {
+                Some(at) if arm(&mut self.read_timer, at, cx) => Poll::Ready(Err(timed_out())),
+                _ if self.conn.park(cx, true) => Poll::Ready(Err(closed())),
+                _ => Poll::Pending,
+            },
+        }
+    }
+
+    /// Reads more of the socket into the gate's pending bytes (or notes
+    /// the end of the client's side).
+    fn fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut scratch = [0u8; 16 << 10];
+        let mut tmp = ReadBuf::new(&mut scratch);
+        ready!(self.poll_socket(cx, &mut tmp))?;
+        if tmp.filled().is_empty() {
+            self.gate.eof = true;
+        }
+        self.gate.pending.extend_from_slice(tmp.filled());
+        Poll::Ready(Ok(()))
+    }
+
+    /// The read hyper makes, through the head gate: every request head is
+    /// judged by net/http's rules before hyper sees it (`conn_head`).
+    fn poll_gated(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if !self.gate.out.is_empty() {
+                hand_over(&mut self.gate.out, buf, usize::MAX);
+                return Poll::Ready(Ok(()));
+            }
+            // A WebSocket (any hijacked) connection is not HTTP any more.
+            if self.conn.is_hijacked() {
+                self.gate.at = Gate::Off;
+            }
+            match &mut self.gate.at {
+                Gate::Off | Gate::Body(None) => {
+                    if !self.gate.pending.is_empty() {
+                        hand_over(&mut self.gate.pending, buf, usize::MAX);
+                        return Poll::Ready(Ok(()));
+                    }
+                    return self.poll_socket(cx, buf);
+                }
+                Gate::Body(Some(0)) | Gate::Chunked(Chunk::Done) => self.gate.at = Gate::Head,
+                Gate::Chunked(Chunk::Bad) => self.gate.at = Gate::Body(None),
+                Gate::Chunked(chunk) => {
+                    if !self.gate.pending.is_empty() {
+                        let room = self.gate.pending.len().min(buf.remaining());
+                        let n = chunk.advance(&self.gate.pending[..room]);
+                        hand_over(&mut self.gate.pending, buf, n);
+                        if n > 0 {
+                            return Poll::Ready(Ok(()));
+                        }
+                        continue;
+                    }
+                    if self.gate.eof {
+                        return Poll::Ready(Ok(()));
+                    }
+                    ready!(self.fill(cx))?;
+                }
+                Gate::Body(Some(left)) => {
+                    if !self.gate.pending.is_empty() {
+                        let limit = usize::try_from(*left).unwrap_or(usize::MAX);
+                        let n = hand_over(&mut self.gate.pending, buf, limit);
+                        *left -= n as u64;
+                        return Poll::Ready(Ok(()));
+                    }
+                    if self.gate.eof {
+                        return Poll::Ready(Ok(()));
+                    }
+                    ready!(self.fill(cx))?;
+                }
+                Gate::Refused => return Poll::Ready(Ok(())),
+                Gate::Refusing {
+                    answer,
+                    written,
+                    lingers,
+                } => {
+                    while *written < answer.len() {
+                        let n =
+                            ready!(Pin::new(&mut self.inner).poll_write(cx, &answer[*written..]))?;
+                        if n == 0 {
+                            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                        }
+                        *written += n;
+                    }
+                    // conn.serve returns: a plain close, or for the 431
+                    // closeWriteAndWait (poll_shutdown's FIN and wait).
+                    if !*lingers {
+                        self.state = State::Closed;
+                    }
+                    self.gate.at = Gate::Refused;
+                }
+                Gate::Head => {
+                    if self.gate.pending.is_empty() {
+                        if self.gate.eof {
+                            return Poll::Ready(Ok(()));
+                        }
+                        ready!(self.fill(cx))?;
+                        continue;
+                    }
+                    let verdict = crate::conn_head::judge(
+                        &self.gate.pending,
+                        self.gate.after_post,
+                        self.gate.eof,
+                    );
+                    match verdict {
+                        crate::conn_head::Verdict::More => {
+                            ready!(self.fill(cx))?;
+                        }
+                        crate::conn_head::Verdict::Accept(head) => {
+                            let rest = self.gate.pending.split_off(head.consumed);
+                            let raw = std::mem::replace(&mut self.gate.pending, rest);
+                            self.gate.out = head.rewritten.unwrap_or(raw);
+                            self.gate.after_post = head.method == "POST";
+                            self.gate.in_flight = true;
+                            self.gate.at = match head.body {
+                                _ if head.method == "CONNECT" => Gate::Off,
+                                None => Gate::Chunked(Chunk::new()),
+                                some => Gate::Body(some),
+                            };
+                            self.conn.set_empty_path(head.empty_path);
+                        }
+                        crate::conn_head::Verdict::Refuse(refusal) => {
+                            // Go reads the next request only once the
+                            // previous answer is out, so this answer waits
+                            // for it (`Conn::flushed` wakes the read).
+                            if self.gate.in_flight {
+                                if self.conn.park(cx, true) {
+                                    return Poll::Ready(Err(closed()));
+                                }
+                                return Poll::Pending;
+                            }
+                            self.gate.at = Gate::Refusing {
+                                answer: refusal.answer(),
+                                written: 0,
+                                lingers: refusal.lingers(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The end of a response: a body of unknown length has been read (or
+    /// the connection closes), so the next bytes are a head again.
+    fn response_ended(&mut self) {
+        self.gate.in_flight = false;
+        if matches!(self.gate.at, Gate::Body(None)) {
+            self.gate.at = Gate::Head;
         }
     }
 
@@ -749,26 +1074,7 @@ impl AsyncRead for LingerStream {
         if this.conn.is_killed() {
             return Poll::Ready(Err(closed()));
         }
-        let deadline = this.conn.read_deadline();
-        if deadline.is_some_and(|at| Instant::now() >= at) {
-            return Poll::Ready(Err(timed_out()));
-        }
-        let before = buf.filled().len();
-        match Pin::new(&mut this.inner).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {
-                let n = buf.filled().len() - before;
-                if n > 0 {
-                    this.conn.received(n);
-                }
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => match deadline {
-                Some(at) if arm(&mut this.read_timer, at, cx) => Poll::Ready(Err(timed_out())),
-                _ if this.conn.park(cx, true) => Poll::Ready(Err(closed())),
-                _ => Poll::Pending,
-            },
-        }
+        this.poll_gated(cx, buf)
     }
 }
 
@@ -807,6 +1113,7 @@ impl AsyncWrite for LingerStream {
         // (hyper watches for EOF while a handler runs) and will not be
         // polled again, so the idle deadline is armed here.
         if let Some(at) = this.conn.flushed() {
+            this.response_ended();
             let _ = arm(&mut this.read_timer, at, cx);
         }
         Poll::Ready(Ok(()))
@@ -885,7 +1192,18 @@ struct Open {
     closing: bool,
     /// `Expect: 100-continue`.
     expects_continue: bool,
+    /// The method is CONNECT.
+    connect: bool,
+    /// HTTP/1.1 or later (ProtoAtLeast(1, 1)).
+    http11: bool,
 }
+
+/// In a request's extensions: the head gate saw an absolute-form target
+/// without a path (`GET http://host HTTP/1.1`). Go's r.URL.Path is "" there
+/// and the mux answers with a 307 to "/"; the http crate reads the path as
+/// "/".
+#[derive(Clone, Copy)]
+pub struct EmptyPath;
 
 /// net/http's maxPostHandlerReadBytes: what the server reads of a body the
 /// handler left unread before it answers, to keep the connection usable.
@@ -905,6 +1223,9 @@ impl Turn {
             return Turn(None);
         };
         request.extensions_mut().insert(ConnectInfo(peer.addr));
+        if peer.conn.take_empty_path() {
+            request.extensions_mut().insert(EmptyPath);
+        }
         let turn = peer.conn.request_started();
         let body = if request.body().is_end_stream() {
             peer.conn.body_done(turn);
@@ -924,25 +1245,20 @@ impl Turn {
                 v.split(|b| *b == b',')
                     .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"close"))
             });
+        // expectsContinue: hasToken(Expect, "100-continue").
         let expects_continue =
-            first(header::EXPECT).is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"));
+            first(header::EXPECT).is_some_and(|v| crate::conn_head::has_token(v, b"100-continue"));
+        let connect = request.method() == axum::http::Method::CONNECT;
+        let http11 = request.version() >= Version::HTTP_11;
         Turn(Some(Open {
             conn: peer.conn,
             turn,
             body,
             closing,
             expects_continue,
+            connect,
+            http11,
         }))
-    }
-
-    /// Runs `f` once this request's response is on the socket
-    /// (finishRequest), or when its connection goes away first. Outside a
-    /// served connection it runs at once.
-    pub fn at_end(&self, f: Box<dyn FnOnce() + Send>) {
-        match &self.0 {
-            Some(open) => open.conn.at_request_end(open.turn, f),
-            None => f(),
-        }
     }
 
     /// The response is a 101: gorilla's Upgrade clears the deadlines the
@@ -977,6 +1293,17 @@ impl Turn {
                     .get(header::CONNECTION)
                     .is_some_and(|v| v.as_bytes() == b"close")
         };
+        // "Don't reuse a connection after a CONNECT, even if we reject it"
+        // (chunkWriter.writeHeader): no unread body is waited for, and the
+        // answer says so unless it is a 2xx (or the request is HTTP/1.0).
+        if open.connect {
+            if open.http11 && !response.status().is_success() {
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            return finish(response, conn, turn);
+        }
         // doKeepAlives is false while the server shuts down: the answer
         // says `Connection: close` and no unread body is waited for.
         let mut close = conn.has_body_failed(turn) || conn.shutting_down();
@@ -992,21 +1319,26 @@ impl Turn {
                 .headers_mut()
                 .insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
-        // A body of known length is a single frame (bytes, or nothing):
-        // hyper buffers it together with the head, before it flushes the
-        // stream again.
-        if response.body().size_hint().exact().is_some() {
-            conn.response_done(turn);
-            return response;
-        }
-        // A streamed body ends when hyper drops it.
-        let (parts, body) = response.into_parts();
-        let body = Body::from_stream(ResponseBody {
-            stream: body.into_data_stream(),
-            _end: ResponseEnd { conn, turn },
-        });
-        Response::from_parts(parts, body)
+        finish(response, conn, turn)
     }
+}
+
+/// The response goes to hyper: its request ends with its last byte.
+fn finish(response: Response<Body>, conn: Arc<Conn>, turn: u64) -> Response<Body> {
+    // A body of known length is a single frame (bytes, or nothing): hyper
+    // buffers it together with the head, before it flushes the stream
+    // again.
+    if response.body().size_hint().exact().is_some() {
+        conn.response_done(turn);
+        return response;
+    }
+    // A streamed body ends when hyper drops it.
+    let (parts, body) = response.into_parts();
+    let body = Body::from_stream(ResponseBody {
+        stream: body.into_data_stream(),
+        _end: ResponseEnd { conn, turn },
+    });
+    Response::from_parts(parts, body)
 }
 
 /// `http.NewResponseController(w).SetWriteDeadline(time.Now().Add(by))` for
@@ -1203,10 +1535,10 @@ mod tests {
     async fn the_first_request_has_the_read_timeout_from_the_accept() {
         let started = Instant::now();
         let (mut server, mut client) = pair_with(FAST).await;
-        // Bytes that arrive do not move the deadline.
+        // Bytes that arrive do not move the deadline (the head gate holds
+        // an unfinished head back).
         tokio::time::sleep(Duration::from_millis(150)).await;
         client.write_all(b"GET / HT").await.unwrap();
-        assert_eq!(read_some(&mut server).await.unwrap(), 8);
         let err = read_some(&mut server).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
@@ -1249,7 +1581,6 @@ mod tests {
         // Three bytes do not end the idle wait (Peek(4)).
         tokio::time::sleep(Duration::from_millis(100)).await;
         client.write_all(b"GET").await.unwrap();
-        assert_eq!(read_some(&mut server).await.unwrap(), 3);
         let err = read_some(&mut server).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
@@ -1265,7 +1596,6 @@ mod tests {
         serve_one(&mut server).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         client.write_all(b"GET ").await.unwrap();
-        assert_eq!(read_some(&mut server).await.unwrap(), 4);
         let began = Instant::now();
         let err = read_some(&mut server).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -1295,15 +1625,24 @@ mod tests {
 
     #[tokio::test]
     async fn bytes_of_a_pipelined_request_start_its_deadline_at_the_flush() {
-        let (mut server, mut client) = pair_with(FAST).await;
+        let (server, mut client) = pair_with(FAST).await;
         let turn = server.conn.request_started();
         server.conn.body_done(turn);
         client.write_all(b"GET /next").await.unwrap();
-        assert_eq!(read_some(&mut server).await.unwrap(), 9);
-        server.conn.response_done(turn);
-        server.flush().await.unwrap();
-        let flushed = Instant::now();
-        let err = read_some(&mut server).await.unwrap_err();
+        // hyper's read while the handler runs: the gate holds the bytes.
+        let conn = server.conn.clone();
+        let (mut rd, mut wr) = tokio::io::split(server);
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_millis(100), rd.read(&mut buf)).await;
+        assert!(read.is_err(), "an unfinished head is held back");
+        let mut flushed = Instant::now();
+        let (read, ()) = tokio::join!(rd.read(&mut buf), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            conn.response_done(turn);
+            wr.flush().await.unwrap();
+            flushed = Instant::now();
+        });
+        let err = read.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
             near(flushed.elapsed(), FAST.read),
@@ -1585,48 +1924,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_end_is_reported_once_at_the_flush_or_when_the_connection_goes() {
-        use std::sync::atomic::AtomicUsize;
-        let count = Arc::new(AtomicUsize::new(0));
-        let hook = |count: &Arc<AtomicUsize>| -> Box<dyn FnOnce() + Send> {
-            let count = count.clone();
-            Box::new(move || {
-                count.fetch_add(1, Ordering::SeqCst);
-            })
-        };
-        // finishRequest: not when the response is handed over, but when its
-        // last byte is flushed.
-        let (mut server, _client) = pair_with(FAST).await;
-        let turn = server.conn.request_started();
-        server.conn.at_request_end(turn, hook(&count));
-        server.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-        server.conn.response_done(turn);
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-        server.flush().await.unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        // Registered after the end: at once.
-        server.conn.at_request_end(turn, hook(&count));
-        assert_eq!(count.load(Ordering::SeqCst), 2);
-        // The connection is closed under the request (Server.Close).
-        let turn = server.conn.request_started();
-        server.conn.at_request_end(turn, hook(&count));
-        server.conn.kill();
-        assert_eq!(count.load(Ordering::SeqCst), 3);
-        server.conn.response_done(turn);
-        assert!(server.flush().await.is_err());
-        assert_eq!(count.load(Ordering::SeqCst), 3);
-        // The stream is dropped under the request (the client went away).
-        let (server, _client) = pair_with(FAST).await;
-        let turn = server.conn.request_started();
-        server.conn.at_request_end(turn, hook(&count));
+    async fn accepted_sockets_have_go_keep_alive() {
+        let (server, _client) = pair().await;
+        let sock = socket2::SockRef::from(&server.inner);
+        assert!(sock.keepalive().unwrap());
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), KEEP_ALIVE_COUNT);
+    }
+
+    /// The head gate (conn_head): a refused head gets Go's raw answer and
+    /// the connection reads as ended; an accepted one goes on, rewritten
+    /// where hyper would read it differently, and its body after it.
+    #[tokio::test]
+    async fn the_head_gate_answers_and_rewrites_as_go_reads() {
+        let (mut server, mut client) = pair().await;
+        client
+            .write_all(b"G(T / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(read_some(&mut server).await.unwrap(), 0);
         drop(server);
-        assert_eq!(count.load(Ordering::SeqCst), 4);
-        // A hijack ends the HTTP request too.
-        let (server, _client) = pair_with(FAST).await;
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, crate::conn_head::Refusal::BadRequest.answer());
+
+        let (mut server, mut client) = pair().await;
+        client
+            .write_all(
+                b"POST /a HTTP/1.2\r\nHost: x\r\nX-A: a\r\n b\r\nContent-Length: 2\r\n\r\nhi",
+            )
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        while !got.ends_with(b"hi") {
+            let n = server.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(
+            got,
+            b"POST /a HTTP/1.1\r\nHost: x\r\nX-A: a b\r\nContent-Length: 2\r\n\r\nhi"
+        );
+        // A pipelined head that is refused waits for the answer in hand.
+        client.write_all(b"BAD\r\n\r\n").await.unwrap();
+        let held = tokio::time::timeout(Duration::from_millis(200), read_some(&mut server)).await;
+        assert!(held.is_err(), "the refusal waits for the first answer");
+    }
+
+    #[test]
+    fn the_chunked_framing_is_followed_to_its_end() {
+        let body = b"5;ext=1\r\nhello\r\n10\r\n0123456789abcdef\r\n0\r\nX-T: v\r\n\r\nGET /next";
+        let end = body.len() - b"GET /next".len();
+        // In one piece, and a byte at a time.
+        let mut chunk = Chunk::new();
+        assert_eq!(chunk.advance(body), end);
+        assert_eq!(chunk, Chunk::Done);
+        let mut chunk = Chunk::new();
+        let mut taken = 0;
+        for b in body.iter() {
+            taken += chunk.advance(std::slice::from_ref(b));
+        }
+        assert_eq!(taken, end);
+        let mut chunk = Chunk::new();
+        chunk.advance(b"zz\r\n");
+        assert_eq!(chunk, Chunk::Bad);
+    }
+
+    /// A pipelined head after a chunked body, split across reads, reaches
+    /// hyper whole.
+    #[tokio::test]
+    async fn a_head_after_a_chunked_body_is_judged_from_its_start() {
+        let (mut server, mut client) = pair().await;
+        client
+            .write_all(b"POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nGET /x HTTP/1.1\r\nHo")
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        while !got.ends_with(b"0\r\n\r\n") {
+            let n = server.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+        }
         let turn = server.conn.request_started();
-        server.conn.at_request_end(turn, hook(&count));
-        server.conn.hijack();
-        assert_eq!(count.load(Ordering::SeqCst), 5);
+        server.conn.body_done(turn);
+        server.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        server.conn.response_done(turn);
+        server.flush().await.unwrap();
+        client.write_all(b"st: x\r\n\r\n").await.unwrap();
+        let mut next = Vec::new();
+        while !next.ends_with(b"\r\n\r\n") {
+            let n = server.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            next.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(next, b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n");
     }
 }

@@ -10,10 +10,12 @@
 //! "other" entry for the rest.
 
 use crate::goresp::json_string;
+use axum::body::Body;
+use axum::http::Response;
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// latencyBounds, in milliseconds; a twelfth bucket holds what is slower.
 const BOUNDS: [i64; 11] = [25, 50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000];
@@ -174,50 +176,163 @@ fn with<R>(f: impl FnOnce(&mut Aggregator) -> R) -> R {
 pub struct Slot {
     /// The handler's answer, once it has one (0 before).
     status: AtomicU16,
+    /// The bytes of that answer's body (statusRecorder.bytes).
+    bytes: AtomicU64,
+    /// When `next.ServeHTTP` returned, for an answer of known length.
+    ended: OnceLock<Instant>,
     /// Nobody waits for the handler any more: the client went away.
     abandoned: AtomicBool,
     observed: AtomicBool,
 }
 
-/// RequestLogger's sink call, once per request: its matched route pattern
-/// ("unmatched" without one), the answer's status and the time since the
-/// request started.
-fn record(request: &crate::logx::Request, status: u16) {
+/// What statusRecorder counts of a body: what the handler wrote, nothing
+/// for a status that allows no body (ResponseWriter.Write fails there).
+fn body_bytes(response: &Response<Body>) -> Option<u64> {
+    let status = response.status().as_u16();
+    if status < 200 || status == 204 || status == 304 {
+        return Some(0);
+    }
+    axum::body::HttpBody::size_hint(response.body()).exact()
+}
+
+/// RequestLogger's end, once per request: the sink call (its matched route
+/// pattern, "unmatched" without one; the status; the time from the start
+/// to `end`) and the access line.
+fn record(request: &crate::logx::Request, status: u16, bytes: u64, end: Instant) {
     if request.stats.observed.swap(true, Ordering::SeqCst) {
         return;
     }
-    let elapsed = request.elapsed();
+    let elapsed = end.saturating_duration_since(request.started());
     with(|a| a.observe_request(request.route(), status, elapsed));
+    crate::logx::access(request, status, bytes, elapsed);
 }
 
-/// The observation of the request in scope, made where RequestLogger makes
-/// it: when `next.ServeHTTP` has returned, which in Go is after the handler
-/// wrote its whole body. Here that is the moment the response's last byte
-/// is on the socket (`turn`'s end), or the moment the connection is lost
-/// while it is being written.
-pub fn observe(turn: &crate::linger::Turn, status: u16) {
+/// The handler (with everything under RequestLogger) has its answer, of
+/// known length: this is where `next.ServeHTTP` returns in Go. What the
+/// server does after it (finishRequest's discard of an unread body, the
+/// flush) is not part of the request's duration. Called before such a
+/// discard (`web::finish_unread`) and by the handler's own task.
+pub fn answered(response: &Response<Body>) {
     let Some(request) = crate::logx::current() else {
         return;
     };
-    turn.at_end(Box::new(move || record(&request, status)));
+    mark(&request, response);
 }
 
-/// Wraps a handler that runs in its own task (`web::detached`): when it
-/// ends after its request was abandoned, the observation is made here, as
-/// Go's middleware makes it when a handler returns to a client that is gone.
-pub async fn handler<F>(work: F) -> axum::http::Response<axum::body::Body>
+fn mark(request: &crate::logx::Request, response: &Response<Body>) {
+    let Some(bytes) = body_bytes(response) else {
+        // A streamed body is still being written by its handler.
+        return;
+    };
+    let _ = request.stats.ended.set(Instant::now());
+    request.stats.bytes.store(bytes, Ordering::SeqCst);
+    request
+        .stats
+        .status
+        .store(response.status().as_u16(), Ordering::SeqCst);
+}
+
+/// The request in scope has its final answer (`web::entry`). One of known
+/// length is observed now, ending where it was answered; a streamed one
+/// when its body has been written to its end, or when it is dropped
+/// unfinished (a client that went away makes the handler's writes fail,
+/// and it returns).
+pub fn observe(response: Response<Body>) -> Response<Body> {
+    let Some(request) = crate::logx::current() else {
+        return response;
+    };
+    let status = response.status().as_u16();
+    if let Some(bytes) = body_bytes(&response) {
+        let end = request
+            .stats
+            .ended
+            .get()
+            .copied()
+            .unwrap_or_else(Instant::now);
+        let bytes = if request.stats.ended.get().is_some() {
+            request.stats.bytes.load(Ordering::SeqCst)
+        } else {
+            bytes
+        };
+        record(&request, status, bytes, end);
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let body = Body::from_stream(Counted {
+        stream: body.into_data_stream(),
+        request,
+        status,
+        bytes: 0,
+    });
+    Response::from_parts(parts, body)
+}
+
+/// A streamed answer body that makes the observation at its end.
+struct Counted {
+    stream: axum::body::BodyDataStream,
+    request: std::sync::Arc<crate::logx::Request>,
+    status: u16,
+    bytes: u64,
+}
+
+impl futures_util::Stream for Counted {
+    type Item = Result<axum::body::Bytes, axum::Error>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let next = std::task::ready!(std::pin::Pin::new(&mut this.stream).poll_next(cx));
+        match &next {
+            Some(Ok(chunk)) => this.bytes += chunk.len() as u64,
+            _ => record(&this.request, this.status, this.bytes, Instant::now()),
+        }
+        std::task::Poll::Ready(next)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        record(&self.request, self.status, self.bytes, Instant::now());
+    }
+}
+
+/// Wraps a handler that runs in its own task (`web::detached`): its answer
+/// marks the request's end, and when it ends after its request was
+/// abandoned, the observation is made here, as Go's middleware makes it
+/// when a handler returns to a client that is gone.
+pub async fn handler<F>(work: F) -> Response<Body>
 where
-    F: std::future::Future<Output = axum::http::Response<axum::body::Body>>,
+    F: std::future::Future<Output = Response<Body>>,
 {
     let response = work.await;
     if let Some(request) = crate::logx::current() {
         let status = response.status().as_u16();
+        mark(&request, &response);
         request.stats.status.store(status, Ordering::SeqCst);
         if request.stats.abandoned.load(Ordering::SeqCst) {
-            record(&request, status);
+            finish_abandoned(&request);
         }
     }
     response
+}
+
+/// The observation of a request nobody waits for any more, once its
+/// answer is known.
+fn finish_abandoned(request: &crate::logx::Request) {
+    let status = request.stats.status.load(Ordering::SeqCst);
+    if status == 0 {
+        return;
+    }
+    let end = request
+        .stats
+        .ended
+        .get()
+        .copied()
+        .unwrap_or_else(Instant::now);
+    let bytes = request.stats.bytes.load(Ordering::SeqCst);
+    record(request, status, bytes, end);
 }
 
 /// Held by the request while it waits for its handler's task. Dropped
@@ -243,9 +358,26 @@ impl Drop for Waiting {
         };
         request.stats.abandoned.store(true, Ordering::SeqCst);
         // The handler ended in the same instant: its answer is known.
-        let status = request.stats.status.load(Ordering::SeqCst);
-        if status != 0 {
-            record(&request, status);
+        finish_abandoned(&request);
+    }
+}
+
+/// Held by `web::entry` for the whole request: dropped before the request
+/// was observed (hyper dropped it with the connection while it was not
+/// waiting for a handler's task, e.g. in an unread body's discard), the
+/// answer it already had is observed.
+pub struct Pending(std::sync::Arc<crate::logx::Request>);
+
+impl Pending {
+    pub fn new(request: std::sync::Arc<crate::logx::Request>) -> Pending {
+        Pending(request)
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.0.stats.abandoned.load(Ordering::SeqCst) {
+            finish_abandoned(&self.0);
         }
     }
 }
@@ -311,7 +443,7 @@ mod tests {
         assert_eq!(task.await.unwrap().status().as_u16(), 503);
         assert_eq!(seen(&route), (1, 1));
         // Nothing observes it a second time.
-        record(&req, 200);
+        record(&req, 200, 0, Instant::now());
         assert_eq!(seen(&route), (1, 1));
     }
 
@@ -334,11 +466,13 @@ mod tests {
         assert_eq!(seen(&route), (1, 0));
     }
 
-    /// A request that is answered is observed at the end of its response
-    /// (here: no connection, so at once), not when its handler returns, and
-    /// its handler's end adds nothing.
+    /// A request that is answered is observed once, when `entry` has the
+    /// answer, timed to where its handler answered (RequestLogger's
+    /// `time.Since(start)` after `next.ServeHTTP`): what the server does
+    /// after that, such as discarding an unread request body, is not part
+    /// of it.
     #[tokio::test]
-    async fn an_answered_request_is_observed_once_at_its_end() {
+    async fn an_answered_request_is_observed_once_where_it_was_answered() {
         let pattern = "/stats-answered";
         let route = format!("TEST {pattern}");
         let req = request(pattern);
@@ -348,12 +482,44 @@ mod tests {
             let response = handler(async { answer(500) }).await;
             assert_eq!(seen(&route), (0, 0), "the handler's return is not the end");
             waiting.done();
-            let mut bare = axum::extract::Request::new(axum::body::Body::empty());
-            let turn = crate::linger::Turn::begin(&mut bare);
-            observe(&turn, response.status().as_u16());
+            // An unread body is discarded for 300 ms.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = observe(response);
         })
         .await;
         assert_eq!(seen(&route), (1, 1));
+        assert!(req.started().elapsed() >= Duration::from_millis(300));
+        // In the first bucket (25 ms), not the 500 ms one.
+        assert_eq!(
+            with(|a| a.routes[&route].counts[0]),
+            1,
+            "the discard is not timed"
+        );
+    }
+
+    /// A streamed answer is observed when its last byte was handed on,
+    /// with the bytes it carried.
+    #[tokio::test]
+    async fn a_streamed_answer_is_observed_at_its_end() {
+        use futures_util::StreamExt;
+        let pattern = "/stats-streamed";
+        let route = format!("TEST {pattern}");
+        let req = request(pattern);
+        let response = crate::logx::scope(req.clone(), async {
+            crate::logx::set_route("TEST", pattern);
+            let chunks = futures_util::stream::iter([
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"abc")),
+                Ok(axum::body::Bytes::from_static(b"de")),
+            ]);
+            let mut response = Answer::new(Body::from_stream(chunks));
+            *response.status_mut() = axum::http::StatusCode::OK;
+            observe(response)
+        })
+        .await;
+        assert_eq!(seen(&route), (0, 0));
+        let mut body = response.into_body().into_data_stream();
+        while body.next().await.is_some() {}
+        assert_eq!(seen(&route), (1, 0));
     }
 
     #[test]

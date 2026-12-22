@@ -50,7 +50,10 @@ pub struct Request {
     started: Instant,
     reported: AtomicBool,
     route: OnceLock<String>,
-    /// The request's one HTTP-window observation (ops/http_stats.rs).
+    /// ratelimit.ExtractIP(r), for the access line.
+    ip: OnceLock<String>,
+    /// The request's one HTTP-window observation and access line
+    /// (ops/http_stats.rs).
     pub stats: crate::ops::http_stats::Slot,
 }
 
@@ -63,16 +66,21 @@ impl Request {
             started: Instant::now(),
             reported: AtomicBool::new(false),
             route: OnceLock::new(),
+            ip: OnceLock::new(),
             stats: Default::default(),
         })
+    }
+    /// The client address the access line names.
+    pub fn set_ip(&self, ip: String) {
+        let _ = self.ip.set(ip);
+    }
+    /// When the request started (RequestLogger's `start`).
+    pub fn started(&self) -> Instant {
+        self.started
     }
     /// pkg.RequestElapsedMillis.
     pub fn elapsed_ms(&self) -> u128 {
         self.started.elapsed().as_millis()
-    }
-    /// time.Since(start) in RequestLogger.
-    pub fn elapsed(&self) -> std::time::Duration {
-        self.started.elapsed()
     }
     /// request.Pattern once the mux matched ("unmatched" otherwise).
     pub fn route(&self) -> &str {
@@ -158,6 +166,174 @@ pub fn diagnostic_path(path: &str) -> String {
         }
     }
     path
+}
+
+// ---------------------------------------------------------------- access line
+
+/// slog's levels, as numbers (Debug -4, Info 0, Warn 4, Error 8).
+const DEBUG: i8 = -4;
+const INFO: i8 = 0;
+
+/// logx.Init's handler level: LOG_LEVEL (config.Load validated it).
+fn min_level() -> i8 {
+    static LEVEL: OnceLock<i8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        match std::env::var("LOG_LEVEL")
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str()
+        {
+            "debug" => DEBUG,
+            "warn" => 4,
+            "error" => 8,
+            _ => INFO,
+        }
+    })
+}
+
+/// LOG_FORMAT=text selects slog's TextHandler, json its JSONHandler;
+/// unset, config.defaultLogFormat decides by ENVIRONMENT (text for
+/// development, dev and local; production by default).
+fn text_format() -> bool {
+    static TEXT: OnceLock<bool> = OnceLock::new();
+    *TEXT.get_or_init(|| match std::env::var("LOG_FORMAT") {
+        Ok(f) => f.eq_ignore_ascii_case("text"),
+        Err(_) => matches!(
+            std::env::var("ENVIRONMENT").as_deref(),
+            Ok("development" | "dev" | "local")
+        ),
+    })
+}
+
+/// middleware.accessLogLevel, then the raise to Info past two seconds.
+fn access_level(path: &str, status: u16, duration: std::time::Duration) -> i8 {
+    let quiet = status < 400
+        && (matches!(
+            path,
+            "/api/client-log" | "/api/version" | "/api/health" | "/api/ready"
+        ) || path.ends_with("/music/state"));
+    if quiet && duration <= std::time::Duration::from_secs(2) {
+        DEBUG
+    } else {
+        INFO
+    }
+}
+
+/// The access line's attributes in RequestLogger's order (request_logger.go
+/// `logger.LogAttrs(ctx, level, "http request", …)`); numbers unquoted.
+fn access_attrs(
+    req: &Request,
+    status: u16,
+    bytes: u64,
+    duration: std::time::Duration,
+) -> Vec<(&'static str, String, bool)> {
+    let text = |v: &str| safe_log_string(v, 4096);
+    vec![
+        ("event_kind", "http_access".to_string(), false),
+        ("route", text(req.route()), false),
+        ("request_id", text(&req.request_id), false),
+        ("method", text(&req.method), false),
+        ("path", text(&req.path), false),
+        ("status", status.to_string(), true),
+        ("bytes", bytes.to_string(), true),
+        ("duration_ms", duration.as_millis().to_string(), true),
+        (
+            "ip",
+            text(req.ip.get().map(String::as_str).unwrap_or_default()),
+            false,
+        ),
+    ]
+}
+
+/// slog JSONHandler's string (appendEscapedJSONString): no HTML escaping;
+/// U+2028 and U+2029 escaped; control bytes as \n, \r, \t or \u00XX.
+fn slog_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// slog TextHandler's time: RFC 3339 with milliseconds, in time.Local.
+/// (JSONHandler writes the time as time.RFC3339Nano.)
+fn log_time() -> String {
+    let nanos = crate::gotime::now_nanos();
+    let sec = nanos.div_euclid(1_000_000_000) as i64;
+    let millis = nanos.rem_euclid(1_000_000_000) / 1_000_000;
+    let zone = crate::localtime::local();
+    let (y, m, d, h, min, s) = zone.fields(sec);
+    let offset = zone.offset(sec) / 60;
+    let zone_text = if offset == 0 {
+        "Z".to_string()
+    } else {
+        let sign = if offset < 0 { '-' } else { '+' };
+        format!("{sign}{:02}:{:02}", offset.abs() / 60, offset.abs() % 60)
+    };
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{millis:03}{zone_text}")
+}
+
+/// slog TextHandler's quoting: a value that is empty or holds a space, a
+/// quote, an equals sign or a non-printing character is quoted.
+fn text_value(v: &str) -> String {
+    let plain = !v.is_empty()
+        && v.chars().all(|c| {
+            !c.is_whitespace() && !c.is_control() && c != '"' && c != '=' && c != '\u{fffd}'
+        });
+    if plain {
+        v.to_string()
+    } else {
+        format!("{v:?}")
+    }
+}
+
+/// The access line in slog's form.
+fn access_line(level: i8, attrs: &[(&'static str, String, bool)]) -> String {
+    let level = if level == DEBUG { "DEBUG" } else { "INFO" };
+    if text_format() {
+        let mut line = format!("time={} level={level} msg=\"http request\"", log_time());
+        for (k, v, raw) in attrs {
+            let v = if *raw { v.clone() } else { text_value(v) };
+            line.push_str(&format!(" {k}={v}"));
+        }
+        return line;
+    }
+    let mut line = format!(
+        "{{\"time\":\"{}\",\"level\":\"{level}\",\"msg\":\"http request\"",
+        crate::localtime::rfc3339_nano(crate::gotime::now_nanos())
+    );
+    for (k, v, raw) in attrs {
+        let v = if *raw { v.clone() } else { slog_json_string(v) };
+        line.push_str(&format!(",{}:{v}", slog_json_string(k)));
+    }
+    line.push('}');
+    line
+}
+
+/// RequestLogger's access line for a request it saw to its end. Records of
+/// kind http_access are not copied to app_logs (pipelineHandler).
+pub fn access(req: &Request, status: u16, bytes: u64, duration: std::time::Duration) {
+    let level = access_level(&req.path, status, duration);
+    if level < min_level() {
+        return;
+    }
+    let line = access_line(level, &access_attrs(req, status, bytes, duration));
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
 }
 
 // ---------------------------------------------------------------- records
@@ -588,6 +764,50 @@ fn consume_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_access_line_is_request_loggers() {
+        let req = Request::new("rid-1".into(), "GET", "/api/%68ealth");
+        req.set_ip("127.0.0.1".into());
+        let ms = std::time::Duration::from_millis;
+        let attrs = access_attrs(&req, 200, 19, ms(7));
+        let keys: Vec<&str> = attrs.iter().map(|a| a.0).collect();
+        assert_eq!(
+            keys,
+            [
+                "event_kind",
+                "route",
+                "request_id",
+                "method",
+                "path",
+                "status",
+                "bytes",
+                "duration_ms",
+                "ip"
+            ]
+        );
+        let line = access_line(INFO, &attrs);
+        let tail = line.split_once(",\"level\"").unwrap().1;
+        assert_eq!(
+            tail,
+            ":\"INFO\",\"msg\":\"http request\",\"event_kind\":\"http_access\",\"route\":\"unmatched\",\"request_id\":\"rid-1\",\"method\":\"GET\",\"path\":\"/api/health\",\"status\":200,\"bytes\":19,\"duration_ms\":7,\"ip\":\"127.0.0.1\"}"
+        );
+        // accessLogLevel: the quiet paths are Debug below 400, until 2 s.
+        assert_eq!(access_level("/api/health", 200, ms(7)), DEBUG);
+        assert_eq!(access_level("/api/health", 200, ms(2001)), INFO);
+        assert_eq!(access_level("/api/health", 404, ms(7)), INFO);
+        assert_eq!(
+            access_level("/api/servers/x/music/state", 200, ms(7)),
+            DEBUG
+        );
+        assert_eq!(access_level("/api/users/me", 200, ms(7)), INFO);
+        assert_eq!(text_value("GET /api/health"), "\"GET /api/health\"");
+        assert_eq!(text_value("/api/health"), "/api/health");
+        // As Go's JSONHandler wrote them (path "/api/a<b>").
+        assert_eq!(slog_json_string("/api/a<b>&"), "\"/api/a<b>&\"");
+        assert_eq!(slog_json_string("a\u{8}b\u{2028}"), "\"a\\u0008b\\u2028\"");
+        assert_eq!(slog_json_string("\\b\"\n"), "\"\\\\b\\\"\\n\"");
+    }
 
     #[test]
     fn invite_paths_are_masked() {

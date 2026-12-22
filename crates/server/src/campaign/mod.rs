@@ -420,8 +420,10 @@ async fn decode_body(ctx: &mut Ctx) -> Result<[String; 4], Response<Body>> {
             _ => bad_request(ctx, None),
         });
     }
+    // The second Decode reads on to io.EOF: a body whose read failed
+    // (the read deadline, a broken chunk) fails it.
     let (fields, ok) = gojson::decode_single(&body, &spec, true);
-    if !ok {
+    if !ok || crate::linger::body_failed(&ctx.request) {
         return Err(bad_request(ctx, None));
     }
     Ok([

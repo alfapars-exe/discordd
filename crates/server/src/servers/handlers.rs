@@ -1124,7 +1124,8 @@ async fn event_body(
         });
     }
     let (fields, ok) = gojson::decode_single(&body, spec, true);
-    if ok {
+    // The second Decode fails on a body whose read failed.
+    if ok && !crate::linger::body_failed(&ctx.request) {
         Ok(fields)
     } else {
         Err(event_bad_request(ctx))

@@ -1036,6 +1036,11 @@ pub(crate) async fn read_confirmation(
     if body.len() > limit {
         return None;
     }
+    // The second Decode reads on to io.EOF: a body whose read failed
+    // (the read deadline, a broken chunk) fails it.
+    if crate::linger::body_failed(&ctx.request) {
+        return None;
+    }
     let (fields, ok) = gojson::decode_single(&body, spec, strict);
     ok.then_some(fields)
 }
@@ -1154,6 +1159,11 @@ const MAX_VERIFICATION_BODY: usize = 4096;
 /// after it, else pkg.ErrBadRequest.
 async fn verification_body(ctx: &mut Ctx, spec: &[(&str, Kind)]) -> Option<Vec<gojson::Field>> {
     let body = read_body(ctx, MAX_VERIFICATION_BODY + 1).await;
+    // The second Decode reads on to io.EOF: a body whose read failed
+    // (the read deadline, a broken chunk) fails it.
+    if crate::linger::body_failed(&ctx.request) && body.len() <= MAX_VERIFICATION_BODY {
+        return None;
+    }
     decode_verification(&body, spec)
 }
 

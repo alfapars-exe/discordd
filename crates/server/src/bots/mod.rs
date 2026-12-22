@@ -58,6 +58,11 @@ async fn strict_body(
     if body.len() > limit {
         return None;
     }
+    // The second Decode reads on to io.EOF: a body whose read failed
+    // (the read deadline, a broken chunk) fails it.
+    if crate::linger::body_failed(&ctx.request) {
+        return None;
+    }
     let (fields, ok) = gojson::decode_single(&body, spec, true);
     ok.then_some(fields)
 }

@@ -23,6 +23,7 @@ mod bcrypt;
 mod blowfish_tables;
 mod bots;
 mod campaign;
+mod conn_head;
 mod cookies;
 mod db;
 mod devices;

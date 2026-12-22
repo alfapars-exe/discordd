@@ -399,16 +399,21 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     // readRequest returned: the connection's deadlines (linger.rs) follow
     // this request from here to the last byte of its response.
     let turn = crate::linger::Turn::begin(&mut request);
+    // conn.serve, before any handler: an Expect other than 100-continue.
+    if let Some(failed) = expectation_failed(&request) {
+        return turn.respond(failed).await;
+    }
     // net/http refuses a malformed path before any handler or middleware.
     // The answer carries Connection: close, so no unread body is waited for.
-    if let Some(refused) = crate::nethttp::refuse(&request) {
+    if let Some(mut refused) = crate::nethttp::refuse(&request) {
+        if refused.status() == StatusCode::OK {
+            options_body(&mut request, &mut refused).await;
+        }
         return turn.respond(refused).await;
     }
     // RequestLogger passes WebSocket paths straight through: no request id.
-    let socket = matches!(
-        request.uri().path(),
-        "/ws" | "/api/internal/music-worker/control" | "/api/internal/music-worker/job"
-    );
+    // (r.URL.Path, the decoded path: `/%77s` is `/ws`.)
+    let socket = is_socket_path(&crate::mux::path_unescape(request.uri().path()));
     let inbound = header_str(request.headers(), "x-request-id");
     let request_id = if socket {
         String::new()
@@ -419,7 +424,6 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     };
     let csp = app.csp.clone();
     let rid = request_id.clone();
-    let stats_turn = &turn;
     let mut response = if socket {
         match AssertUnwindSafe(dispatch(app, request, request_id))
             .catch_unwind()
@@ -438,7 +442,10 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
             request.method().as_str(),
             request.uri().path(),
         );
+        req.set_ip(client_ip(&app, &request));
+        let pending = crate::ops::http_stats::Pending::new(req.clone());
         crate::logx::scope(req, async move {
+            let _pending = pending;
             let res = match AssertUnwindSafe(dispatch(app, request, request_id))
                 .catch_unwind()
                 .await
@@ -457,9 +464,9 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
                     )
                 }
             };
-            // RequestLogger's HTTPStatsSink: every request it logs, timed
-            // to the end of its response.
-            crate::ops::http_stats::observe(stats_turn, res.status().as_u16());
+            // RequestLogger's HTTPStatsSink and access line: every request
+            // it sees, timed to where `next.ServeHTTP` returns.
+            let res = crate::ops::http_stats::observe(res);
             if res.status().is_server_error() {
                 crate::logx::unreported(res.status().as_u16());
             }
@@ -484,10 +491,82 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     turn.respond(response).await
 }
 
+/// globalOptionsHandler (net/http server.go) reads an `OPTIONS *` body
+/// through a 4 KiB MaxBytesReader on the server's own response writer:
+/// past the limit, requestTooLarge closes the connection and the answer
+/// says so. A declared length is judged by `nethttp::refuse`; a chunked
+/// body is read here, up to one byte past the limit.
+async fn options_body(request: &mut Request, answer: &mut Response<Body>) {
+    use futures_util::StreamExt;
+    const LIMIT: usize = 4 << 10;
+    if axum::body::HttpBody::size_hint(request.body())
+        .exact()
+        .is_some()
+    {
+        return;
+    }
+    let mut body = std::mem::take(request.body_mut()).into_data_stream();
+    let mut read = 0usize;
+    while let Some(Ok(chunk)) = body.next().await {
+        read += chunk.len();
+        if read > LIMIT {
+            answer
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return;
+        }
+    }
+}
+
+/// ratelimit.ExtractIP(r), for the access line.
+fn client_ip(app: &App, request: &Request) -> String {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let first = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .map(|v| crate::gojson::go_lossy(v.as_bytes()))
+    };
+    crate::ratelimit::extract_ip(
+        peer,
+        first("x-forwarded-for").as_deref(),
+        first("x-real-ip").as_deref(),
+        &app.auth.trusted_proxies,
+    )
+}
+
+/// The paths RequestLogger and finalHandler (server/main.go:411) pass
+/// straight to the mux: `r.URL.Path == "/ws" || isMusicWorkerSocketPath`.
+fn is_socket_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/ws" | "/api/internal/music-worker/control" | "/api/internal/music-worker/job"
+    )
+}
+
+/// conn.serve (net/http server.go, after readRequest): a request whose
+/// Expect is not 100-continue gets sendExpectationFailed, `417` with
+/// `Connection: close`, before any handler or middleware, and the
+/// connection ends. hasToken on the first Expect value.
+fn expectation_failed(request: &Request) -> Option<Response<Body>> {
+    let expect = request.headers().get(header::EXPECT)?.as_bytes();
+    if expect.is_empty() || crate::conn_head::has_token(expect, b"100-continue") {
+        return None;
+    }
+    let mut res = Response::new(Body::empty());
+    *res.status_mut() = StatusCode::EXPECTATION_FAILED;
+    res.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    Some(res)
+}
+
 async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Response<Body> {
-    let path = request.uri().path().to_string();
     // WebSocket upgrades bypass CORS; ws.CheckOrigin does its own validation.
-    if path == "/ws" {
+    // finalHandler compares the decoded path.
+    if is_socket_path(&crate::mux::path_unescape(request.uri().path())) {
         return route(app, request, request_id).await;
     }
     // finalHandler: outside /api/ and /static/ a server with a web client
@@ -599,7 +678,28 @@ async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Respon
 
 async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Response<Body> {
     let method = request.method().as_str().to_string();
-    let raw_path = request.uri().path().to_string();
+    // ServeMux.ServeHTTP: a request for `*` (any method but OPTIONS, which
+    // never gets here) is a 400 that closes an HTTP/1.1 connection.
+    if request.uri().path() == "*" {
+        let mut res = Response::new(Body::empty());
+        *res.status_mut() = StatusCode::BAD_REQUEST;
+        if request.version() >= axum::http::Version::HTTP_11 {
+            res.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        return finish_unread(&mut request, res).await;
+    }
+    // An absolute-form target without a path: r.URL.Path is "" (the mux
+    // redirects it to "/"), where the http crate has "/".
+    let raw_path = if request
+        .extensions()
+        .get::<crate::linger::EmptyPath>()
+        .is_some()
+    {
+        String::new()
+    } else {
+        request.uri().path().to_string()
+    };
     let raw_query = request.uri().query().map(str::to_string);
     match app.mux.find(&method, &raw_path, raw_query.as_deref()) {
         Outcome::Redirect(location) => {
@@ -712,10 +812,16 @@ pub(crate) async fn finish_unread(
     mut res: Response<Body>,
 ) -> Response<Body> {
     use futures_util::StreamExt;
-    let expects_continue = request
-        .headers()
-        .get(header::EXPECT)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    // The handler has answered: the discard below is the server's, after
+    // `next.ServeHTTP` returned (finishRequest), and not timed.
+    crate::ops::http_stats::answered(&res);
+    // The expectContinueReader exists only for a body (ContentLength != 0):
+    // without one, `Expect: 100-continue` changes nothing.
+    let expects_continue = !axum::body::HttpBody::is_end_stream(request.body())
+        && request
+            .headers()
+            .get(header::EXPECT)
+            .is_some_and(|v| crate::conn_head::has_token(v.as_bytes(), b"100-continue"));
     // A body declared longer than the limit is not read at all
     // (body.unreadDataSizeLocked; nothing of it has been read here).
     let declared = request
