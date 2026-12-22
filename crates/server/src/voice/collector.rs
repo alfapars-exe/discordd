@@ -175,10 +175,15 @@ async fn collect_all(
     let instances: Vec<(String, String, String)> = match listed {
         Ok(v) => v,
         Err(e) => {
-            log(
-                "ERROR",
-                &format!("failed to list instances err=\"failed to list livekit instances: {e}\""),
-            );
+            crate::logx::Rec::error("service.metrics", "failed to list instances")
+                .err(
+                    "err",
+                    &format!(
+                        "failed to list livekit instances: {}",
+                        crate::logx::db_err_text(&e)
+                    ),
+                )
+                .log();
             return;
         }
     };
@@ -220,10 +225,15 @@ async fn collect_all(
         .await;
     let Some(purged) = purged else { return };
     match purged {
-        Err(e) => log(
-            "ERROR",
-            &format!("purge failed err=\"failed to purge old metrics: {e}\""),
-        ),
+        Err(e) => crate::logx::Rec::error("service.metrics", "purge failed")
+            .err(
+                "err",
+                &format!(
+                    "failed to purge old metrics: {}",
+                    crate::logx::db_err_text(&e)
+                ),
+            )
+            .log(),
         Ok(r) if r.rows_affected() > 0 => log(
             "INFO",
             &format!("purged old snapshots count={}", r.rows_affected()),
@@ -374,10 +384,16 @@ async fn insert(pool: &PgPool, id: &str, s: &Snapshot) {
         } else {
             "insert unavailable snapshot failed"
         };
-        log(
-            "ERROR",
-            &format!("{what} instance_id={id} err=\"failed to insert metrics snapshot: {e}\""),
-        );
+        crate::logx::Rec::error("service.metrics", what)
+            .str("instance_id", id)
+            .err(
+                "err",
+                &format!(
+                    "failed to insert metrics snapshot: {}",
+                    crate::logx::db_err_text(&e)
+                ),
+            )
+            .log();
     }
 }
 
