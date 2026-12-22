@@ -33,7 +33,7 @@ pub fn create_upload_dir(dir: &str) -> std::io::Result<()> {
     if dir.is_empty() {
         return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
     }
-    std::fs::create_dir_all(dir)
+    crate::gofs::mkdir_all(std::path::Path::new(dir), 0o750)
 }
 
 impl Uploads {

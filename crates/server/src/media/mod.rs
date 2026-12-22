@@ -53,7 +53,7 @@ impl Media {
                 continue;
             }
             let dir = std::path::Path::new(&upload_dir).join(sub);
-            if let Err(e) = std::fs::create_dir_all(&dir) {
+            if let Err(e) = crate::gofs::mkdir_all(&dir, 0o750) {
                 eprintln!(
                     "WARN service.{sub} failed to create {sub} dir dir={} err={e}",
                     dir.display()

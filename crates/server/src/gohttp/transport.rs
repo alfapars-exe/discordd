@@ -9,7 +9,7 @@ use crate::gojson::go_lossy;
 use crate::msgextras::gourl::Url;
 use crate::social::go_quote;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -238,6 +238,208 @@ fn known_length_writes(head: &[u8], body: &[u8]) -> Vec<Vec<u8>> {
         out.push(buf);
     }
     out
+}
+
+/// net.Resolver.LookupIPAddr for a name that is not an IP literal (the
+/// caller has tried that), as `port`'s socket addresses. The error is the
+/// text of Go's net.DNSError.
+///
+/// - An empty name is refused on every platform before any lookup
+///   (net/lookup.go:313-315).
+/// - On Unix Go's own resolver refuses a name that is not a domain name
+///   (`is_domain_name`) without asking a server, so its error names none:
+///   `lookup a..b: no such host` (net/dnsclient_unix.go:657-660). glibc's
+///   getaddrinfo is not asked either: it would take `2130706433` or `127.1`
+///   as an IPv4 address (inet_aton) where Go finds no such host. An IPv6
+///   literal with a zone is an address to Go (netip.ParseAddr,
+///   net/lookup.go:316) and stays with getaddrinfo, which parses it.
+/// - On Windows Go asks GetAddrInfoW for any name (net/lookup_windows.go:93-
+///   118, hostLookupCgo unless netdns=go), as Rust does.
+///
+/// Not followed: a non-domain name listed in /etc/hosts, which Go's
+/// resolver finds before the check, and an nsswitch.conf of `hosts: files`
+/// alone, where Go asks no server for any name (dnsclient_unix.go:639-655).
+pub(crate) fn lookup_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    if host.is_empty() || (cfg!(unix) && refused_before_dns(host)) {
+        return Err(format!("lookup {host}: no such host"));
+    }
+    match (host, port).to_socket_addrs().map(Iterator::collect) {
+        Ok(addrs) if !Vec::is_empty(&addrs) => Ok(addrs),
+        // An answer without addresses: not found on either system.
+        Ok(_) => Err(no_such_host(host)),
+        Err(e) if cfg!(unix) && lookup_failed(&e) => Err(server_misbehaving(host)),
+        // Not found, or on Windows whatever winError makes of the code
+        // (net::dns_error_text).
+        Err(e) => {
+            let servers = if cfg!(unix) {
+                system_nameservers()
+            } else {
+                Vec::new()
+            };
+            Err(super::net::dns_error_text(
+                host,
+                &e.to_string(),
+                e.raw_os_error(),
+                cfg!(unix),
+                servers.first().map(String::as_str),
+            ))
+        }
+    }
+}
+
+/// Whether getaddrinfo says that the lookup failed, not that the name does
+/// not exist: EAI_AGAIN (the servers answered SERVFAIL, NOTIMP or REFUSED,
+/// or not at all) or EAI_FAIL. std keeps only gai_strerror's text; the
+/// server never calls setlocale, so glibc's is the English one. EAI_NONAME
+/// (NXDOMAIN) and EAI_NODATA (no address) are "no such host" to Go too.
+/// glibc also gives EAI_NONAME for a FORMERR answer, which Go calls
+/// "server misbehaving": that one cannot be told from NXDOMAIN here.
+fn lookup_failed(e: &io::Error) -> bool {
+    let text = e.to_string();
+    text.ends_with("Temporary failure in name resolution")
+        || text.ends_with("Non-recoverable failure in name resolution")
+}
+
+/// Whether Go's Unix resolver refuses `host` without asking a server: not a
+/// domain name, and not an IPv6 address with a zone (the only literal that
+/// reaches a lookup here; Rust's IpAddr parser does not take zones).
+fn refused_before_dns(host: &str) -> bool {
+    if let Some((ip, zone)) = host.split_once('%')
+        && !zone.is_empty()
+        && ip.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        return false;
+    }
+    !is_domain_name(host.as_bytes())
+}
+
+/// Go's isDomainName (net/dnsclient.go:89-146), byte for byte: RFC 1035
+/// labels of letters, digits, '_' and '-' (no '-' after a dot or before
+/// one), no empty label, labels of 63 bytes at most, 253 bytes in all (254
+/// with a final dot), and not all digits. "." is the root and valid. Any
+/// byte outside ASCII refuses the name.
+fn is_domain_name(s: &[u8]) -> bool {
+    if s == b"." {
+        return true;
+    }
+    let l = s.len();
+    if l == 0 || l > 254 || (l == 254 && s[l - 1] != b'.') {
+        return false;
+    }
+    let mut last = b'.';
+    let mut non_numeric = false;
+    let mut partlen = 0usize;
+    for &c in s {
+        match c {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                non_numeric = true;
+                partlen += 1;
+            }
+            b'0'..=b'9' => partlen += 1,
+            b'-' => {
+                if last == b'.' {
+                    return false;
+                }
+                partlen += 1;
+                non_numeric = true;
+            }
+            b'.' => {
+                if last == b'.' || last == b'-' || partlen > 63 || partlen == 0 {
+                    return false;
+                }
+                partlen = 0;
+            }
+            _ => return false,
+        }
+        last = c;
+    }
+    if last == b'-' || partlen > 63 {
+        return false;
+    }
+    non_numeric
+}
+
+/// The text of Go's net.DNSError for a name the resolver says does not
+/// exist: `lookup HOST: no such host`. On Linux Go's own resolver also
+/// names the server that said so (DNSError.Error, net.go): the first
+/// nameserver of /etc/resolv.conf, as host:53. Without a usable one it is
+/// defaultNS's first, 127.0.0.1:53 (dnsconfig_unix.go dnsReadConfig,
+/// dnsconfig.go defaultNS). With
+/// `options rotate` Go moves through the servers from query to query; that
+/// is not followed. Go uses its own resolver there with or without cgo for
+/// the usual `hosts: files dns` and resolv.conf (net/conf.go
+/// hostLookupOrder); the image's cgo build prints the same text
+/// (parity-notes/w13-linux-run.md).
+///
+/// Only for a name Go sends to a server: `lookup_host` answers the others.
+fn no_such_host(host: &str) -> String {
+    if cfg!(unix)
+        && let Some(server) = system_nameservers().first()
+    {
+        return format!("lookup {host} on {server}: no such host");
+    }
+    format!("lookup {host}: no such host")
+}
+
+/// The text of Go's net.DNSError when every server answered with a code
+/// that is neither success nor NXDOMAIN (checkHeader, dnsclient_unix.go:
+/// 222-252). tryOneName (:297-352) goes on to the next server after such an
+/// answer and keeps the last error, so the server named is the last one,
+/// where an NXDOMAIN ends the lookup at the server that sent it.
+///
+/// A resolver that does not answer at all ends here too: getaddrinfo gives
+/// the same EAI_AGAIN for it, while Go prints the socket's error.
+fn server_misbehaving(host: &str) -> String {
+    let servers = system_nameservers();
+    let server = servers.last().map_or("", String::as_str);
+    format!("lookup {host} on {server}: server misbehaving")
+}
+
+/// The servers Go's resolver asks, in order: those of /etc/resolv.conf, or
+/// defaultNS without a usable one (dnsconfig_unix.go:138-140,
+/// dnsconfig.go). Never empty.
+fn system_nameservers() -> Vec<String> {
+    let servers = nameservers(&std::fs::read("/etc/resolv.conf").unwrap_or_default());
+    if servers.is_empty() {
+        return vec!["127.0.0.1:53".to_string(), "[::1]:53".to_string()];
+    }
+    servers
+}
+
+/// dnsReadConfig's servers: the first three `nameserver` lines whose address
+/// netip.ParseAddr takes, joined with port 53 (JoinHostPort brackets an
+/// IPv6 address). Lines starting with ';' or '#' are comments; fields are
+/// split on space, tab, CR and LF (getFields).
+fn nameservers(text: &[u8]) -> Vec<String> {
+    let mut servers = Vec::new();
+    for line in text.split(|b| *b == b'\n') {
+        if matches!(line.first(), Some(b';' | b'#')) {
+            continue;
+        }
+        let mut fields = line
+            .split(|b| matches!(b, b' ' | b'\r' | b'\t'))
+            .filter(|f| !f.is_empty());
+        if fields.next() != Some(b"nameserver".as_slice()) {
+            continue;
+        }
+        let Some(addr) = fields.next().and_then(|f| std::str::from_utf8(f).ok()) else {
+            continue;
+        };
+        // netip.ParseAddr: an IPv6 address may carry a non-empty zone, an
+        // IPv4 address may not.
+        let valid = match addr.split_once('%') {
+            Some((ip, zone)) => !zone.is_empty() && ip.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => addr.parse::<IpAddr>().is_ok(),
+        };
+        if valid && servers.len() < 3 {
+            servers.push(if addr.contains(':') {
+                format!("[{addr}]:53")
+            } else {
+                format!("{addr}:53")
+            });
+        }
+    }
+    servers
 }
 
 fn is_timeout(e: &io::Error) -> bool {
@@ -593,6 +795,10 @@ struct Conn {
     reused: bool,
     idle_at: Instant,
     registration: Option<(Cancel, u64)>,
+    /// The local and remote address as the dial left them (netFD's laddr
+    /// and raddr): on Linux a socket the peer reset no longer has a peer
+    /// name (getpeername gives ENOTCONN), but Go prints the one it kept.
+    addrs: Option<(SocketAddr, SocketAddr)>,
 }
 
 impl Conn {
@@ -639,7 +845,7 @@ impl Conn {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             return Cause::new("unexpected EOF");
         }
-        let (Ok(local), Ok(peer)) = (self.sock.local_addr(), self.sock.peer_addr()) else {
+        let Some((local, peer)) = self.addrs else {
             return Cause::new(format!("{op}: {}", os_text(e)));
         };
         let call = match (cfg!(windows), op) {
@@ -1704,6 +1910,7 @@ impl Transport {
         };
         let sock = (self.dial)(&host, &port, ctx).map_err(wrap)?;
         let _ = sock.set_nodelay(true);
+        let addrs = sock.local_addr().ok().zip(sock.peer_addr().ok());
         let ctl = Arc::new(Ctl::default());
         ctl.set_deadline(ctx.deadline);
         *ctl.cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.cancel.clone());
@@ -1727,6 +1934,7 @@ impl Transport {
             reused: false,
             idle_at: Instant::now(),
             registration: None,
+            addrs,
         })
     }
 
@@ -2352,6 +2560,229 @@ mod tests {
         assert_eq!(lens(&[&[b'a'; 4096], b"b"]), [4096, 1]);
         assert_eq!(lens(&[&[b'a'; 4097]]), [4097]);
         assert_eq!(lens(&[]), Vec::<usize>::new());
+    }
+
+    /// isDomainName as Go 1.27.5 answers it (net.isDomainName through
+    /// go:linkname; parity-notes/w13-linux-run.md says how the table was
+    /// made). The long names are labels of 50 'b's joined by dots, cut to
+    /// the length.
+    #[test]
+    fn is_domain_name_matches_go() {
+        let long = |n: usize| {
+            let mut s = String::new();
+            while s.len() < n {
+                if !s.is_empty() {
+                    s.push('.');
+                }
+                let r = (n - s.len()).min(50);
+                s.push_str(&"b".repeat(r));
+            }
+            s
+        };
+        let (n253, n254, n255) = (long(253), long(254), long(255));
+        let l63 = "a".repeat(63);
+        let l64 = "a".repeat(64);
+        let owned: Vec<(String, bool)> = vec![
+            (format!("{l63}.example"), true),
+            (format!("{l64}.example"), false),
+            (l63.clone(), true),
+            (l64.clone(), false),
+            (n253.clone(), true),
+            (format!("{n253}."), true),
+            (n254.clone(), false),
+            (format!("{}.", &n254[..253]), true),
+            (n255, false),
+        ];
+        let fixed: &[(&str, bool)] = &[
+            (".", true),
+            ("", false),
+            ("a..b", false),
+            ("foo-.example", false),
+            ("-x.example", false),
+            ("x-.y", false),
+            ("x.-y", false),
+            ("çiçek.example", false),
+            ("1234567", false),
+            ("127.1", false),
+            ("2130706433", false),
+            ("0x7f.1", true),
+            ("x_y.example", true),
+            ("_srv.example", true),
+            ("nosuch.hichat.test", true),
+            ("nosuch.hichat.test.", true),
+            ("a.b..", false),
+            ("..", false),
+            (".a", false),
+            ("a.", true),
+            ("A-B.Example", true),
+            ("1.2.3.4.5", false),
+            ("123.example", true),
+            ("example.123", true),
+            ("a b.example", false),
+            ("a%b", false),
+            ("foo.onion", true),
+            ("x:y", false),
+            ("a\0b", false),
+            ("a/b", false),
+            ("xn--iek-nla.example", true),
+            ("localhost", true),
+            ("-", false),
+            ("a-", false),
+            ("0", false),
+            ("0.", false),
+        ];
+        let all = fixed
+            .iter()
+            .map(|(n, w)| ((*n).to_string(), *w))
+            .chain(owned);
+        for (name, want) in all {
+            assert_eq!(is_domain_name(name.as_bytes()), want, "{name:?}");
+        }
+        // An IPv6 literal with a zone is an address, not a refused name.
+        assert!(!refused_before_dns("fe80::1%eth0"));
+        assert!(refused_before_dns("fe80::1%"));
+        assert!(refused_before_dns("a..b"));
+    }
+
+    /// An empty name: Go's text on every platform, no lookup.
+    #[test]
+    fn an_empty_name_is_no_such_host() {
+        assert_eq!(
+            lookup_host("", 80).expect_err("empty"),
+            "lookup : no such host"
+        );
+    }
+
+    /// The names Go's Unix resolver refuses before asking a server, with
+    /// the texts Go 1.27.4 printed on Linux (net.DefaultResolver
+    /// .LookupIPAddr, no network): no server in them. glibc would take the
+    /// numeric ones as 127.0.0.1.
+    #[cfg(unix)]
+    #[test]
+    fn names_go_refuses_name_no_server() {
+        for name in [
+            "a..b",
+            "foo-.example",
+            "-x.example",
+            "çiçek.example",
+            "1234567",
+            "127.1",
+            "2130706433",
+            "1.2.3.4.5",
+            "a%b",
+            "0",
+        ] {
+            assert_eq!(
+                lookup_host(name, 80).expect_err(name),
+                format!("lookup {name}: no such host")
+            );
+        }
+    }
+
+    /// dnsReadConfig's first server, for the lines Go's parser treats
+    /// specially (dnsconfig_unix.go): comments, an address ParseAddr
+    /// refuses, IPv6 with and without a zone, a file without any. Go 1.27.4
+    /// on Linux named these servers in its lookup error with each text as
+    /// /etc/resolv.conf (`lookup x on S: dial udp S: ...`). For the three
+    /// without a server Go tries defaultNS, 127.0.0.1:53 then [::1]:53;
+    /// an NXDOMAIN from the first names 127.0.0.1:53, the fallback here.
+    #[test]
+    fn nameservers_follow_dns_read_config() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "nameserver 127.0.0.11\noptions ndots:0\n",
+                &["127.0.0.11:53"],
+            ),
+            (
+                "# nameserver 1.1.1.1\n; nameserver 2.2.2.2\nnameserver 10.0.0.2\n",
+                &["10.0.0.2:53"],
+            ),
+            (
+                "nameserver not-an-ip\nnameserver 01.2.3.4\nnameserver 192.168.65.7 # dns\r\n",
+                &["192.168.65.7:53"],
+            ),
+            ("search x.test\n\tnameserver\tfd00::1\n", &["[fd00::1]:53"]),
+            ("nameserver fe80::1%eth0\n", &["[fe80::1%eth0]:53"]),
+            ("nameserver 10.0.0.1%eth0\nnameserver fe80::1%\n", &[]),
+            ("nameserver\ndomain x.test\n", &[]),
+            ("", &[]),
+            // All that are usable, three at most.
+            (
+                "nameserver 10.0.0.1\nnameserver bad\nnameserver fd00::1\n",
+                &["10.0.0.1:53", "[fd00::1]:53"],
+            ),
+            (
+                "nameserver 10.0.0.1\nnameserver 10.0.0.2\nnameserver 10.0.0.3\nnameserver 10.0.0.4\n",
+                &["10.0.0.1:53", "10.0.0.2:53", "10.0.0.3:53"],
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(nameservers(text.as_bytes()), *want, "{text:?}");
+        }
+    }
+
+    /// std's error for each getaddrinfo code, with glibc's gai_strerror
+    /// texts: a failed lookup is not a missing name.
+    #[test]
+    fn a_failed_lookup_is_not_a_missing_name() {
+        for (detail, want) in [
+            ("Temporary failure in name resolution", true),
+            ("Non-recoverable failure in name resolution", true),
+            ("Name or service not known", false),
+            ("No address associated with hostname", false),
+        ] {
+            let e = io::Error::other(format!("failed to lookup address information: {detail}"));
+            assert_eq!(lookup_failed(&e), want, "{detail}");
+        }
+    }
+
+    /// A connection the peer resets: Go prints the addresses the dial
+    /// left in the netFD (`read tcp L->R: read: ...`). On Linux the socket
+    /// has no peer name any more after the reset, so they are taken at the
+    /// dial.
+    #[test]
+    fn a_reset_names_both_ends() {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            // SO_LINGER 0: the close sends RST.
+            socket2::SockRef::from(&sock)
+                .set_linger(Some(Duration::ZERO))
+                .expect("linger");
+            drop(sock);
+        });
+        let transport = Arc::new(Transport::new(
+            default_dial(Duration::from_secs(5), Duration::from_secs(30)),
+            ProxySource::None,
+            Arc::new(rustls::RootCertStore::empty()),
+            false,
+        ));
+        let client = super::super::Client {
+            transport,
+            timeout: Some(Duration::from_secs(10)),
+            check_redirect: None,
+            wrapped_transport: false,
+        };
+        let url =
+            crate::msgextras::gourl::parse(format!("http://{addr}/x").as_bytes()).expect("url");
+        let err = client
+            .do_(super::super::Request::get(url, &[]), &Ctx::default())
+            .err()
+            .expect("reset");
+        server.join().expect("server");
+        let text = err.text();
+        let head = format!("Get \"http://{addr}/x\": read tcp 127.0.0.1:");
+        assert!(text.starts_with(&head), "{text}");
+        assert!(text.contains(&format!("->{addr}: ")), "{text}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            text.ends_with(&format!("->{addr}: read: connection reset by peer")),
+            "{text}"
+        );
     }
 
     /// The errno text Go prints: on Linux the C library's description with

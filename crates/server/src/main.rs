@@ -37,6 +37,7 @@ mod export;
 mod frontend;
 mod game;
 mod gocrypto;
+mod gofs;
 mod gohttp;
 mod gojson;
 mod goresp;

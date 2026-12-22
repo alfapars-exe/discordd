@@ -11,7 +11,7 @@
 
 use super::{Cause, Ctx};
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -82,40 +82,6 @@ fn bounded<T: Send + 'static>(
     }
 }
 
-/// The first name server of /etc/resolv.conf as Go's pure resolver names
-/// it in an error (`127.0.0.1:53` when the file names none).
-#[cfg(unix)]
-fn first_name_server() -> String {
-    let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    name_server_of(&conf)
-}
-
-/// dnsReadConfig's first `nameserver` that is an IP address, joined with
-/// port 53; defaultNS[0] otherwise.
-#[cfg_attr(not(unix), allow(dead_code))]
-fn name_server_of(conf: &str) -> String {
-    for line in conf.lines() {
-        if line.starts_with(['#', ';']) {
-            continue;
-        }
-        let f: Vec<&str> = line
-            .split([' ', '\t', '\r'])
-            .filter(|s| !s.is_empty())
-            .collect();
-        if f.len() > 1 && f[0] == "nameserver" {
-            let host = f[1].split('%').next().unwrap_or("");
-            if host.parse::<IpAddr>().is_ok() {
-                return if f[1].contains(':') {
-                    format!("[{}]:53", f[1])
-                } else {
-                    format!("{}:53", f[1])
-                };
-            }
-        }
-    }
-    "127.0.0.1:53".to_string()
-}
-
 /// The `Err` of a *DNSError for a getaddrinfo failure. On Linux (Go's
 /// pure resolver) not found is "no such host", a temporary failure
 /// (SERVFAIL; glibc's EAI_AGAIN) "server misbehaving", anything else the
@@ -163,21 +129,6 @@ pub fn dns_error_text(
     }
 }
 
-/// A lookup's failure as Go's *DNSError prints it.
-fn dns_cause(host: &str, raw: &str, code: Option<i32>) -> Cause {
-    #[cfg(unix)]
-    let server = Some(first_name_server());
-    #[cfg(not(unix))]
-    let server: Option<String> = None;
-    Cause::new(dns_error_text(
-        host,
-        raw,
-        code,
-        cfg!(unix),
-        server.as_deref(),
-    ))
-}
-
 /// Resolver.LookupIPAddr(ctx, host): an IP literal is itself; a name is
 /// resolved by the system until the context ends (`lookup H: i/o timeout`
 /// at its deadline, `lookup H: operation was canceled` when cancelled).
@@ -192,26 +143,18 @@ pub fn lookup_ip(host: &str, ctx: &Ctx) -> Result<Vec<IpAddr>, Cause> {
         return Err(c);
     }
     let name = host.to_string();
+    // The system's lookup and the text of its failure: transport's
+    // lookup_host (the names Go refuses before any server is asked, the
+    // server it names on Linux, winError on Windows).
     let found = bounded(
-        move || {
-            (name.as_str(), 0)
-                .to_socket_addrs()
-                .map(|a| a.map(|a| a.ip()).collect::<Vec<IpAddr>>())
-                .map_err(|e| (e.to_string(), e.raw_os_error()))
-        },
+        move || super::transport::lookup_host(&name, 0),
         ctx.deadline,
         ctx,
         None,
     );
     match found {
-        Ok(Ok(ips)) if !ips.is_empty() => Ok(ips),
-        // An answer without addresses: not found on either system.
-        Ok(Ok(_)) => Err(dns_cause(
-            host,
-            "Name or service not known",
-            cfg!(windows).then_some(11001),
-        )),
-        Ok(Err((raw, code))) => Err(dns_cause(host, &raw, code)),
+        Ok(Ok(addrs)) => Ok(addrs.into_iter().map(|a| a.ip()).collect()),
+        Ok(Err(text)) => Err(Cause::new(text)),
         Err(Ended::Canceled) => Err(Cause {
             canceled: true,
             ..Cause::new(format!("lookup {host}: operation was canceled"))
@@ -499,21 +442,6 @@ mod tests {
                 None
             ),
             "lookup x.test: getaddrinfow: This is usually a temporary error during hostname resolution and means that the local server did not receive a response from an authoritative server."
-        );
-    }
-
-    #[test]
-    fn name_servers() {
-        assert_eq!(name_server_of(""), "127.0.0.1:53");
-        assert_eq!(
-            name_server_of(
-                "# x\nsearch a\nnameserver bogus\nnameserver 10.0.0.2\nnameserver 10.0.0.3\n"
-            ),
-            "10.0.0.2:53"
-        );
-        assert_eq!(
-            name_server_of("nameserver fe80::1%eth0\n"),
-            "[fe80::1%eth0]:53"
         );
     }
 
