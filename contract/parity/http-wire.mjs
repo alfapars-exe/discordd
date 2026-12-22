@@ -248,13 +248,18 @@ try {
   {
     const id = h.users.alice.id;
     const secret = Buffer.alloc(32, 7);
-    h.q(`UPDATE users SET is_platform_admin=1, email_verified_at=1700000000 WHERE id='${id}'`);
+    // A user no gate has read yet: the auth cache keeps a user for 30 s.
+    await h.register(["root"]);
+    h.q(`UPDATE users SET is_platform_admin=1 WHERE username='root'`);
+    h.q(`UPDATE users SET email_verified_at=1700000000 WHERE id='${id}'`);
     h.q(`INSERT INTO servers(id,name,owner_id) VALUES ('s1','S','${id}')`);
     h.q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${id}')`);
+    h.q(`INSERT INTO roles(id,server_id,name,color,position,permissions,is_default) VALUES ('r1','s1','all','#000000',0,2147483647,1)`);
+    h.q(`INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${id}','r1','s1')`);
     h.q(`INSERT INTO channels(id,server_id,name,type,position) VALUES ('t1','s1','general','text',0)`);
     h.q(`INSERT INTO messages(id,channel_id,user_id,content) VALUES ('m1','t1','${id}','hi')`);
     h.q(`INSERT INTO email_unsubscribe_tokens(token_hash,user_id,category,email_generation,issued_at,expires_at) SELECT '${createHash("sha256").update(secret).digest("hex")}',id,'tips',email_generation,extract(epoch from now())::bigint-10,extract(epoch from now())::bigint+86400 FROM users WHERE id='${id}'`);
-    const ref = { source_kind: "channel", channel_id: "t1", message_id: "m1", revision: "original" };
+    const ref = { source_kind: "channel", channel_id: "nowhere", message_id: "m1", revision: "original" };
     const day = (n) => new Date(Date.now() + n * 86_400_000).toISOString().replace(/\.\d+/, "");
     const cases = {
       "group create": ["POST", "/api/group-dms", { name: "stalled", user_ids: ["nobody"] }],
@@ -265,16 +270,16 @@ try {
       "bot create": ["POST", "/api/bots", { username: "stalledbot" }],
       "transfer request": ["POST", "/api/bots/nobot/transfer-requests", { recipient_username: "alice" }],
       "verify email": ["POST", "/api/auth/verify-email", { token: "x" }],
-      campaign: ["POST", "/api/admin/email-campaigns", { category: "tips", subject: "s", body: "b", expires_at: day(2) }],
+      campaign: ["POST", "/api/admin/email-campaigns", { category: "tips", subject: "s", body: "b", expires_at: day(2) }, "root"],
       "media label": ["PUT", "/api/users/me/media-label", { ...ref, fingerprint: "a".repeat(64), label: "sexual", expected_version: "" }],
       event: ["POST", "/api/servers/s1/events", { name: "Stalled", starts_at: day(2) }],
       unsubscribe: ["POST", "/api/email/unsubscribe", `token=${secret.toString("base64url")}`],
     };
-    const stall = async ([method, path, value]) => {
+    const stall = async ([method, path, value, user = "alice"]) => {
       const form = typeof value === "string";
       const body = form ? value : JSON.stringify(value);
       const type = form ? "application/x-www-form-urlencoded" : "application/json";
-      const r = await run([`${method} ${path} HTTP/1.1\r\n${H}${auth}Content-Type: ${type}\r\nContent-Length: ${body.length + 10}\r\n`, `\r\n${body}`], { gap: 1000, limit: 25000 });
+      const r = await run([`${method} ${path} HTTP/1.1\r\n${H}Authorization: Bearer ${h.users[user].token}\r\nContent-Type: ${type}\r\nContent-Length: ${body.length + 10}\r\n`, `\r\n${body}`], { gap: 1000, limit: 25000 });
       return { status: r.status, close: r.headers.includes("connection: close"), body: r.body, connection: r.connection };
     };
     const got = await Promise.all(Object.values(cases).map(stall));
