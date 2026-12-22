@@ -45,8 +45,12 @@ pub async fn run(pool: &PgPool, cfg: &Config) {
     repair_orphaned_cosmetics(pool, &cfg.upload_dir).await;
     reset_stale_presence(pool).await;
     purge_expired_notifications(pool, gotime::now_nanos()).await;
-    if let Err(e) = crate::export::purge_expired(pool).await {
+    let (purged, pending) = crate::export::purge_expired(pool, None).await;
+    if let Err(e) = purged {
         log!("WARN", "expired data export cleanup failed err={e}");
+    }
+    if let Err(e) = pending {
+        log!("WARN", "data export archive recovery failed err={e}");
     }
     seed_platform_livekit(pool, cfg).await;
     bootstrap_platform_admin(pool, &cfg.admin_username).await;

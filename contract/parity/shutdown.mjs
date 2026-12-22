@@ -58,6 +58,13 @@
 //   emailBatch  an e-mail batch of two jobs, cut by the stop inside the
 //               first job's eligibility read: the "batch incomplete" record
 //               with one joined text per job, and the job rows
+//   maintenanceSweep  the hourly sweep, held in its expired-export purge.
+//               "held": the stop comes and the process exits while the
+//               purge still waits; the DELETE is not cancelled and lands
+//               once the lock is released. "released": the lock goes during
+//               the drain, and the sweep goes on to its next steps while the
+//               server stops. "bound": the sweep's own minute ends first:
+//               the records of the statement it cut and of every later step
 //   close       CTRL_CLOSE_EVENT (the console closed), raised by closing
 //               the server's own pseudoconsole (ctrlrun with CTRLRUN_PTY=1)
 // CTRL_LOGOFF_EVENT and CTRL_SHUTDOWN_EVENT are not raised: Windows sends
@@ -617,6 +624,67 @@ try {
     out.emailBatch = { locked, claimed, exit: r.exit, records: r.records.filter((x) => /email/.test(x)), quick: r.end.ms < 4000, appLogs: logRows("message LIKE 'email delivery%'"),
       after: jobs(), providerConnections: proxied.length };
     q(`DELETE FROM email_delivery_jobs WHERE id LIKE 'ej%'`);
+  }
+
+  // ================= the maintenance sweep and the stop =================
+  // stopMaintenance only closes a channel the loop reads between sweeps
+  // (maintenance.go:216-227), and a sweep runs under context.Background()
+  // with a minute's timeout (:172). The boot sweep is caught in its export
+  // purge like this: its first statement, the expired sessions' DELETE, is
+  // held on a locked row; the expired export is inserted and locked only
+  // then (the start purges exports too, without a bound, and would hang on
+  // it); then the first lock is released. A login whose body is late holds
+  // the drain open.
+  {
+    out.maintenanceSweep = {};
+    const waitingFor = (prefix) => q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '${prefix}%'`);
+    const untilWaiting = async (prefix) => { let n = "0"; for (let i = 0; i < 100 && n === "0"; i++) { n = waitingFor(prefix); if (n === "0") await sleep(100); } return n; };
+    const PURGE = "DELETE FROM data_exports WHERE expires_at";
+    const rows = () => ({ exports: q(`SELECT count(*) FROM data_exports WHERE id='mx1'`), oldPreviews: q(`SELECT count(*) FROM link_previews WHERE url='https://a.example/sweep'`) });
+    const heldInPurge = async () => {
+      q(`DELETE FROM data_exports WHERE user_id='${id("carol")}'; DELETE FROM sessions WHERE id='msx1'; DELETE FROM link_previews WHERE url='https://a.example/sweep'`);
+      q(`INSERT INTO sessions(id,user_id,refresh_token,expires_at) VALUES ('msx1','${id("carol")}','rt-msx1',now() - interval '1 hour')`);
+      q(`INSERT INTO link_previews(url,fetched_at) VALUES ('https://a.example/sweep', now() - interval '8 days')`);
+      const gate = deliveryLocker("SELECT id FROM sessions WHERE id='msx1' FOR UPDATE;");
+      const gated = await gate.ready();
+      await h.restart();
+      const atGate = await untilWaiting("DELETE FROM sessions WHERE expires_at");
+      q(`INSERT INTO data_exports(id,user_id,status,payload,expires_at) VALUES ('mx1','${id("carol")}','ready','{}',now() - interval '1 hour')`);
+      const lock = deliveryLocker("SELECT id FROM data_exports WHERE id='mx1' FOR UPDATE;");
+      const locked = await lock.ready();
+      await gate.release();
+      return { lock, seen: { gated, atGate, locked, inPurge: await untilWaiting(PURGE) } };
+    };
+    for (const [step, n] of [["held", 11], ["released", 12]]) {
+      const { lock, seen } = await heldInPurge();
+      const slow = await rawConn(loginHead(n) + LOGIN_BODY.slice(0, 5));
+      await sleep(500);
+      const r = await stopWith("break", async (t0) => {
+        await sleep(1000);
+        if (step === "released") await lock.release();
+        await sleep(Math.max(0, 2500 - (Date.now() - t0)));
+        slow.sock.write(LOGIN_BODY.slice(5));
+        return { sentAt: Date.now() - t0 };
+      });
+      const waitingAfterExit = waitingFor(PURGE);
+      if (step === "held") { await lock.release(); await sleep(1500); }
+      out.maintenanceSweep[step] = { ...seen, exit: r.exit, records: r.records, answer: answerOf(slow), exitedAfterAnswer: between(r.end.ms - r.sentAt, 0, 2500), waitingAfterExit, after: rows() };
+    }
+    {
+      q(`DELETE FROM app_logs WHERE component='maintenance'`);
+      const mark = h.log().length;
+      const { lock, seen } = await heldInPurge();
+      const mine = () => stopRecords(h.log().slice(mark)).filter((x) => / maintenance /.test(x));
+      for (let i = 0; i < 160 && !mine().some((x) => /orphan census failed/.test(x)); i++) await sleep(500);
+      await sleep(1000);
+      const waitingAfterBound = waitingFor(PURGE);
+      await lock.release();
+      await sleep(1000);
+      const records = mine();
+      const r = await stopWith("break");
+      out.maintenanceSweep.bound = { ...seen, records, waitingAfterBound, after: rows(), exit: r.exit, appLogs: logRows("component='maintenance'") };
+    }
+    q(`DELETE FROM data_exports WHERE id='mx1'; DELETE FROM link_previews WHERE url='https://a.example/sweep'`);
   }
 
   // ================= CTRL_CLOSE_EVENT (the console closed) =================

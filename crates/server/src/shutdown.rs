@@ -144,7 +144,9 @@ impl Cancel {
 ///   batch in flight fails through its normal error path, and the record
 ///   Go writes for it is written before stop returns.
 /// - `cancel_only`: as `cooperative`, but stop does not wait, as Go's
-///   `func() { once.Do(cancel) }` (email_delivery.go:311).
+///   `func() { once.Do(cancel) }` (email_delivery.go:311). Also for a loop
+///   that looks at its stop only between rounds, as Go's
+///   `func() { close(stop) }` (maintenance.go:227): the round in hand goes on.
 pub struct Worker {
     task: Option<tokio::task::JoinHandle<()>>,
     cancel: Option<tokio::sync::watch::Sender<bool>>,

@@ -22,10 +22,11 @@
 //! server: its statement is cancelled and its connection closed, as pgx
 //! does when a context ends.
 
-use super::pgcancel::{Session, settle};
+use super::pgcancel::{Session, ended, settle};
 use crate::gojson::{Value, field_index, parse_document};
 use crate::goresp::json_string;
 use crate::gotime::{now_nanos, rfc3339_nanos};
+use crate::shutdown::Cancel;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use std::collections::{HashMap, HashSet};
@@ -629,25 +630,57 @@ impl Archive {
         !self.upload_dir.is_empty() && !self.archive_dir.is_empty()
     }
 
-    /// StartPendingArchives.
-    pub async fn start_pending(self: &Arc<Self>) -> R<()> {
+    /// StartPendingArchives. The lease recovery has five seconds of the
+    /// caller's context, whose own `deadline` may come first.
+    pub async fn start_pending(self: &Arc<Self>, deadline: Option<tokio::time::Instant>) -> R<()> {
         if !self.configured() {
             return Ok(());
         }
         ensure_storage(&self.upload_dir, &self.archive_dir)?;
-        let mut sess = Session::new(&self.pool);
-        let recovered = tokio::time::timeout(
-            Duration::from_secs(5),
-            self.recover_expired_leases(&mut sess),
-        )
-        .await
-        .ok();
-        match settle(recovered, sess) {
-            Some(r) => r?,
-            None => return Err("context deadline exceeded".into()),
-        }
+        let five = tokio::time::Instant::now() + Duration::from_secs(5);
+        let bound = deadline.map_or(five, |d| d.min(five));
+        self.bounded(Some(bound), async |sess| {
+            self.recover_expired_leases(sess).await
+        })
+        .await?;
         self.kick();
         Ok(())
+    }
+
+    /// A step on a session of its own under a context that ends at
+    /// `deadline` (never, without one). When that comes first, the statement
+    /// in flight is cancelled on the server and the error is Go's: the
+    /// driver's text, or, when the step had no connection yet, that of the
+    /// transaction every step here begins with (database/tx.go:55-58).
+    async fn bounded(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        step: impl AsyncFnOnce(&mut Session) -> R<()>,
+    ) -> R<()> {
+        let mut sess = Session::new(&self.pool);
+        let mut background = Cancel::never();
+        let out = tokio::select! {
+            biased;
+            ended = ended(&mut background, deadline) => Err(ended),
+            done = step(&mut sess) => Ok(done),
+        };
+        match out {
+            // It ran to its end, an error included: the connection is fine.
+            Ok(done) => {
+                sess.finish();
+                done
+            }
+            Err(ended) => {
+                let in_flight = sess.holds();
+                sess.abort();
+                let text = ended.text(in_flight);
+                Err(if in_flight || !self.configured() {
+                    text
+                } else {
+                    format!("failed to begin transaction: {text}")
+                })
+            }
+        }
     }
 
     /// kickArchiveWorker: at most one worker; a pending job committed while
@@ -1412,14 +1445,12 @@ impl Archive {
         self.remove_stale(sess).await
     }
 
-    /// PurgeExpired. Its callers give it no bound (the start, and the
-    /// hourly sweep under the process's context), so nothing aborts it.
-    pub async fn purge_expired(&self) -> R<()> {
-        let mut sess = Session::new(&self.pool);
-        let out = self.purge_expired_on(&mut sess).await;
-        // It ran to its end, an error included: the connection is fine.
-        sess.finish();
-        out
+    /// PurgeExpired. The start gives it no bound; the hourly sweep gives it
+    /// what is left of its minute, and past that the statement in flight is
+    /// cancelled on the server. A stop does not end it (maintenance.rs).
+    pub async fn purge_expired(&self, deadline: Option<tokio::time::Instant>) -> R<()> {
+        self.bounded(deadline, async |sess| self.purge_expired_on(sess).await)
+            .await
     }
 
     async fn purge_expired_on(&self, sess: &mut Session) -> R<()> {
