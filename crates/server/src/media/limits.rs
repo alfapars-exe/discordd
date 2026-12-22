@@ -193,4 +193,18 @@ mod tests {
             );
         }
     }
+
+    /// A value that is not UTF-8: Go quotes the variable's own bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_quoted_byte_for_byte() {
+        use std::os::unix::ffi::OsStringExt;
+        let err =
+            parse(|k| (k == "UPLOAD_MAX_SIZE").then(|| OsString::from_vec(b"1\xff\xfe2".to_vec())))
+                .unwrap_err();
+        assert_eq!(
+            err,
+            "invalid UPLOAD_MAX_SIZE: strconv.ParseInt: parsing \"1\\xff\\xfe2\": invalid syntax"
+        );
+    }
 }

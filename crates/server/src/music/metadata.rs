@@ -210,17 +210,20 @@ pub fn look_path(name: &str) -> Option<PathBuf> {
     } else {
         vec![String::new()]
     };
+    // findExecutable (lp_unix.go) / chkStat (lp_windows.go): os.Stat, a
+    // directory is refused, and on Unix the effective ids must be allowed
+    // to execute it.
     let is_exec = |p: &std::path::Path| {
         let Ok(meta) = std::fs::metadata(p) else {
             return false;
         };
-        if !meta.is_file() {
+        if meta.is_dir() {
             return false;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
+            may_execute(p).unwrap_or(meta.permissions().mode() & 0o111 != 0)
         }
         #[cfg(not(unix))]
         {
@@ -245,6 +248,42 @@ pub fn look_path(name: &str) -> Option<PathBuf> {
             }
         }
     }
+    None
+}
+
+/// unix.Eaccess(path, X_OK) as findExecutable reads it: Some(allowed), or
+/// None where Go falls back to the permission bits (ENOSYS, or EPERM from
+/// a seccomp filter). glibc's faccessat with AT_EACCESS is the call
+/// x/sys/unix makes (faccessat2, emulated where the kernel lacks it).
+#[cfg(target_os = "linux")]
+fn may_execute(path: &std::path::Path) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    const AT_FDCWD: i32 = -100;
+    const AT_EACCESS: i32 = 0x200;
+    const X_OK: i32 = 1;
+    const EPERM: i32 = 1;
+    const ENOSYS: i32 = 38;
+    unsafe extern "C" {
+        fn faccessat(dirfd: i32, pathname: *const std::ffi::c_char, mode: i32, flags: i32) -> i32;
+    }
+    // A path with a NUL byte cannot reach the system; Go's call fails with
+    // EINVAL there.
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return Some(false);
+    };
+    // SAFETY: c is NUL-terminated and outlives the call, which only reads it.
+    if unsafe { faccessat(AT_FDCWD, c.as_ptr(), X_OK, AT_EACCESS) } == 0 {
+        return Some(true);
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(EPERM | ENOSYS) => None,
+        _ => Some(false),
+    }
+}
+
+/// Other Unix systems: the permission bits.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn may_execute(_path: &std::path::Path) -> Option<bool> {
     None
 }
 
@@ -380,7 +419,12 @@ fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
                 overflow: false,
                 stderr: String::new(),
                 saw_error: false,
-                run_err: Some(format!("exec: {e}")),
+                // os.StartProcess's *PathError, which cmd.Run returns as is.
+                run_err: Some(format!(
+                    "fork/exec {}: {}",
+                    bin.display(),
+                    crate::ops::backup::os_text(&e)
+                )),
                 timed_out: false,
             };
         }
@@ -452,10 +496,8 @@ fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
     let (stderr, saw_error) = err_thread.join().unwrap_or_default();
     let run_err = match status {
         Some(s) if s.success() && !overflow => None,
-        Some(s) if !s.success() => Some(match s.code() {
-            Some(c) => format!("exit status {c}"),
-            None => "signal: killed".into(),
-        }),
+        // *exec.ExitError: the ProcessState's text, a signal by its name.
+        Some(s) if !s.success() => Some(crate::ops::backup::exit_text(s)),
         Some(_) => Some("short write".into()),
         None => Some("wait failed".into()),
     };
@@ -1045,5 +1087,40 @@ mod tests {
             play_args("u", 5)[9..11],
             ["--download-sections".to_string(), "*5-inf".to_string()]
         );
+    }
+
+    /// findExecutable: a directory and a file nobody may execute are not
+    /// programs; cmd.Run's errors carry Go's texts.
+    #[cfg(unix)]
+    #[test]
+    fn look_path_and_run_errors_follow_go() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hichat-lookpath-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).expect("dir");
+        let plain = dir.join("plain");
+        let tool = dir.join("tool");
+        std::fs::write(&plain, b"#!/bin/sh\n").expect("plain");
+        std::fs::write(&tool, b"#!/bin/sh\nkill -USR1 $$\n").expect("tool");
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let p = |p: &std::path::Path| p.to_str().expect("utf-8").to_string();
+        assert_eq!(look_path(&p(&plain)), None);
+        assert_eq!(look_path(&p(&dir.join("sub"))), None);
+        assert_eq!(look_path(&p(&tool)), Some(tool.clone()));
+        let run = run_bounded(tool.clone(), Vec::new(), Duration::from_secs(10));
+        assert_eq!(
+            run.run_err.as_deref(),
+            Some("signal: user defined signal 1")
+        );
+        let gone = dir.join("gone");
+        let run = run_bounded(gone.clone(), Vec::new(), Duration::from_secs(10));
+        assert_eq!(
+            run.run_err,
+            Some(format!(
+                "fork/exec {}: no such file or directory",
+                gone.display()
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

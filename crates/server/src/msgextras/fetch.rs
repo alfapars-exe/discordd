@@ -160,10 +160,8 @@ fn safe_dial(host: &[u8], port: &[u8], ctx: &Ctx) -> Result<TcpStream, Cause> {
             Err(Cause::timeout(format!("dial tcp {addr}: i/o timeout")))
         }
         Err(e) => {
-            let mut text = e.to_string();
-            if let Some(i) = text.rfind(" (os error ") {
-                text.truncate(i);
-            }
+            // Go's errno text: lower case on Unix, the system's on Windows.
+            let text = gohttp::os_text(&e);
             let call = if cfg!(windows) {
                 "connectex"
             } else {

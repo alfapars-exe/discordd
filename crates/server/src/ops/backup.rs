@@ -143,23 +143,56 @@ pub struct Invocation {
 /// cmd.CombinedOutput(): the output, and the error text if it failed.
 type Runner = Arc<dyn Fn(Invocation) -> (Vec<u8>, Option<String>) + Send + Sync>;
 
-/// (*os.ProcessState).String() for a failed exit.
-fn exit_text(status: std::process::ExitStatus) -> String {
+/// The names Go's syscall package gives Linux's signals 1 to 31
+/// (zerrors_linux_amd64.go), what Signal.String() prints.
+#[cfg(unix)]
+const SIGNAL_NAMES: [&str; 31] = [
+    "hangup",
+    "interrupt",
+    "quit",
+    "illegal instruction",
+    "trace/breakpoint trap",
+    "aborted",
+    "bus error",
+    "floating point exception",
+    "killed",
+    "user defined signal 1",
+    "segmentation fault",
+    "user defined signal 2",
+    "broken pipe",
+    "alarm clock",
+    "terminated",
+    "stack fault",
+    "child exited",
+    "continued",
+    "stopped (signal)",
+    "stopped",
+    "stopped (tty input)",
+    "stopped (tty output)",
+    "urgent I/O condition",
+    "CPU time limit exceeded",
+    "file size limit exceeded",
+    "virtual timer expired",
+    "profiling timer expired",
+    "window changed",
+    "I/O possible",
+    "power failure",
+    "bad system call",
+];
+
+/// (*os.ProcessState).String() for a failed exit, which is also the text
+/// of the *exec.ExitError cmd.Run returns.
+pub(crate) fn exit_text(status: std::process::ExitStatus) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
         if let Some(signal) = status.signal() {
-            let name = match signal {
-                1 => "hangup".to_string(),
-                2 => "interrupt".to_string(),
-                3 => "quit".to_string(),
-                6 => "aborted".to_string(),
-                9 => "killed".to_string(),
-                11 => "segmentation fault".to_string(),
-                13 => "broken pipe".to_string(),
-                15 => "terminated".to_string(),
-                n => format!("signal {n}"),
-            };
+            // Signal.String(): the table's name, else "signal N".
+            let name = usize::try_from(signal)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| SIGNAL_NAMES.get(i))
+                .map_or_else(|| format!("signal {signal}"), |n| (*n).to_string());
             let core = if status.core_dumped() {
                 " (core dumped)"
             } else {
@@ -250,7 +283,7 @@ fn run_command(inv: Invocation) -> (Vec<u8>, Option<String>) {
 }
 
 /// A system error's own text, as Go prints an errno.
-fn os_text(e: &std::io::Error) -> String {
+pub(crate) fn os_text(e: &std::io::Error) -> String {
     let text = e.to_string();
     let text = match text.rfind(" (os error ") {
         Some(i) => text[..i].to_string(),

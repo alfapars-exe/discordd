@@ -637,3 +637,43 @@ fn directories_are_made_like_mkdirall() {
     assert_eq!(reason, "not a directory");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// (*os.ProcessState).String(): every Linux signal by the name Go's
+/// syscall table gives it, "signal N" past the table, the core-dump tail.
+#[cfg(unix)]
+#[test]
+fn exit_text_names_signals_as_go_does() {
+    use std::os::unix::process::ExitStatusExt;
+    let status = std::process::ExitStatus::from_raw;
+    assert_eq!(exit_text(status(1 << 8)), "exit status 1");
+    assert_eq!(exit_text(status(255 << 8)), "exit status 255");
+    assert_eq!(exit_text(status(9)), "signal: killed");
+    assert_eq!(exit_text(status(15)), "signal: terminated");
+    assert_eq!(exit_text(status(7)), "signal: bus error");
+    assert_eq!(exit_text(status(10)), "signal: user defined signal 1");
+    assert_eq!(exit_text(status(24)), "signal: CPU time limit exceeded");
+    assert_eq!(exit_text(status(31)), "signal: bad system call");
+    assert_eq!(exit_text(status(34)), "signal: signal 34");
+    assert_eq!(
+        exit_text(status(11 | 0x80)),
+        "signal: segmentation fault (core dumped)"
+    );
+}
+
+/// os.StartProcess's error for a program that is not there.
+#[test]
+fn a_missing_program_reads_like_go() {
+    let dir = scratch();
+    let bin = dir.join("no-such-program");
+    let err = std::process::Command::new(&bin)
+        .spawn()
+        .expect_err("no such program");
+    let text = format!("fork/exec {}: {}", bin.display(), os_text(&err));
+    #[cfg(unix)]
+    assert_eq!(
+        text,
+        format!("fork/exec {}: no such file or directory", bin.display())
+    );
+    assert!(!text.contains("os error"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
