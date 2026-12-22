@@ -591,10 +591,13 @@ mod tests {
     /// client a moment later, wrapped": the diagnostics e-mail's shape (a
     /// context, then the client's own timer of the same length armed by Do
     /// a moment later, and a provider that takes the request and never
-    /// answers). Go answers with the Client.Timeout suffix in every run.
-    /// Here the blocking pool is busy when the send is made, so the
-    /// exchange starts well after the call: the client's deadline still
-    /// counts from the call, as Go's does, and the suffix stays.
+    /// answers). Go races its own timer here and answers with the
+    /// Client.Timeout suffix in about 98 runs of 100; the bare text it
+    /// gives in the others is what a deadline counted from the hop always
+    /// gives, so it is not accepted. Here the blocking pool is busy when
+    /// the send is made, so the exchange starts well after the call: the
+    /// client's deadline still counts from the call, as Go's does, and the
+    /// suffix stays.
     #[test]
     fn a_late_blocking_hop_keeps_the_client_timeout_suffix() {
         let want: Vec<String> = testwire::VECTORS
@@ -649,6 +652,7 @@ mod tests {
             .text()
             .replace(&format!("127.0.0.1:{port}"), "127.0.0.1:PORT");
         assert!(want.contains(&text), "{text:?} not in {want:?}");
+        assert!(text.ends_with(" (Client.Timeout exceeded while awaiting headers)"));
     }
 
     /// One e-mail scenario of tools/outbound-vectors.go as its child

@@ -2324,7 +2324,9 @@ mod tests {
     /// that ended it, even when the failure is looked at later.
     #[test]
     fn a_context_that_ends_first_is_the_answer() {
-        // Go races itself in this case: every answer it gave is a line.
+        // Go races itself in this case: both of its suffixed answers are
+        // lines, the rare one without the suffix is not (the generator
+        // says why).
         const HEAD: &str =
             "ctxend\thead outlives the context, the client a moment later, wrapped\t";
         let head: Vec<(String, bool)> = crate::gohttp::testwire::VECTORS
@@ -2504,5 +2506,9 @@ mod tests {
             timeout,
         );
         assert!(head.contains(&got), "{got:?} not in {head:?}");
+        assert!(
+            got.0
+                .ends_with(" (Client.Timeout exceeded while awaiting headers)")
+        );
     }
 }

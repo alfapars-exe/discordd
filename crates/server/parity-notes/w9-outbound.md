@@ -401,10 +401,15 @@ Each script alone, Go (`hichat-go.exe`) then Rust, on 9740-9773, diffed:
   `a_late_blocking_hop_keeps_the_client_timeout_suffix` (one blocking thread, busy for 80 ms
   when the send is made: without the fix `Post "...": context deadline exceeded`, with it
   Go's suffixed text), against the new Go vector "head outlives the context, the client a
-  moment later, wrapped" (`tools/outbound-vectors.go ctx`; Go races itself there, 12 runs gave
-  `context deadline exceeded (Client.Timeout exceeded while awaiting headers)` and
-  `net/http: request canceled (Client.Timeout exceeded while awaiting headers)`, both are
-  lines and Rust must give one of them). The same vector is checked without a hop in
+  moment later, wrapped" (`tools/outbound-vectors.go ctx`). Go races itself there. Sent one at
+  a time, 600 runs each on Windows and on Linux (go1.27.5, client deadline 0 or 20 us after
+  the context's) gave `context deadline exceeded (Client.Timeout exceeded while awaiting
+  headers)` 278 / 245 times, `net/http: request canceled (Client.Timeout exceeded while
+  awaiting headers)` 305 / 342 times, and the bare `context deadline exceeded` 17 / 13 times
+  (2.8% / 2.2%; 12-18% with ten requests at once). The two suffixed texts are the vector's
+  lines and Rust must give one of them; the bare text is left out because it is also what the
+  unfixed code gives every time. Rust always gives the first text, unless its read ends within
+  the microseconds between the two deadlines, and then the bare one, as Go. The same vector is checked without a hop in
   `a_context_that_ends_first_is_the_answer`. The other clients are not affected: LiveKit's
   RoomService client has no client timeout, and the Hetzner, metrics and preview clients use
   the transport directly, where a context that ends first leaves the client's timer out.

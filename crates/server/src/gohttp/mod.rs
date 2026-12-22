@@ -409,7 +409,9 @@ impl Client {
         // client timer due later has not fired. Once the request is on a
         // connection Go waits for the connection's reader to stop before
         // it answers, and a client deadline a moment after the context's
-        // has fired by then: that is asked when the failure comes back.
+        // has nearly always fired by then (Go races itself: about one
+        // answer in fifty had no suffix, parity-notes/w9-outbound.md):
+        // that is asked when the failure comes back.
         let did_timeout = |cause: &Cause| {
             let Some(d) = client_deadline else {
                 return false;

@@ -792,7 +792,8 @@ func ctxVectors() {
 	// The diagnostics e-mail: a minute of context, then a minute of client
 	// timer armed by Do a moment later, and a provider that takes the
 	// request but never answers. The context ends the exchange on its
-	// connection; the client's timer fires before Do looks (client.go:405-421).
+	// connection; the client's timer has nearly always fired by the time Do
+	// looks (client.go:405-421).
 	h, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
@@ -812,11 +813,19 @@ func ctxVectors() {
 		}
 	}()
 	// Go races its own timer's Request.Cancel against the context here, so
-	// the text before the suffix varies; every answer seen in 12 runs is
-	// printed (sorted); the Rust port must give one of them.
+	// the text before the suffix varies: both suffixed answers are printed
+	// (sorted) and the Rust port must give one of them. In about 2 runs of
+	// 100 (more on a busy machine) the timer loses altogether and the bare
+	// "context deadline exceeded" comes back. That answer is left out on
+	// purpose: it is also what a client deadline armed too late gives every
+	// time, so a check that took it would check nothing.
 	seen := map[string]bool{}
-	for range 12 {
-		seen[answer("head outlives the context, the client a moment later, wrapped", wrapped{plain()}, 300*time.Millisecond, 300*time.Millisecond, 0, "POST", "http://"+h.Addr().String()+"/emails")] = true
+	for range 40 {
+		l := answer("head outlives the context, the client a moment later, wrapped", wrapped{plain()}, 300*time.Millisecond, 300*time.Millisecond, 0, "POST", "http://"+h.Addr().String()+"/emails")
+		text, _ := hex.DecodeString(strings.Split(l, "\t")[2])
+		if strings.HasSuffix(string(text), " (Client.Timeout exceeded while awaiting headers)") {
+			seen[l] = true
+		}
 	}
 	lines := make([]string, 0, len(seen))
 	for l := range seen {
