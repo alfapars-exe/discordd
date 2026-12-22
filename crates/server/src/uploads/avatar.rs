@@ -461,7 +461,7 @@ mod tests {
     async fn an_avatar_is_its_owners_file_only() {
         let dir = std::env::temp_dir().join(format!("hichat-avatar-mode-{}", std::process::id()));
         let base = dir.to_string_lossy().into_owned();
-        crate::uploads::create_upload_dir(&base).unwrap();
+        crate::gofs::mkdir_all(&dir, 0o750).unwrap();
         assert_eq!(crate::gofs::mode_of(&dir), 0o750);
         let url = write_upload(&base, "a.png", b"png")
             .await

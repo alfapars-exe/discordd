@@ -207,7 +207,9 @@ fn record(request: &crate::logx::Request, status: u16, bytes: u64, end: Instant)
     }
     let elapsed = end.saturating_duration_since(request.started());
     with(|a| a.observe_request(request.route(), status, elapsed));
-    crate::logx::access(request, status, bytes, elapsed);
+    // RequestLogger logs the request right after its sink call. What Go's
+    // handler wrote beyond this answer's body (logx::handler_wrote) counts.
+    crate::logx::access(request, status, bytes + request.extra_bytes(), elapsed);
 }
 
 /// The handler (with everything under RequestLogger) has its answer, of

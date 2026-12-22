@@ -121,8 +121,14 @@ pub fn ensure_storage(upload_dir: &str, archive_dir: &str) -> R<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(archive_dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("restrict export directory permissions: {e}"))?;
+        std::fs::set_permissions(archive_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| {
+                format!(
+                    "restrict export directory permissions: chmod {archive_dir}: {}",
+                    crate::ops::backup::os_text(&e)
+                )
+            },
+        )?;
     }
     let abs = |p: &str| -> PathBuf {
         let p = std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));

@@ -94,6 +94,15 @@ const SERVER: Timeouts = Timeouts {
     idle: Duration::from_secs(60),
 };
 
+/// serveMaintenance's server (maintenance_mode.go:25): ReadHeaderTimeout 5 s
+/// and IdleTimeout 60 s; its handler clears the other two
+/// ([`Turn::clear_deadlines`]).
+const MAINTENANCE: Timeouts = Timeouts {
+    read: Duration::from_secs(5),
+    write: Duration::from_secs(5),
+    idle: Duration::from_secs(60),
+};
+
 /// conn.serve's `Peek(4)`: this many bytes of the next request end the idle
 /// wait.
 const PEEK: usize = 4;
@@ -104,11 +113,21 @@ pub struct LingerListener {
     addr: io::Result<SocketAddr>,
     server: Arc<Server>,
     close: tokio::sync::watch::Receiver<bool>,
+    timeouts: Timeouts,
 }
 
 impl LingerListener {
     /// The listener and the handle that shuts its server down.
     pub fn new(listener: TcpListener) -> (LingerListener, Handle) {
+        Self::with(listener, SERVER)
+    }
+
+    /// The maintenance listener's: a deadline for the head only.
+    pub fn header_timeout_only(listener: TcpListener) -> (LingerListener, Handle) {
+        Self::with(listener, MAINTENANCE)
+    }
+
+    fn with(listener: TcpListener, timeouts: Timeouts) -> (LingerListener, Handle) {
         let server = Arc::new(Server::default());
         let close = server.close_listener.subscribe();
         let addr = listener.local_addr();
@@ -118,6 +137,7 @@ impl LingerListener {
                 addr,
                 server: server.clone(),
                 close,
+                timeouts,
             },
             Handle(server),
         )
@@ -143,7 +163,10 @@ impl Listener for LingerListener {
                     self.server.listener_gone.send_replace(true);
                 }
                 (stream, addr) = Listener::accept(listener) => {
-                    let stream = LingerStream::new(stream, SERVER, Some(&self.server));
+                    let stream = LingerStream::new(stream, self.timeouts, Some(&self.server));
+                    // sockaddrToTCP: an IPv4 client of a dual-stack socket
+                    // (listen.rs) has its IPv4 address.
+                    let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
                     return (stream, addr);
                 }
             }
@@ -1297,6 +1320,17 @@ impl Turn {
             connect,
             http11,
         }))
+    }
+
+    /// A server without ReadTimeout and WriteTimeout: once the head is read
+    /// (readRequest: hdrDeadline differs from wholeReqDeadline, which is
+    /// zero) no deadline applies until the next request.
+    pub fn clear_deadlines(&self) {
+        if let Some(open) = &self.0 {
+            let mut d = open.conn.lock();
+            d.read = None;
+            d.write = None;
+        }
     }
 
     /// The response is a 101: gorilla's Upgrade clears the deadlines the

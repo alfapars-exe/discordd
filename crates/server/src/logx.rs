@@ -55,6 +55,11 @@ pub struct Request {
     /// The request's one HTTP-window observation and access line
     /// (ops/http_stats.rs).
     pub stats: crate::ops::http_stats::Slot,
+    /// r.URL.Path, for the access line's level.
+    url_path: String,
+    /// Body bytes Go's handler writes that the answer here does not carry
+    /// (`handler_wrote`); statusRecorder.bytes counts them too.
+    bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Request {
@@ -68,6 +73,8 @@ impl Request {
             route: OnceLock::new(),
             ip: OnceLock::new(),
             stats: Default::default(),
+            url_path: unescape_path(raw_path),
+            bytes: Default::default(),
         })
     }
     /// The client address the access line names.
@@ -77,6 +84,10 @@ impl Request {
     /// When the request started (RequestLogger's `start`).
     pub fn started(&self) -> Instant {
         self.started
+    }
+    /// What `handler_wrote` added.
+    pub fn extra_bytes(&self) -> u64 {
+        self.bytes.load(Ordering::SeqCst)
     }
     /// pkg.RequestElapsedMillis.
     pub fn elapsed_ms(&self) -> u128 {
@@ -106,10 +117,59 @@ pub fn current() -> Option<Arc<Request>> {
     REQUEST.try_with(Arc::clone).ok()
 }
 
+/// middleware.accessLogLevel, then the raise to Info past two seconds:
+/// Debug for a routine endpoint answered below 400, Info otherwise.
+fn access_level(url_path: &str, status: u16, duration: std::time::Duration) -> Sev {
+    let routine = matches!(
+        url_path,
+        "/api/client-log" | "/api/version" | "/api/health" | "/api/ready"
+    ) || url_path.ends_with("/music/state");
+    if status < 400 && routine && duration <= std::time::Duration::from_secs(2) {
+        Sev::Debug
+    } else {
+        Sev::Info
+    }
+}
+
+/// RequestLogger's access record (request_logger.go:212-226) in its
+/// attribute order, logged through slog.Default() (no component).
+fn access_rec(req: &Request, status: u16, bytes: u64, duration: std::time::Duration) -> Rec {
+    Rec::bare(
+        access_level(&req.url_path, status, duration),
+        "http request",
+    )
+    .str("event_kind", "http_access")
+    .str("route", req.route())
+    .str("request_id", &req.request_id)
+    .str("method", &req.method)
+    .str("path", &req.path)
+    .raw("status", status)
+    .raw("bytes", bytes)
+    .raw("duration_ms", duration.as_millis())
+    .str("ip", req.ip.get().map(String::as_str).unwrap_or(""))
+}
+
+/// RequestLogger's access line for a request it saw to its end
+/// (ops/http_stats.rs `record`): `bytes` of the answer's body and
+/// `duration` up to where next.ServeHTTP returned. Records of kind
+/// http_access are not copied to app_logs (pipelineHandler).
+pub fn access(req: &Request, status: u16, bytes: u64, duration: std::time::Duration) {
+    access_rec(req, status, bytes, duration).log();
+}
+
 /// Records the matched route pattern ("METHOD /pattern").
 pub fn set_route(method: &str, pattern: &str) {
     if let Some(r) = current() {
         let _ = r.route.set(format!("{method} {pattern}"));
+    }
+}
+
+/// Body bytes Go's handler writes that are not in this server's answer: a
+/// HEAD's, which net/http takes and drops (chunkWriter.Write), and those
+/// that follow the answer to a CONNECT on the bare connection.
+pub fn handler_wrote(n: usize) {
+    if let Some(r) = current() {
+        r.bytes.fetch_add(n as u64, Ordering::SeqCst);
     }
 }
 
@@ -124,7 +184,7 @@ pub fn claim_request_error() -> bool {
 
 /// r.URL.Path: the request path with its %XX escapes decoded; invalid
 /// UTF-8 becomes U+FFFD as pkg.SafeLogString makes it.
-fn unescape_path(raw: &str) -> String {
+pub(crate) fn unescape_path(raw: &str) -> String {
     let b = raw.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -168,201 +228,124 @@ pub fn diagnostic_path(path: &str) -> String {
     path
 }
 
-// ---------------------------------------------------------------- access line
-
-/// slog's levels, as numbers (Debug -4, Info 0, Warn 4, Error 8).
-const DEBUG: i8 = -4;
-const INFO: i8 = 0;
-
-/// logx.Init's handler level: LOG_LEVEL (config.Load validated it).
-fn min_level() -> i8 {
-    static LEVEL: OnceLock<i8> = OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        match std::env::var("LOG_LEVEL")
-            .unwrap_or_default()
-            .to_lowercase()
-            .as_str()
-        {
-            "debug" => DEBUG,
-            "warn" => 4,
-            "error" => 8,
-            _ => INFO,
-        }
-    })
-}
-
-/// LOG_FORMAT=text selects slog's TextHandler, json its JSONHandler;
-/// unset, config.defaultLogFormat decides by ENVIRONMENT (text for
-/// development, dev and local; production by default).
-fn text_format() -> bool {
-    static TEXT: OnceLock<bool> = OnceLock::new();
-    *TEXT.get_or_init(|| match std::env::var("LOG_FORMAT") {
-        Ok(f) => f.eq_ignore_ascii_case("text"),
-        Err(_) => matches!(
-            std::env::var("ENVIRONMENT").as_deref(),
-            Ok("development" | "dev" | "local")
-        ),
-    })
-}
-
-/// middleware.accessLogLevel, then the raise to Info past two seconds.
-fn access_level(path: &str, status: u16, duration: std::time::Duration) -> i8 {
-    let quiet = status < 400
-        && (matches!(
-            path,
-            "/api/client-log" | "/api/version" | "/api/health" | "/api/ready"
-        ) || path.ends_with("/music/state"));
-    if quiet && duration <= std::time::Duration::from_secs(2) {
-        DEBUG
-    } else {
-        INFO
-    }
-}
-
-/// The access line's attributes in RequestLogger's order (request_logger.go
-/// `logger.LogAttrs(ctx, level, "http request", …)`); numbers unquoted.
-fn access_attrs(
-    req: &Request,
-    status: u16,
-    bytes: u64,
-    duration: std::time::Duration,
-) -> Vec<(&'static str, String, bool)> {
-    let text = |v: &str| safe_log_string(v, 4096);
-    vec![
-        ("event_kind", "http_access".to_string(), false),
-        ("route", text(req.route()), false),
-        ("request_id", text(&req.request_id), false),
-        ("method", text(&req.method), false),
-        ("path", text(&req.path), false),
-        ("status", status.to_string(), true),
-        ("bytes", bytes.to_string(), true),
-        ("duration_ms", duration.as_millis().to_string(), true),
-        (
-            "ip",
-            text(req.ip.get().map(String::as_str).unwrap_or_default()),
-            false,
-        ),
-    ]
-}
-
-/// slog JSONHandler's string (appendEscapedJSONString): no HTML escaping;
-/// U+2028 and U+2029 escaped; control bytes as \n, \r, \t or \u00XX.
-fn slog_json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// slog TextHandler's time: RFC 3339 with milliseconds, in time.Local.
-/// (JSONHandler writes the time as time.RFC3339Nano.)
-fn log_time() -> String {
-    let nanos = crate::gotime::now_nanos();
-    let sec = nanos.div_euclid(1_000_000_000) as i64;
-    let millis = nanos.rem_euclid(1_000_000_000) / 1_000_000;
-    let zone = crate::localtime::local();
-    let (y, m, d, h, min, s) = zone.fields(sec);
-    let offset = zone.offset(sec) / 60;
-    let zone_text = if offset == 0 {
-        "Z".to_string()
-    } else {
-        let sign = if offset < 0 { '-' } else { '+' };
-        format!("{sign}{:02}:{:02}", offset.abs() / 60, offset.abs() % 60)
-    };
-    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{millis:03}{zone_text}")
-}
-
-/// slog TextHandler's quoting (text_handler.go needsQuoting): a value that
-/// is empty or holds a space, a quote, an equals sign, U+FFFD or a
-/// non-printing character is written with strconv.Quote.
-fn text_value(v: &str) -> String {
-    let quoted = crate::social::go_quote_bytes(v.as_bytes());
-    // strconv.Quote leaves a printing character as it is, and escapes every
-    // other one; a backslash alone does not make slog quote.
-    let plain = !v.is_empty()
-        && !v.contains([' ', '=', '"', '\u{fffd}'])
-        && quoted[1..quoted.len() - 1] == v.replace('\\', "\\\\");
-    if plain { v.to_string() } else { quoted }
-}
-
-/// The access line in slog's form.
-fn access_line(level: i8, attrs: &[(&'static str, String, bool)]) -> String {
-    let level = if level == DEBUG { "DEBUG" } else { "INFO" };
-    if text_format() {
-        let mut line = format!("time={} level={level} msg=\"http request\"", log_time());
-        for (k, v, raw) in attrs {
-            let v = if *raw { v.clone() } else { text_value(v) };
-            line.push_str(&format!(" {k}={v}"));
-        }
-        return line;
-    }
-    let mut line = format!(
-        "{{\"time\":\"{}\",\"level\":\"{level}\",\"msg\":\"http request\"",
-        crate::localtime::rfc3339_nano(crate::gotime::now_nanos())
-    );
-    for (k, v, raw) in attrs {
-        let v = if *raw { v.clone() } else { slog_json_string(v) };
-        line.push_str(&format!(",{}:{v}", slog_json_string(k)));
-    }
-    line.push('}');
-    line
-}
-
-/// RequestLogger's access line for a request it saw to its end. Records of
-/// kind http_access are not copied to app_logs (pipelineHandler).
-pub fn access(req: &Request, status: u16, bytes: u64, duration: std::time::Duration) {
-    let level = access_level(&req.path, status, duration);
-    if level < min_level() {
-        return;
-    }
-    let line = access_line(level, &access_attrs(req, status, bytes, duration));
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
-    let _ = out.flush();
-}
-
 // ---------------------------------------------------------------- records
 
-/// One attribute: its key, its value as text and whether Go encodes it as
-/// a JSON number or boolean (it counts against the budget unquoted).
+/// A record's level (slog.Level): Debug -4, Info 0, Warn 4, Error 8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sev {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Sev {
+    /// The level a "LEVEL …" line names (anything unknown is Info).
+    pub fn named(level: &str) -> Sev {
+        match level {
+            "DEBUG" => Sev::Debug,
+            "WARN" => Sev::Warn,
+            "ERROR" => Sev::Error,
+            _ => Sev::Info,
+        }
+    }
+    /// slog.Level.String.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sev::Debug => "DEBUG",
+            Sev::Info => "INFO",
+            Sev::Warn => "WARN",
+            Sev::Error => "ERROR",
+        }
+    }
+}
+
+impl From<Level> for Sev {
+    fn from(l: Level) -> Sev {
+        match l {
+            Level::Error => Sev::Error,
+            Level::Warn => Sev::Warn,
+            Level::Info => Sev::Info,
+        }
+    }
+}
+
+/// An attribute's value, by the slog kind Go logs it with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    /// slog.String (KindString).
+    Str(String),
+    /// A number or boolean (KindInt64, KindUint64, KindBool), already in
+    /// strconv's decimal form.
+    Raw(String),
+    /// slog.Duration: Duration.String in text, the nanoseconds in JSON.
+    Dur(i64),
+    /// slog.Time, in nanoseconds since the epoch: RFC 3339 in local time,
+    /// milliseconds in text, trimmed nanoseconds in JSON.
+    Time(i128),
+    /// A []string (KindAny): `fmt.Sprintf("%+v")` in text, a JSON array.
+    Strs(Vec<String>),
+    /// A map[string]any (KindAny), its keys in byte order: `%+v` in text, a
+    /// JSON object.
+    Map(Vec<(String, Val)>),
+}
+
+/// safeAttr and safeAny for one value.
+fn safe_value(key: &str, value: Val) -> Val {
+    if is_secret_key(key) {
+        return Val::Str("***".into());
+    }
+    match value {
+        Val::Str(v) => Val::Str(safe_log_string(&v, 4096)),
+        // At most 64 elements, each bounded.
+        Val::Strs(v) => Val::Strs(
+            v.iter()
+                .take(64)
+                .map(|e| safe_log_string(e, 4096))
+                .collect(),
+        ),
+        Val::Map(v) => Val::Map(
+            v.into_iter()
+                .take(64)
+                .map(|(k, v)| {
+                    let k = safe_log_string(&k, 128);
+                    let v = safe_value(&k, v);
+                    (k, v)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// One attribute: its key and value.
 struct Attr {
     key: String,
-    value: String,
-    raw: bool,
+    value: Val,
 }
 
 /// A record under construction (slog.LogAttrs).
 pub struct Rec {
-    level: Level,
+    level: Sev,
     component: Option<String>,
     message: String,
     attrs: Vec<Attr>,
     ctx: bool,
+    /// The call site the standard log's Lshortfile prints for a record
+    /// logged before logx.Init ("main.go:42").
+    src: &'static str,
 }
 
 impl Rec {
     /// A component logger's record (`component` is its first attribute).
-    pub fn new(level: Level, component: &str, message: &str) -> Rec {
+    pub fn new(level: impl Into<Sev>, component: &str, message: &str) -> Rec {
         Rec {
-            level,
+            level: level.into(),
             component: Some(component.to_string()),
             message: message.to_string(),
             attrs: Vec::new(),
             ctx: false,
+            src: "",
         }
     }
     pub fn warn(component: &str, message: &str) -> Rec {
@@ -371,32 +354,57 @@ impl Rec {
     pub fn error(component: &str, message: &str) -> Rec {
         Rec::new(Level::Error, component, message)
     }
+    pub fn info(component: &str, message: &str) -> Rec {
+        Rec::new(Sev::Info, component, message)
+    }
     /// A record of the default logger (slog.Warn/Error, no component).
-    pub fn bare(level: Level, message: &str) -> Rec {
+    pub fn bare(level: impl Into<Sev>, message: &str) -> Rec {
         Rec {
-            level,
+            level: level.into(),
             component: None,
             message: message.to_string(),
             attrs: Vec::new(),
             ctx: false,
+            src: "",
         }
     }
-    pub fn str(mut self, key: &str, value: &str) -> Rec {
+    /// The Go call site, for a record that can be logged before logx.Init.
+    pub fn at(mut self, src: &'static str) -> Rec {
+        self.src = src;
+        self
+    }
+    fn push(mut self, key: &str, value: Val) -> Rec {
         self.attrs.push(Attr {
             key: key.to_string(),
-            value: value.to_string(),
-            raw: false,
+            value,
         });
         self
     }
+    pub fn str(self, key: &str, value: &str) -> Rec {
+        self.push(key, Val::Str(value.to_string()))
+    }
     /// A number or boolean attribute (slog.Int, slog.Bool, …).
-    pub fn raw(mut self, key: &str, value: impl ToString) -> Rec {
-        self.attrs.push(Attr {
-            key: key.to_string(),
-            value: value.to_string(),
-            raw: true,
-        });
-        self
+    pub fn raw(self, key: &str, value: impl ToString) -> Rec {
+        self.push(key, Val::Raw(value.to_string()))
+    }
+    /// slog.Duration.
+    pub fn dur(self, key: &str, value: std::time::Duration) -> Rec {
+        self.push(
+            key,
+            Val::Dur(i64::try_from(value.as_nanos()).unwrap_or(i64::MAX)),
+        )
+    }
+    /// slog.Time.
+    pub fn time(self, key: &str, nanos: i128) -> Rec {
+        self.push(key, Val::Time(nanos))
+    }
+    /// A []string attribute (slog.Any).
+    pub fn list(self, key: &str, values: &[String]) -> Rec {
+        self.push(key, Val::Strs(values.to_vec()))
+    }
+    /// A map[string]any attribute; `entries` in key order.
+    pub fn map(self, key: &str, entries: Vec<(String, Val)>) -> Rec {
+        self.push(key, Val::Map(entries))
     }
     /// An error attribute: pkg.ErrText (redacted text).
     pub fn err(self, key: &str, text: &str) -> Rec {
@@ -424,12 +432,20 @@ impl Rec {
         self.handle(false);
     }
 
-    /// pipelineHandler.Handle for a warn or error record.
+    /// pipelineHandler.Enabled, then Handle: the message and string attributes bounded,
+    /// secret keys masked, a Warn or Error record's attributes kept within
+    /// the JSON budget, the request id appended; then the app sink (Warn and
+    /// above) and the output handler.
     fn handle(self, print: bool) {
-        let level = self.level;
+        let sev = self.level;
+        // slog.Logger asks Enabled first: a record below the configured
+        // level reaches neither the output nor the app sink.
+        if sev < min_level() {
+            return;
+        }
         let message = safe_log_string(&self.message, 1024);
         let mut budget = 6500usize.saturating_sub(json_string(&message).len());
-        let mut kept: Vec<(String, String)> = Vec::with_capacity(self.attrs.len() + 2);
+        let mut kept: Vec<(String, Val)> = Vec::with_capacity(self.attrs.len() + 2);
         let (mut kind, mut skip, mut comp, mut has_rid) =
             (String::new(), false, String::new(), false);
         let component = self.component.clone();
@@ -437,37 +453,27 @@ impl Rec {
             .iter()
             .map(|c| Attr {
                 key: "component".into(),
-                value: c.clone(),
-                raw: false,
+                value: Val::Str(c.clone()),
             })
             .chain(self.attrs);
         for a in all {
+            let text = a.value.plain();
             match a.key.as_str() {
-                "component" => comp = a.value.clone(),
-                "event_kind" => kind = a.value.clone(),
-                "request_id" => has_rid = !a.value.is_empty() || has_rid,
-                "skip_app_log" => skip = a.raw && a.value == "true",
+                "component" => comp = text.clone(),
+                "event_kind" => kind = text.clone(),
+                "request_id" => has_rid = !text.is_empty() || has_rid,
+                "skip_app_log" => skip = matches!(a.value, Val::Raw(_)) && text == "true",
                 _ => {}
             }
-            let (value, raw) = if is_secret_key(&a.key) {
-                ("***".to_string(), false)
-            } else if a.raw {
-                (a.value, true)
-            } else {
-                (safe_log_string(&a.value, 4096), false)
-            };
-            // {"key":value}
-            let encoded = json_string(&a.key).len()
-                + if raw {
-                    value.len()
-                } else {
-                    json_string(&value).len()
+            let value = safe_value(&a.key, a.value);
+            if sev >= Sev::Warn {
+                // json.Marshal(map[string]any{key: value}): {"key":value}
+                let encoded = json_string(&a.key).len() + value.marshal_len() + 3;
+                if encoded > budget {
+                    continue;
                 }
-                + 3;
-            if encoded > budget {
-                continue;
+                budget -= encoded;
             }
-            budget -= encoded;
             kept.push((a.key, value));
         }
         let request = if self.ctx { current() } else { None };
@@ -476,37 +482,525 @@ impl Rec {
             .map(|r| r.request_id.clone())
             .unwrap_or_default();
         if !has_rid && !request_id.is_empty() {
-            kept.push(("request_id".into(), request_id.clone()));
+            kept.push(("request_id".into(), Val::Str(request_id.clone())));
         }
-        if print {
-            let line: String = kept
-                .iter()
-                .filter(|(k, _)| k != "component")
-                .map(|(k, v)| format!(" {k}={v:?}"))
-                .collect();
-            let tag = if level == Level::Error {
-                "ERROR"
-            } else {
-                "WARN"
-            };
-            match &component {
-                Some(c) => eprintln!("{tag} {c} {message}{line}"),
-                None => eprintln!("{tag} {message}{line}"),
-            }
-        }
-        if kind == "http_access"
-            || skip
-            || comp.starts_with("service.applog")
-            || comp.starts_with("app_log.")
-        {
-            return;
-        }
-        if let Some(sink) = SINK.get()
+        if sev >= Sev::Warn
+            && kind != "http_access"
+            && !skip
+            && !comp.starts_with("service.applog")
+            && !comp.starts_with("app_log.")
+            && let Some(sink) = SINK.get()
             && !SINK_CLEARED.load(Ordering::SeqCst)
         {
-            consume_record(sink, level, &message, kept, &request_id);
+            let level = if sev == Sev::Error {
+                Level::Error
+            } else {
+                Level::Warn
+            };
+            let meta = kept.iter().map(|(k, v)| (k.clone(), v.plain())).collect();
+            consume_record(sink, level, &message, meta, &request_id);
+        }
+        if print {
+            write_record(sev, self.src, &message, &kept);
         }
     }
+}
+
+// ---------------------------------------------------------------- output
+
+/// The process's log output: slog's default handler on stderr (the
+/// standard log package with Ldate|Ltime|Lshortfile, main.go:41) until
+/// logx.Init, then slog's TextHandler or JSONHandler on stdout at the
+/// configured level (pkg/logx/logx.go Init).
+struct Output {
+    init: bool,
+    json: bool,
+    min: Sev,
+}
+
+static OUTPUT: std::sync::Mutex<Output> = std::sync::Mutex::new(Output {
+    init: false,
+    json: false,
+    min: Sev::Info,
+});
+
+/// logx.Init: `level` and `format` as config.Load validated them
+/// (parseLevel; strings.EqualFold(format, "text") picks text, anything else
+/// JSON).
+pub fn init(level: &str, format: &str) {
+    let min = match level.to_lowercase().as_str() {
+        "debug" => Sev::Debug,
+        "warn" => Sev::Warn,
+        "error" => Sev::Error,
+        _ => Sev::Info,
+    };
+    let mut out = OUTPUT.lock().unwrap_or_else(|p| p.into_inner());
+    out.init = true;
+    out.json = !format.eq_ignore_ascii_case("text");
+    out.min = min;
+}
+
+/// The level the output handler is enabled at: LOG_LEVEL's, Info before
+/// logx.Init (slog's defaultHandler).
+fn min_level() -> Sev {
+    OUTPUT.lock().unwrap_or_else(|p| p.into_inner()).min
+}
+
+/// One record, in one write, under the handler's lock.
+fn write_record(sev: Sev, src: &str, message: &str, attrs: &[(String, Val)]) {
+    use std::io::Write;
+    let now = crate::gotime::now_nanos();
+    let out = OUTPUT.lock().unwrap_or_else(|p| p.into_inner());
+    if sev < out.min {
+        return;
+    }
+    if !out.init {
+        let line = std_line(Some(now), src, sev, message, attrs);
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        return;
+    }
+    let line = if out.json {
+        json_line(Some(now), sev, message, attrs)
+    } else {
+        text_line(Some(now), sev, message, attrs)
+    };
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(line.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// The offset of time.Local at an instant.
+fn local_offset(nanos: i128) -> i64 {
+    crate::localtime::local().offset(nanos.div_euclid(1_000_000_000) as i64)
+}
+
+fn civil_text(local: i64, date_sep: char, mid: char) -> String {
+    let (y, m, d) = crate::gotime::civil(local.div_euclid(86_400));
+    let sod = local.rem_euclid(86_400);
+    format!(
+        "{y:04}{date_sep}{m:02}{date_sep}{d:02}{mid}{:02}:{:02}:{:02}",
+        sod / 3600,
+        sod / 60 % 60,
+        sod % 60
+    )
+}
+
+/// "Z" at offset zero, else ±hh:mm (the seconds dropped, as Go does).
+fn zone_text(offset: i64) -> String {
+    if offset == 0 {
+        return "Z".into();
+    }
+    let minutes = (offset / 60).abs();
+    let sign = if offset < 0 { '-' } else { '+' };
+    format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// appendRFC3339Millis at an offset: RFC 3339 with exactly three fraction
+/// digits (truncated).
+fn rfc3339_millis_at(nanos: i128, offset: i64) -> String {
+    let sec = nanos.div_euclid(1_000_000_000) as i64;
+    let frac = nanos.rem_euclid(1_000_000_000) as i64;
+    format!(
+        "{}.{:03}{}",
+        civil_text(sec + offset, '-', 'T'),
+        frac / 1_000_000,
+        zone_text(offset)
+    )
+}
+
+/// The standard log's Ldate|Ltime prefix: "2006/01/02 15:04:05".
+fn std_stamp(nanos: i128) -> String {
+    let sec = nanos.div_euclid(1_000_000_000) as i64;
+    civil_text(sec + local_offset(nanos), '/', ' ')
+}
+
+/// slog's TextHandler: `time=… level=… msg=… key=value…`.
+pub fn text_line(time: Option<i128>, sev: Sev, message: &str, attrs: &[(String, Val)]) -> String {
+    let mut line = String::new();
+    if let Some(t) = time {
+        line.push_str("time=");
+        line.push_str(&rfc3339_millis_at(t, local_offset(t)));
+        line.push(' ');
+    }
+    line.push_str("level=");
+    line.push_str(sev.name());
+    line.push_str(" msg=");
+    text_string(&mut line, message);
+    for (k, v) in attrs {
+        line.push(' ');
+        text_string(&mut line, k);
+        line.push('=');
+        v.text(&mut line);
+    }
+    line.push('\n');
+    line
+}
+
+/// slog's JSONHandler: `{"time":…,"level":…,"msg":…,…}`.
+pub fn json_line(time: Option<i128>, sev: Sev, message: &str, attrs: &[(String, Val)]) -> String {
+    let mut line = String::from("{");
+    if let Some(t) = time {
+        line.push_str("\"time\":\"");
+        line.push_str(&crate::localtime::rfc3339_nano(t));
+        line.push_str("\",");
+    }
+    line.push_str("\"level\":\"");
+    line.push_str(sev.name());
+    line.push_str("\",\"msg\":");
+    slog_json_string(&mut line, message);
+    for (k, v) in attrs {
+        line.push(',');
+        slog_json_string(&mut line, k);
+        line.push(':');
+        v.json(&mut line);
+    }
+    line.push_str("}\n");
+    line
+}
+
+/// slog's defaultHandler through the standard log package: `<date> <time>
+/// <file:line>: LEVEL message key=value…`, the message as it is.
+pub fn std_line(
+    time: Option<i128>,
+    src: &str,
+    sev: Sev,
+    message: &str,
+    attrs: &[(String, Val)],
+) -> String {
+    let mut line = String::new();
+    if let Some(t) = time {
+        line.push_str(&std_stamp(t));
+        line.push(' ');
+    }
+    if !src.is_empty() {
+        line.push_str(src);
+        line.push_str(": ");
+    }
+    line.push_str(sev.name());
+    line.push(' ');
+    line.push_str(message);
+    for (k, v) in attrs {
+        line.push(' ');
+        text_string(&mut line, k);
+        line.push('=');
+        v.text(&mut line);
+    }
+    line.push('\n');
+    line
+}
+
+impl Val {
+    /// The value as one string (app_logs metadata, the pipeline's checks).
+    fn plain(&self) -> String {
+        match self {
+            Val::Str(s) | Val::Raw(s) => s.clone(),
+            Val::Dur(n) => crate::duration::format_go_nanos(*n),
+            Val::Time(t) => crate::localtime::rfc3339_nano(*t),
+            Val::Strs(v) => format!("[{}]", v.join(" ")),
+            Val::Map(v) => {
+                let entries: Vec<String> = v
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{}", v.plain()))
+                    .collect();
+                format!("map[{}]", entries.join(" "))
+            }
+        }
+    }
+    /// Its length in json.Marshal's form (HTML escaped), for the budget.
+    fn marshal_len(&self) -> usize {
+        match self {
+            Val::Str(s) => json_string(s).len(),
+            Val::Raw(s) => s.len(),
+            Val::Dur(n) => n.to_string().len(),
+            Val::Time(t) => crate::localtime::rfc3339_nano(*t).len() + 2,
+            Val::Strs(v) => {
+                2 + v.iter().map(|e| json_string(e).len()).sum::<usize>()
+                    + v.len().saturating_sub(1)
+            }
+            Val::Map(v) => {
+                2 + v
+                    .iter()
+                    .map(|(k, v)| json_string(k).len() + 1 + v.marshal_len())
+                    .sum::<usize>()
+                    + v.len().saturating_sub(1)
+            }
+        }
+    }
+    /// appendTextValue.
+    fn text(&self, out: &mut String) {
+        match self {
+            Val::Str(s) => text_string(out, s),
+            Val::Raw(s) => out.push_str(s),
+            Val::Dur(n) => out.push_str(&crate::duration::format_go_nanos(*n)),
+            Val::Time(t) => out.push_str(&rfc3339_millis_at(*t, local_offset(*t))),
+            // fmt.Sprintf("%+v", v), then appendString.
+            Val::Strs(_) | Val::Map(_) => text_string(out, &self.plain()),
+        }
+    }
+    /// appendJSONValue.
+    fn json(&self, out: &mut String) {
+        match self {
+            Val::Str(s) => slog_json_string(out, s),
+            Val::Raw(s) => out.push_str(s),
+            Val::Dur(n) => out.push_str(&n.to_string()),
+            Val::Time(t) => {
+                out.push('"');
+                out.push_str(&crate::localtime::rfc3339_nano(*t));
+                out.push('"');
+            }
+            // json.Encoder with SetEscapeHTML(false).
+            Val::Strs(v) => {
+                out.push('[');
+                for (i, e) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    encoding_json_string(out, e);
+                }
+                out.push(']');
+            }
+            Val::Map(v) => {
+                out.push('{');
+                for (i, (k, v)) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    encoding_json_string(out, k);
+                    out.push(':');
+                    match v {
+                        Val::Str(s) => encoding_json_string(out, s),
+                        other => other.json(out),
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+/// handleState.appendString for the text handler: as it is, or
+/// strconv.Quote'd when needsQuoting says so.
+fn text_string(out: &mut String, s: &str) {
+    if needs_quoting(s) {
+        out.push_str(&crate::social::go_quote(s));
+    } else {
+        out.push_str(s);
+    }
+}
+
+/// text_handler.go needsQuoting: empty, a space, `=`, or an ASCII byte a
+/// JSON string would escape (but not a lone backslash); beyond ASCII,
+/// utf8.RuneError (U+FFFD too), a space or a character that is not
+/// printable.
+pub fn needs_quoting(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    s.chars().any(|c| {
+        if c.is_ascii() {
+            let b = c as u8;
+            b != b'\\' && (b == b' ' || b == b'=' || !json_safe(b))
+        } else {
+            c == '\u{fffd}' || is_go_space(c) || !is_go_print(c)
+        }
+    })
+}
+
+/// encoding/json's safeSet: printable ASCII and DEL, not `"` or `\`.
+fn json_safe(b: u8) -> bool {
+    b >= 0x20 && b != b'"' && b != b'\\'
+}
+
+/// unicode.IsSpace beyond ASCII.
+fn is_go_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+/// unicode.IsPrint (strconv's tables).
+pub(crate) fn is_go_print(c: char) -> bool {
+    let u = c as u32;
+    crate::strconv_print::PRINT
+        .binary_search_by(|&(lo, hi)| {
+            if hi < u {
+                std::cmp::Ordering::Less
+            } else if lo > u {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// slog's appendEscapedJSONString, quoted: `"` and `\` escaped, \n \r \t,
+/// other controls as \u00XX, U+2028 and U+2029 escaped, the rest (DEL and
+/// `<>&` included) as it is.
+fn slog_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        slog_json_char(out, c);
+    }
+    out.push('"');
+}
+
+fn slog_json_char(out: &mut String, c: char) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if (c as u32) < 0x20 => {
+            out.push_str("\\u00");
+            out.push(HEX[(c as usize) >> 4] as char);
+            out.push(HEX[(c as usize) & 0xf] as char);
+        }
+        '\u{2028}' => out.push_str("\\u2028"),
+        '\u{2029}' => out.push_str("\\u2029"),
+        c => out.push(c),
+    }
+}
+
+/// encoding/json's string form without HTML escaping: slog's, except that
+/// \b and \f have short forms.
+fn encoding_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c => slog_json_char(out, c),
+        }
+    }
+    out.push('"');
+}
+
+/// A record some module still formats as one line, "message key=value…"
+/// (values plain or quoted with Rust's `{:?}`): the trailing key=value
+/// tokens become attributes (numbers and booleans unquoted), the rest is
+/// the message. Printed only: Go logs these before logx.SetAppSink or at
+/// Info, so nothing is copied into app_logs.
+pub fn line(sev: impl Into<Sev>, component: &str, text: &str) {
+    let (message, attrs) = split_line(text);
+    let mut kept = vec![("component".to_string(), Val::Str(component.to_string()))];
+    for (key, value) in attrs {
+        // pkg.ErrText for the error, safeAttr for all.
+        let value = match value {
+            Val::Str(v) if key == "err" => Val::Str(crate::redact::redact_secrets(&v)),
+            other => other,
+        };
+        let value = safe_value(&key, value);
+        kept.push((key, value));
+    }
+    write_record(sev.into(), "", &safe_log_string(&message, 1024), &kept);
+}
+
+/// "message k=v k2=\"x y\"" → ("message", [(k, v), (k2, "x y")]): the
+/// earliest split after which the rest is nothing but ` key=value` tokens.
+fn split_line(text: &str) -> (String, Vec<(String, Val)>) {
+    for (i, _) in text.match_indices(' ') {
+        if let Some(attrs) = parse_attrs(&text[i..]) {
+            return (text[..i].to_string(), attrs);
+        }
+    }
+    (text.to_string(), Vec::new())
+}
+
+fn parse_attrs(mut rest: &str) -> Option<Vec<(String, Val)>> {
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        rest = rest.strip_prefix(' ')?;
+        let eq = rest.find('=')?;
+        let key = &rest[..eq];
+        let mut chars = key.chars();
+        if !chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            return None;
+        }
+        rest = &rest[eq + 1..];
+        let value = if rest.starts_with('"') {
+            // A Rust `{:?}` string: up to the first unescaped quote.
+            let mut end = None;
+            let mut escaped = false;
+            for (j, c) in rest.char_indices().skip(1) {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => {
+                        end = Some(j);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let end = end?;
+            let quoted = &rest[..=end];
+            rest = &rest[end + 1..];
+            Val::Str(unquote_debug(quoted)?)
+        } else if key == "err" {
+            // An unquoted error text (`err={e}`, always last) runs to the
+            // end of the line: a database error has spaces and quotes.
+            let v = std::mem::take(&mut rest);
+            Val::Str(v.to_string())
+        } else {
+            let end = rest.find(' ').unwrap_or(rest.len());
+            let v = &rest[..end];
+            rest = &rest[end..];
+            if v == "true" || v == "false" || v.parse::<i64>().is_ok() {
+                Val::Raw(v.to_string())
+            } else {
+                Val::Str(v.to_string())
+            }
+        };
+        out.push((key.to_string(), value));
+    }
+    Some(out)
+}
+
+/// The string a Rust `{:?}` of a str printed.
+fn unquote_debug(q: &str) -> Option<String> {
+    let inner = q.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            'u' => {
+                let hex: String = chars.by_ref().skip(1).take_while(|c| *c != '}').collect();
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// logx.Fatal(component, message, err): the record at Error, then exit 1.
+/// (Its Flush is Sentry's, which is not ported.)
+pub fn fatal(component: &str, message: &str, err: Option<&str>) -> ! {
+    let message = crate::redact::redact_secrets(message);
+    let mut rec = Rec::error(component, &message).at("fatal.go:21");
+    if let Some(e) = err {
+        rec = rec.err("err", e);
+    }
+    rec.log();
+    std::process::exit(1);
 }
 
 /// A component logger's Warn, outside a request.
@@ -764,13 +1258,38 @@ fn consume_record(
 mod tests {
     use super::*;
 
+    // A time as Go's handlers print it (the text handler cuts to
+    // milliseconds, JSON keeps the microseconds PostgreSQL stores).
+    #[test]
+    fn times_print_like_go() {
+        let t = crate::gotime::parse_rfc3339("2026-12-19T12:34:56.789123Z").unwrap();
+        let attrs = [("created_at".to_string(), Val::Time(t))];
+        let offset = local_offset(t);
+        let text = text_line(None, Sev::Warn, "m", &attrs);
+        assert_eq!(
+            text,
+            format!(
+                "level=WARN msg=m created_at={}\n",
+                rfc3339_millis_at(t, offset)
+            )
+        );
+        assert_eq!(rfc3339_millis_at(t, 0), "2026-12-19T12:34:56.789Z");
+        assert_eq!(rfc3339_millis_at(t, 10800), "2026-12-19T15:34:56.789+03:00");
+        let json = json_line(None, Sev::Warn, "m", &attrs);
+        assert!(json.contains(":56.789123"), "{json}");
+    }
+
     #[test]
     fn the_access_line_is_request_loggers() {
         let req = Request::new("rid-1".into(), "GET", "/api/%68ealth");
         req.set_ip("127.0.0.1".into());
         let ms = std::time::Duration::from_millis;
-        let attrs = access_attrs(&req, 200, 19, ms(7));
-        let keys: Vec<&str> = attrs.iter().map(|a| a.0).collect();
+        let attrs: Vec<(String, Val)> = access_rec(&req, 200, 19, ms(7))
+            .attrs
+            .into_iter()
+            .map(|a| (a.key.clone(), safe_value(&a.key, a.value)))
+            .collect();
+        let keys: Vec<&str> = attrs.iter().map(|a| a.0.as_str()).collect();
         assert_eq!(
             keys,
             [
@@ -785,21 +1304,31 @@ mod tests {
                 "ip"
             ]
         );
-        let line = access_line(INFO, &attrs);
-        let tail = line.split_once(",\"level\"").unwrap().1;
+        let line = json_line(None, Sev::Info, "http request", &attrs);
+        let tail = line.trim_end().split_once("\"level\"").unwrap().1;
         assert_eq!(
             tail,
             ":\"INFO\",\"msg\":\"http request\",\"event_kind\":\"http_access\",\"route\":\"unmatched\",\"request_id\":\"rid-1\",\"method\":\"GET\",\"path\":\"/api/health\",\"status\":200,\"bytes\":19,\"duration_ms\":7,\"ip\":\"127.0.0.1\"}"
         );
         // accessLogLevel: the quiet paths are Debug below 400, until 2 s.
-        assert_eq!(access_level("/api/health", 200, ms(7)), DEBUG);
-        assert_eq!(access_level("/api/health", 200, ms(2001)), INFO);
-        assert_eq!(access_level("/api/health", 404, ms(7)), INFO);
+        assert_eq!(access_level("/api/health", 200, ms(7)), Sev::Debug);
+        assert_eq!(access_level("/api/health", 200, ms(2001)), Sev::Info);
+        assert_eq!(access_level("/api/health", 404, ms(7)), Sev::Info);
         assert_eq!(
             access_level("/api/servers/x/music/state", 200, ms(7)),
-            DEBUG
+            Sev::Debug
         );
-        assert_eq!(access_level("/api/users/me", 200, ms(7)), INFO);
+        assert_eq!(access_level("/api/users/me", 200, ms(7)), Sev::Info);
+        let text_value = |v: &str| {
+            let mut out = String::new();
+            text_string(&mut out, v);
+            out
+        };
+        let slog_json_string = |v: &str| {
+            let mut out = String::new();
+            super::slog_json_string(&mut out, v);
+            out
+        };
         assert_eq!(text_value("GET /api/health"), "\"GET /api/health\"");
         assert_eq!(text_value("/api/health"), "/api/health");
         // needsQuoting and strconv.Quote, as the Go binary's log has them.
@@ -828,5 +1357,162 @@ mod tests {
         assert_eq!(unescape_path("/a/%FF/b%20c"), "/a/\u{fffd}/b c");
         assert_eq!(unescape_path("/a%2"), "/a%2");
         assert_eq!(unescape_path("/%FF%FE/x"), "/\u{fffd}/x");
+    }
+
+    /// Records written by Go 1.27.5's slog (generator: parity-notes/
+    /// w13-startup.md): TextHandler, JSONHandler and the standard log's
+    /// default handler, each without the time, plus both time formats.
+    #[test]
+    fn records_match_go_slog_output() {
+        let vectors = include_str!("../tests/logx_slog_go_vectors.jsonl");
+        let mut checked = 0;
+        for line in vectors.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let handler = v["h"].as_str().unwrap();
+            if handler == "time" {
+                let nanos = i128::from(v["unix_nanos"].as_i64().unwrap());
+                let offset = v["offset"].as_i64().unwrap();
+                let text = v["text"].as_str().unwrap();
+                let want = text
+                    .strip_prefix("time=")
+                    .and_then(|t| t.split(' ').next())
+                    .unwrap();
+                assert_eq!(rfc3339_millis_at(nanos, offset), want);
+                // A zone with this fixed offset (a Windows zone without DST).
+                let zone = crate::localtime::Zone::from_windows(
+                    &crate::localtime::WindowsZone {
+                        bias: -(offset / 60) as i32,
+                        ..Default::default()
+                    },
+                    2026,
+                );
+                let json = v["json"].as_str().unwrap();
+                let want = &json["{\"time\":\"".len()..json.find("\",").unwrap()];
+                assert_eq!(crate::localtime::rfc3339_nano_in(&zone, nanos), want);
+                checked += 1;
+                continue;
+            }
+            let sev = match v["level"].as_str().unwrap() {
+                "DEBUG" => Sev::Debug,
+                "INFO" => Sev::Info,
+                "WARN" => Sev::Warn,
+                _ => Sev::Error,
+            };
+            let msg = v["msg"].as_str().unwrap();
+            let attrs: Vec<(String, Val)> = v["attrs"]
+                .as_array()
+                .map(|a| a.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .map(|a| {
+                    let key = a["k"].as_str().unwrap().to_string();
+                    let value = match a["t"].as_str().unwrap() {
+                        "str" => Val::Str(a["v"].as_str().unwrap().into()),
+                        "int" | "bool" => Val::Raw(a["v"].to_string()),
+                        "dur" => Val::Dur(a["v"].as_i64().unwrap()),
+                        "strs" => Val::Strs(
+                            a["v"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|e| e.as_str().unwrap().to_string())
+                                .collect(),
+                        ),
+                        other => panic!("kind {other}"),
+                    };
+                    (key, value)
+                })
+                .collect();
+            let got = match handler {
+                "text" => text_line(None, sev, msg, &attrs),
+                "json" => json_line(None, sev, msg, &attrs),
+                // The default handler drops Debug (slog's default level).
+                _ if sev < Sev::Info => String::new(),
+                _ => std_line(None, "", sev, msg, &attrs),
+            };
+            assert_eq!(got, v["out"].as_str().unwrap(), "{line}");
+            checked += 1;
+        }
+        assert_eq!(checked, 236);
+    }
+
+    // slog.Any of a map[string]any of map[string]any, as the runtime stats
+    // record's http_routes; both lines printed by Go 1.27.5 through
+    // logx.Init's handlers (process-log.mjs `minute` compares the record).
+    #[test]
+    fn maps_print_like_go() {
+        let route = |n: u32| Val::Map(vec![("requests".into(), Val::Raw(n.to_string()))]);
+        let attrs = vec![(
+            "http_routes".to_string(),
+            safe_value(
+                "http_routes",
+                Val::Map(vec![
+                    ("GET /a<b>".into(), route(4)),
+                    ("POST /api/auth/reset-password".into(), route(1)),
+                ]),
+            ),
+        )];
+        let [text, json] = include_str!("../tests/logx_map_go_vectors.txt")
+            .lines()
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("two lines")
+        };
+        assert_eq!(text_line(None, Sev::Info, "m", &attrs).trim_end(), text);
+        assert_eq!(json_line(None, Sev::Info, "m", &attrs).trim_end(), json);
+    }
+
+    #[test]
+    fn legacy_lines_split_into_message_and_attributes() {
+        let (m, a) = split_line(r#"cycle start db_only=false n=3 path="a b" x=y"#);
+        assert_eq!(m, "cycle start");
+        assert_eq!(
+            a,
+            vec![
+                ("db_only".to_string(), Val::Raw("false".into())),
+                ("n".to_string(), Val::Raw("3".into())),
+                ("path".to_string(), Val::Str("a b".into())),
+                ("x".to_string(), Val::Str("y".into())),
+            ]
+        );
+        assert_eq!(split_line("disabled (HF_TOKEN not set)").1, vec![]);
+        let (m, a) = split_line(r#"failed err="x \"q\" \u{1b}" a=b=c"#);
+        assert_eq!(m, "failed");
+        assert_eq!(a[0].1, Val::Str("x \"q\" \u{1b}".into()));
+        assert_eq!(a[1].1, Val::Str("b=c".into()));
+        // A space-separated tail that is not all key=value stays in the message.
+        assert_eq!(split_line("a b=c d").0, "a b=c d");
+        // startup.rs's `err={e}` with a database error: Go's record has the
+        // message alone and the whole text under err.
+        let (m, a) = split_line(
+            r#"failed to update server livekit refs table=servers err=error returned from database: update or delete on table "livekit_instances" violates foreign key constraint"#,
+        );
+        assert_eq!(m, "failed to update server livekit refs");
+        assert_eq!(a[0].1, Val::Str("servers".into()));
+        assert_eq!(
+            a[1],
+            (
+                "err".to_string(),
+                Val::Str(r#"error returned from database: update or delete on table "livekit_instances" violates foreign key constraint"#.into())
+            )
+        );
+    }
+
+    #[test]
+    fn quoting_follows_needs_quoting() {
+        for (s, quoted) in [
+            ("", true),
+            ("a\\b", false),
+            ("\\", false),
+            ("a b", true),
+            ("\u{7f}", false),
+            ("\u{a0}", true),
+            ("\u{fffd}", true),
+            ("\u{ad}", true),
+            ("é", false),
+            ("127.0.0.1:9090", false),
+        ] {
+            assert_eq!(needs_quoting(s), quoted, "{s:?}");
+        }
     }
 }

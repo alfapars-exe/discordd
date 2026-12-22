@@ -132,10 +132,11 @@ async fn sweep(pool: &PgPool) {
         .await;
     match previews {
         Err(e) => maintenance_error("link preview sweep failed", &e),
-        Ok(r) if r.rows_affected() > 0 => eprintln!(
-            "INFO maintenance link preview sweep deleted_rows={}",
-            r.rows_affected()
-        ),
+        Ok(r) if r.rows_affected() > 0 => {
+            crate::logx::Rec::info("maintenance", "link preview sweep")
+                .raw("deleted_rows", r.rows_affected())
+                .log();
+        }
         Ok(_) => {}
     }
     // censusOrphans: every check runs, the failed ones join into one error,
@@ -156,14 +157,11 @@ async fn sweep(pool: &PgPool) {
         maintenance_error("orphan census failed", &errs.join("\n"));
     }
     for (table, reason, n) in found {
-        eprintln!(
-            "WARN maintenance orphaned rows detected table={table} orphan_rows={n} reason=\"{reason}\""
-        );
         crate::logx::Rec::warn("maintenance", "orphaned rows detected")
             .str("table", table)
             .raw("orphan_rows", n)
             .str("reason", reason)
-            .forward();
+            .log();
     }
 }
 

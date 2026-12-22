@@ -114,7 +114,7 @@ impl Audit {
         if let Some(handle) = self.inner.writer.lock().await.take() {
             let _ = handle.await;
         }
-        eprintln!("INFO service.auditlog audit log service stopped");
+        crate::logx::Rec::info("service.auditlog", "audit log service stopped").log();
     }
 }
 

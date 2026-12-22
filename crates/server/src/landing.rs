@@ -472,6 +472,9 @@ async fn dir_list(req: Req<'_>, dir: &Path, modtime: Option<i64>) -> Response<Bo
     // buffer; a longer listing goes out chunked.
     let len = body.len();
     let head = req.method == "HEAD";
+    if head {
+        crate::logx::handler_wrote(len);
+    }
     let mut res = if len <= 2048 {
         if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
             headers.insert(header::CONTENT_LENGTH, v);
@@ -696,21 +699,29 @@ fn load_os_types(t: &mut MimeTable) {
         "/etc/apache/mime.types",
         "/etc/httpd/conf/mime.types",
     ] {
-        let Ok(bytes) = std::fs::read(file) else {
+        load_mime_file(std::path::Path::new(file), t);
+    }
+}
+
+/// loadMimeFile: a mime.types file that opens is read whatever its bytes
+/// are (bufio.Scanner and strings.Fields do not check UTF-8); a byte that
+/// is not UTF-8 spoils only the field it is in.
+#[cfg_attr(windows, allow(dead_code))]
+fn load_mime_file(file: &std::path::Path, t: &mut MimeTable) {
+    let Ok(bytes) = std::fs::read(file) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() <= 1 || fields[0].starts_with('#') {
             continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        for line in text.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() <= 1 || fields[0].starts_with('#') {
-                continue;
+        }
+        for e in &fields[1..] {
+            if e.starts_with('#') {
+                break;
             }
-            for e in &fields[1..] {
-                if e.starts_with('#') {
-                    break;
-                }
-                t.set(&format!(".{e}"), fields[0]);
-            }
+            t.set(&format!(".{e}"), fields[0]);
         }
     }
 }
@@ -874,6 +885,34 @@ mod registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A mime.types file with bytes that are not UTF-8 still loads, as
+    // Go's loadMimeFile reads it (fs::read_to_string would refuse the
+    // whole file).
+    #[test]
+    fn a_mime_types_file_with_stray_bytes_loads() {
+        let file = std::env::temp_dir().join(format!("w13-mime-{}.types", std::process::id()));
+        std::fs::write(
+            &file,
+            b"# caf\xe9 \xff\xfe\napplication/x-w13a w13a w13b # w13c\nimage/x-w13\xff w13d\n",
+        )
+        .unwrap();
+        let mut t = MimeTable {
+            exact: HashMap::new(),
+            lower: HashMap::new(),
+        };
+        load_mime_file(&file, &mut t);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(
+            t.exact.get(".w13a").map(String::as_str),
+            Some("application/x-w13a")
+        );
+        assert_eq!(
+            t.exact.get(".w13b").map(String::as_str),
+            Some("application/x-w13a")
+        );
+        assert_eq!(t.exact.get(".w13c"), None);
+    }
 
     #[test]
     fn names_and_paths() {

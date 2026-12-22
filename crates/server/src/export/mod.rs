@@ -694,12 +694,10 @@ impl Exports {
     }
 }
 
-/// cfg.DataExport.Dir.
-fn archive_dir_from_env() -> String {
-    std::env::var("DATA_EXPORT_DIR")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "./data/exports".into())
+/// cfg.DataExport.Dir (getEnv: an empty value counts as set; the boot check
+/// refuses it).
+pub fn archive_dir_from_env() -> String {
+    std::env::var("DATA_EXPORT_DIR").unwrap_or_else(|_| "./data/exports".into())
 }
 
 /// PurgeExpired (archive lease recovery, the expired rows, stale archive

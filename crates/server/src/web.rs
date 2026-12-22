@@ -236,6 +236,8 @@ fn set_security_headers(headers: &mut HeaderMap, csp: &str) {
 // ---------------------------------------------------------------- CORS (rs/cors v1.11.1)
 
 pub struct Cors {
+    /// corsOrigins as initCORS logs them.
+    pub configured: Vec<String>,
     origins: Vec<String>,
     wildcards: Vec<(String, String)>,
     all: bool,
@@ -277,6 +279,7 @@ impl Cors {
             );
         }
         let mut cors = Cors {
+            configured: list.clone(),
             origins: Vec::new(),
             wildcards: Vec::new(),
             all: false,

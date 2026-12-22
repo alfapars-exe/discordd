@@ -304,6 +304,28 @@ mod tests {
     use crate::gohttp::testwire;
     use std::sync::Mutex;
 
+    /// A refused dial reads as Go's: the errno text, not Rust's
+    /// "(os error N)" form (ECONNREFUSED; WSAECONNREFUSED on Windows).
+    #[test]
+    fn a_refused_dial_reads_like_go() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let err =
+            gohttp::net::dial_serial(&[addr], end, &Ctx::default(), None).expect_err("refused");
+        if cfg!(windows) {
+            let text = gohttp::net::os_text(&io::Error::from_raw_os_error(10061));
+            assert_eq!(err.text, format!("dial tcp {addr}: connectex: {text}"));
+        } else {
+            assert_eq!(
+                err.text,
+                format!("dial tcp {addr}: connect: connection refused")
+            );
+        }
+        assert!(!err.timeout);
+    }
+
     /// One scenario of tools/outbound-vectors.go as its runPreview runs it:
     /// the service's client over a dialer that goes to 127.0.0.1 whatever
     /// the host, the three request headers, 512 KiB of the body.
