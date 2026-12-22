@@ -11,21 +11,19 @@
 //!
 //! Two boundaries sit behind traits:
 //! - [`MusicMedia`]: joining the LiveKit room, publishing the E2EE Opus
-//!   track and feeding it (pion WebRTC in Go; the LiveKit Rust SDK on
-//!   libwebrtc here, in `livekit_media` and `pipeline`).
+//!   track and feeding it (pion WebRTC in Go; a pure-Rust LiveKit client on
+//!   webrtc-rs here: `media`, `lk` and `pipeline`; the join itself is not
+//!   built yet, see media.rs).
 //! - [`MusicVoice`]: the in-memory voice state, read from the voice
 //!   service by [`LiveVoice`] (GetUserVoiceState, GetChannelParticipants).
 
 pub mod handlers;
-mod livekit_media;
-// The LiveKit publisher (plan-v2); not wired into MusicMedia yet.
-#[allow(dead_code)]
 mod lk;
+mod media;
 pub mod metadata;
 mod pipeline;
 pub mod repo;
 pub mod service;
-mod signal;
 
 use crate::gojson::{self, Value};
 use crate::goresp::{GoError, Sentinel, json_string};
@@ -332,7 +330,13 @@ pub struct ConnectRequest {
     pub server_id: String,
     pub channel_id: String,
     pub room_name: String,
+    /// The caller's context (plan-v2 3, item 1): the join fails with its
+    /// error once it ends, as lksdk's JoinWithContextAndToken does.
+    pub ctx: service::CallerCtx,
     pub recheck: service::AccessCheck,
+    /// The room's OnDisconnected callback. Read by the engine's room
+    /// callbacks, which are not built yet (media.rs registers none).
+    #[allow(dead_code)]
     pub on_disconnected: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -356,16 +360,21 @@ pub trait MusicMedia: Send + Sync {
 
 /// A connected bot room.
 pub trait MediaRoom: Send + Sync {
-    /// playTrack after its URL guard: yt-dlp | ffmpeg into the published
-    /// track until the stream ends or `ctl` is cancelled. Every frame goes
-    /// through `ctl.write_sample`, which is the pause gate, the delivery
-    /// clock and the first-sample report.
+    /// The published track's write half and readiness gate for one track's
+    /// pump (playTrack's `sink` and `ready`).
+    fn output(&self) -> pipeline::TrackOut;
+    /// playTrack after its URL guard: yt-dlp | ffmpeg's Ogg/Opus pages into
+    /// the published track until the stream ends or `ctl` is cancelled.
+    /// Every page goes through the controller `ctl` builds, which is the
+    /// pause gate, the delivery clock and the first-sample report.
     fn play<'a>(
         &'a self,
         track: &'a Track,
         offset_seconds: u64,
         ctl: service::PlaybackCtl,
-    ) -> BoxFut<'a, Result<(), metadata::Failure>>;
+    ) -> BoxFut<'a, Result<(), metadata::Failure>> {
+        Box::pin(pipeline::play(self.output(), track, offset_seconds, ctl))
+    }
     /// Room.Disconnect: returns once the bot has left.
     fn disconnect(&self) -> BoxFut<'_, ()>;
     /// The published track's sid (the "bot joined room" record).
@@ -460,12 +469,8 @@ impl Music {
                 "WARN service.musicbot HICHAT_MUSIC_WORKER_TOKEN is set but the remote music executor is not ported; yt-dlp runs locally"
             );
         }
-        let service = service::Service::new(
-            pool,
-            Arc::new(LiveVoice),
-            Arc::new(livekit_media::LiveKitMedia),
-        )
-        .await;
+        let service =
+            service::Service::new(pool, Arc::new(LiveVoice), Arc::new(media::LiveKitMedia)).await;
         // voiceService.SetMusicBotHook: the last listener leaving stops the
         // channel's bot (dispatched, as Go's operations.child).
         let weak = Arc::downgrade(&service);

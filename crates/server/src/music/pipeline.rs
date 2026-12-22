@@ -1,38 +1,26 @@
 //! services/music_bot_pipeline.go, the per-track half: playTrack after its
 //! URL guard. yt-dlp writes the source audio to a pipe, ffmpeg reads it at
-//! its native rate and writes 48 kHz stereo audio to the server, and the
-//! server hands that to the published track one 20 ms frame at a time under
-//! the bot's sample clock (`PlaybackCtl::write_sample`).
+//! its native rate and writes Ogg/Opus (libopus, 128 kbit/s, 20 ms frames,
+//! one packet per page) to the server, and the pump thread
+//! (`lk::pump`, pumpOggToTrack) hands each page to the published track as
+//! one 20 ms sample under the bot's sample clock (musicSampleController,
+//! built by `PlaybackCtl::controller`).
 //!
-//! What differs from Go is the format between ffmpeg and the track. Go asks
-//! ffmpeg for Ogg/Opus (libopus, 128 kbit/s, 20 ms frames) and sends each
-//! page as one RTP packet. The LiveKit Rust SDK cannot publish encoded
-//! audio: its track takes PCM and libwebrtc encodes Opus itself. So ffmpeg
-//! is asked for raw s16le PCM here and the audio is encoded once, by
-//! libwebrtc, instead of being decoded and encoded a second time.
-//!
-//! Everything around the format is Go's: the process tree and its pipes,
-//! the start order, the stderr tails, the kill on Skip/Seek/Stop, the 45 s
-//! stall watchdog, the 3 s reap grace, the exit statuses in the failure
-//! text, the classification and the log records (which keep Go's names).
+//! Everything is Go's: the argv (playTrackFFmpegArgs), the process tree and
+//! its pipes, the start order, the stderr tails, the kill on Skip/Seek/Stop,
+//! the 45 s stall watchdog fed by every parsed page, the 3 s reap grace, the
+//! exit statuses in the failure text, the classification and the log
+//! records.
 
 use super::Track;
+use super::lk::pump::{self, PumpError, TrackSink};
 use super::metadata::{self, Failure, Reason};
-use super::service::{CancelToken, PlaybackCtl};
+use super::service::PlaybackCtl;
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-/// The published track's format.
-pub const SAMPLE_RATE: u32 = 48_000;
-pub const CHANNELS: u32 = 2;
-/// frameDuration: one sample of the clock.
-pub const FRAME: Duration = Duration::from_millis(20);
-/// One frame: 960 samples per channel, interleaved.
-pub const FRAME_SAMPLES: usize = (SAMPLE_RATE as usize / 50) * CHANNELS as usize;
-const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
 
 /// trackStallTimeout / trackStallPollInterval.
 const STALL_TIMEOUT: Duration = Duration::from_secs(45);
@@ -48,39 +36,26 @@ const MAX_ERROR_LINE: usize = 300;
 
 const LOG: &str = "service.musicbot";
 
-/// Where the frames go: the published track.
-pub trait Sink: Send + Sync {
-    /// playTrack's `ready`: the track is bound, the room is connected and
-    /// the publishing transport is connected.
-    fn ready(&self) -> bool;
-    /// One 20 ms frame of interleaved 48 kHz stereo PCM. Called under the
-    /// bot's state lock, as Go's WriteSample is.
-    fn write(&self, pcm: &[i16]) -> Result<(), String>;
+/// The published track as one track's pump sees it (playTrack's `sink` and
+/// `ready`). Both run on the pump thread with the bot's state lock held, as
+/// Go's WriteSample and `ready` run under bot.mu, so neither may take that
+/// lock.
+pub struct TrackOut {
+    /// The write half: `write_sample` under the bot lock, `flush` after it.
+    pub sink: Box<dyn TrackSink + Send>,
+    /// Go's `ready` (music_bot_pipeline.go:689-700): the track is bound,
+    /// the room is connected and the publisher peer connection is
+    /// connected.
+    pub ready: Box<dyn Fn() -> bool + Send>,
 }
 
-/// playTrackFFmpegArgs with PCM in place of Ogg/Opus: the same input side
-/// (`-re` paces the read at the native rate, which also holds yt-dlp back),
-/// the same channel count and rate, then raw s16le instead of libopus.
-pub fn ffmpeg_args() -> Vec<&'static str> {
-    vec![
-        "-hide_banner",
-        "-loglevel",
-        "warning",
-        "-nostdin",
-        "-re",
-        "-i",
-        "pipe:0",
-        "-vn",
-        "-ac",
-        "2",
-        "-ar",
-        "48000",
-        "-c:a",
-        "pcm_s16le",
-        "-f",
-        "s16le",
-        "pipe:1",
-    ]
+impl TrackSink for Box<dyn TrackSink + Send> {
+    fn write_sample(&mut self, data: &[u8], duration: Duration) -> Result<(), String> {
+        (**self).write_sample(data, duration)
+    }
+    fn flush(&mut self) {
+        (**self).flush()
+    }
 }
 
 /// newTailBuffer: the last `cap` bytes written.
@@ -182,82 +157,11 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// (*exec.ExitError).Error for a finished child; None for a clean exit.
+/// (*exec.ExitError).Error for a finished child; None for a clean exit,
+/// the wait error's text if waiting failed. The status text is
+/// `ops::backup::exit_text`, the one port of os.ProcessState.String.
 fn exit_text(status: std::io::Result<ExitStatus>) -> Option<String> {
-    match status {
-        Ok(s) if s.success() => None,
-        Ok(s) => Some(exit_status_text(s)),
-        Err(e) => Some(e.to_string()),
-    }
-}
-
-/// os.ProcessState.String for a child that did not exit cleanly.
-pub(super) fn exit_status_text(status: ExitStatus) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(sig) = status.signal() {
-            let core = if status.core_dumped() {
-                " (core dumped)"
-            } else {
-                ""
-            };
-            return format!("signal: {}{core}", signal_name(sig));
-        }
-    }
-    match status.code() {
-        // "windows uses large hex numbers": an NTSTATUS such as 0xc0000005.
-        Some(code) if cfg!(windows) && (code as u32) >= 1 << 16 => {
-            format!("exit status {:#x}", code as u32)
-        }
-        Some(code) => format!("exit status {code}"),
-        // ExitStatus() of a status that is neither an exit nor a signal.
-        None => "exit status -1".to_string(),
-    }
-}
-
-/// syscall.Signal.String on Linux (zerrors_linux_amd64.go), where the
-/// server runs; the numbers of the other Unixes differ above 15.
-#[cfg_attr(not(unix), allow(dead_code))]
-fn signal_name(sig: i32) -> String {
-    const NAMES: [&str; 32] = [
-        "",
-        "hangup",
-        "interrupt",
-        "quit",
-        "illegal instruction",
-        "trace/breakpoint trap",
-        "aborted",
-        "bus error",
-        "floating point exception",
-        "killed",
-        "user defined signal 1",
-        "segmentation fault",
-        "user defined signal 2",
-        "broken pipe",
-        "alarm clock",
-        "terminated",
-        "stack fault",
-        "child exited",
-        "continued",
-        "stopped (signal)",
-        "stopped",
-        "stopped (tty input)",
-        "stopped (tty output)",
-        "urgent I/O condition",
-        "CPU time limit exceeded",
-        "file size limit exceeded",
-        "virtual timer expired",
-        "profiling timer expired",
-        "window changed",
-        "I/O possible",
-        "power failure",
-        "bad system call",
-    ];
-    match usize::try_from(sig).ok().and_then(|n| NAMES.get(n)) {
-        Some(name) if !name.is_empty() => (*name).to_string(),
-        _ => format!("signal {sig}"),
-    }
+    pump::exit_text(status)
 }
 
 /// yt.Wait(); ff.Wait() with the reaper's grace: with none the pair is
@@ -305,51 +209,6 @@ fn reap(
     (yt, ff)
 }
 
-/// What the ffmpeg reader thread hands over: a frame, or the read error.
-type FrameResult = Result<Vec<i16>, String>;
-
-/// Reads ffmpeg's stdout into 20 ms frames. A stream that ends inside a
-/// frame gets that frame padded with silence. The channel holds one frame,
-/// so a blocked pump stalls ffmpeg, which stalls yt-dlp, as in Go.
-fn frame_thread(mut src: impl Read + Send + 'static, tx: tokio::sync::mpsc::Sender<FrameResult>) {
-    std::thread::spawn(move || {
-        loop {
-            let mut bytes = [0u8; FRAME_BYTES];
-            let mut filled = 0;
-            let mut failed = None;
-            while filled < FRAME_BYTES {
-                match src.read(&mut bytes[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        failed = Some(e.to_string());
-                        break;
-                    }
-                }
-            }
-            if filled > 0 {
-                let frame: Vec<i16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| i16::from_le_bytes(*b))
-                    .collect();
-                if tx.blocking_send(Ok(frame)).is_err() {
-                    return;
-                }
-            }
-            if let Some(e) = failed {
-                let _ = tx.blocking_send(Err(e));
-                return;
-            }
-            if filled < FRAME_BYTES {
-                return;
-            }
-        }
-    });
-}
-
 /// The stall watchdog's shared state.
 struct Stall {
     last: Mutex<Instant>,
@@ -381,76 +240,14 @@ fn tool_missing(message: String) -> Failure {
     }
 }
 
-/// pumpOggToTrack over PCM frames: each frame is one sample of the clock.
-/// Ok is a clean end of stream; Err is the pump error text.
-async fn pump(
-    rx: &mut tokio::sync::mpsc::Receiver<FrameResult>,
-    sink: &dyn Sink,
-    ctl: &mut PlaybackCtl,
-    stall: &Stall,
-    cancel: &CancelToken,
-) -> Result<(), String> {
-    let mut written: u64 = 0;
-    loop {
-        // After a cancel the pair is killed and the stream ends; the bound
-        // only covers a pipe that something else still holds open.
-        let next = tokio::select! {
-            f = rx.recv() => f,
-            _ = async { cancel.cancelled().await; tokio::time::sleep(WAIT_DELAY).await } => {
-                return Err("context canceled".to_string());
-            }
-        };
-        let frame = match next {
-            None => {
-                if written == 0 {
-                    // Go: the Ogg reader finds no header in an empty stream.
-                    crate::logx::Rec::error(LOG, "pumpOggToTrack: oggreader init failed")
-                        .err("err", "EOF")
-                        .log();
-                    return Err("oggreader init: EOF".to_string());
-                }
-                eprintln!("INFO {LOG} pumpOggToTrack: clean EOF samples_written={written}");
-                return Ok(());
-            }
-            Some(Err(e)) => {
-                crate::logx::Rec::error(LOG, "pumpOggToTrack: ogg parse error")
-                    .raw("samples_written", written)
-                    .err("err", &e)
-                    .log();
-                return Err(format!("ogg parse: {e}"));
-            }
-            Some(Ok(frame)) => frame,
-        };
-        stall.progress();
-        match ctl
-            .write_sample(FRAME, || sink.ready(), || sink.write(&frame))
-            .await
-        {
-            Ok(()) => {}
-            Err(None) => return Err("context canceled".to_string()),
-            Err(Some(e)) => {
-                crate::logx::Rec::error(LOG, "pumpOggToTrack: WriteSample failed")
-                    .raw("samples_written", written)
-                    .err("err", &e)
-                    .log();
-                return Err(format!("write sample: {e}"));
-            }
-        }
-        written += 1;
-        if written == 1 {
-            eprintln!("INFO {LOG} pumpOggToTrack: first sample written successfully");
-        }
-    }
-}
-
 /// playTrack from the tool lookup on. Ok is a finished, skipped or stopped
 /// track; Err is the classified failure (a Seek's kill lands here too, and
 /// the play loop discards it before the replay, as in Go).
 pub async fn play(
-    sink: &dyn Sink,
+    out: TrackOut,
     track: &Track,
     offset_seconds: u64,
-    mut ctl: PlaybackCtl,
+    ctl: PlaybackCtl,
 ) -> Result<(), Failure> {
     let probe = ctl.probe();
     let cancel = ctl.cancel.clone();
@@ -497,7 +294,7 @@ pub async fn play(
     // ffmpeg first, then yt-dlp.
     let mut ff_cmd = Command::new(&ff_bin);
     ff_cmd
-        .args(ffmpeg_args())
+        .args(pump::FFMPEG_ARGS)
         .stdin(Stdio::from(pipe_r))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -583,8 +380,8 @@ pub async fn play(
         }))
     };
 
-    // Stall watchdog: progress is one frame read from ffmpeg; a paused bot
-    // counts as progress.
+    // Stall watchdog: progress is one Ogg page parsed from ffmpeg's output;
+    // a paused bot counts as progress.
     let stall = Arc::new(Stall {
         last: Mutex::new(Instant::now()),
         fired: AtomicBool::new(false),
@@ -616,10 +413,22 @@ pub async fn play(
         }))
     };
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<FrameResult>(1);
-    frame_thread(ff_out, tx);
-    let pump_err = pump(&mut rx, sink, &mut ctl, &stall, &cancel).await.err();
-    drop(rx);
+    // pumpOggToTrack(ffOut, controller, watchdog.progress) on its own OS
+    // thread (plan-v2 10.1); this task waits for it off the runtime threads.
+    let controller = ctl.controller(out.sink, out.ready);
+    let progress = {
+        let stall = stall.clone();
+        move || stall.progress()
+    };
+    let pump_err = match pump::spawn_pump(ff_out, controller, progress) {
+        Ok(thread) => match tokio::task::spawn_blocking(move || thread.join()).await {
+            Ok(Ok(result)) => result.err(),
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(e) => Some(PumpError::Failed(e.to_string())),
+        },
+        Err(e) => Some(PumpError::Failed(e.to_string())),
+    }
+    .map(|e| e.to_string());
 
     // Skip/Stop: the exit status is irrelevant, so the next track is not
     // held for the grace period.
@@ -708,9 +517,9 @@ fn go_duration(d: Duration) -> String {
 mod tests {
     use super::*;
 
-    /// What Go prints for a child's end (os.ProcessState.String): the
-    /// code in decimal, a Windows NTSTATUS in hexadecimal, a signal by its
-    /// Linux name.
+    /// What Go prints for a child's end (os.ProcessState.String through
+    /// `ops::backup::exit_text`): the code in decimal, a Windows NTSTATUS in
+    /// hexadecimal, a signal by its Linux name.
     #[test]
     fn exit_texts_like_go() {
         #[cfg(windows)]
@@ -744,13 +553,15 @@ mod tests {
                 Some("exit status 0xc0000005")
             );
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::ExitStatusExt;
             let signaled = |raw: i32| exit_text(Ok(ExitStatus::from_raw(raw)));
             assert_eq!(signaled(9).as_deref(), Some("signal: killed"));
             assert_eq!(signaled(15).as_deref(), Some("signal: terminated"));
             assert_eq!(signaled(13).as_deref(), Some("signal: broken pipe"));
+            assert_eq!(signaled(7).as_deref(), Some("signal: bus error"));
+            assert_eq!(signaled(31).as_deref(), Some("signal: bad system call"));
             assert_eq!(
                 signaled(11 | 0x80).as_deref(),
                 Some("signal: segmentation fault (core dumped)")
@@ -762,17 +573,6 @@ mod tests {
             exit_text(Err(failed)).as_deref(),
             Some("wait: no child processes")
         );
-    }
-
-    #[test]
-    fn signal_names_are_linuxs() {
-        assert_eq!(signal_name(1), "hangup");
-        assert_eq!(signal_name(7), "bus error");
-        assert_eq!(signal_name(9), "killed");
-        assert_eq!(signal_name(31), "bad system call");
-        assert_eq!(signal_name(0), "signal 0");
-        assert_eq!(signal_name(32), "signal 32");
-        assert_eq!(signal_name(-1), "signal -1");
     }
 
     /// A real child: the status the operating system reports for it.
@@ -795,46 +595,6 @@ mod tests {
         assert_eq!(t.text(), "6789");
         t.write(b"");
         assert_eq!(t.text(), "6789");
-    }
-
-    #[test]
-    fn frames_are_20ms_of_48k_stereo() {
-        assert_eq!(FRAME_SAMPLES, 1920);
-        assert_eq!(FRAME_BYTES, 3840);
-        let args = ffmpeg_args();
-        // Go's input side, then PCM.
-        assert_eq!(
-            &args[..12],
-            [
-                "-hide_banner",
-                "-loglevel",
-                "warning",
-                "-nostdin",
-                "-re",
-                "-i",
-                "pipe:0",
-                "-vn",
-                "-ac",
-                "2",
-                "-ar",
-                "48000"
-            ]
-        );
-        assert_eq!(&args[12..], ["-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"]);
-    }
-
-    #[tokio::test]
-    async fn frame_reader_pads_the_last_frame() {
-        let mut bytes = vec![0u8; FRAME_BYTES + 6];
-        bytes[0] = 1;
-        bytes[FRAME_BYTES] = 2;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        frame_thread(std::io::Cursor::new(bytes), tx);
-        let first = rx.recv().await.unwrap().unwrap();
-        assert_eq!((first.len(), first[0]), (FRAME_SAMPLES, 1));
-        let last = rx.recv().await.unwrap().unwrap();
-        assert_eq!((last.len(), last[0], last[3]), (FRAME_SAMPLES, 2, 0));
-        assert!(rx.recv().await.is_none());
     }
 
     #[test]

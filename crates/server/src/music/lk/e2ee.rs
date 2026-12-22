@@ -362,15 +362,12 @@ pub trait MusicRoomKeySource: Send + Sync {
 }
 
 /// The voice service's MusicRoomKey. Reading the key of a room the voice
-/// service has none for creates a fresh epoch-0 passphrase, as in Go.
-///
-/// Go's MusicRoomKey also fails with `context canceled` once the voice
-/// sessions are finalized at shutdown; the Rust voice service has no such
-/// state yet, so this never fails. The provider handles a failing source
-/// exactly as Go does (see the notes).
+/// service has none for creates a fresh epoch-0 passphrase, as in Go; once
+/// the voice sessions are finalized at shutdown it fails with `context
+/// canceled` (voice_e2ee.go:17-20, voice_shutdown.go:81).
 impl MusicRoomKeySource for crate::voice::Voice {
     fn music_room_key(&self, room: &str) -> Result<(String, u32), String> {
-        Ok(crate::voice::Voice::music_room_key(self, room))
+        crate::voice::Voice::music_room_key(self, room)
     }
 }
 
@@ -1051,5 +1048,52 @@ mod tests {
                 vec![0xf8, 1, 2, 3]
             );
         }
+    }
+
+    /// The real voice service as the key source: a key before shutdown,
+    /// then context.Canceled once ShutdownVoiceSessions finalized the
+    /// sessions (voice_e2ee.go:17-20, voice_shutdown.go:81), which
+    /// prepareMusicFrameEncryptor reports as the Go vector
+    /// `prepare-source-error` shapes it.
+    #[tokio::test]
+    async fn voice_source_fails_after_shutdown_like_go() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        let voice = Arc::new(crate::voice::Voice::new(
+            pool.clone(),
+            [0; 32],
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            crate::audit::Audit::start(pool.clone()),
+            crate::admin::applog::AppLog::start(pool),
+        ));
+        let source = |v: &Arc<crate::voice::Voice>| Some(v.clone() as Arc<dyn MusicRoomKeySource>);
+        let (passphrase, epoch) = voice.music_room_key("s:c").expect("a key before shutdown");
+        assert_eq!(epoch, 0);
+        assert!(!passphrase.is_empty());
+        assert!(prepare_music_frame_encryptor(source(&voice), "s:c", Arc::new(OsIv)).is_ok());
+        voice.shutdown().await;
+        assert_eq!(voice.music_room_key("s:c").unwrap_err(), "context canceled");
+        // A room never seen before gets no fresh key either.
+        assert_eq!(
+            voice.music_room_key("s:other").unwrap_err(),
+            "context canceled"
+        );
+        let Err(err) = prepare_music_frame_encryptor(source(&voice), "s:c", Arc::new(OsIv)) else {
+            panic!("prepare must fail after shutdown");
+        };
+        assert_eq!(
+            err,
+            "prepare music room E2EE key: music room key: context canceled"
+        );
+        assert_eq!(
+            prepare_music_frame_encryptor(None, "s:c", Arc::new(OsIv))
+                .err()
+                .as_deref(),
+            Some("music room E2EE key source is unavailable")
+        );
     }
 }

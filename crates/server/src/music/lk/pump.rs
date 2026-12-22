@@ -670,87 +670,15 @@ where
 // ---------------------------------------------------------------- exit texts
 
 /// `(*exec.ExitError).Error` for a finished child; None for a clean exit,
-/// the wait error's text if waiting failed.
+/// the wait error's text if waiting failed. The status text is
+/// `ops::backup::exit_text`, the server's one port of
+/// `os.ProcessState.String` (decimal codes, Windows NTSTATUS values from
+/// 1 << 16 in hexadecimal, signals by the platform's names).
 pub fn exit_text(status: std::io::Result<ExitStatus>) -> Option<String> {
     match status {
         Ok(s) if s.success() => None,
-        Ok(s) => Some(exit_status_text(s)),
+        Ok(s) => Some(crate::ops::backup::exit_text(s)),
         Err(e) => Some(e.to_string()),
-    }
-}
-
-/// os.ProcessState.String for a child that did not exit cleanly.
-pub fn exit_status_text(status: ExitStatus) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(sig) = status.signal() {
-            return signal_text(sig, status.core_dumped());
-        }
-    }
-    match status.code() {
-        Some(code) => exit_code_text(code, cfg!(windows)),
-        None => "exit status -1".to_string(),
-    }
-}
-
-/// "exit status N"; Windows prints codes of 1 << 16 and above (NTSTATUS
-/// values) in hexadecimal, as the unsigned 32-bit code.
-fn exit_code_text(code: i32, windows: bool) -> String {
-    if windows && (code as u32) >= 1 << 16 {
-        format!("exit status {:#x}", code as u32)
-    } else {
-        format!("exit status {code}")
-    }
-}
-
-/// "signal: <name>" and " (core dumped)".
-#[cfg_attr(not(unix), allow(dead_code))]
-fn signal_text(sig: i32, core_dumped: bool) -> String {
-    let core = if core_dumped { " (core dumped)" } else { "" };
-    format!("signal: {}{core}", signal_name(sig))
-}
-
-/// syscall.Signal.String on Linux (zerrors_linux_amd64.go), where the
-/// server runs.
-fn signal_name(sig: i32) -> String {
-    const NAMES: [&str; 32] = [
-        "",
-        "hangup",
-        "interrupt",
-        "quit",
-        "illegal instruction",
-        "trace/breakpoint trap",
-        "aborted",
-        "bus error",
-        "floating point exception",
-        "killed",
-        "user defined signal 1",
-        "segmentation fault",
-        "user defined signal 2",
-        "broken pipe",
-        "alarm clock",
-        "terminated",
-        "stack fault",
-        "child exited",
-        "continued",
-        "stopped (signal)",
-        "stopped",
-        "stopped (tty input)",
-        "stopped (tty output)",
-        "urgent I/O condition",
-        "CPU time limit exceeded",
-        "file size limit exceeded",
-        "virtual timer expired",
-        "profiling timer expired",
-        "window changed",
-        "I/O possible",
-        "power failure",
-        "bad system call",
-    ];
-    match usize::try_from(sig).ok().and_then(|n| NAMES.get(n)) {
-        Some(name) if !name.is_empty() => (*name).to_string(),
-        _ => format!("signal {sig}"),
     }
 }
 
@@ -1382,22 +1310,21 @@ mod tests {
 
     // ------------------------------------------------------------ U13 and the argv
 
-    /// U13: the child-exit texts of os/exec. The pure rule against every
-    /// code Go printed (all platforms); on Windows also the real children
-    /// Go ran. Signals: syscall.Signal.String's Linux table (the real
-    /// signalled-child path is unix-only and runs there).
+    /// U13: the child-exit texts of os/exec, through the one port
+    /// (`ops::backup::exit_text`). Every code Go printed: on Windows as the
+    /// real children Go ran, elsewhere as the wait status of that code where
+    /// one exists (0..=255). Signals: syscall.Signal.String's Linux table, on
+    /// Linux, where signals end children.
     #[test]
     fn exit_texts_match_go() {
         let lines = section("exit");
         let mut codes = 0;
+        let mut signals = 0;
         for l in &lines {
             if let Some(rest) = l.strip_prefix("exit ") {
                 let (code, text) = rest.split_once(' ').unwrap();
                 let code: i64 = code.parse().unwrap();
                 let want = (text != "nil").then(|| unquote(text));
-                if code != 0 {
-                    assert_eq!(Some(exit_code_text(code as i32, true)), want, "{l}");
-                }
                 #[cfg(windows)]
                 {
                     let status = std::process::Command::new("cmd")
@@ -1405,23 +1332,32 @@ mod tests {
                         .status();
                     assert_eq!(exit_text(status), want, "{l}");
                 }
+                #[cfg(unix)]
+                if (0..=255).contains(&code) {
+                    use std::os::unix::process::ExitStatusExt;
+                    let status = ExitStatus::from_raw((code as i32) << 8);
+                    assert_eq!(exit_text(Ok(status)), want, "{l}");
+                }
                 codes += 1;
             } else if let Some(rest) = l.strip_prefix("signal ") {
                 let (sig, text) = rest.split_once(' ').unwrap();
-                let sig: i32 = sig.parse().unwrap();
-                assert_eq!(signal_name(sig), unquote(text), "{l}");
-                assert_eq!(
-                    signal_text(sig, false),
-                    format!("signal: {}", unquote(text))
-                );
+                let _sig: i32 = sig.parse().unwrap();
+                let _want = format!("signal: {}", unquote(text));
+                // A wait status carries signals 1..=126 only.
+                #[cfg(target_os = "linux")]
+                if (1..=126).contains(&_sig) {
+                    use std::os::unix::process::ExitStatusExt;
+                    assert_eq!(
+                        exit_text(Ok(ExitStatus::from_raw(_sig))).as_deref(),
+                        Some(_want.as_str()),
+                        "{l}"
+                    );
+                }
+                signals += 1;
             }
         }
         assert!(codes >= 10);
-        assert_eq!(exit_code_text(3, false), "exit status 3");
-        assert_eq!(
-            signal_text(11, true),
-            "signal: segmentation fault (core dumped)"
-        );
+        assert!(signals >= 10);
         let failed = std::io::Error::other("wait: no child processes");
         assert_eq!(
             exit_text(Err(failed)).as_deref(),
@@ -1429,7 +1365,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn signalled_child() {
         use std::os::unix::process::ExitStatusExt;
