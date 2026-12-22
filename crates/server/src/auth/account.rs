@@ -16,6 +16,26 @@ use repo::AuthSession;
 /// token rows are written by ForgotPassword, which needs the e-mail sender.
 const MFA_SETUP_TTL: i64 = 10 * 60;
 
+/// afterBoundSessionRevocation (auth_sessions.go:364), run once the durable
+/// revocation committed: the cached identity, the sockets, then the voice
+/// session.
+///
+/// Go's `voiceKit.DisconnectUser` returns with the voice state removed and
+/// its leave handed to the voice fan-out (voice_state.go:936, leaveChannel).
+/// `publish::disconnect_user` closes the sockets but only starts the voice
+/// part in a task of its own, so the same call is awaited here. Whichever
+/// of the two takes the voice lock first removes the state and queues the
+/// leave under it; the other waits for that lock and finds nothing. When
+/// this returns the session is gone, as in Go: a caller's next broadcast or
+/// publication, and the next read of the voice states, come after it.
+pub(crate) async fn after_bound_session_revocation(user_id: &str) {
+    crate::permcache::invalidate_user(user_id);
+    publish::disconnect_user(user_id);
+    if let Some(voice) = crate::voice::get() {
+        voice.disconnect_user(user_id).await;
+    }
+}
+
 /// models.AuthSession as the session list sends it.
 pub struct ListedSession {
     pub session: AuthSession,
@@ -231,9 +251,7 @@ impl super::Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
-        // afterBoundSessionRevocation: the cached identity, then the sockets.
-        crate::permcache::invalidate_user(user_id);
-        publish::disconnect_user(user_id);
+        after_bound_session_revocation(user_id).await;
         Ok(())
     }
 
@@ -329,8 +347,7 @@ impl super::Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
-        crate::permcache::invalidate_user(&reset.user_id);
-        publish::disconnect_user(&reset.user_id);
+        after_bound_session_revocation(&reset.user_id).await;
         Ok(())
     }
 
@@ -381,8 +398,7 @@ impl super::Auth {
         {
             return Err(bare(Sentinel::Unauthorized));
         }
-        crate::permcache::invalidate_user(user_id);
-        publish::disconnect_user(user_id);
+        after_bound_session_revocation(user_id).await;
         Ok(())
     }
 
@@ -418,17 +434,19 @@ impl super::Auth {
         .await;
         match result {
             Ok(()) => {
-                // Durable revocation committed: close the sockets, then every
+                // Durable revocation committed: drop the cached identity,
+                // close the sockets and end the voice session; then every
                 // client refreshes its group DMs.
-                crate::permcache::invalidate_user(user_id);
-                publish::disconnect_user(user_id);
+                after_bound_session_revocation(user_id).await;
                 publish::to_all(Frame {
                     op: "group_dm_refresh",
                     data: r#"{"reason":"membership_changed"}"#,
                     ..Frame::default()
                 });
-                // The privacy publication comes last: cache, socket and
-                // voice revocation are already complete.
+                // The privacy publication comes last and may wait (for an
+                // older state read, or up to its own time limits): the
+                // revocation above is complete by now, the voice session
+                // included.
                 super::music_retirement::anonymize_music_requester(user_id).await;
                 Ok(())
             }
