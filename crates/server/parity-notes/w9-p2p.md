@@ -309,9 +309,13 @@ Unit tests cover what a script cannot reach or cannot time:
   open (`offers.deep`, `offers.replayedAfterDeep`,
   `offers.aliceAfterDeep`). Before the fix the Rust server died at the
   deep frame and the script failed with ECONNREFUSED. Second review: rerun
-  on a release build with only the decode moved back into the job
-  (`rs-mutant-ab.exe`, see below): the script failed with `fetch failed`,
-  ECONNREFUSED on its port, so the server process had ended.
+  on a release build with the decode moved back into the job
+  (`rs-mutant-ab.exe`, which also has the shutdown wait deleted; that
+  mutation acts only once a stop begins, and this script raises none): the
+  script failed with `fetch failed`, ECONNREFUSED on its port, and wrote no
+  output. The harness keeps neither the server's exit code nor its log, so
+  that the process died at the deep frame was not seen; the unit test
+  below is the check that fails without the fix.
 - `shutdown.mjs` scenario `hubCallback` (second review): bob connects;
   alice's `users` row is held `FOR NO KEY UPDATE` by a psql session; alice
   connects, so her first-connect callback reads her row and then waits on
@@ -323,11 +327,17 @@ Unit tests cover what a script cannot reach or cannot time:
   alice's `presence_update` (online), the hub closes both sockets
   (`connections_closed` 2), the stop goes on and exits 0. The Rust build
   matches. Against a release build with `hub.serial.stop().await` deleted
-  (`rs-mutant-ab.exe`) the scenario differs: "hub shut down" is logged
+  (`rs-mutant-ab.exe`, which also has the deep-offer decode moved back into
+  the job; that acts only on `game_join_offer`, which this script never
+  sends) the scenario differs: "hub shut down" is logged
   before the release, bob's socket has already ended and he gets no
   presence, and the first-connect line comes after the hub line. Against a
   build with `hub::shutdown` moved after `close_pool` in `main.rs`
-  (`rs-mutant-c.exe`): see the second-review section.
+  (`rs-mutant-c.exe`): see the second-review section. Before the stop,
+  carol, whose `pref_status` is `offline`, connects alone; `invisibleLine`
+  is whether her first connect logged `user connected as invisible
+  (pref_status=offline)` (true on both; the Rust server had no such line
+  before this round, `git grep` at 2406ee5c finds none).
 
 Existing scripts rerun on both servers after the wave 11 change and again
 after the merge with a5995b65, each identical between Go and Rust:
@@ -464,13 +474,16 @@ passed on the old queueing.
   `a_deep_game_join_offer_from_a_game_connection_queues_nothing`, through
   `handle` on a registered connection; it fails with the decode moved back
   into the job (release build, recorded). The `game.mjs` deep step was
-  rerun against that release build: the server process ended and the
-  script failed with ECONNREFUSED; against this branch it matches Go.
+  rerun against a release build with that change (and the shutdown-wait
+  deletion, which a run without a stop does not reach): the script failed
+  with ECONNREFUSED and no output; where the server ended was not seen.
+  Against this branch it matches Go.
 - **Found while doing so: two INFO lines missing.** The new scenario's
   records showed Go's `user connected with status from pref_status`
   (`server/init_callbacks.go:199`) with no Rust line. Fixed in
   `hub/presence.rs`, with its sibling `user connected as invisible
-  (pref_status=offline)` (`:175`). Check: the `hubCallback` records.
+  (pref_status=offline)` (`:175`). Checks: the `hubCallback` records (the
+  first) and its `invisibleLine` field (the second), both on Go and Rust.
 - **Found, not fixed: a first-connect callback past its five seconds.**
   Go's callback runs its read and UPDATE under `BroadcastContext` (5 s);
   past it the statement fails and Go logs `failed to get user for
@@ -483,7 +496,8 @@ passed on the old queueing.
 
 Second-review runs, Go against this branch's release build (copied to
 `rs-fixed.exe`), each script alone on ports 9700-9739: `shutdown.mjs`
-(with `hubCallback`), `game.mjs`, `ws.mjs`, `notifier.mjs`,
+(with `hubCallback`; run again after `invisibleLine` was added, with the
+Go binary under another file name), `game.mjs`, `ws.mjs`, `notifier.mjs`,
 `hub-rest.mjs`, `voice.mjs`, `applog-copy.mjs`, `email.mjs` and
 `voice-gaps.mjs` identical, exit 0 on both. `p2p.mjs` failed on both
 servers in its first run (ECONNREFUSED partway, on each server's own port,

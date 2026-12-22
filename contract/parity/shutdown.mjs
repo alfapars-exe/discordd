@@ -327,6 +327,15 @@ try {
   {
     q(`UPDATE users SET status = 'offline' WHERE id = '${id("alice")}'`);
     const ws = wsClients(h, port);
+    // carol's account is invisible: her first connect broadcasts offline
+    // and logs the invisible line (init_callbacks.go:166-176). She connects
+    // before bob, so her broadcast is not among his frames.
+    const carolPref = q(`SELECT pref_status FROM users WHERE id = '${id("carol")}'`);
+    q(`UPDATE users SET pref_status = 'offline' WHERE id = '${id("carol")}'`);
+    const carol = await ws.open("carol");
+    await sleep(800);
+    const invisibleLine = h.log().includes("user connected as invisible (pref_status=offline)");
+    carol.take();
     const bob = await ws.open("bob");
     await sleep(800);
     bob.take();
@@ -358,7 +367,8 @@ try {
     });
     await lockerClosed;
     await sleep(300);
-    out.hubCallback = { updateHeld: held, exit: r.exit, records: r.records, atRelease: r.atRelease, exitedAfterRelease: r.end.ms >= r.releasedAt,
+    q(`UPDATE users SET pref_status = '${carolPref}' WHERE id = '${id("carol")}'`);
+    out.hubCallback = { invisibleLine, updateHeld: held, exit: r.exit, records: r.records, atRelease: r.atRelease, exitedAfterRelease: r.end.ms >= r.releasedAt,
       bob: { presence: presenceOf(bob.take()), closeFrame: bob.closed, socket: bobEnd.socket },
       aliceStatus: q(`SELECT status FROM users WHERE id = '${id("alice")}'`) };
   }
