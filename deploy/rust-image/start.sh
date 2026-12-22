@@ -27,6 +27,7 @@ for dir in "$@"; do
   err=$(mkdir -p -- "$dir" 2>&1) || { echo "cannot create $dir (${err##*: })"; exit 1; }
   probe=$(mktemp "$dir/.hichat-write-check.XXXXXX" 2>&1) || { echo "cannot create a file in $dir (${probe##*: })"; exit 1; }
   rm -f -- "$probe" || { echo "cannot delete a file in $dir"; exit 1; }
+  [ "$limit" -gt 0 ] || continue
   bad=$(timeout "$limit" find "$dir" \( -type d ! \( -writable -executable \) -o ! -type l ! -readable \) -print -quit 2>/dev/null)
   status=$?
   if [ -n "$bad" ]; then echo "no access to $bad"; exit 1; fi
@@ -78,6 +79,9 @@ else
     exec setpriv --reuid "$APP_UID" --regid "$APP_UID" --clear-groups --no-new-privs "$@"
   fi
   app_why=$why
+  # Root is the last resort: only the write counts, and a walk over a whole
+  # storage bucket at every boot would tell nothing more.
+  CHECK_SECONDS=0
   if ! check; then
     log "FATAL: root cannot use the data directory: $why"
     exit 1

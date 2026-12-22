@@ -48,7 +48,8 @@ second half matters: the server only creates `UPLOAD_DIR`
 (`src/main.rs:274`), so with one root-owned subdirectory it would start and
 fail later, upload by upload. `/data` itself is not checked, because the
 server writes nothing else there. The walk stops after 30 s per directory and
-says so; 100,000 files took 0.5 s.
+says so; 100,000 files took 0.5 s on a local ext4 volume (not measured on a
+bucket). Root, as the last resort, is only asked to create and delete.
 
 Why not plain A (USER 1000, root by build argument, no script)? A data mount
 that is not writable would be found only in part, and the root build would
@@ -81,6 +82,7 @@ For S6471, by the rule's public source (below):
 | Buckets are mounted into the container at run time, read-write by default | https://huggingface.co/docs/hub/spaces-storage |
 | Dev Mode needs `/app` owned by uid 1000, a `CMD`, and bash, curl, wget, procps, git, git-lfs. Its example uses `USER 1000` | https://huggingface.co/docs/hub/spaces-dev-mode |
 | On a Docker Space with a bucket at `/data`, uid 1000 cannot write: the mount is `idmapped,user_id=0,group_id=0,default_permissions`, seen as `65534:65534` mode 755. The Gradio twin, running as root, can write | one user's probe Space, last changed 2026-04-08, not HF documentation: https://huggingface.co/spaces/davanstrien/bucket-sqlite-probe-docker |
+| A bucket at `/data` that could be read but not written was reproduced by HF staff, on ZeroGPU hardware only, so the mount may differ by hardware | forum thread, April 2026: https://discuss.huggingface.co/t/how-should-i-write-to-bucket-from-a-space/175123 |
 | hf-mount sets `DefaultPermissions`; owner defaults to the mounting user, modes to 0755/0644; chown is in memory only | https://github.com/huggingface/hf-mount (README; `src/fuse.rs`, at d5d038e5) |
 
 The probe agrees with this repository's own history (commit 5802c321: `mkdir
@@ -131,6 +133,10 @@ ran with `--health-start-interval 3s` to shorten the wait.
 | one root file, mode 0600 | exit 1, names it | healthy, uid 0, warning |
 | root-owned `lost+found` beside the data | healthy | healthy, dropped to 1000 |
 
+  In the case expected on the Space (root build, root-owned tree with a file
+  from before), the server as uid 0 also took avatar uploads, served the old
+  file to its user, and deleted it when a new avatar replaced it.
+
   Also: `UPLOAD_DIR` with a space works; without the SETUID and SETGID
   capabilities the root image stays root with the warning.
 
@@ -149,7 +155,9 @@ music playback, a real backup upload, shellcheck, a SonarCloud scan.
 4. Read the first `hichat-start:` line: "dropping to it" means uid 1000,
    "WARNING: running as root" means root. `FATAL` means that nothing started.
 5. In a shell on the Space: `grep ^Uid /proc/1/status` (in Dev Mode the server
-   is not PID 1: use `pgrep hichat-server`), `ls -lan /data` and `grep /data
+   is not PID 1: use `pgrep hichat-server`), `ls -lan` on the configured
+   `UPLOAD_DIR` and `DATA_EXPORT_DIR` (`cmd/migrate-uploads` moves uploads to
+   `/datav2`, so they may not be under `/data`), and `grep data
    /proc/self/mountinfo`. Keep the output; it settles the open points above.
 6. Upload a file; open and delete one that is older than the cutover; request
    a data export. Restart the Space and repeat.
