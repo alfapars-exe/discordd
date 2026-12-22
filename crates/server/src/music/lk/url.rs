@@ -198,6 +198,7 @@ pub fn join_url(prefix: &str) -> Result<String, String> {
 }
 
 /// The URL of a resume (Reconnect with reconnect=1 and the SID).
+#[allow(dead_code)] // recovery (plan-v2 step 12)
 pub fn resume_url(prefix: &str, participant_sid: &str) -> Result<String, String> {
     if prefix.is_empty() {
         return Err(ERR_URL_NOT_PROVIDED.into());

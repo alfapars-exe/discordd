@@ -1,36 +1,39 @@
 //! services/music_bot_pipeline.go connectBotToRoom (lines 39-140) and
 //! music_bot_connection_setup.go: the bot's LiveKit participant.
 //!
-//! Go joins with the LiveKit Go SDK (pion) and sends ffmpeg's Opus pages
-//! through its own frame encryptor. Here the same is being built in pure
-//! Rust on webrtc-rs (`lk/`, plan-v2). The steps before the join are Go's,
-//! in Go's order and with Go's texts and log records:
+//! Go joins with the LiveKit Go SDK (pion); here `lk/` does, in pure Rust on
+//! webrtc-rs (plan-v2). Both send ffmpeg's Opus pages through the server's
+//! own frame encryptor. The steps, their order, their texts and their log
+//! records are Go's:
 //! 1. prepareMusicFrameEncryptor (`lk::e2ee`): the bare `music room E2EE key
 //!    source is unavailable` without a voice service (connection_setup.go:18,
 //!    returned unwrapped by connectBotToRoom, pipeline.go:41-44), then the
 //!    four reads of the room key;
 //! 2. the LiveKit instance of the server (pipeline.go:45-51);
 //! 3. the bot token (musicBotRoomToken, connection_setup.go:32-60);
-//! 4. `dialing livekit`, the access re-check (pipeline.go:57-74).
+//! 4. `dialing livekit`, the access re-check, the join with 10 s and the
+//!    caller's context (pipeline.go:57-83);
+//! 5. re-check, the track, re-check, PublishTrack, re-check
+//!    (pipeline.go:84-126). A refused re-check leaves the room; so does a
+//!    failed join or publication, before its log record.
 //!
-//! The join itself (`room.JoinWithContextAndToken`, pipeline.go:75-80) needs
-//! the engine and the peer connections, which are not built yet. Until they
-//! are, the join fails the way Go's failed join is reported: the Error
-//! record `connectBotToRoom: livekit dial failed` and `livekit connect: <e>`,
-//! with <e> = [`NOT_AVAILABLE`], or the caller context's error when that
-//! context has already ended (lksdk's join returns `ctx.Err()` then).
+//! The bot instance's half (`stopping` on a refused re-check, the race with
+//! stopBot, `bot joined room`) is service.rs's `connect_bot`.
 
 use super::lk::e2ee::{MusicRoomKeySource, OsIv, prepare_music_frame_encryptor};
+use super::lk::engine::{ConnectParams, Engine, EngineEvents};
+use super::lk::pump::CtxErr;
+use super::lk::pump::FrameEncryptor;
+use super::lk::track::MusicTrack;
+use super::pipeline::TrackOut;
 use super::{BoxFut, ConnectErr, ConnectRequest, MediaRoom, MusicMedia};
 use std::sync::Arc;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 
 const LOG: &str = "service.musicbot";
 
 /// The token's validity (SetValidFor(24 * time.Hour)).
 const TOKEN_VALID_SECS: i64 = 24 * 60 * 60;
-
-/// The stub's join error: what this build cannot do yet.
-pub const NOT_AVAILABLE: &str = "music audio publisher is not available in this build";
 
 /// The production media: LiveKit through the pure-Rust publisher.
 pub struct LiveKitMedia;
@@ -42,10 +45,66 @@ impl MusicMedia for LiveKitMedia {
 }
 
 fn failed(text: String) -> ConnectErr {
-    ConnectErr::Failed(text)
+    ConnectErr::Failed {
+        text,
+        deadline: false,
+    }
 }
 
-/// connectBotToRoom up to the join.
+/// The room's callbacks (lksdk.RoomCallback, pipeline.go:58-72).
+struct RoomEvents {
+    on_disconnected: Box<dyn Fn() + Send + Sync>,
+}
+
+impl EngineEvents for RoomEvents {
+    fn on_disconnected(&self, _reason: i32) {
+        (self.on_disconnected)();
+    }
+
+    /// The bot subscribes to the room, as Go's does (AutoSubscribe stays
+    /// on), and plays nothing: the packets are read and dropped.
+    fn on_media_track(&self, track: Arc<dyn TrackRemote>) {
+        tokio::spawn(async move {
+            while let Some(e) = track.poll().await {
+                if matches!(e, TrackRemoteEvent::OnEnded) {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// The joined room with its published track.
+struct LiveKitRoom {
+    engine: Arc<Engine>,
+    track: Arc<MusicTrack>,
+    sid: String,
+}
+
+impl MediaRoom for LiveKitRoom {
+    fn output(&self) -> TrackOut {
+        let gate = self.engine.gate().clone();
+        TrackOut {
+            sink: Box::new(self.track.output()),
+            ready: Box::new(move || gate.ready()),
+        }
+    }
+
+    /// Room.Disconnect (room.go:522-532): Leave, the engine's Close, then
+    /// closeTracks (room.go:784-786).
+    fn disconnect(&self) -> BoxFut<'_, ()> {
+        Box::pin(async move {
+            self.engine.disconnect().await;
+            self.track.close();
+        })
+    }
+
+    fn pub_sid(&self) -> String {
+        self.sid.clone()
+    }
+}
+
+/// connectBotToRoom.
 async fn connect(req: ConnectRequest) -> Result<Arc<dyn MediaRoom>, ConnectErr> {
     connect_with(crate::voice::get(), req).await
 }
@@ -58,7 +117,7 @@ pub(super) async fn connect_with(
     // prepareMusicFrameEncryptor, before any instance lookup. Its error is
     // returned as it is, with no log record (pipeline.go:41-44).
     let source = voice.clone().map(|v| v as Arc<dyn MusicRoomKeySource>);
-    let _encryptor =
+    let encryptor =
         prepare_music_frame_encryptor(source, &req.room_name, Arc::new(OsIv)).map_err(failed)?;
     let Some(voice) = voice else {
         // prepare fails without a voice service; never reached.
@@ -67,21 +126,34 @@ pub(super) async fn connect_with(
         ));
     };
 
-    let instance = match crate::voice::repo::instance_by_server(&voice.pool, &req.server_id).await {
-        Ok(Some(i)) => i,
-        Ok(None) => {
-            crate::logx::Rec::error(LOG, "connectBotToRoom: livekit instance lookup failed")
-                .str("server_id", &req.server_id)
-                .err("err", "not found")
-                .log();
-            return Err(failed("livekit instance lookup: not found".to_string()));
+    // GetByServerID runs under the caller's context; its text wraps every
+    // error but ErrNotFound (repository/sqlite_livekit_instances.go:80-98).
+    let looked_up = tokio::select! {
+        biased;
+        e = req.ctx.done() => Err((e.to_string(), e == CtxErr::DeadlineExceeded)),
+        r = crate::voice::repo::instance_by_server(&voice.pool, &req.server_id) => {
+            r.map_err(|e| (e.to_string(), false))
         }
-        Err(e) => {
+    };
+    let looked_up = match looked_up {
+        Ok(Some(i)) => Ok(i),
+        Ok(None) => Err(("not found".to_string(), false)),
+        Err((e, deadline)) => Err((
+            format!("failed to get livekit instance by server: {e}"),
+            deadline,
+        )),
+    };
+    let instance = match looked_up {
+        Ok(i) => i,
+        Err((e, deadline)) => {
             crate::logx::Rec::error(LOG, "connectBotToRoom: livekit instance lookup failed")
                 .str("server_id", &req.server_id)
-                .err("err", &e.to_string())
+                .err("err", &e)
                 .log();
-            return Err(failed(format!("livekit instance lookup: {e}")));
+            return Err(ConnectErr::Failed {
+                text: format!("livekit instance lookup: {e}"),
+                deadline,
+            });
         }
     };
     eprintln!(
@@ -119,7 +191,7 @@ pub(super) async fn connect_with(
         can_publish_data: Some(false),
         ..Default::default()
     };
-    let _token = crate::voice::livekit::access_token(
+    let token = crate::voice::livekit::access_token(
         &api_key,
         &api_secret,
         &identity,
@@ -137,14 +209,64 @@ pub(super) async fn connect_with(
     // never joined (Go's room.Disconnect() then writes nothing).
     (req.recheck)().await.map_err(ConnectErr::Access)?;
 
-    // room.JoinWithContextAndToken: not built yet.
-    let text = match req.ctx.err() {
-        Some(e) => e.to_string(),
-        None => NOT_AVAILABLE.to_string(),
+    let engine = Engine::new(
+        &instance.url,
+        &token,
+        ConnectParams::default(),
+        Arc::new(RoomEvents {
+            on_disconnected: req.on_disconnected,
+        }),
+    );
+    if let Err(e) = engine.join(&req.ctx).await {
+        engine.disconnect().await;
+        crate::logx::Rec::error(LOG, "connectBotToRoom: livekit dial failed")
+            .str("url", &instance.url)
+            .err("err", &e.text)
+            .log();
+        return Err(ConnectErr::Failed {
+            text: format!("livekit connect: {}", e.text),
+            deadline: e.deadline,
+        });
+    }
+    eprintln!(
+        "INFO {LOG} connectBotToRoom: livekit connected room={}",
+        req.room_name
+    );
+    recheck_or_leave(&req.recheck, &engine).await?;
+
+    // NewLocalSampleTrack: it cannot fail for Opus, so Go's `track create`
+    // text has no counterpart.
+    let track = MusicTrack::new(Box::new(encryptor) as Box<dyn FrameEncryptor + Send>);
+    recheck_or_leave(&req.recheck, &engine).await?;
+
+    let info = match engine.publish_track(&track).await {
+        Ok(info) => info,
+        Err(e) => {
+            engine.disconnect().await;
+            crate::logx::Rec::error(LOG, "connectBotToRoom: publish track failed")
+                .err("err", &e)
+                .log();
+            return Err(failed(format!("publish track: {e}")));
+        }
     };
-    crate::logx::Rec::error(LOG, "connectBotToRoom: livekit dial failed")
-        .str("url", &instance.url)
-        .err("err", &text)
-        .log();
-    Err(failed(format!("livekit connect: {text}")))
+    recheck_or_leave(&req.recheck, &engine).await?;
+    Ok(Arc::new(LiveKitRoom {
+        engine,
+        track,
+        sid: info.sid,
+    }))
+}
+
+/// RecheckMusicAccess on a joined room; a refusal leaves it. `recheck` has
+/// marked the bot as stopping by then, as Go does before its Disconnect: the
+/// server may answer our Leave with its own, which is an OnDisconnected.
+async fn recheck_or_leave(
+    recheck: &super::service::AccessCheck,
+    engine: &Arc<Engine>,
+) -> Result<(), ConnectErr> {
+    if let Err(e) = recheck().await {
+        engine.disconnect().await;
+        return Err(ConnectErr::Access(e));
+    }
+    Ok(())
 }

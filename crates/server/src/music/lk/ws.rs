@@ -64,6 +64,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 type BoxIo = Box<dyn Io>;
 
 /// Where the dial looks for a proxy.
+#[allow(dead_code)] // tests and examples/lk-join.rs
 #[derive(Clone)]
 pub enum Proxies {
     /// http.ProxyFromEnvironment (read once per process).
@@ -1039,6 +1040,7 @@ impl ReadError {
     }
 
     /// isIgnoredWebsocketError: not logged by the SDK.
+    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn ignored(&self) -> bool {
         match self {
             ReadError::Close(code, _) => matches!(code, 1000 | 1001 | 1005 | 1006),

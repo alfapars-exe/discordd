@@ -179,6 +179,7 @@ impl Fields {
     }
 
     /// One element of a repeated string: written even when empty.
+    #[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
     pub fn push_str(&mut self, number: u64, s: &str) {
         self.0.push(Field {
             number,
@@ -190,6 +191,7 @@ impl Fields {
 
     /// One element of a repeated message, or a singular message given as
     /// its encoded bytes.
+    #[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
     pub fn push_message_bytes(&mut self, number: u64, bytes: Vec<u8>) {
         self.0.push(Field {
             number,
@@ -245,6 +247,7 @@ impl Fields {
 // ---------------------------------------------------------------- schema
 
 /// A field's protobuf kind, as protoreflect names it.
+#[allow(dead_code)] // the generated table names the kinds it has
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Bool,
@@ -284,17 +287,20 @@ pub struct FieldDesc {
     pub oneof_name: &'static str,
 }
 
+#[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
 pub struct MsgDesc {
     pub name: &'static str,
     pub map_entry: bool,
     pub fields: &'static [FieldDesc],
 }
 
+#[allow(dead_code)] // recovery (plan-v2 step 12): a Leave's reason in the log
 pub struct EnumDesc {
     pub name: &'static str,
     pub values: &'static [(&'static str, i32)],
 }
 
+#[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
 fn msg_index(name: &str) -> usize {
     MESSAGES
         .iter()
@@ -313,6 +319,7 @@ fn wire_of(kind: Kind) -> u8 {
 
 /// The name of an enum value as Go's `String()` prints it: the name, or the
 /// number when it has none.
+#[allow(dead_code)] // recovery (plan-v2 step 12): a Leave's reason in the log
 pub fn enum_name(enum_name: &str, v: i32) -> String {
     ENUMS
         .iter()
@@ -374,6 +381,7 @@ fn zigzag(v: i64) -> u64 {
 }
 
 /// A scalar value decoded off the wire, kept as its wire value.
+#[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
 #[derive(Clone)]
 enum Scalar {
     Varint(u64),
@@ -382,6 +390,7 @@ enum Scalar {
 
 /// A known field of a message being re-encoded: its descriptor, its
 /// scalar values and its length-delimited values, in wire order.
+#[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
 type Known<'a> = (&'a FieldDesc, Vec<Scalar>, Vec<Vec<u8>>);
 
 /// The canonical encoding of message `msg` as Go's proto.Marshal writes a
@@ -390,6 +399,7 @@ type Known<'a> = (&'a FieldDesc, Vec<Scalar>, Vec<Vec<u8>>);
 /// repeated scalars packed when the field is packed), then the unknown
 /// fields in the order they came. Map entries go out sorted by key, as
 /// Deterministic marshalling has them.
+#[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
 pub fn canonical(b: &[u8], msg: usize) -> Result<Vec<u8>, String> {
     let fields = parse_wire(b)?;
     let desc = &MESSAGES[msg];
@@ -667,6 +677,7 @@ impl AddTrackRequest {
 
 /// livekit.UpdateSubscription without participant_tracks (the sync state
 /// never sets them).
+#[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateSubscription {
     pub track_sids: Vec<String>,
@@ -674,6 +685,7 @@ pub struct UpdateSubscription {
 }
 
 /// livekit.DataChannelInfo.
+#[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DataChannelInfo {
     pub label: String,
@@ -682,6 +694,7 @@ pub struct DataChannelInfo {
 }
 
 /// livekit.SyncState as room.go sendSyncState fills it.
+#[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
 #[derive(Debug, Clone, Default)]
 pub struct SyncState {
     pub answer: Option<SessionDescription>,
@@ -740,6 +753,7 @@ pub fn add_track(r: &AddTrackRequest) -> Vec<u8> {
 }
 
 /// SignalRequest{mute}.
+#[allow(dead_code)] // the room's own state: server mutes and unpublished tracks (plan-v2 step 11)
 pub fn mute(sid: &str, muted: bool) -> Vec<u8> {
     let mut f = Fields::default();
     f.set_str(1, sid);
@@ -755,6 +769,7 @@ pub fn leave(reason: u64) -> Vec<u8> {
 }
 
 /// SignalRequest{sync_state}.
+#[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
 pub fn sync_state(s: &SyncState) -> Result<Vec<u8>, String> {
     let mut f = Fields::default();
     if let Some(a) = &s.answer {
@@ -796,6 +811,7 @@ pub fn sync_state(s: &SyncState) -> Result<Vec<u8>, String> {
 // ---------------------------------------------------------------- responses
 
 /// livekit.Room, the fields the SDK keeps.
+#[allow(dead_code)] // a decoded message is complete; the tests compare it with Go's
 #[derive(Debug, Clone, Default)]
 pub struct Room {
     pub sid: String,
@@ -819,6 +835,7 @@ impl Room {
 
 /// livekit.TrackInfo: what the engine reads, and the received bytes (all
 /// occurrences merged) for echoing it back in a SyncState.
+#[allow(dead_code)] // a decoded message is complete; the tests compare it with Go's
 #[derive(Debug, Clone, Default)]
 pub struct TrackInfo {
     pub sid: String,
@@ -856,6 +873,7 @@ impl TrackInfo {
 }
 
 /// livekit.ParticipantInfo, the fields the SDK uses.
+#[allow(dead_code)] // a decoded message is complete; the tests compare it with Go's
 #[derive(Debug, Clone, Default)]
 pub struct ParticipantInfo {
     pub sid: String,
@@ -963,6 +981,7 @@ impl ServerInfo {
 }
 
 /// livekit.JoinResponse.
+#[allow(dead_code)] // a decoded message is complete; the tests compare it with Go's
 #[derive(Debug, Clone, Default)]
 pub struct JoinResponse {
     pub room: Option<Room>,
@@ -1045,12 +1064,14 @@ impl LeaveRequest {
 
     /// DisconnectReason.String(), as `reconnect received leave, reason: %s`
     /// prints it.
+    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn reason_name(&self) -> String {
         enum_name("livekit.DisconnectReason", self.reason)
     }
 }
 
 /// livekit.ReconnectResponse.
+#[allow(dead_code)] // recovery (plan-v2 step 12)
 #[derive(Debug, Clone, Default)]
 pub struct ReconnectResponse {
     pub ice_servers: Vec<IceServer>,
@@ -1060,6 +1081,7 @@ pub struct ReconnectResponse {
 }
 
 /// livekit.RoomMovedResponse.
+#[allow(dead_code)] // a decoded message is complete; the tests compare it with Go's
 #[derive(Debug, Clone, Default)]
 pub struct RoomMoved {
     pub room: Option<Room>,
@@ -1069,6 +1091,7 @@ pub struct RoomMoved {
 }
 
 /// A SignalResponse: the member of its oneof.
+#[allow(dead_code)] // the room's own state: server mutes and unpublished tracks (plan-v2 step 11)
 #[derive(Debug, Clone)]
 pub enum Response {
     Join(JoinResponse),

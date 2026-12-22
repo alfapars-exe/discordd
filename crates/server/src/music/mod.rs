@@ -12,8 +12,7 @@
 //! Two boundaries sit behind traits:
 //! - [`MusicMedia`]: joining the LiveKit room, publishing the E2EE Opus
 //!   track and feeding it (pion WebRTC in Go; a pure-Rust LiveKit client on
-//!   webrtc-rs here: `media`, `lk` and `pipeline`; the join itself is not
-//!   built yet, see media.rs).
+//!   webrtc-rs here: `media`, `lk` and `pipeline`).
 //! - [`MusicVoice`]: the in-memory voice state, read from the voice
 //!   service by [`LiveVoice`] (GetUserVoiceState, GetChannelParticipants).
 
@@ -334,16 +333,15 @@ pub struct ConnectRequest {
     /// error once it ends, as lksdk's JoinWithContextAndToken does.
     pub ctx: service::CallerCtx,
     pub recheck: service::AccessCheck,
-    /// The room's OnDisconnected callback. Read by the engine's room
-    /// callbacks, which are not built yet (media.rs registers none).
-    #[allow(dead_code)]
+    /// The room's OnDisconnected callback.
     pub on_disconnected: Box<dyn Fn() + Send + Sync>,
 }
 
 /// Why connectBotToRoom did not produce a room.
 pub enum ConnectErr {
-    /// The connect failure (log-only text; the request answers 500).
-    Failed(String),
+    /// The connect failure. `deadline`: errors.Is(err,
+    /// context.DeadlineExceeded).
+    Failed { text: String, deadline: bool },
     /// A re-check refused the caller while the bot was dialing. The room
     /// is already left.
     Access(MusicErr),
@@ -397,6 +395,10 @@ pub enum MusicErr {
         deadline: bool,
         message: String,
     },
+    /// connectBotToRoom's failure. The text is never searched for a
+    /// context error: `could not connect after timeout` and `timed out
+    /// publishing track` are none, and a dial's own error may end like one.
+    Connect { text: String, deadline: bool },
     /// Anything else; a 500.
     Internal(String),
 }
@@ -427,6 +429,10 @@ impl MusicErr {
                 deadline,
                 message: format!("{prefix}: {message}"),
             },
+            MusicErr::Connect { text, deadline } => MusicErr::Connect {
+                text: format!("{prefix}: {text}"),
+                deadline,
+            },
             MusicErr::Internal(m) => MusicErr::Internal(format!("{prefix}: {m}")),
             other => other,
         }
@@ -439,6 +445,7 @@ impl MusicErr {
         match self {
             MusicErr::Go(e) => e.message(),
             MusicErr::Playback { message, .. } => message.clone(),
+            MusicErr::Connect { text, .. } => text.clone(),
             MusicErr::Internal(m) => m.clone(),
             other => format!("{other:?}"),
         }

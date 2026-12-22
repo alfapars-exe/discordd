@@ -16,10 +16,14 @@
 //! The SDK has no ping: the client never sends one, and ignores the
 //! server's ping interval and timeout (nothing in the SDK reads them).
 //!
-//! Not here yet (plan-v2 §8.4 publishing, §8.6-8.8 recovery): tracks are
-//! added through [`Engine::publisher`], [`Engine::register_track_published`]
-//! and [`PcTransport::negotiate`]; the recovery worker, once claimed, ends
-//! at once the way Go's ends when it gives up ([`Engine::recovery_worker`]).
+//! - [`Engine::publish_track`] (localparticipant.go:59-222): the one track,
+//!   and its binding when an answer accepts it.
+//! - [`ReadyGate`]: kept up to date here, where each of its three
+//!   conditions changes.
+//!
+//! Not here yet (plan-v2 §8.6-8.8, step 12): the recovery worker, once
+//! claimed, ends at once the way Go's ends when it gives up
+//! ([`Engine::recovery_worker`]).
 //!
 //! Vectors: the `cm` lines of tests/lk_engine_go_vectors.txt, made by the
 //! SDK's own connectionManager.
@@ -30,6 +34,8 @@ use super::proto::{
     self, CandidateInit, ClientConfiguration, IceServer, JoinResponse, LeaveRequest,
     ReconnectResponse, RegionInfo, Response, SessionDescription, TrackInfo, TrickleRequest,
 };
+use super::pump::ReadyGate;
+use super::track::MusicTrack;
 use super::{url, validate, ws};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,11 +49,17 @@ use webrtc::peer_connection::{
     RTCConfiguration, RTCConfigurationBuilder, RTCIceConnectionState, RTCIceServer,
     RTCIceTransportPolicy, RTCPeerConnectionState, RTCSessionDescription,
 };
+use webrtc::rtp_transceiver::RtpSender;
 
 const LOG: &str = "service.musicbot";
 
 /// ErrConnectionTimeout (errors.go).
 pub const ERR_CONNECTION_TIMEOUT: &str = "could not connect after timeout";
+/// ErrNoPeerConnection, ErrTrackPublishTimeout (errors.go).
+pub const ERR_NO_PEER_CONNECTION: &str = "peer connection not established";
+pub const ERR_TRACK_PUBLISH_TIMEOUT: &str = "timed out publishing track";
+/// trackPublishTimeout (localparticipant.go).
+const TRACK_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after Close the socket stays open for the server's answer to
 /// our Leave. In Go nothing waits for it, but closing the two pion
 /// connections first takes 2.5-4 ms, in which a near server's Leave (2 ms)
@@ -79,6 +91,7 @@ pub enum State {
 }
 
 /// Room.ConnectionState (room.go:534-549).
+#[allow(dead_code)] // tests: Go's three states; the gate reads `State` itself
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomState {
     Disconnected,
@@ -145,24 +158,36 @@ impl ManagerInner {
 
 /// connectionManager (connection_manager.go:101-395), without the region
 /// provider of LiveKit Cloud (plan-v2 §20 item 9).
-pub struct ConnectionManager(StdMutex<ManagerInner>);
+///
+/// The gate's `room_connected` follows the state under the same lock, so it
+/// is never behind it.
+pub struct ConnectionManager(StdMutex<ManagerInner>, Arc<ReadyGate>);
 
 impl ConnectionManager {
-    pub fn new(url: &str, token: &str) -> ConnectionManager {
-        ConnectionManager(StdMutex::new(ManagerInner {
+    pub fn new(url: &str, token: &str, gate: Arc<ReadyGate>) -> ConnectionManager {
+        let inner = ManagerInner {
             url: url.to_string(),
             token: token.to_string(),
             state: State::Initial,
             region_settings: None,
             connected_region: None,
             recovering: false,
-        }))
+        };
+        ConnectionManager(StdMutex::new(inner), gate)
+    }
+
+    /// Called with the lock held, after every change of the state.
+    fn publish_state(&self, m: &ManagerInner) {
+        self.1
+            .room_connected
+            .store(m.state == State::Connected, Ordering::SeqCst);
     }
 
     pub fn state(&self) -> State {
         lock(&self.0).state
     }
 
+    #[allow(dead_code)] // tests: Go's three states; the gate reads `State` itself
     pub fn room_state(&self) -> RoomState {
         match self.state() {
             State::Initial | State::Closed => RoomState::Disconnected,
@@ -184,9 +209,11 @@ impl ConnectionManager {
         m.region_settings = None;
         m.connected_region = Some(region.clone());
         m.state = State::Connected;
+        self.publish_state(&m);
     }
 
     /// setResumed (:198-219): nothing unless still Resuming.
+    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn set_resumed(&self, region: &RegionInfo) {
         let mut m = lock(&self.0);
         if m.state != State::Resuming {
@@ -195,10 +222,14 @@ impl ConnectionManager {
         m.region_settings = None;
         m.connected_region = Some(region.clone());
         m.state = State::Connected;
+        self.publish_state(&m);
     }
 
+    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn set_reconnecting(&self, regions: Option<Vec<RegionInfo>>) {
-        lock(&self.0).set_reconnecting(regions);
+        let mut m = lock(&self.0);
+        m.set_reconnecting(regions);
+        self.publish_state(&m);
     }
 
     pub fn is_reconnecting(&self) -> bool {
@@ -214,6 +245,7 @@ impl ConnectionManager {
         } else {
             m.set_resuming(regions);
         }
+        self.publish_state(&m);
         if !m.needs_recovery() || m.recovering {
             return false;
         }
@@ -222,6 +254,7 @@ impl ConnectionManager {
     }
 
     /// recoveryWorkerShouldContinue (:323-338).
+    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn recovery_worker_should_continue(&self) -> bool {
         let mut m = lock(&self.0);
         if m.needs_recovery() {
@@ -243,6 +276,7 @@ impl ConnectionManager {
         let mut m = lock(&self.0);
         m.region_settings = None;
         m.state = State::Closed;
+        self.publish_state(&m);
     }
 
     /// getConnectionPlan (:397-440 and the three planners).
@@ -409,7 +443,7 @@ pub trait EngineEvents: Send + Sync + 'static {
     fn on_message(&self, _message: &Response) {}
     /// OnMediaTrack: a remote track of the subscriber connection.
     fn on_media_track(&self, _track: Arc<dyn TrackRemote>) {}
-    /// PeerConnection.OnConnectionStateChange, for the readiness gate.
+    /// PeerConnection.OnConnectionStateChange.
     fn on_connection_state(&self, _target: u64, _state: RTCPeerConnectionState) {}
 }
 
@@ -463,6 +497,17 @@ pub struct Engine {
     leave_sent: AtomicBool,
     leave_read: Notify,
     closed: AtomicBool,
+    gate: Arc<ReadyGate>,
+    /// Which publisher connection the gate follows: a closed one's late
+    /// states do not count.
+    publisher_generation: StdMutex<u64>,
+    /// The published track and its sender on the current publisher.
+    local: StdMutex<Option<LocalTrack>>,
+}
+
+struct LocalTrack {
+    track: Arc<MusicTrack>,
+    sender: Arc<dyn RtpSender>,
 }
 
 impl Engine {
@@ -472,8 +517,9 @@ impl Engine {
         params: ConnectParams,
         events: Arc<dyn EngineEvents>,
     ) -> Arc<Engine> {
+        let gate = Arc::new(ReadyGate::default());
         Arc::new(Engine {
-            manager: ConnectionManager::new(url, token),
+            manager: ConnectionManager::new(url, token, gate.clone()),
             signal: Signal::new(params.dialer.clone()),
             params,
             events,
@@ -484,13 +530,23 @@ impl Engine {
             leave_read: Notify::new(),
             has_publish: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            gate,
+            publisher_generation: StdMutex::new(0),
+            local: StdMutex::new(None),
         })
     }
 
+    /// The three conditions of Go's `ready` (music_bot_pipeline.go:689-700).
+    pub fn gate(&self) -> &Arc<ReadyGate> {
+        &self.gate
+    }
+
+    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn manager(&self) -> &ConnectionManager {
         &self.manager
     }
 
+    #[allow(dead_code)] // tests and examples/lk-join.rs
     pub fn signal(&self) -> &Signal {
         &self.signal
     }
@@ -503,6 +559,7 @@ impl Engine {
         self.pcs.lock().await.subscriber.clone()
     }
 
+    #[allow(dead_code)] // tests and examples/lk-join.rs, and recovery (plan-v2 step 12)
     pub fn has_publish(&self) -> bool {
         self.has_publish.load(Ordering::SeqCst)
     }
@@ -520,6 +577,87 @@ impl Engine {
 
     pub fn unregister_track_published(&self, cid: &str) {
         lock(&self.track_published).remove(cid);
+    }
+
+    /// PublishTrack (localparticipant.go:59-222) for the music track: the
+    /// sender and its codec preferences, the listener, AddTrackRequest, the
+    /// offer (20 ms later, or after the outstanding one is answered), then
+    /// at most 10 s for TrackPublishedResponse. It does not observe the
+    /// caller's context, nor does Go's.
+    pub async fn publish_track(&self, track: &Arc<MusicTrack>) -> Result<TrackInfo, String> {
+        let transport = self.publisher().await.ok_or(ERR_NO_PEER_CONNECTION)?;
+        let sender = transport.add_audio_track(track.local()).await?;
+        // The sender has its context and its RTCP stream from here on.
+        track.start();
+        *lock(&self.local) = Some(LocalTrack {
+            track: track.clone(),
+            sender,
+        });
+        let published = self.register_track_published(track.cid());
+        let request = proto::add_track(&proto::AddTrackRequest::music(track.cid()));
+        if let Err(e) = self.signal.send(&request).await {
+            self.unregister_track_published(track.cid());
+            return Err(e);
+        }
+        transport.negotiate();
+        let answer = tokio::time::timeout(TRACK_PUBLISH_TIMEOUT, published).await;
+        self.unregister_track_published(track.cid());
+        match answer {
+            Ok(Ok(info)) => Ok(info.unwrap_or_default()),
+            // The sender of the listener is dropped with the engine only.
+            Ok(Err(_)) | Err(_) => Err(ERR_TRACK_PUBLISH_TIMEOUT.to_string()),
+        }
+    }
+
+    /// What pion does inside SetRemoteDescription(answer) for a sender that
+    /// was negotiated and has not sent (peerconnection.go:1399-1407,
+    /// 1923-1934; rtpsender.go:301-375), the only place LocalTrack.Bind runs.
+    /// webrtc-rs reports nothing of the kind, so the applied answer decides:
+    /// the track's own section has to be in it and accepted. An answer to
+    /// the earlier offer without the track does not have it, even if the
+    /// next offer has given the transceiver its mid by now.
+    async fn bind_local(&self, transport: &PcTransport, answer: &str) {
+        let Some((track, sender)) = lock(&self.local)
+            .as_ref()
+            .map(|l| (l.track.clone(), l.sender.clone()))
+        else {
+            return;
+        };
+        if self.gate.bound.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut mid = None;
+        for t in transport.pc().get_transceivers().await {
+            if matches!(t.sender().await, Ok(Some(s)) if s.id() == sender.id()) {
+                mid = t.mid().await.ok().flatten();
+            }
+        }
+        if !mid.is_some_and(|m| accepts(answer, &m)) {
+            return;
+        }
+        let Ok(parameters) = sender.get_parameters().await else {
+            return;
+        };
+        let opus = parameters
+            .rtp_parameters
+            .codecs
+            .iter()
+            .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case("audio/opus"));
+        match opus {
+            Some(c) => track.bind(c.payload_type, &self.gate),
+            // ErrUnsupportedCodec of pion's Bind: the track stays unbound.
+            None => eprintln!("DEBUG {LOG} the answer has no codec for the track"),
+        }
+    }
+
+    /// The publisher is gone: pion's PeerConnection.Close stops the senders,
+    /// which unbinds the track (rtpsender.go:404-440).
+    fn publisher_gone(&self) {
+        let mut generation = lock(&self.publisher_generation);
+        *generation += 1;
+        self.gate.publisher_connected.store(false, Ordering::SeqCst);
+        self.gate.bound.store(false, Ordering::SeqCst);
+        *lock(&self.local) = None;
     }
 
     /// IsConnected (engine.go:390-401).
@@ -741,6 +879,13 @@ impl Engine {
         configuration: RTCConfiguration,
     ) -> Result<Arc<PcTransport>, String> {
         let (candidates, mut rx) = mpsc::unbounded_channel::<CandidateInit>();
+        let generation = {
+            let mut g = lock(&self.publisher_generation);
+            if target == proto::PUBLISHER {
+                *g += 1;
+            }
+            *g
+        };
         let t = PcTransport::new(PcParams {
             configuration,
             // The SDK gives a round trip to its NACK generator only;
@@ -750,6 +895,7 @@ impl Engine {
             events: Arc::new(Callbacks {
                 engine: Arc::downgrade(self),
                 target,
+                generation,
                 candidates,
             }),
         })
@@ -840,6 +986,7 @@ impl Engine {
     }
 
     /// The data channels: (target, label, channel).
+    #[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
     pub fn data_channels(&self) -> Vec<Channel> {
         lock(&self.channels).clone()
     }
@@ -864,7 +1011,10 @@ impl Engine {
             return;
         }
         if let Some(p) = self.publisher().await {
-            apply(&p, sd).await;
+            let sdp = sd.sdp.clone();
+            if apply(&p, sd).await {
+                self.bind_local(&p, &sdp).await;
+            }
         }
     }
 
@@ -953,6 +1103,7 @@ impl Engine {
     async fn close_peer_connections(&self) {
         let mut pcs = self.pcs.lock().await;
         if let Some(p) = pcs.publisher.take() {
+            self.publisher_gone();
             p.close().await;
         }
         self.has_publish.store(false, Ordering::SeqCst);
@@ -986,6 +1137,7 @@ impl Engine {
             // Go leaves the closed transports in place; a transport still
             // held here would keep its Arc only.
             if let Some(p) = e.publisher().await {
+                e.publisher_gone();
                 p.close().await;
             }
             if let Some(s) = e.subscriber().await {
@@ -999,22 +1151,47 @@ impl Engine {
     }
 }
 
-async fn apply(t: &Arc<PcTransport>, sd: SessionDescription) {
+/// Whether `mid`'s section of an answer accepts what we send: a port, and a
+/// direction that receives.
+fn accepts(answer: &str, mid: &str) -> bool {
+    let mut port = false;
+    let mut found = false;
+    let mut receives = true;
+    for l in answer.lines().map(str::trim_end) {
+        if let Some(m) = l.strip_prefix("m=") {
+            if found {
+                break;
+            }
+            port = m.split(' ').nth(1).is_some_and(|p| p != "0");
+            receives = true;
+        } else if let Some(m) = l.strip_prefix("a=mid:") {
+            found = m == mid;
+        } else if l == "a=inactive" || l == "a=sendonly" {
+            receives = false;
+        }
+    }
+    found && port && receives
+}
+
+/// SetRemoteDescription; an error is logged and dropped, as Go does. True
+/// when the description was applied.
+async fn apply(t: &Arc<PcTransport>, sd: SessionDescription) -> bool {
     let parsed = match sd.kind.as_str() {
         "offer" => RTCSessionDescription::offer(sd.sdp),
         "answer" => RTCSessionDescription::answer(sd.sdp),
         other => {
             eprintln!("DEBUG {LOG} unexpected session description type {other:?}");
-            return;
+            return false;
         }
     };
     let r = match parsed {
         Ok(p) => t.set_remote_description(p).await,
         Err(e) => Err(e.to_string()),
     };
-    if let Err(e) = r {
+    if let Err(e) = &r {
         eprintln!("DEBUG {LOG} could not set remote description err={e:?}");
     }
+    r.is_ok()
 }
 
 /// ToProtoSessionDescription(sd, 0, nil).
@@ -1050,6 +1227,8 @@ fn rtc_configuration(
 struct Callbacks {
     engine: Weak<Engine>,
     target: u64,
+    /// The publisher's number (Engine::publisher_generation).
+    generation: u64,
     candidates: mpsc::UnboundedSender<CandidateInit>,
 }
 
@@ -1069,6 +1248,15 @@ impl PcEvents for Callbacks {
 
     fn on_connection_state(&self, state: RTCPeerConnectionState) {
         if let Some(e) = self.engine.upgrade() {
+            if self.target == proto::PUBLISHER {
+                let current = lock(&e.publisher_generation);
+                if *current == self.generation {
+                    let connected = state == RTCPeerConnectionState::Connected;
+                    e.gate
+                        .publisher_connected
+                        .store(connected, Ordering::SeqCst);
+                }
+            }
             e.events.on_connection_state(self.target, state);
         }
     }
@@ -1158,7 +1346,7 @@ mod tests {
                 continue;
             }
             n += 1;
-            let m = ConnectionManager::new(URL, "tok");
+            let m = ConnectionManager::new(URL, "tok", Arc::default());
             {
                 let mut i = lock(&m.0);
                 i.state = state(f[1]);
@@ -1208,7 +1396,14 @@ mod tests {
                 other => panic!("op {other}"),
             };
             assert_eq!(got, f[5], "{line}");
+            let connected = m.1.room_connected.load(Ordering::SeqCst);
             let i = lock(&m.0);
+            // The gate follows every operation that can change the state.
+            let changes = ["re", "setC", "setR"].iter().any(|p| f[4].starts_with(p))
+                && !(f[1] == "4" || f[4] == "setResumed" && f[1] != "2");
+            if changes && f[4] != "roomState" {
+                assert_eq!(connected, f[6] == "1", "{line}");
+            }
             assert_eq!(i.state, state(f[6]), "{line}");
             assert_eq!(i.recovering, f[7] == "1", "{line}");
             assert_eq!(i.region_settings.is_some(), f[8] == "1", "{line}");
@@ -1228,9 +1423,26 @@ mod tests {
             .collect();
         assert_eq!(waits, [0, 100, 200, 400, 800, 1600, 3200, 6400, 6400]);
         assert_eq!(
-            ConnectionManager::new("", "t").plan(),
+            ConnectionManager::new("", "t", Arc::default()).plan(),
             Err("original url not set".to_string())
         );
+    }
+
+    /// Which answers bind the track: its own section, with a port, received.
+    #[test]
+    fn the_tracks_section_of_an_answer_decides() {
+        let data = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\n";
+        let audio = |port: &str, dir: &str| {
+            format!("{data}m=audio {port} UDP/TLS/RTP/SAVPF 111\r\na={dir}\r\na=mid:1\r\n")
+        };
+        assert!(!accepts(data, "1"));
+        assert!(accepts(&audio("9", "recvonly"), "1"));
+        assert!(!accepts(&audio("0", "recvonly"), "1"));
+        assert!(!accepts(&audio("9", "inactive"), "1"));
+        assert!(!accepts(&audio("9", "recvonly"), "2"));
+        let more = format!("{}m=audio 0 X 0\r\na=mid:2\r\n", audio("9", "recvonly"));
+        assert!(accepts(&more, "1"));
+        assert!(!accepts(&more, "2"));
     }
 
     #[test]

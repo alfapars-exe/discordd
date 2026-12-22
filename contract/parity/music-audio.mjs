@@ -525,9 +525,9 @@ try {
   const version = (a) => a.length === 2 && /^--?version$/.test(a[1]);
   out.ytDlpCalls = argv.filter((a) => a[0] === "yt-dlp" && !version(a)).map((a) => a.slice(1).join(" "));
   out.ffmpegRuns = argv.filter((a) => a[0] === "ffmpeg" && !version(a)).length;
-  // Go asks ffmpeg for Ogg/Opus and forwards its packets; Rust asks for PCM
-  // and encodes Opus once, in libwebrtc.
-  out.knownDifferences.ffmpegCall = [...new Set(argv.filter((a) => a[0] === "ffmpeg" && !version(a)).map((a) => a.slice(1).join(" ")))];
+  // Both servers ask ffmpeg for Ogg/Opus with one command line and forward
+  // its packets as they are.
+  out.ffmpegCall = [...new Set(argv.filter((a) => a[0] === "ffmpeg" && !version(a)).map((a) => a.slice(1).join(" ")))];
   // Go runs both tools once at startup for their version; Rust looks them
   // up on PATH.
   out.knownDifferences.versionChecksAtStartup = argv.filter(version).map((a) => a.join(" "));

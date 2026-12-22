@@ -9,7 +9,7 @@
 //!   the catch-up rule, pause, kill and the readiness gate, on an injected
 //!   [`Clock`] so tests run without sleeping; [`ThreadClock`] is the real
 //!   one, `std::thread::sleep` on the dedicated pump thread;
-//! - [`TrackWriter`]: the synchronous half of server-sdk-go's
+//! - [`TrackWriter`] and [`TrackOutput`]: the synchronous half of server-sdk-go's
 //!   `LocalTrack.WriteSample` (frame encryption, pion's packetizer, the
 //!   1200-byte limit of `LimitSizeInterceptor`), which runs under the bot
 //!   lock, and the hand-off of the finished packet ([`PacketSink`]), which
@@ -20,8 +20,8 @@
 use super::ogg::OggReader;
 use std::io::Read;
 use std::process::ExitStatus;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// musicBotLogger's component.
@@ -34,13 +34,10 @@ const MAX_WAIT: Duration = Duration::from_millis(20);
 /// within this, where Go's `waitFor` sees it at once.
 pub const WAIT_SLICE: Duration = Duration::from_millis(2);
 /// The Opus RTP clock.
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub const OPUS_CLOCK_RATE: u32 = 48_000;
 /// MaxPayloadSize of server-sdk-go's limit-size interceptor.
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub const MAX_PAYLOAD_SIZE: usize = 1200;
 /// ErrPayloadSizeTooLarge.
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub const PAYLOAD_TOO_LARGE: &str = "packetization payload size should not greater than 1200 bytes";
 
 /// playTrackFFmpegArgs (the argv after the program name): ffmpeg writes
@@ -383,7 +380,7 @@ impl<C: Ctx, B: BotGate, K: Clock, S: TrackSink> SampleController<C, B, K, S> {
     }
 
     /// The next frame slot; None is Go's zero time.
-    #[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
+    #[cfg(test)]
     pub fn next(&self) -> Option<Duration> {
         self.next
     }
@@ -461,7 +458,6 @@ impl<C: Ctx, B: BotGate, K: Clock, S: TrackSink> SampleWriter for SampleControll
 /// bound, the room is connected and the publisher peer connection is
 /// connected. Each flag is set by the callback that changes it.
 #[derive(Default)]
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub struct ReadyGate {
     /// LocalTrack.IsBound.
     pub bound: AtomicBool,
@@ -472,7 +468,6 @@ pub struct ReadyGate {
 }
 
 impl ReadyGate {
-    #[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
     pub fn ready(&self) -> bool {
         self.bound.load(Ordering::SeqCst)
             && self.room_connected.load(Ordering::SeqCst)
@@ -490,12 +485,10 @@ impl ReadyGate {
 /// pion packetizer sets version 2, no padding, no extension and no CSRC
 /// (`rtp/packetizer.go`), and pion's `writeRTP` stamps the binding's SSRC
 /// and payload type (`track_local_static.go:202-203`).
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub type RtpPacket = rtc::rtp::Packet;
 
 /// The pion sequencer's random origin: `Intn(1<<15 - 1)` from a u16 drawn
 /// uniformly. The two values that would bias `% 32767` are rejected.
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 fn random_seq_state(draw: u16) -> Option<u16> {
     (draw < 2 * 32767).then_some(draw % 32767)
 }
@@ -503,7 +496,6 @@ fn random_seq_state(draw: u16) -> Option<u16> {
 /// pion's packetizer with the Opus payloader and a sequencer: one packet
 /// per sample, the whole frame (the MTU is ignored for Opus).
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub struct Packetizer {
     /// The sequencer's state: the last number handed out.
     seq: u16,
@@ -513,7 +505,6 @@ pub struct Packetizer {
     payload_type: u8,
 }
 
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 impl Packetizer {
     /// `NewRandomSequencer` (state uniform in [0, 32767)) and a random
     /// timestamp, as `LocalTrack.Bind` makes them, for the binding's SSRC
@@ -538,6 +529,7 @@ impl Packetizer {
 
     /// The first packet gets `first_seq` and `timestamp`
     /// (`NewFixedSequencer`, `WithTimestamp`, `WithSSRC`, `WithPayloadType`).
+    #[cfg(test)]
     pub fn with_origin(first_seq: u16, timestamp: u32, ssrc: u32, payload_type: u8) -> Packetizer {
         Packetizer {
             seq: first_seq.wrapping_sub(1),
@@ -574,7 +566,6 @@ impl Packetizer {
 }
 
 /// The track's frame encryptor (`e2eetypes.FrameEncryptor`).
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub trait FrameEncryptor {
     fn encrypt_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String>;
 }
@@ -597,40 +588,29 @@ pub trait FrameEncryptor {
 ///   (`driver.rs` `SenderRtp`: "Failed to send RTP"), so `send` has nothing
 ///   to return (§20.1). Only frame encryption and the size limit fail a
 ///   write synchronously, in both.
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub trait PacketSink {
     fn send(&mut self, packet: RtpPacket);
 }
 
-/// LocalTrack.WriteSample for a sample with only a Duration.
-#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
-pub struct TrackWriter<P: PacketSink> {
+/// LocalTrack.WriteSample for a sample with only a Duration, up to the
+/// finished packet. One writer belongs to one track for the track's whole
+/// life: its numbers and its encryptor go on across songs, seeks and pauses.
+#[derive(Default)]
+pub struct TrackWriter {
     /// None until the track is bound (Go's `packetizer == nil`).
     pub packetizer: Option<Packetizer>,
     pub encryptor: Option<Box<dyn FrameEncryptor + Send>>,
-    /// LocalTrack.disconnected: packets are built and dropped.
-    pub disconnected: Arc<AtomicBool>,
-    pub out: P,
-    pending: Option<RtpPacket>,
+    /// LocalTrack.disconnected: packets are built and dropped. The SDK sets
+    /// it only when the publication is taken back (publication.go:363-366),
+    /// which the bot never asks for.
+    pub disconnected: bool,
 }
 
-impl<P: PacketSink> TrackWriter<P> {
-    #[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
-    pub fn new(out: P) -> TrackWriter<P> {
-        TrackWriter {
-            packetizer: None,
-            encryptor: None,
-            disconnected: Arc::new(AtomicBool::new(false)),
-            out,
-            pending: None,
-        }
-    }
-}
-
-impl<P: PacketSink> TrackSink for TrackWriter<P> {
-    fn write_sample(&mut self, data: &[u8], duration: Duration) -> Result<(), String> {
+impl TrackWriter {
+    /// WriteSample: the packet to send, None where Go sends nothing.
+    pub fn write(&mut self, data: &[u8], duration: Duration) -> Result<Option<RtpPacket>, String> {
         let Some(packetizer) = self.packetizer.as_mut() else {
-            return Ok(());
+            return Ok(None);
         };
         // uint32(1 * Duration.Seconds() * clockRate): 960 for 20 ms.
         let samples = (duration.as_secs_f64() * f64::from(OPUS_CLOCK_RATE)) as u32;
@@ -645,17 +625,43 @@ impl<P: PacketSink> TrackSink for TrackWriter<P> {
             None => data,
         };
         let Some(packet) = packetizer.packetize(data, samples) else {
-            return Ok(());
+            return Ok(None);
         };
-        if self.disconnected.load(Ordering::SeqCst) {
-            return Ok(());
+        if self.disconnected {
+            return Ok(None);
         }
         // LimitSizeInterceptor, after the sequence number and timestamp
         // have advanced.
         if packet.payload.len() > MAX_PAYLOAD_SIZE {
             return Err(PAYLOAD_TOO_LARGE.to_string());
         }
-        self.pending = Some(packet);
+        Ok(Some(packet))
+    }
+}
+
+/// One song's end of a track: the shared writer, and the packet that waits
+/// for the bot lock to be released. `pending` is not shared, so a pump that
+/// is ending can never hand off another pump's packet.
+pub struct TrackOutput<P: PacketSink> {
+    writer: Arc<Mutex<TrackWriter>>,
+    out: P,
+    pending: Option<RtpPacket>,
+}
+
+impl<P: PacketSink> TrackOutput<P> {
+    pub fn new(writer: Arc<Mutex<TrackWriter>>, out: P) -> TrackOutput<P> {
+        TrackOutput {
+            writer,
+            out,
+            pending: None,
+        }
+    }
+}
+
+impl<P: PacketSink> TrackSink for TrackOutput<P> {
+    fn write_sample(&mut self, data: &[u8], duration: Duration) -> Result<(), String> {
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.pending = writer.write(data, duration)?;
         Ok(())
     }
 
@@ -704,7 +710,6 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
-    use std::sync::Mutex;
 
     const PUMP_VECTORS: &str = include_str!("../../../tests/lk_pump_go_vectors.txt");
 
@@ -1142,6 +1147,15 @@ mod tests {
     // ------------------------------------------------------------ the RTP write
 
     struct FakeEnc(Arc<Mutex<String>>);
+    /// An output over a writer of its own.
+    fn output<P: PacketSink>(out: P, packetizer: Option<Packetizer>) -> TrackOutput<P> {
+        let writer = TrackWriter {
+            packetizer,
+            ..TrackWriter::default()
+        };
+        TrackOutput::new(Arc::new(Mutex::new(writer)), out)
+    }
+
     impl FrameEncryptor for FakeEnc {
         fn encrypt_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
             match self.0.lock().unwrap().as_str() {
@@ -1209,12 +1223,13 @@ mod tests {
             }
             let mode = Arc::new(Mutex::new(String::new()));
             let collect = Collect::default();
-            let mut w = TrackWriter::new(collect.clone());
-            if !lines.contains(&"flag unbound") {
-                // Go's fake binding: SSRC 0x11223344, Opus PT 111.
-                w.packetizer = Some(Packetizer::random(0x1122_3344, 111));
-            }
-            w.encryptor = Some(Box::new(FakeEnc(mode.clone())));
+            // Go's fake binding: SSRC 0x11223344, Opus PT 111.
+            let bound = !lines.contains(&"flag unbound");
+            let mut w = output(
+                collect.clone(),
+                bound.then(|| Packetizer::random(0x1122_3344, 111)),
+            );
+            w.writer.lock().unwrap().encryptor = Some(Box::new(FakeEnc(mode.clone())));
             let mut first: Option<(u16, u32)> = None;
             for l in &lines {
                 let Some(rest) = l.strip_prefix("w ") else {
@@ -1306,13 +1321,15 @@ mod tests {
     #[test]
     fn disconnected_track_drops_packets() {
         let collect = Collect::default();
-        let mut w = TrackWriter::new(collect.clone());
-        w.packetizer = Some(Packetizer::with_origin(100, 5000, 1, 111));
-        w.disconnected.store(true, Ordering::SeqCst);
+        let mut w = output(
+            collect.clone(),
+            Some(Packetizer::with_origin(100, 5000, 1, 111)),
+        );
+        w.writer.lock().unwrap().disconnected = true;
         assert_eq!(w.write_sample(&[1; 1500], FRAME), Ok(()));
         w.flush();
         assert!(collect.0.lock().unwrap().is_empty());
-        w.disconnected.store(false, Ordering::SeqCst);
+        w.writer.lock().unwrap().disconnected = false;
         assert_eq!(w.write_sample(&[1; 10], FRAME), Ok(()));
         w.flush();
         let sent = collect.0.lock().unwrap().clone();
@@ -1469,8 +1486,7 @@ mod tests {
             .filter(|l| l.starts_with("write "))
             .collect();
         let timed = Timed::default();
-        let mut sink = TrackWriter::new(timed.clone());
-        sink.packetizer = Some(Packetizer::random(1, 111));
+        let sink = output(timed.clone(), Some(Packetizer::random(1, 111)));
         let gate = Gate::default();
         let ready = Arc::new(ReadyGate::default());
         for f in [
@@ -1535,7 +1551,7 @@ mod tests {
             ctx.clone(),
             gate.clone(),
             ThreadClock::new(),
-            TrackWriter::new(Timed::default()),
+            output(Timed::default(), None),
         );
         let handle = spawn_pump(vectors::FFMPEG_SAMPLE, c, || {}).unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -1620,11 +1636,13 @@ mod tests {
         }
         let gate = Gate::default();
         let sent = Arc::new(Mutex::new(Vec::new()));
-        let mut writer = TrackWriter::new(PauseOnSend {
-            gate: gate.clone(),
-            sent: sent.clone(),
-        });
-        writer.packetizer = Some(Packetizer::with_origin(10, 0, 1, 111));
+        let writer = output(
+            PauseOnSend {
+                gate: gate.clone(),
+                sent: sent.clone(),
+            },
+            Some(Packetizer::with_origin(10, 0, 1, 111)),
+        );
         let ctx = Flag::default();
         let mut c = SampleController::new(ctx.clone(), gate.clone(), ThreadClock::new(), writer);
         assert_eq!(c.write_sample(&[1; 10], FRAME), Ok(()));

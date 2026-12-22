@@ -76,7 +76,7 @@ fn music_code(err: &MusicErr) -> Option<String> {
 
 fn is_deadline(err: &MusicErr) -> bool {
     match err {
-        MusicErr::Playback { deadline, .. } => *deadline,
+        MusicErr::Playback { deadline, .. } | MusicErr::Connect { deadline, .. } => *deadline,
         MusicErr::Internal(m) => m.ends_with("context deadline exceeded"),
         _ => false,
     }
@@ -587,6 +587,27 @@ pub fn search(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     })
 }
 
+/// Play's answer to a failed enqueue (handlers/music.go:212-236).
+fn play_error(ctx: &Ctx, e: &MusicErr) -> Res {
+    if *e == MusicErr::ProtocolRequired {
+        return control_error(ctx, e);
+    }
+    if e.is(Sentinel::Forbidden)
+        || e.is(Sentinel::Unauthorized)
+        || e.is(Sentinel::Conflict)
+        || e.is(Sentinel::NotFound)
+    {
+        return go_error(ctx, e);
+    }
+    if let Some(res) = music_failure(ctx, e, "play") {
+        return res;
+    }
+    if e.is(Sentinel::BadRequest) {
+        return go_error(ctx, e);
+    }
+    internal(ctx, "failed to queue track", e)
+}
+
 /// POST .../music/play.
 pub fn play(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
@@ -645,24 +666,7 @@ pub fn play(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 data.push('}');
                 goresp::success(StatusCode::OK, &data)
             }
-            Err(MusicErr::ProtocolRequired) => control_error(&ctx, &MusicErr::ProtocolRequired),
-            Err(e)
-                if e.is(Sentinel::Forbidden)
-                    || e.is(Sentinel::Unauthorized)
-                    || e.is(Sentinel::Conflict)
-                    || e.is(Sentinel::NotFound) =>
-            {
-                go_error(&ctx, &e)
-            }
-            Err(e) => {
-                if let Some(res) = music_failure(&ctx, &e, "play") {
-                    return res;
-                }
-                if e.is(Sentinel::BadRequest) {
-                    return go_error(&ctx, &e);
-                }
-                internal(&ctx, "failed to queue track", &e)
-            }
+            Err(e) => play_error(&ctx, &e),
         }
     })
 }
@@ -928,6 +932,65 @@ pub fn adopt_control(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// U12: what Go's Play answers when connectBotToRoom failed
+    /// (tools/lk-connect-http-vectors.go runs the real handler). A text
+    /// that only reads like a deadline is none, `timed out publishing
+    /// track` neither; an access error keeps its own status.
+    ///
+    /// Not compared: a cancelled join whose request is gone, where Go
+    /// writes nothing. Rust's join does not see the client leave
+    /// (web::detached), and an answer to a client that left goes nowhere.
+    #[tokio::test]
+    async fn connect_failures_answer_like_go() {
+        let vectors = include_str!("../../tests/lk_connect_http_go_vectors.txt");
+        let route = crate::routes_table::ROUTES
+            .iter()
+            .find(|r| r.pattern.ends_with("/music/play"))
+            .expect("the route");
+        let mut compared = 0;
+        for line in vectors.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            let [name, kind, gone, text, status, body] = f[..] else {
+                panic!("{line}");
+            };
+            if kind == "canceled" && gone == "true" {
+                assert_eq!((status, body), ("0", ""));
+                continue;
+            }
+            // As connect_created_bot wraps what connect_bot returned.
+            let inner = text.strip_prefix("livekit connect failed: ").unwrap();
+            let e = match inner {
+                "forbidden" => MusicErr::bare(Sentinel::Forbidden),
+                "unauthorized" => MusicErr::bare(Sentinel::Unauthorized),
+                "not found" => MusicErr::bare(Sentinel::NotFound),
+                _ => MusicErr::Connect {
+                    text: inner.to_string(),
+                    deadline: kind == "deadline",
+                },
+            }
+            .wrap("livekit connect failed");
+            assert_eq!(e.text(), text);
+            let ctx = Ctx {
+                request: axum::http::Request::new(axum::body::Body::empty()),
+                params: vec!["s".into(), "c".into()],
+                request_id: String::new(),
+                route,
+                user: None,
+                session_id: String::new(),
+                server_id: "s".into(),
+                conn: None,
+            };
+            let res = play_error(&ctx, &e);
+            assert_eq!(res.status().as_str(), status, "{name}");
+            let got = axum::body::to_bytes(res.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&got).trim(), body, "{name}");
+            compared += 1;
+        }
+        assert_eq!(compared, 13);
+    }
 
     #[test]
     fn command_decoding_like_go() {

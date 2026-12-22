@@ -42,6 +42,7 @@ pub fn attempt_error(validated: Result<(), ValidateError>) -> ValidateError {
 
 /// The engine's check before any attempt: an empty URL is
 /// ERR_ORIGINAL_URL_NOT_SET.
+#[allow(dead_code)] // tests: the manager's plan has the check in production
 pub fn connection_plan(url_prefix: &str) -> Result<(), ValidateError> {
     if url_prefix.is_empty() {
         return Err(ValidateError::plain(ERR_ORIGINAL_URL_NOT_SET));

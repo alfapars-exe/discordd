@@ -2348,15 +2348,27 @@ impl Service {
             );
             let weak = self.me.clone();
             let target = Arc::downgrade(bot);
+            let refused = target.clone();
             let recheck = call.clone();
             let req = ConnectRequest {
                 server_id: bot.server_id.clone(),
                 channel_id: bot.channel_id.clone(),
                 room_name: bot.room_name.clone(),
                 ctx: ctx.clone(),
+                // A refusal marks the bot before the media leaves the room
+                // (music_bot_pipeline.go:73-77, 84-88): the server's answer
+                // to that Leave must not start a recovery.
                 recheck: Box::new(move || {
-                    let call = recheck.clone();
-                    Box::pin(async move { call.recheck().await })
+                    let (call, bot) = (recheck.clone(), refused.clone());
+                    Box::pin(async move {
+                        let r = call.recheck().await;
+                        if r.is_err()
+                            && let Some(bot) = bot.upgrade()
+                        {
+                            bot.stopping.store(true, Ordering::SeqCst);
+                        }
+                        r
+                    })
                 }),
                 on_disconnected: Box::new(move || {
                     let (Some(svc), Some(bot)) = (weak.upgrade(), target.upgrade()) else {
@@ -2377,34 +2389,22 @@ impl Service {
                     });
                 }),
             };
-            // Go's join observes the caller's context and fails with its
-            // error (music_bot_pipeline.go:75-80). The connect runs in a
-            // task of its own so that a connect that does not observe the
-            // context cannot outlive it here: at the context's end the
-            // attempt fails with `livekit connect: <ctx.Err()>`, and a room
-            // the connect still produces afterwards is left at once.
+            // The context is observed where Go observes it and nowhere else:
+            // the instance lookup and the join (music_bot_pipeline.go:45,
+            // 78). PublishTrack has its own 10 s; a context that ends in it
+            // leaves the room at the next re-check or not at all. The task
+            // is only there to catch a panic. This future is always polled
+            // to its end (web::detached, launch), so nobody can be left
+            // with a room without an owner.
             let media = self.media.clone();
-            let mut joining = tokio::spawn(async move { media.connect(req).await });
-            let joined = tokio::select! {
-                biased;
-                joined = &mut joining => joined,
-                e = ctx.done() => {
-                    tokio::spawn(async move {
-                        if let Ok(Ok(room)) = joining.await {
-                            room.disconnect().await;
-                        }
-                    });
-                    return Err(MusicErr::Internal(format!("livekit connect: {e}")));
-                }
-            };
+            let joined = tokio::spawn(async move { media.connect(req).await }).await;
             let room = match joined {
                 Ok(Ok(r)) => r,
                 // The media logged the step that failed, as Go does.
-                Ok(Err(ConnectErr::Failed(e))) => return Err(MusicErr::Internal(e)),
-                Ok(Err(ConnectErr::Access(e))) => {
-                    bot.stopping.store(true, Ordering::SeqCst);
-                    return Err(e);
+                Ok(Err(ConnectErr::Failed { text, deadline })) => {
+                    return Err(MusicErr::Connect { text, deadline });
                 }
+                Ok(Err(ConnectErr::Access(e))) => return Err(e),
                 // connectBot's recover (music_bot_service.go:1318-1323).
                 Err(e) => {
                     let text = match e.try_into_panic() {
@@ -3441,7 +3441,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn on_start_broadcasts_from_the_pump_thread() {
         use super::super::lk::pump::SampleWriter;
-        let service = service_with(Arc::new(NeverMedia)).await;
+        let service = service_with(Arc::new(WaitingMedia)).await;
         let bot = Arc::new(Bot::new("chan", "srv"));
         let ctl = PlaybackCtl {
             cancel: CancelToken::default(),
@@ -3473,16 +3473,22 @@ mod tests {
         assert!(bot.st().started_at.is_some());
     }
 
-    /// A media layer whose connect never returns, and one that returns a
-    /// room only after a delay.
-    struct NeverMedia;
+    /// A media layer whose join waits for the caller's context, as lksdk's
+    /// does without a server, and one whose publication outlives it.
+    struct WaitingMedia;
 
-    impl MusicMedia for NeverMedia {
+    impl MusicMedia for WaitingMedia {
         fn connect(
             &self,
-            _req: ConnectRequest,
+            req: ConnectRequest,
         ) -> super::super::BoxFut<'_, Result<Arc<dyn MediaRoom>, ConnectErr>> {
-            Box::pin(std::future::pending())
+            Box::pin(async move {
+                let e = req.ctx.done().await;
+                Err(ConnectErr::Failed {
+                    text: format!("livekit connect: {e}"),
+                    deadline: e == CtxErr::DeadlineExceeded,
+                })
+            })
         }
     }
 
@@ -3530,14 +3536,14 @@ mod tests {
         .await
     }
 
-    /// w12-music's major defect: reconnect recovery's 12 s context must fail
-    /// a join that does not return, as Go's ctx does
+    /// w12-music's major defect: reconnect recovery's 12 s context must
+    /// reach the join and fail it, as Go's ctx does
     /// (music_bot_service.go:1060-1062 -> getOrCreateBot -> connectBot),
     /// and abandon the bot so nobody waits on it for ever
     /// (abandonConnectingBot, music_bot_service.go:1298-1299).
     #[tokio::test]
-    async fn a_join_that_never_returns_ends_with_the_context() {
-        let service = service_with(Arc::new(NeverMedia)).await;
+    async fn a_join_ends_with_the_context() {
+        let service = service_with(Arc::new(WaitingMedia)).await;
         let bot = Arc::new(Bot::new("chan", "srv"));
         service.maps_mut().bots.insert("chan".into(), bot.clone());
         // A Play on the same channel waits for this bot (no context of its own).
@@ -3558,7 +3564,13 @@ mod tests {
         .expect("the attempt must end with its context");
         let want = "livekit connect failed: livekit connect: context deadline exceeded";
         match attempt {
-            Attempt::Failed(e) => assert_eq!(e.text(), want),
+            Attempt::Failed(e) => assert_eq!(
+                e,
+                MusicErr::Connect {
+                    text: want.into(),
+                    deadline: true
+                }
+            ),
             _ => panic!("the attempt must fail"),
         }
         let released = tokio::time::timeout(Duration::from_secs(5), waiter)
@@ -3571,10 +3583,12 @@ mod tests {
         assert!(matches!(&*bot.ready.borrow(), Some(Err(_))));
     }
 
-    /// The orphaned join: a room the connect produces after the context
-    /// ended is left at once, not leaked in the LiveKit room.
+    /// PublishTrack does not observe the context (localparticipant.go:
+    /// 196-206), nor does anything after it: a context that ends while the
+    /// track is being published leaves a bot in the room, ready
+    /// (music_bot_pipeline.go:101-139, music_bot_service.go:1286-1297).
     #[tokio::test]
-    async fn a_room_that_arrives_after_the_context_is_left() {
+    async fn a_context_that_ends_in_the_publication_keeps_the_room() {
         let left = Arc::new(AtomicBool::new(false));
         let service = service_with(Arc::new(LateMedia(left.clone()))).await;
         let bot = Arc::new(Bot::new("chan", "srv"));
@@ -3585,24 +3599,53 @@ mod tests {
             ..Call::default()
         };
         let attempt = service.connect_created_bot(&call, &call.ctx, &bot).await;
-        assert!(matches!(attempt, Attempt::Failed(_)));
+        assert!(matches!(attempt, Attempt::Ready(_)));
+        assert!(call.ctx.err().is_some());
         assert!(!left.load(Ordering::SeqCst));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !left.load(Ordering::SeqCst) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the late room was not left"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(bot.st().room.is_some());
+    }
+
+    /// A media layer that asks for the re-check as the real one does, and
+    /// notes whether the bot was `stopping` when it left the room.
+    struct RecheckMedia(Arc<Mutex<Option<bool>>>, Arc<Bot>);
+
+    impl MusicMedia for RecheckMedia {
+        fn connect(
+            &self,
+            req: ConnectRequest,
+        ) -> super::super::BoxFut<'_, Result<Arc<dyn MediaRoom>, ConnectErr>> {
+            Box::pin(async move {
+                let refused = (req.recheck)().await.expect_err("the check refuses");
+                *self.0.lock().unwrap() = Some(self.1.stopping());
+                Err(ConnectErr::Access(refused))
+            })
         }
-        assert!(bot.st().room.is_none());
+    }
+
+    /// `bot.stopping.Store(true)` comes before `room.Disconnect()` on every
+    /// refused re-check (music_bot_pipeline.go:73-77, 84-88), so that the
+    /// disconnect callback starts no recovery.
+    #[tokio::test]
+    async fn a_refused_recheck_marks_the_bot_before_the_leave() {
+        let seen = Arc::new(Mutex::new(None));
+        let bot = Arc::new(Bot::new("chan", "srv"));
+        let service = service_with(Arc::new(RecheckMedia(seen.clone(), bot.clone()))).await;
+        let call = Call {
+            access: Some(AccessScope::new(Box::new(|| {
+                Box::pin(async { Err(MusicErr::bare(Sentinel::Forbidden)) })
+            }))),
+            ..Call::default()
+        };
+        let e = service.connect_bot(&call, &call.ctx, &bot).await;
+        assert_eq!(e, Err(MusicErr::bare(Sentinel::Forbidden)));
+        assert_eq!(*seen.lock().unwrap(), Some(true));
     }
 
     /// StopAll's end of the music lifetime cancels a join in flight
     /// (beginMusicWork: AfterFunc(owner, cancel)).
     #[tokio::test]
     async fn the_music_lifetime_cancels_the_join() {
-        let service = service_with(Arc::new(NeverMedia)).await;
+        let service = service_with(Arc::new(WaitingMedia)).await;
         let (ctx, _guard) = CallerCtx::default().child_of(&service.lifetime);
         let bot = Arc::new(Bot::new("chan", "srv"));
         service.maps_mut().bots.insert("chan".into(), bot.clone());
@@ -3639,10 +3682,10 @@ mod tests {
         assert!(bot.wait_ready(&CallerCtx::default()).await.is_ok());
     }
 
-    /// The stub media: no voice service gives Go's bare text, unwrapped
+    /// No voice service gives Go's bare text, unwrapped
     /// (music_bot_connection_setup.go:18, music_bot_pipeline.go:41-44).
     #[tokio::test]
-    async fn the_stub_media_without_voice_is_gos_text() {
+    async fn a_connect_without_voice_is_gos_text() {
         let req = ConnectRequest {
             server_id: "s".into(),
             channel_id: "c".into(),
@@ -3652,10 +3695,11 @@ mod tests {
             on_disconnected: Box::new(|| {}),
         };
         match super::super::media::connect_with(None, req).await {
-            Err(ConnectErr::Failed(text)) => {
-                assert_eq!(text, "music room E2EE key source is unavailable")
+            Err(ConnectErr::Failed { text, deadline }) => {
+                assert_eq!(text, "music room E2EE key source is unavailable");
+                assert!(!deadline);
             }
-            _ => panic!("the stub must refuse"),
+            _ => panic!("the connect must refuse"),
         }
     }
 
