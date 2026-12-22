@@ -205,12 +205,17 @@ the session. No API raises them at one console.
 
 Each script was run alone: Go (`hichat-go.exe`) on 9860, then Rust on 9880.
 
+Results are given per run, in order.
+
 | Script | Result |
 | --- | --- |
-| shutdown | identical, with the new `collectorStatements` and `close` scenarios. Both servers log `insert failed` / `purge failed` with `context canceled`, leave no statement waiting, and write no row. Under `close`, both exit 0 with the idle stop's records. |
-| export-bound | identical once its reservations are listed in the names' order. Before that it differed in 6 lines: the list was ordered by the random export id, so its order changed between runs. |
+| shutdown | **Run 1:** with the probe of the new scenario still matching only the statement's start, it differed. Rust's `INSERT` is laid out over several lines, so the probe read 0 waiting for Go and 1 for Rust. The archive scenario also differed: at the signal Go was still building the archive (`building|`, then `failed|archive_failed`), while Rust had finished it (`ready|`, ledger `ready|t|f|t`). That is the build racing the signal. **Run 2** (probe whitespace-insensitive): identical, including the archive scenario (both `building|` then `failed|archive_failed`) and the new `collectorStatements` and `close` scenarios. Both log `insert failed` / `purge failed` with `context canceled`, leave no statement waiting, and write no row. Under `close` both exit 0 with the idle stop's records. |
+| export-bound | **Runs 1 and 2:** 6 lines; the reservations list was ordered by the random export id. **Run 3**, with the list in the names' order: identical. |
+| ops | **Run 1:** 18 lines. Both sides failed on timing-bound waits: Go on the backup cycle, Rust on the telemetry tick after the CHECK constraint. **Run 2:** identical. |
+| notifier | **Run 1:** 63 lines. Go's online-friend notification hit a lock timeout (`could not obtain lock on relation "friendships"`); Rust matched the earlier reference run. **Run 2:** identical. |
+| dms | **Run 1:** 4 lines (rate-limit wait 4 s against 5 s). **Run 2:** identical. |
+| messages-extras | **Run 1:** the Rust server stopped answering just before the link-preview step (`fetch failed`). The cause was not determined: the server log went with the run directory, and the Application event log has no crash event for it. **Runs 2, 3 and 4** (Rust alone for 3 and 4): identical to Go. |
 | uploads-cleanup-bound, pool-conn, lifecycle, diagnostics, ws, startup, voice, email, messages | identical |
-| ops, notifier, messages-extras, dms | identical on a second run. The first run, on a loaded machine, differed in timing-bound steps on either side: Go's backup cycle and Rust's telemetry tick (ops), Go's friend notification lock timeout (notifier), the Rust server unreachable in one step (messages-extras), and a 4 s against 5 s rate-limit wait (dms). |
 | lock-handover | PASS |
 | outbound | 3 lines (known: Go offers ALPN h2) |
 | voice-gaps | 1 line (known) |
