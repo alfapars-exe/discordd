@@ -267,9 +267,6 @@ impl Sender {
             .map_err(|e| wrap("failed to send server delete notification", e))
     }
 
-    /// SendDiagnosticsReport (for the diagnostics domain): a text body and
-    /// the bundle as resend-go writes an attachment (a JSON array of bytes).
-    #[allow(dead_code)]
     /// SendDiagnosticsReport's error when the caller's context was
     /// cancelled under the send (DiagnosticsHandler.Stop).
     pub fn diagnostics_canceled_text(&self) -> String {
@@ -279,6 +276,9 @@ impl Sender {
         )
     }
 
+    /// SendDiagnosticsReport (for the diagnostics domain): a text body and
+    /// the bundle as resend-go writes an attachment (a JSON array of bytes).
+    #[allow(dead_code)]
     pub async fn send_diagnostics(
         &self,
         to: &str,

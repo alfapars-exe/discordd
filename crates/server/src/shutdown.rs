@@ -133,24 +133,67 @@ impl Cancel {
     }
 }
 
-/// A background worker's task. Go stops such a worker by cancelling its
-/// context and waiting for the goroutine: whatever statement was in flight
-/// fails with "context canceled" and the loop returns. Aborting the task at
-/// its current await and waiting for it is the same from outside: the
-/// statement in flight is abandoned, nothing new is started, and the caller
-/// goes on only when the worker is gone.
-pub struct Worker(Option<tokio::task::JoinHandle<()>>);
+/// A background worker's task and the way Go's stop function ends it.
+///
+/// - `new`: the task is aborted at its current await and waited for. Used
+///   for the workers whose Go loop writes no record when its context is
+///   cancelled mid-batch (main.rs names the Go lines at each start), so
+///   cutting the task short leaves the same trace.
+/// - `cooperative`: the worker gets a `Cancel` (its context) and ends on
+///   its own; stop cancels it and waits, as Go's `cancel(); <-done`. The
+///   batch in flight fails through its normal error path, and the record
+///   Go writes for it is written before stop returns.
+/// - `cancel_only`: as `cooperative`, but stop does not wait, as Go's
+///   `func() { once.Do(cancel) }` (email_delivery.go:311).
+pub struct Worker {
+    task: Option<tokio::task::JoinHandle<()>>,
+    cancel: Option<tokio::sync::watch::Sender<bool>>,
+    wait: bool,
+}
 
 impl Worker {
     pub fn new(task: tokio::task::JoinHandle<()>) -> Worker {
-        Worker(Some(task))
+        Worker {
+            task: Some(task),
+            cancel: None,
+            wait: true,
+        }
     }
 
-    /// The stop function `Start` returned: cancel, then join.
+    /// A worker started under a context of its own.
+    pub fn cooperative(start: impl FnOnce(Cancel) -> tokio::task::JoinHandle<()>) -> Worker {
+        let (cancel, stopped) = tokio::sync::watch::channel(false);
+        Worker {
+            task: Some(start(Cancel::new(stopped))),
+            cancel: Some(cancel),
+            wait: true,
+        }
+    }
+
+    /// A worker whose stop only cancels its context.
+    pub fn cancel_only(start: impl FnOnce(Cancel) -> tokio::task::JoinHandle<()>) -> Worker {
+        Worker {
+            wait: false,
+            ..Worker::cooperative(start)
+        }
+    }
+
+    /// The stop function `Start` returned.
     pub async fn stop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.abort();
-            let _ = task.await;
+        let Some(task) = self.task.take() else { return };
+        match self.cancel.take() {
+            None => {
+                task.abort();
+                let _ = task.await;
+            }
+            Some(cancel) => {
+                cancel.send_replace(true);
+                // The value stays `true` for the worker once the sender is
+                // gone (watch keeps the last value).
+                if self.wait {
+                    let _ = task.await;
+                }
+            }
         }
     }
 }
@@ -213,6 +256,57 @@ mod tests {
         assert_eq!(steps.load(Ordering::SeqCst), at_stop, "no step after stop");
         // A second stop does nothing.
         worker.stop().await;
+    }
+
+    /// A cooperative worker sees its context end and finishes the step in
+    /// hand (here: writes what Go would log) before stop returns.
+    #[tokio::test]
+    async fn a_cooperative_worker_finishes_its_record_before_stop_returns() {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = records.clone();
+        let mut worker = Worker::cooperative(|mut cancel| {
+            tokio::spawn(async move {
+                let cut = cancel
+                    .alive(tokio::time::sleep(Duration::from_secs(30)))
+                    .await
+                    .is_none();
+                if cut {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    seen.lock()
+                        .unwrap()
+                        .push("batch incomplete: context canceled");
+                }
+            })
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        worker.stop().await;
+        assert_eq!(
+            *records.lock().unwrap(),
+            ["batch incomplete: context canceled"]
+        );
+        worker.stop().await;
+    }
+
+    /// A cancel-only worker: stop returns at once; the worker sees the
+    /// cancel and ends on its own afterwards.
+    #[tokio::test]
+    async fn a_cancel_only_stop_does_not_wait() {
+        let (ended, mut ended_rx) = tokio::sync::oneshot::channel();
+        let mut worker = Worker::cancel_only(|mut cancel| {
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = ended.send(());
+            })
+        });
+        let began = std::time::Instant::now();
+        worker.stop().await;
+        assert!(began.elapsed() < Duration::from_millis(150));
+        assert!(ended_rx.try_recv().is_err());
+        tokio::time::timeout(Duration::from_secs(2), &mut ended_rx)
+            .await
+            .expect("ends on its own")
+            .unwrap();
     }
 
     /// Both signals of `signal.Notify(done, os.Interrupt, syscall.SIGTERM)`

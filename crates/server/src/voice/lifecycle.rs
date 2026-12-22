@@ -152,7 +152,22 @@ async fn store_usage(
     tx.commit().await.map_err(e)
 }
 
-/// dispatchUsageCredit: in the background.
+/// dispatchUsageCredit: in the background, as a tracked child of the voice
+/// operations.
+///
+/// Go (voice_usage_operations.go:31-43, 68-77): once ShutdownUsageProducers
+/// has closed admission and the last tracked operation has finished,
+/// `child` refuses, and the late caller (a committed revocation finishing
+/// after the drain) credits the session itself, in its own goroutine,
+/// rather than "launching an untracked goroutine". That credit is not
+/// counted: a later closeAndWait (ShutdownVoiceSessions calls it again)
+/// does not wait for it, and main waits only for the late callers it runs
+/// itself, which here credit synchronously (`State::shutdown`). The
+/// callers of this function are synchronous (`disconnect_locked` among
+/// them), so a refused credit runs in a task of its own, likewise not
+/// counted: the one difference from Go is that the late caller goes on
+/// before its credit is written. Either way a credit refused admission is
+/// written unless the process ends first, in both servers.
 pub fn dispatch_credit(
     v: &Arc<Voice>,
     session: &str,
@@ -164,8 +179,9 @@ pub fn dispatch_credit(
     if !cloud || instance.is_empty() {
         return;
     }
+    // None: refused, the late caller's own credit.
+    let running = OPERATIONS.child();
     let (v, s, i) = (v.clone(), session.to_string(), instance.to_string());
-    let running = Producer::begin();
     tokio::spawn(async move {
         let _running = running;
         credit(&v, &s, &i, cloud, joined, ended).await
@@ -173,39 +189,87 @@ pub fn dispatch_credit(
 }
 
 /// voiceOperations: the usage credits still being written in the
-/// background. ShutdownUsageProducers waits for them.
-static PRODUCERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PRODUCERS_IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// background, and whether ShutdownUsageProducers has closed admission.
+/// Rust tracks only the children (the background credits); Go's root
+/// operations (begin) are the voice ops themselves, which here run in the
+/// caller's task.
+struct Operations {
+    state: std::sync::Mutex<OpsState>,
+    idle: tokio::sync::Notify,
+}
 
-struct Producer;
+struct OpsState {
+    closing: bool,
+    active: usize,
+}
 
-impl Producer {
-    fn begin() -> Producer {
-        PRODUCERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Producer
+static OPERATIONS: Operations = Operations::new();
+
+/// One admitted operation; its drop is `finish`.
+struct Producer(&'static Operations);
+
+impl Operations {
+    const fn new() -> Operations {
+        Operations {
+            state: std::sync::Mutex::new(OpsState {
+                closing: false,
+                active: 0,
+            }),
+            idle: tokio::sync::Notify::const_new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, OpsState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// child: admitted unless admission is closed and nothing is running.
+    fn child(&'static self) -> Option<Producer> {
+        let mut st = self.state();
+        if st.closing && st.active == 0 {
+            return None;
+        }
+        st.active = st.active.saturating_add(1);
+        Some(Producer(self))
+    }
+
+    fn finish(&self) {
+        let mut st = self.state();
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0 {
+            self.idle.notify_waiters();
+        }
+    }
+
+    /// closeAndWait: admission closes for good, then the wait for every
+    /// admitted operation.
+    async fn close_and_wait(&self) {
+        loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            {
+                let mut st = self.state();
+                st.closing = true;
+                if st.active == 0 {
+                    return;
+                }
+            }
+            idle.await;
+        }
     }
 }
 
 impl Drop for Producer {
     fn drop(&mut self) {
-        if PRODUCERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            PRODUCERS_IDLE.notify_waiters();
-        }
+        self.0.finish();
     }
 }
 
-/// ShutdownUsageProducers (voiceOperations.closeAndWait): returns when no
-/// background credit is in flight.
+/// ShutdownUsageProducers (voiceOperations.closeAndWait): admission closes
+/// and the call returns when no background credit is in flight.
 pub async fn usage_producers_wait() {
-    loop {
-        let idle = PRODUCERS_IDLE.notified();
-        tokio::pin!(idle);
-        idle.as_mut().enable();
-        if PRODUCERS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            return;
-        }
-        idle.await;
-    }
+    OPERATIONS.close_and_wait().await;
 }
 
 // ---------------------------------------------------------------- LiveKit
@@ -792,5 +856,55 @@ async fn sweep_afk(v: &Arc<Voice>) {
             },
         );
         v.leave(&user, false).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn operations() -> &'static Operations {
+        Box::leak(Box::new(Operations::new()))
+    }
+
+    /// voice_usage_operations.go:31-43 and 52-66: closeAndWait closes
+    /// admission and waits for what was admitted; while something admitted
+    /// is still running a child is still taken in (and waited for), and
+    /// once nothing is, a child is refused, so its credit runs in the
+    /// caller instead of in a task the exit could cut.
+    #[tokio::test]
+    async fn closing_admission_refuses_late_credits_once_idle() {
+        let ops = operations();
+        let first = ops.child().expect("open admission");
+        let closer = tokio::spawn(ops.close_and_wait());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!closer.is_finished(), "waits for the running credit");
+        // Closing, one still running: a child joins it.
+        let second = ops.child().expect("joins a running operation");
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!closer.is_finished(), "waits for the child too");
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(2), closer)
+            .await
+            .expect("returns once idle")
+            .expect("join");
+        // Closed and idle: refused, for good.
+        assert!(ops.child().is_none());
+        ops.close_and_wait().await;
+        assert!(ops.child().is_none());
+    }
+
+    /// Before the stop nothing is refused, and the wait returns at once
+    /// when nothing runs.
+    #[tokio::test]
+    async fn open_admission_takes_every_credit() {
+        let ops = operations();
+        for _ in 0..3 {
+            drop(ops.child().expect("open"));
+        }
+        tokio::time::timeout(Duration::from_secs(1), ops.close_and_wait())
+            .await
+            .expect("nothing to wait for");
     }
 }

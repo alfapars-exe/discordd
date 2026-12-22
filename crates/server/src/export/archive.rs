@@ -1416,7 +1416,13 @@ impl Archive {
     /// hourly sweep under the process's context), so nothing aborts it.
     pub async fn purge_expired(&self) -> R<()> {
         let mut sess = Session::new(&self.pool);
-        let sess = &mut sess;
+        let out = self.purge_expired_on(&mut sess).await;
+        // It ran to its end, an error included: the connection is fine.
+        sess.finish();
+        out
+    }
+
+    async fn purge_expired_on(&self, sess: &mut Session) -> R<()> {
         if self.configured() {
             ensure_storage(&self.upload_dir, &self.archive_dir)?;
             self.recover_expired_leases(sess).await?;

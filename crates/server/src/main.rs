@@ -323,11 +323,18 @@ async fn main() {
     // ChannelMessageNotificationWorker.Start, woken like Go's queueWake.
     let notify_wake = Arc::new(tokio::sync::Notify::new());
     dm_queue_waker.subscribe("channel_message_notification_jobs", notify_wake.clone());
-    let mut channel_notifications =
-        Worker::new(messages::notify_worker::start(pool.clone(), notify_wake));
+    // Its stop cancels and waits; a batch cut off logs "channel
+    // notification batch failed" (channel_message_notification_worker.go:
+    // 114-136).
+    let mut channel_notifications = Worker::cooperative(|cancel| {
+        messages::notify_worker::start(pool.clone(), notify_wake, cancel)
+    });
     let msgextras = msgextras::MsgExtras::new(pool.clone());
     // MessageReminderWorker.Start.
-    let mut message_reminders = Worker::new(msgextras::reminders::start_worker(msgextras.pool()));
+    // Cancel and wait; a DeliverDue cut off logs "reminder delivery failed"
+    // (reminder_service.go:181-222).
+    let mut message_reminders =
+        Worker::cooperative(|cancel| msgextras::reminders::start_worker(msgextras.pool(), cancel));
     let link_previews = msgextras.previews.clone();
     // configuredEmailProvider, the e-mail and inbox workers
     // (EmailDelivery, FriendAnniversaryWorker, ServerEventWorker).
@@ -337,9 +344,14 @@ async fn main() {
     let exports = export::Exports::new(pool.clone());
     let mut server_events = Worker::new(notifications::server_events::start(pool.clone()));
     let mut friend_anniversaries = Worker::new(email::anniversary::start(pool.clone()));
-    let mut email_delivery = Worker::new(email::delivery::start(Arc::new(
-        email::delivery::Delivery::new(pool.clone(), sender),
-    )));
+    // Its stop only cancels (email_delivery.go:291-312); the batch cut off
+    // logs "email delivery batch incomplete".
+    let mut email_delivery = Worker::cancel_only(|cancel| {
+        email::delivery::start(
+            Arc::new(email::delivery::Delivery::new(pool.clone(), sender)),
+            cancel,
+        )
+    });
     let dms = dms::Dms::new(pool.clone(), uploads::upload_dir_from_env());
     // StartDMDelivery: the startup recovery (fatal on failure), the worker,
     // then StartDMUploadCleanup.

@@ -7,7 +7,7 @@ use super::Voice;
 use super::state::{DEAFEN_MEMBERS, MOVE_MEMBERS, MUTE_MEMBERS};
 use crate::gojson::Field;
 use crate::servers::perm;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -283,24 +283,89 @@ pub async fn run(user: String, info: crate::hub::UserInfo, op: Op) {
 
 // ---------------------------------------------------------------- activity
 
-static ACTIVITY: OnceLock<mpsc::Sender<(String, String)>> = OnceLock::new();
+type Update = (String, String);
 
-/// voiceActivityWriter's lifecycle: `stopped` closes admission, `drain`
-/// tells the worker to finish what is queued and end, `dropped` counts the
-/// updates that were never written.
-struct ActivityControl {
-    stopped: std::sync::atomic::AtomicBool,
-    drain: tokio::sync::Notify,
+/// voiceActivityWriter's admission: `stopped` and the queue's sending side
+/// under one lock, as Go keeps `stopped` and `close(w.queue)` under `w.mu`
+/// (voice_activity_writer.go:71-84, 97-100). `queue` is None before the
+/// writer starts and after the stop closed it.
+struct Admission {
+    started: bool,
+    stopped: bool,
+    queue: Option<mpsc::Sender<Update>>,
+}
+
+/// The writer's lifecycle: the admission, the count of updates that were
+/// never written, and the worker.
+struct Activity {
+    admission: std::sync::Mutex<Admission>,
     dropped: std::sync::atomic::AtomicU64,
     worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-static ACTIVITY_CONTROL: ActivityControl = ActivityControl {
-    stopped: std::sync::atomic::AtomicBool::new(false),
-    drain: tokio::sync::Notify::const_new(),
-    dropped: std::sync::atomic::AtomicU64::new(0),
-    worker: std::sync::Mutex::new(None),
-};
+impl Activity {
+    const fn new() -> Activity {
+        Activity {
+            admission: std::sync::Mutex::new(Admission {
+                started: false,
+                stopped: false,
+                queue: None,
+            }),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+            worker: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn admission(&self) -> std::sync::MutexGuard<'_, Admission> {
+        self.admission.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// enqueue: refused without a word once stopped; a full queue counts
+    /// the update as dropped. Under the admission lock, so a stop cannot
+    /// close the queue between the check and the send.
+    fn enqueue(&self, update: Update) {
+        let admission = self.admission();
+        if admission.stopped {
+            return;
+        }
+        if let Some(queue) = &admission.queue
+            && queue.try_send(update).is_err()
+        {
+            self.add_dropped(1);
+        }
+    }
+
+    /// The first half of stop: admission closes and the queue with it
+    /// (dropping the only sender is `close(w.queue)`); the worker writes
+    /// what the queue still holds and then sees its end.
+    fn close(&self) {
+        let mut admission = self.admission();
+        admission.stopped = true;
+        admission.queue = None;
+    }
+
+    fn add_dropped(&self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        let _ = self.dropped.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |c| Some(c.saturating_add(n)),
+        );
+    }
+
+    /// reportDropped: the count since the last report, if any.
+    fn report_dropped(&self) {
+        let count = self.dropped.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if count > 0 {
+            crate::logx::Rec::warn("server", "voice activity updates dropped")
+                .str("area", "voice")
+                .raw("count", count)
+                .log();
+        }
+    }
+}
+
+static ACTIVITY: Activity = Activity::new();
 
 /// The writer's context (`context.WithCancel` in newVoiceActivityWriter):
 /// the stop cancels it once its budget is spent.
@@ -311,59 +376,24 @@ static ACTIVITY_CANCEL: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
 const ACTIVITY_BUDGET: Duration = Duration::from_secs(5);
 
 fn enqueue_activity(user: &str, channel: &str) {
-    if ACTIVITY_CONTROL
-        .stopped
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
-        return;
-    }
-    if let Some(tx) = ACTIVITY.get()
-        && tx
-            .try_send((user.to_string(), channel.to_string()))
-            .is_err()
-    {
-        add_dropped(1);
-    }
-}
-
-fn add_dropped(n: usize) {
-    let n = u64::try_from(n).unwrap_or(u64::MAX);
-    let _ = ACTIVITY_CONTROL.dropped.try_update(
-        std::sync::atomic::Ordering::SeqCst,
-        std::sync::atomic::Ordering::SeqCst,
-        |c| Some(c.saturating_add(n)),
-    );
-}
-
-/// reportDropped: the count since the last report, if any.
-fn report_dropped() {
-    let count = ACTIVITY_CONTROL
-        .dropped
-        .swap(0, std::sync::atomic::Ordering::SeqCst);
-    if count > 0 {
-        crate::logx::Rec::warn("server", "voice activity updates dropped")
-            .str("area", "voice")
-            .raw("count", count)
-            .log();
-    }
+    ACTIVITY.enqueue((user.to_string(), channel.to_string()));
 }
 
 /// voiceActivityWriter.stop: admission closes and the queued updates are
 /// written within one budget of five seconds; past it the writer's context
 /// is cancelled, so the write in flight fails (and logs, as Go's does) and
-/// the rest is discarded. Returns when the worker is gone.
+/// the rest is discarded. Returns when the worker is gone. A statement the
+/// cancel cuts off is cancelled on the server and its connection closed in
+/// the background (`pgcancel`), as pgx's asyncClose does, so the stop does
+/// not wait for that either.
 pub async fn stop_activity_writer() {
-    let control = &ACTIVITY_CONTROL;
-    control
-        .stopped
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let worker = control
+    ACTIVITY.close();
+    let worker = ACTIVITY
         .worker
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
     let Some(mut worker) = worker else { return };
-    control.drain.notify_one();
     if tokio::time::timeout(ACTIVITY_BUDGET, &mut worker)
         .await
         .is_err()
@@ -417,70 +447,39 @@ async fn run_stmt(conn: &mut sqlx::PgConnection, stmt: &Stmt<'_>) -> Result<Done
 /// One repository call under the write's context (workCtx: the writer's
 /// context with a five second deadline). database/sql refuses a context
 /// that has already ended, and gives up taking a connection when it ends,
-/// with the context's own text. One that ends during the statement makes
-/// pgx send PostgreSQL a cancel request for it and drop the connection;
-/// the error reads "context canceled" or "timeout: context deadline
-/// exceeded". Here the cancel request is pg_cancel_backend on another
-/// connection, and the connection is closed rather than reused.
+/// with the context's own text. One that ends once the statement is on its
+/// way makes pgx cancel it on the server and drop the connection in the
+/// background (asyncClose), and the caller has "context canceled" or
+/// "timeout: context deadline exceeded" at once. `pgcancel::Session` does
+/// both; the `SELECT pg_backend_pid()` it sends first counts as part of the
+/// statement.
 async fn under(
     pool: &sqlx::PgPool,
     cancel: &mut crate::shutdown::Cancel,
     deadline: tokio::time::Instant,
     stmt: Stmt<'_>,
 ) -> Result<Done, String> {
-    const CANCELED: &str = "context canceled";
-    const EXPIRED: &str = "context deadline exceeded";
-    if cancel.is_cancelled() {
-        return Err(CANCELED.to_string());
-    }
-    if tokio::time::Instant::now() >= deadline {
-        return Err(EXPIRED.to_string());
-    }
-    let acquired = tokio::select! {
+    use crate::export::pgcancel;
+    let mut session = pgcancel::Session::new(pool);
+    let out = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(CANCELED.to_string()),
-        _ = tokio::time::sleep_until(deadline) => return Err(EXPIRED.to_string()),
-        acquired = pool.acquire() => acquired,
+        ended = pgcancel::ended(cancel, Some(deadline)) => Err(ended),
+        done = async {
+            let conn = session.conn().await?;
+            run_stmt(conn, &stmt).await
+        } => Ok(done),
     };
-    let mut conn = acquired.map_err(|e| crate::logx::db_err_text(&e))?;
-    let pid = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => None,
-        _ = tokio::time::sleep_until(deadline) => None,
-        pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut *conn) => {
-            Some(pid.map_err(|e| crate::logx::db_err_text(&e))?)
+    match out {
+        Ok(done) => {
+            session.finish();
+            done.map_err(|e| crate::logx::db_err_text(&e))
         }
-    };
-    let failed = match pid {
-        None => {
-            // Not yet in the statement: the context's own text.
-            conn.close_on_drop();
-            return Err(if cancel.is_cancelled() {
-                CANCELED
-            } else {
-                EXPIRED
-            }
-            .to_string());
+        Err(ended) => {
+            let text = ended.text(session.holds());
+            session.abort();
+            Err(text)
         }
-        Some(pid) => {
-            let failed = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => CANCELED.to_string(),
-                _ = tokio::time::sleep_until(deadline) => format!("timeout: {EXPIRED}"),
-                done = run_stmt(&mut conn, &stmt) => {
-                    return done.map_err(|e| crate::logx::db_err_text(&e));
-                }
-            };
-            let _ = sqlx::query("SELECT pg_cancel_backend($1)")
-                .bind(pid)
-                .execute(pool)
-                .await;
-            failed
-        }
-    };
-    conn.close_on_drop();
-    drop(conn);
-    Err(failed)
+    }
 }
 
 /// voiceActivityWrite: the user's timestamp, the channel's server, the
@@ -538,9 +537,14 @@ async fn activity_write(
 /// newVoiceActivityWriter: a queue of 256, each write within 5 s, the
 /// dropped count reported every minute and when the worker ends.
 pub fn start_activity_writer(v: Arc<Voice>) {
-    let (tx, mut rx) = mpsc::channel::<(String, String)>(256);
-    if ACTIVITY.set(tx).is_err() {
-        return;
+    let (tx, mut rx) = mpsc::channel::<Update>(256);
+    {
+        let mut admission = ACTIVITY.admission();
+        if admission.started || admission.stopped {
+            return;
+        }
+        admission.started = true;
+        admission.queue = Some(tx);
     }
     let worker = tokio::spawn(async move {
         let mut cancel = crate::shutdown::Cancel::new(ACTIVITY_CANCEL.subscribe());
@@ -549,35 +553,85 @@ pub fn start_activity_writer(v: Arc<Voice>) {
             Duration::from_secs(60),
         );
         loop {
-            // Queued updates first; once told to drain, the queue is closed
-            // and what it still holds is written before the loop ends.
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    add_dropped(rx.len());
+                    ACTIVITY.add_dropped(rx.len());
                     break;
                 }
                 _ = report.tick() => {
-                    report_dropped();
+                    ACTIVITY.report_dropped();
                     continue;
                 }
                 next = rx.recv() => next,
-                _ = ACTIVITY_CONTROL.drain.notified() => {
-                    rx.close();
-                    continue;
-                }
             };
+            // None: the stop closed the queue and it is empty.
             let Some((user, channel)) = next else { break };
             if cancel.is_cancelled() {
-                add_dropped(rx.len().saturating_add(1));
+                ACTIVITY.add_dropped(rx.len().saturating_add(1));
                 break;
             }
             activity_write(&v.pool, &user, &channel, cancel.clone()).await;
         }
-        report_dropped();
+        ACTIVITY.report_dropped();
     });
-    *ACTIVITY_CONTROL
-        .worker
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(worker);
+    *ACTIVITY.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// Go's enqueue and stop share w.mu: an update either gets into the
+    /// queue before it closes or is refused silently because the writer
+    /// stopped; it never fails on a queue the stop just closed, which would
+    /// count it as dropped. Many senders race one stop here, with room in
+    /// the queue for all of them.
+    #[test]
+    fn an_enqueue_racing_the_stop_is_never_counted_as_dropped() {
+        for _ in 0..200 {
+            let activity = Arc::new(Activity::new());
+            let (tx, rx) = mpsc::channel::<Update>(10_000);
+            {
+                let mut admission = activity.admission();
+                admission.started = true;
+                admission.queue = Some(tx);
+            }
+            let go = Arc::new(std::sync::Barrier::new(5));
+            let senders: Vec<_> = (0..4)
+                .map(|_| {
+                    let (activity, go) = (activity.clone(), go.clone());
+                    std::thread::spawn(move || {
+                        go.wait();
+                        for _ in 0..200 {
+                            activity.enqueue(("u".into(), "c".into()));
+                        }
+                    })
+                })
+                .collect();
+            go.wait();
+            activity.close();
+            for s in senders {
+                s.join().unwrap();
+            }
+            assert_eq!(activity.dropped.load(Ordering::SeqCst), 0);
+            drop(rx);
+        }
+    }
+
+    /// A full queue drops (and counts) the update; a stopped writer
+    /// refuses without counting.
+    #[test]
+    fn a_full_queue_counts_and_a_stopped_writer_does_not() {
+        let activity = Activity::new();
+        let (tx, _rx) = mpsc::channel::<Update>(1);
+        activity.admission().queue = Some(tx);
+        activity.enqueue(("a".into(), "c".into()));
+        activity.enqueue(("b".into(), "c".into()));
+        assert_eq!(activity.dropped.load(Ordering::SeqCst), 1);
+        activity.close();
+        activity.enqueue(("c".into(), "c".into()));
+        assert_eq!(activity.dropped.load(Ordering::SeqCst), 1);
+    }
 }

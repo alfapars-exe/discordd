@@ -461,30 +461,43 @@ async fn deliver_due(pool: &PgPool, now: i128, limit: i64) -> Result<usize, sqlx
 
 /// MessageReminderWorker.Start: a run at once, then every 15 seconds, each
 /// bounded to 10 seconds and 50 reminders.
-pub fn start_worker(pool: PgPool) -> tokio::task::JoinHandle<()> {
+pub fn start_worker(
+    pool: PgPool,
+    mut cancel: crate::shutdown::Cancel,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
         // time.Ticker drops the ticks a slow run misses.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
         loop {
-            ticker.tick().await;
+            // runOnce (reminder_service.go:208-222): nothing once the
+            // worker's context has ended; DeliverDue under a 10 s bound of
+            // it, whose end, the stop's included, fails the call and is
+            // logged with the context's text.
+            if cancel.is_cancelled() {
+                return;
+            }
             let run = deliver_due(&pool, gotime::now_nanos(), 50);
-            match tokio::time::timeout(Duration::from_secs(10), run).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    eprintln!("WARN message_reminders reminder delivery failed err={e}");
-                    crate::logx::Rec::warn("message_reminders", "reminder delivery failed")
-                        .err("err", &crate::logx::err_text(&e))
-                        .forward();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let failed = tokio::select! {
+                biased;
+                ended = crate::export::pgcancel::ended(&mut cancel, Some(deadline)) => {
+                    let text = ended.text(false);
+                    Some((text.clone(), text))
                 }
-                Err(_) => {
-                    eprintln!(
-                        "WARN message_reminders reminder delivery failed err=context deadline exceeded"
-                    );
-                    crate::logx::Rec::warn("message_reminders", "reminder delivery failed")
-                        .err("err", "context deadline exceeded")
-                        .forward();
-                }
+                r = run => r.err().map(|e| (e.to_string(), crate::logx::err_text(&e))),
+            };
+            if let Some((printed, e)) = failed {
+                eprintln!("WARN message_reminders reminder delivery failed err={printed}");
+                crate::logx::Rec::warn("message_reminders", "reminder delivery failed")
+                    .err("err", &e)
+                    .forward();
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = ticker.tick() => {}
             }
         }
     })

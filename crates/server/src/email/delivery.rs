@@ -512,20 +512,20 @@ impl Delivery {
     }
 
     /// DeliverBatch: how many were delivered, and the batch's joined error.
-    pub async fn deliver_batch(&self, now: i128) -> (usize, Vec<String>) {
+    pub async fn deliver_batch(&self, now: i128, ctx: &mut Ctx) -> (usize, Vec<String>) {
         let mut errs = Vec::new();
         let Some(sender) = self.sender.clone() else {
             return (0, errs);
         };
-        let jobs = match self.claim_due(now, 25).await {
+        let jobs = match ctx.step(self.claim_due(now, 25)).await {
             Ok(j) => j,
             Err(_) => return (0, vec!["email delivery claim failed".into()]),
         };
         let mut done = 0;
         for mut j in jobs {
             if expired(&j, now_nanos()) {
-                if self
-                    .retry(&j, "email campaign expired", now, 1)
+                if ctx
+                    .step(self.retry(&j, "email campaign expired", now, 1))
                     .await
                     .is_err()
                 {
@@ -533,10 +533,10 @@ impl Delivery {
                 }
                 continue;
             }
-            match self.can_deliver(&mut j, now).await {
+            match ctx.step(self.can_deliver(&mut j, now)).await {
                 Err(_) => {
-                    if self
-                        .retry(&j, "recipient eligibility unavailable", now + MINUTE, 5)
+                    if ctx
+                        .step(self.retry(&j, "recipient eligibility unavailable", now + MINUTE, 5))
                         .await
                         .is_err()
                     {
@@ -545,8 +545,8 @@ impl Delivery {
                     continue;
                 }
                 Ok(false) => {
-                    if self
-                        .retry(&j, "recipient is no longer eligible", now, 1)
+                    if ctx
+                        .step(self.retry(&j, "recipient is no longer eligible", now, 1))
                         .await
                         .is_err()
                     {
@@ -556,7 +556,7 @@ impl Delivery {
                 }
                 Ok(true) => {}
             }
-            let mut attempt = match self.read_attempt(&j.id).await {
+            let mut attempt = match ctx.step(self.read_attempt(&j.id)).await {
                 Ok(a) => a,
                 Err(_) => {
                     errs.push("email attempt lookup failed".into());
@@ -566,7 +566,11 @@ impl Delivery {
             if let Some(a) = &attempt {
                 j.address = a.payload.to.clone();
                 if a.outcome != "prepared" || now_ms() - a.first_attempt_ms >= REVIEW_AFTER_MS {
-                    if self.finish_attempt(&j, "", "review").await.is_err() {
+                    if ctx
+                        .step(self.finish_attempt(&j, "", "review"))
+                        .await
+                        .is_err()
+                    {
                         errs.push("email review persistence failed".into());
                     }
                     continue;
@@ -574,11 +578,16 @@ impl Delivery {
             }
             let mut body = j.body_html.clone();
             if attempt.is_none() {
-                match self.unsubscribe_link(&sender, &j, now).await {
+                match ctx.opt(self.unsubscribe_link(&sender, &j, now)).await {
                     Some(link) => body.push_str(&footer(&link)),
                     None => {
-                        if self
-                            .retry(&j, "email unsubscribe link unavailable", now + MINUTE, 5)
+                        if ctx
+                            .step(self.retry(
+                                &j,
+                                "email unsubscribe link unavailable",
+                                now + MINUTE,
+                                5,
+                            ))
                             .await
                             .is_err()
                         {
@@ -589,8 +598,8 @@ impl Delivery {
                 }
             }
             if expired(&j, now_nanos()) {
-                if self
-                    .retry(&j, "email campaign expired", now, 1)
+                if ctx
+                    .step(self.retry(&j, "email campaign expired", now, 1))
                     .await
                     .is_err()
                 {
@@ -598,14 +607,18 @@ impl Delivery {
                 }
                 continue;
             }
-            let eligibility = self.can_deliver(&mut j, now_nanos()).await;
+            let eligibility = ctx.step(self.can_deliver(&mut j, now_nanos())).await;
             if !matches!(eligibility, Ok(true)) {
                 let (reason, retry_at, attempts) = if eligibility.is_err() {
                     ("recipient eligibility unavailable", now + MINUTE, 5)
                 } else {
                     ("recipient is no longer eligible", now, 1)
                 };
-                if self.retry(&j, reason, retry_at, attempts).await.is_err() {
+                if ctx
+                    .step(self.retry(&j, reason, retry_at, attempts))
+                    .await
+                    .is_err()
+                {
                     errs.push("email delivery eligibility persistence failed".into());
                 }
                 continue;
@@ -628,7 +641,7 @@ impl Delivery {
                     subject: j.subject.clone(),
                     html: body.clone(),
                 };
-                match self.prepare_attempt(&j, &p).await {
+                match ctx.step(self.prepare_attempt(&j, &p)).await {
                     Ok(Some(a)) => attempt = Some(a),
                     _ => {
                         errs.push("email preparation failed".into());
@@ -637,15 +650,15 @@ impl Delivery {
                 }
             }
             let Some(attempt) = attempt else { continue };
-            let eligibility = self.can_deliver(&mut j, now_nanos()).await;
+            let eligibility = ctx.step(self.can_deliver(&mut j, now_nanos())).await;
             if !matches!(eligibility, Ok(true)) || expired(&j, now_nanos()) {
                 let (reason, max) = if eligibility.is_err() {
                     ("recipient eligibility unavailable", 5)
                 } else {
                     ("recipient is no longer eligible", 1)
                 };
-                if self
-                    .retry(&j, reason, now_nanos() + MINUTE, max)
+                if ctx
+                    .step(self.retry(&j, reason, now_nanos() + MINUTE, max))
                     .await
                     .is_err()
                 {
@@ -654,27 +667,35 @@ impl Delivery {
                 continue;
             }
             if now_ms() - attempt.first_attempt_ms >= REVIEW_AFTER_MS {
-                if self.finish_attempt(&j, "", "review").await.is_err() {
+                if ctx
+                    .step(self.finish_attempt(&j, "", "review"))
+                    .await
+                    .is_err()
+                {
                     errs.push("email review persistence failed".into());
                 }
                 continue;
             }
-            match sender
-                .send_prepared(&attempt.key, &attempt.payload, SEND_TIMEOUT)
+            match ctx
+                .step(sender.send_prepared(&attempt.key, &attempt.payload, SEND_TIMEOUT))
                 .await
             {
                 Err(e) => {
-                    let immutable = e == SendError::Immutable;
+                    let immutable = e == Some(SendError::Immutable);
                     if immutable || j.attempts >= 5 {
                         let outcome = if immutable { "failed" } else { "review" };
-                        if self.finish_attempt(&j, "", outcome).await.is_err() {
+                        if ctx
+                            .step(self.finish_attempt(&j, "", outcome))
+                            .await
+                            .is_err()
+                        {
                             errs.push("email outcome persistence failed".into());
                         }
                         continue;
                     }
                     let backoff = (1i128 << j.attempts.min(6)) * MINUTE;
-                    if self
-                        .retry(&j, "email delivery failed", now + backoff, 5)
+                    if ctx
+                        .step(self.retry(&j, "email delivery failed", now + backoff, 5))
                         .await
                         .is_err()
                     {
@@ -682,8 +703,8 @@ impl Delivery {
                     }
                 }
                 Ok(provider_id) => {
-                    if self
-                        .finish_attempt(&j, &provider_id, "delivered")
+                    if ctx
+                        .step(self.finish_attempt(&j, &provider_id, "delivered"))
                         .await
                         .is_err()
                     {
@@ -706,40 +727,76 @@ fn footer(link: &str) -> String {
     )
 }
 
-/// EmailDeliveryService.Start: a batch now, then one a minute.
-pub fn start(delivery: Arc<Delivery>) -> tokio::task::JoinHandle<()> {
+/// A batch's context: the worker's (cancelled by the stop) with the
+/// batch's 45 s deadline. Every repository call and the send run under it,
+/// as Go passes batchCtx to each: once it ends, the call in flight and every
+/// later one fail, and DeliverBatch's own error path joins the texts Go
+/// joins for them.
+pub struct Ctx {
+    cancel: crate::shutdown::Cancel,
+    deadline: tokio::time::Instant,
+}
+
+impl Ctx {
+    pub fn new(cancel: crate::shutdown::Cancel, deadline: tokio::time::Instant) -> Ctx {
+        Ctx { cancel, deadline }
+    }
+
+    /// One call: Err(None) when the context ended first.
+    async fn step<T, E>(
+        &mut self,
+        call: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, Option<E>> {
+        tokio::select! {
+            biased;
+            _ = crate::export::pgcancel::ended(&mut self.cancel, Some(self.deadline)) => Err(None),
+            done = call => done.map_err(Some),
+        }
+    }
+
+    /// A call whose failure is None (the unsubscribe link).
+    async fn opt<T>(&mut self, call: impl Future<Output = Option<T>>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = crate::export::pgcancel::ended(&mut self.cancel, Some(self.deadline)) => None,
+            done = call => done,
+        }
+    }
+}
+
+/// EmailDeliveryService.Start (email_delivery.go:291-312): a batch now,
+/// then one a minute, until the stop cancels the worker's context. A batch
+/// the cancel cuts off fails step by step and is logged as "email delivery
+/// batch incomplete" with what it had delivered, as Go's is. The stop only
+/// cancels (`shutdown::Worker::cancel_only`).
+pub fn start(
+    delivery: Arc<Delivery>,
+    mut cancel: crate::shutdown::Cancel,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.tick().await;
         loop {
-            ticker.tick().await;
             let started = now_nanos();
-            match tokio::time::timeout(BATCH_TIMEOUT, delivery.deliver_batch(started)).await {
-                Ok((done, errs)) if !errs.is_empty() => {
-                    eprintln!(
-                        "ERROR service.email_delivery email delivery batch incomplete delivered={done} err={}",
-                        errs.join("\n")
-                    );
-                    crate::logx::Rec::error(
-                        "service.email_delivery",
-                        "email delivery batch incomplete",
-                    )
-                    .raw("delivered", done)
-                    .err("err", &errs.join("\n"))
-                    .forward();
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    eprintln!(
-                        "ERROR service.email_delivery email delivery batch incomplete err=context deadline exceeded"
-                    );
-                    crate::logx::Rec::error(
-                        "service.email_delivery",
-                        "email delivery batch incomplete",
-                    )
-                    .raw("delivered", 0)
-                    .err("err", "context deadline exceeded")
-                    .forward();
-                }
+            let mut ctx = Ctx::new(cancel.clone(), tokio::time::Instant::now() + BATCH_TIMEOUT);
+            let (done, errs) = delivery.deliver_batch(started, &mut ctx).await;
+            if !errs.is_empty() {
+                eprintln!(
+                    "ERROR service.email_delivery email delivery batch incomplete delivered={done} err={}",
+                    errs.join("\n")
+                );
+                crate::logx::Rec::error(
+                    "service.email_delivery",
+                    "email delivery batch incomplete",
+                )
+                .raw("delivered", done)
+                .err("err", &errs.join("\n"))
+                .forward();
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = ticker.tick() => {}
             }
         }
     })

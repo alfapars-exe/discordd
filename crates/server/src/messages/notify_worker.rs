@@ -457,6 +457,7 @@ impl IdlePoll {
 pub fn start(
     pool: PgPool,
     wake: std::sync::Arc<tokio::sync::Notify>,
+    mut cancel: crate::shutdown::Cancel,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut poll = IdlePoll {
@@ -466,38 +467,38 @@ pub fn start(
         };
         let mut delay = poll.base;
         loop {
+            // channel_message_notification_worker.go:121-134: the stop ends
+            // the wait; a batch it cuts off fails under the cancelled
+            // context and is logged before the loop sees the stop.
             tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(delay) => {}
                 _ = wake.notified() => { poll.cur = poll.base; }
             }
-            let worked = match tokio::time::timeout(
-                Duration::from_secs(15),
-                process_next_batch(&pool),
-            )
-            .await
-            {
-                Ok(Ok(worked)) => worked,
-                Ok(Err(e)) => {
-                    eprintln!(
-                        "ERROR service.channel_message_notification channel notification batch failed err={e}"
-                    );
-                    crate::logx::Rec::error(
-                        "service.channel_message_notification",
-                        "channel notification batch failed",
-                    )
-                    .err("err", &crate::logx::err_text(&e))
-                    .forward();
-                    false
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            let outcome = tokio::select! {
+                biased;
+                ended = crate::export::pgcancel::ended(&mut cancel, Some(deadline)) => {
+                    let text = ended.text(false);
+                    Err((text.clone(), text))
                 }
-                Err(_) => {
+                r = process_next_batch(&pool) => {
+                    r.map_err(|e| (e.to_string(), crate::logx::err_text(&e)))
+                }
+            };
+            let worked = match outcome {
+                Ok(worked) => worked,
+                Err((printed, forwarded)) => {
+                    let forwarded = forwarded.as_str();
                     eprintln!(
-                        "ERROR service.channel_message_notification channel notification batch failed err=context deadline exceeded"
+                        "ERROR service.channel_message_notification channel notification batch failed err={printed}"
                     );
                     crate::logx::Rec::error(
                         "service.channel_message_notification",
                         "channel notification batch failed",
                     )
-                    .err("err", "context deadline exceeded")
+                    .err("err", forwarded)
                     .forward();
                     false
                 }
