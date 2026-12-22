@@ -16,7 +16,9 @@
 //    waits on a lock, so one recipient fails with the statement's text and
 //    the next finds the deadline passed, and the cut statement is
 //    cancelled on the server: its SHARE locks are gone before the lock it
-//    waited behind is).
+//    waited behind is). The process log's closing line of each first
+//    connect ("user connected with status from pref_status") is read too:
+//    it comes after the run, and also when a reconnect skips the run.
 // 2. Each notification_create frame as sent, with nothing hidden but ids
 //    and the digits of times: a time keeps its layout ("T" or a space, the
 //    zone as written) and its precision (none, up to microseconds, finer).
@@ -124,6 +126,20 @@ try {
     // The rows' order once masked: the database's order follows the raw
     // ids and durations, which differ from run to run.
     .map((r) => [JSON.stringify([r.message, r.metadata]), r]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map((p) => p[1]);
+  // The process log of alice's first connects since the last look, in order:
+  // a failed run's record, and the closing line with its status. The
+  // closing line comes after the run, also when the run is skipped.
+  let lineMark = h.log().length;
+  const connectLines = () => {
+    const text = h.log().slice(lineMark);
+    lineMark += text.length;
+    return text.split(/\r?\n/).filter((l) => l.includes(id("alice"))).flatMap((l) => {
+      if (l.includes("online friend notification failed")) return ["run failed"];
+      if (l.includes("user connected as invisible")) return ["connected as invisible"];
+      if (l.includes("user connected with status from pref_status")) return [`connected ${/ status=(\S+)/.exec(l)?.[1]}`];
+      return [];
+    });
+  };
   const say = (c, status, extra = {}) => c.send({ op: "presence_update", d: { status, ...extra } });
 
   // ---- 1. the notifier
@@ -135,6 +151,7 @@ try {
   n.firstConnect = await look();
   n.firstConnectInbox = await inbox("bob");
   n.firstConnectLogs = logs();
+  n.firstConnectLines = connectLines();
   prefs("frank", "{}");
 
   // The same epoch: other visible statuses and an automatic idle tell
@@ -170,6 +187,7 @@ try {
   await sleep(1500);
   a1 = await ws.open("alice");
   n.reconnectInGrace = await look();
+  n.reconnectInGraceLines = connectLines();
   say(a1, "dnd");
   n.afterReconnectDnd = await look();
 
@@ -180,6 +198,7 @@ try {
   n.wentOffline = await look(200);
   a1 = await ws.open("alice");
   n.connectAsDnd = await look();
+  n.connectAsDndLines = connectLines();
 
   // An invisible connection tells nobody; becoming visible does.
   say(a1, "offline");
@@ -189,6 +208,7 @@ try {
   await look(200);
   a1 = await ws.open("alice");
   n.connectInvisible = await look();
+  n.connectInvisibleLines = connectLines();
   say(a1, "online");
   n.invisibleToOnline = await look();
 
