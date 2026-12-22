@@ -738,8 +738,7 @@ fn publish_blocking(
     dest: &std::path::Path,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> Result<(), (PublishStep, std::io::Error)> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
+    let mut f = crate::gofs::private_file()
         .create_new(true)
         .open(tmp)
         .map_err(|e| (PublishStep::Create, e))?;
@@ -838,8 +837,7 @@ async fn create(
     }
     let id = random_id();
     let dir = std::path::Path::new(upload_dir).join(kind.subdir());
-    tokio::fs::create_dir_all(&dir)
-        .await
+    crate::gofs::mkdir_all(&dir, 0o750)
         .map_err(|e| internal(format!("failed to create {} directory: {e}", kind.word())))?;
     let mut e = Expr {
         id: id.clone(),
@@ -1494,6 +1492,9 @@ mod tests {
         assert_eq!(url, "/api/uploads/emojis/a.png");
         assert_eq!(names(&dir), ["a.png"]);
         assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), b"png");
+        // os.CreateTemp's mode survives the rename.
+        #[cfg(unix)]
+        assert_eq!(crate::gofs::mode_of(&dir.join("a.png")), 0o600);
         // os.Rename replaces an existing file.
         publish_file(&dir, "emojis", "a.png", b"next")
             .await

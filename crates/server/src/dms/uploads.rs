@@ -102,8 +102,7 @@ fn stage_blocking(
     dest: &std::path::Path,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> Result<(), (StageStep, std::io::Error)> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
+    let mut file = crate::gofs::private_file()
         .create_new(true)
         .open(dest)
         .map_err(|e| (StageStep::Create, e))?;
@@ -297,6 +296,8 @@ mod tests {
         let dest = dir.join("dmstage_00_a.txt");
         write_staged(dest.clone(), b"first".to_vec()).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        #[cfg(unix)]
+        assert_eq!(crate::gofs::mode_of(&dest), 0o600);
 
         // O_EXCL: the name exists, so nothing is written and the file that
         // owns the name is neither changed nor removed.

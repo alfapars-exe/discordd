@@ -71,7 +71,7 @@ pub fn upload_badge_icon(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         }
         let filename = format!("badge_{}{}", random_hex(8), mime_to_ext(sniffed));
         let dir = std::path::Path::new(&app.uploads.upload_dir).join("badges");
-        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        if let Err(e) = crate::gofs::mkdir_all(&dir, 0o750) {
             return server_error(&ctx, "failed to create badges directory", e);
         }
         if let Err((msg, e)) = store_icon(&dir, &filename, file.data.clone()).await {

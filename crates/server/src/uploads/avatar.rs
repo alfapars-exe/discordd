@@ -113,7 +113,7 @@ async fn write_upload(upload_dir: &str, name: &str, data: &[u8]) -> Result<Strin
     let Some(dest) = super::safe_join(upload_dir, &disk) else {
         return Err(bad("invalid upload destination"));
     };
-    tokio::fs::write(&dest, data).await.map_err(|e| {
+    crate::gofs::write_private(&dest, data).await.map_err(|e| {
         UploadError::Go(GoError::chain(
             Sentinel::Internal,
             format!("failed to save file: {e}"),
@@ -454,6 +454,21 @@ mod tests {
         assert_eq!(swap_extension("a.b.png", ".jpg"), "a.b.jpg");
         assert_eq!(swap_extension("noext", ".png"), "noext.png");
         assert_eq!(swap_extension(".hidden", ".png"), ".png");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_avatar_is_its_owners_file_only() {
+        let dir = std::env::temp_dir().join(format!("hichat-avatar-mode-{}", std::process::id()));
+        let base = dir.to_string_lossy().into_owned();
+        crate::uploads::create_upload_dir(&base).unwrap();
+        assert_eq!(crate::gofs::mode_of(&dir), 0o750);
+        let url = write_upload(&base, "a.png", b"png")
+            .await
+            .unwrap_or_else(|_| panic!("write"));
+        let name = url.strip_prefix("/api/uploads/").unwrap();
+        assert_eq!(crate::gofs::mode_of(&dir.join(name)), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

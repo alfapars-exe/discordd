@@ -109,11 +109,19 @@ pub fn ensure_storage(upload_dir: &str, archive_dir: &str) -> R<()> {
     if upload_dir.trim().is_empty() || archive_dir.trim().is_empty() {
         return Err("upload and export directories are required".into());
     }
-    std::fs::create_dir_all(archive_dir).map_err(|e| format!("create export directory: {e}"))?;
+    crate::gofs::mkdir_all(Path::new(archive_dir), 0o700)
+        .map_err(|e| format!("create export directory: {e}"))?;
     let info = std::fs::symlink_metadata(archive_dir)
         .map_err(|e| format!("stat export directory: {e}"))?;
     if !info.is_dir() || info.file_type().is_symlink() {
         return Err("export directory must be a real directory".into());
+    }
+    // One that was there before is closed to others too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(archive_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("restrict export directory permissions: {e}"))?;
     }
     let abs = |p: &str| -> PathBuf {
         let p = std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));
@@ -1143,8 +1151,7 @@ impl Archive {
             ".tmp-{job_id}-{generation}-{}.zip",
             u32::from_str_radix(&crate::auth::repo::random_hex(4), 16).unwrap_or(0)
         ));
-        let file = std::fs::OpenOptions::new()
-            .write(true)
+        let file = crate::gofs::private_file()
             .create_new(true)
             .open(&tmp)
             .map_err(|e| format!("create export archive: {e}"))?;
@@ -2064,6 +2071,17 @@ mod tests {
         assert!(ensure_storage(up.to_str().unwrap(), ex.to_str().unwrap()).is_err());
         assert!(ensure_storage(up.to_str().unwrap(), base.join("ex").to_str().unwrap()).is_ok());
         assert!(ensure_storage("", "x").is_err());
+        // Owner only, also when it was there with wider bits
+        // (sqlite_data_export_archive.go:149-163).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let made = base.join("ex");
+            assert_eq!(crate::gofs::mode_of(&made), 0o700);
+            std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(ensure_storage(up.to_str().unwrap(), made.to_str().unwrap()).is_ok());
+            assert_eq!(crate::gofs::mode_of(&made), 0o700);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
