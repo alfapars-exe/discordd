@@ -18,12 +18,14 @@
 #          what Go's //go:embed all:dist does) and the migrations compiled in.
 # Stage 4: Debian runtime, the same contents as ./Dockerfile's.
 
-# ─── Stage 1: React (Vite) ─── (identical to ./Dockerfile)
+# ─── Stage 1: React (Vite) ─── (as ./Dockerfile, but without install scripts)
 # Static JS/WASM is target-independent. Avoid running npm/Vite under ARM emulation.
 FROM --platform=$BUILDPLATFORM node:26-alpine AS frontend
 WORKDIR /app/client
 COPY client/package.json client/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+# No dependency runs code at install time (Sonar docker:S6505). Only core-js (a
+# banner) and fsevents (macOS only) have install scripts in the lockfile.
+RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY client ./
 # Pure contracts are shared with the web build. Keep their repository-relative
 # locations without shipping Electron's privileged runtime into this stage.
@@ -133,8 +135,10 @@ RUN set -eux; \
     # --only-binary :all: refuses source distributions (Sonar docker:S8541).
     pip3 install --no-cache-dir --break-system-packages --only-binary :all: "huggingface_hub==${HF_HUB_VERSION}"; \
     BASE="https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}"; \
-    curl -fsSL "${BASE}/yt-dlp" -o /usr/local/bin/yt-dlp; \
-    curl -fsSL "${BASE}/SHA2-256SUMS" -o /tmp/yt-dlp-sums; \
+    # GitHub redirects a release download to another host; no hop may leave
+    # HTTPS (Sonar docker:S6506).
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE}/yt-dlp" -o /usr/local/bin/yt-dlp; \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE}/SHA2-256SUMS" -o /tmp/yt-dlp-sums; \
     EXPECTED=$(grep -E '  yt-dlp$' /tmp/yt-dlp-sums | awk '{print $1}'); \
     if [ -z "$EXPECTED" ]; then echo "yt-dlp checksum not found in SHA2-256SUMS"; exit 1; fi; \
     echo "${EXPECTED}  /usr/local/bin/yt-dlp" | sha256sum -c -; \
