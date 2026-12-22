@@ -305,6 +305,10 @@ impl Client {
         };
         let http = self.http.clone();
         let job_ctx = ctx.clone();
+        // A caller that stops waiting (its own context was cancelled, as
+        // DiagnosticsHandler.Stop does) cancels the exchange in flight, as
+        // the request's context does in Go: its sockets are shut down.
+        let mut abandoned = CancelOnDrop(Some(ctx.cancel.clone()));
         let job = tokio::task::spawn_blocking(move || perform(&http, req, &job_ctx));
         // The client observes its deadlines itself; this only bounds a step
         // that cannot be interrupted (a name lookup).
@@ -312,7 +316,9 @@ impl Client {
             .unwrap_or_else(|| Instant::now() + CLIENT_TIMEOUT)
             .min(Instant::now() + CLIENT_TIMEOUT)
             + Duration::from_secs(2);
-        match tokio::time::timeout_at(limit.into(), job).await {
+        let finished = tokio::time::timeout_at(limit.into(), job).await;
+        abandoned.0 = None;
+        match finished {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => Err(SendError::Failed(e.to_string())),
             Err(_) => {
@@ -321,6 +327,17 @@ impl Client {
                     gohttp::url_error("POST", &url, Cause::deadline()).text(),
                 ))
             }
+        }
+    }
+}
+
+/// Cancels the exchange when dropped while still armed.
+struct CancelOnDrop(Option<gohttp::Cancel>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel.cancel();
         }
     }
 }
@@ -730,6 +747,80 @@ fn parse_response(raw: &[u8], closed: bool) -> Result<(u16, String, Vec<u8>), St
 mod tests {
     use super::*;
     use crate::gohttp::testwire;
+
+    /// A send whose caller stops waiting (the caller's context cancelled,
+    /// as DiagnosticsHandler.Stop does) ends the exchange in flight: the
+    /// provider sees the connection closed, without waiting for any
+    /// deadline. A send that completes leaves its connection alone.
+    #[tokio::test]
+    async fn an_abandoned_send_closes_its_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (got_request, request_seen) = std::sync::mpsc::channel::<()>();
+        let (closed_tx, closed) = std::sync::mpsc::channel::<Instant>();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let mut seen = Vec::new();
+            loop {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        seen.extend_from_slice(&buf[..n]);
+                        if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let _ = got_request.send(());
+                            // Never answer; wait for the client to go.
+                            loop {
+                                match sock.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = closed_tx.send(Instant::now());
+        });
+        let none = gohttp::proxy::Env {
+            http_proxy: String::new(),
+            https_proxy: String::new(),
+            no_proxy: String::new(),
+            cgi: false,
+        };
+        let client = Client::for_test(
+            "re_x",
+            &format!("http://127.0.0.1:{port}/"),
+            gohttp::ProxySource::Fixed(Arc::new(gohttp::proxy::Config::new(&none))),
+        );
+        let send = tokio::spawn(async move {
+            client
+                .send_until(
+                    "{}".into(),
+                    None,
+                    Some(Instant::now() + Duration::from_secs(30)),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || request_seen.recv_timeout(Duration::from_secs(10)))
+            .await
+            .expect("join")
+            .expect("the request never arrived");
+        let dropped_at = Instant::now();
+        send.abort();
+        let _ = send.await;
+        let closed_at =
+            tokio::task::spawn_blocking(move || closed.recv_timeout(Duration::from_secs(10)))
+                .await
+                .expect("join")
+                .expect("the connection stayed open");
+        assert!(
+            closed_at.duration_since(dropped_at) < Duration::from_secs(2),
+            "{:?}",
+            closed_at.duration_since(dropped_at)
+        );
+    }
 
     /// One e-mail scenario of tools/outbound-vectors.go as its child
     /// process runs it: SendPreparedCategoryEmail `sends` times, 150 ms
