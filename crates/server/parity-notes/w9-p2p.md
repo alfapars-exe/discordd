@@ -169,6 +169,10 @@ order this hub's own server broadcasts; Go has no dispatcher for them, and
 place of the stop sequence (after `voice::shutdown_fanout`, before the
 HTTP drain, long before `close_pool`).
 
+`hub::shutdown` is `shutdown_of(&HUB)`: the body takes the hub it stops, so
+a unit test can run it on a hub of its own (stopping the shared one would
+stop it for every other test in the binary). `Inner::new` builds one.
+
 ### `crates/server/src/game/mod.rs` (wave 13, outside the task's files)
 
 `decode_offer_data` (the decode `hub_offer` used to do) is split out, and
@@ -178,6 +182,13 @@ HTTP drain, long before `close_pool`).
 
 `fully_disconnected` ends with `crate::p2p::handle_disconnect`, after the
 stream clear, as `userFullyDisconnectedCallback` orders them.
+
+Wave 13, second review: `first_connect` prints the two INFO lines of
+`userFirstConnectCallback` that were missing, `user connected as invisible
+(pref_status=offline)` after the offline broadcast and `user connected with
+status from pref_status` (area, user_id, status) after the online-friend
+notifier (`server/init_callbacks.go:175`, `:199`). Found by the new
+`shutdown.mjs` scenario, whose stop records include the second.
 
 ### `crates/server/src/main.rs` (shared file, two lines)
 
@@ -265,24 +276,58 @@ Unit tests cover what a script cannot reach or cannot time:
   and attributes are checked, not that it is written). Wave 13:
   `a_deep_game_join_offer_decodes_to_no_answer_on_the_deep_frame_thread`
   decodes a `d` nested 9,998, 1,000 and 129 levels deep on the deep-frame
-  thread (no answer, as Go) and a valid offer. It shows the decode's result,
-  not where the job runs: that only the decoded input is queued is
-  `hub_offer`'s signature. The check
-  that fails without the fix is the `game.mjs` step, because the overflow
-  ends the process and a unit test cannot catch that.
+  thread (no answer, as Go) and a valid offer. It checks the decode's
+  result only, and passes on the old queueing too.
+  `a_deep_game_join_offer_from_a_game_connection_queues_nothing` (second
+  review) goes through the handler: a connection registered with the hub
+  sends a 9,999-level `game_join_offer` through `handle` (the deep-frame
+  thread) and nothing is queued for its user; a valid offer is queued (the
+  control). A current-thread runtime cannot run a queued job before
+  `busy` is read. With the decode moved back into the job (the old code)
+  it fails ("the deep offer was queued"). It shows where the decode runs,
+  not the overflow itself; the `game.mjs` step shows that.
 - `hub::tests::stop_waits_for_the_running_callback_and_discards_the_queued`
   (wave 13): a user callback that runs for 300 ms is finished when
   `Serial::stop` returns, the two queued behind it never run, one
   submitted afterwards never runs, and a server broadcast still runs.
   Checked against the change: with the wait in `stop` removed the test
-  fails ("returned before the running callback ended").
+  fails ("returned before the running callback ended"). It drives
+  `Serial` only.
+- `hub::tests::hub_shutdown_joins_the_running_callback_before_closing_connections`
+  (second review): `shutdown_of`, the body of `hub::shutdown`, on a hub of
+  the test's own with one registered connection, a user callback running
+  for 300 ms and one queued behind it. When it returns, the callback has
+  ended, and it found the connection still registered and not kicked and
+  sent it a frame, which arrived; the queued one never ran; the
+  connection is removed and kicked; it returns 1. With
+  `hub.serial.stop().await` deleted from `shutdown_of` it fails ("the
+  callback ran to its end with its connection registered and open").
 - `game.mjs` (wave 13): after the replayed offer, alice sends a
   `game_join_offer` whose `d` is nested 9,998 arrays deep (9,999 levels
   with the frame, about 20 KB), then the replayed offer again. Go answers
   the deep one with nothing and the replay as before; the connection stays
   open (`offers.deep`, `offers.replayedAfterDeep`,
   `offers.aliceAfterDeep`). Before the fix the Rust server died at the
-  deep frame and the script failed with ECONNREFUSED.
+  deep frame and the script failed with ECONNREFUSED. Second review: rerun
+  on a release build with only the decode moved back into the job
+  (`rs-mutant-ab.exe`, see below): the script failed with `fetch failed`,
+  ECONNREFUSED on its port, so the server process had ended.
+- `shutdown.mjs` scenario `hubCallback` (second review): bob connects;
+  alice's `users` row is held `FOR NO KEY UPDATE` by a psql session; alice
+  connects, so her first-connect callback reads her row and then waits on
+  `UPDATE users SET status` (`updateHeld` 1); the stop is raised and the
+  row released 1.5 s into it, inside the callback's five seconds
+  (`BroadcastContext`, `server/services/channel_permission_service.go:34`).
+  Go: at the release the process is alive, "hub shut down" is not yet
+  logged and bob's socket is open; then the UPDATE commits, bob gets
+  alice's `presence_update` (online), the hub closes both sockets
+  (`connections_closed` 2), the stop goes on and exits 0. The Rust build
+  matches. Against a release build with `hub.serial.stop().await` deleted
+  (`rs-mutant-ab.exe`) the scenario differs: "hub shut down" is logged
+  before the release, bob's socket has already ended and he gets no
+  presence, and the first-connect line comes after the hub line. Against a
+  build with `hub::shutdown` moved after `close_pool` in `main.rs`
+  (`rs-mutant-c.exe`): see the second-review section.
 
 Existing scripts rerun on both servers after the wave 11 change and again
 after the merge with a5995b65, each identical between Go and Rust:
@@ -392,6 +437,61 @@ the "Not routed" list:
   directory creation, p2p calls, JoinChannel cleanup and MoveUser
 ```
 
+## Review follow-ups (wave 13, second review)
+
+The review of the wave 13 work found no code defect and two checks too
+weak: nothing reached `hub::shutdown` itself, and the deep-offer unit test
+passed on the old queueing.
+
+- **No check covered `hub::shutdown` joining the dispatcher.** Right: the
+  only test drove `Serial::stop`. Go: `server/ws/hub.go:261-298` (flag,
+  `presenceCallbacks.shutdown()`, then collect and close the clients),
+  `server/ws/hub_presence_callbacks.go:279-305`, `server/main.go` (Hub
+  Shutdown before `srv.Shutdown` and `db.Close`). Now two checks:
+  - unit test `hub_shutdown_joins_the_running_callback_before_closing_connections`
+    on `shutdown_of`, the body of `hub::shutdown`. Fails with
+    `hub.serial.stop().await` deleted (release build, recorded).
+  - `shutdown.mjs` scenario `hubCallback`: a first-connect status UPDATE
+    held across the signal. Go and this branch identical. Fails against a
+    release build with `hub.serial.stop().await` deleted (`atRelease`
+    shows "hub shut down" already logged and bob's socket ended; bob gets
+    no presence). Fails against a release build with `hub::shutdown`
+    (and its line) moved after `close_pool` in `main.rs`: "hub shut down"
+    comes after the audit log and backup lines in every scenario's
+    records, and in `ws` one socket ends with ECONNRESET instead of FIN.
+- **The deep-offer unit test passed on the unfixed queueing.** Right. The
+  test is kept and says it checks the decode only. Added
+  `a_deep_game_join_offer_from_a_game_connection_queues_nothing`, through
+  `handle` on a registered connection; it fails with the decode moved back
+  into the job (release build, recorded). The `game.mjs` deep step was
+  rerun against that release build: the server process ended and the
+  script failed with ECONNREFUSED; against this branch it matches Go.
+- **Found while doing so: two INFO lines missing.** The new scenario's
+  records showed Go's `user connected with status from pref_status`
+  (`server/init_callbacks.go:199`) with no Rust line. Fixed in
+  `hub/presence.rs`, with its sibling `user connected as invisible
+  (pref_status=offline)` (`:175`). Check: the `hubCallback` records.
+- **Found, not fixed: a first-connect callback past its five seconds.**
+  Go's callback runs its read and UPDATE under `BroadcastContext` (5 s);
+  past it the statement fails and Go logs `failed to get user for
+  first-connect presence` or `failed to update status on first connect`
+  with the driver's deadline text (`server/init_callbacks.go:147-182`).
+  The Rust callback wraps the whole run in `tokio::time::timeout` and
+  logs nothing when it fires. The `hubCallback` scenario stays inside the
+  five seconds. Matching it needs Go's error text for a pgx statement cut
+  by its context, which this round did not take from the Go binary.
+
+Second-review runs, Go against this branch's release build (copied to
+`rs-fixed.exe`), each script alone on ports 9700-9739: `shutdown.mjs`
+(with `hubCallback`), `game.mjs`, `ws.mjs`, `notifier.mjs`,
+`hub-rest.mjs`, `voice.mjs`, `applog-copy.mjs`, `email.mjs` and
+`voice-gaps.mjs` identical, exit 0 on both. `p2p.mjs` failed on both
+servers in its first run (ECONNREFUSED partway, on each server's own port,
+as in the wave 13 runs above); rerun with the Go binary under another file
+name it was identical, exit 0 on both. `cargo build`, `cargo test` (513
+passed, 2 ignored), `cargo clippy --all-targets -- -D warnings` and
+`cargo fmt --check`, all `--release --offline`, are clean.
+
 ## Review follow-ups (wave 13)
 
 The review of wave 11 (`reviews/w12-p2p.json`) found the branch not ready
@@ -412,11 +512,8 @@ shutdown join.
   `server/ws/hub.go:261-276`, `server/ws/hub_presence_callbacks.go:279-305`,
   `server/main.go:520`. Check: the unit test
   `stop_waits_for_the_running_callback_and_discards_the_queued`, which
-  fails with the wait removed. That the wait ends before the pool closes is
-  read from `main.rs` (`hub::shutdown().await` comes before `close_pool`),
-  not tested. `shutdown.mjs` runs the whole stop sequence on both servers
-  and matches; it is not built to hold a hub callback at the signal, so it
-  shows the sequence still ends as Go's, not the wait itself. The wait
+  fails with the wait removed. (That test drives `Serial` only; the second
+  review's checks below reach `hub::shutdown` and its place in `main.rs`.) The wait
   cannot hang on a client that stopped reading: a callback's frames go out
   through `Client::send_event`, a `try_send` that never waits, as Go's
   `sendEvent` does not.
