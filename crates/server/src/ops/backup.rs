@@ -51,7 +51,11 @@ pub struct Config {
     pub enabled: bool,
     pub hf_token: String,
     pub hf_bucket: String,
-    pub interval: Duration,
+    /// cfg.Backup.Interval: a time.Duration, in nanoseconds. Go computes it
+    /// as `time.Duration(n) * time.Hour` (or `* time.Minute`), which wraps
+    /// for a value of 2562048 hours or more, so it can come out small,
+    /// zero or negative; this keeps Go's number.
+    pub interval: i64,
     pub upload_dir: String,
     pub work_dir: String,
 }
@@ -72,12 +76,14 @@ impl Config {
         let hours = atoi(&or("BACKUP_INTERVAL_HOURS", "1"))
             .map_err(|e| format!("invalid BACKUP_INTERVAL_HOURS: {e}"))?
             .max(1);
-        let mut interval = Duration::from_secs((hours as u64).saturating_mul(3600));
+        const HOUR: i64 = 3_600_000_000_000;
+        const MINUTE: i64 = 60_000_000_000;
+        let mut interval = hours.wrapping_mul(HOUR);
         let minutes = or("BACKUP_INTERVAL_MINUTES", "");
         if !minutes.is_empty() {
             let m = atoi(&minutes).map_err(|e| format!("invalid BACKUP_INTERVAL_MINUTES: {e}"))?;
             if m >= 15 {
-                interval = Duration::from_secs((m as u64).saturating_mul(60));
+                interval = m.wrapping_mul(MINUTE);
             }
         }
         let keep = or("BACKUP_DAILY_KEEP", "");
@@ -499,7 +505,7 @@ impl Backup {
         self.line(format!(
             "enabled bucket={} interval={}",
             cfg.hf_bucket,
-            crate::duration::format_go(cfg.interval)
+            crate::duration::format_go_nanos(cfg.interval)
         ));
         let this = self.clone();
         let handle = tokio::spawn(async move {
@@ -509,7 +515,17 @@ impl Backup {
                 _ = stopped(&mut stop) => return,
             }
             this.run_cycle().await;
-            let period = this.inner.cfg.interval;
+            // time.NewTicker panics on an interval that is not positive;
+            // logx.Go recovers it with an error record and the periodic
+            // goroutine ends after its first cycle. (Go's record carries the
+            // goroutine's stack, which has no Rust equivalent.)
+            let Ok(period) = u64::try_from(this.inner.cfg.interval) else {
+                return this.ticker_panic();
+            };
+            if period == 0 {
+                return this.ticker_panic();
+            }
+            let period = Duration::from_nanos(period);
             let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             // time.Ticker keeps one missed tick and stays on its schedule.
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -524,6 +540,15 @@ impl Backup {
         if let Ok(mut task) = self.inner.task.try_lock() {
             *task = Some(handle);
         }
+    }
+
+    /// logx.Run's record for the recovered `non-positive interval for
+    /// NewTicker` panic.
+    fn ticker_panic(&self) {
+        crate::logx::Rec::error("backup.periodic", "goroutine panic recovered")
+            .str("panic_type", "*errors.errorString")
+            .str("stack", "")
+            .log();
     }
 
     /// Stop: no further cycles, a running `hf` is killed, and the cycle in

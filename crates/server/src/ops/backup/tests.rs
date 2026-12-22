@@ -73,6 +73,17 @@ fn rig_with(
     interval: Duration,
     result: impl Fn(&Invocation) -> (Vec<u8>, Option<String>) + Send + Sync + 'static,
 ) -> Rig {
+    let nanos = i64::try_from(interval.as_nanos()).expect("a Go duration");
+    rig_nanos(enabled, delay, nanos, result)
+}
+
+/// The same with cfg.Backup.Interval as Go's nanoseconds.
+fn rig_nanos(
+    enabled: bool,
+    delay: Duration,
+    interval: i64,
+    result: impl Fn(&Invocation) -> (Vec<u8>, Option<String>) + Send + Sync + 'static,
+) -> Rig {
     let dir = scratch();
     let uploads = dir.join("uploads");
     std::fs::create_dir_all(&uploads).expect("uploads");
@@ -137,7 +148,7 @@ fn config_follows_config_load() {
             enabled: false,
             hf_token: String::new(),
             hf_bucket: "argeinfina/discord".into(),
-            interval: Duration::from_secs(3600),
+            interval: 3_600_000_000_000,
             upload_dir: "./data/uploads".into(),
             work_dir: "/tmp/hichat-backup".into(),
         }
@@ -159,10 +170,10 @@ fn config_follows_config_load() {
         ),
         ("me/b", "/u", "/w")
     );
-    assert_eq!(cfg.interval, Duration::from_secs(6 * 3600));
+    assert_eq!(cfg.interval, 6 * 3_600_000_000_000);
 
     let interval = |pairs: &[(&'static str, &'static str)]| {
-        Config::load(env_of(pairs)).map(|c| c.interval.as_secs())
+        Config::load(env_of(pairs)).map(|c| c.interval / 1_000_000_000)
     };
     // Below one hour is one hour.
     assert_eq!(interval(&[("BACKUP_INTERVAL_HOURS", "0")]), Ok(3600));
@@ -708,4 +719,91 @@ fn a_killed_child_reads_as_its_signal() {
         .expect("kill");
     assert!(status.success());
     assert_eq!(exit_text(child.wait().expect("wait")), "signal: terminated");
+}
+
+/// `time.Duration(n) * time.Hour` (or `* time.Minute`) wraps in Go; the
+/// interval and its "enabled" line are Go's for any value. Vectors from Go.
+#[test]
+fn the_interval_wraps_like_go_durations() {
+    for (key, value, nanos, text) in [
+        (
+            "BACKUP_INTERVAL_HOURS",
+            "2562047",
+            9_223_369_200_000_000_000,
+            "2562047h0m0s",
+        ),
+        (
+            "BACKUP_INTERVAL_HOURS",
+            "2562048",
+            -9_223_371_273_709_551_616,
+            "-2562047h34m33.709551616s",
+        ),
+        (
+            "BACKUP_INTERVAL_HOURS",
+            "5124096",
+            1_526_290_448_384,
+            "25m26.290448384s",
+        ),
+        ("BACKUP_INTERVAL_HOURS", "4611686018427387904", 0, "0s"),
+        (
+            "BACKUP_INTERVAL_HOURS",
+            "9223372036854775807",
+            -3_600_000_000_000,
+            "-1h0m0s",
+        ),
+        (
+            "BACKUP_INTERVAL_MINUTES",
+            "153722867",
+            9_223_372_020_000_000_000,
+            "2562047h47m0s",
+        ),
+        (
+            "BACKUP_INTERVAL_MINUTES",
+            "153722868",
+            -9_223_371_993_709_551_616,
+            "-2562047h46m33.709551616s",
+        ),
+        (
+            "BACKUP_INTERVAL_MINUTES",
+            "307445735",
+            26_290_448_384,
+            "26.290448384s",
+        ),
+    ] {
+        let cfg = Config::load(env_of(&[(key, value)])).expect("loads");
+        assert_eq!(cfg.interval, nanos, "{key}={value}");
+        assert_eq!(
+            crate::duration::format_go_nanos(nanos),
+            text,
+            "{key}={value}"
+        );
+    }
+    assert_eq!(
+        crate::duration::format_go_nanos(i64::MIN),
+        "-2562047h47m16.854775808s"
+    );
+}
+
+/// An interval that is not positive: time.NewTicker panics after the first
+/// cycle, logx.Go recovers it, and no further cycle runs.
+#[tokio::test]
+async fn a_non_positive_interval_ends_the_schedule_after_one_cycle() {
+    for nanos in [0, -3_600_000_000_000] {
+        let rig = rig_nanos(true, Duration::from_millis(20), nanos, |_| {
+            (Vec::new(), None)
+        });
+        rig.backup.start();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rig.calls(), 1, "{nanos}");
+        assert_eq!(
+            rig.lines().first().map(String::as_str),
+            Some(if nanos == 0 {
+                "enabled bucket=team/bucket interval=0s"
+            } else {
+                "enabled bucket=team/bucket interval=-1h0m0s"
+            })
+        );
+        rig.backup.stop().await;
+        assert_eq!(rig.calls(), 1);
+    }
 }
