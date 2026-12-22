@@ -418,9 +418,10 @@ changes above: `game.mjs`, `p2p.mjs`, `shutdown.mjs`, `ws.mjs`,
 the three ALPN `h2` lines and `path-ids.mjs` only in its four retry-after
 lines, both already documented. Three first runs are not counted: in
 `ws.mjs`, `notifier.mjs` and one `game.mjs` the Go server stopped
-answering partway through (ECONNREFUSED) while the Rust one did not;
-the Go server log of one such run ends without a stop record. Rerun with a
-copy of the same Go binary under another file name, all three matched. One
+answering partway through (ECONNREFUSED) while the Rust one did not. The
+cause was not found (the harness deletes the server log); other agents'
+`hichat-go.exe` processes ran at the same time. Rerun with a copy of the
+same Go binary under another file name, all three matched. One
 `shutdown.mjs` run differed in `writeHeld` (Go 2, Rust 1): that count reads
 `pg_stat_activity` for the whole shared test cluster, so another run's
 blocked UPDATE counts too. Rerun, it matched, and the pre-change build gave
