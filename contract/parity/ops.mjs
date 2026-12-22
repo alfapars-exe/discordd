@@ -42,8 +42,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const METRICS = ["go_goroutines 42", "process_resident_memory_bytes 1.5e+06", "livekit_room_total 2", "livekit_participant_total 5",
   "livekit_packet_bytes{direction=\"incoming\"} 1000", "livekit_packet_bytes{direction=\"outgoing\"} 2000", "process_cpu_seconds_total 12.5", ""].join("\n");
 const lkCalls = [];
+// The scrape's request head as it came (Host's port masked): Go writes
+// Host, User-Agent and Accept-Encoding: gzip, nothing else.
+const lkHeads = [];
 const fakeLk = http.createServer((req, res) => {
   lkCalls.push(`${req.method} ${req.url}`);
+  const raw = [];
+  for (let i = 0; i < req.rawHeaders.length; i += 2) raw.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`.replace(/^(Host: 127\.0\.0\.1):\d+$/, "$1:LK"));
+  lkHeads.push(`${req.method} ${req.url} HTTP/${req.httpVersion} | ${raw.join(" | ")}`);
   if (req.url === "/metrics") { res.writeHead(200, { "Content-Type": "text/plain" }); res.end(METRICS); return; }
   res.writeHead(404); res.end();
 });
@@ -61,7 +67,7 @@ const fakeProxy = net.createServer((sock) => {
     buf += d.toString("latin1");
     if (!buf.includes("\r\n\r\n")) return;
     const lines = buf.split("\r\n");
-    proxied.push({ line: lines[0], host: lines.find((l) => /^host:/i.test(l)) ?? null });
+    proxied.push({ line: lines[0], host: lines.find((l) => /^host:/i.test(l)) ?? null, head: lines.slice(1).filter((l) => l !== "") });
     sock.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
   });
 });
@@ -242,12 +248,10 @@ try {
     await waitFor("the collector's error rows", () => appRows(["hetzner API error"]).length >= 3, 20000, 500);
     const hetznerRows = appRows(["hetzner API error"]);
     // The text after the request is the transport's own (the proxy's
-    // refusal), which the two HTTP stacks word differently.
+    // refusal: net/http's "Forbidden"), compared as it is since w13.
     out.withToken.hetznerRows = hetznerRows.map((r) => {
       const m = JSON.parse(r.metadata);
       for (const [k, v] of Object.entries(instances)) if (m.instance_id === v) m.instance_id = k;
-      const cut = /^(Get "https:\/\/api\.hetzner\.cloud\/v1\/servers\/\d+": )(.*)$/.exec(m.err ?? "");
-      if (cut) m.err = `${cut[1]}TRANSPORT`;
       return { ...r, metadata: m };
     }).sort((a, b) => JSON.stringify(a.metadata).localeCompare(JSON.stringify(b.metadata)));
 
@@ -275,6 +279,7 @@ try {
     };
     out.withToken.log = logHas(["Hetzner Cloud API enabled", "disabled (HF_TOKEN not set)"]);
     out.lkCalls = [...new Set(lkCalls)];
+    out.lkHeads = [...new Set(lkHeads)];
   } else if (scenario === "purge") {
     // Seeded rows around the two-day cutoff; the purge runs on tick 24.
     const at = (hours) => `to_char((now() AT TIME ZONE 'UTC') - interval '${hours} hours', 'YYYY-MM-DD HH24:MI:SS')`;

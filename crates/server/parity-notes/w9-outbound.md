@@ -180,7 +180,9 @@ that difference is gone on Linux.
 
 - `lookup_ip` runs the lookup on a helper thread and ends it at the context's deadline or
   cancellation, with Go's `*net.DNSError` texts: `lookup H: no such host`, `lookup H: server
-  misbehaving`, `lookup H: i/o timeout`, `lookup H: operation was canceled`; on Linux with the
+  misbehaving`, `lookup H: i/o timeout` (only for a lookup that ends with the resolver's own
+  timeout; one that the request's deadline or cancellation ends reports the context's error,
+  see w13), `lookup H: operation was canceled`; on Linux with the
   ` on <first nameserver of /etc/resolv.conf>:53` Go's pure resolver adds (127.0.0.1:53 when
   there is none). Windows: `lookup H: getaddrinfow: <text>`.
 - `dial_serial` (Go's `dialSerial` with `partialDeadline`, 2 s sane minimum, first error kept)
@@ -258,8 +260,8 @@ that difference is gone on Linux.
 - `voice.mjs`, `voice-gaps.mjs` and `voice-recheck-pool.mjs` give identical output for Go and
   Rust after the move (their fake LiveKit never redirects and answers Twirp errors in the
   plain form, so the unit tests carry the redirect and decode cases).
-- The metrics scrape (`voice/metrics.rs`) and the Hetzner client still use the one-shot
-  exchange; those files are outside this task.
+- The metrics scrape (`voice/metrics.rs`) and the Hetzner client moved onto `gohttp` in w13
+  (below); the one-shot exchange is gone.
 
 ### Still different after w12
 
@@ -270,12 +272,114 @@ that difference is gone on Linux.
 - **A deadline that falls exactly between the semaphore and the context check** of a preview
   flight: Go returns the raw `context.DeadlineExceeded` there (500); Rust answers 504. A
   window of one statement.
-- **Stopping the diagnostics and delivery sends at shutdown**: Go cancels them through the
-  lifecycle context (`server/main.go`); the Rust client cancels on drop, but the wiring belongs
-  in `main.rs` and `diagnostics/mod.rs`, outside this task.
+- **Stopping the diagnostics and delivery sends at shutdown**: wired in w13 (below).
 - **Linux texts** (lower-cased errno strings, the nameserver suffix, `read: connection reset
   by peer`) are written from Go's source and unit-tested through `os_text_for` and
   `dns_error_text`, but this machine has no Linux target, so the Linux build was not compiled.
+
+## w13 (`server/w12-net`, from 8bd70514): the review of w12
+
+Base 8bd70514 merged (77087cef): both sides' `resend.rs` kept (HEAD's `gohttp::CancelOnDrop`,
+the base's `canceled_text` and `diagnostics_canceled_text`, both abandonment tests).
+
+### Fixed
+
+- **A lookup or dial that the request's context outlives** (`gohttp/transport.rs`
+  `round_trip`): Go's `getConn` returns `context.Cause(treq.ctx)` the moment the context is
+  done (`net/http/transport.go:1634-1655`), bare, whatever the dial says later. Rust maps the
+  dial's failure to the context's error when the context is done. Check: test
+  `a_context_that_ends_first_is_the_answer`, five `ctxend` vectors from
+  `tools/outbound-vectors.go ctx` (client timeout, cancel, wrapped context, wrapped context
+  just before the client, a body read); fails without the fix with
+  `dial tcp: lookup stall.test: i/o timeout (Client.Timeout ...)`.
+- **didTimeout** (`gohttp/mod.rs` `do_`): `setRequestCancel` (`net/http/client.go:358-421`).
+  A failure while the request waits for its connection is judged at the context's deadline
+  (getConn answers then; a client timer due a moment later has not fired); once on a
+  connection Go waits for the reader, and the timer has fired by then (outbound `diag timeout`
+  keeps `(Client.Timeout exceeded while awaiting headers)`). The body's
+  `(Client.Timeout or context cancellation while reading body)` is added only when the
+  client's deadline is not after the context's. Check: the vector "lookup outlives the context
+  just before the client, wrapped" fails with the clock-only rule; `outbound.mjs`
+  `diag timeout` fails if the context-deadline rule is applied to every phase.
+- **"no such host" on a non-English Windows** (`gohttp/net.rs` `dns_error_text`): from the
+  error code as `winError` does (`net/lookup_windows.go:31-36`: 11001, 9003, 9501), any other
+  code `getaddrinfow: <text>`. Check: `dns_error_texts` (Turkish text with 11001, 11004).
+- **`os_text`** (`gohttp/net.rs`, and `ops/backup.rs` through it): Go's `zerrors_linux` table
+  (`syscall/syscall_unix.go:110-118`), 73 is `RFS specific error`, 133 is `errno 133` on
+  amd64 and `memory page has hardware error` on arm64. New `gohttp/errno.rs`; check
+  `errno_texts_are_gos_table` against `tests/errno_linux_go_vectors.txt` (282 lines from
+  `tools/errno-vectors.go`, which parses Go's own source files).
+- **`decoder_read`** (`email/resend.rs`): the buffer is zeroed once as it grows, not on every
+  read. Check: `decoder_read_zeroes_each_byte_once` (a one-byte reader over 20 kB zeroes
+  32768 bytes; the old code zeroed per read).
+- **Hetzner client** (`ops/hetzner.rs`) on `gohttp`, as hcloud-go v2.53.0's `&http.Client{}`
+  (`hcloud/client.go:277`): `resend::default_transport()` (ProxyFromEnvironment, keep-alive,
+  gzip), no client timeout, net/http's redirects; the body read before any status rule and its
+  error returned bare (`client.go:384-397`); a network error with `Timeout()` retried
+  (`client_handler_retry.go`); a wait the context ends returns the last error; a cancelled call
+  shuts its socket at once. Checks against `tools/hetzner-vectors.go` (hcloud-go itself
+  against local fakes): `the_proxy_tunnel_names_the_hetzner_api` (`Get "...": Forbidden`, the
+  CONNECT head with `User-Agent: Go-http-client/1.1`),
+  `redirects_are_followed_as_net_http_follows_them` (Referer, `stopped after 10 redirects`
+  after 10 requests), `a_body_that_ends_early_is_the_bare_read_error` (`unexpected EOF` for
+  200 and 503), `a_cancelled_call_releases_its_socket_at_once`; `ops.mjs` no longer masks the
+  transport text and records the proxy's whole head.
+- **LiveKit /metrics** (`voice/metrics.rs`) on `gohttp`: the admin route's 5 s and the
+  collector's 10 s clients, each over a transport of its own as
+  `&http.Transport{TLSClientConfig: liveKitTLSConfig()}` (`livekit_admin_service.go:92`,
+  `metrics_collector.go:107`): no proxy, no ALPN, no dial or handshake limit, no idle limit
+  (`IdleConnTimeout` is now a `Transport` field). Head `GET /metrics HTTP/1.1`, Host,
+  `User-Agent: Go-http-client/1.1`, `Accept-Encoding: gzip` (was `Connection: close`, no
+  Accept-Encoding). Checks: `the_scrape_goes_out_as_go_sends_it` (head, gzip, connection
+  reused), `ops.mjs` `lkHeads`.
+- **The one-shot path** in `email/resend.rs` (Target, exchange, proxy_for, ProxyEnv,
+  head_field, its TLS config) and `voice::livekit::target`/`http` are removed.
+- **Cancellation on Windows** (`gohttp/transport.rs` `Timed`): the shutdown a cancel sends
+  does not end a blocked receive on Windows while the peer keeps the connection, so a read or
+  write under a cancel waits in 50 ms slices and looks at the cancel between them. Check:
+  `a_request_in_flight_ends_when_its_context_is_cancelled` (20 s without, under 2 s with).
+- **stopEmailDelivery** (`email/delivery.rs`, `main.rs`): `EmailDeliveryService.Start`
+  (`services/email_delivery.go:291-311`) runs under a worker context that the stop cancels;
+  every statement and the send of a batch run under it, so a batch in flight fails through its
+  own error paths, is logged as `email delivery batch incomplete`, and the loop returns. Same
+  order as Go's `main.go` (after the friend anniversaries). Rust joins the worker after the
+  cancel (Go does not wait); the batch ends at its next statement, so the join is short.
+  Check: `a_stop_ends_the_batch_in_flight_and_the_worker` (a database that never answers: the
+  batch and the worker end within 2 s of the stop; without the fix the worker never returns).
+- **Diagnostics.Stop** was already wired (`diagnostics/mod.rs`, `handlers/diagnostics.go:124-130`).
+
+### Still different after w13
+
+- **Go's detached dial**: when getConn gives up, Go's dial goes on (`WithoutCancel`) and its
+  connection may be pooled; Rust's dial ends with the request. Not observable in the texts.
+- **Racy Go cases** left out of the vectors: a client deadline just before the context's,
+  behind a wrapper, gives either `context deadline exceeded` or
+  `net/http: request canceled while waiting for connection`, with or without the suffix,
+  from the same binary.
+- **`LIVEKIT_INSECURE_TLS`** is not ported: the metrics clients always verify.
+- **`metricsCollector.Stop`'s `CloseIdleConnections`** is not called (`voice/collector.rs` is
+  outside this task); the idle connections go when the process does.
+
+### Parity (w13)
+
+Each script alone, Go (`hichat-go.exe`) then Rust, on 9740-9773, diffed:
+
+- `outbound`: 3 lines, the documented `h2` ALPN offers. (A first Rust run gave a fourth line,
+  `diag timeout` without its `(Client.Timeout exceeded while awaiting headers)`, when the
+  context-deadline rule of didTimeout applied to every phase; fixed in f135d16b.)
+- `email`, `diagnostics`, `messages-extras`, `voice`, `voice-recheck-pool`, `shutdown`,
+  `lifecycle`, `verification-provider` (with dummy `RESEND_API_KEY`/`RESEND_FROM` and
+  `HTTPS_PROXY` at a closed port): identical.
+- `voice-gaps`: identical (the documented line did not appear).
+- `w8-admin`: identical, `undecodable2xx` included. A first run differed in one count,
+  `livekit_metrics_history` 2 against 3: the collector's passes during the run, a matter of
+  how long the run took; the second run was identical.
+- `ops`: identical, with the Hetzner transport text no longer masked (`Get
+  "https://api.hetzner.cloud/v1/servers/N": Forbidden` from both), the proxy's whole CONNECT
+  head, and the new `lkHeads` (`GET /metrics HTTP/1.1 | Host | User-Agent:
+  Go-http-client/1.1 | Accept-Encoding: gzip` from both). The first Go run stopped at
+  "timed out waiting for the first tick" (the telemetry ticker, untouched here); the second
+  Go run was identical to Rust.
 
 ## Lines that are now false
 

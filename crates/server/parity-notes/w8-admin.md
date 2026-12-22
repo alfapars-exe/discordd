@@ -193,9 +193,10 @@ The review's points and what was done:
 ## How it was verified
 
 `contract/parity/w8-admin.mjs`, Go on 9660 and Rust on 9670, fakes on
-9664/9674 (Resend) and 9668/9678 (LiveKit). **Result: identical except
-the `undecodable2xx` key**, which records the one difference this branch
-could not fix (see "What still differs"). Three Go runs gave the same bytes.
+9664/9674 (Resend) and 9668/9678 (LiveKit). **Result then: identical except
+the `undecodable2xx` key** (see "What still differs"). Three Go runs gave the
+same bytes. Since the e-mail client moved onto `gohttp` (w9/w12, merged at
+8bd70514) the `undecodable2xx` key is identical too (w13 run, 9750/9751).
 
 Run against the build before the fixes (bbe653af), the same script
 differs in the time-limit case as well: the deletion answers after 14 s
@@ -304,28 +305,22 @@ password, reset and MFA state, Go reads it) passes.
 
 ## What still differs, and why
 
-- **The Resend client's known differences stay** (`email-notify-export.md`):
-  `Connection: close` on every request, no redirects, only plain
-  `http://` proxies. A transport failure (refused connection, timeout)
-  therefore puts a different text after
-  `failed to send platform ban notification: ` in the log row. The four
-  provider answers above give the same text.
+- **The Resend client's differences of the time** (`Connection: close`, no
+  redirects, plain `http://` proxies only, so a different transport text
+  after `failed to send platform ban notification: `) are gone: the client
+  is `gohttp` since w9/w12 (`w9-outbound.md`). HTTP/2 is the one left.
 - **A 409 `invalid_idempotent_request` answer to a notice.** Go's text is
   `…: Post "<url>": provider rejected immutable email payload`; Rust
   leaves out the `Post "<url>": ` part. The notices carry no idempotency
   key, so the provider has no reason to answer this.
-- **A 2xx provider answer that does not decode.** Go logs the JSON
-  decoder's own text after `failed to send platform ban notification: `
-  (resend-go `Perform`, `resend.go:205-216`): `EOF` for an empty body,
-  `unexpected EOF` for a cut one,
-  `invalid character 'o' looking for beginning of value`,
-  `json: cannot unmarshal number into Go struct field SendEmailResponse.id of type string`,
-  `json: cannot unmarshal array into Go value of type resend.SendEmailResponse`.
-  Rust logs `undecodable provider response` for all five
-  (`src/email/resend.rs:177`). Which answers fail and which succeed is
-  the same. The file belongs to another change; the script's
-  `undecodable2xx` key differs until it is fixed there. The hard-delete
-  and server-delete notices share the code.
+- **A 2xx provider answer that does not decode** (fixed since): Go logs the
+  JSON decoder's own text after `failed to send platform ban notification: `
+  (resend-go `Perform`, `resend.go:205-216`): `EOF`, `unexpected EOF`,
+  `invalid character 'o' looking for beginning of value`, the two
+  `json: cannot unmarshal ...` texts. Rust used to log
+  `undecodable provider response` for all five; `email/resend.rs` now gives
+  Go's texts (`perform`, `godecode`), and the `undecodable2xx` key is
+  identical.
 - **The ban notice when the admin's client hangs up during the send.**
   Go sends with the request's context (`admin_user_service.go:117`), so
   the send is cancelled and one `failed to send ban notification email`
