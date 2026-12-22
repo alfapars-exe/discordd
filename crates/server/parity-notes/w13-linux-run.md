@@ -494,6 +494,16 @@ Windows (`hichat-go.exe` on 9962, this branch's release build on 9972):
 | `outbound` | 3 lines: Go offers ALPN `h2` (w9-outbound.md). A run under the same load also differed in the text and the time of one 65 s timeout. |
 | `forms` | 8 lines, all inside its `knownDifferences` |
 
+Second round, on Windows (same ports, each server alone):
+`uploads-expressions`, `media-uploads`, `admin-badges-users`,
+`admin-delete`, `messages-extras`, `diagnostics`, `email`, `hub-rest` and
+`verification-provider` are identical. `outbound`: the 3 `h2` lines. Its
+first run also differed in the text of the one minute timeout: that time Go
+wrote `context deadline exceeded` without `(Client.Timeout exceeded while
+awaiting headers)`; Rust's text was the usual one. Rerun, both were the
+usual one. The other scripts of the table were not run again. After these
+runs only a source comment and this note changed.
+
 ## Not run
 
 - The log stream's records: another group's work.
