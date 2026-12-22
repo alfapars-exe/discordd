@@ -24,7 +24,7 @@ pub mod testwire;
 mod transport;
 
 pub use transport::{Body, DialFn, ProxySource, Transport, default_dial};
-pub(crate) use transport::{no_such_host, os_text};
+pub(crate) use transport::{lookup_host, os_text};
 
 use crate::msgextras::gourl::Url;
 use std::net::TcpStream;

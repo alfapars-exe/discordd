@@ -21,7 +21,7 @@
 use super::gourl::{self, Url};
 use crate::gohttp::{self, Cause, Ctx};
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,27 +105,16 @@ fn blocked(what: &str) -> Cause {
     Cause::tagged(BLOCKED, format!("{BLOCKED}: {what}"))
 }
 
-/// net.DefaultResolver.LookupIPAddr: an IP literal is itself. The error is
-/// Go's `lookup HOST: no such host`; an empty name is refused before any
-/// server is asked, so only a name that was looked up names the resolver's
-/// server (Linux; `gohttp::no_such_host`).
+/// net.DefaultResolver.LookupIPAddr: an IP literal is itself; any other
+/// name goes through `gohttp::lookup_host`, whose error is Go's DNSError
+/// text (`lookup HOST: no such host`, on Linux with the resolver's server
+/// when one was asked).
 fn lookup(host: &str) -> Result<Vec<IpAddr>, Cause> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![ip]);
     }
-    if host.is_empty() {
-        return Err(Cause::new("lookup : no such host"));
-    }
-    let none = || Cause::new(crate::gohttp::no_such_host(host));
-    let ips: Vec<IpAddr> = (host, 0)
-        .to_socket_addrs()
-        .map_err(|_| none())?
-        .map(|a| a.ip())
-        .collect();
-    if ips.is_empty() {
-        return Err(none());
-    }
-    Ok(ips)
+    let addrs = crate::gohttp::lookup_host(host, 0).map_err(Cause::new)?;
+    Ok(addrs.into_iter().map(|a| a.ip()).collect())
 }
 
 /// The transport's DialContext.

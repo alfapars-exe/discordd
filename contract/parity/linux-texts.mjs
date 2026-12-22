@@ -4,7 +4,10 @@
 //           for: a resolver that does not answer, a refused connection, no
 //           route to the host, a connection reset by the peer, and a name the
 //           resolver says does not exist (NXDOMAIN, with the resolv.conf
-//           server in Go's text); then the link preview of such a name
+//           server in Go's text), and names Go's resolver refuses before
+//           asking any server (isDomainName: no server in the text; glibc
+//           would read the numeric one as 127.0.0.1); then the link
+//           preview of such names
 //   mime    Content-Type of /static/landing/f<ext> for every extension of the
 //           image's /usr/share/mime/globs2 and /etc/mime.types (and an upper
 //           case variant), first with globs2, then with /usr/share/mime
@@ -71,6 +74,8 @@ try {
       ["no route to host", "http://172.17.255.250/", true],
       ["reset by peer", `http://127.0.0.1:${port + 1}/`, true],
       ["no such host", "http://nosuch.hichat.test/", true],
+      ["not a domain name", "http://a..b/", true],
+      ["not a domain name, numeric", "http://2130706433/", true],
     ];
     for (const [name, base, fakes] of cases) {
       if (fakes) await startFakes(); else stopFakes();
@@ -78,14 +83,25 @@ try {
       out.errno[name] = await diag();
     }
     // The link preview's own lookup (net.DefaultResolver.LookupIPAddr in
-    // Go): a name the fake resolver says does not exist. The answer, and
-    // the request's diagnostic record if one is written.
-    const preview = await fetch(`${h.base}/api/link-preview?url=${encodeURIComponent("https://nosuch-preview.hichat.test/x")}`, { headers: as("u00") });
-    const previewBody = await preview.text();
-    await sleep(2500);
-    out.errno["link preview, no such host"] = { status: preview.status, body: h.anon(previewBody),
-      rows: h.anon(mask(q(`SELECT level, message, metadata FROM app_logs WHERE metadata::text LIKE '%nosuch-preview%' ORDER BY message`)))
-        .replace(/"duration_ms":"\d+"/g, '"duration_ms":"N"') };
+    // Go): a name the fake resolver says does not exist, then names Go
+    // refuses before asking it. The answer, and the request's diagnostic
+    // record if one is written.
+    const previews = [
+      ["link preview, no such host", "https://nosuch-preview.hichat.test/x", "nosuch-preview"],
+      ["link preview, a..b", "https://a..b/x", "a..b"],
+      ["link preview, foo-.example", "https://foo-.example/x", "foo-.example"],
+      ["link preview, 2130706433", "http://2130706433/x", "2130706433"],
+    ];
+    await startFakes();
+    for (const [name, url, key] of previews) {
+      q(`DELETE FROM app_logs`);
+      const preview = await fetch(`${h.base}/api/link-preview?url=${encodeURIComponent(url)}`, { headers: as("u00") });
+      const previewBody = await preview.text();
+      await sleep(2500);
+      out.errno[name] = { status: preview.status, body: h.anon(previewBody),
+        rows: h.anon(mask(q(`SELECT level, message, metadata FROM app_logs WHERE metadata::text LIKE '%${key}%' ORDER BY message`)))
+          .replace(/"duration_ms":"\d+"/g, '"duration_ms":"N"') };
+    }
     stopFakes();
   }
 
