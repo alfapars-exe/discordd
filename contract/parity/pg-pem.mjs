@@ -6,8 +6,11 @@
 // every session the server holds, with its TLS state and client certificate.
 //
 // The certificates are the fixture's own, taken from the paths in
-// HICHAT_E2E_POSTGRES_DSN when the script runs; none is made or stored here.
-// "Wrong" material is the same files in the wrong place. No case needs a
+// HICHAT_E2E_POSTGRES_DSN when the script runs; none is stored here. "Wrong"
+// material is the same files in the wrong place, and two self-signed client
+// certificates the fixture container's openssl makes. Not here, because the
+// Rust server refuses them on purpose: the settings sqlx cannot follow (unit
+// tests in pgconfig.rs) and some key types (w13-pg-pem.md). No case needs a
 // name server. Everything a server prints is searched for the password and
 // for the PEM contents, and its temporary directory for PEM files.
 // Usage: node contract/parity/pg-pem.mjs <server-exe> <port> [children]
@@ -16,10 +19,12 @@
 // find in their environment, by name only. `yt-dlp` and `hf` are stubs.
 // Uses <port> and <port>+1. Needs HICHAT_E2E_POSTGRES_DSN and
 // HICHAT_E2E_PG_CONTAINER (harness.mjs).
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { X509Certificate } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { dirname, join, resolve } from "node:path";
+import tls from "node:tls";
 import { open } from "./harness.mjs";
 import { wsClients } from "./wsclient.mjs";
 
@@ -40,6 +45,17 @@ full.password = "never-print-this-password";
 const [CA, CERT, KEY] = [files.ca, files.cert, files.key].map((f) => readFileSync(f, "utf8"));
 // The server's own key: a good key that is not the client's.
 const OTHER_KEY = readFileSync(join(dirname(files.key), "server.key"), "utf8");
+// A client certificate that is its own authority, with its key.
+const selfSigned = (subject) => {
+  const r = spawnSync("docker", ["exec", process.env.HICHAT_E2E_PG_CONTAINER, "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+    "-nodes", "-days", "2", "-subj", subject, "-addext", "extendedKeyUsage=clientAuth", "-keyout", "/dev/stdout", "-out", "/dev/stdout"], { encoding: "utf8" });
+  const [cert, key] = ["CERTIFICATE", "PRIVATE KEY"].map((l) => r.stdout?.match(new RegExp(`-----BEGIN ${l}-----[^-]+-----END ${l}-----\\n`))?.[0]);
+  if (!cert || !key) throw new Error("openssl made no certificate");
+  return [cert, key];
+};
+const OTHER_CA = selfSigned(`/CN=${decodeURIComponent(full.username)}`);
+const SAME_NAME_CA = selfSigned(`/${new X509Certificate(CA).subject.split("\n").join("/")}`);
+const FILE_PASSWORD = "never-print:this\\either";
 const pems = (ca = CA, cert = CERT, key = KEY) => ({ HICHAT_PG_CA_PEM: ca, HICHAT_PG_CERT_PEM: cert, HICHAT_PG_KEY_PEM: key });
 // The fixture's DSN with another query string (and other parts, if given).
 const dsn = (query = "sslmode=verify-full", edit = () => {}) => {
@@ -55,8 +71,8 @@ const PLAIN = dsn();
 // ---- what must never be printed: the password, the DSN, each line of
 // base64 of every certificate and key, and the start of a PEM as the
 // decimal bytes a derived Debug would show.
-const secrets = [full.password, full.host + full.pathname + "?", "-----BEGIN", "45, 45, 45, 45, 45, 66",
-  ...[CA, CERT, KEY, OTHER_KEY].flatMap((p) => p.split(/\r?\n/).filter((l) => l.length > 20 && !l.startsWith("-----")))];
+const secrets = [full.password, "never-print", full.host + full.pathname + "?", "-----BEGIN", "45, 45, 45, 45, 45, 66",
+  ...[CA, CERT, KEY, OTHER_KEY, ...OTHER_CA, ...SAME_NAME_CA].flatMap((p) => p.split(/\r?\n/).filter((l) => l.length > 20 && !l.startsWith("-----")))];
 const leaks = [];
 const watch = (name, text) => { for (const s of secrets) if (text.includes(s)) { leaks.push(name); return; } };
 
@@ -214,6 +230,11 @@ try {
   await fails("literalBackslashN", { DATABASE_URL: PLAIN, ...pems(oneLine(CA), oneLine(CERT), oneLine(KEY)) });
   await fails("spacesForNewlines", { DATABASE_URL: PLAIN, ...pems(spaces(CA), spaces(CERT), spaces(KEY)) });
   await fails("wrongCa", { DATABASE_URL: PLAIN, ...pems(CERT) });
+  // A client certificate from another authority. Go does not send one whose
+  // issuer the server does not name, so the server misses it. One with the
+  // issuer's name but another key (an authority made anew) it sends.
+  await fails("clientOfAnotherCa", { DATABASE_URL: PLAIN, ...pems(CA, ...OTHER_CA) });
+  await fails("clientOfAnotherCaSameName", { DATABASE_URL: PLAIN, ...pems(CA, ...SAME_NAME_CA) });
   await fails("wrongHostName", { DATABASE_URL: dsn("sslmode=verify-full", (u) => { u.hostname = "localhost"; }), ...pems() });
   await fails("wrongUser", { DATABASE_URL: dsn("sslmode=verify-full", (u) => { u.username = "someone_else"; }), ...pems() });
   await fails("noSuchDatabase", { DATABASE_URL: dsn("sslmode=verify-full", (u) => { u.pathname = "/no_such_database"; }), ...pems() });
@@ -271,6 +292,67 @@ try {
   await serves("runtimeParameters", { DATABASE_URL: dsn("sslmode=verify-full&connect_timeout=5&search_path=public&application_name=other&timezone=Asia/Tokyo&target_session_attrs=any"), ...pems() });
   await serves("queryOverridesParts", { DATABASE_URL: dsn(`sslmode=verify-full&host=${full.hostname}&port=${full.port}&dbname=${full.pathname.slice(1)}&user=${full.username}&password=${full.password}`,
     (u) => { u.hostname = "10.255.255.1"; u.port = "1"; u.pathname = "/other"; u.username = "nobody"; u.password = "nothing"; }), ...pems() });
+  await serves("preferStandby", { DATABASE_URL: dsn("sslmode=verify-full&target_session_attrs=prefer-standby"), ...pems() });
+  await serves("sslnegotiationUnknown", { DATABASE_URL: dsn("sslmode=verify-full&sslnegotiation=nonsense"), ...pems() });
+  await fails("emptyCertmodeVariable", { DATABASE_URL: PLAIN, ...pems(), PGSSLCERTMODE: "" });
+  // Go's first query fails without a statement cache, after the ping.
+  for (const n of ["0", "-1", "x"]) await fails(`statementCache:${n}`, { DATABASE_URL: dsn(`sslmode=verify-full&statement_cache_capacity=${n}`), ...pems() });
+  await fails("statementCache:0:nobodyListens", { DATABASE_URL: dsn("sslmode=verify-full&statement_cache_capacity=0", (u) => { u.port = String(Number(port) + 1); }), ...pems() });
+  // A fragment ends up in the last value of the query Go writes: a path, or
+  // the setting that sorts after it.
+  await fails("fragment", { DATABASE_URL: `${PLAIN}#x`, ...pems() });
+  await serves("fragmentAfterTimezone", { DATABASE_URL: `${PLAIN}&timezone=UTC#x`, ...pems() });
+  await serves("emptyFragment", { DATABASE_URL: `${PLAIN}#`, ...pems() });
+  {
+    // Password files, against a server that asks for the password in clear
+    // text (inside TLS) and refuses it: which one arrived?
+    const got = new Set();
+    const asks = net.createServer((raw) => {
+      raw.on("error", () => {});
+      raw.once("data", () => {
+        raw.write("S");
+        const s = new tls.TLSSocket(raw, { isServer: true, cert: readFileSync(join(dirname(files.key), "server.crt")), key: OTHER_KEY });
+        s.on("error", () => {});
+        s.once("data", () => {
+          s.write(Buffer.from([0x52, 0, 0, 0, 8, 0, 0, 0, 3]));
+          s.once("data", (d) => {
+            const p = d.subarray(5, -1).toString("utf8");
+            got.add(p === FILE_PASSWORD ? "the file's" : p === full.password ? "the DSN's" : p === "" ? "empty" : "another");
+            const body = Buffer.from("SFATAL\0VFATAL\0C28P01\0Mno\0\0");
+            const head = Buffer.from([0x45, 0, 0, 0, 0]);
+            head.writeInt32BE(body.length + 4, 1);
+            s.end(Buffer.concat([head, body]));
+          });
+        });
+      });
+    });
+    await new Promise((r) => asks.listen(Number(port) + 1, "127.0.0.1", r));
+    const home = join(h.runDir, "home");
+    mkdirSync(join(home, "postgresql"), { recursive: true });
+    const line = `127.0.0.1:${Number(port) + 1}:${full.pathname.slice(1)}:${decodeURIComponent(full.username)}:${FILE_PASSWORD.replace(/[\\:]/g, "\\$&")}\n`;
+    const good = join(home, "good");
+    const none = join(home, "none");
+    writeFileSync(good, `# comment\nmalformed\nother:*:*:*:wrong\n${line}*:*:*:*:late\n`);
+    writeFileSync(none, `other:*:*:*:wrong\n#${line}`);
+    const to = (extra = "", password = "") => dsn(`sslmode=verify-full${extra}`, (u) => { u.port = String(Number(port) + 1); u.password = password; });
+    const passfile = (f) => `&passfile=${encodeURIComponent(f)}`;
+    for (const [name, env] of [
+      ["inDsn", { DATABASE_URL: to(passfile(good)) }],
+      ["inVariable", { DATABASE_URL: to(), PGPASSFILE: good }],
+      ["dsnBeforeVariable", { DATABASE_URL: to(passfile(none)), PGPASSFILE: good }],
+      ["passwordBeforeFile", { DATABASE_URL: to(passfile(good), full.password) }],
+      ["missing", { DATABASE_URL: to(passfile(join(home, "missing"))) }],
+      ["noDefault", { DATABASE_URL: to() }],
+      ["default", { DATABASE_URL: to() }],
+      ["noFallBackToDefault", { DATABASE_URL: to(), PGPASSFILE: none }],
+    ]) {
+      if (name === "default") for (const f of [join(home, "postgresql", "pgpass.conf"), join(home, ".pgpass")]) copyFileSync(good, f);
+      got.clear();
+      await fails(`passfile:${name}`, { APPDATA: home, HOME: home, ...pems(), ...env });
+      out[`passfile:${name}`].password = [...got].join();
+    }
+    asks.close();
+  }
   // The pool settings are read after the TLS material.
   await fails("badPoolLimit", { DATABASE_URL: PLAIN, ...pems(), POSTGRES_MAX_OPEN_CONNS: "x" });
   await fails("badPoolAndBadPem", { DATABASE_URL: PLAIN, ...pems("x"), POSTGRES_MAX_OPEN_CONNS: "x" });

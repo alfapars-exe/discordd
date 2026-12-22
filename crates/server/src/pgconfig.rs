@@ -44,13 +44,26 @@ const FALLBACK: ConfigError =
 
 type Settings = BTreeMap<String, String>;
 
+/// What the server connects with. No Debug, like the options it holds.
+pub struct Target {
+    pub options: PgConnectOptions,
+    /// The same without the client certificate, when no certificate of its
+    /// chain names one of the given CAs as its issuer. crypto/tls does not
+    /// send such a certificate to a server that does not accept its issuer
+    /// (CertificateRequestInfo.SupportsCertificate); rustls always sends it,
+    /// and the server ends the handshake. See `db::ping_with_retry`.
+    pub without_certificate: Option<PgConnectOptions>,
+    /// statement_cache_capacity of zero or less: every query of pgx fails.
+    pub no_statements: bool,
+}
+
 /// openPostgres up to the pool: Go's checks in Go's order. An empty variable
 /// counts as unset, as with os.Getenv.
 pub fn connect_options(
     dsn: &str,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<PgConnectOptions, ConfigError> {
-    let env = |name: &str| env(name).filter(|v| !v.is_empty());
+    raw_env: impl Fn(&str) -> Option<String>,
+) -> Result<Target, ConfigError> {
+    let env = |name: &str| raw_env(name).filter(|v| !v.is_empty());
     let mut url = gourl::parse(dsn.as_bytes()).ok_or(NOT_A_URL)?;
     if url.scheme != b"postgres" && url.scheme != b"postgresql" {
         return Err(NOT_A_URL);
@@ -83,7 +96,7 @@ pub fn connect_options(
     }
 
     let from_dsn = url_settings(&dsn).ok_or(INVALID)?;
-    let mut settings = env_settings(env);
+    let mut settings = env_settings(&raw_env);
     settings.extend(from_dsn.clone());
     let config = parse_config(&settings, pems).ok_or(INVALID)?;
     let [(host, port)] = config.hosts.as_slice() else {
@@ -93,14 +106,14 @@ pub fn connect_options(
         return Err(FALLBACK);
     };
 
-    // sqlx looks the password file up, and takes `options` as it stands, only
-    // while it parses a URL, so the settings go through one. (It reads
-    // PGOPTIONS itself.)
-    let mut target = format!("postgres:///?port={port}");
+    // sqlx takes `options` as it stands only while it parses a URL, so the
+    // settings go through one. (It reads PGOPTIONS itself.) A password, even
+    // an empty one, keeps sqlx from its own password file lookup, which
+    // differs from Go's and logs lines of the file.
+    let mut target = format!("postgres:///?port={port}&password=");
     for (key, name) in [
         ("host", "host"),
         ("user", "user"),
-        ("password", "password"),
         ("database", "dbname"),
         ("options", "options"),
     ] {
@@ -119,13 +132,27 @@ pub fn connect_options(
         .ssl_mode(PgSslMode::VerifyFull)
         .ssl_root_cert_from_pem(tls.roots)
         .application_name(crate::db::APPLICATION_NAME);
-    if let Some((cert, key)) = tls.client {
-        options = options
-            .ssl_client_cert_from_pem(cert)
-            .ssl_client_key_from_pem(key);
-    }
-    if let Some(capacity) = config.statement_cache {
-        options = options.statement_cache_capacity(capacity);
+    let password = match settings.get("password").filter(|v| !v.is_empty()) {
+        Some(password) => password.clone(),
+        None => {
+            let path = settings.get("passfile").cloned();
+            path.or_else(|| default_passfile(env))
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|file| {
+                    let (port, user) = (port.to_string(), options.get_username());
+                    let database = options.get_database().unwrap_or("");
+                    find_password(
+                        &String::from_utf8_lossy(&file),
+                        [host, &port, database, user],
+                    )
+                })
+                .unwrap_or_default()
+        }
+    };
+    options = options.password(&password);
+    let no_statements = config.statement_cache.is_some_and(|n| n <= 0);
+    if let Some(capacity) = config.statement_cache.filter(|n| *n > 0) {
+        options = options.statement_cache_capacity(capacity as usize);
     }
     // Every parameter pgx does not know is one for the server.
     options = options.options(
@@ -135,8 +162,57 @@ pub fn connect_options(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .chain([("timezone", "UTC")]),
     );
-    Ok(options)
+    let mut without_certificate = None;
+    if let Some(client) = tls.client {
+        if !client.issuer_is_a_root {
+            without_certificate = Some(options.clone());
+        }
+        options = options
+            .ssl_client_cert_from_pem(client.chain)
+            .ssl_client_key_from_pem(client.key);
+    }
+    Ok(Target {
+        options,
+        without_certificate,
+        no_statements,
+    })
 }
+
+/// The passfile of defaultSettings.
+fn default_passfile(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let (home, file) = if cfg!(windows) {
+        ("APPDATA", "postgresql\\pgpass.conf")
+    } else {
+        ("HOME", ".pgpass")
+    };
+    let path = std::path::Path::new(&env(home)?).join(file);
+    path.into_os_string().into_string().ok()
+}
+
+/// jackc/pgpassfile v1.0.0: the password of the first line whose other four
+/// fields are `*` or equal to `wanted` (host, port, database, user). Unlike
+/// libpq it does not look at the file's permissions.
+fn find_password(file: &str, wanted: [&str; 4]) -> Option<String> {
+    file.lines().find_map(|line| {
+        let line = line.trim();
+        if line.starts_with('#') {
+            return None;
+        }
+        let line = line.replace(r"\\", "\r").replace(r"\:", "\n");
+        let fields: Vec<String> = line
+            .split(':')
+            .map(|f| f.replace('\r', "\\").replace('\n', ":"))
+            .collect();
+        let [entry @ .., password] = fields.as_slice() else {
+            return None;
+        };
+        (entry.len() == wanted.len() && entry.iter().zip(wanted).all(|(e, w)| e == "*" || e == w))
+            .then(|| password.clone())
+    })
+}
+
+/// Stands for the path of a temporary file, which only Go has.
+const PEM_PATH: &str = "pem";
 
 /// url.Values.Set of the three paths and Encode: sorted by key.
 fn with_pem_paths(raw: &[u8]) -> Vec<u8> {
@@ -152,7 +228,7 @@ fn with_pem_paths(raw: &[u8]) -> Vec<u8> {
         }
     }
     for name in ["sslrootcert", "sslcert", "sslkey"] {
-        values.insert(name.into(), vec![b"pem".to_vec()]);
+        values.insert(name.into(), vec![PEM_PATH.into()]);
     }
     let mut out = Vec::new();
     for (k, list) in &values {
@@ -170,7 +246,8 @@ fn with_pem_paths(raw: &[u8]) -> Vec<u8> {
 
 // ------------------------------------------------------------ pgx settings
 
-/// parseEnvSettings, for the settings this module reads.
+/// parseEnvSettings, for the settings this module reads. An empty value is
+/// no value, except that of PGSSLCERTMODE, which pgx then refuses.
 fn env_settings(env: impl Fn(&str) -> Option<String>) -> Settings {
     [
         ("PGHOST", "host"),
@@ -178,8 +255,10 @@ fn env_settings(env: impl Fn(&str) -> Option<String>) -> Settings {
         ("PGDATABASE", "database"),
         ("PGUSER", "user"),
         ("PGPASSWORD", "password"),
+        ("PGPASSFILE", "passfile"),
         ("PGCONNECT_TIMEOUT", "connect_timeout"),
         ("PGSSLCERTMODE", "sslcertmode"),
+        ("PGSSLNEGOTIATION", "sslnegotiation"),
         ("PGTARGETSESSIONATTRS", "target_session_attrs"),
         ("PGSERVICE", "service"),
         ("PGMINPROTOCOLVERSION", "min_protocol_version"),
@@ -189,6 +268,7 @@ fn env_settings(env: impl Fn(&str) -> Option<String>) -> Settings {
     ]
     .into_iter()
     .filter_map(|(var, key)| Some((key.to_string(), env(var)?)))
+    .filter(|(key, value)| !value.is_empty() || key == "sslcertmode")
     .collect()
 }
 
@@ -302,7 +382,7 @@ struct Config {
     hosts: Vec<(String, u16)>,
     /// None when the last sslmode is one without full verification.
     tls: Option<Material>,
-    statement_cache: Option<usize>,
+    statement_cache: Option<i32>,
     runtime: Vec<(String, String)>,
 }
 
@@ -328,8 +408,12 @@ fn default_host() -> String {
 fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Config> {
     let get = |key: &str| settings.get(key).map(String::as_str).unwrap_or("");
     // sqlx has no service files, no channel binding, no choice of
-    // authentication method and no protocol above 3.0.
-    if settings.contains_key("service") || !get("require_auth").is_empty() {
+    // authentication method, no protocol above 3.0, and always asks for TLS
+    // with an SSLRequest. (pgx looks for the one word "direct" only.)
+    if settings.contains_key("service")
+        || !get("require_auth").is_empty()
+        || get("sslnegotiation") == "direct"
+    {
         return None;
     }
     let certmode = settings.get("sslcertmode").map_or("allow", String::as_str);
@@ -340,17 +424,21 @@ fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Confi
     {
         return None;
     }
-    // A single host: any but the primary could not serve anyway.
+    // A single host: any but the primary could not serve anyway, and a
+    // preference has nothing to choose from.
     if let Some(attrs) = settings.get("target_session_attrs")
-        && !matches!(attrs.as_str(), "any" | "read-write" | "primary")
+        && !matches!(
+            attrs.as_str(),
+            "any" | "read-write" | "primary" | "prefer-standby"
+        )
     {
         return None;
     }
+    // pgx's other modes are there to leave no prepared statement on the
+    // server. sqlx names every statement it prepares, even with its cache
+    // off, when it would never close them either.
     if let Some(mode) = settings.get("default_query_exec_mode")
-        && !matches!(
-            mode.as_str(),
-            "cache_statement" | "cache_describe" | "describe_exec" | "exec" | "simple_protocol"
-        )
+        && mode != "cache_statement"
     {
         return None;
     }
@@ -392,7 +480,17 @@ fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Confi
             return None;
         }
         let [ca, cert, key] = match pems {
-            Some(pems) => pems,
+            // The DSN's fragment is part of the last value to pgx, which
+            // then looks for a file of another name.
+            Some(pems) => {
+                let moved = |name: &str| get(name) != PEM_PATH;
+                if moved("sslrootcert")
+                    || certmode != "disable" && (moved("sslcert") || moved("sslkey"))
+                {
+                    return None;
+                }
+                pems
+            }
             None => {
                 let read = |name: &str| std::fs::read(get(name)).ok();
                 // "system" is a file name to std::fs, so it is refused unless
@@ -415,7 +513,7 @@ fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Confi
     Some(Config {
         hosts,
         tls,
-        statement_cache: int32("statement_cache_capacity")?.map(|n| n.max(0) as usize),
+        statement_cache: int32("statement_cache_capacity")?,
         runtime: settings
             .iter()
             .filter(|(k, _)| !NOT_RUNTIME.contains(&k.as_str()))
@@ -425,7 +523,8 @@ fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Confi
 }
 
 /// notRuntimeParams, pgx's own three, the two openPostgres overwrites, and
-/// `options`, which is a list of parameters itself.
+/// `options`, which is a list of parameters itself. What becomes of each is
+/// in parity-notes/w13-pg-pem.md, "Every DSN setting".
 const NOT_RUNTIME: &[&str] = &[
     "host",
     "port",
@@ -465,7 +564,13 @@ const NOT_RUNTIME: &[&str] = &[
 /// holds the private key.
 struct Material {
     roots: Vec<u8>,
-    client: Option<(Vec<u8>, Vec<u8>)>,
+    client: Option<Client>,
+}
+
+struct Client {
+    chain: Vec<u8>,
+    key: Vec<u8>,
+    issuer_is_a_root: bool,
 }
 
 impl Material {
@@ -489,14 +594,17 @@ impl Material {
         }
         let client = match client {
             None => None,
-            Some((cert, key)) => Some(client_pair(cert, key)?),
+            Some((cert, key)) => Some(client_pair(cert, key, &store)?),
         };
         Some(Material { roots, client })
     }
 }
 
-/// The certificate chain and the key, if they belong together.
-fn client_pair(cert: &[u8], key: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+/// The certificate chain and the key, if they belong together. ring signs
+/// with RSA keys of 2048, 3072 and 4096 bits, P-256, P-384 and Ed25519, and
+/// webpki takes X.509 v3 only; Go takes more (parity-notes/w13-pg-pem.md).
+/// sqlx would refuse the rest at every connection, so it is refused here.
+fn client_pair(cert: &[u8], key: &[u8], roots: &rustls::RootCertStore) -> Option<Client> {
     // pgx takes the first block of the key file and nothing after it, so an
     // "EC PARAMETERS" block in front makes the key unusable.
     let block = pem_blocks(key).next()?;
@@ -519,12 +627,51 @@ fn client_pair(cert: &[u8], key: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         .iter()
         .flat_map(|c| pem_encode("CERTIFICATE", c))
         .collect();
+    let subjects = roots.subjects();
+    let issuer_is_a_root = chain
+        .iter()
+        .filter_map(|c| issuer(c))
+        .any(|issuer| subjects.iter().any(|s| s.as_ref() == issuer));
     // Refuses an empty chain, a leaf that does not parse, and a key that is
     // not the leaf's.
     #[allow(deprecated)] // the provider sqlx itself uses
     let provider = rustls::crypto::ring::default_provider();
     rustls::sign::CertifiedKey::from_der(chain, key, &provider).ok()?;
-    Some((chain_pem, key_pem))
+    Some(Client {
+        chain: chain_pem,
+        key: key_pem,
+        issuer_is_a_root,
+    })
+}
+
+/// The issuer name of a certificate, as DER.
+fn issuer(cert: &[u8]) -> Option<&[u8]> {
+    const VERSION: u8 = 0xa0;
+    let (_, certificate, _) = der_element(cert)?;
+    let (_, mut fields, _) = der_element(certificate)?;
+    if fields.first() == Some(&VERSION) {
+        fields = der_element(fields)?.2;
+    }
+    let after_serial = der_element(fields)?.2;
+    let after_algorithm = der_element(after_serial)?.2;
+    Some(der_element(after_algorithm)?.0)
+}
+
+/// The first element of `der` whole, its contents, and what follows it.
+fn der_element(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let first = usize::from(*der.get(1)?);
+    let (length, header) = if first < 0x80 {
+        (first, 2)
+    } else {
+        let header = 2 + (first & 0x7f);
+        let bytes = der.get(2..header).filter(|b| b.len() <= 4)?;
+        (
+            bytes.iter().fold(0, |n, &b| n << 8 | usize::from(b)),
+            header,
+        )
+    };
+    let end = header.checked_add(length)?;
+    Some((der.get(..end)?, &der[header..end], &der[end..]))
 }
 
 fn pem_encode(label: &str, der: &[u8]) -> Vec<u8> {
@@ -676,6 +823,99 @@ mod tests {
     /// (contract/parity/pg-pem.mjs); no key is kept in the repository.
     fn refusal(dsn: &str, env: impl Fn(&str) -> Option<String>) -> &'static str {
         connect_options(dsn, env).map_or_else(|e| e.0, |_| "ok")
+    }
+
+    /// A socket host is refused only after every setting was read, and before
+    /// any file is: FALLBACK means that the setting itself is accepted.
+    #[test]
+    fn settings_sqlx_cannot_follow_are_refused() {
+        let with = |query: &str, env: &dyn Fn(&str) -> Option<String>| {
+            refusal(
+                &format!("postgres://u:p@h/db?{FULL}&host=/tmp&{query}"),
+                env,
+            )
+        };
+        for (query, want) in [
+            ("sslnegotiation=direct", INVALID.0),
+            ("sslnegotiation=postgres", FALLBACK.0),
+            ("sslnegotiation=nonsense", FALLBACK.0),
+            ("default_query_exec_mode=cache_statement", FALLBACK.0),
+            ("default_query_exec_mode=cache_describe", INVALID.0),
+            ("default_query_exec_mode=describe_exec", INVALID.0),
+            ("default_query_exec_mode=exec", INVALID.0),
+            ("default_query_exec_mode=simple_protocol", INVALID.0),
+            ("default_query_exec_mode=x", INVALID.0),
+            ("target_session_attrs=prefer-standby", FALLBACK.0),
+            ("target_session_attrs=standby", INVALID.0),
+            ("target_session_attrs=read-only", INVALID.0),
+            ("require_auth=password", INVALID.0),
+            ("channel_binding=require", INVALID.0),
+            ("channel_binding=disable", FALLBACK.0),
+            ("sslcertmode=require", INVALID.0),
+            ("min_protocol_version=3.2", INVALID.0),
+            ("max_protocol_version=3.2", FALLBACK.0),
+            ("service=x", INVALID.0),
+            ("statement_cache_capacity=0", FALLBACK.0),
+            ("statement_cache_capacity=x", INVALID.0),
+            (
+                "sslsni=0&krbspn=a&krbsrvname=b&servicefile=c&sslpassword=d",
+                FALLBACK.0,
+            ),
+        ] {
+            assert_eq!(with(query, &no_env), want, "{query}");
+        }
+        for (var, value, want) in [
+            ("PGSSLNEGOTIATION", "direct", INVALID.0),
+            ("PGSSLNEGOTIATION", "", FALLBACK.0),
+            ("PGSSLCERTMODE", "", INVALID.0),
+            ("PGSSLCERTMODE", "disable", FALLBACK.0),
+        ] {
+            let env = |name: &str| (name == var).then(|| value.to_string());
+            assert_eq!(with("a=b", &env), want, "{var}={value}");
+        }
+    }
+
+    /// Each line's outcome was compared with jackc/pgpassfile v1.0.0.
+    #[test]
+    fn the_password_file_is_read_as_pgpassfile_reads_it() {
+        let find = |file: &str| find_password(file, ["h", "5432", "d", "u"]);
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(find("h:5432:d:u:secret\n"), some("secret"));
+        assert_eq!(find("*:*:*:*:a\nh:5432:d:u:b"), some("a"));
+        assert_eq!(find("# c\n\nbad\n x:*:*:*:a\r\n h:*:d:u:b \r\n"), some("b"));
+        assert_eq!(find(r"h:5432:d:u:a\:b\\c\d"), some(r"a:b\c\d"));
+        assert_eq!(find("h:5432:d:u:"), some(""));
+        for none in [
+            "",
+            "h:5432:d:u",
+            "h:5432:d:u:a:b",
+            "#h:5432:d:u:a",
+            "h:5433:d:u:a",
+        ] {
+            assert_eq!(find(none), None, "{none:?}");
+        }
+        assert_eq!(
+            find_password(r"a\:b:1:*:*:p", ["a:b", "1", "", "u"]),
+            some("p")
+        );
+    }
+
+    #[test]
+    fn the_issuer_of_a_certificate() {
+        // SEQUENCE { SEQUENCE { [0] version, serial, algorithm, issuer, .. } }
+        let v3 = [
+            0x30, 17, 0x30, 15, 0xa0, 3, 2, 1, 2, 2, 1, 9, 0x30, 0, 0x30, 1, 7, 0x30, 0,
+        ];
+        assert_eq!(issuer(&v3), Some(&[0x30, 1, 7][..]));
+        let v1 = [0x30, 10, 0x30, 8, 2, 1, 9, 0x30, 0, 0x30, 1, 7];
+        assert_eq!(issuer(&v1), Some(&[0x30, 1, 7][..]));
+        assert_eq!(issuer(&v1[..11]), None);
+        assert_eq!(issuer(&[]), None);
+        // The long forms of a length.
+        let long = [&[4, 0x82, 1, 0][..], &[5; 256], &[6]].concat();
+        let (whole, contents, rest) = der_element(&long).unwrap();
+        assert_eq!((whole.len(), contents.len(), rest), (260, 256, &[6][..]));
+        assert_eq!(der_element(&[4, 0x89, 1, 1, 1, 1, 1, 1, 1, 1, 1]), None);
     }
 
     fn pems(set: &[&str]) -> impl Fn(&str) -> Option<String> {

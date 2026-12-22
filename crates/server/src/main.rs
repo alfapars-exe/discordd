@@ -204,12 +204,12 @@ async fn main() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     // A secret may carry a comment in some other encoding: only its PEM counts.
     let secret = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
-    let options = pgconfig::connect_options(&dsn, secret).unwrap_or_else(|e| database_fatal(e));
+    let target = pgconfig::connect_options(&dsn, secret).unwrap_or_else(|e| database_fatal(e));
     // max-idle is validated like Go but not applied: sqlx has no idle-count cap
     // (idle connections close after idle_timeout instead).
     let (max_open, _max_idle) = db::pool_limits(env).unwrap_or_else(|e| database_fatal(e));
     let idle_timeout = db::max_idle_time(env).unwrap_or_else(|e| database_fatal(e));
-    db::ping_with_retry(&options)
+    let options = db::ping_with_retry(target)
         .await
         .unwrap_or_else(|e| database_fatal(e));
     let pool = db::pool(options.clone(), max_open, idle_timeout);
