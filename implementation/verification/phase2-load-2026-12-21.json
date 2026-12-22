@@ -13,7 +13,10 @@
   "go": "scratchpad hichat-go.exe (prebuilt reference)",
   "rust-base": "crates/server release at 650650bd",
   "rust-fix": "crates/server release at a56a36e2 (bulk permission resolution for broadcast audiences)",
-  "rust-w5-perf": "crates/server release at branch server/w5-perf (83682a01 pool ping parity + 5c6f6b63 Go's identity and permission caches)"
+  "rust-w5-perf": "crates/server release at branch server/w5-perf (83682a01 pool ping parity + 5c6f6b63 Go's identity and permission caches)",
+  "rust-w6-conn": "crates/server release at 3b6aea18 (server/w6-conn, the base of server/w6-pool)",
+  "rust-w6-pool-step1": "crates/server release at fb03af8e (one pool checkout for the gate chain, handed on to GET /api/servers and the channel history)",
+  "rust-w6-pool-step2": "crates/server release at 6a6b3439 (a channel send on one pool checkout)"
  },
  "scenario": {
   "http": "32 concurrent workers, one user each, alternating GET /api/servers/s1/channels/t1/messages?limit=50 (300 seeded messages) and GET /api/servers, 60 s",
@@ -1575,6 +1578,1434 @@
     "peakThreads": 34,
     "peakHandles": 467
    }
+  },
+  "go-w6pool-a1": {
+   "label": "go-w6pool-a1",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 13237,
+   "http": {
+    "seconds": 60.021,
+    "requests": 78066,
+    "throughputRps": 1300.6,
+    "errors": 0,
+    "status": {
+     "200": 78066
+    },
+    "latencyMs": {
+     "all": {
+      "n": 78066,
+      "p50": 22.69,
+      "p95": 54.56,
+      "p99": 66.38,
+      "max": 138.09,
+      "mean": 24.6
+     },
+     "messagesList": {
+      "n": 39039,
+      "p50": 39.63,
+      "p95": 59.77,
+      "p99": 71.44,
+      "max": 138.09,
+      "mean": 40.92
+     },
+     "serversList": {
+      "n": 39027,
+      "p50": 7.23,
+      "p95": 16.83,
+      "p99": 23.16,
+      "max": 47.45,
+      "mean": 8.28
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 55.6,
+     "endWorkingSetMB": 55.1,
+     "cpuSeconds": 116.22,
+     "avgCpuPercentOfOneCore": 192.4,
+     "peakCpuPercentOfOneCore": 275.8,
+     "peakThreads": 33,
+     "peakHandles": 384
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.451,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 22.9,
+     "p95": 35.58,
+     "p99": 43.37,
+     "max": 43.42,
+     "mean": 23.5
+    },
+    "messagesSent": 1921,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1921
+    },
+    "sendThroughputPerSec": 31.8,
+    "sendLatencyMs": {
+     "n": 1921,
+     "p50": 31.58,
+     "p95": 290.44,
+     "p99": 1264.55,
+     "max": 1981.13,
+     "mean": 81.45
+    },
+    "deliveriesExpected": 192100,
+    "deliveries": 192100,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3177.7,
+    "fanoutLatencyMs": {
+     "n": 192100,
+     "p50": 66.54,
+     "p95": 3994.56,
+     "p99": 4563.14,
+     "max": 4785.28,
+     "mean": 751.62
+    },
+    "receiverMin": 1921,
+    "receiverMax": 1921,
+    "wsErrors": 0,
+    "wsClosedEarly": 0,
+    "drainMs": 1,
+    "process": {
+     "samples": 60,
+     "peakWorkingSetMB": 68.5,
+     "endWorkingSetMB": 65.9,
+     "cpuSeconds": 18.94,
+     "avgCpuPercentOfOneCore": 30.6,
+     "peakCpuPercentOfOneCore": 100.6,
+     "peakThreads": 33,
+     "peakHandles": 476
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 68.5,
+    "peakWorkingSetReportedMB": 68.7,
+    "cpuSecondsTotal": 151.56,
+    "peakThreads": 33,
+    "peakHandles": 476
+   }
+  },
+  "rust-w6conn-1": {
+   "label": "rust-w6conn-1",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 13310,
+   "http": {
+    "seconds": 60.036,
+    "requests": 63231,
+    "throughputRps": 1053.2,
+    "errors": 0,
+    "status": {
+     "200": 63231
+    },
+    "latencyMs": {
+     "all": {
+      "n": 63231,
+      "p50": 31.89,
+      "p95": 44.56,
+      "p99": 71.81,
+      "max": 416.74,
+      "mean": 30.37
+     },
+     "messagesList": {
+      "n": 31620,
+      "p50": 36.8,
+      "p95": 49.77,
+      "p99": 81.72,
+      "max": 416.74,
+      "mean": 39.15
+     },
+     "serversList": {
+      "n": 31611,
+      "p50": 20.3,
+      "p95": 28.25,
+      "p99": 47.29,
+      "max": 287.68,
+      "mean": 21.59
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 39.3,
+     "endWorkingSetMB": 37.5,
+     "cpuSeconds": 78.17,
+     "avgCpuPercentOfOneCore": 129.4,
+     "peakCpuPercentOfOneCore": 184.3,
+     "peakThreads": 41,
+     "peakHandles": 247
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.337,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 56.39,
+     "p95": 59.57,
+     "p99": 59.9,
+     "max": 59.96,
+     "mean": 47.51
+    },
+    "messagesSent": 1943,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1943
+    },
+    "sendThroughputPerSec": 32.2,
+    "sendLatencyMs": {
+     "n": 1943,
+     "p50": 45.58,
+     "p95": 148.43,
+     "p99": 977.63,
+     "max": 1149.97,
+     "mean": 82.63
+    },
+    "deliveriesExpected": 194300,
+    "deliveries": 194300,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3220.2,
+    "fanoutLatencyMs": {
+     "n": 194300,
+     "p50": 107.06,
+     "p95": 368.3,
+     "p99": 1267.29,
+     "max": 1465.5,
+     "mean": 165.04
+    },
+    "receiverMin": 1943,
+    "receiverMax": 1943,
+    "wsErrors": 100,
+    "wsClosedEarly": 0,
+    "drainMs": 0,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 59.8,
+     "endWorkingSetMB": 46.5,
+     "cpuSeconds": 21.8,
+     "avgCpuPercentOfOneCore": 34.7,
+     "peakCpuPercentOfOneCore": 89.4,
+     "peakThreads": 35,
+     "peakHandles": 373
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 59.8,
+    "peakWorkingSetReportedMB": 59.8,
+    "cpuSecondsTotal": 114.25,
+    "peakThreads": 47,
+    "peakHandles": 373
+   }
+  },
+  "go-w6pool-a2": {
+   "label": "go-w6pool-a2",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 14134,
+   "http": {
+    "seconds": 60.018,
+    "requests": 58518,
+    "throughputRps": 975,
+    "errors": 0,
+    "status": {
+     "200": 58518
+    },
+    "latencyMs": {
+     "all": {
+      "n": 58518,
+      "p50": 27.85,
+      "p95": 72.52,
+      "p99": 225.59,
+      "max": 772.06,
+      "mean": 32.81
+     },
+     "messagesList": {
+      "n": 29263,
+      "p50": 44.19,
+      "p95": 107.02,
+      "p99": 296.57,
+      "max": 772.06,
+      "mean": 54.51
+     },
+     "serversList": {
+      "n": 29255,
+      "p50": 8.3,
+      "p95": 25.06,
+      "p99": 68.12,
+      "max": 276.56,
+      "mean": 11.11
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 59,
+     "endWorkingSetMB": 54.9,
+     "cpuSeconds": 89.7,
+     "avgCpuPercentOfOneCore": 146.8,
+     "peakCpuPercentOfOneCore": 242.4,
+     "peakThreads": 31,
+     "peakHandles": 371
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.391,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 25.77,
+     "p95": 39.68,
+     "p99": 42.66,
+     "max": 45.64,
+     "mean": 25.51
+    },
+    "messagesSent": 1945,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1945
+    },
+    "sendThroughputPerSec": 32.2,
+    "sendLatencyMs": {
+     "n": 1945,
+     "p50": 30.79,
+     "p95": 98.84,
+     "p99": 1174.97,
+     "max": 1935.97,
+     "mean": 57.79
+    },
+    "deliveriesExpected": 194500,
+    "deliveries": 194500,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3220.7,
+    "fanoutLatencyMs": {
+     "n": 194500,
+     "p50": 57.93,
+     "p95": 625.06,
+     "p99": 1783.78,
+     "max": 2803.65,
+     "mean": 144.58
+    },
+    "receiverMin": 1945,
+    "receiverMax": 1945,
+    "wsErrors": 0,
+    "wsClosedEarly": 0,
+    "drainMs": 0,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 70.7,
+     "endWorkingSetMB": 68.3,
+     "cpuSeconds": 19.8,
+     "avgCpuPercentOfOneCore": 31.7,
+     "peakCpuPercentOfOneCore": 89.7,
+     "peakThreads": 33,
+     "peakHandles": 472
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 70.7,
+    "peakWorkingSetReportedMB": 70.7,
+    "cpuSecondsTotal": 123.92,
+    "peakThreads": 33,
+    "peakHandles": 472
+   }
+  },
+  "rust-w6conn-2": {
+   "label": "rust-w6conn-2",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 13717,
+   "http": {
+    "seconds": 60.028,
+    "requests": 61519,
+    "throughputRps": 1024.8,
+    "errors": 0,
+    "status": {
+     "200": 61519
+    },
+    "latencyMs": {
+     "all": {
+      "n": 61519,
+      "p50": 32.46,
+      "p95": 47.06,
+      "p99": 66.62,
+      "max": 572.01,
+      "mean": 31.21
+     },
+     "messagesList": {
+      "n": 30761,
+      "p50": 37.93,
+      "p95": 52.75,
+      "p99": 77.22,
+      "max": 572.01,
+      "mean": 40.2
+     },
+     "serversList": {
+      "n": 30758,
+      "p50": 20.98,
+      "p95": 30.24,
+      "p99": 44.06,
+      "max": 411.98,
+      "mean": 22.23
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 27.2,
+     "endWorkingSetMB": 25,
+     "cpuSeconds": 78.95,
+     "avgCpuPercentOfOneCore": 130.2,
+     "peakCpuPercentOfOneCore": 169.6,
+     "peakThreads": 38,
+     "peakHandles": 242
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.602,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 61.89,
+     "p95": 72.96,
+     "p99": 73.72,
+     "max": 74.11,
+     "mean": 56.35
+    },
+    "messagesSent": 1946,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1946
+    },
+    "sendThroughputPerSec": 32.1,
+    "sendLatencyMs": {
+     "n": 1946,
+     "p50": 32.49,
+     "p95": 88.71,
+     "p99": 1124.9,
+     "max": 1430.22,
+     "mean": 55.05
+    },
+    "deliveriesExpected": 194600,
+    "deliveries": 194600,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3205.3,
+    "fanoutLatencyMs": {
+     "n": 194600,
+     "p50": 55.46,
+     "p95": 374.99,
+     "p99": 1282.01,
+     "max": 2024.48,
+     "mean": 107.35
+    },
+    "receiverMin": 1946,
+    "receiverMax": 1946,
+    "wsErrors": 100,
+    "wsClosedEarly": 0,
+    "drainMs": 109,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 47.3,
+     "endWorkingSetMB": 34.9,
+     "cpuSeconds": 24.77,
+     "avgCpuPercentOfOneCore": 39.5,
+     "peakCpuPercentOfOneCore": 112.3,
+     "peakThreads": 35,
+     "peakHandles": 363
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 47.3,
+    "peakWorkingSetReportedMB": 47.4,
+    "cpuSecondsTotal": 117.31,
+    "peakThreads": 47,
+    "peakHandles": 363
+   }
+  },
+  "rust-w6pool-step1-1": {
+   "label": "rust-w6pool-step1-1",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 15883,
+   "http": {
+    "seconds": 60.026,
+    "requests": 62261,
+    "throughputRps": 1037.2,
+    "errors": 0,
+    "status": {
+     "200": 62261
+    },
+    "latencyMs": {
+     "all": {
+      "n": 62261,
+      "p50": 27.71,
+      "p95": 55.75,
+      "p99": 93.13,
+      "max": 231.98,
+      "mean": 30.84
+     },
+     "messagesList": {
+      "n": 31131,
+      "p50": 30.92,
+      "p95": 63.64,
+      "p99": 103.73,
+      "max": 231.98,
+      "mean": 35.47
+     },
+     "serversList": {
+      "n": 31130,
+      "p50": 22.93,
+      "p95": 47.32,
+      "p99": 78.76,
+      "max": 207.9,
+      "mean": 26.22
+     }
+    },
+    "process": {
+     "samples": 58,
+     "peakWorkingSetMB": 25.8,
+     "endWorkingSetMB": 24.6,
+     "cpuSeconds": 67.22,
+     "avgCpuPercentOfOneCore": 112.9,
+     "peakCpuPercentOfOneCore": 166.3,
+     "peakThreads": 37,
+     "peakHandles": 236
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.277,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 62.37,
+     "p95": 69.23,
+     "p99": 72.56,
+     "max": 74.83,
+     "mean": 51.83
+    },
+    "messagesSent": 1965,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1965
+    },
+    "sendThroughputPerSec": 32.6,
+    "sendLatencyMs": {
+     "n": 1965,
+     "p50": 32.56,
+     "p95": 67.85,
+     "p99": 80.58,
+     "max": 98.93,
+     "mean": 35.29
+    },
+    "deliveriesExpected": 196500,
+    "deliveries": 196500,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3259.9,
+    "fanoutLatencyMs": {
+     "n": 196500,
+     "p50": 52.34,
+     "p95": 126.98,
+     "p99": 151.82,
+     "max": 178.87,
+     "mean": 60.23
+    },
+    "receiverMin": 1965,
+    "receiverMax": 1965,
+    "wsErrors": 100,
+    "wsClosedEarly": 0,
+    "drainMs": 0,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 47.4,
+     "endWorkingSetMB": 33.8,
+     "cpuSeconds": 20.64,
+     "avgCpuPercentOfOneCore": 33,
+     "peakCpuPercentOfOneCore": 88.7,
+     "peakThreads": 35,
+     "peakHandles": 354
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 47.4,
+    "peakWorkingSetReportedMB": 47.6,
+    "cpuSecondsTotal": 100.38,
+    "peakThreads": 47,
+    "peakHandles": 354
+   }
+  },
+  "go-w6pool-b1": {
+   "label": "go-w6pool-b1",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 14741,
+   "http": {
+    "seconds": 60.018,
+    "requests": 71429,
+    "throughputRps": 1190.1,
+    "errors": 0,
+    "status": {
+     "200": 71429
+    },
+    "latencyMs": {
+     "all": {
+      "n": 71429,
+      "p50": 24.34,
+      "p95": 59.78,
+      "p99": 76.9,
+      "max": 846.97,
+      "mean": 26.88
+     },
+     "messagesList": {
+      "n": 35720,
+      "p50": 42.09,
+      "p95": 66.42,
+      "p99": 86.46,
+      "max": 846.97,
+      "mean": 44.71
+     },
+     "serversList": {
+      "n": 35709,
+      "p50": 7.73,
+      "p95": 18.64,
+      "p99": 26.79,
+      "max": 272.65,
+      "mean": 9.05
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 63.7,
+     "endWorkingSetMB": 62.4,
+     "cpuSeconds": 104.42,
+     "avgCpuPercentOfOneCore": 172.4,
+     "peakCpuPercentOfOneCore": 272.7,
+     "peakThreads": 33,
+     "peakHandles": 387
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.612,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 25.98,
+     "p95": 39.97,
+     "p99": 45.2,
+     "max": 45.59,
+     "mean": 26.68
+    },
+    "messagesSent": 1932,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1932
+    },
+    "sendThroughputPerSec": 31.9,
+    "sendLatencyMs": {
+     "n": 1932,
+     "p50": 34.6,
+     "p95": 222.14,
+     "p99": 1366.46,
+     "max": 1807.43,
+     "mean": 79.27
+    },
+    "deliveriesExpected": 193200,
+    "deliveries": 193200,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3187.5,
+    "fanoutLatencyMs": {
+     "n": 193200,
+     "p50": 81.07,
+     "p95": 3209.04,
+     "p99": 4689.62,
+     "max": 4860.81,
+     "mean": 515.79
+    },
+    "receiverMin": 1932,
+    "receiverMax": 1932,
+    "wsErrors": 0,
+    "wsClosedEarly": 0,
+    "drainMs": 0,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 75.5,
+     "endWorkingSetMB": 73.3,
+     "cpuSeconds": 18.38,
+     "avgCpuPercentOfOneCore": 29.3,
+     "peakCpuPercentOfOneCore": 104.4,
+     "peakThreads": 35,
+     "peakHandles": 482
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 75.5,
+    "peakWorkingSetReportedMB": 75.6,
+    "cpuSecondsTotal": 137.95,
+    "peakThreads": 35,
+    "peakHandles": 482
+   }
+  },
+  "rust-w6pool-step1-2": {
+   "label": "rust-w6pool-step1-2",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 15847,
+   "http": {
+    "seconds": 60.025,
+    "requests": 74294,
+    "throughputRps": 1237.7,
+    "errors": 0,
+    "status": {
+     "200": 74294
+    },
+    "latencyMs": {
+     "all": {
+      "n": 74294,
+      "p50": 25.35,
+      "p95": 36.28,
+      "p99": 46.47,
+      "max": 100.23,
+      "mean": 25.85
+     },
+     "messagesList": {
+      "n": 37148,
+      "p50": 28.67,
+      "p95": 39.43,
+      "p99": 50.22,
+      "max": 100.23,
+      "mean": 29.73
+     },
+     "serversList": {
+      "n": 37146,
+      "p50": 21.18,
+      "p95": 29.71,
+      "p99": 38.46,
+      "max": 83,
+      "mean": 21.96
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 26.8,
+     "endWorkingSetMB": 24.9,
+     "cpuSeconds": 80.17,
+     "avgCpuPercentOfOneCore": 132.5,
+     "peakCpuPercentOfOneCore": 184.8,
+     "peakThreads": 37,
+     "peakHandles": 243
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.422,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 59.85,
+     "p95": 74.84,
+     "p99": 79.28,
+     "max": 80.77,
+     "mean": 54.75
+    },
+    "messagesSent": 1966,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1966
+    },
+    "sendThroughputPerSec": 32.5,
+    "sendLatencyMs": {
+     "n": 1966,
+     "p50": 33.9,
+     "p95": 88.14,
+     "p99": 184.86,
+     "max": 299.75,
+     "mean": 41.74
+    },
+    "deliveriesExpected": 196600,
+    "deliveries": 196600,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3253.8,
+    "fanoutLatencyMs": {
+     "n": 196600,
+     "p50": 57.79,
+     "p95": 362.23,
+     "p99": 687.36,
+     "max": 871.05,
+     "mean": 91.11
+    },
+    "receiverMin": 1966,
+    "receiverMax": 1966,
+    "wsErrors": 100,
+    "wsClosedEarly": 0,
+    "drainMs": 0,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 45,
+     "endWorkingSetMB": 31.4,
+     "cpuSeconds": 27,
+     "avgCpuPercentOfOneCore": 43.1,
+     "peakCpuPercentOfOneCore": 117.6,
+     "peakThreads": 35,
+     "peakHandles": 353
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 45,
+    "peakWorkingSetReportedMB": 45.4,
+    "cpuSecondsTotal": 119.13,
+    "peakThreads": 47,
+    "peakHandles": 353
+   }
+  },
+  "go-w6pool-b2": {
+   "label": "go-w6pool-b2",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 13232,
+   "http": {
+    "seconds": 60.031,
+    "requests": 64662,
+    "throughputRps": 1077.1,
+    "errors": 0,
+    "status": {
+     "200": 64662
+    },
+    "latencyMs": {
+     "all": {
+      "n": 64662,
+      "p50": 26.41,
+      "p95": 69.49,
+      "p99": 109,
+      "max": 541.73,
+      "mean": 29.7
+     },
+     "messagesList": {
+      "n": 32337,
+      "p50": 44.73,
+      "p95": 82.63,
+      "p99": 137.46,
+      "max": 541.73,
+      "mean": 49.39
+     },
+     "serversList": {
+      "n": 32325,
+      "p50": 8.3,
+      "p95": 21.49,
+      "p99": 35.36,
+      "max": 281.87,
+      "mean": 10
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 64.9,
+     "endWorkingSetMB": 62,
+     "cpuSeconds": 93.47,
+     "avgCpuPercentOfOneCore": 154,
+     "peakCpuPercentOfOneCore": 244.5,
+     "peakThreads": 32,
+     "peakHandles": 380
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.588,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 28.87,
+     "p95": 46.49,
+     "p99": 49.99,
+     "max": 52.08,
+     "mean": 29.92
+    },
+    "messagesSent": 1977,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1977
+    },
+    "sendThroughputPerSec": 32.6,
+    "sendLatencyMs": {
+     "n": 1977,
+     "p50": 45.01,
+     "p95": 112.79,
+     "p99": 203.13,
+     "max": 340.1,
+     "mean": 52.22
+    },
+    "deliveriesExpected": 197700,
+    "deliveries": 197700,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3263,
+    "fanoutLatencyMs": {
+     "n": 197700,
+     "p50": 95.73,
+     "p95": 280.82,
+     "p99": 451.57,
+     "max": 620.7,
+     "mean": 120.51
+    },
+    "receiverMin": 1977,
+    "receiverMax": 1977,
+    "wsErrors": 0,
+    "wsClosedEarly": 0,
+    "drainMs": 1,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 76.6,
+     "endWorkingSetMB": 76,
+     "cpuSeconds": 19.08,
+     "avgCpuPercentOfOneCore": 30.6,
+     "peakCpuPercentOfOneCore": 74.7,
+     "peakThreads": 32,
+     "peakHandles": 460
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 76.6,
+    "peakWorkingSetReportedMB": 76.6,
+    "cpuSecondsTotal": 127.06,
+    "peakThreads": 32,
+    "peakHandles": 460
+   }
+  },
+  "go-w6pool-c1": {
+   "label": "go-w6pool-c1",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 15492,
+   "http": {
+    "seconds": 60.042,
+    "requests": 72414,
+    "throughputRps": 1206.1,
+    "errors": 0,
+    "status": {
+     "200": 72414
+    },
+    "latencyMs": {
+     "all": {
+      "n": 72414,
+      "p50": 24.16,
+      "p95": 58.14,
+      "p99": 79.19,
+      "max": 773.34,
+      "mean": 26.52
+     },
+     "messagesList": {
+      "n": 36211,
+      "p50": 40.99,
+      "p95": 65.19,
+      "p99": 99.43,
+      "max": 773.34,
+      "mean": 44.08
+     },
+     "serversList": {
+      "n": 36203,
+      "p50": 7.6,
+      "p95": 18.45,
+      "p99": 28.29,
+      "max": 252.68,
+      "mean": 8.96
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 57.3,
+     "endWorkingSetMB": 54.8,
+     "cpuSeconds": 109.38,
+     "avgCpuPercentOfOneCore": 180.9,
+     "peakCpuPercentOfOneCore": 265.7,
+     "peakThreads": 33,
+     "peakHandles": 390
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.533,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 26.57,
+     "p95": 39.52,
+     "p99": 44.54,
+     "max": 44.66,
+     "mean": 26.11
+    },
+    "messagesSent": 1968,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1968
+    },
+    "sendThroughputPerSec": 32.5,
+    "sendLatencyMs": {
+     "n": 1968,
+     "p50": 29.85,
+     "p95": 74.61,
+     "p99": 329.15,
+     "max": 769.22,
+     "mean": 39.91
+    },
+    "deliveriesExpected": 196800,
+    "deliveries": 196800,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3251.1,
+    "fanoutLatencyMs": {
+     "n": 196800,
+     "p50": 50.45,
+     "p95": 161.13,
+     "p99": 961.84,
+     "max": 1391.55,
+     "mean": 84.82
+    },
+    "receiverMin": 1968,
+    "receiverMax": 1968,
+    "wsErrors": 0,
+    "wsClosedEarly": 0,
+    "drainMs": 0,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 68.8,
+     "endWorkingSetMB": 68.3,
+     "cpuSeconds": 19.31,
+     "avgCpuPercentOfOneCore": 30.9,
+     "peakCpuPercentOfOneCore": 81.4,
+     "peakThreads": 34,
+     "peakHandles": 472
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 68.8,
+    "peakWorkingSetReportedMB": 68.9,
+    "cpuSecondsTotal": 144.05,
+    "peakThreads": 34,
+    "peakHandles": 472
+   }
+  },
+  "rust-w6pool-step2-1": {
+   "label": "rust-w6pool-step2-1",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 14646,
+   "http": {
+    "seconds": 60.027,
+    "requests": 78240,
+    "throughputRps": 1303.4,
+    "errors": 0,
+    "status": {
+     "200": 78240
+    },
+    "latencyMs": {
+     "all": {
+      "n": 78240,
+      "p50": 24.42,
+      "p95": 32.54,
+      "p99": 39.11,
+      "max": 103.51,
+      "mean": 24.54
+     },
+     "messagesList": {
+      "n": 39123,
+      "p50": 27.69,
+      "p95": 34.35,
+      "p99": 42.4,
+      "max": 103.51,
+      "mean": 28.24
+     },
+     "serversList": {
+      "n": 39117,
+      "p50": 20.46,
+      "p95": 26.04,
+      "p99": 32.76,
+      "max": 94.99,
+      "mean": 20.84
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 26.8,
+     "endWorkingSetMB": 25.3,
+     "cpuSeconds": 85.41,
+     "avgCpuPercentOfOneCore": 141.3,
+     "peakCpuPercentOfOneCore": 196.8,
+     "peakThreads": 42,
+     "peakHandles": 243
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.319,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 47.23,
+     "p95": 54.38,
+     "p99": 54.55,
+     "max": 54.65,
+     "mean": 41.47
+    },
+    "messagesSent": 1966,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1966
+    },
+    "sendThroughputPerSec": 32.6,
+    "sendLatencyMs": {
+     "n": 1966,
+     "p50": 30.38,
+     "p95": 68.59,
+     "p99": 85.26,
+     "max": 178.41,
+     "mean": 34.88
+    },
+    "deliveriesExpected": 196600,
+    "deliveries": 196600,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3259.3,
+    "fanoutLatencyMs": {
+     "n": 196600,
+     "p50": 48.87,
+     "p95": 130.42,
+     "p99": 158.92,
+     "max": 251.61,
+     "mean": 59.5
+    },
+    "receiverMin": 1966,
+    "receiverMax": 1966,
+    "wsErrors": 100,
+    "wsClosedEarly": 0,
+    "drainMs": 0,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 47.1,
+     "endWorkingSetMB": 34.1,
+     "cpuSeconds": 21.44,
+     "avgCpuPercentOfOneCore": 34.3,
+     "peakCpuPercentOfOneCore": 80.5,
+     "peakThreads": 35,
+     "peakHandles": 356
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 47.1,
+    "peakWorkingSetReportedMB": 47.3,
+    "cpuSecondsTotal": 120.47,
+    "peakThreads": 47,
+    "peakHandles": 356
+   }
+  },
+  "go-w6pool-c2": {
+   "label": "go-w6pool-c2",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 13360,
+   "http": {
+    "seconds": 60.037,
+    "requests": 65642,
+    "throughputRps": 1093.4,
+    "errors": 0,
+    "status": {
+     "200": 65642
+    },
+    "latencyMs": {
+     "all": {
+      "n": 65642,
+      "p50": 25.68,
+      "p95": 63.47,
+      "p99": 105.88,
+      "max": 1192.63,
+      "mean": 29.26
+     },
+     "messagesList": {
+      "n": 32827,
+      "p50": 43.14,
+      "p95": 73.22,
+      "p99": 143.62,
+      "max": 1192.63,
+      "mean": 48.68
+     },
+     "serversList": {
+      "n": 32815,
+      "p50": 7.97,
+      "p95": 20.02,
+      "p99": 33.65,
+      "max": 576.49,
+      "mean": 9.83
+     }
+    },
+    "process": {
+     "samples": 58,
+     "peakWorkingSetMB": 56.9,
+     "endWorkingSetMB": 55.7,
+     "cpuSeconds": 97.16,
+     "avgCpuPercentOfOneCore": 163.3,
+     "peakCpuPercentOfOneCore": 262.4,
+     "peakThreads": 36,
+     "peakHandles": 412
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.455,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 22.47,
+     "p95": 35.92,
+     "p99": 43.45,
+     "max": 49.4,
+     "mean": 23.52
+    },
+    "messagesSent": 1967,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1967
+    },
+    "sendThroughputPerSec": 32.5,
+    "sendLatencyMs": {
+     "n": 1967,
+     "p50": 24.47,
+     "p95": 55.93,
+     "p99": 69.05,
+     "max": 136.64,
+     "mean": 28.78
+    },
+    "deliveriesExpected": 196700,
+    "deliveries": 196700,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3253.7,
+    "fanoutLatencyMs": {
+     "n": 196700,
+     "p50": 40.29,
+     "p95": 105.6,
+     "p99": 138.09,
+     "max": 211.4,
+     "mean": 49.28
+    },
+    "receiverMin": 1967,
+    "receiverMax": 1967,
+    "wsErrors": 0,
+    "wsClosedEarly": 0,
+    "drainMs": 0,
+    "process": {
+     "samples": 61,
+     "peakWorkingSetMB": 70.3,
+     "endWorkingSetMB": 69.9,
+     "cpuSeconds": 19.06,
+     "avgCpuPercentOfOneCore": 30.6,
+     "peakCpuPercentOfOneCore": 81.9,
+     "peakThreads": 35,
+     "peakHandles": 481
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 70.3,
+    "peakWorkingSetReportedMB": 70.6,
+    "cpuSecondsTotal": 133,
+    "peakThreads": 36,
+    "peakHandles": 481
+   }
+  },
+  "rust-w6pool-step2-2": {
+   "label": "rust-w6pool-step2-2",
+   "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 60,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 60
+   },
+   "seedMs": 13966,
+   "http": {
+    "seconds": 60.021,
+    "requests": 78157,
+    "throughputRps": 1302.2,
+    "errors": 0,
+    "status": {
+     "200": 78157
+    },
+    "latencyMs": {
+     "all": {
+      "n": 78157,
+      "p50": 24.03,
+      "p95": 33.61,
+      "p99": 44.94,
+      "max": 121.27,
+      "mean": 24.57
+     },
+     "messagesList": {
+      "n": 39078,
+      "p50": 27.45,
+      "p95": 36.19,
+      "p99": 49.58,
+      "max": 121.27,
+      "mean": 28.26
+     },
+     "serversList": {
+      "n": 39079,
+      "p50": 20.29,
+      "p95": 27.16,
+      "p99": 38.03,
+      "max": 102.69,
+      "mean": 20.88
+     }
+    },
+    "process": {
+     "samples": 59,
+     "peakWorkingSetMB": 27.3,
+     "endWorkingSetMB": 25.2,
+     "cpuSeconds": 86.34,
+     "avgCpuPercentOfOneCore": 142.7,
+     "peakCpuPercentOfOneCore": 212,
+     "peakThreads": 41,
+     "peakHandles": 244
+    }
+   },
+   "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 60.351,
+    "connectLatencyMs": {
+     "n": 100,
+     "p50": 49.93,
+     "p95": 63.1,
+     "p99": 72.26,
+     "max": 72.42,
+     "mean": 45.86
+    },
+    "messagesSent": 1969,
+    "sendErrors": 0,
+    "sendStatus": {
+     "201": 1969
+    },
+    "sendThroughputPerSec": 32.6,
+    "sendLatencyMs": {
+     "n": 1969,
+     "p50": 29.17,
+     "p95": 83.19,
+     "p99": 197.73,
+     "max": 443.69,
+     "mean": 37.85
+    },
+    "deliveriesExpected": 196900,
+    "deliveries": 196900,
+    "missing": 0,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 3262.5,
+    "fanoutLatencyMs": {
+     "n": 196900,
+     "p50": 48.64,
+     "p95": 276.03,
+     "p99": 689.53,
+     "max": 947.47,
+     "mean": 81.79
+    },
+    "receiverMin": 1969,
+    "receiverMax": 1969,
+    "wsErrors": 100,
+    "wsClosedEarly": 0,
+    "drainMs": 1,
+    "process": {
+     "samples": 60,
+     "peakWorkingSetMB": 46.5,
+     "endWorkingSetMB": 32.7,
+     "cpuSeconds": 19.97,
+     "avgCpuPercentOfOneCore": 32.4,
+     "peakCpuPercentOfOneCore": 79.4,
+     "peakThreads": 38,
+     "peakHandles": 356
+    }
+   },
+   "process": {
+    "peakWorkingSetMB": 46.5,
+    "peakWorkingSetReportedMB": 46.6,
+    "cpuSecondsTotal": 119.64,
+    "peakThreads": 47,
+    "peakHandles": 356
+   }
   }
  },
  "afterW5Perf": {
@@ -1648,5 +3079,183 @@
    "Rust wsErrors=100 in every fan-out run (also before w5): an error event per socket after the client close at the end of the run; Go reports 0. Pre-existing close-handshake difference."
   ],
   "contract": "contract/with-rust-server.mjs on 5c6f6b63: surface 638/638, auth 43/43"
+ },
+ "afterW6Pool": {
+  "date": "2026-12-22",
+  "changes": [
+   "fb03af8e: the gates (session, user, membership, role reads) run on one pool checkout; GET /api/servers and the channel history take that connection over (routes::GATE_CONN)",
+   "6a6b3439: Messages::create keeps one connection for its checks, its transaction and the reads after the commit (three checkouts before)"
+  ],
+  "checkoutsPerRequest": {
+   "note": "crates/server/tools/statement-log.mjs: statements of one request with log_statement=all on the run own database, and the number of backends they ran on. On a lone request each Rust checkout lands on a different backend (sqlx hands out the longest-idle connection); Go stays on one. Each Rust checkout is one release ping. Values are warm caches (cold caches). The statements are the same on Go and on the three Rust builds; reads match in order, sends as a set. Left out: the session last_active_at write, which Go queues for a writer and Rust sends from the gate (predates this branch).",
+   "GET /api/servers": {
+    "statements": "2 (3)",
+    "rustCheckoutsW6Conn": "2 (3)",
+    "rustCheckoutsStep1": "1 (1)",
+    "rustCheckoutsStep2": "1 (1)"
+   },
+   "GET /api/servers/s1/channels/t1/messages?limit=50": {
+    "statements": "10 (14)",
+    "rustCheckoutsW6Conn": "3 (4)",
+    "rustCheckoutsStep1": "1 (1)",
+    "rustCheckoutsStep2": "1 (1)"
+   },
+   "GET /api/servers/s1/channels/t1/messages?around=h30&limit=10": {
+    "statements": "13 (17)",
+    "rustCheckoutsW6Conn": "3 (4)",
+    "rustCheckoutsStep1": "1 (1)",
+    "rustCheckoutsStep2": "1 (1)"
+   },
+   "GET /api/servers/s1/channels": {
+    "statements": "6 (7)",
+    "rustCheckoutsW6Conn": "3 (4)",
+    "rustCheckoutsStep1": "2 (2)",
+    "rustCheckoutsStep2": "2 (2)"
+   },
+   "GET /api/users/me": {
+    "statements": "1 (2)",
+    "rustCheckoutsW6Conn": "1 (2)",
+    "rustCheckoutsStep1": "1 (1)",
+    "rustCheckoutsStep2": "1 (1)"
+   },
+   "GET /api/servers/s1/bans": {
+    "statements": "3 (5)",
+    "rustCheckoutsW6Conn": "3 (5)",
+    "rustCheckoutsStep1": "2 (2)",
+    "rustCheckoutsStep2": "2 (2)"
+   },
+   "POST /api/servers/s1/channels/t1/messages (replayed client_message_id)": {
+    "statements": "16",
+    "rustCheckoutsW6Conn": "5",
+    "rustCheckoutsStep1": "4",
+    "rustCheckoutsStep2": "2"
+   }
+  },
+  "noise": "other agents were building and running parity scripts on the same machine and PostgreSQL throughout; load was not sampled. Go alone spreads from 975 to 1301 req/s. Go and Rust runs alternated; the rows are in run order.",
+  "pool": "Go's ownership session is one of its 8 pooled connections (database/singleton.go), Rust's is a ninth connection outside the pool (owner.rs): requests share 7 connections in Go and 8 in Rust.",
+  "runs": [
+   "go-w6pool-a1",
+   "rust-w6conn-1",
+   "go-w6pool-a2",
+   "rust-w6conn-2",
+   "rust-w6pool-step1-1",
+   "go-w6pool-b1",
+   "rust-w6pool-step1-2",
+   "go-w6pool-b2",
+   "go-w6pool-c1",
+   "rust-w6pool-step2-1",
+   "go-w6pool-c2",
+   "rust-w6pool-step2-2"
+  ],
+  "sendOverload": {
+   "config": "CONCURRENCY=1 HTTP_SECONDS=2 RECEIVERS=100 SENDERS=100 SEND_INTERVAL_MS=600 FANOUT_SECONDS=30",
+   "note": "167 sends a second asked for, more than either server takes on 8 connections; neither keeps its fan-out up, so only the send side is kept. Two runs each, in the order go-1, rust-step1-1, rust-step2-1, go-2, rust-step1-2, rust-step2-2.",
+   "runs": {
+    "go-1": {
+     "messagesSent": 2883,
+     "sendThroughputPerSec": 94.2,
+     "sendErrors": 0,
+     "sendStatus": {
+      "201": 2883
+     },
+     "sendLatencyMs": {
+      "n": 2883,
+      "p50": 823.29,
+      "p95": 2318.56,
+      "p99": 4244.87,
+      "max": 6438.3,
+      "mean": 998.67
+     }
+    },
+    "rust-step1-1": {
+     "messagesSent": 1726,
+     "sendThroughputPerSec": 56.2,
+     "sendErrors": 0,
+     "sendStatus": {
+      "201": 1726
+     },
+     "sendLatencyMs": {
+      "n": 1726,
+      "p50": 855.45,
+      "p95": 4359.7,
+      "p99": 4678.8,
+      "max": 5076.82,
+      "mean": 1716.44
+     }
+    },
+    "rust-step2-1": {
+     "messagesSent": 3396,
+     "sendThroughputPerSec": 111,
+     "sendErrors": 0,
+     "sendStatus": {
+      "201": 3396
+     },
+     "sendLatencyMs": {
+      "n": 3396,
+      "p50": 870.03,
+      "p95": 1071.21,
+      "p99": 1179.26,
+      "max": 1520.99,
+      "mean": 881.93
+     }
+    },
+    "go-2": {
+     "messagesSent": 4294,
+     "sendThroughputPerSec": 140.2,
+     "sendErrors": 0,
+     "sendStatus": {
+      "201": 4294
+     },
+     "sendLatencyMs": {
+      "n": 4294,
+      "p50": 577.35,
+      "p95": 1044.8,
+      "p99": 1509.39,
+      "max": 2310.86,
+      "mean": 610.18
+     }
+    },
+    "rust-step1-2": {
+     "messagesSent": 2799,
+     "sendThroughputPerSec": 91.5,
+     "sendErrors": 0,
+     "sendStatus": {
+      "201": 2799
+     },
+     "sendLatencyMs": {
+      "n": 2799,
+      "p50": 833.12,
+      "p95": 2386.38,
+      "p99": 4635.46,
+      "max": 5180.93,
+      "mean": 1065.42
+     }
+    },
+    "rust-step2-2": {
+     "messagesSent": 3468,
+     "sendThroughputPerSec": 113.4,
+     "sendErrors": 0,
+     "sendStatus": {
+      "201": 3468
+     },
+     "sendLatencyMs": {
+      "n": 3468,
+      "p50": 794.19,
+      "p95": 1266.82,
+      "p99": 2349.71,
+      "max": 2871.71,
+      "mean": 853.16
+     }
+    }
+   }
+  },
+  "parity": "contract/parity/pool-conn.mjs (one free pooled connection): Go and Rust identical; a build with a nested checkout in the permission gate stalls on its three permission-gate steps. Go against Rust at 6a6b3439 identical on servers, server-core, members, member-roles, roles, channels, messages, messages-core2, messages-extras, multipart-sends, dms, groups, admin, admin-badges-users, admin-delete, admin-feedback, account, lifecycle, devices, bots, ws, hub-rest, gate-body; path-ids differs in the two 31/30-second countdown lines only.",
+  "notes": [
+   "The second step changes only sends; the HTTP phase makes none, so the four Rust runs after fb03af8e measure one read path.",
+   "rust-w6pool-step1-1 (1037 req/s) has a p95 of 56 ms where the other three runs after the change have 33-36 ms.",
+   "Server-list p50 did not move (20-23 ms, Go 7-8 ms). The review expected this from whole-request checkouts on a pool that serves waiters in order; it was not isolated.",
+   "One release ping per checkout remains; removing it needs a patched sqlx-core.",
+   "Rust wsErrors=100 in every fan-out run and Go 0, as before."
+  ]
  }
 }

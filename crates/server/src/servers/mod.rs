@@ -109,9 +109,16 @@ impl Servers {
         Ok(roles.iter().fold(0, |acc, r| acc | r.permissions))
     }
 
-    /// ServerService.GetUserServers.
-    pub async fn user_servers(&self, user_id: &str) -> ServersResult<String> {
-        let mut conn = self.pool.acquire().await.map_err(internal)?;
+    /// ServerService.GetUserServers, on the gates' connection when the
+    /// request brought one.
+    pub async fn user_servers(
+        &self,
+        held: Option<crate::db::Conn>,
+        user_id: &str,
+    ) -> ServersResult<String> {
+        let mut conn = crate::db::held_or_acquire(&self.pool, held)
+            .await
+            .map_err(internal)?;
         let items = repo::user_servers(&mut conn, user_id)
             .await
             .map_err(internal)?;
