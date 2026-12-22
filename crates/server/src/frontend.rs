@@ -381,6 +381,9 @@ pub(crate) fn go_writes(
 ) -> Response<Body> {
     let (mut chunks, buf) = buffer_writes(writes);
     let head = method == "HEAD";
+    if head {
+        crate::logx::wrote_to_head(writes.iter().map(|w| w.len()).sum());
+    }
     let body = if chunks.is_empty() {
         if !head || !buf.is_empty() {
             headers.insert(header::CONTENT_LENGTH, HeaderValue::from(buf.len()));

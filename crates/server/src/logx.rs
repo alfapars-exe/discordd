@@ -79,9 +79,9 @@ impl Request {
     pub fn set_ip(&self, ip: String) {
         let _ = self.ip.set(ip);
     }
-    /// The number of body bytes the answer carries.
-    pub fn set_bytes(&self, n: u64) {
-        self.bytes.store(n, Ordering::SeqCst);
+    /// statusRecorder.Write: `n` more body bytes were written.
+    pub fn add_bytes(&self, n: u64) {
+        self.bytes.fetch_add(n, Ordering::SeqCst);
     }
     /// pkg.RequestElapsedMillis.
     pub fn elapsed_ms(&self) -> u128 {
@@ -152,6 +152,35 @@ pub fn set_route(method: &str, pattern: &str) {
     if let Some(r) = current() {
         let _ = r.route.set(format!("{method} {pattern}"));
     }
+}
+
+/// Body bytes Go's handler writes to a HEAD request, which net/http counts
+/// for it and drops (chunkWriter.Write), where this server builds an empty
+/// body instead.
+pub fn wrote_to_head(n: usize) {
+    if let Some(r) = current() {
+        r.add_bytes(n as u64);
+    }
+}
+
+/// Counts the answer's body into the request's access log record: a body
+/// of known length now, a streamed one as it is written.
+pub fn count_body(res: axum::response::Response) -> axum::response::Response {
+    use futures_util::StreamExt;
+    let Some(request) = current() else {
+        return res;
+    };
+    if let Some(n) = axum::body::HttpBody::size_hint(res.body()).exact() {
+        request.add_bytes(n);
+        return res;
+    }
+    res.map(|body| {
+        axum::body::Body::from_stream(body.into_data_stream().inspect(move |chunk| {
+            if let Ok(chunk) = chunk {
+                request.add_bytes(chunk.len() as u64);
+            }
+        }))
+    })
 }
 
 /// pkg.ClaimRequestError: true for the first claim of a request (and
@@ -261,6 +290,9 @@ pub enum Val {
     Raw(String),
     /// slog.Duration: Duration.String in text, the nanoseconds in JSON.
     Dur(i64),
+    /// slog.Time, in nanoseconds since the epoch: RFC 3339 in local time,
+    /// milliseconds in text, trimmed nanoseconds in JSON.
+    Time(i128),
     /// A []string (KindAny): `fmt.Sprintf("%+v")` in text, a JSON array.
     Strs(Vec<String>),
     /// A map[string]any (KindAny), its keys in byte order: `%+v` in text, a
@@ -372,6 +404,10 @@ impl Rec {
             Val::Dur(i64::try_from(value.as_nanos()).unwrap_or(i64::MAX)),
         )
     }
+    /// slog.Time.
+    pub fn time(self, key: &str, nanos: i128) -> Rec {
+        self.push(key, Val::Time(nanos))
+    }
     /// A []string attribute (slog.Any).
     pub fn list(self, key: &str, values: &[String]) -> Rec {
         self.push(key, Val::Strs(values.to_vec()))
@@ -406,12 +442,17 @@ impl Rec {
         self.handle(false);
     }
 
-    /// pipelineHandler.Handle: the message and string attributes bounded,
+    /// pipelineHandler.Enabled, then Handle: the message and string attributes bounded,
     /// secret keys masked, a Warn or Error record's attributes kept within
     /// the JSON budget, the request id appended; then the app sink (Warn and
     /// above) and the output handler.
     fn handle(self, print: bool) {
         let sev = self.level;
+        // slog.Logger asks Enabled first: a record below the configured
+        // level reaches neither the output nor the app sink.
+        if sev < min_level() {
+            return;
+        }
         let message = safe_log_string(&self.message, 1024);
         let mut budget = 6500usize.saturating_sub(json_string(&message).len());
         let mut kept: Vec<(String, Val)> = Vec::with_capacity(self.attrs.len() + 2);
@@ -509,21 +550,23 @@ pub fn init(level: &str, format: &str) {
     out.min = min;
 }
 
+/// The level the output handler is enabled at: LOG_LEVEL's, Info before
+/// logx.Init (slog's defaultHandler).
+fn min_level() -> Sev {
+    OUTPUT.lock().unwrap_or_else(|p| p.into_inner()).min
+}
+
 /// One record, in one write, under the handler's lock.
 fn write_record(sev: Sev, src: &str, message: &str, attrs: &[(String, Val)]) {
     use std::io::Write;
     let now = crate::gotime::now_nanos();
     let out = OUTPUT.lock().unwrap_or_else(|p| p.into_inner());
-    if !out.init {
-        // slog's defaultHandler is enabled at Info; LOG_LEVEL is not read yet.
-        if sev < Sev::Info {
-            return;
-        }
-        let line = std_line(Some(now), src, sev, message, attrs);
-        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    if sev < out.min {
         return;
     }
-    if sev < out.min {
+    if !out.init {
+        let line = std_line(Some(now), src, sev, message, attrs);
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
         return;
     }
     let line = if out.json {
@@ -662,6 +705,7 @@ impl Val {
         match self {
             Val::Str(s) | Val::Raw(s) => s.clone(),
             Val::Dur(n) => crate::duration::format_go_nanos(*n),
+            Val::Time(t) => crate::localtime::rfc3339_nano(*t),
             Val::Strs(v) => format!("[{}]", v.join(" ")),
             Val::Map(v) => {
                 let entries: Vec<String> = v
@@ -678,6 +722,7 @@ impl Val {
             Val::Str(s) => json_string(s).len(),
             Val::Raw(s) => s.len(),
             Val::Dur(n) => n.to_string().len(),
+            Val::Time(t) => crate::localtime::rfc3339_nano(*t).len() + 2,
             Val::Strs(v) => {
                 2 + v.iter().map(|e| json_string(e).len()).sum::<usize>()
                     + v.len().saturating_sub(1)
@@ -697,6 +742,7 @@ impl Val {
             Val::Str(s) => text_string(out, s),
             Val::Raw(s) => out.push_str(s),
             Val::Dur(n) => out.push_str(&crate::duration::format_go_nanos(*n)),
+            Val::Time(t) => out.push_str(&rfc3339_millis_at(*t, local_offset(*t))),
             // fmt.Sprintf("%+v", v), then appendString.
             Val::Strs(_) | Val::Map(_) => text_string(out, &self.plain()),
         }
@@ -707,6 +753,11 @@ impl Val {
             Val::Str(s) => slog_json_string(out, s),
             Val::Raw(s) => out.push_str(s),
             Val::Dur(n) => out.push_str(&n.to_string()),
+            Val::Time(t) => {
+                out.push('"');
+                out.push_str(&crate::localtime::rfc3339_nano(*t));
+                out.push('"');
+            }
             // json.Encoder with SetEscapeHTML(false).
             Val::Strs(v) => {
                 out.push('[');
@@ -849,11 +900,12 @@ pub fn line(sev: impl Into<Sev>, component: &str, text: &str) {
     let (message, attrs) = split_line(text);
     let mut kept = vec![("component".to_string(), Val::Str(component.to_string()))];
     for (key, value) in attrs {
-        let value = if is_secret_key(&key) {
-            Val::Str("***".into())
-        } else {
-            value
+        // pkg.ErrText for the error, safeAttr for all.
+        let value = match value {
+            Val::Str(v) if key == "err" => Val::Str(crate::redact::redact_secrets(&v)),
+            other => other,
         };
+        let value = safe_value(&key, value);
         kept.push((key, value));
     }
     write_record(sev.into(), "", &safe_log_string(&message, 1024), &kept);
@@ -1215,6 +1267,47 @@ fn consume_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // statusRecorder.bytes: what was written, whether or not the length was
+    // known beforehand.
+    #[tokio::test]
+    async fn the_access_log_counts_streamed_bodies() {
+        use axum::body::{Body, to_bytes};
+        let stream = || {
+            let chunks = [Ok::<_, std::io::Error>("abc"), Ok("defgh")];
+            Body::from_stream(futures_util::stream::iter(chunks))
+        };
+        for (body, want) in [(Body::from("hello"), 5), (Body::empty(), 0), (stream(), 8)] {
+            let req = Request::new("rid".into(), "GET", "/x");
+            let res = scope(req.clone(), async {
+                count_body(axum::response::Response::new(body))
+            })
+            .await;
+            to_bytes(res.into_body(), 100).await.unwrap();
+            assert_eq!(req.bytes.load(Ordering::SeqCst), want);
+        }
+    }
+
+    // A time as Go's handlers print it (the text handler cuts to
+    // milliseconds, JSON keeps the microseconds PostgreSQL stores).
+    #[test]
+    fn times_print_like_go() {
+        let t = crate::gotime::parse_rfc3339("2026-12-19T12:34:56.789123Z").unwrap();
+        let attrs = [("created_at".to_string(), Val::Time(t))];
+        let offset = local_offset(t);
+        let text = text_line(None, Sev::Warn, "m", &attrs);
+        assert_eq!(
+            text,
+            format!(
+                "level=WARN msg=m created_at={}\n",
+                rfc3339_millis_at(t, offset)
+            )
+        );
+        assert_eq!(rfc3339_millis_at(t, 0), "2026-12-19T12:34:56.789Z");
+        assert_eq!(rfc3339_millis_at(t, 10800), "2026-12-19T15:34:56.789+03:00");
+        let json = json_line(None, Sev::Warn, "m", &attrs);
+        assert!(json.contains(":56.789123"), "{json}");
+    }
 
     #[test]
     fn invite_paths_are_masked() {

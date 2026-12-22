@@ -472,6 +472,9 @@ async fn dir_list(req: Req<'_>, dir: &Path, modtime: Option<i64>) -> Response<Bo
     // buffer; a longer listing goes out chunked.
     let len = body.len();
     let head = req.method == "HEAD";
+    if head {
+        crate::logx::wrote_to_head(len);
+    }
     let mut res = if len <= 2048 {
         if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
             headers.insert(header::CONTENT_LENGTH, v);

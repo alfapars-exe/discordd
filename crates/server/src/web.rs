@@ -476,11 +476,8 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
                     )
                 }
             };
-            // statusRecorder.bytes: the body's length where it is known.
-            if let Some(request) = crate::logx::current() {
-                let hint = axum::body::HttpBody::size_hint(res.body());
-                request.set_bytes(hint.exact().unwrap_or(hint.lower()));
-            }
+            // statusRecorder.bytes.
+            let res = crate::logx::count_body(res);
             // RequestLogger's HTTPStatsSink: every request it logs, timed
             // to the end of its response.
             crate::ops::http_stats::observe(stats_turn, res.status().as_u16());
