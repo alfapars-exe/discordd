@@ -44,8 +44,10 @@ the non-PC part of U7. Cargo.toml and Cargo.lock are unchanged.
     The injection points:
     - the clock (`Clock`: `now`, `wait`), the bot lock (`BotGate`/`LockedBot`)
       and the context (`Ctx`) are traits;
-    - `ThreadClock` is the real clock: `std::thread::sleep` on the pump thread,
-      then the context;
+    - `ThreadClock` is the real clock: `std::thread::sleep` on the pump thread
+      towards an absolute deadline, in slices of at most 2 ms
+      (`WAIT_SLICE`), with the context checked before each slice (review
+      fix, see below);
     - `ready` and `on_start` are boxed closures.
   - `TrackSink` is the write, split at the bot lock: `write_sample` runs under
     it and `flush` after it.
@@ -54,7 +56,10 @@ the non-PC part of U7. Cargo.toml and Cargo.lock are unchanged.
     1. no packetizer (unbound): Ok;
     2. `frame encryption: <e>`;
     3. pion's packetizer: seq + 1, the current ts, marker, then ts + 960; an
-       empty payload only advances ts;
+       empty payload only advances ts. The packet is a complete
+       `rtc::rtp::Packet` (`RtpPacket` is that type): V=2, P=0, X=0, no CSRC,
+       M=1, and the binding's SSRC and PT, which the `Packetizer` is given at
+       bind time (review fix, see below);
     4. `disconnected`: drop, Ok;
     5. payload > 1200: `packetization payload size should not greater than 1200
        bytes`, with seq and ts already used.
@@ -62,8 +67,9 @@ the non-PC part of U7. Cargo.toml and Cargo.lock are unchanged.
     The packet is then held and handed to a `PacketSink` in `flush`, outside
     the lock. `PacketSink::send` returns nothing: a closed channel is the
     track going away (§10.4 step 6).
-  - `Packetizer::random` takes pion's origins: sequencer state
-    `Intn(32767)`, so the first seq is 1 to 32767, and a random u32 timestamp.
+  - `Packetizer::random(ssrc, pt)` takes pion's origins: sequencer state
+    uniform in [0, 32767) as `Intn(32767)` (a u16 draw, 65534 and 65535
+    drawn again), so the first seq is 1 to 32767, and a random u32 timestamp.
   - `ReadyGate` holds the three atomics of Go's `ready` closure: bound, room
     connected, publisher PC connected.
   - `spawn_pump` runs the loop on an OS thread named `music-pump`.
@@ -115,6 +121,14 @@ byte-identical output, and `server/go.mod` and `go.sum` stayed unchanged.
   - Streams made from the real ffmpeg stream: whole; cut at, in and after the
     header of page 10; cut in the payload of page 10; cut in the tags; a byte
     flipped in a payload, in a granule and in the head.
+- `tools/lk-ogg-vectors.go pipe` produces `tests/lk_ogg_pipe_go_vectors.txt`
+  (review fix for finding 6): Go's `pumpOggToTrack` over a real child's
+  `exec.Cmd.StdoutPipe`, the child being `cmd /C type <cut of the sample>`
+  (binary-safe, checked by SHA-256). Five cases where the child exits
+  (whole; cut at, in the header of, in the payload of page 10; head only)
+  and five where it then blocks on `set /p` and is killed with
+  `Process.Kill` once the pump has seen N pages and 300 ms passed (at page
+  10, in its header, in its payload, after the tags, inside page 0).
 - `tools/lk-pump-vectors.go` produces `tests/lk_pump_go_vectors.txt`:
   - **clock**: 26 scripts drive a verbatim copy of `musicSampleController`
     (`WriteSample`, `clockNow`, `waitFor`) and `killRequestedLocked`, on a
@@ -138,10 +152,12 @@ byte-identical output, and `server/go.mod` and `go.sum` stayed unchanged.
       Writes of 1, 160, 320, 1200, 1201, 900, 1500 and 200 bytes; with +30
       encryption 1170 (passes) and 1171 (fails); encryption failures; empty
       samples; an unbound track. The script records the results and each
-      packet's seq/ts deltas, marker, version, padding, extension, length,
-      SSRC and PT.
-    - pion's packetizer with `NewFixedSequencer(65534)` and
-      `WithTimestamp(0xFFFFF000)` across both wraps.
+      packet's seq/ts deltas, marker, version, padding, extension, CSRC
+      count, length, SSRC and PT, and the header as the write stream got it,
+      marshalled by pion with seq and ts rebased to the first packet.
+    - pion's packetizer with `NewFixedSequencer(65534)`,
+      `WithTimestamp(0xFFFFF000)`, `WithSSRC(7)`, PT 111 across both wraps,
+      each packet also printed whole as `Marshal()` hex (`wire`).
   - **exit**:
     - `exec.Command("cmd", "/C", "exit N").Run()`'s error text for 0, 1, 3,
       101, 255, 256, 65535, 65536, -1073741819 (0xc0000005), -1 and
@@ -153,8 +169,10 @@ byte-identical output, and `server/go.mod` and `go.sum` stayed unchanged.
 
 ## Tests and what each proves
 
-All are in `cargo test --release --offline` with no network. 14 tests are new;
-the suite has 470 passed, 0 failed and 1 ignored.
+All are in `cargo test --release --offline` with no network. 18 tests are new
+(14 in the first round, 4 from the review); the suite has 474 passed, 0 failed
+and 1 ignored. The Go vector programs were rerun twice after the review with
+byte-identical output and `server/go.mod`, `go.sum` unchanged.
 
 | test | proves | against |
 |---|---|---|
@@ -164,8 +182,12 @@ the suite has 470 passed, 0 failed and 1 ignored.
 | `ogg::short_reads_and_interrupts` | 1-byte reads with interrupts give the same pages | none, Rust-only: hand-checked from `io.ReadFull`, no vector |
 | `pump::ogg_loop_matches_go_pump` | U2 loop: same samples written (SHA-256), log records, `onPage` count and returned text, for all 90 streams | copy of `pumpOggToTrack` |
 | `pump::clock_matches_go_controller` | U8: the same trace for all 26 scripts | copy of `musicSampleController.WriteSample` |
-| `pump::rtp_write_matches_go_local_track` | the non-PC half of U7: the limit text, results, seq/ts deltas, marker, payload length; the wraps. The version, padding, extension, SSRC and PT columns are written by the test itself, because `RtpPacket` has no such fields, so they prove nothing | `LocalTrack.WriteSample` + `LimitSizeInterceptor`; pion `Packetize` |
+| `pump::rtp_write_matches_go_local_track` | the non-PC half of U7: the limit text, results, seq/ts deltas, marker, version, padding, extension, CSRC count, payload length, SSRC and PT, all read from the Rust packet; its header marshalled by `rtc`'s `Marshal` equals pion's bytes; the wraps, and each wrap packet's whole wire bytes equal pion's `Marshal()` | `LocalTrack.WriteSample` + `LimitSizeInterceptor` + `writeRTP`'s SSRC/PT; pion `Packetize` + `Packet.Marshal` |
 | `pump::random_origins` | the first seq is in 1..=32767 | none, Rust-only: hand-checked from `rtp.NewRandomSequencer`, no vector |
+| `pump::random_seq_state_is_uniform` | every sequencer state in [0, 32767) has exactly two of the 65536 draws; 65534 and 65535 are drawn again | none, Rust-only: Go's draw is random (`Intn(1<<15-1)`, rtp `sequencer.go`) |
+| `pump::ogg_loop_over_a_child_pipe_matches_go` (Windows) | the Ogg loop over a real `ChildStdout` gives Go's writes, logs, page count and texts when the child exits or is killed mid-header, mid-payload or at a page boundary | Go's `pumpOggToTrack` over `exec.Cmd.StdoutPipe` |
+| `pump::thread_clock_wait_ends_on_cancel` | the real clock returns `Canceled` at once for an ended context and within slices of a cancel during a 5 s wait; a live context waits the whole delay | none, Rust-only (`waitFor`, `music_bot_clock.go:86-95`) |
+| `pump::pause_between_write_and_hand_off_lets_one_packet_out` | a Pause that lands after the lock and before the hand-off already sees the sample counted (elapsed 20 ms), exactly that one packet goes out, and the next sample is held | none, Rust-only: bounds the accepted difference of finding 3 |
 | `pump::disconnected_track_drops_packets` | `disconnected`: the numbers advance, nothing is sent, no size check | none, Rust-only: hand-checked from `localtrack.go:544`, no vector |
 | `pump::exit_texts_match_go` | U13: the exit-code rule for every code; on Windows, real children equal Go's texts; signal names -1 to 66 | os/exec `ProcessState.String`, `Signal.String` |
 | `pump::signalled_child` (unix only) | a real signalled status gives `signal: killed` / `(core dumped)` | the same rule; **does not run on Windows** |
@@ -225,13 +247,48 @@ fails the clock test, and making a partial read `EOF` fails both Ogg tests.
 
 ## What is not done
 
+- **Review findings left on purpose** (finding numbers as in the review):
+  - 2, `PacketSink::send` returns nothing. Go hands SRTP, interceptor and
+    `io.ErrClosedPipe` errors back from `WriteSample` synchronously
+    (`localtrack.go:548-556`, `track_local_static.go:209-214`,
+    `srtp_writer_future.go:124-134`). webrtc-rs's driver only logs them
+    (`driver.rs` `SenderRtp`, `error!("Failed to send RTP")`), so nothing
+    could be returned. Plan §20.1 accepts this. Only frame encryption and the
+    size limit fail a write synchronously, in both.
+  - 3, the hand-off runs after the lock. Go writes under `bot.mu`
+    (`music_bot_clock.go:51-54`): once Pause returns, no sample leaves. Here
+    the sample is committed under the lock (seq, ts, elapsed, next), so Pause
+    sees the same state as in Go, but the packet is handed off after it. A
+    Pause that lands in between lets that one committed packet out after it
+    returns, and more only if the 8-slot channel is full. The test
+    `pause_between_write_and_hand_off_lets_one_packet_out` bounds it. This is
+    a named part of §20.4 for `parity-notes/music.md`. A `try_send` under
+    the lock would not restore Go's guarantee, because the packet still has
+    to pass the writer task and the driver's channel. Blocking under the std
+    mutex could stall every task that takes it.
+  - 4, partly. `ThreadClock::wait` now sees a cancel within one 2 ms slice,
+    where Go's `waitFor` sees it at once. The remaining difference is this
+    latency of at most one slice plus the sleep's overshoot, and the return
+    value is the same. `Condvar::wait_timeout` and `park_timeout` would wake
+    at once but, on Windows, wait in whole milliseconds on the system tick
+    (std `sys/sync/condvar/futex.rs`, `thread_parking`, via `dur2timeout`).
+    `thread::sleep` uses the high-resolution waitable timer
+    (`sys/thread/windows.rs`). Only the last slice decides when a wait
+    ends, so the frame timing is the single sleep's, as measured by gates-a.
+    The extra wake-ups (10 per frame) have to be measured again in step 9.
+  - 6, other read errors. The case that happens (the pipe's end, on exit or
+    on kill) is proved equal above. Any other OS read error would still
+    differ in text. Rust gives `<message> (os error N)`, while Go gives
+    `read |0: <message>`. Go's `file already closed` needs a read after
+    `Close`. Rust's ownership rules that out, and Go's bot reaps only after
+    the pump returns (`music_bot_pipeline.go:701-711`). A unix run of the
+    pipe test is not done; on Linux both read EOF from a closed pipe.
 - Wiring (step 8):
   - `BotGate` on the service's `Bot`;
   - the `ready` closure from `ReadyGate`, with the atomics set by
     `track.rs`/`engine.rs`/`pc.rs` callbacks;
   - `PacketSink` as the 8-slot `tokio::sync::mpsc` `blocking_send` to the
-    track's writer task, which calls `TrackLocalStaticRTP::write_rtp`, setting
-    the binding's SSRC and PT;
+    track's writer task, which calls `TrackLocalStaticRTP::write_rtp`;
   - the frame encryptor from `e2ee.rs`;
   - `PumpLog::emit` and `on_page` to the stall watchdog;
   - `ffmpeg_args` in `pipeline.rs`;
@@ -239,12 +296,11 @@ fails the clock test, and making a partial read `EOF` fails both Ogg tests.
 - **Lock contract for step 8.** The `ready` closure and `TrackSink::write_sample`
   run while the bot lock is held (as in Go). Neither may take `st`:
   `std::sync::Mutex` is not reentrant, so that would deadlock.
-- Step 8 must check the version (2), padding (none), extension (none), SSRC
-  and PT when it converts `RtpPacket` into `rtc::rtp::Packet`. No Go vector
-  covers them here.
-- `RtpPacket` carries no SSRC or PT. The binding sets them, as pion's
-  `writeRTP` does. The vector test checks the rest of the packet against Go,
-  and the SSRC/PT columns are the fake binding's.
+- Step 8 creates the `Packetizer` at bind time with the sender's SSRC and the
+  negotiated Opus PT (`Packetizer::random(ssrc, pt)`). webrtc-rs does not
+  stamp them: `TrackLocalStaticRTP::send_rtp` forwards the packet as is,
+  the driver only adds negotiated extensions (`driver.rs` `SenderRtp`), and
+  `RTCRtpSender::write_rtp` checks `header.ssrc` against its own.
 - U7's remaining parts need a peer connection or `e2ee.rs`. These are:
   - "not binding" and a closed channel mapping to Ok;
   - a new bind generation giving new origins;
@@ -257,3 +313,36 @@ fails the clock test, and making a partial read `EOF` fails both Ogg tests.
   as `INFO service.musicbot …`, following the w7 branch's convention. They do
   not go through `logx::Rec`, whose printer labels anything that is not an
   error as WARN.
+
+## Review fixes (branch `server/w13-lk-ogg-fix`)
+
+Each finding was checked against the Go source first.
+
+1. **The packet now carries the full header.** `RtpPacket` had no version,
+   padding, extension, SSRC or payload-type fields, and the test printed Go's
+   values for these as constants. Go sets the SSRC and PT per binding
+   (`track_local_static.go:202-203`), and the packetizer sets V=2, P=0, X=0.
+   webrtc-rs sets none of them for us (see "What is not done"). Fixed:
+   - `RtpPacket` is now `rtc::rtp::Packet`, and the `Packetizer` holds the
+     SSRC and PT.
+   - The Go tool prints each packet's marshalled header and each fixed
+     packetizer packet's whole wire bytes.
+   - The Rust test reads every column from the packet and compares the
+     `rtc` marshalled bytes with pion's.
+2. **Left as is: write errors do not come back.** This is plan §20.1 (see
+   "What is not done").
+3. **Left as is: the hand-off runs after the lock.** It is now named and
+   bounded by a test (see "What is not done").
+4. **Fixed: the real clock's wait is now interruptible.** It sees a cancel
+   within 2 ms. A new test covers it, and the remaining difference is
+   recorded.
+5. **Fixed: the random sequence origin is unbiased.** The two over-weighted
+   draws are now rejected, which gives the same uniform `[0, 32767)` as
+   Go's `Intn`. A new test covers it.
+6. **Proved for the case that occurs.**
+   - The new Go vectors run the bot's loop over a real child pipe that exits
+     or is killed. The Rust test reads a real `ChildStdout` and gets the same
+     result.
+   - Both stacks read a broken pipe as EOF (Go `internal/poll/fd_windows.go`
+     kindPipe; Rust std `sys/pal/windows/handle.rs`).
+   - Other OS error texts are left for step 8 (see "What is not done").

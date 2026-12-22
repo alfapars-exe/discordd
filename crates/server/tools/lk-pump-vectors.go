@@ -12,6 +12,10 @@
 //     TrackLocalContext whose write stream is server-sdk-go's
 //     LimitSizeInterceptor, with a fake frame encryptor; and pion rtp's
 //     packetizer with a fixed sequencer and timestamp across the wraps.
+//     Each packet's header is printed as the write stream got it, marshalled
+//     (seq and ts rebased to the first packet), and each packet of the
+//     fixed packetizer whole ("wire"), so the Rust test checks the wire
+//     bytes: version, padding, extension, CSRC count, marker, PT, SSRC.
 //  3. exit: os/exec's error text for real child processes (cmd /C exit N),
 //     and syscall.Signal.String as Linux spells it (the table is read from
 //     GOROOT/src/syscall/zerrors_linux_amd64.go, the rule is copied from
@@ -25,6 +29,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -478,8 +483,18 @@ func runTrack(name string, bind bool, writes []write) {
 				p("firstseq-in-range %t", pk.SequenceNumber >= 1 && pk.SequenceNumber <= 32767)
 			}
 			seen++
-			p("pkt %d %d %t %d %t %t %d %d %d", pk.SequenceNumber-firstSeq, pk.Timestamp-firstTs, pk.Marker,
-				pk.Version, pk.Padding, pk.Extension, len(pk.Payload), pk.SSRC, pk.PayloadType)
+			// The header as the binding's write stream got it, on the wire,
+			// with the random origins taken out of seq and ts.
+			h := pk.Header
+			h.SequenceNumber -= firstSeq
+			h.Timestamp -= firstTs
+			hb, err := h.Marshal()
+			if err != nil {
+				panic(err)
+			}
+			p("pkt %d %d %t %d %t %t %d %d %d %d %s", pk.SequenceNumber-firstSeq, pk.Timestamp-firstTs, pk.Marker,
+				pk.Version, pk.Padding, pk.Extension, len(pk.CSRC), len(pk.Payload), pk.SSRC, pk.PayloadType,
+				hex.EncodeToString(hb))
 		}
 	}
 }
@@ -499,7 +514,12 @@ func rtpVectors() {
 		pkts := pk.Packetize(data, 960)
 		p("packetize %d %d %d", i, size, len(pkts))
 		for _, q := range pkts {
+			b, err := q.Marshal()
+			if err != nil {
+				panic(err)
+			}
 			p("seq %d ts %d marker %t len %d", q.SequenceNumber, q.Timestamp, q.Marker, len(q.Payload))
+			p("wire %s", hex.EncodeToString(b))
 		}
 	}
 }

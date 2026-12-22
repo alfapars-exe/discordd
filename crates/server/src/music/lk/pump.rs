@@ -30,6 +30,9 @@ pub const LOG: &str = "service.musicbot";
 pub const FRAME: Duration = Duration::from_millis(20);
 /// The longest single wait of the clock.
 const MAX_WAIT: Duration = Duration::from_millis(20);
+/// The longest single sleep of [`ThreadClock::wait`]: a cancel is seen
+/// within this, where Go's `waitFor` sees it at once.
+pub const WAIT_SLICE: Duration = Duration::from_millis(2);
 /// The Opus RTP clock.
 pub const OPUS_CLOCK_RATE: u32 = 48_000;
 /// MaxPayloadSize of server-sdk-go's limit-size interceptor.
@@ -262,8 +265,16 @@ pub trait Clock {
     fn wait(&self, ctx: &dyn Ctx, delay: Duration) -> Result<(), CtxErr>;
 }
 
-/// The real clock of the pump thread: `std::thread::sleep`, then the
-/// context (the delay is at most 20 ms, so a cancel is seen within 20 ms).
+/// The real clock of the pump thread: `std::thread::sleep` towards an
+/// absolute deadline, in slices of at most [`WAIT_SLICE`], with the context
+/// checked before each slice.
+///
+/// Go's `waitFor` returns as soon as `ctx.Done()` fires. A sliced sleep sees
+/// a cancel within one slice and keeps the high-resolution timer of
+/// `std::thread::sleep` that gates-a measured: only the last slice decides
+/// when the wait ends, and it ends at the deadline as one sleep would.
+/// `Condvar::wait_timeout` and `park_timeout` would see a cancel at once,
+/// but on Windows they wait in whole milliseconds on the system tick.
 pub struct ThreadClock {
     origin: Instant,
     wall: SystemTime,
@@ -294,8 +305,19 @@ impl Clock for ThreadClock {
         self.origin.elapsed()
     }
     fn wait(&self, ctx: &dyn Ctx, delay: Duration) -> Result<(), CtxErr> {
-        std::thread::sleep(delay);
-        ctx.err().map_or(Ok(()), Err)
+        let deadline = Instant::now() + delay;
+        loop {
+            if let Some(e) = ctx.err() {
+                return Err(e);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // The timer fired: Go returns nil and the loop's next
+                // ctx.Err() check sees a cancel that raced it.
+                return Ok(());
+            }
+            std::thread::sleep(left.min(WAIT_SLICE));
+        }
     }
 }
 
@@ -454,15 +476,20 @@ impl ReadyGate {
 
 // ---------------------------------------------------------------- the write
 
-/// One RTP packet as the packetizer builds it: version 2, no padding, no
-/// header extension. The SSRC and payload type are the binding's, set when
-/// the track writes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RtpPacket {
-    pub sequence_number: u16,
-    pub timestamp: u32,
-    pub marker: bool,
-    pub payload: Vec<u8>,
+/// One RTP packet, as webrtc-rs's `TrackLocalStaticRTP::write_rtp` takes it.
+///
+/// webrtc-rs forwards the packet untouched (`static_rtp.rs` `send_rtp`; the
+/// driver only adds negotiated header extensions) and the sender checks
+/// `header.ssrc` against its own, so the header must be complete here: Go's
+/// pion packetizer sets version 2, no padding, no extension and no CSRC
+/// (`rtp/packetizer.go`), and pion's `writeRTP` stamps the binding's SSRC
+/// and payload type (`track_local_static.go:202-203`).
+pub type RtpPacket = rtc::rtp::Packet;
+
+/// The pion sequencer's random origin: `Intn(1<<15 - 1)` from a u16 drawn
+/// uniformly. The two values that would bias `% 32767` are rejected.
+fn random_seq_state(draw: u16) -> Option<u16> {
+    (draw < 2 * 32767).then_some(draw % 32767)
 }
 
 /// pion's packetizer with the Opus payloader and a sequencer: one packet
@@ -472,26 +499,41 @@ pub struct Packetizer {
     /// The sequencer's state: the last number handed out.
     seq: u16,
     timestamp: u32,
+    /// The binding's SSRC and payload type.
+    ssrc: u32,
+    payload_type: u8,
 }
 
 impl Packetizer {
-    /// `NewRandomSequencer` (state in [0, 32767)) and a random timestamp,
-    /// as `LocalTrack.Bind` makes them.
-    pub fn random() -> Packetizer {
-        let mut b = [0u8; 6];
-        getrandom::fill(&mut b).expect("random");
+    /// `NewRandomSequencer` (state uniform in [0, 32767)) and a random
+    /// timestamp, as `LocalTrack.Bind` makes them, for the binding's SSRC
+    /// and payload type.
+    pub fn random(ssrc: u32, payload_type: u8) -> Packetizer {
+        let seq = loop {
+            let mut b = [0u8; 2];
+            getrandom::fill(&mut b).expect("random");
+            if let Some(s) = random_seq_state(u16::from_le_bytes(b)) {
+                break s;
+            }
+        };
+        let mut t = [0u8; 4];
+        getrandom::fill(&mut t).expect("random");
         Packetizer {
-            seq: (u16::from_le_bytes([b[0], b[1]]) as u32 % 32767) as u16,
-            timestamp: u32::from_le_bytes([b[2], b[3], b[4], b[5]]),
+            seq,
+            timestamp: u32::from_le_bytes(t),
+            ssrc,
+            payload_type,
         }
     }
 
     /// The first packet gets `first_seq` and `timestamp`
-    /// (`NewFixedSequencer`, `WithTimestamp`).
-    pub fn with_origin(first_seq: u16, timestamp: u32) -> Packetizer {
+    /// (`NewFixedSequencer`, `WithTimestamp`, `WithSSRC`, `WithPayloadType`).
+    pub fn with_origin(first_seq: u16, timestamp: u32, ssrc: u32, payload_type: u8) -> Packetizer {
         Packetizer {
             seq: first_seq.wrapping_sub(1),
             timestamp,
+            ssrc,
+            payload_type,
         }
     }
 
@@ -503,10 +545,18 @@ impl Packetizer {
         }
         self.seq = self.seq.wrapping_add(1);
         let packet = RtpPacket {
-            sequence_number: self.seq,
-            timestamp: self.timestamp,
-            marker: true,
-            payload: payload.to_vec(),
+            header: rtc::rtp::Header {
+                version: 2,
+                padding: false,
+                extension: false,
+                marker: true,
+                payload_type: self.payload_type,
+                sequence_number: self.seq,
+                timestamp: self.timestamp,
+                ssrc: self.ssrc,
+                ..Default::default()
+            },
+            payload: payload.to_vec().into(),
         };
         self.timestamp = self.timestamp.wrapping_add(samples);
         Some(packet)
@@ -521,6 +571,21 @@ pub trait FrameEncryptor {
 /// Where a finished packet goes after the bot lock is released: the
 /// track's writer channel. A closed channel is the track going away and is
 /// not an error (plan-v2 §10.4 step 6).
+///
+/// Two differences from Go follow from this, both accepted by the plan:
+/// - Go writes the packet to the SRTP stream while it holds `bot.mu`
+///   (`music_bot_clock.go:51-54`), so once Pause returns nothing more leaves.
+///   Here the sample is committed under the lock (seq, ts, elapsed, next),
+///   but handed off after it: a Pause landing in between lets that one
+///   committed packet out after it returns, more only if the channel is
+///   full (§20.4). Sending under a `std::sync::Mutex` could block every
+///   task that takes it, the writer task included.
+/// - Go returns SRTP, interceptor and closed-pipe errors of the write
+///   synchronously (`localtrack.go:548-556`, `track_local_static.go:209-214`,
+///   `srtp_writer_future.go:124-134`). webrtc-rs's driver only logs them
+///   (`driver.rs` `SenderRtp`: "Failed to send RTP"), so `send` has nothing
+///   to return (§20.1). Only frame encryption and the size limit fail a
+///   write synchronously, in both.
 pub trait PacketSink {
     fn send(&mut self, packet: RtpPacket);
 }
@@ -693,6 +758,7 @@ fn signal_name(sig: i32) -> String {
 mod tests {
     use super::super::ogg::vectors::{self, quote, unquote};
     use super::*;
+    use rtc::shared::marshal::Marshal;
     use sha2::{Digest, Sha256};
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
@@ -828,6 +894,101 @@ mod tests {
                 assert_eq!(result, Err(PumpError::Canceled));
             }
         }
+    }
+
+    /// The Ogg loop over a real child's stdout (`ChildStdout`), as step 8
+    /// will read ffmpeg's, against Go's pump over `exec.Cmd.StdoutPipe`
+    /// (tools/lk-ogg-vectors.go `pipe`): the child ends by itself or is
+    /// killed while the read blocks, at a page boundary or inside a header
+    /// or payload. Both read the end of a Windows pipe (ERROR_BROKEN_PIPE)
+    /// as EOF: Go in `internal/poll/fd_windows.go` (kindPipe), Rust std in
+    /// `sys/pal/windows/handle.rs`. So the texts are `unexpected EOF` and
+    /// the clean ends, never an OS error text.
+    #[cfg(windows)]
+    #[test]
+    fn ogg_loop_over_a_child_pipe_matches_go() {
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicUsize;
+        const TEXT: &str = include_str!("../../../tests/lk_ogg_pipe_go_vectors.txt");
+        let dir = std::env::temp_dir().join(format!("lk-ogg-pipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cases: Vec<(String, Vec<String>)> = Vec::new();
+        for line in TEXT.lines() {
+            match line.strip_prefix("case ") {
+                Some(name) => cases.push((name.to_string(), Vec::new())),
+                None => cases.last_mut().unwrap().1.push(line.to_string()),
+            }
+        }
+        assert_eq!(cases.len(), 10);
+        for (name, lines) in cases {
+            let f: Vec<&str> = lines[0]
+                .strip_prefix("source ffmpeg ")
+                .unwrap()
+                .split(' ')
+                .collect();
+            let cut: i64 = f[0].parse().unwrap();
+            let child: Vec<&str> = lines[1]
+                .strip_prefix("child ")
+                .unwrap()
+                .split(' ')
+                .collect();
+            let (kill, pages): (bool, usize) = (child[0] == "kill", child[1].parse().unwrap());
+            let mut data = vectors::FFMPEG_SAMPLE.to_vec();
+            if cut >= 0 {
+                data.truncate(cut as usize);
+            }
+            let path = dir.join(format!("{name}.ogg"));
+            std::fs::write(&path, &data).unwrap();
+            let mut line = format!("type {}", path.display());
+            if kill {
+                line.push_str(" & set /p x=");
+            }
+            let mut proc = Command::new("cmd")
+                .args(["/C", &line])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = proc.stdout.take().unwrap();
+            let stdin = proc.stdin.take().unwrap();
+            let seen = Arc::new(AtomicUsize::new(0));
+            let watch = seen.clone();
+            let killer = std::thread::spawn(move || {
+                if kill {
+                    while watch.load(Ordering::SeqCst) < pages {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                    proc.kill().unwrap();
+                }
+                proc
+            });
+            let got_lines = RefCell::new(Vec::new());
+            let mut sink = RecSink {
+                lines: &got_lines,
+                n: 0,
+                fail: None,
+            };
+            let result = pump_ogg_to_track(
+                stdout,
+                &mut sink,
+                &mut || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                },
+                &mut |r| got_lines.borrow_mut().push(log_line(&r)),
+            );
+            let mut proc = killer.join().unwrap();
+            drop(stdin);
+            let _ = proc.wait();
+            let mut got = got_lines.into_inner();
+            got.push(format!("onpage {}", seen.load(Ordering::SeqCst)));
+            got.push(match &result {
+                Ok(()) => "result nil".to_string(),
+                Err(e) => format!("result {}", quote(&e.to_string())),
+            });
+            assert_eq!(got, lines[2..].to_vec(), "case {name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ------------------------------------------------------------ U8: the clock
@@ -1078,7 +1239,7 @@ mod tests {
             let want: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
             let mut got = Vec::new();
             if name == "packetizer-wrap" {
-                let mut p = Packetizer::with_origin(65534, 0xFFFF_F000);
+                let mut p = Packetizer::with_origin(65534, 0xFFFF_F000, 7, 111);
                 for l in &lines {
                     if let Some(rest) = l.strip_prefix("packetize ") {
                         let f: Vec<usize> = rest.split(' ').map(|x| x.parse().unwrap()).collect();
@@ -1092,11 +1253,12 @@ mod tests {
                         if let Some(q) = out {
                             got.push(format!(
                                 "seq {} ts {} marker {} len {}",
-                                q.sequence_number,
-                                q.timestamp,
-                                q.marker,
+                                q.header.sequence_number,
+                                q.header.timestamp,
+                                q.header.marker,
                                 q.payload.len()
                             ));
+                            got.push(format!("wire {}", hex::encode(q.marshal().unwrap())));
                         }
                     }
                 }
@@ -1107,7 +1269,8 @@ mod tests {
             let collect = Collect::default();
             let mut w = TrackWriter::new(collect.clone());
             if !lines.contains(&"flag unbound") {
-                w.packetizer = Some(Packetizer::random());
+                // Go's fake binding: SSRC 0x11223344, Opus PT 111.
+                w.packetizer = Some(Packetizer::random(0x1122_3344, 111));
             }
             w.encryptor = Some(Box::new(FakeEnc(mode.clone())));
             let mut first: Option<(u16, u32)> = None;
@@ -1134,21 +1297,30 @@ mod tests {
                 ));
                 let sent = std::mem::take(&mut *collect.0.lock().unwrap());
                 for p in sent {
+                    let h = &p.header;
                     if first.is_none() {
                         got.push(format!(
                             "firstseq-in-range {}",
-                            (1..=32767).contains(&p.sequence_number)
+                            (1..=32767).contains(&h.sequence_number)
                         ));
                     }
-                    let (s0, t0) = *first.get_or_insert((p.sequence_number, p.timestamp));
-                    // Version 2, no padding, no extension; the SSRC and
-                    // payload type come from the binding (Go's fake one).
+                    let (s0, t0) = *first.get_or_insert((h.sequence_number, h.timestamp));
+                    let mut rebased = h.clone();
+                    rebased.sequence_number = h.sequence_number.wrapping_sub(s0);
+                    rebased.timestamp = h.timestamp.wrapping_sub(t0);
                     got.push(format!(
-                        "pkt {} {} {} 2 false false {} 287454020 111",
-                        p.sequence_number.wrapping_sub(s0),
-                        p.timestamp.wrapping_sub(t0),
-                        p.marker,
-                        p.payload.len()
+                        "pkt {} {} {} {} {} {} {} {} {} {} {}",
+                        rebased.sequence_number,
+                        rebased.timestamp,
+                        h.marker,
+                        h.version,
+                        h.padding,
+                        h.extension,
+                        h.csrc.len(),
+                        p.payload.len(),
+                        h.ssrc,
+                        h.payload_type,
+                        hex::encode(rebased.marshal().unwrap())
                     ));
                 }
             }
@@ -1160,10 +1332,31 @@ mod tests {
     #[test]
     fn random_origins() {
         for _ in 0..2000 {
-            let mut p = Packetizer::random();
+            let mut p = Packetizer::random(1, 111);
             let q = p.packetize(&[1], 960).unwrap();
-            assert!((1..=32767).contains(&q.sequence_number));
+            assert!((1..=32767).contains(&q.header.sequence_number));
         }
+    }
+
+    /// The sequencer origin is uniform: of the 65536 u16 draws, the two
+    /// that `% 32767` would over-weight are drawn again, so every state in
+    /// [0, 32767) has exactly two preimages, as Go's `Intn(32767)` is
+    /// uniform. Rust-only: Go's draw is random, there is no vector.
+    #[test]
+    fn random_seq_state_is_uniform() {
+        assert_eq!(random_seq_state(0), Some(0));
+        assert_eq!(random_seq_state(32766), Some(32766));
+        assert_eq!(random_seq_state(32767), Some(0));
+        assert_eq!(random_seq_state(65533), Some(32766));
+        assert_eq!(random_seq_state(65534), None);
+        assert_eq!(random_seq_state(65535), None);
+        let mut count = vec![0u8; 32767];
+        for d in 0..=u16::MAX {
+            if let Some(s) = random_seq_state(d) {
+                count[s as usize] += 1;
+            }
+        }
+        assert!(count.iter().all(|&c| c == 2));
     }
 
     /// A disconnected track builds the packet (the numbers advance) and
@@ -1172,7 +1365,7 @@ mod tests {
     fn disconnected_track_drops_packets() {
         let collect = Collect::default();
         let mut w = TrackWriter::new(collect.clone());
-        w.packetizer = Some(Packetizer::with_origin(100, 5000));
+        w.packetizer = Some(Packetizer::with_origin(100, 5000, 1, 111));
         w.disconnected.store(true, Ordering::SeqCst);
         assert_eq!(w.write_sample(&[1; 1500], FRAME), Ok(()));
         w.flush();
@@ -1181,7 +1374,10 @@ mod tests {
         assert_eq!(w.write_sample(&[1; 10], FRAME), Ok(()));
         w.flush();
         let sent = collect.0.lock().unwrap().clone();
-        assert_eq!((sent[0].sequence_number, sent[0].timestamp), (101, 5960));
+        assert_eq!(
+            (sent[0].header.sequence_number, sent[0].header.timestamp),
+            (101, 5960)
+        );
     }
 
     // ------------------------------------------------------------ U13 and the argv
@@ -1324,7 +1520,7 @@ mod tests {
             .collect();
         let timed = Timed::default();
         let mut sink = TrackWriter::new(timed.clone());
-        sink.packetizer = Some(Packetizer::random());
+        sink.packetizer = Some(Packetizer::random(1, 111));
         let gate = Gate::default();
         let ready = Arc::new(ReadyGate::default());
         for f in [
@@ -1353,10 +1549,13 @@ mod tests {
         assert_eq!(pages.load(Ordering::SeqCst), 77);
         for w in sent.windows(2) {
             assert_eq!(
-                w[1].1.sequence_number,
-                w[0].1.sequence_number.wrapping_add(1)
+                w[1].1.header.sequence_number,
+                w[0].1.header.sequence_number.wrapping_add(1)
             );
-            assert_eq!(w[1].1.timestamp, w[0].1.timestamp.wrapping_add(960));
+            assert_eq!(
+                w[1].1.header.timestamp,
+                w[0].1.header.timestamp.wrapping_add(960)
+            );
         }
         let span = sent.last().unwrap().0 - sent[0].0;
         let ideal = FRAME * (sent.len() as u32 - 1);
@@ -1398,6 +1597,101 @@ mod tests {
             "{:?}",
             at.elapsed()
         );
+    }
+
+    /// Go's `waitFor` returns as soon as the context ends. ThreadClock's
+    /// wait sees a cancel within a slice, not at the end of the delay; an
+    /// ended context returns at once; a live one waits the whole delay.
+    /// Rust-only (`music_bot_clock.go:86-95`); the bounds are loose so a
+    /// busy machine does not fail it.
+    #[test]
+    fn thread_clock_wait_ends_on_cancel() {
+        let clock = ThreadClock::new();
+        let done = Flag::default();
+        done.0.store(1, Ordering::SeqCst);
+        let at = Instant::now();
+        assert_eq!(
+            clock.wait(&done, Duration::from_secs(5)),
+            Err(CtxErr::Canceled)
+        );
+        assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+
+        let ctx = Flag::default();
+        let flag = ctx.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            flag.0.store(1, Ordering::SeqCst);
+        });
+        let at = Instant::now();
+        assert_eq!(
+            clock.wait(&ctx, Duration::from_secs(5)),
+            Err(CtxErr::Canceled)
+        );
+        let took = at.elapsed();
+        canceller.join().unwrap();
+        assert!(
+            took >= Duration::from_millis(30) && took < Duration::from_secs(1),
+            "{took:?}"
+        );
+
+        let at = Instant::now();
+        assert_eq!(
+            clock.wait(&Flag::default(), Duration::from_millis(25)),
+            Ok(())
+        );
+        assert!(at.elapsed() >= Duration::from_millis(25));
+    }
+
+    /// The hand-off after the lock (plan-v2 §10.4 step 6), against Go's
+    /// "once Pause returns no further sample can escape"
+    /// (`music_bot_clock.go:51-54`): a Pause that takes the bot lock
+    /// between the write and the hand-off already sees that sample counted
+    /// (elapsed, next), lets exactly that one packet out, and the next
+    /// write is held. So at most the one sample committed before Pause
+    /// leaves after it returns.
+    #[test]
+    fn pause_between_write_and_hand_off_lets_one_packet_out() {
+        struct PauseOnSend {
+            gate: Gate,
+            sent: Arc<Mutex<Vec<(u16, bool, Duration)>>>,
+        }
+        impl PacketSink for PauseOnSend {
+            fn send(&mut self, packet: RtpPacket) {
+                // Pause lands here, after the controller released the lock.
+                let mut bot = self.gate.0.lock().unwrap();
+                let first_pause = !bot.paused;
+                bot.paused = true;
+                self.sent.lock().unwrap().push((
+                    packet.header.sequence_number,
+                    first_pause,
+                    bot.elapsed,
+                ));
+            }
+        }
+        let gate = Gate::default();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut writer = TrackWriter::new(PauseOnSend {
+            gate: gate.clone(),
+            sent: sent.clone(),
+        });
+        writer.packetizer = Some(Packetizer::with_origin(10, 0, 1, 111));
+        let ctx = Flag::default();
+        let mut c = SampleController::new(ctx.clone(), gate.clone(), ThreadClock::new(), writer);
+        assert_eq!(c.write_sample(&[1; 10], FRAME), Ok(()));
+        // The paused controller holds the next sample until the context ends.
+        let flag = ctx.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            flag.0.store(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            c.write_sample(&[2; 10], FRAME),
+            Err(WriteError::Ctx(CtxErr::Canceled))
+        );
+        canceller.join().unwrap();
+        assert_eq!(*sent.lock().unwrap(), vec![(10, true, FRAME)]);
+        assert_eq!(gate.0.lock().unwrap().elapsed, FRAME);
+        assert_eq!(c.next(), None);
     }
 
     #[test]

@@ -49,7 +49,9 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/argeinfina/hichat/pkg"
@@ -374,6 +376,10 @@ func main() {
 		gen(os.Args[2])
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "pipe" {
+		pipeCases()
+		return
+	}
 	sample, err := os.ReadFile(samplePath)
 	if err != nil {
 		panic(err)
@@ -574,6 +580,110 @@ func main() {
 	for _, c := range cases {
 		run(&out, c)
 	}
+	fmt.Print(out.String())
+}
+
+// ---------------------------------------------------------------- pipe
+
+// pipeCases runs pumpOggToTrack over a real child's stdout, as the bot reads
+// ffmpeg's (exec.Cmd.StdoutPipe, music_bot_pipeline.go:597 and 701), for
+// cuts of the ffmpeg sample. The child is cmd.exe: "type" writes the file
+// byte for byte. "exit": the child ends after writing (the pipe's
+// ERROR_BROKEN_PIPE, which Go reads as io.EOF). "kill": the child then
+// blocks on "set /p" and is killed (Process.Kill, as the stall watchdog's
+// cancel does) once the pump has seen <pages> pages and 300 ms passed, so
+// the read in progress ends by the kill. Windows only.
+//
+// Output (tests/lk_ogg_pipe_go_vectors.txt):
+//
+//	case <name>
+//	source ffmpeg <cut> -1
+//	child exit|kill <pages>
+//	write / log / onpage / result   as in the main output
+//
+// Run from server/:
+//
+//	GOFLAGS=-mod=mod GOPROXY=off go run ../crates/server/tools/lk-ogg-vectors.go pipe > ../crates/server/tests/lk_ogg_pipe_go_vectors.txt
+func pipeCases() {
+	sample, err := os.ReadFile(samplePath)
+	if err != nil {
+		panic(err)
+	}
+	pageStarts := []int{}
+	for i := 0; i+4 <= len(sample); i++ {
+		if string(sample[i:i+4]) == "OggS" {
+			pageStarts = append(pageStarts, i)
+		}
+	}
+	dir, err := os.MkdirTemp("", "lk-ogg-pipe")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	var out strings.Builder
+	one := func(name string, cut int, mode string, pages int64) {
+		data := sample
+		if cut >= 0 {
+			data = data[:cut]
+		}
+		path := filepath.Join(dir, name+".ogg")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			panic(err)
+		}
+		fmt.Fprintf(&out, "case %s\nsource ffmpeg %d -1\nchild %s %d\n", name, cut, mode, pages)
+		line := "type " + path
+		if mode == "kill" {
+			line += " & set /p x="
+		}
+		cmd := exec.Command("cmd", "/C", line)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			panic(err)
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			panic(err)
+		}
+		if err := cmd.Start(); err != nil {
+			panic(err)
+		}
+		var seen atomic.Int64
+		killed := make(chan struct{})
+		if mode == "kill" {
+			go func() {
+				defer close(killed)
+				for seen.Load() < pages {
+					time.Sleep(5 * time.Millisecond)
+				}
+				time.Sleep(300 * time.Millisecond)
+				_ = cmd.Process.Kill()
+			}()
+		} else {
+			close(killed)
+		}
+		musicBotLogger = slog.New(recHandler{out: &out})
+		sink := &recSink{out: &out}
+		perr := pumpOggToTrack(stdout, sink, func() { seen.Add(1) })
+		<-killed
+		_ = stdin.Close()
+		_ = cmd.Wait()
+		fmt.Fprintf(&out, "onpage %d\n", seen.Load())
+		if perr == nil {
+			fmt.Fprintf(&out, "result nil\n")
+		} else {
+			fmt.Fprintf(&out, "result %s\n", errText(perr))
+		}
+	}
+	one("pipe-exit-whole", -1, "exit", 0)
+	one("pipe-exit-cut-at-page-10", pageStarts[10], "exit", 0)
+	one("pipe-exit-cut-in-header-10", pageStarts[10]+12, "exit", 0)
+	one("pipe-exit-cut-in-payload-10", pageStarts[10]+60, "exit", 0)
+	one("pipe-exit-head-only", pageStarts[1], "exit", 0)
+	one("pipe-kill-at-page-10", pageStarts[10], "kill", 9)
+	one("pipe-kill-in-header-10", pageStarts[10]+12, "kill", 9)
+	one("pipe-kill-in-payload-10", pageStarts[10]+60, "kill", 9)
+	one("pipe-kill-after-tags", pageStarts[2], "kill", 1)
+	one("pipe-kill-in-head", 20, "kill", 0)
 	fmt.Print(out.String())
 }
 
