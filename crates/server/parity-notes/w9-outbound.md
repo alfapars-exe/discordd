@@ -272,7 +272,7 @@ that difference is gone on Linux.
 - **Stopping the diagnostics and delivery sends at shutdown**: wired in w13 (below).
 - **Linux texts** (lower-cased errno strings, the nameserver suffix, `read: connection reset
   by peer`) are written from Go's source and unit-tested through `os_text_for` and
-  `dns_error_text`, but this machine has no Linux target, so the Linux build was not compiled.
+  `dns_error_text`, compiled and tested on Linux since w13 (below).
 
 ## w13 (`server/w12-net`, from 8bd70514): the review of w12
 
@@ -409,8 +409,8 @@ Each script alone, Go (`hichat-go.exe`) then Rust, on 9740-9773, diffed:
   (2.8% / 2.2%; 12-18% with ten requests at once). The two suffixed texts are the vector's
   lines and Rust must give one of them; the bare text is left out because it is also what the
   unfixed code gives every time. Rust always gives the first text, unless its read ends within
-  the microseconds between the two deadlines, and then the bare one, as Go. The same vector is checked without a hop in
-  `a_context_that_ends_first_is_the_answer`. The other clients are not affected: LiveKit's
+  the microseconds between the two deadlines, and then the bare one, as Go. The same vector is
+  checked without a hop in `a_context_that_ends_first_is_the_answer`. The other clients are not affected: LiveKit's
   RoomService client has no client timeout, and the Hetzner, metrics and preview clients use
   the transport directly, where a context that ends first leaves the client's timer out.
 - **Stale notes**: the paragraph above that kept the one-shot functions in `resend.rs` is
@@ -418,6 +418,27 @@ Each script alone, Go (`hichat-go.exe`) then Rust, on 9740-9773, diffed:
   `gohttp` client does; `voice/metrics.rs` points here instead of a `w12-net.md` that does not
   exist; `w8-admin.md` dates the decode change to this branch and refers to `send_until` /
   `CancelOnDrop` instead of a removed line.
+- **Linux**: 062e6d57 built and tested offline in a throwaway container from the local
+  `rust:1.99.1-bookworm` image (`cargo test --release --offline --locked`): 527 passed, 0
+  failed, 2 ignored, so the `cfg(unix)` / `target_os = "linux"` lines of `gohttp/net.rs`
+  (`os_text`, `dns_error_text`) and `transport.rs` compile there. Clippy was not run on Linux
+  (the image has none).
+
+Parity of 062e6d57, each script alone, Go then Rust:
+
+- `outbound` (9740/9760): the 3 documented `h2` lines. An earlier run had a fourth line from
+  Go's side: `diag timeout` came back from the Go binary without its suffix, the race measured
+  above, while Rust gave the suffix. The script does not mask it: a mask would also hide the
+  defect fixed here. If that line shows up with the bare text on Go's side, run it again.
+- `email`, `diagnostics`, `verification`, `campaign`, `notifications`, `friends`,
+  `messages-extras`, `verification-provider`, `ops`: identical.
+- `w8-admin` (9740/9741): identical in the last run. The first Go run stopped at `fetch failed`
+  (cause not looked into); the second pair differed in two lines that Go itself gives both ways
+  between its two complete runs: `read music requester privacy: [timeout: ]context deadline exceeded`
+  and `runtime_telemetry` 1 against 0 (the minute tick). Neither is in this branch's code.
+- Not run again since e8aa0381: `voice`, `voice-gaps`, `voice-recheck-pool`, `music`,
+  `shutdown`, `lifecycle`. What changed after it is the instant `send_until` counts from,
+  tests and comments; `Client::do_` still counts from its own call.
 
 ## Lines that are now false
 
