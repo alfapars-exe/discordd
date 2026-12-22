@@ -24,6 +24,30 @@ jobs:
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
           rustup default 1.99.1
+      # UNTESTED: written on Windows, never run on a Linux runner.
+      # The music bot's WebRTC stack (crates livekit, libwebrtc, webrtc-sys)
+      # links a prebuilt libwebrtc that was built with Chromium's own libc++.
+      # On Linux its build script needs:
+      # - clang++, at least the version the prebuilt libc++ names (21 for
+      #   webrtc-a545de4; the build stops with a message when it is older).
+      #   Ubuntu's own clang is older, so clang 21 comes from apt.llvm.org;
+      # - pkg-config and the glib headers (glib-2.0, gobject-2.0, gio-2.0);
+      # - cmake, for libopus in the test tools (crates/server/tools/music-audio).
+      # No LK_CUSTOM_WEBRTC is set: the build script downloads
+      # webrtc-linux-x64-release.zip (tag webrtc-a545de4) from the
+      # livekit/rust-sdks releases on GitHub into the target directory.
+      # Not cached between runs yet: this repository pins actions by commit,
+      # and no cache action is pinned anywhere in it.
+      - name: Install the C++ toolchain of webrtc-sys
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libglib2.0-dev cmake lsb-release wget gnupg
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
       # The route table is generated from the Go registrations; a Go route
       # added without regenerating fails here.
       - run: node tools/gen-routes.mjs --check
