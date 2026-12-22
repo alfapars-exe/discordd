@@ -60,9 +60,6 @@ vendored), resend-go v3.
 - A 2xx answer that does not decode fails with the decoder's own text (`EOF`, `unexpected EOF`,
   `invalid character '<' looking for beginning of value`, `json: cannot unmarshal number into
   Go struct field SendEmailResponse.id of type string`, ...), `godecode.rs`.
-- The old one-shot client functions stay in `resend.rs` because the LiveKit metrics scrape
-  (`voice/metrics.rs`) and the Hetzner client (`ops/hetzner.rs`) use them. The LiveKit
-  RoomService client moved onto `gohttp` in w12 (below).
 
 ### Diagnostics e-mail (`src/diagnostics/mod.rs`)
 
@@ -390,6 +387,32 @@ Each script alone, Go (`hichat-go.exe`) then Rust, on 9740-9773, diffed:
   Go-http-client/1.1 | Accept-Encoding: gzip` from both). The first Go run stopped at
   "timed out waiting for the first tick" (the telemetry ticker, untouched here); the second
   Go run was identical to Rust.
+
+### The review of w13 (settled on `server/w12-net`)
+
+- **didTimeout on a connection** (`gohttp/mod.rs` `do_at`, `email/resend.rs` `send_until`):
+  Go arms the client's deadline in `Client.do` (`c.deadline()`, `net/http/client.go:623`) in
+  the caller's goroutine, microseconds after the caller made its context, and behind a
+  wrapper the suffix is the timer goroutine's flag (`client.go:405-421`). Rust counted the
+  client's deadline from when the blocking pool ran the exchange, after the `spawn_blocking`
+  hop, so on a loaded host the client's timer was later than the context by the hop and a
+  request that failed on its connection lost the suffix. `Client::do_at` takes the call's
+  start; `send_until` takes it before the hop. Check: test
+  `a_late_blocking_hop_keeps_the_client_timeout_suffix` (one blocking thread, busy for 80 ms
+  when the send is made: without the fix `Post "...": context deadline exceeded`, with it
+  Go's suffixed text), against the new Go vector "head outlives the context, the client a
+  moment later, wrapped" (`tools/outbound-vectors.go ctx`; Go races itself there, 12 runs gave
+  `context deadline exceeded (Client.Timeout exceeded while awaiting headers)` and
+  `net/http: request canceled (Client.Timeout exceeded while awaiting headers)`, both are
+  lines and Rust must give one of them). The same vector is checked without a hop in
+  `a_context_that_ends_first_is_the_answer`. The other clients are not affected: LiveKit's
+  RoomService client has no client timeout, and the Hetzner, metrics and preview clients use
+  the transport directly, where a context that ends first leaves the client's timer out.
+- **Stale notes**: the paragraph above that kept the one-shot functions in `resend.rs` is
+  removed; `w8-ops.md`'s Hetzner proxy, transport-text and socket lines now say what the
+  `gohttp` client does; `voice/metrics.rs` points here instead of a `w12-net.md` that does not
+  exist; `w8-admin.md` dates the decode change to this branch and refers to `send_until` /
+  `CancelOnDrop` instead of a removed line.
 
 ## Lines that are now false
 

@@ -171,10 +171,16 @@ fn decoder_read_counted(
     }
 }
 
-/// Emails.SendWithContext under `ctx`, on the calling (blocking) thread.
-fn perform(http: &gohttp::Client, req: gohttp::Request, ctx: &Ctx) -> Result<String, SendError> {
+/// Emails.SendWithContext under `ctx`, on the calling (blocking) thread,
+/// for a call made at `start`.
+fn perform(
+    http: &gohttp::Client,
+    req: gohttp::Request,
+    ctx: &Ctx,
+    start: Instant,
+) -> Result<String, SendError> {
     let mut resp = http
-        .do_(req, ctx)
+        .do_at(req, ctx, start)
         .map_err(|e| SendError::Failed(e.text()))?;
     let mut replay: Vec<u8> = Vec::new();
     if resp.status == 409 {
@@ -261,7 +267,7 @@ impl Client {
             deadline,
             cancel: gohttp::Cancel::new(),
         };
-        perform(&self.http, req, &ctx)
+        perform(&self.http, req, &ctx, Instant::now())
     }
 
     /// NewRequestWithOptions: the request and its URL.
@@ -347,7 +353,11 @@ impl Client {
         // service stopped) cancels the request, as cancelling the context
         // aborts Go's: the blocking exchange ends at once.
         let _abort = gohttp::CancelOnDrop(ctx.cancel.clone());
-        let job = tokio::task::spawn_blocking(move || perform(&http, req, &job_ctx));
+        // Go's Do arms the client's minute here, in the caller's goroutine
+        // right after the request is built, not when the blocking pool runs
+        // the exchange (gohttp::Client::do_at).
+        let start = Instant::now();
+        let job = tokio::task::spawn_blocking(move || perform(&http, req, &job_ctx, start));
         // The client observes its deadlines itself; this only bounds a step
         // that cannot be interrupted (a name lookup).
         let limit = deadline
@@ -575,6 +585,70 @@ mod tests {
             "{:?}",
             closed_at.duration_since(dropped_at)
         );
+    }
+
+    /// tools/outbound-vectors.go ctxend "head outlives the context, the
+    /// client a moment later, wrapped": the diagnostics e-mail's shape (a
+    /// context, then the client's own timer of the same length armed by Do
+    /// a moment later, and a provider that takes the request and never
+    /// answers). Go answers with the Client.Timeout suffix in every run.
+    /// Here the blocking pool is busy when the send is made, so the
+    /// exchange starts well after the call: the client's deadline still
+    /// counts from the call, as Go's does, and the suffix stays.
+    #[test]
+    fn a_late_blocking_hop_keeps_the_client_timeout_suffix() {
+        let want: Vec<String> = testwire::VECTORS
+            .lines()
+            .filter(|l| {
+                l.starts_with(
+                    "ctxend\thead outlives the context, the client a moment later, wrapped\t",
+                )
+            })
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                String::from_utf8(testwire::unhex(f[2])).expect("utf8")
+            })
+            .collect();
+        assert!(!want.is_empty());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && c.read(&mut byte).is_ok_and(|n| n == 1) {
+                        head.push(byte[0]);
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                });
+            }
+        });
+        let mut client = Client::for_test(
+            "re_test",
+            &format!("http://127.0.0.1:{port}/"),
+            gohttp::ProxySource::None,
+        );
+        client.http.timeout = Some(Duration::from_millis(300));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        let got = rt.block_on(async move {
+            // The one blocking thread is taken for 80 ms.
+            let busy =
+                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(80)));
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let got = client.send_until("{}".into(), None, Some(deadline)).await;
+            let _ = busy.await;
+            got
+        });
+        let text = got
+            .expect_err("no answer")
+            .text()
+            .replace(&format!("127.0.0.1:{port}"), "127.0.0.1:PORT");
+        assert!(want.contains(&text), "{text:?} not in {want:?}");
     }
 
     /// One e-mail scenario of tools/outbound-vectors.go as its child

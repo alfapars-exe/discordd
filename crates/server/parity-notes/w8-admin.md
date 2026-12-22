@@ -195,8 +195,9 @@ The review's points and what was done:
 `contract/parity/w8-admin.mjs`, Go on 9660 and Rust on 9670, fakes on
 9664/9674 (Resend) and 9668/9678 (LiveKit). **Result then: identical except
 the `undecodable2xx` key** (see "What still differs"). Three Go runs gave the
-same bytes. Since the e-mail client moved onto `gohttp` (w9/w12, merged at
-8bd70514) the `undecodable2xx` key is identical too (w13 run on 9740/9741, fakes 9744-9749).
+same bytes. Since the e-mail client moved onto `gohttp` and its 2xx decode onto
+`email/godecode.rs` (`server/w12-net`; 8bd70514 still had the old `scan_first`
+`decoder_read`) the `undecodable2xx` key is identical too (w13 run on 9740/9741, fakes 9744-9749).
 
 Run against the build before the fixes (bbe653af), the same script
 differs in the time-limit case as well: the deletion answers after 14 s
@@ -329,7 +330,9 @@ password, reset and MFA state, Go reads it) passes.
   in its own task (`web.rs:635`, the accepted difference of
   `w6-conn.md`), the notice goes out and no row is written. Matching it
   needs a cancellation signal from `web.rs` through the handler into the
-  blocking exchange of `email/resend.rs:139`.
+  send: since `server/w12-net` `email/resend.rs` `send_until` cancels its
+  exchange when its future is dropped (`gohttp::CancelOnDrop`), so only
+  the signal from `web.rs` is missing.
 - **An audience broadcast cut off by its 5 s limit after it reached a
   listener.** Go returns "sent" (`music_audience.go:88-90`) and, for an
   active bot, marks the state as published. Rust applies the limit around

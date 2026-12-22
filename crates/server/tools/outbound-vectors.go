@@ -19,7 +19,7 @@
 //	proxy <http_proxy> <https_proxy> <no_proxy> <cgi 0|1> <url> <proxy URL | - | !error>
 //	idna <hex host> <Host header | !> <dialled host | !>
 //	decode <hex 2xx body> <hex id> <hex error text, empty for none>
-//	ctxend <case> <hex error text> <timeout true|false>
+//	ctxend <case> <hex error text> <timeout true|false>   (a case Go races may have several lines)
 //	scenario <name> <client preview|email> <url> <http_proxy> <https_proxy> <no_proxy> <sends> <timeout_ms> <listeners>
 //	conn <listener> <kind http|socks>
 //	step <mode http|tls> <delay_ms> <close 0|1|2> <hex reply>   (2: reset 300 ms after the reply)
@@ -729,7 +729,7 @@ func ctxVectors() {
 		time.Sleep(400 * time.Millisecond)
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "i/o timeout", Name: "stall.test", IsTimeout: true}}
 	}
-	run := func(name string, rt http.RoundTripper, clientTimeout, ctxTimeout, cancelAfter time.Duration, method, url string) {
+	answer := func(name string, rt http.RoundTripper, clientTimeout, ctxTimeout, cancelAfter time.Duration, method, url string) string {
 		ctx := context.Background()
 		var cancel context.CancelFunc = func() {}
 		if ctxTimeout > 0 {
@@ -751,7 +751,13 @@ func ctxVectors() {
 		if err != nil {
 			text = err.Error()
 		}
-		fmt.Printf("ctxend\t%s\t%s\t%v\n", name, hx([]byte(text)), err != nil && isTimeout(err))
+		if i := strings.Index(url, "127.0.0.1:"); i >= 0 {
+			text = strings.ReplaceAll(text, url[i:i+len("127.0.0.1:")+strings.IndexByte(url[i+len("127.0.0.1:"):], '/')], "127.0.0.1:PORT")
+		}
+		return fmt.Sprintf("ctxend\t%s\t%s\t%v\n", name, hx([]byte(text)), err != nil && isTimeout(err))
+	}
+	run := func(name string, rt http.RoundTripper, clientTimeout, ctxTimeout, cancelAfter time.Duration, method, url string) {
+		fmt.Print(answer(name, rt, clientTimeout, ctxTimeout, cancelAfter, method, url))
 	}
 	direct := func() http.RoundTripper {
 		return &http.Transport{DialContext: stall, DisableKeepAlives: true}
@@ -783,6 +789,41 @@ func ctxVectors() {
 	body := "http://" + l.Addr().String() + "/emails"
 	plain := func() http.RoundTripper { return &http.Transport{DisableKeepAlives: true} }
 	run("body outlives the context just before the client, wrapped", wrapped{plain()}, 301*time.Millisecond, 300*time.Millisecond, 0, "POST", body)
+	// The diagnostics e-mail: a minute of context, then a minute of client
+	// timer armed by Do a moment later, and a provider that takes the
+	// request but never answers. The context ends the exchange on its
+	// connection; the client's timer fires before Do looks (client.go:405-421).
+	h, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer h.Close()
+	go func() {
+		for {
+			c, err := h.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				readRequest(bufio.NewReader(c))
+				time.Sleep(time.Second)
+				c.Close()
+			}(c)
+		}
+	}()
+	// Go races its own timer's Request.Cancel against the context here, so
+	// the text before the suffix varies; every answer seen in 12 runs is
+	// printed (sorted); the Rust port must give one of them.
+	seen := map[string]bool{}
+	for range 12 {
+		seen[answer("head outlives the context, the client a moment later, wrapped", wrapped{plain()}, 300*time.Millisecond, 300*time.Millisecond, 0, "POST", "http://"+h.Addr().String()+"/emails")] = true
+	}
+	lines := make([]string, 0, len(seen))
+	for l := range seen {
+		lines = append(lines, l)
+	}
+	sort.Strings(lines)
+	fmt.Print(strings.Join(lines, ""))
 }
 
 func main() {

@@ -371,7 +371,19 @@ fn referer_for_url(last: &Url, new: &Url) -> Option<Vec<u8>> {
 impl Client {
     /// Client.Do.
     pub fn do_(&self, req: Request, ctx: &Ctx) -> Result<Response, Error> {
-        let client_deadline = self.timeout.map(|t| Instant::now() + t);
+        self.do_at(req, ctx, Instant::now())
+    }
+
+    /// Client.Do called at `start`: the moment its caller made the call,
+    /// which may come before this thread runs it (a `spawn_blocking` hop).
+    /// Go arms the client's deadline (c.deadline(), client.go:623) in the
+    /// caller's own goroutine, microseconds after the caller made its
+    /// context, and whether that timer has fired when a request on its
+    /// connection fails is what decides the Client.Timeout suffix
+    /// (client.go:405-421): the deadline is counted from `start`, not from
+    /// when the blocking pool got to it.
+    pub fn do_at(&self, req: Request, ctx: &Ctx, start: Instant) -> Result<Response, Error> {
+        let client_deadline = self.timeout.map(|t| start + t);
         // setRequestCancel: the client's deadline replaces the context's
         // only when it comes first.
         let deadline = match (ctx.deadline, client_deadline) {

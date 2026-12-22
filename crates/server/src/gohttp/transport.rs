@@ -2324,10 +2324,23 @@ mod tests {
     /// that ended it, even when the failure is looked at later.
     #[test]
     fn a_context_that_ends_first_is_the_answer() {
+        // Go races itself in this case: every answer it gave is a line.
+        const HEAD: &str =
+            "ctxend\thead outlives the context, the client a moment later, wrapped\t";
+        let head: Vec<(String, bool)> = crate::gohttp::testwire::VECTORS
+            .lines()
+            .filter(|l| l.starts_with(HEAD))
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                let text = crate::gohttp::testwire::unhex(f[2]);
+                (String::from_utf8(text).expect("utf8"), f[3] == "true")
+            })
+            .collect();
+        assert!(!head.is_empty());
         let want: std::collections::HashMap<String, (String, bool)> =
             crate::gohttp::testwire::VECTORS
                 .lines()
-                .filter(|l| l.starts_with("ctxend\t"))
+                .filter(|l| l.starts_with("ctxend\t") && !l.starts_with(HEAD))
                 .map(|l| {
                     let f: Vec<&str> = l.split('\t').collect();
                     let text = crate::gohttp::testwire::unhex(f[2]);
@@ -2464,5 +2477,32 @@ mod tests {
                 &format!("http://127.0.0.1:{port}/emails"),
             ),
         );
+        let h = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let hport = h.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for mut c in h.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && c.read(&mut byte).is_ok_and(|n| n == 1) {
+                        head.push(byte[0]);
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                });
+            }
+        });
+        // The context first, then Do's own timer of the same length.
+        let ctx = after(300);
+        let (text, timeout) = run(
+            &client(&plain, 300, true),
+            ctx,
+            "POST",
+            &format!("http://127.0.0.1:{hport}/emails"),
+        );
+        let got = (
+            text.replace(&format!("127.0.0.1:{hport}"), "127.0.0.1:PORT"),
+            timeout,
+        );
+        assert!(head.contains(&got), "{got:?} not in {head:?}");
     }
 }

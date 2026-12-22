@@ -124,16 +124,12 @@ port gap.
   `not_found` rule, and the retry policy (codes `conflict`,
   `rate_limit_exceeded`, `bad_gateway`, `timeout` and plain 502/504; five
   retries; exponential backoff with jitter capped at 60 s) are hcloud-go's.
-- Proxies (corrected in wave 11): `HTTPS_PROXY` / `NO_PROXY` are honoured
-  only in part. Rust's one-shot client (`email/resend.rs` `proxy_for`) takes
-  a plain `http://` proxy without credentials and NO_PROXY host suffixes.
-  Go's default transport, which hcloud-go uses, also takes proxies with
-  credentials, `https://` and `socks5` proxies, and CIDR or port entries in
-  NO_PROXY. With any of those, every Hetzner call fails in Rust ("hetzner
-  API error") and the collector falls back to the LiveKit deltas. The
-  CONNECT also lacks Go's `User-Agent: Go-http-client/1.1`. Not fixed: the
-  proxy code belongs to the e-mail client's owner (see "What still
-  differs").
+- Proxies (corrected in wave 11, closed in `server/w12-net`): the client
+  is `gohttp` over `resend::default_transport()`, Go's
+  `http.DefaultTransport` with `ProxyFromEnvironment` in all its forms
+  (credentials, `https://` and `socks5` proxies, CIDR and port entries in
+  NO_PROXY), and the CONNECT carries `User-Agent: Go-http-client/1.1`
+  (parity-notes/w9-outbound.md, "w13").
 - `HETZNER_API_TOKEN` with trailing blanks: the header writer trims them,
   as Go's `textproto.TrimString` does (wave 11).
 
@@ -173,7 +169,7 @@ local fake (below), with expectations recorded from hcloud-go.
 
 | Script | Result |
 | --- | --- |
-| `contract/parity/ops.mjs main` (new). Without tokens: the first telemetry row after a fixed set of requests and WebSocket frames (columns, bucket format, `online_users`, `ws_dispatch_total` 7, `ws_rate_limit_drops_total` 5, `http_requests`, `http_5xx`, every route key with its counts, the diagnostics and app-log keys, `db_max_open`), the "disabled" line, the two config warnings, no proxy attempt, the live-metrics route for four instances. With tokens: the collector's rows and its `CONNECT api.hetzner.cloud:443` attempts (two: the instance with a non-numeric id never dials), the "hetzner API error" app_logs rows (transport cause masked), the live-metrics answers and their attempts, the upsert replacing a seeded minute row, a refused insert ("runtime telemetry insert failed" row with PostgreSQL's text) and the recovery after it, and one whole backup cycle (rows, `hf` arguments and environment, work directory, log lines, token never printed) | identical |
+| `contract/parity/ops.mjs main` (new). Without tokens: the first telemetry row after a fixed set of requests and WebSocket frames (columns, bucket format, `online_users`, `ws_dispatch_total` 7, `ws_rate_limit_drops_total` 5, `http_requests`, `http_5xx`, every route key with its counts, the diagnostics and app-log keys, `db_max_open`), the "disabled" line, the two config warnings, no proxy attempt, the live-metrics route for four instances. With tokens: the collector's rows and its `CONNECT api.hetzner.cloud:443` attempts (two: the instance with a non-numeric id never dials), the "hetzner API error" app_logs rows (transport cause masked here; unmasked and identical since `server/w12-net`, parity-notes/w9-outbound.md), the live-metrics answers and their attempts, the upsert replacing a seeded minute row, a refused insert ("runtime telemetry insert failed" row with PostgreSQL's text) and the recovery after it, and one whole backup cycle (rows, `hf` arguments and environment, work directory, log lines, token never printed) | identical |
 | `ops.mjs hf-fail` (`hf` exits 3: the "backup step failed" row with the captured output and its masked token, "cycle complete" still written) | identical |
 | `ops.mjs no-source` (uploads directory removed: `hf` not run, cycle succeeds) | identical |
 | `ops.mjs workdir` (work directory under a file: the cycle ends at "workdir mkdir") | identical |
@@ -240,13 +236,12 @@ scripts cannot reach:
   writes `LEVEL component message key=value` as the rest of the Rust server
   does. Messages, attribute names and values are the same; the scripts
   compare those. Info lines never reach app_logs in either server.
-- **Hetzner transport errors**: the text after `Get "https://…": ` is the
-  HTTP stack's own (Go: `Forbidden` from the proxy, dial and TLS texts;
-  Rust: its own wording). Go's client also retries a dial or TLS-handshake
-  timeout; Rust has only the caller's deadline and, for the collector, its
-  stop. That stop ends a request in flight at once with Go's `Get "…":
-  context canceled`. The blocking exchange's socket stays open until its
-  deadline or the end of the process.
+- **Hetzner transport errors** (closed in `server/w12-net`): the client is
+  `gohttp`, so the text after `Get "https://…": ` is net/http's own
+  (`Forbidden` from the proxy, the dial and TLS texts), a network error
+  whose `Timeout()` is true is retried as hcloud-go retries it, and a
+  stopped or abandoned call shuts its socket at once with Go's
+  `Get "…": context canceled` (parity-notes/w9-outbound.md, "w13").
 - **Hetzner answers are checked only for the fields HiChat reads**
   (`server.server_type.cores`; `metrics.time_series.*.values`). hcloud-go
   decodes the whole schema, so a malformed field elsewhere in the answer
@@ -311,7 +306,7 @@ scripts cannot reach:
 - `crates/server/src/hub/inbound.rs`: two counter calls.
 - `crates/server/src/logx.rs`: `Request::elapsed()`.
 - `crates/server/src/email/resend.rs`: `proxy_for` and `header` made
-  `pub(crate)` (no behaviour change).
+  `pub(crate)` (no behaviour change; both removed in `server/w12-net`).
 - `crates/server/src/voice/collector.rs`, `crates/server/src/admin/livekit.rs`:
   the Hetzner source and the collector's stop.
 
