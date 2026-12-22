@@ -2334,6 +2334,14 @@ mod tests {
         assert!(v.text.contains("dial tcp 127.0.0.1:"), "{}", v.text);
         let http = t.elapsed();
         println!("refused after {ws:?} (ws), {http:?} (validate)");
+        // Of several addresses the first one's error is told.
+        let first = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", port))
+            .unwrap()
+            .next()
+            .unwrap();
+        let v = super::super::validate::validate(format!("ws://localhost:{port}"), "t".into());
+        let text = v.await.unwrap_err().text;
+        assert!(text.contains(&format!("dial tcp {first}:")), "{text}");
         assert!(ws < Duration::from_millis(500), "{ws:?}");
         assert!(http < Duration::from_millis(500), "{http:?}");
     }

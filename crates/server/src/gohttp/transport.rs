@@ -256,7 +256,9 @@ pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
         if addrs.is_empty() {
             return Err(Cause::new(format!("dial tcp: lookup {host}: no such host")));
         }
-        let mut last = Cause::new("dial tcp: missing address");
+        // "The error from the first address is most relevant" (net/dial.go
+        // dialSerial; dialParallel returns the first family's).
+        let mut first: Option<Cause> = None;
         for (i, addr) in addrs.iter().enumerate() {
             if let Some(e) = ctx.err() {
                 return Err(e);
@@ -265,7 +267,9 @@ pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
             // still to try, two seconds at least.
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(Cause::timeout(format!("dial tcp {addr}: i/o timeout")));
+                first
+                    .get_or_insert_with(|| Cause::timeout(format!("dial tcp {addr}: i/o timeout")));
+                break;
             }
             let share = (left / (addrs.len() - i) as u32).max(Duration::from_secs(2).min(left));
             match connect(addr, share) {
@@ -277,7 +281,9 @@ pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
                     return Ok(s);
                 }
                 Err(e) if is_timeout(&e) => {
-                    last = Cause::timeout(format!("dial tcp {addr}: i/o timeout"));
+                    first.get_or_insert_with(|| {
+                        Cause::timeout(format!("dial tcp {addr}: i/o timeout"))
+                    });
                 }
                 Err(e) => {
                     let call = if cfg!(windows) {
@@ -285,11 +291,13 @@ pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
                     } else {
                         "connect"
                     };
-                    last = Cause::new(format!("dial tcp {addr}: {call}: {}", os_text(&e)));
+                    first.get_or_insert_with(|| {
+                        Cause::new(format!("dial tcp {addr}: {call}: {}", os_text(&e)))
+                    });
                 }
             }
         }
-        Err(last)
+        Err(first.unwrap_or_else(|| Cause::new("dial tcp: missing address")))
     })
 }
 
