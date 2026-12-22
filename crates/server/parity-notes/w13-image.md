@@ -208,7 +208,17 @@ both images. For the Rust image the path is now
 ## Cutover checks on the real Space (the owner's)
 
 1. Done: the server takes the three PostgreSQL PEM secrets (`w13-pg-pem.md`,
-   tested by `contract/parity/pg-pem.mjs` and with the image).
+   tested by `contract/parity/pg-pem.mjs` and with the image). Still to look
+   at, once, without printing any of it:
+   - `DATABASE_URL` has none of the settings marked "refused" in that note.
+     `?sslmode=verify-full` alone is right.
+   - The client certificate is X.509 v3 and its key RSA 2048, 3072 or 4096,
+     P-256, P-384 or Ed25519; neither the server's key nor the CA's is P-521.
+     What `deploy/infra/bootstrap-postgres.sh` makes is right:
+     `openssl x509 -in client.crt -noout -text | grep -E 'Version|Public-Key'`.
+   - **Decision:** the Rust server also trusts the public authorities for the
+     database connection, Go only the given CA. Accept it in writing, or carry
+     a patched sqlx-core.
 2. Set `HICHAT_RUN_UID=0` as a Space **Variable** (not a Secret) before the
    build, and see in the build log that it was used.
 3. The Space builds a file named `Dockerfile`. If `Dockerfile.rust` is renamed

@@ -293,6 +293,8 @@ try {
   await serves("queryOverridesParts", { DATABASE_URL: dsn(`sslmode=verify-full&host=${full.hostname}&port=${full.port}&dbname=${full.pathname.slice(1)}&user=${full.username}&password=${full.password}`,
     (u) => { u.hostname = "10.255.255.1"; u.port = "1"; u.pathname = "/other"; u.username = "nobody"; u.password = "nothing"; }), ...pems() });
   await serves("preferStandby", { DATABASE_URL: dsn("sslmode=verify-full&target_session_attrs=prefer-standby"), ...pems() });
+  for (const attrs of ["read-write", "primary"]) await serves(`sessionAttrs:${attrs}`, { DATABASE_URL: dsn(`sslmode=verify-full&target_session_attrs=${attrs}`), ...pems() });
+  await fails("readWriteOnReadOnly", { DATABASE_URL: dsn("sslmode=verify-full&target_session_attrs=read-write&default_transaction_read_only=on"), ...pems() });
   await serves("sslnegotiationUnknown", { DATABASE_URL: dsn("sslmode=verify-full&sslnegotiation=nonsense"), ...pems() });
   await fails("emptyCertmodeVariable", { DATABASE_URL: PLAIN, ...pems(), PGSSLCERTMODE: "" });
   // Go's first query fails without a statement cache, after the ping.

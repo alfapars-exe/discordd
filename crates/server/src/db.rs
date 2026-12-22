@@ -35,17 +35,18 @@ pub async fn ping_with_retry(target: Target) -> Result<PgConnectOptions, String>
         mut options,
         without_certificate,
         no_statements,
+        unwanted,
     } = target;
     let mut attempt = 1;
     loop {
-        let mut result = ping(&options).await;
+        let mut result = ping(&options, unwanted).await;
         // The server may have refused a client certificate that Go would not
         // have sent. Asked without one it says itself whether it needs one;
         // it is verified as before.
         if result == Err(HUNG_UP)
             && let Some(other) = &without_certificate
         {
-            result = ping(other).await;
+            result = ping(other, unwanted).await;
             if result.is_ok() {
                 options = other.clone();
             }
@@ -81,7 +82,10 @@ pub async fn ping_with_retry(target: Target) -> Result<PgConnectOptions, String>
 /// alert, or the reset that can overtake it. Not a refused connection.
 const HUNG_UP: &str = "hung_up";
 
-async fn ping(options: &PgConnectOptions) -> Result<(), &'static str> {
+async fn ping(
+    options: &PgConnectOptions,
+    unwanted: Option<(&'static str, &'static str)>,
+) -> Result<(), &'static str> {
     // Looked up on its own first: the resolver's error is an io::Error like
     // any other once it comes out of sqlx.
     if tokio::net::lookup_host((options.get_host(), options.get_port()))
@@ -90,9 +94,20 @@ async fn ping(options: &PgConnectOptions) -> Result<(), &'static str> {
     {
         return Err("dns_lookup");
     }
-    let conn = connect(options).await.map_err(|e| failure_code(&e))?;
+    let mut conn = connect(options).await.map_err(|e| failure_code(&e))?;
+    // pgconn's ValidateConnect. Its refusal is an error of no category.
+    let mut wanted = Ok(());
+    if let Some((question, bad)) = unwanted {
+        let answer: String = sqlx::query_scalar(question)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|e| failure_code(&e))?;
+        if answer == bad {
+            wanted = Err("connection_unknown");
+        }
+    }
     let _ = conn.close().await;
-    Ok(())
+    wanted
 }
 
 /// postgresConnectFailureCode: a fixed category, never the driver's text.
