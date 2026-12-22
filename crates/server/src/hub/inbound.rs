@@ -677,17 +677,28 @@ fn game_activity_update(client: &Client, data: &Option<String>) {
 
 /// handleGameJoinOffer: the offer goes to the game join service in the
 /// user's ordered callbacks; its state answers this connection only.
+///
+/// Go decodes `d` inside the callback (gameJoinOfferCallback). That decode
+/// walks the whole client-supplied value, so here it runs now, on the thread
+/// that read the frame (the deep-frame thread for a deeply nested one), and
+/// only the decoded input goes into the queue: the callback runs on a tokio
+/// worker, whose 2 MiB stack a `d` nested thousands of levels deep would
+/// overflow. The decode is pure; one that fails gives no answer, as in Go,
+/// whose callback then returns nil.
 fn game_join_offer(client: &Arc<Client>, data: Option<String>) {
     let user = client.user_id.clone();
     if !super::game_connection_has(&user, client.id) {
         return;
     }
+    let Some(input) = crate::game::decode_offer_data(data.as_deref()) else {
+        return;
+    };
     let c = client.clone();
     HUB.serial.submit(&user.clone(), async move {
         if !super::game_connection_has(&c.user_id, c.id) {
             return;
         }
-        if let Some(state) = crate::game::hub_offer(user, c.id, data).await {
+        if let Some(state) = crate::game::hub_offer(user, c.id, input).await {
             c.send_event(
                 Frame {
                     op: "game_join_offer_state",
@@ -1093,6 +1104,25 @@ mod tests {
             );
             assert_eq!(acked(&mut rx), ack.clone().filter(|_| handled));
         }
+    }
+
+    #[test]
+    fn a_deep_game_join_offer_is_decoded_before_it_is_queued() {
+        // game_join_offer reads `d` where the frame was read (here, as in
+        // handle(), the deep-frame thread) and queues only the decoded
+        // input: hub_offer takes an OfferInput, so no callback on a 2 MiB
+        // worker walks the client's value. Go answers a `d` whose
+        // json.Marshal is over 2048 bytes with nothing
+        // (server/game_join_offer_adapter.go:19-21).
+        for depth in [MAX_NESTING - 2, 1_000, INLINE_NESTING + 1] {
+            let d = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            let input = on_deep_stack(|| crate::game::decode_offer_data(Some(&d))).unwrap();
+            assert!(input.is_none(), "{depth}");
+        }
+        let offer = r#"{"request_id":"33333333-3333-4333-8333-333333333333","activity_epoch":"e","source_game_id":"g","canonical_game_id":"steam:730","offer_revision":2,"recipe":null}"#;
+        let input = crate::game::decode_offer_data(Some(offer)).expect("a valid offer");
+        assert_eq!(input.offer_revision, 2);
+        assert!(input.recipe.is_none());
     }
 
     #[tokio::test]

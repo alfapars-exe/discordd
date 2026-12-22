@@ -175,6 +175,15 @@ try {
   await sendOffer("first", offer({ offer_revision: 5 }));
   await sendOffer("renewed", offer({ offer_revision: 6 }));
   await sendOffer("replayed", offer({ offer_revision: 5 }));
+  // A d nested 9,998 arrays deep: 9,999 levels with the frame, within
+  // encoding/json's 10,000. json.Marshal of it is over 2048 bytes, so Go
+  // answers nothing (server/game_join_offer_adapter.go:19-21). The replay
+  // after it shows that the connection and the server still answer.
+  let deep = 0;
+  for (let i = 0; i < 9998; i++) deep = [deep];
+  await sendOffer("deep", { op: "game_join_offer", d: deep });
+  await sendOffer("replayedAfterDeep", offer({ offer_revision: 5 }));
+  out.offers.aliceAfterDeep = { destroyed: clients.alice.socket.destroyed, closed: clients.alice.closed };
 
   await renew();
   // ---- targets, mint, consume
