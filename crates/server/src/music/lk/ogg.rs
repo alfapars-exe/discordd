@@ -210,6 +210,7 @@ impl<R: Read> OggReader<R> {
     }
 
     /// bytesReadSuccesfully.
+    #[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read_successfully
     }

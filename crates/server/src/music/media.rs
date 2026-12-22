@@ -47,9 +47,16 @@ fn failed(text: String) -> ConnectErr {
 
 /// connectBotToRoom up to the join.
 async fn connect(req: ConnectRequest) -> Result<Arc<dyn MediaRoom>, ConnectErr> {
+    connect_with(crate::voice::get(), req).await
+}
+
+/// [`connect`] with the voice service (the room key source) given.
+pub(super) async fn connect_with(
+    voice: Option<Arc<crate::voice::Voice>>,
+    req: ConnectRequest,
+) -> Result<Arc<dyn MediaRoom>, ConnectErr> {
     // prepareMusicFrameEncryptor, before any instance lookup. Its error is
     // returned as it is, with no log record (pipeline.go:41-44).
-    let voice = crate::voice::get();
     let source = voice.clone().map(|v| v as Arc<dyn MusicRoomKeySource>);
     let _encryptor =
         prepare_music_frame_encryptor(source, &req.room_name, Arc::new(OsIv)).map_err(failed)?;

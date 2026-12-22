@@ -34,10 +34,13 @@ const MAX_WAIT: Duration = Duration::from_millis(20);
 /// within this, where Go's `waitFor` sees it at once.
 pub const WAIT_SLICE: Duration = Duration::from_millis(2);
 /// The Opus RTP clock.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub const OPUS_CLOCK_RATE: u32 = 48_000;
 /// MaxPayloadSize of server-sdk-go's limit-size interceptor.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub const MAX_PAYLOAD_SIZE: usize = 1200;
 /// ErrPayloadSizeTooLarge.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub const PAYLOAD_TOO_LARGE: &str = "packetization payload size should not greater than 1200 bytes";
 
 /// playTrackFFmpegArgs (the argv after the program name): ffmpeg writes
@@ -380,6 +383,7 @@ impl<C: Ctx, B: BotGate, K: Clock, S: TrackSink> SampleController<C, B, K, S> {
     }
 
     /// The next frame slot; None is Go's zero time.
+    #[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
     pub fn next(&self) -> Option<Duration> {
         self.next
     }
@@ -457,6 +461,7 @@ impl<C: Ctx, B: BotGate, K: Clock, S: TrackSink> SampleWriter for SampleControll
 /// bound, the room is connected and the publisher peer connection is
 /// connected. Each flag is set by the callback that changes it.
 #[derive(Default)]
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub struct ReadyGate {
     /// LocalTrack.IsBound.
     pub bound: AtomicBool,
@@ -467,6 +472,7 @@ pub struct ReadyGate {
 }
 
 impl ReadyGate {
+    #[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
     pub fn ready(&self) -> bool {
         self.bound.load(Ordering::SeqCst)
             && self.room_connected.load(Ordering::SeqCst)
@@ -484,10 +490,12 @@ impl ReadyGate {
 /// pion packetizer sets version 2, no padding, no extension and no CSRC
 /// (`rtp/packetizer.go`), and pion's `writeRTP` stamps the binding's SSRC
 /// and payload type (`track_local_static.go:202-203`).
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub type RtpPacket = rtc::rtp::Packet;
 
 /// The pion sequencer's random origin: `Intn(1<<15 - 1)` from a u16 drawn
 /// uniformly. The two values that would bias `% 32767` are rejected.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 fn random_seq_state(draw: u16) -> Option<u16> {
     (draw < 2 * 32767).then_some(draw % 32767)
 }
@@ -495,6 +503,7 @@ fn random_seq_state(draw: u16) -> Option<u16> {
 /// pion's packetizer with the Opus payloader and a sequencer: one packet
 /// per sample, the whole frame (the MTU is ignored for Opus).
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub struct Packetizer {
     /// The sequencer's state: the last number handed out.
     seq: u16,
@@ -504,6 +513,7 @@ pub struct Packetizer {
     payload_type: u8,
 }
 
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 impl Packetizer {
     /// `NewRandomSequencer` (state uniform in [0, 32767)) and a random
     /// timestamp, as `LocalTrack.Bind` makes them, for the binding's SSRC
@@ -564,6 +574,7 @@ impl Packetizer {
 }
 
 /// The track's frame encryptor (`e2eetypes.FrameEncryptor`).
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub trait FrameEncryptor {
     fn encrypt_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String>;
 }
@@ -586,11 +597,13 @@ pub trait FrameEncryptor {
 ///   (`driver.rs` `SenderRtp`: "Failed to send RTP"), so `send` has nothing
 ///   to return (§20.1). Only frame encryption and the size limit fail a
 ///   write synchronously, in both.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub trait PacketSink {
     fn send(&mut self, packet: RtpPacket);
 }
 
 /// LocalTrack.WriteSample for a sample with only a Duration.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub struct TrackWriter<P: PacketSink> {
     /// None until the track is bound (Go's `packetizer == nil`).
     pub packetizer: Option<Packetizer>,
@@ -602,6 +615,7 @@ pub struct TrackWriter<P: PacketSink> {
 }
 
 impl<P: PacketSink> TrackWriter<P> {
+    #[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
     pub fn new(out: P) -> TrackWriter<P> {
         TrackWriter {
             packetizer: None,

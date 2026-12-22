@@ -42,7 +42,7 @@ The parts behind them:
 
 **Design.** Go forwards what ffmpeg encoded: ffmpeg `-c:a libopus -b:a 128k -application audio -f ogg -page_duration 20000`, one Opus packet per Ogg page, one E2EE frame per packet, a pion track (playTrackFFmpegArgs music_bot_pipeline.go:803-810, pumpOggToTrack music_bot_pipeline.go:904-948). The Rust pipeline now runs Go's argv (`lk::pump::FFMPEG_ARGS`, unit test `ffmpeg_argv_is_gos`) and reads the same Ogg pages on its own OS thread (`lk::pump::spawn_pump`, `pump_ogg_to_track`, unit tests `ogg_loop_matches_go_pump`, `ogg_loop_over_a_child_pipe_matches_go`). Nothing decodes or re-encodes Opus.
 
-**The sample clock** is Go's `musicSampleController` (music_bot_clock.go:25-76) as `lk::pump::SampleController`, synchronous on the pump thread, with Go's lock contract: `ready` and the track write run while the bot lock is held and never take it (music_bot_clock.go:25-76, controller built at music_bot_pipeline.go:689-702). `service::PlaybackCtl::controller` builds it from the service's bot: `BotLock` implements `lk::pump::BotGate` over `Bot::st` (kill request, pause, `startedAt`, `elapsed`), the track context is the track's `CancelToken`, and `onStart` is `broadcastState(bot)` driven through the runtime handle from the pump thread, as Go runs it on the pump goroutine (music_bot_pipeline.go:689-702). The async `PlaybackCtl::write_sample` of wave 7 is retired. Unit tests: `clock_matches_go_controller` (pump, Go vectors) and `sample_clock_like_go` (service: the first write stamps `startedAt`, each write adds 20 ms, a failed write keeps the clock, a paused bot waits until Skip ends the wait as `context canceled`).
+**The sample clock** is Go's `musicSampleController` (music_bot_clock.go:25-76) as `lk::pump::SampleController`, synchronous on the pump thread, with Go's lock contract: `ready` and the track write run while the bot lock is held and never take it (music_bot_clock.go:25-76, controller built at music_bot_pipeline.go:689-702). `service::PlaybackCtl::controller` builds it from the service's bot: `BotLock` implements `lk::pump::BotGate` over `Bot::st` (kill request, pause, `startedAt`, `elapsed`), the track context is the track's `CancelToken`, and `onStart` is `broadcastState(bot)` driven through the runtime handle from the pump thread, as Go runs it on the pump goroutine (music_bot_pipeline.go:689-702). The async `PlaybackCtl::write_sample` of wave 7 is retired. Unit tests: `clock_matches_go_controller` (pump, Go vectors) and `sample_clock_like_go` (service: the first write stamps `startedAt`, each write adds 20 ms, a failed write keeps the clock, a paused bot waits until Skip ends the wait as `context canceled`) and `on_start_broadcasts_from_the_pump_thread` (onStart runs a real service's broadcastState from a non-runtime thread after the bot lock is released, music_bot_clock.go:25-76).
 
 **Exit texts.** One implementation, `ops::backup::exit_text` (os.ProcessState.String); `pipeline` and `lk::pump` call it. Unit tests `exit_texts_match_go` (pump, Go vectors: exit codes 0-255 and signals -1..66 on Linux) and `exit_texts_like_go`, `a_real_childs_exit_text` (pipeline).
 
@@ -61,7 +61,7 @@ Unit tests: `a_join_that_never_returns_ends_with_the_context` (a MusicMedia whos
 
 **`tools/music-audio`** (the listener and the stand-in yt-dlp and ffmpeg of the audio scripts) is unchanged: it still links libwebrtc through the LiveKit Rust SDK, needs `LK_CUSTOM_WEBRTC`, and is test-only. It is never part of the server build or of the shipped binary.
 
-**Binary size**: 51,464,704 bytes with libwebrtc (83104715), 24,670,208 bytes now; see "Binary size" below.
+**Binary size**: 51,464,704 bytes with libwebrtc (83104715), 24,672,256 bytes now; see "Binary size" below.
 
 ## Binary size
 
@@ -71,7 +71,7 @@ Windows, `cargo build --release --offline`, `hichat-server.exe`:
 |---|---|
 | server/w7-music-audio 83104715 (LiveKit Rust SDK, libwebrtc webrtc-a545de4 linked statically, `crt-static`) | 51,464,704 |
 | phase A, webrtc-rs crates in the lock but unused (reviews/music-phase-a) | 24,342,528 |
-| this branch (phase2-contracts + phase A, libwebrtc removed, stub publisher) | 24,670,208 |
+| this branch (phase2-contracts + phase A, libwebrtc removed, stub publisher) | 24,672,256 |
 
 The 83104715 figure was built here from `git archive 83104715` with `LK_CUSTOM_WEBRTC` naming the local webrtc-a545de4 win-x64-release directory. Removing libwebrtc takes 26.8 MB (52 %) off the binary. The webrtc-rs publisher, once wired, will add to the last figure.
 
@@ -132,7 +132,7 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 ## Parity result
 
-**w13 (this branch, 2026-12-22).** `music.mjs` (Go 18210, Rust 18211), `startup.mjs` (18220, 18221) and `shutdown.mjs` (18230, 18231), each server alone, against the e2e Postgres: identical output, as on phase2-contracts (14,604, 5,931 and 10,879 bytes). Not run: `music-audio.mjs` and `music-join.mjs`. They need the stand-in tools of `tools/music-audio`, which link libwebrtc, and they resolve www.youtube.com. Rust's answers would also differ by design while the publisher is the stub.
+**w13 (this branch, 2026-12-22).** `music.mjs` (Go 18240, Rust 18241), `startup.mjs` (18250, 18251) and `shutdown.mjs` (18260, 18261), each server alone, against the e2e Postgres: identical output, as on phase2-contracts (14,604, 5,931 and 10,879 bytes). Not run: `music-audio.mjs` and `music-join.mjs`. They need the stand-in tools of `tools/music-audio`, which link libwebrtc, and they resolve www.youtube.com. Rust's answers would also differ by design while the publisher is the stub.
 
 **`git grep -i 'libwebrtc\|webrtc-sys\|LK_CUSTOM_WEBRTC\|crt-static'`** still finds:
 
@@ -201,6 +201,7 @@ None of these differences came from this change.
 - **LiveKit Cloud regions.** Both SDKs ask a `*.livekit.cloud` host for its regions; not run.
 - **Music audio (temporary).** Until the webrtc-rs publisher is wired, every join that gets past the access checks and the instance lookup fails with `livekit connect failed: livekit connect: music audio publisher is not available in this build` (Play answers 500 "failed to queue track" with that record in the app log), where Go joins and plays. The wave-7 measurements (Opus bytes, first audio, signalling of the Rust SDK) no longer apply: Rust now sends Go's ffmpeg argv and forwards ffmpeg's Opus untouched.
 - **A request that goes away while the bot joins.** Go cancels the join; Rust finishes it (every handler runs to its end, `web::detached`, web.rs:674; the accepted difference of `w6-conn.md`). HTTP calls carry a context with no deadline (`CallerCtx::default()`); only StopAll and reconnect recovery's 12 s end a join early, as in Go.
+- **Reconnect recovery's 12 s.** Go's context bounds every step of restore, the database calls too (music_bot_service.go:1060-1062). Rust's context is observed by the join and by waitReady only; the session repository calls inside restore keep their own 5 s bounds (`SESSION_REPO_TIMEOUT`), so against a slow database one recovery attempt can take longer than 12 s. Nothing blocks for ever.
 - **A panic inside the connect.** Go abandons the bot and re-panics into the HTTP recover middleware (music_bot_service.go:1316-1328); Rust abandons the bot the same way and returns `livekit connect failed: livekit connect panic: <value>` as an internal error. The connect is the stub today and does not panic.
 - **Tool check at startup.** Go runs `yt-dlp --version` and `ffmpeg -version`; Rust looks both up on PATH. Log only.
 - **Permission cache.** Permissions are read uncached (`servers::overrides::resolve_channel`). Go's `requirePerm` reads through the 30 s cache, which every permission write through the API invalidates. The results are the same, except that a change made outside the API (raw SQL) shows at once in Rust and within 30 s in Go.

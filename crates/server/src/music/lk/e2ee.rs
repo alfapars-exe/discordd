@@ -37,21 +37,29 @@ pub const PBKDF_ITERATIONS: u32 = 100_000;
 /// e2eetypes.KeySizeBytes.
 pub const KEY_SIZE_BYTES: usize = 16;
 /// LIVEKIT_IV_LENGTH.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub const IV_LENGTH: usize = 12;
 /// unencrypted_audio_bytes: the Opus TOC byte stays clear and is the AAD.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 const UNENCRYPTED_AUDIO_BYTES: usize = 1;
 /// GCM tag size.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 const TAG_SIZE: usize = 16;
 /// What encryption adds to a frame: tag, IV, IV length and kid.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub const FRAME_OVERHEAD: usize = TAG_SIZE + IV_LENGTH + 2;
 
 /// A frame key (AES-128).
 pub type FrameKey = [u8; KEY_SIZE_BYTES];
 
 // Go's error texts.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 const ERR_INCORRECT_IV_LENGTH: &str = "incorrect iv length";
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 const ERR_ZERO_NONCE: &str = "cipher: the nonce can't have zero length";
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 const ERR_OPEN: &str = "cipher: message authentication failed";
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 const ERR_FRAME_TOO_SHORT: &str = "frame too short to decrypt";
 
 /// PBKDF2 (RFC 8018) with HMAC-SHA256, as golang.org/x/crypto/pbkdf2.Key
@@ -108,6 +116,7 @@ pub fn derive_key(passphrase: &str) -> FrameKey {
 /// random source: the encryptor then ends the process as Go does (see
 /// [`crypto_rand_fatal`]).
 pub trait IvSource: Send + Sync {
+    #[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
     fn fill(&self, iv: &mut [u8; IV_LENGTH]) -> Result<(), String>;
 }
 
@@ -116,6 +125,7 @@ pub trait IvSource: Send + Sync {
 /// goroutine trace, not reproduced) to stderr and exits with status 2.
 /// Nothing is unwound and no deferred code runs, so the process ends here
 /// too.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 fn crypto_rand_fatal(err: &str) -> ! {
     use std::io::Write;
     let mut stderr = std::io::stderr().lock();
@@ -137,12 +147,14 @@ impl IvSource for OsIv {
 }
 
 /// An AES-128 key ready for frames: Go's cached `cipher.Block`.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub struct FrameCipher {
     key: FrameKey,
     gcm: Aes128Gcm,
     block: Aes128,
 }
 
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 impl FrameCipher {
     /// aes.NewCipher(key).
     pub fn new(key: &FrameKey) -> Self {
@@ -211,12 +223,14 @@ impl FrameCipher {
 }
 
 /// inc32: the low 32 bits of the counter block, plus one, modulo 2^32.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 fn inc32(x: u128) -> u128 {
     let low = (x as u32).wrapping_add(1);
     (x & !0xffff_ffffu128) | low as u128
 }
 
 /// Multiplication in GF(2^128) with GCM's bit order (SP 800-38D, algorithm 1).
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 fn gf_mul(x: u128, y: u128) -> u128 {
     const R: u128 = 0xe1 << 120;
     let mut z = 0u128;
@@ -231,6 +245,7 @@ fn gf_mul(x: u128, y: u128) -> u128 {
 }
 
 /// GHASH_H(A, C) with zero padding and the 64-bit bit-length block.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 fn ghash(h: u128, aad: &[u8], data: &[u8]) -> u128 {
     let mut y = 0u128;
     for part in [aad, data] {
@@ -249,6 +264,7 @@ fn ghash(h: u128, aad: &[u8], data: &[u8]) -> u128 {
 /// An empty sample gives an empty result: Go returns nil for a nil sample
 /// (and crashes on a non-nil empty one, which its pump never passes: it
 /// skips empty pages before WriteSample).
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub fn encrypt_gcm_audio_sample_custom_cipher(
     sample: &[u8],
     kid: u8,
@@ -292,6 +308,7 @@ pub fn encrypt_gcm_audio_sample_custom_cipher(
 ///
 /// Where Go crashes (a 1-byte sample; a sample exactly as long as its IV
 /// and trailer), this returns `frame too short to decrypt`.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub fn decrypt_gcm_audio_sample_custom_cipher(
     sample: &[u8],
     sif_trailer: Option<&[u8]>,
@@ -333,6 +350,7 @@ pub fn decrypt_gcm_audio_sample_custom_cipher(
 
 /// DecryptGCMAudioSample: the same with a key instead of a cached cipher.
 /// (Go's key-length check has no counterpart: the key is 16 bytes by type.)
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub fn decrypt_gcm_audio_sample(
     sample: &[u8],
     key: &FrameKey,
@@ -452,6 +470,7 @@ impl KeyProvider for MusicRoomKeyProvider {
 
 /// GCMFrameEncryptor with the Opus function: the key index is read for every
 /// frame, and a changed index fetches the key again.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub struct GcmFrameEncryptor {
     provider: Arc<dyn KeyProvider>,
     iv: Arc<dyn IvSource>,
@@ -477,6 +496,7 @@ impl GcmFrameEncryptor {
     /// changed and its key cannot be had, the error is `get key for index
     /// <idx>: <e>` and the cached key stays, so the next frame tries again.
     /// The track adds `frame encryption: ` and the pump `write sample: `.
+    #[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
     pub fn encrypt_frame(&self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let idx = self.provider.current_key_index();
         let cipher = {
@@ -518,12 +538,14 @@ pub fn prepare_music_frame_encryptor(
 /// GCMFrameDecryptor with the Opus function (for tests and the test
 /// listener). The kid is read from every frame and its key fetched from the
 /// provider each time; the cipher is rebuilt when that key changed.
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 pub struct GcmFrameDecryptor {
     provider: Arc<dyn KeyProvider>,
     sif_trailer: Option<Vec<u8>>,
     cache: Mutex<HashMap<u32, Arc<FrameCipher>>>,
 }
 
+#[allow(dead_code)] // not wired yet (plan-v2 steps 7-8)
 impl GcmFrameDecryptor {
     /// NewFrameDecryptor(kp, CodecOpus, sifTrailer). `None` is a nil trailer.
     /// LiveKit's `Room.SifTrailer()` always returns a non-nil copy, which is

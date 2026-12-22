@@ -3434,6 +3434,45 @@ mod tests {
         assert_eq!(sink.0.lock().unwrap().0, vec![vec![1u8], vec![2u8]]);
     }
 
+    /// onStart = broadcastState(bot) runs on the pump thread after the
+    /// first written sample, outside the bot lock (music_bot_clock.go:25-76,
+    /// music_bot_pipeline.go:690): a real service's broadcast neither
+    /// deadlocks on the bot nor needs a runtime thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_start_broadcasts_from_the_pump_thread() {
+        use super::super::lk::pump::SampleWriter;
+        let service = service_with(Arc::new(NeverMedia)).await;
+        let bot = Arc::new(Bot::new("chan", "srv"));
+        let ctl = PlaybackCtl {
+            cancel: CancelToken::default(),
+            bot: bot.clone(),
+            service: Arc::downgrade(&service),
+        };
+        let mut c = ctl.controller(Recorder::default(), Box::new(|| true));
+        let started = Arc::new(AtomicBool::new(false));
+        let inner = c.on_start.take().expect("onStart is set");
+        let (seen, mut inner) = (started.clone(), inner);
+        c.on_start = Some(Box::new(move || {
+            inner();
+            seen.store(true, Ordering::SeqCst);
+        }));
+        let run = std::thread::spawn(move || {
+            c.write_sample(&[1], Duration::from_millis(20)).unwrap();
+            c.write_sample(&[2], Duration::from_millis(20)).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !run.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first write deadlocked"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        run.join().unwrap();
+        assert!(started.load(Ordering::SeqCst));
+        assert!(bot.st().started_at.is_some());
+    }
+
     /// A media layer whose connect never returns, and one that returns a
     /// room only after a delay.
     struct NeverMedia;
@@ -3604,9 +3643,6 @@ mod tests {
     /// (music_bot_connection_setup.go:18, music_bot_pipeline.go:41-44).
     #[tokio::test]
     async fn the_stub_media_without_voice_is_gos_text() {
-        if crate::voice::get().is_some() {
-            return;
-        }
         let req = ConnectRequest {
             server_id: "s".into(),
             channel_id: "c".into(),
@@ -3615,7 +3651,7 @@ mod tests {
             recheck: Box::new(|| Box::pin(async { Ok(()) })),
             on_disconnected: Box::new(|| {}),
         };
-        match super::super::media::LiveKitMedia.connect(req).await {
+        match super::super::media::connect_with(None, req).await {
             Err(ConnectErr::Failed(text)) => {
                 assert_eq!(text, "music room E2EE key source is unavailable")
             }
