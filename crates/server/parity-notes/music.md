@@ -142,7 +142,7 @@ The pump thread encrypts and packetizes under the bot lock, as Go does, and hand
 
 - *Payload.* A webrtc-rs listener records every packet; decrypted, they equal the packets of ffmpeg's own Ogg output for the same source, in order, to the last one, in all 20 runs. The listener subscribes to a track that is already running, so it starts at packet 0, 1 or 2 of 251, with either server.
 - *On the wire*, between bot and LiveKit (2 pairs on v1.9.12, 5 on v1.13.11): 251 packets each, one SSRC, payload type 111, marker set, sequence +1, timestamp +960, no header extension; SRTP_AEAD_AES_128_GCM on both connections.
-- *ListParticipants.* 55 fields on v1.9.12 (one pair), 57 on v1.13.11 (three pairs); only ids and times differ. After the slow join below the participant's `version` was 5 instead of 4: LiveKit had announced the participant and its track in two updates.
+- *ListParticipants.* 55 fields on v1.9.12, 57 on v1.13.11, five pairs each: only ids, times and the participant's `version` differ. `version` counts LiveKit's updates and depends on how it batches them: 4 in most runs, 3 in one Go run, 5 in the slow Rust run below.
 - *From Play to the first audio packet at the listener:*
 
 | | v1.9.12 | v1.13.11 |
