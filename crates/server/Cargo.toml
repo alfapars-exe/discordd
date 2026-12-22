@@ -36,12 +36,6 @@ regex = { version = "1.13", default-features = false, features = ["std", "unicod
 flate2 = "1.1"
 idna = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-livekit = { version = "0.10.0", default-features = false, features = ["tokio", "rustls-tls-webpki-roots"] }
-# Already part of livekit's build: its signalling transport, which the
-# music bot wraps (src/music/signal.rs), and the protobuf codec.
-livekit-net = { version = "0.1.4", default-features = false, features = ["native"] }
-livekit-protocol = "0.8.2"
-prost = "0.14.4"
 # Music bot audio: a pure-Rust LiveKit publisher (plan-v2 section 15.2).
 # Exact pins: webrtc-rs is pre-1.0 and its API moves between minor versions.
 # webrtc's default features (runtime-tokio, crypto-ring) stay on; turn-tls

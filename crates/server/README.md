@@ -14,58 +14,34 @@ DATABASE_URL=... PORT=9091 target/debug/hichat-server
 Versions (checked against current docs, 2026-12-17): axum 0.8.9, tokio 1.54,
 sqlx 0.9.0 (postgres, rustls-ring). `livekit-api` 0.10.0 is cached for later.
 
-### libwebrtc (the music bot's audio, 2026-12-22)
+### Music audio (webrtc-rs, 2026-12-22)
 
-The music bot publishes its audio with the `livekit` crate (0.10.0), which
-links a prebuilt libwebrtc (tag `webrtc-a545de4`). What the archive contains
-and under which licences is in `LICENSE-MUSIC-AUDIO`.
+The music bot publishes ffmpeg's Ogg/Opus pages as Go's bot does, through a
+LiveKit client written in pure Rust on webrtc-rs (`src/music/lk/`). Nothing
+of libwebrtc is built or linked, and no C or C++ is compiled for it.
 
-- **Fetch it first, and always build with `LK_CUSTOM_WEBRTC`:**
-
-  ```sh
-  export LK_CUSTOM_WEBRTC="$(node tools/fetch-libwebrtc.mjs)"
-  cargo build --release
-  ```
-
-  `tools/fetch-libwebrtc.mjs` downloads the archive of this machine
-  (`webrtc-win-x64-release.zip` or `webrtc-linux-x64-release.zip`, from the
-  releases of github.com/livekit/rust-sdks), checks it against the SHA-256
-  in `libwebrtc.sha256`, unpacks it into `.libwebrtc/` and prints the
-  directory. `--dest` chooses another place, `--zip` takes an archive that
-  is already on disk; a second run finds the unpacked directory and
-  downloads nothing.
-- **Without `LK_CUSTOM_WEBRTC` the build reaches the network.** The build
-  script of `webrtc-sys-build` downloads the archive by itself, without any
-  integrity check, whenever `LK_CUSTOM_WEBRTC` is unset *or names a
-  directory that does not exist*; `cargo --offline` does not stop it.
-  `contract/with-rust-server.mjs` therefore refuses to build without it.
-- When `Cargo.lock` moves to another `webrtc-sys-build`, the tag changes:
-  renew the tag and the hashes in `libwebrtc.sha256` (the script stops until
-  they match the lock file).
-- **Windows:** the archive uses the static MSVC runtime, so
-  `.cargo/config.toml` sets `+crt-static` (without it the link fails with
-  LNK2038). Only release builds were made (`cargo build --release`); a debug
-  build was not tried.
-- **Linux (untested):** clang++ 21 or later (`CXX`), pkg-config and the glib
-  headers (`libglib2.0-dev`); see `.github/workflows/rust-server.yml`.
-- **The test tools are a crate of their own**, `tools/music-audio/` (stand-ins
-  for yt-dlp and ffmpeg, and a LiveKit listener), with its own `Cargo.lock`.
-  Building, testing and linting the server needs neither cmake nor libopus;
-  the tools do (`cmake`, for libopus):
-
-  ```sh
-  cd tools/music-audio && cargo build --release   # same LK_CUSTOM_WEBRTC
-  ```
-
-  In a deep checkout on Windows cmake runs into the 260-character path
-  limit (the compiler check fails with C1083). Use a short target directory
-  (`CARGO_TARGET_DIR=C:/t/music-tools`, then `MUSIC_AUDIO_TOOLS` for the
-  scripts) and, with the Visual Studio generator, `CMAKE_GENERATOR=Ninja`
-  with ninja on PATH.
+- **Pins:** `webrtc = "=0.21.5"` and `rtc = "=0.21.5"` (webrtc-rs is pre-1.0;
+  its API moves between minor versions), `tokio-rustls` with `ring` only. The
+  crate list and its licences are in `parity-notes/w13-lk-deps.md`.
+- **Licence gate:** `node tools/licence-gate.mjs --self-test` and
+  `node tools/licence-gate.mjs` (add `--offline` without network). It walks
+  the crates linked into the binary for linux-gnu and windows-msvc, accepts
+  only permissive licences and refuses aws-lc, openssl, native-tls,
+  libwebrtc, webrtc-sys, livekit and opus crates. CI runs it before the
+  build (`.github/workflows/rust-server.yml`).
+- **State:** the signalling transport, the frame encryption, the Ogg reader
+  and the pump are in `src/music/lk/`; the engine and the peer connections
+  are not wired yet, so `src/music/media.rs` refuses the LiveKit join with
+  `music audio publisher is not available in this build`. The steps before
+  the join (room key, instance, token) and their log records are Go's.
+- **The test tools are a crate of their own**, `tools/music-audio/`
+  (stand-ins for yt-dlp and ffmpeg, and a LiveKit listener). That listener
+  still links the prebuilt libwebrtc (`LK_CUSTOM_WEBRTC` must name an
+  unpacked `webrtc-a545de4` archive) and is test-only: it is never part of
+  the server. It is to be replaced by a webrtc-rs listener (plan-v2 §17).
 - `contract/parity/music-audio.mjs` runs the bot against a LiveKit server of
   your own and `contract/parity/music-join.mjs` its join when the media
-  cannot connect; `parity-notes/music.md` says what they cover and how the
-  LiveKit container is started.
+  cannot connect; `parity-notes/music.md` says what they cover.
 
 ## Kept identical to Go
 

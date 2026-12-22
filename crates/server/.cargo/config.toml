@@ -1,6 +1,0 @@
-# The prebuilt libwebrtc that webrtc-sys links (the music bot's media stack)
-# is built with the static MSVC runtime (/MT). The C++ glue webrtc-sys
-# compiles and the Rust binary must use the same runtime, or the link fails
-# with LNK2038 (RuntimeLibrary mismatch: MT_StaticRelease vs MD_DynamicRelease).
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
