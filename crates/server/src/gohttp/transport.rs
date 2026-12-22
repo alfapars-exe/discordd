@@ -201,6 +201,40 @@ fn bufio_writes(parts: &[&[u8]]) -> Vec<Vec<u8>> {
     out
 }
 
+/// The writes of a request with a declared length: the head into pc.bw
+/// (bufio.Writer), then io.Copy of an io.LimitReader over the body into
+/// it. bufio.Writer.ReadFrom fills what is left of its buffer, writes it
+/// out when full, and once empty hands the rest to the connection's own
+/// io.Copy, whose buffer is 32 KiB (or the body's length, if smaller).
+fn known_length_writes(head: &[u8], body: &[u8]) -> Vec<Vec<u8>> {
+    const SIZE: usize = 4096;
+    let mut out = bufio_writes(&[head]);
+    // What bufio_writes left in the buffer is the last piece, if it is
+    // not full.
+    let mut buf = match out.last() {
+        Some(last) if last.len() < SIZE => out.pop().unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut rest = body;
+    while !rest.is_empty() {
+        if buf.len() == SIZE {
+            out.push(std::mem::take(&mut buf));
+        }
+        if buf.is_empty() {
+            let chunk = (32 << 10).min(rest.len());
+            out.extend(rest.chunks(chunk).map(<[u8]>::to_vec));
+            break;
+        }
+        let n = (SIZE - buf.len()).min(rest.len());
+        buf.extend_from_slice(&rest[..n]);
+        rest = &rest[n..];
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
 fn is_timeout(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -707,10 +741,15 @@ fn request_head(req: &Request, conn: &Conn, close: bool) -> Result<(Vec<u8>, boo
         out.extend(b"\r\n");
     }
     // The transfer writer's header.
-    if req.body.is_some() {
-        out.extend(b"Transfer-Encoding: chunked\r\n");
-    } else if matches!(req.method, "POST" | "PUT" | "PATCH") {
-        out.extend(b"Content-Length: 0\r\n");
+    match &req.body {
+        Some(body) if req.known_length && !body.is_empty() => {
+            out.extend(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        Some(_) if !req.known_length => out.extend(b"Transfer-Encoding: chunked\r\n"),
+        _ if matches!(req.method, "POST" | "PUT" | "PATCH") => {
+            out.extend(b"Content-Length: 0\r\n");
+        }
+        _ => {}
     }
     let mut fields: Vec<(String, Vec<u8>)> = req
         .header
@@ -1262,7 +1301,7 @@ impl Transport {
                     // shouldRetryRequest: only on a connection that served a
                     // request before, for a request that can be sent again,
                     // and only when the failure came before any answer.
-                    let replayable = req.body.is_none()
+                    let replayable = (req.body.is_none() || req.known_length)
                         && (matches!(req.method, "GET" | "HEAD" | "OPTIONS" | "TRACE")
                             || header_get(&req.header, "Idempotency-Key").is_some()
                             || header_get(&req.header, "X-Idempotency-Key").is_some());
@@ -1288,16 +1327,21 @@ impl Transport {
         // then one chunk for the whole body and the last chunk.
         let size_line;
         let mut parts: Vec<&[u8]> = vec![&head];
-        if let Some(body) = &req.body {
-            if !body.is_empty() {
-                size_line = format!("{:x}\r\n", body.len());
-                parts.extend([size_line.as_bytes(), body.as_slice(), b"\r\n"]);
+        let writes = match &req.body {
+            Some(body) if req.known_length => known_length_writes(&head, body),
+            Some(body) => {
+                if !body.is_empty() {
+                    size_line = format!("{:x}\r\n", body.len());
+                    parts.extend([size_line.as_bytes(), body.as_slice(), b"\r\n"]);
+                }
+                parts.push(b"0\r\n\r\n");
+                bufio_writes(&parts)
             }
-            parts.push(b"0\r\n\r\n");
-        }
+            None => bufio_writes(&parts),
+        };
         let mut wrote = Ok(());
         let mut wrote_any = false;
-        for piece in bufio_writes(&parts) {
+        for piece in writes {
             wrote = conn.br.stream.write_all(&piece);
             if wrote.is_err() {
                 break;
@@ -2145,6 +2189,24 @@ mod tests {
             tls_error_text(&e),
             "remote error: tls: protocol version not supported"
         );
+    }
+
+    /// A body of declared length: in the buffer with the head while it
+    /// fits, then 4 KiB, then the connection's own 32 KiB copies.
+    #[test]
+    fn known_length_write_pattern() {
+        let lens = |h: usize, b: usize| -> Vec<usize> {
+            known_length_writes(&vec![b'h'; h], &vec![b'b'; b])
+                .iter()
+                .map(Vec::len)
+                .collect()
+        };
+        assert_eq!(lens(300, 0), vec![300]);
+        assert_eq!(lens(300, 100), vec![400]);
+        assert_eq!(lens(300, 3796), vec![4096]);
+        assert_eq!(lens(300, 3797), vec![4096, 1]);
+        assert_eq!(lens(300, 3796 + 70_000), vec![4096, 32768, 32768, 4464]);
+        assert_eq!(lens(5000, 10), vec![5000, 10]);
     }
 
     /// bufio.Writer's writes for a request of each size class.

@@ -16,8 +16,8 @@
 //! HTTPS_PROXY / HTTP_PROXY / NO_PROXY. HTTP/2 is the one thing Go's
 //! transport offers that this one does not (parity-notes/w9-outbound.md).
 //!
-//! The one-shot `exchange` below the client is what the LiveKit client
-//! (voice/livekit.rs) still uses.
+//! The one-shot `exchange` below the client is what the Hetzner client and
+//! the LiveKit metrics scrape still use.
 
 use crate::gohttp::{self, Cause, Ctx};
 use crate::msgextras::gourl::{self, Url};
@@ -49,12 +49,11 @@ impl SendError {
     }
 }
 
-/// `http.Client{Transport: idempotencyTransport{http.DefaultTransport},
-/// Timeout: time.Minute}`. DefaultTransport is one per process, so its idle
-/// connections are shared by every client built here.
-fn http_client() -> gohttp::Client {
+/// http.DefaultTransport: one per process, its idle connections shared by
+/// every client over it (resend-go's and the LiveKit server SDK's).
+pub(crate) fn default_transport() -> Arc<gohttp::Transport> {
     static TRANSPORT: OnceLock<Arc<gohttp::Transport>> = OnceLock::new();
-    let transport = TRANSPORT
+    TRANSPORT
         .get_or_init(|| {
             let mut t = gohttp::Transport::new(
                 gohttp::default_dial(Duration::from_secs(30), Duration::from_secs(30)),
@@ -65,9 +64,14 @@ fn http_client() -> gohttp::Client {
             t.tls_handshake_timeout = Some(Duration::from_secs(10));
             Arc::new(t)
         })
-        .clone();
+        .clone()
+}
+
+/// `http.Client{Transport: idempotencyTransport{http.DefaultTransport},
+/// Timeout: time.Minute}`.
+fn http_client() -> gohttp::Client {
     gohttp::Client {
-        transport,
+        transport: default_transport(),
         timeout: Some(CLIENT_TIMEOUT),
         check_redirect: None,
         wrapped_transport: true,
@@ -270,6 +274,7 @@ impl Client {
             url: url.clone(),
             header,
             body: Some(body.into_bytes()),
+            known_length: false,
         };
         Ok((req, url))
     }
@@ -316,7 +321,7 @@ impl Client {
         // Dropping the send (its caller gave up, a batch timed out, a
         // service stopped) cancels the request, as cancelling the context
         // aborts Go's: the blocking exchange ends at once.
-        let _abort = CancelOnDrop(ctx.cancel.clone());
+        let _abort = gohttp::CancelOnDrop(ctx.cancel.clone());
         let job = tokio::task::spawn_blocking(move || perform(&http, req, &job_ctx));
         // The client observes its deadlines itself; this only bounds a step
         // that cannot be interrupted (a name lookup).
@@ -334,15 +339,6 @@ impl Client {
                 ))
             }
         }
-    }
-}
-
-/// Cancels a request when the future that waits for it is dropped.
-struct CancelOnDrop(gohttp::Cancel);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
     }
 }
 

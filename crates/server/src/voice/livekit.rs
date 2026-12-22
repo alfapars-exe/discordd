@@ -381,6 +381,36 @@ fn intermediary_code(status: u16) -> &'static str {
     }
 }
 
+/// lksdk's userAgent (server-sdk-go v2.19.0), set by its failover transport
+/// on every API request.
+const USER_AGENT: &str = "livekit-server-sdk-go/2.19.0";
+
+/// doProtobufRequest's exchange on the calling (blocking) thread: the
+/// status, the Location header and the whole body, or Twirp's internal
+/// error for a request that failed or a body that could not be read.
+fn exchange(
+    client: &crate::gohttp::Client,
+    req: crate::gohttp::Request,
+    ctx: &crate::gohttp::Ctx,
+) -> Result<(u16, String, Vec<u8>), TwirpError> {
+    use std::io::Read;
+    let mut resp = client
+        .do_(req, ctx)
+        .map_err(|e| TwirpError::transport(format!("failed to do request: {}", e.text())))?;
+    let location = String::from_utf8_lossy(&resp.get("Location")).into_owned();
+    let redirect = (300..=399).contains(&resp.status);
+    let mut payload = Vec::new();
+    if !redirect && let Err(e) = resp.body.read_to_end(&mut payload) {
+        let what = if resp.status == 200 {
+            "failed to read response body"
+        } else {
+            "failed to read server error response body"
+        };
+        return Err(TwirpError::transport(format!("{what}: {e}")));
+    }
+    Ok((resp.status, location, payload))
+}
+
 /// lksdk.RoomServiceClient for one instance.
 pub struct RoomClient {
     base: String,
@@ -501,28 +531,64 @@ impl RoomClient {
             DEFAULT_VALID,
         )
         .map_err(TwirpError::transport)?;
-        let headers = [
+        let header: crate::gohttp::Header = [
             ("Accept", "application/protobuf".to_string()),
             ("Content-Type", "application/protobuf".to_string()),
             ("Twirp-Version", "v8.1.3".to_string()),
             ("Authorization", format!("Bearer {token}")),
             ("X-Livekit-Request-Id", uuid::Uuid::new_v4().to_string()),
-        ];
-        let path = format!("/twirp/livekit.RoomService/{method}");
-        let (status, _, payload) = http(
-            "POST",
-            &self.base,
-            &path,
-            &headers,
-            body,
-            Duration::from_secs(10),
-        )
-        .await
-        .map_err(TwirpError::transport)?;
+            // failoverTransport.RoundTrip.
+            ("User-Agent", USER_AGENT.to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.into_bytes()))
+        .collect();
+        let raw = format!("{}/twirp/livekit.RoomService/{method}", self.base);
+        let url = crate::msgextras::gourl::parse(raw.as_bytes()).ok_or_else(|| {
+            TwirpError::transport(format!(
+                "could not build request: parse {}: invalid URL",
+                crate::social::go_quote(&raw)
+            ))
+        })?;
+        // Twirp's request over lksdk's client: http.DefaultTransport behind
+        // the failover transport (one attempt for a self-hosted server,
+        // bounded by its ten-second default budget), redirects followed as
+        // http.Client follows them. Dropping the call cancels it.
+        let req = crate::gohttp::Request::with_body("POST", url, header, body);
+        let ctx = crate::gohttp::Ctx {
+            deadline: Some(Instant::now() + Duration::from_secs(10)),
+            cancel: crate::gohttp::Cancel::new(),
+        };
+        let _abort = crate::gohttp::CancelOnDrop(ctx.cancel.clone());
+        let client = crate::gohttp::Client {
+            transport: crate::email::resend::default_transport(),
+            timeout: None,
+            check_redirect: None,
+            wrapped_transport: true,
+        };
+        let job = tokio::task::spawn_blocking(move || exchange(&client, req, &ctx));
+        let (status, location, payload) = match job.await {
+            Ok(r) => r?,
+            Err(e) => return Err(TwirpError::transport(e.to_string())),
+        };
         if status == 200 {
             return Ok(payload);
         }
-        // errorFromResponse: a Twirp JSON error, else the HTTP status.
+        let status_text = axum::http::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|c| c.canonical_reason())
+            .unwrap_or("");
+        // errorFromResponse: a redirect that was not followed, a Twirp JSON
+        // error, else the HTTP status.
+        if (300..=399).contains(&status) {
+            return Err(TwirpError {
+                code: "internal".into(),
+                msg: format!(
+                    "unexpected HTTP status code {status} {status_text:?} received, Location={}",
+                    crate::social::go_quote(&location)
+                ),
+            });
+        }
         if let Some(crate::gojson::Value::Object(m)) = crate::gojson::parse_document(&payload) {
             let mut code = String::new();
             let mut msg = String::new();
@@ -541,13 +607,7 @@ impl RoomClient {
         }
         Err(TwirpError {
             code: intermediary_code(status).into(),
-            msg: format!(
-                "Error from intermediary with HTTP status code {status} {:?}",
-                axum::http::StatusCode::from_u16(status)
-                    .ok()
-                    .and_then(|c| c.canonical_reason())
-                    .unwrap_or("")
-            ),
+            msg: format!("Error from intermediary with HTTP status code {status} {status_text:?}"),
         })
     }
 
@@ -610,6 +670,85 @@ impl RoomClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The RoomService call as lksdk sends it over http.DefaultTransport:
+    /// a declared Content-Length, lksdk's User-Agent, gzip offered, the
+    /// connection kept for the next call; a Twirp error read from the body.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn room_calls_go_out_as_lksdk_sends_them() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, String, Vec<u8>)>();
+        std::thread::spawn(move || {
+            for (conn, tcp) in l.incoming().flatten().enumerate() {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(tcp.try_clone().expect("clone"));
+                    let mut w = tcp;
+                    for n in 0.. {
+                        let mut head = String::new();
+                        loop {
+                            let mut line = String::new();
+                            if r.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            head.push_str(&line);
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("Content-Length: "))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        let mut body = vec![0u8; len];
+                        r.read_exact(&mut body).expect("body");
+                        tx.send((conn, head, body)).expect("send");
+                        let reply: &[u8] = if n == 0 {
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/protobuf\r\nContent-Length: 0\r\n\r\n"
+                        } else {
+                            b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{\"code\":\"not_found\",\"msg\":\"participant gone\"}"
+                        };
+                        w.write_all(reply).expect("reply");
+                    }
+                });
+            }
+        });
+        let client = RoomClient::new(
+            &format!("ws://127.0.0.1:{port}"),
+            "key",
+            "secret-0123456789abcdef",
+        );
+        client
+            .remove_participant("room", "who")
+            .await
+            .expect("first call");
+        let err = client
+            .remove_participant("room", "who")
+            .await
+            .expect_err("second call");
+        assert_eq!(err.to_string(), "twirp error not_found: participant gone");
+        let (c1, head, body) = rx.recv().expect("first");
+        let (c2, _, _) = rx.recv().expect("second");
+        assert_eq!((c1, c2), (0, 0), "the connection was not kept");
+        assert!(
+            head.starts_with("POST /twirp/livekit.RoomService/RemoveParticipant HTTP/1.1\r\n"),
+            "{head}"
+        );
+        for line in [
+            "User-Agent: livekit-server-sdk-go/2.19.0\r\n",
+            &format!("Content-Length: {}\r\n", body.len()),
+            "Accept-Encoding: gzip\r\n",
+            "Twirp-Version: v8.1.3\r\n",
+            "Content-Type: application/protobuf\r\n",
+        ] {
+            assert!(head.contains(line), "{line:?} missing from {head}");
+        }
+        assert!(!head.contains("Transfer-Encoding"), "{head}");
+        assert_eq!(body, RoomClient::identity("room", "who"));
+    }
 
     #[test]
     fn tokens_carry_go_claims() {

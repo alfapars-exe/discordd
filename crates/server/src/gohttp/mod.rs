@@ -79,6 +79,17 @@ impl Cancel {
 }
 
 /// A request's context: its deadline and its cancellation.
+/// Cancels a request when the future that waits for it is dropped: the
+/// caller that gave up is a cancelled context, and the blocking exchange
+/// ends at once.
+pub struct CancelOnDrop(pub Cancel);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Ctx {
     pub deadline: Option<Instant>,
@@ -190,16 +201,20 @@ fn header_get<'a>(h: &'a Header, name: &str) -> Option<&'a [u8]> {
         .map(|(_, v)| v.as_slice())
 }
 
-/// An outgoing request. `body` is a body of undeclared length that cannot
-/// be replayed (resend-go sets `req.Body` after `http.NewRequest`, so
-/// ContentLength stays 0 and GetBody nil): it goes out chunked and is not
-/// sent again on a 307/308 or after a failed write.
+/// An outgoing request. Without `known_length`, `body` is a body of
+/// undeclared length that cannot be replayed (resend-go sets `req.Body`
+/// after `http.NewRequest`, so ContentLength stays 0 and GetBody nil): it
+/// goes out chunked and is not sent again on a 307/308 or after a failed
+/// write. With it, the body is what http.NewRequest makes of a bytes
+/// buffer: a declared Content-Length and a GetBody, so a 307/308 sends it
+/// again.
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: &'static str,
     pub url: Url,
     pub header: Header,
     pub body: Option<Vec<u8>>,
+    pub known_length: bool,
 }
 
 impl Request {
@@ -212,6 +227,18 @@ impl Request {
                 .map(|(k, v)| (k.to_string(), v.to_vec()))
                 .collect(),
             body: None,
+            known_length: false,
+        }
+    }
+
+    /// http.NewRequest(method, url, bytes.NewReader(body)).
+    pub fn with_body(method: &'static str, url: Url, header: Header, body: Vec<u8>) -> Request {
+        Request {
+            method,
+            url,
+            header,
+            body: Some(body),
+            known_length: true,
         }
     }
 }
@@ -406,7 +433,7 @@ impl Client {
                 }
                 // Without GetBody a request that had a body is not sent
                 // again: the 307/308 itself is the answer.
-                307 | 308 => (req.method, first.body.is_none(), true),
+                307 | 308 => (req.method, first.body.is_none() || first.known_length, true),
                 _ => (req.method, false, false),
             };
             if !should_redirect {
@@ -469,11 +496,18 @@ impl Client {
             {
                 header.push(("Referer".to_string(), r));
             }
+            // A 307/308 sends the body again through GetBody.
+            let body = if include_body && first.known_length {
+                first.body.clone()
+            } else {
+                None
+            };
             let next = Request {
                 method: redirect_method,
                 url: u,
                 header,
-                body: None,
+                known_length: body.is_some(),
+                body,
             };
             let checked = match &self.check_redirect {
                 Some(f) => f(&next, made.len(), ctx),

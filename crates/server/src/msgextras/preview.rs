@@ -193,8 +193,12 @@ pub struct LinkPreviews {
     /// Tests run without the database: no cache, and the request id of
     /// each cache write is recorded instead.
     #[cfg(test)]
-    no_db: Option<Arc<Mutex<Vec<Option<String>>>>>,
+    no_db: Option<CacheWrites>,
 }
+
+/// The request id of each cache write a test service made.
+#[cfg(test)]
+type CacheWrites = Arc<Mutex<Vec<Option<String>>>>;
 
 /// isYouTubeHost.
 fn is_youtube_host(host: &[u8]) -> bool {
@@ -846,15 +850,13 @@ mod tests {
     }
 
     /// A service without the database whose client dials through `dial`.
-    fn without_db(
-        dial: Arc<gohttp::DialFn>,
-    ) -> (Arc<LinkPreviews>, Arc<Mutex<Vec<Option<String>>>>) {
+    fn without_db(dial: Arc<gohttp::DialFn>) -> (Arc<LinkPreviews>, CacheWrites) {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://u:p@127.0.0.1:1/none")
             .unwrap();
         let mut svc = LinkPreviews::new(pool);
         svc.client = Client::with_dial(dial, Duration::from_secs(8));
-        let writes: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let writes: CacheWrites = Arc::default();
         svc.no_db = Some(writes.clone());
         (Arc::new(svc), writes)
     }
