@@ -4,13 +4,25 @@
 //! serveFrontend).
 //!
 //! Go embeds the client at compile time (`//go:embed all:dist` in
-//! server/static). This crate has no way to embed a directory without a new
-//! dependency, so the client is a directory named by `HICHAT_FRONTEND_DIR`,
-//! read once at startup into the same shape as Go's embed.FS:
+//! server/static). Here the client comes from one of two places, and is in
+//! both cases held in the shape of Go's embed.FS:
 //!
-//! - the set of files and directories is fixed at startup and looked up by
-//!   exact, case-sensitive name, like the embedded tree (a server restart
-//!   picks up a new build, as a new Go binary does);
+//! - `HICHAT_EMBED_FRONTEND_DIR` at build time: build.rs embeds the client
+//!   build directory in the binary (`include_bytes!` per file), as Go does.
+//!   The file bytes are served from memory.
+//! - `HICHAT_FRONTEND_DIR` at run time: a directory read once at startup.
+//!   It takes the place of an embedded client when both exist. The file
+//!   bytes are streamed from disk on each request.
+//!
+//! With neither, or without a non-empty index.html, there is no client and
+//! every request goes to the API mux, as in a Go binary built without one.
+//!
+//! Both go through the same walk (frontend_tree.rs) and the same tree
+//! builder, so a directory gives the same answers either way:
+//!
+//! - the set of files and directories is fixed and looked up by exact,
+//!   case-sensitive name, like the embedded tree (a server restart picks up
+//!   a new directory build, as a new Go binary does);
 //! - what `all:dist` leaves out is left out (cmd/go load.resolveEmbed):
 //!   anything that is not a regular file, directories named `.git`, `.hg`,
 //!   `.svn` or `.bzr`, directories holding a `go.mod`, names
@@ -19,11 +31,8 @@
 //! - files have no modification time (embed's ModTime is the zero time), so
 //!   no Last-Modified is sent and the date preconditions never apply.
 //!
-//! The file bytes are streamed from disk on each request through
-//! crate::servecontent, the port of net/http's serveContent that the other
-//! file servers use. Without the variable, or without a non-empty
-//! index.html in the directory, there is no client and every request goes
-//! to the API mux, as in a Go binary built without one.
+//! File bodies go through crate::servecontent, the port of net/http's
+//! serveContent that the other file servers use.
 //!
 //! http.FileServer over that tree is ported as Go 1.27 net/http/fs.go has
 //! it: the `/index.html` redirect, the directory redirects, index.html for
@@ -37,18 +46,35 @@ use crate::web::App;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+#[path = "frontend_tree.rs"]
+mod tree;
+
+/// `EMBEDDED`, written by build.rs.
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/frontend_embed.rs"));
+}
 
 const NO_STORE: &str = "no-store";
 const NO_CACHE: &str = "no-cache";
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
+/// Where a file's bytes are.
+#[derive(Clone)]
+enum Source {
+    /// On disk, opened when the file is served.
+    Disk(PathBuf),
+    /// In the binary.
+    Embedded(&'static [u8]),
+}
+
 /// One name in the client tree.
 enum Entry {
-    /// A regular file, read from this path when it is served.
-    File(PathBuf),
+    /// A regular file.
+    File(Source),
     /// A directory: its entries (name, is a directory), sorted by name.
     Dir(Vec<(String, bool)>),
 }
@@ -77,34 +103,53 @@ pub struct Loaded {
     /// Regular files in the tree; 0 without a client.
     pub files: usize,
     /// Names left out that Go's build would have refused (not skipped).
+    /// Only a directory can have them: build.rs stops on such a name.
     pub refused: Vec<String>,
+    /// Where the client came from, as the boot line says it: `dir=<path>`
+    /// or `source=binary`. Empty without a client.
+    pub source: String,
 }
 
 impl Frontend {
-    /// initFrontendFS and the settings finalHandler reads. An unreadable
-    /// HICHAT_FRONTEND_DIR is an error: the operator asked for a client.
+    /// initFrontendFS and the settings finalHandler reads: the directory
+    /// `HICHAT_FRONTEND_DIR` names, else the client embedded in the binary,
+    /// else none. An unreadable HICHAT_FRONTEND_DIR is an error: the
+    /// operator asked for that client.
     pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Result<Loaded, String> {
+        Self::from_sources(env, embedded::EMBEDDED)
+    }
+
+    fn from_sources(
+        env: impl Fn(&str) -> Option<String>,
+        embedded: Option<&'static [(&'static str, &'static [u8])]>,
+    ) -> Result<Loaded, String> {
         let app_url = env("APP_URL").unwrap_or_default();
         let pprof = env("HICHAT_PPROF").as_deref() == Some("1");
         let dir = env("HICHAT_FRONTEND_DIR").unwrap_or_default();
-        let mut loaded = Loaded {
+        let (dist, files, refused, source) = if !dir.is_empty() {
+            let (dist, files, refused) =
+                load(Path::new(&dir)).map_err(|e| format!("HICHAT_FRONTEND_DIR {dir}: {e}"))?;
+            (dist, files, refused, format!("dir={dir}"))
+        } else if let Some(embedded) = embedded {
+            let (dist, files) = load_embedded(embedded);
+            (dist, files, Vec::new(), "source=binary".to_string())
+        } else {
+            (None, 0, Vec::new(), String::new())
+        };
+        Ok(Loaded {
+            source: if dist.is_some() {
+                source
+            } else {
+                String::new()
+            },
             frontend: Frontend {
-                dist: None,
+                dist,
                 app_url,
                 pprof,
             },
-            files: 0,
-            refused: Vec::new(),
-        };
-        if dir.is_empty() {
-            return Ok(loaded);
-        }
-        let (dist, files, refused) =
-            load(Path::new(&dir)).map_err(|e| format!("HICHAT_FRONTEND_DIR {dir}: {e}"))?;
-        loaded.frontend.dist = dist;
-        loaded.files = files;
-        loaded.refused = refused;
-        Ok(loaded)
+            files,
+            refused,
+        })
     }
 
     /// hasFrontend.
@@ -115,89 +160,38 @@ impl Frontend {
 
 // ---------------------------------------------------------------- the tree
 
-/// module.CheckFilePath for one path element, then isBadEmbedName's own
-/// names. unicode.IsLetter is approximated by `char::is_alphabetic`, which
-/// also takes letter-like marks and numerals (no client build has them).
-fn is_bad_embed_name(name: &str) -> bool {
-    if name.is_empty() || name.bytes().all(|b| b == b'.') || name.ends_with('.') {
-        return true;
-    }
-    let ok = |c: char| {
-        if c.is_ascii() {
-            c.is_ascii_alphanumeric() || "!#$%&()+,-.=@[]^_{}~ ".contains(c)
-        } else {
-            c.is_alphabetic()
+/// The tree embed.FS holds for these files (slash-separated names, in any
+/// order): each file, and every directory that has a file somewhere below
+/// it with its entries sorted by name. The root is "." and always exists.
+fn tree_of(files: impl IntoIterator<Item = (String, Source)>) -> HashMap<String, Entry> {
+    let mut entries: HashMap<String, Entry> = HashMap::new();
+    let mut dirs: HashMap<String, BTreeMap<Vec<u8>, (String, bool)>> = HashMap::new();
+    dirs.insert(".".to_string(), BTreeMap::new());
+    for (name, source) in files {
+        // The file is an entry of its directory, that directory of its
+        // parent, up to the root.
+        let mut child = name.as_str();
+        let mut is_dir = false;
+        loop {
+            let (parent, base) = match child.rsplit_once('/') {
+                Some((parent, base)) => (parent, base),
+                None => (".", child),
+            };
+            dirs.entry(parent.to_string())
+                .or_default()
+                .insert(base.as_bytes().to_vec(), (base.to_string(), is_dir));
+            if parent == "." {
+                break;
+            }
+            child = parent;
+            is_dir = true;
         }
-    };
-    if !name.chars().all(ok) {
-        return true;
+        entries.insert(name, Entry::File(source));
     }
-    let short = name.split('.').next().unwrap_or(name);
-    const BAD_WINDOWS: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    if BAD_WINDOWS.iter().any(|b| b.eq_ignore_ascii_case(short)) {
-        return true;
+    for (name, children) in dirs {
+        entries.insert(name, Entry::Dir(children.into_values().collect()));
     }
-    matches!(name, ".bzr" | ".hg" | ".git" | ".svn")
-}
-
-/// The walk `//go:embed all:dist` does. Returns whether `dir` holds any
-/// embeddable file; a directory that holds none does not exist in the tree.
-fn walk(
-    dir: &Path,
-    rel: &str,
-    entries: &mut HashMap<String, Entry>,
-    files: &mut usize,
-    refused: &mut Vec<String>,
-) -> std::io::Result<bool> {
-    let mut children: Vec<(String, bool)> = Vec::new();
-    for item in std::fs::read_dir(dir)? {
-        let item = item?;
-        let kind = item.file_type()?;
-        let child_rel = |name: &str| {
-            if rel == "." {
-                name.to_string()
-            } else {
-                format!("{rel}/{name}")
-            }
-        };
-        let Ok(name) = item.file_name().into_string() else {
-            // Not UTF-8: CheckFilePath refuses it.
-            refused.push(child_rel(&item.file_name().to_string_lossy()));
-            continue;
-        };
-        let child = child_rel(&name);
-        if is_bad_embed_name(&name) {
-            // Go skips such a directory and fails the build on such a
-            // file, unless the file is hidden, which it skips too.
-            if !kind.is_dir() && !name.starts_with(['.', '_']) {
-                refused.push(child);
-            }
-            continue;
-        }
-        if kind.is_dir() {
-            // A nested module is not part of the package.
-            if std::fs::metadata(item.path().join("go.mod")).is_ok() {
-                continue;
-            }
-            if walk(&item.path(), &child, entries, files, refused)? {
-                children.push((name, true));
-            }
-        } else if kind.is_file() {
-            entries.insert(child, Entry::File(item.path()));
-            *files += 1;
-            children.push((name, false));
-        }
-        // Anything else (a symlink, a device) is not embedded.
-    }
-    let any = !children.is_empty();
-    if any || rel == "." {
-        children.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        entries.insert(rel.to_string(), Entry::Dir(children));
-    }
-    Ok(any)
+    entries
 }
 
 /// strings.ReplaceAll(index, `"./`, `"/`) on the raw bytes.
@@ -218,25 +212,50 @@ fn rewrite_index(raw: &[u8]) -> Vec<u8> {
 
 type LoadedDist = (Option<Dist>, usize, Vec<String>);
 
-/// The tree under `root`, or no client when index.html is missing or empty
-/// (initFrontendFS's hasFrontend).
-fn load(root: &Path) -> std::io::Result<LoadedDist> {
-    let mut entries = HashMap::new();
-    let mut files = 0;
-    let mut refused = Vec::new();
-    walk(root, ".", &mut entries, &mut files, &mut refused)?;
-    let index = match entries.get("index.html") {
-        Some(Entry::File(p)) => std::fs::read(p)?,
-        _ => Vec::new(),
-    };
-    if index.is_empty() {
-        return Ok((None, 0, refused));
-    }
-    let dist = Dist {
+/// The tree over these files, or no client when index.html is missing or
+/// empty (initFrontendFS's hasFrontend). `index` is index.html's bytes.
+fn dist_of(entries: HashMap<String, Entry>, index: &[u8]) -> Option<Dist> {
+    (!index.is_empty()).then(|| Dist {
         entries,
-        index_html_web: Bytes::from(rewrite_index(&index)),
+        index_html_web: Bytes::from(rewrite_index(index)),
+    })
+}
+
+/// The client in the directory `root`.
+fn load(root: &Path) -> std::io::Result<LoadedDist> {
+    let tree::Walked { files, refused } = tree::walk(root)?;
+    let count = files.len();
+    let index = match files.iter().find(|(name, _)| name == "index.html") {
+        Some((_, path)) => std::fs::read(path)?,
+        None => Vec::new(),
     };
-    Ok((Some(dist), files, refused))
+    let entries = tree_of(
+        files
+            .into_iter()
+            .map(|(name, path)| (name, Source::Disk(path))),
+    );
+    match dist_of(entries, &index) {
+        Some(dist) => Ok((Some(dist), count, refused)),
+        None => Ok((None, 0, refused)),
+    }
+}
+
+/// The client build.rs put in the binary. Its files went through the same
+/// walk at build time.
+fn load_embedded(files: &'static [(&'static str, &'static [u8])]) -> (Option<Dist>, usize) {
+    let index: &[u8] = files
+        .iter()
+        .find(|(name, _)| *name == "index.html")
+        .map_or(&[], |(_, bytes)| bytes);
+    let entries = tree_of(
+        files
+            .iter()
+            .map(|(name, bytes)| (name.to_string(), Source::Embedded(bytes))),
+    );
+    match dist_of(entries, index) {
+        Some(dist) => (Some(dist), files.len()),
+        None => (None, 0),
+    }
 }
 
 // ---------------------------------------------------------------- paths
@@ -701,9 +720,18 @@ async fn file_server(
             file_name = "index.html".to_string();
         }
     }
-    let disk = match entry {
+    let source = match entry {
         Entry::Dir(children) => return dir_list(req, cache_control, children),
-        Entry::File(disk) => disk,
+        Entry::File(source) => source,
+    };
+    let ext_type = type_by_extension(ext(&file_name));
+    let disk = match source {
+        Source::Embedded(bytes) => {
+            let size = bytes.len() as u64;
+            let file = std::io::Cursor::new(*bytes);
+            return serve_content(req, cache(cache_control), &ext_type, None, file, size).await;
+        }
+        Source::Disk(disk) => disk,
     };
     let file = match tokio::fs::File::open(disk).await {
         Ok(f) => f,
@@ -719,7 +747,6 @@ async fn file_server(
         }
         Err(e) => return open_error(&e),
     };
-    let ext_type = type_by_extension(ext(&file_name));
     serve_content(req, cache(cache_control), &ext_type, None, file, size).await
 }
 
@@ -803,6 +830,7 @@ pub async fn serve(app: &Arc<App>, request: Request, request_id: &str) -> Respon
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tree::is_bad_embed_name;
 
     fn text(res: &Response<Body>, name: &str) -> String {
         res.headers()
@@ -1316,6 +1344,285 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The files of `root` as build.rs embeds them: the same walk, the
+    /// bytes in memory.
+    fn embedded_files(root: &Path) -> &'static [(&'static str, &'static [u8])] {
+        let walked = tree::walk(root).unwrap();
+        assert!(walked.refused.is_empty());
+        let files: Vec<(&'static str, &'static [u8])> = walked
+            .files
+            .into_iter()
+            .map(|(name, path)| {
+                let name: &'static str = name.leak();
+                let bytes: &'static [u8] = std::fs::read(path).unwrap().leak();
+                (name, bytes)
+            })
+            .collect();
+        files.leak()
+    }
+
+    /// A client embedded in the binary answers every request with the same
+    /// status, headers and bytes as the same client read from a directory.
+    #[tokio::test]
+    async fn an_embedded_client_serves_what_the_directory_serves() {
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let root = temp_tree(
+            "embed",
+            &[
+                (
+                    "index.html",
+                    b"<!doctype html><script src=\"./assets/a.js\"></script>",
+                ),
+                ("assets/a.js", b"export {};\n"),
+                ("assets/big.bin", &big),
+                ("assets/noext", b"\x89PNG\r\n\x1a\n0000"),
+                ("assets/nested/deep.css", b".a{}\n"),
+                ("sub/index.html", b"<p>sub</p>"),
+                ("only/x.txt", b"x"),
+                ("only/a b#c.txt", b"y"),
+                ("empty.txt", b""),
+                ("robots.txt", b"User-agent: *\n"),
+                (".well-known/security.txt", b"Contact: x\n"),
+                (".git/config", b"vcs"),
+                ("mod/go.mod", b"module x\n"),
+                ("mod/file.txt", b"nested"),
+                ("bad;dir/in.txt", b"z"),
+                ("_bad;hidden", b"z"),
+            ],
+        );
+        std::fs::create_dir_all(root.join("emptydir/inner")).unwrap();
+        let (disk, disk_files, refused) = load(&root).unwrap();
+        let disk = disk.unwrap();
+        assert!(refused.is_empty());
+        let (embedded, embedded_files) = load_embedded(embedded_files(&root));
+        let embedded = embedded.unwrap();
+        assert_eq!(disk_files, 11);
+        assert_eq!(embedded_files, disk_files);
+
+        // The same names, of the same kind, with the same entries.
+        let shape = |d: &Dist| {
+            let mut names: Vec<_> = d
+                .entries
+                .iter()
+                .map(|(name, entry)| match entry {
+                    Entry::File(_) => (name.clone(), None),
+                    Entry::Dir(children) => (name.clone(), Some(children.clone())),
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(shape(&disk), shape(&embedded));
+        assert_eq!(disk.index_html_web, embedded.index_html_web);
+        assert!(
+            embedded
+                .entries
+                .values()
+                .all(|e| !matches!(e, Entry::File(Source::Disk(_))))
+        );
+
+        let header_sets: Vec<Vec<(&str, &str)>> = vec![
+            vec![],
+            vec![("range", "bytes=0-9")],
+            vec![("range", "bytes=-5")],
+            vec![("range", "bytes=65530-65545")],
+            vec![("range", "bytes=190000-")],
+            vec![("range", "bytes=999999-")],
+            vec![("range", "bytes=9-3")],
+            vec![("range", "bytes=0-9"), ("if-range", "\"abc\"")],
+            vec![
+                ("range", "bytes=0-9"),
+                ("if-range", "Sun, 21 Dec 2025 10:00:00 GMT"),
+            ],
+            vec![("if-none-match", "*")],
+            vec![("if-match", "\"abc\"")],
+            vec![("if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT")],
+            vec![("if-unmodified-since", "Thu, 01 Jan 1970 00:00:01 GMT")],
+            vec![("accept-encoding", "gzip, br")],
+        ];
+        let urls = [
+            "",
+            "/",
+            "/index.html",
+            "/robots.txt",
+            "/robots.txt/",
+            "/empty.txt",
+            "/assets/a.js",
+            "/assets/big.bin",
+            "/assets/noext",
+            "/assets/nested/deep.css",
+            "/assets",
+            "/assets/",
+            "/assets/nested/",
+            "/assets/missing.js",
+            "/assets/A.JS",
+            "/sub",
+            "/sub/",
+            "/sub/index.html",
+            "/only/",
+            "/only/a b#c.txt",
+            "/.well-known/security.txt",
+            "/.well-known/",
+            "/.git/config",
+            "/mod/file.txt",
+            "/bad;dir/in.txt",
+            "/_bad;hidden",
+            "/emptydir/",
+            "/login",
+            "/channels/a/b",
+            "/../private",
+            "/assets//a.js",
+            "*",
+        ];
+        let mut compared = 0;
+        for method in ["GET", "HEAD", "POST"] {
+            for url in urls {
+                for set in &header_sets {
+                    let mut headers = HeaderMap::new();
+                    for (k, v) in set {
+                        headers.insert(*k, HeaderValue::from_static(v));
+                    }
+                    let a =
+                        serve_frontend(&disk, req(method, &headers, Some("q=1")), url, url).await;
+                    let b = serve_frontend(&embedded, req(method, &headers, Some("q=1")), url, url)
+                        .await;
+                    let what = format!("{method} {url:?} {set:?}");
+                    assert_eq!(a.status(), b.status(), "{what}");
+                    assert_eq!(a.headers(), b.headers(), "{what}");
+                    assert_eq!(body(a).await, body(b).await, "{what}");
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 3 * urls.len() * header_sets.len());
+        // Several ranges: the boundary is random, the rest is the same.
+        let mut multi = HeaderMap::new();
+        multi.insert(
+            "range",
+            HeaderValue::from_static("bytes=0-9,100000-100009,-5"),
+        );
+        let parts = |res: Response<Body>| async move {
+            let boundary = text(&res, "content-type")
+                .strip_prefix("multipart/byteranges; boundary=")
+                .unwrap()
+                .to_string();
+            let length = text(&res, "content-length");
+            let raw = body(res).await;
+            assert_eq!(length, raw.len().to_string());
+            let masked = String::from_utf8_lossy(&raw).replace(&boundary, "B");
+            (boundary.len(), masked)
+        };
+        let a = serve_frontend(
+            &disk,
+            req("GET", &multi, None),
+            "/assets/big.bin",
+            "/assets/big.bin",
+        )
+        .await;
+        let b = serve_frontend(
+            &embedded,
+            req("GET", &multi, None),
+            "/assets/big.bin",
+            "/assets/big.bin",
+        )
+        .await;
+        assert_eq!(a.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(b.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(parts(a).await, parts(b).await);
+
+        // The bytes are in the binary: the directory going away changes
+        // nothing for the embedded client.
+        std::fs::remove_dir_all(&root).unwrap();
+        let none = HeaderMap::new();
+        let res = serve_frontend(
+            &embedded,
+            req("GET", &none, None),
+            "/assets/big.bin",
+            "/assets/big.bin",
+        )
+        .await;
+        assert_eq!(text(&res, "cache-control"), IMMUTABLE);
+        assert_eq!(text(&res, "content-length"), "200000");
+        assert_eq!(text(&res, "last-modified"), "");
+        assert_eq!(body(res).await, big);
+    }
+
+    /// Which client a server has: the directory named at run time, else
+    /// the one in the binary, else none.
+    #[test]
+    fn the_directory_overrides_the_embedded_client() {
+        let in_binary: &'static [(&'static str, &'static [u8])] = &[
+            ("assets/a.js", b"embedded"),
+            ("index.html", b"<p>embedded</p>"),
+        ];
+        let no_env = |_: &str| None;
+        // Neither: no client.
+        let loaded = Frontend::from_sources(no_env, None).unwrap();
+        assert!(!loaded.frontend.has_client());
+        assert_eq!((loaded.files, loaded.source.as_str()), (0, ""));
+        // Embedded only.
+        let loaded = Frontend::from_sources(no_env, Some(in_binary)).unwrap();
+        assert!(loaded.frontend.has_client());
+        assert_eq!((loaded.files, loaded.source.as_str()), (2, "source=binary"));
+        let dist = loaded.frontend.dist.as_ref().unwrap();
+        assert_eq!(&dist.index_html_web[..], b"<p>embedded</p>");
+        // An embedded build without a usable index.html has no client, as
+        // a Go binary built over an empty dist has none.
+        let no_index: &'static [(&'static str, &'static [u8])] =
+            &[(".gitkeep", b""), ("index.html", b"")];
+        let loaded = Frontend::from_sources(no_env, Some(no_index)).unwrap();
+        assert!(!loaded.frontend.has_client());
+        assert_eq!((loaded.files, loaded.source.as_str()), (0, ""));
+        // The directory wins over the embedded client.
+        let root = temp_tree("override", &[("index.html", b"<p>directory</p>")]);
+        let dir = root.to_string_lossy().into_owned();
+        let with_dir = |k: &str| (k == "HICHAT_FRONTEND_DIR").then(|| dir.clone());
+        let loaded = Frontend::from_sources(with_dir, Some(in_binary)).unwrap();
+        assert_eq!(
+            (loaded.files, loaded.source.clone()),
+            (1, format!("dir={dir}"))
+        );
+        let dist = loaded.frontend.dist.as_ref().unwrap();
+        assert_eq!(&dist.index_html_web[..], b"<p>directory</p>");
+        assert!(!dist.entries.contains_key("assets/a.js"));
+        // Also when it has no client to offer, and when it cannot be read.
+        std::fs::remove_file(root.join("index.html")).unwrap();
+        let loaded = Frontend::from_sources(with_dir, Some(in_binary)).unwrap();
+        assert!(!loaded.frontend.has_client());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(Frontend::from_sources(with_dir, Some(in_binary)).is_err());
+        // An empty value is no directory.
+        let empty = |k: &str| (k == "HICHAT_FRONTEND_DIR").then(String::new);
+        let loaded = Frontend::from_sources(empty, Some(in_binary)).unwrap();
+        assert_eq!(loaded.source, "source=binary");
+    }
+
+    /// The binary under test carries a client only when it was built with
+    /// HICHAT_EMBED_FRONTEND_DIR; then it has to hold what the walk finds.
+    #[test]
+    fn the_build_script_embeds_the_walk() {
+        match (option_env!("HICHAT_EMBED_FRONTEND_DIR"), embedded::EMBEDDED) {
+            (None | Some(""), embedded) => assert!(embedded.is_none()),
+            (Some(dir), embedded) => {
+                let embedded = embedded.expect("an embedded client");
+                // Cargo runs build.rs in the package directory.
+                let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+                let walked = tree::walk(&root).unwrap();
+                assert_eq!(
+                    embedded.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+                    walked
+                        .files
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                );
+                for ((_, bytes), (name, path)) in embedded.iter().zip(&walked.files) {
+                    assert_eq!(*bytes, &std::fs::read(path).unwrap()[..], "{name}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn no_index_means_no_client() {
         let root = temp_tree("noindex", &[("assets/a.js", b"x")]);
@@ -1331,8 +1638,10 @@ mod tests {
             "APP_URL" => Some("https://a".to_string()),
             _ => None,
         };
-        let loaded = Frontend::from_env(env).unwrap();
+        // Without an embedded client, whatever this build has.
+        let loaded = Frontend::from_sources(env, None).unwrap();
         assert!(loaded.frontend.pprof && !loaded.frontend.has_client());
+        assert_eq!(loaded.source, "");
         assert_eq!(loaded.frontend.app_url, "https://a");
         assert!(
             !Frontend::from_env(|k| (k == "HICHAT_PPROF").then(|| "true".to_string()))

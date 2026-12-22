@@ -358,6 +358,7 @@ async fn main() {
         frontend,
         files: frontend_files,
         refused: frontend_refused,
+        source: frontend_source,
     } = frontend::Frontend::from_env(env)
         .unwrap_or_else(|e| fatal(&format!("failed to access embedded frontend: {e}")));
     if frontend.pprof {
@@ -366,8 +367,7 @@ async fn main() {
     }
     if frontend.has_client() {
         eprintln!(
-            "INFO boot embedded frontend detected, SPA serving enabled dir={} files={frontend_files}",
-            env("HICHAT_FRONTEND_DIR").unwrap_or_default()
+            "INFO boot embedded frontend detected, SPA serving enabled {frontend_source} files={frontend_files}"
         );
     } else {
         eprintln!(
