@@ -9,17 +9,25 @@ Go's `database/sql` over pgx stdlib pings a pooled connection only when it
 was idle for more than one second (`stdlib.Conn.ResetSession`). sqlx pinged on
 every checkout (`test_before_acquire`, default on), which cost one hidden round
 trip per `acquire()`. The pool now sets `test_before_acquire(false)` and pings
-in `before_acquire` only after more than a second idle. One difference
-remains. pgx measures idle time from the last checkout, and sqlx measures it
-from the last return to the pool. Pool size (8 open, idle = open, 30 min
-lifetime, 300 s idle timeout) was already Go's.
+in `before_acquire` only after more than a second idle. Pool size (8 open,
+idle = open, 30 min lifetime, 300 s idle timeout) was already Go's.
 
-sqlx 0.9.0 also pings every connection when it goes back to the pool
-(`sqlx-core/src/pool/connection.rs`, `Floating::return_to_pool`). No option
-turns that off: `after_release` runs before it, and returning `false` closes
-the connection. Go does nothing on release. Each Rust checkout therefore
-still costs one extra round trip that Go does not pay, and the pool slot
-stays taken until the ping is answered.
+Four differences remain between the two pools. None of them changes a
+response, a WebSocket frame or a row.
+
+1. **Idle clock.** pgx measures idle time from the last checkout, and sqlx
+   measures it from the last return to the pool.
+2. **Release ping.** sqlx 0.9.0 pings every connection when it goes back to
+   the pool (`sqlx-core/src/pool/connection.rs`,
+   `Floating::return_to_pool`). No option turns that off: `after_release`
+   runs before it, and returning `false` closes the connection. Go does
+   nothing on release. Each Rust checkout therefore still costs one extra
+   round trip that Go does not pay, and the pool slot stays taken until the
+   ping is answered.
+3. **Idle order.** sqlx hands out the connection that has been idle longest,
+   and Go the one that was returned last. See Known differences.
+4. **Ownership session.** Go's is one of the pool's connections, and Rust's
+   is outside the pool. See Known differences.
 
 ### One checkout per request (`server/w6-pool`)
 
@@ -186,10 +194,12 @@ answers 500 `failed to get user roles`, and the channel resolver returns a
 - **Uncached core.** These sites still call the uncached core,
   `servers::overrides::resolve_channel` / `resolve_channel_bulk`:
   - the override escalation check, which is Go's inner service;
-  - `broadcastVisibleChannel` (hub.rs channel events), music access and
-    audience, game join, and `voice::repo::channel_perms`. Go reads all of
-    these fresh (`...Fresh`), except for some voice paths. See Known
-    differences.
+  - `broadcastVisibleChannel` (hub.rs channel events), the music access
+    context (`musicAccessContext`) and audience, game join and the voice
+    fan-out. Go reads these fresh (`...Fresh`).
+  - the music handlers' permission check (`music::handlers::require_perm`)
+    and the voice reads listed under Known differences
+    (`voice::repo::channel_perms`). Go reads these through the cache.
   - search's per-server resolution (`ResolveUserChannelPermissions`), which is
     a pass-through in Go.
 
@@ -270,11 +280,57 @@ database is in `contract/parity/pool-conn.mjs` (see Parity).
 
 ## Known differences
 
-- **Voice permission reads.** Go reads some voice permissions through the
-  cache: `authorizeJoin`, `GenerateToken`, the entrance sound, and the admin
-  move and disconnect. Rust's voice port resolves them fresh. Every write that
-  changes permissions invalidates both ways, so the results differ only for a
-  change made outside the API (for example raw SQL) within 30 s.
+- **Voice and music permission reads.** Go reads these through the channel
+  permission cache, and Rust resolves them fresh
+  (`voice::repo::channel_perms`, `music::handlers::require_perm`):
+  - `authorizeJoin` (`services/voice_state.go:80`);
+  - `GenerateToken` when it has no admission (`voice_token.go:109`);
+  - the entrance sound (`entrance_service.go:415`);
+  - the admin mute and deafen, move and disconnect (`voice_admin.go:58`,
+    `:294`, `:603`, `:705`, `:836`);
+  - starting a stream (`voice_state.go:754`, `UpdateState`);
+  - the WebSocket moderation gate (`server/voice_authorizer.go:53`);
+  - the music handlers' `requirePerm` (`handlers/music.go:536`).
+
+  Every write that changes permissions invalidates both ways, so the results
+  differ only for a change made outside the API (for example raw SQL) within
+  30 s. Go's `musicAccessContext`, the music audience, the voice fan-out and
+  `currentVoicePermissions` read fresh, as Rust does.
+- **Idle connection order.** sqlx keeps idle connections in a queue and
+  hands out the one that has been idle longest
+  (`sqlx-core/src/pool/inner.rs`, an `ArrayQueue`). Go's `database/sql`
+  reuses the one returned last (`freeConn[last]`). No pool option changes
+  the order. Three things follow, none of them visible in a response:
+  - **A ping on checkout at low load.** With N idle connections and fewer
+    than about N checkouts a second, every Rust checkout meets a connection
+    that has been idle for more than a second and pings it first. Go keeps
+    reusing one warm connection and does not ping until it makes fewer than
+    about one checkout a second. A lightly loaded Rust server then pays the
+    checkout ping, the statement and the release ping where Go pays the
+    statement.
+  - **A pool of at least two or three under serial load.** The release ping
+    runs in a task that still holds the pool slot, so a request's next
+    checkout finds no idle connection and opens another. Before
+    `server/w6-pool` a lone history read used three or four backends
+    (`statement-log.mjs`); it now uses one, and a request that still checks
+    out twice uses two.
+  - **More backend sessions kept open.** With steady traffic Rust takes
+    every connection in turn, so none reaches the 300 s idle timeout, and
+    sqlx's idle reaper puts the ones it keeps back with a fresh idle time.
+    Go closes the connections it stopped using after 300 s.
+
+  Fewer checkouts per request also means fewer of these pings. Matching Go
+  would need a patched sqlx-core (a stack in place of the queue), which was
+  not done for this alone.
+- **The ownership session.** Go takes its ownership lock on a connection
+  checked out of the pool for good (`database/singleton.go`
+  `AcquireBackendOwner`, `db.Conn`), which is why `POSTGRES_MAX_OPEN_CONNS`
+  must be at least 2. Rust takes it on a connection of its own (`owner.rs`).
+  With the default of 8, Go's requests and workers share 7 connections and
+  Rust's share 8, and Rust has one more session open. The load numbers
+  compare the two as configured. `contract/parity/pool-conn.mjs` shows it:
+  Go needs `POSTGRES_MAX_OPEN_CONNS=3` to have the two usable connections
+  Rust has at 2.
 - **Channel resolver giving up.** After three superseded reads Go's channel
   resolver returns `pkg.ErrForbidden`, which Go callers that check
   `errors.Is(err, ErrForbidden)` may answer as 403. Rust's resolver returns an
