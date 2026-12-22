@@ -58,9 +58,16 @@ pub fn retention_days(env: impl Fn(&str) -> Option<String>) -> i64 {
         Some(raw) => match raw.parse::<i64>().ok().filter(|n| *n > 0) {
             Some(n) => n,
             None => {
-                eprintln!(
-                    "WARN config ignoring invalid TELEMETRY_RETENTION_DAYS env value, using default value={raw:?} default={DEFAULT_RETENTION_DAYS}"
-                );
+                // slog.Warn before logx.Init (config.go:274).
+                crate::logx::Rec::bare(
+                    crate::logx::Sev::Warn,
+                    "ignoring invalid TELEMETRY_RETENTION_DAYS env value, using default",
+                )
+                .str("component", "config")
+                .str("value", &raw)
+                .raw("default", DEFAULT_RETENTION_DAYS)
+                .at("config.go:274")
+                .log();
                 DEFAULT_RETENTION_DAYS
             }
         },

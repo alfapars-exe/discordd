@@ -88,9 +88,16 @@ impl Config {
         }
         let keep = or("BACKUP_DAILY_KEEP", "");
         if !keep.is_empty() && !atoi(&keep).is_ok_and(|k| k > 0) {
-            eprintln!(
-                "WARN config ignoring invalid BACKUP_DAILY_KEEP env value, using default value={keep:?} default={DEFAULT_DAILY_KEEP}"
-            );
+            // slog.Warn before logx.Init (config.go:255).
+            crate::logx::Rec::bare(
+                crate::logx::Sev::Warn,
+                "ignoring invalid BACKUP_DAILY_KEEP env value, using default",
+            )
+            .str("component", "config")
+            .str("value", &keep)
+            .raw("default", DEFAULT_DAILY_KEEP)
+            .at("config.go:255")
+            .log();
         }
         let hf_token = or("HF_TOKEN", "");
         Ok(Config {
@@ -442,7 +449,7 @@ impl Backup {
     /// NewBackupService.
     pub fn new(cfg: Config, app_log: AppLog) -> Backup {
         let sink: Sink = Arc::new(move |event| match event {
-            Event::Line(line) => eprintln!("INFO service.backup {line}"),
+            Event::Line(line) => crate::logx::line(crate::logx::Sev::Info, "service.backup", &line),
             // AppLogService.Log with context.Background().
             Event::Info(message, meta) => {
                 app_log.log(Level::Info, "general", None, None, message, &meta, "")

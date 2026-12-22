@@ -7,6 +7,7 @@
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const APPLICATION_NAME: &str = "hichat";
@@ -83,11 +84,15 @@ pub fn max_idle_time(env: impl Fn(&str) -> Option<String>) -> Result<Duration, S
     }
 }
 
-pub async fn pool(
-    options: PgConnectOptions,
+/// The pool database/sql keeps (postgres.go:84-87): at most `max_open`
+/// connections, each closed 30 minutes after it opened or after
+/// `idle_timeout` unused, at most `max_idle` of them kept idle.
+fn pool_options(
     max_open: u32,
+    max_idle: u32,
     idle_timeout: Duration,
-) -> Result<PgPool, sqlx::Error> {
+    this: Arc<OnceLock<PgPool>>,
+) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(max_open)
         .max_lifetime(Duration::from_secs(30 * 60))
@@ -106,8 +111,14 @@ pub async fn pool(
                 Ok(true)
             })
         })
-        .connect_with(options)
-        .await
+        // SetMaxIdleConns: putConnDBLocked closes a returned connection when
+        // the idle list is already full (sql.go). sqlx keeps every returned
+        // connection; this closes the one coming back when as many are
+        // already idle.
+        .after_release(move |_conn, _meta| {
+            let idle = this.get().map_or(0, |pool| pool.num_idle());
+            Box::pin(async move { Ok(idle < max_idle as usize) })
+        })
 }
 
 /// A connection checked out of the pool.
@@ -145,6 +156,181 @@ pub async fn check_version(pool: &PgPool) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// postgresConnectFailureCode (postgres_connect_error.go:56-89): a fixed
+/// category for a connection failure, never the driver's text.
+pub fn failure_category(err: &sqlx::Error) -> &'static str {
+    match err {
+        sqlx::Error::Database(d) => match d.code().as_deref() {
+            Some("28P01" | "28000") => "authentication",
+            Some("3D000") => "database_missing",
+            Some("53300" | "57P03") => "server_unavailable",
+            _ => "server_rejected",
+        },
+        sqlx::Error::Tls(_) => "tls_certificate",
+        // context.DeadlineExceeded / a net.Error that timed out.
+        sqlx::Error::PoolTimedOut => "network_timeout",
+        sqlx::Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => "network_timeout",
+        // A failed name lookup (*net.DNSError).
+        sqlx::Error::Io(e) if is_lookup_failure(e) => "dns_lookup",
+        // Any other dial or read failure is a *net.OpError.
+        sqlx::Error::Io(_) => "network_connection",
+        _ => "connection_unknown",
+    }
+}
+
+/// getaddrinfo's failure as std reports it: an `Uncategorized` error whose
+/// text names the lookup.
+fn is_lookup_failure(e: &std::io::Error) -> bool {
+    let text = e.to_string();
+    text.contains("lookup") || text.contains("No such host") || text.contains("nodename")
+}
+
+/// pingPostgresWithRetry (postgres_connect_error.go:32-52): three
+/// attempts; only the network and server-unavailable categories are
+/// retried, after a warning, 500 ms then 1 s apart. `ping` opens the first
+/// connection, as PingContext does on Go's lazy pool.
+pub async fn ping_with_retry<F, Fut>(mut ping: F) -> Result<(), sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), sqlx::Error>>,
+{
+    let mut attempt = 0u64;
+    loop {
+        let err = match ping().await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let category = failure_category(&err);
+        if attempt == 2
+            || !matches!(
+                category,
+                "network_timeout" | "network_connection" | "server_unavailable"
+            )
+        {
+            return Err(err);
+        }
+        crate::logx::Rec::bare(
+            crate::logx::Sev::Warn,
+            "PostgreSQL startup connection retry",
+        )
+        .raw("attempt", attempt + 2)
+        .str("category", category)
+        .log();
+        tokio::time::sleep(Duration::from_millis((attempt + 1) * 500)).await;
+        attempt += 1;
+    }
+}
+
+/// openPostgres (postgres.go:62-97) from the pool settings on: the pool,
+/// the startup ping with its retries, and the version check. The error is
+/// the one database.New returns.
+pub async fn open(
+    options: PgConnectOptions,
+    max_open: u32,
+    max_idle: u32,
+    idle_timeout: Duration,
+) -> Result<PgPool, String> {
+    let this = Arc::new(OnceLock::new());
+    let pool =
+        pool_options(max_open, max_idle, idle_timeout, this.clone()).connect_lazy_with(options);
+    // The release hook reads the pool's idle count (a reference cycle: the
+    // pool lives as long as the process).
+    let _ = this.set(pool.clone());
+    let ping = || async {
+        let mut conn = pool.acquire().await?;
+        sqlx::Connection::ping(&mut *conn).await
+    };
+    if let Err(e) = ping_with_retry(ping).await {
+        pool.close().await;
+        return Err(format!(
+            "PostgreSQL connection failed ({}); check TLS, credentials and reachability",
+            failure_category(&e)
+        ));
+    }
+    if let Err(e) = check_version(&pool).await {
+        pool.close().await;
+        return Err(e);
+    }
+    Ok(pool)
+}
+
+/// The sentinel values of integrity.go:26-29.
+const PROBE_USER_ID: &str = "__fk_probe_nonexistent_user__";
+const PROBE_SESSION_ID: &str = "__fk_probe_session__";
+const PROBE_SESSION_FILLER: &str = "__fk_probe_placeholder_value__";
+const PROBE_EXPIRES_AT: &str = "1970-01-01 00:00:00";
+
+/// ProbeForeignKeys (integrity.go:61-100): does the database refuse a
+/// session row whose user does not exist? Always rolled back.
+pub async fn probe_foreign_keys(pool: &PgPool) -> Result<bool, String> {
+    use crate::logx::db_err_text;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("foreign key probe: begin transaction: {}", db_err_text(&e)))?;
+    let collisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = $1")
+        .bind(PROBE_USER_ID)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            format!(
+                "foreign key probe: cannot read users table: {}",
+                db_err_text(&e)
+            )
+        })?;
+    if collisions > 0 {
+        return Err(format!(
+            "foreign key probe: sentinel user {} unexpectedly exists; probe is not conclusive",
+            crate::social::go_quote(PROBE_USER_ID)
+        ));
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO sessions (id, user_id, refresh_token, expires_at) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(PROBE_SESSION_ID)
+    .bind(PROBE_USER_ID)
+    .bind(PROBE_SESSION_FILLER)
+    .bind(Untyped(PROBE_EXPIRES_AT))
+    .execute(&mut *tx)
+    .await;
+    let _ = tx.rollback().await;
+    match inserted {
+        Ok(_) => Ok(false),
+        Err(e) => {
+            let text = db_err_text(&e);
+            if text.to_lowercase().contains("foreign key") {
+                Ok(true)
+            } else {
+                Err(format!(
+                    "foreign key probe: inconclusive, probe insert failed for an unrelated reason: {text}"
+                ))
+            }
+        }
+    }
+}
+
+/// A text parameter sent with no declared type (OID 0), as pgx sends a Go
+/// string: the server infers the column's type (here timestamptz).
+struct Untyped(&'static str);
+
+impl sqlx::Type<sqlx::Postgres> for Untyped {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        sqlx::postgres::PgTypeInfo::with_oid(sqlx::postgres::types::Oid(0))
+    }
+    fn compatible(_: &sqlx::postgres::PgTypeInfo) -> bool {
+        true
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Postgres> for Untyped {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        <&str as sqlx::Encode<sqlx::Postgres>>::encode_by_ref(&self.0, buf)
+    }
 }
 
 #[cfg(test)]

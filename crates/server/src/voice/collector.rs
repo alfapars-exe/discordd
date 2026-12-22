@@ -41,7 +41,7 @@ struct Snapshot {
 }
 
 fn log(level: &str, msg: &str) {
-    eprintln!("{level} service.metrics {msg}");
+    crate::logx::line(crate::logx::Sev::named(level), "service.metrics", msg);
 }
 
 /// The collector's state between collections: the last scrape of each
@@ -71,10 +71,11 @@ impl Collector {
 
 /// metricsCollector.Start: a first collection now, then every interval.
 pub fn start(app: Arc<App>) -> Collector {
-    log(
-        "INFO",
-        &format!("starting interval=5m0s retention_days={RETENTION_DAYS}"),
-    );
+    // metricsLogger.Info("starting", "interval", c.interval, …): a Duration.
+    crate::logx::Rec::info("service.metrics", "starting")
+        .dur("interval", std::time::Duration::from_secs(300))
+        .raw("retention_days", RETENTION_DAYS)
+        .log();
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
         let collector = Live {

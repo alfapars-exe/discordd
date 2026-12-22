@@ -238,28 +238,48 @@ fn parse_addr(s: &str) -> Option<IpAddr> {
 pub fn parse_trusted_proxies(raw: &str) -> Result<Vec<Prefix>, String> {
     let mut parsed = Vec::new();
     for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match item.split_once('/') {
+        let q = crate::social::go_quote(item);
+        // netip.ParsePrefix splits at the last slash (netip.go:1358-1390).
+        match item.rsplit_once('/') {
             None => {
                 let addr =
-                    parse_addr(item).ok_or_else(|| format!("invalid trusted proxy IP {item:?}"))?;
+                    parse_addr(item).ok_or_else(|| format!("invalid trusted proxy IP {q}"))?;
                 let bits = if addr.is_ipv6() { 128 } else { 32 };
                 parsed.push(Prefix { addr, bits });
             }
             Some((addr, bits)) => {
-                let bad = || format!("invalid trusted proxy CIDR {item:?}");
-                let addr = parse_addr(addr).ok_or_else(bad)?;
+                let bad = |msg: &str| {
+                    if msg.is_empty() {
+                        format!("invalid trusted proxy CIDR {q}")
+                    } else {
+                        format!("invalid trusted proxy CIDR {q}: netip.ParsePrefix({q}): {msg}")
+                    }
+                };
+                // ParseAddr's own messages are not ported: the error stops
+                // at the value.
+                let addr = parse_addr(addr).ok_or_else(|| bad(""))?;
                 let max = if addr.is_ipv6() { 128 } else { 32 };
+                let bad_bits = || {
+                    bad(&format!(
+                        "bad bits after slash: {}",
+                        crate::social::go_quote(bits)
+                    ))
+                };
                 if bits.is_empty()
                     || !bits.bytes().all(|c| c.is_ascii_digit())
                     || (bits.len() > 1 && bits.starts_with('0'))
                 {
-                    return Err(bad());
+                    return Err(bad_bits());
                 }
-                let bits: u8 = bits.parse().map_err(|_| bad())?;
+                // strconv.Atoi: out of int range is a parse error.
+                let bits: u64 = bits.parse().map_err(|_| bad_bits())?;
                 if bits > max {
-                    return Err(bad());
+                    return Err(bad("prefix length out of range"));
                 }
-                parsed.push(Prefix { addr, bits });
+                parsed.push(Prefix {
+                    addr,
+                    bits: bits as u8,
+                });
             }
         }
     }
@@ -373,5 +393,31 @@ mod tests {
         assert!(!p[1].contains("192.168.1.2".parse().unwrap()));
         assert!(parse_trusted_proxies("10.0.0.0/33").is_err());
         assert!(parse_trusted_proxies("nope").is_err());
+        // fmt.Errorf("invalid trusted proxy CIDR %q: %w", raw, netip.ParsePrefix's error),
+        // as Go 1.27.5 prints them.
+        for (raw, want) in [
+            (
+                "10.0.0.0/33",
+                r#"invalid trusted proxy CIDR "10.0.0.0/33": netip.ParsePrefix("10.0.0.0/33"): prefix length out of range"#,
+            ),
+            (
+                "10.0.0.0/300",
+                r#"invalid trusted proxy CIDR "10.0.0.0/300": netip.ParsePrefix("10.0.0.0/300"): prefix length out of range"#,
+            ),
+            (
+                "10.0.0.0/08",
+                r#"invalid trusted proxy CIDR "10.0.0.0/08": netip.ParsePrefix("10.0.0.0/08"): bad bits after slash: "08""#,
+            ),
+            (
+                "10.0.0.0/",
+                r#"invalid trusted proxy CIDR "10.0.0.0/": netip.ParsePrefix("10.0.0.0/"): bad bits after slash: """#,
+            ),
+            (
+                "::1/129",
+                r#"invalid trusted proxy CIDR "::1/129": netip.ParsePrefix("::1/129"): prefix length out of range"#,
+            ),
+        ] {
+            assert_eq!(parse_trusted_proxies(raw).unwrap_err(), want, "{raw}");
+        }
     }
 }

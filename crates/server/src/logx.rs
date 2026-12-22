@@ -162,32 +162,88 @@ pub fn diagnostic_path(path: &str) -> String {
 
 // ---------------------------------------------------------------- records
 
-/// One attribute: its key, its value as text and whether Go encodes it as
-/// a JSON number or boolean (it counts against the budget unquoted).
+/// A record's level (slog.Level): Debug -4, Info 0, Warn 4, Error 8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sev {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Sev {
+    /// The level a "LEVEL …" line names (anything unknown is Info).
+    pub fn named(level: &str) -> Sev {
+        match level {
+            "DEBUG" => Sev::Debug,
+            "WARN" => Sev::Warn,
+            "ERROR" => Sev::Error,
+            _ => Sev::Info,
+        }
+    }
+    /// slog.Level.String.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sev::Debug => "DEBUG",
+            Sev::Info => "INFO",
+            Sev::Warn => "WARN",
+            Sev::Error => "ERROR",
+        }
+    }
+}
+
+impl From<Level> for Sev {
+    fn from(l: Level) -> Sev {
+        match l {
+            Level::Error => Sev::Error,
+            Level::Warn => Sev::Warn,
+            Level::Info => Sev::Info,
+        }
+    }
+}
+
+/// An attribute's value, by the slog kind Go logs it with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    /// slog.String (KindString).
+    Str(String),
+    /// A number or boolean (KindInt64, KindUint64, KindBool), already in
+    /// strconv's decimal form.
+    Raw(String),
+    /// slog.Duration: Duration.String in text, the nanoseconds in JSON.
+    Dur(i64),
+    /// A []string (KindAny): `fmt.Sprintf("%+v")` in text, a JSON array.
+    Strs(Vec<String>),
+}
+
+/// One attribute: its key and value.
 struct Attr {
     key: String,
-    value: String,
-    raw: bool,
+    value: Val,
 }
 
 /// A record under construction (slog.LogAttrs).
 pub struct Rec {
-    level: Level,
+    level: Sev,
     component: Option<String>,
     message: String,
     attrs: Vec<Attr>,
     ctx: bool,
+    /// The call site the standard log's Lshortfile prints for a record
+    /// logged before logx.Init ("main.go:42").
+    src: &'static str,
 }
 
 impl Rec {
     /// A component logger's record (`component` is its first attribute).
-    pub fn new(level: Level, component: &str, message: &str) -> Rec {
+    pub fn new(level: impl Into<Sev>, component: &str, message: &str) -> Rec {
         Rec {
-            level,
+            level: level.into(),
             component: Some(component.to_string()),
             message: message.to_string(),
             attrs: Vec::new(),
             ctx: false,
+            src: "",
         }
     }
     pub fn warn(component: &str, message: &str) -> Rec {
@@ -196,32 +252,49 @@ impl Rec {
     pub fn error(component: &str, message: &str) -> Rec {
         Rec::new(Level::Error, component, message)
     }
+    pub fn info(component: &str, message: &str) -> Rec {
+        Rec::new(Sev::Info, component, message)
+    }
     /// A record of the default logger (slog.Warn/Error, no component).
-    pub fn bare(level: Level, message: &str) -> Rec {
+    pub fn bare(level: impl Into<Sev>, message: &str) -> Rec {
         Rec {
-            level,
+            level: level.into(),
             component: None,
             message: message.to_string(),
             attrs: Vec::new(),
             ctx: false,
+            src: "",
         }
     }
-    pub fn str(mut self, key: &str, value: &str) -> Rec {
+    /// The Go call site, for a record that can be logged before logx.Init.
+    pub fn at(mut self, src: &'static str) -> Rec {
+        self.src = src;
+        self
+    }
+    fn push(mut self, key: &str, value: Val) -> Rec {
         self.attrs.push(Attr {
             key: key.to_string(),
-            value: value.to_string(),
-            raw: false,
+            value,
         });
         self
     }
+    pub fn str(self, key: &str, value: &str) -> Rec {
+        self.push(key, Val::Str(value.to_string()))
+    }
     /// A number or boolean attribute (slog.Int, slog.Bool, …).
-    pub fn raw(mut self, key: &str, value: impl ToString) -> Rec {
-        self.attrs.push(Attr {
-            key: key.to_string(),
-            value: value.to_string(),
-            raw: true,
-        });
-        self
+    pub fn raw(self, key: &str, value: impl ToString) -> Rec {
+        self.push(key, Val::Raw(value.to_string()))
+    }
+    /// slog.Duration.
+    pub fn dur(self, key: &str, value: std::time::Duration) -> Rec {
+        self.push(
+            key,
+            Val::Dur(i64::try_from(value.as_nanos()).unwrap_or(i64::MAX)),
+        )
+    }
+    /// A []string attribute (slog.Any).
+    pub fn list(self, key: &str, values: &[String]) -> Rec {
+        self.push(key, Val::Strs(values.to_vec()))
     }
     /// An error attribute: pkg.ErrText (redacted text).
     pub fn err(self, key: &str, text: &str) -> Rec {
@@ -249,12 +322,15 @@ impl Rec {
         self.handle(false);
     }
 
-    /// pipelineHandler.Handle for a warn or error record.
+    /// pipelineHandler.Handle: the message and string attributes bounded,
+    /// secret keys masked, a Warn or Error record's attributes kept within
+    /// the JSON budget, the request id appended; then the app sink (Warn and
+    /// above) and the output handler.
     fn handle(self, print: bool) {
-        let level = self.level;
+        let sev = self.level;
         let message = safe_log_string(&self.message, 1024);
         let mut budget = 6500usize.saturating_sub(json_string(&message).len());
-        let mut kept: Vec<(String, String)> = Vec::with_capacity(self.attrs.len() + 2);
+        let mut kept: Vec<(String, Val)> = Vec::with_capacity(self.attrs.len() + 2);
         let (mut kind, mut skip, mut comp, mut has_rid) =
             (String::new(), false, String::new(), false);
         let component = self.component.clone();
@@ -262,37 +338,41 @@ impl Rec {
             .iter()
             .map(|c| Attr {
                 key: "component".into(),
-                value: c.clone(),
-                raw: false,
+                value: Val::Str(c.clone()),
             })
             .chain(self.attrs);
         for a in all {
+            let text = a.value.plain();
             match a.key.as_str() {
-                "component" => comp = a.value.clone(),
-                "event_kind" => kind = a.value.clone(),
-                "request_id" => has_rid = !a.value.is_empty() || has_rid,
-                "skip_app_log" => skip = a.raw && a.value == "true",
+                "component" => comp = text.clone(),
+                "event_kind" => kind = text.clone(),
+                "request_id" => has_rid = !text.is_empty() || has_rid,
+                "skip_app_log" => skip = matches!(a.value, Val::Raw(_)) && text == "true",
                 _ => {}
             }
-            let (value, raw) = if is_secret_key(&a.key) {
-                ("***".to_string(), false)
-            } else if a.raw {
-                (a.value, true)
+            let value = if is_secret_key(&a.key) {
+                Val::Str("***".into())
             } else {
-                (safe_log_string(&a.value, 4096), false)
-            };
-            // {"key":value}
-            let encoded = json_string(&a.key).len()
-                + if raw {
-                    value.len()
-                } else {
-                    json_string(&value).len()
+                match a.value {
+                    Val::Str(v) => Val::Str(safe_log_string(&v, 4096)),
+                    // safeAny: at most 64 elements, each bounded.
+                    Val::Strs(v) => Val::Strs(
+                        v.iter()
+                            .take(64)
+                            .map(|e| safe_log_string(e, 4096))
+                            .collect(),
+                    ),
+                    other => other,
                 }
-                + 3;
-            if encoded > budget {
-                continue;
+            };
+            if sev >= Sev::Warn {
+                // json.Marshal(map[string]any{key: value}): {"key":value}
+                let encoded = json_string(&a.key).len() + value.marshal_len() + 3;
+                if encoded > budget {
+                    continue;
+                }
+                budget -= encoded;
             }
-            budget -= encoded;
             kept.push((a.key, value));
         }
         let request = if self.ctx { current() } else { None };
@@ -301,37 +381,480 @@ impl Rec {
             .map(|r| r.request_id.clone())
             .unwrap_or_default();
         if !has_rid && !request_id.is_empty() {
-            kept.push(("request_id".into(), request_id.clone()));
+            kept.push(("request_id".into(), Val::Str(request_id.clone())));
         }
-        if print {
-            let line: String = kept
-                .iter()
-                .filter(|(k, _)| k != "component")
-                .map(|(k, v)| format!(" {k}={v:?}"))
-                .collect();
-            let tag = if level == Level::Error {
-                "ERROR"
-            } else {
-                "WARN"
-            };
-            match &component {
-                Some(c) => eprintln!("{tag} {c} {message}{line}"),
-                None => eprintln!("{tag} {message}{line}"),
-            }
-        }
-        if kind == "http_access"
-            || skip
-            || comp.starts_with("service.applog")
-            || comp.starts_with("app_log.")
-        {
-            return;
-        }
-        if let Some(sink) = SINK.get()
+        if sev >= Sev::Warn
+            && kind != "http_access"
+            && !skip
+            && !comp.starts_with("service.applog")
+            && !comp.starts_with("app_log.")
+            && let Some(sink) = SINK.get()
             && !SINK_CLEARED.load(Ordering::SeqCst)
         {
-            consume_record(sink, level, &message, kept, &request_id);
+            let level = if sev == Sev::Error {
+                Level::Error
+            } else {
+                Level::Warn
+            };
+            let meta = kept.iter().map(|(k, v)| (k.clone(), v.plain())).collect();
+            consume_record(sink, level, &message, meta, &request_id);
+        }
+        if print {
+            write_record(sev, self.src, &message, &kept);
         }
     }
+}
+
+// ---------------------------------------------------------------- output
+
+/// The process's log output: slog's default handler on stderr (the
+/// standard log package with Ldate|Ltime|Lshortfile, main.go:41) until
+/// logx.Init, then slog's TextHandler or JSONHandler on stdout at the
+/// configured level (pkg/logx/logx.go Init).
+struct Output {
+    init: bool,
+    json: bool,
+    min: Sev,
+}
+
+static OUTPUT: std::sync::Mutex<Output> = std::sync::Mutex::new(Output {
+    init: false,
+    json: false,
+    min: Sev::Info,
+});
+
+/// logx.Init: `level` and `format` as config.Load validated them
+/// (parseLevel; strings.EqualFold(format, "text") picks text, anything else
+/// JSON).
+pub fn init(level: &str, format: &str) {
+    let min = match level.to_lowercase().as_str() {
+        "debug" => Sev::Debug,
+        "warn" => Sev::Warn,
+        "error" => Sev::Error,
+        _ => Sev::Info,
+    };
+    let mut out = OUTPUT.lock().unwrap_or_else(|p| p.into_inner());
+    out.init = true;
+    out.json = !format.eq_ignore_ascii_case("text");
+    out.min = min;
+}
+
+/// One record, in one write, under the handler's lock.
+fn write_record(sev: Sev, src: &str, message: &str, attrs: &[(String, Val)]) {
+    use std::io::Write;
+    let now = crate::gotime::now_nanos();
+    let out = OUTPUT.lock().unwrap_or_else(|p| p.into_inner());
+    if !out.init {
+        // slog's defaultHandler is enabled at Info; LOG_LEVEL is not read yet.
+        if sev < Sev::Info {
+            return;
+        }
+        let line = std_line(Some(now), src, sev, message, attrs);
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        return;
+    }
+    if sev < out.min {
+        return;
+    }
+    let line = if out.json {
+        json_line(Some(now), sev, message, attrs)
+    } else {
+        text_line(Some(now), sev, message, attrs)
+    };
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(line.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// The offset of time.Local at an instant.
+fn local_offset(nanos: i128) -> i64 {
+    crate::localtime::local().offset(nanos.div_euclid(1_000_000_000) as i64)
+}
+
+fn civil_text(local: i64, date_sep: char, mid: char) -> String {
+    let (y, m, d) = crate::gotime::civil(local.div_euclid(86_400));
+    let sod = local.rem_euclid(86_400);
+    format!(
+        "{y:04}{date_sep}{m:02}{date_sep}{d:02}{mid}{:02}:{:02}:{:02}",
+        sod / 3600,
+        sod / 60 % 60,
+        sod % 60
+    )
+}
+
+/// "Z" at offset zero, else ±hh:mm (the seconds dropped, as Go does).
+fn zone_text(offset: i64) -> String {
+    if offset == 0 {
+        return "Z".into();
+    }
+    let minutes = (offset / 60).abs();
+    let sign = if offset < 0 { '-' } else { '+' };
+    format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// appendRFC3339Millis at an offset: RFC 3339 with exactly three fraction
+/// digits (truncated).
+fn rfc3339_millis_at(nanos: i128, offset: i64) -> String {
+    let sec = nanos.div_euclid(1_000_000_000) as i64;
+    let frac = nanos.rem_euclid(1_000_000_000) as i64;
+    format!(
+        "{}.{:03}{}",
+        civil_text(sec + offset, '-', 'T'),
+        frac / 1_000_000,
+        zone_text(offset)
+    )
+}
+
+/// The standard log's Ldate|Ltime prefix: "2006/01/02 15:04:05".
+fn std_stamp(nanos: i128) -> String {
+    let sec = nanos.div_euclid(1_000_000_000) as i64;
+    civil_text(sec + local_offset(nanos), '/', ' ')
+}
+
+/// slog's TextHandler: `time=… level=… msg=… key=value…`.
+pub fn text_line(time: Option<i128>, sev: Sev, message: &str, attrs: &[(String, Val)]) -> String {
+    let mut line = String::new();
+    if let Some(t) = time {
+        line.push_str("time=");
+        line.push_str(&rfc3339_millis_at(t, local_offset(t)));
+        line.push(' ');
+    }
+    line.push_str("level=");
+    line.push_str(sev.name());
+    line.push_str(" msg=");
+    text_string(&mut line, message);
+    for (k, v) in attrs {
+        line.push(' ');
+        text_string(&mut line, k);
+        line.push('=');
+        v.text(&mut line);
+    }
+    line.push('\n');
+    line
+}
+
+/// slog's JSONHandler: `{"time":…,"level":…,"msg":…,…}`.
+pub fn json_line(time: Option<i128>, sev: Sev, message: &str, attrs: &[(String, Val)]) -> String {
+    let mut line = String::from("{");
+    if let Some(t) = time {
+        line.push_str("\"time\":\"");
+        line.push_str(&crate::localtime::rfc3339_nano(t));
+        line.push_str("\",");
+    }
+    line.push_str("\"level\":\"");
+    line.push_str(sev.name());
+    line.push_str("\",\"msg\":");
+    slog_json_string(&mut line, message);
+    for (k, v) in attrs {
+        line.push(',');
+        slog_json_string(&mut line, k);
+        line.push(':');
+        v.json(&mut line);
+    }
+    line.push_str("}\n");
+    line
+}
+
+/// slog's defaultHandler through the standard log package: `<date> <time>
+/// <file:line>: LEVEL message key=value…`, the message as it is.
+pub fn std_line(
+    time: Option<i128>,
+    src: &str,
+    sev: Sev,
+    message: &str,
+    attrs: &[(String, Val)],
+) -> String {
+    let mut line = String::new();
+    if let Some(t) = time {
+        line.push_str(&std_stamp(t));
+        line.push(' ');
+    }
+    if !src.is_empty() {
+        line.push_str(src);
+        line.push_str(": ");
+    }
+    line.push_str(sev.name());
+    line.push(' ');
+    line.push_str(message);
+    for (k, v) in attrs {
+        line.push(' ');
+        text_string(&mut line, k);
+        line.push('=');
+        v.text(&mut line);
+    }
+    line.push('\n');
+    line
+}
+
+impl Val {
+    /// The value as one string (app_logs metadata, the pipeline's checks).
+    fn plain(&self) -> String {
+        match self {
+            Val::Str(s) | Val::Raw(s) => s.clone(),
+            Val::Dur(n) => crate::duration::format_go_nanos(*n),
+            Val::Strs(v) => format!("[{}]", v.join(" ")),
+        }
+    }
+    /// Its length in json.Marshal's form (HTML escaped), for the budget.
+    fn marshal_len(&self) -> usize {
+        match self {
+            Val::Str(s) => json_string(s).len(),
+            Val::Raw(s) => s.len(),
+            Val::Dur(n) => n.to_string().len(),
+            Val::Strs(v) => {
+                2 + v.iter().map(|e| json_string(e).len()).sum::<usize>()
+                    + v.len().saturating_sub(1)
+            }
+        }
+    }
+    /// appendTextValue.
+    fn text(&self, out: &mut String) {
+        match self {
+            Val::Str(s) => text_string(out, s),
+            Val::Raw(s) => out.push_str(s),
+            Val::Dur(n) => out.push_str(&crate::duration::format_go_nanos(*n)),
+            // fmt.Sprintf("%+v", v), then appendString.
+            Val::Strs(v) => text_string(out, &format!("[{}]", v.join(" "))),
+        }
+    }
+    /// appendJSONValue.
+    fn json(&self, out: &mut String) {
+        match self {
+            Val::Str(s) => slog_json_string(out, s),
+            Val::Raw(s) => out.push_str(s),
+            Val::Dur(n) => out.push_str(&n.to_string()),
+            // json.Encoder with SetEscapeHTML(false).
+            Val::Strs(v) => {
+                out.push('[');
+                for (i, e) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    encoding_json_string(out, e);
+                }
+                out.push(']');
+            }
+        }
+    }
+}
+
+/// handleState.appendString for the text handler: as it is, or
+/// strconv.Quote'd when needsQuoting says so.
+fn text_string(out: &mut String, s: &str) {
+    if needs_quoting(s) {
+        out.push_str(&crate::social::go_quote(s));
+    } else {
+        out.push_str(s);
+    }
+}
+
+/// text_handler.go needsQuoting: empty, a space, `=`, or an ASCII byte a
+/// JSON string would escape (but not a lone backslash); beyond ASCII,
+/// utf8.RuneError (U+FFFD too), a space or a character that is not
+/// printable.
+pub fn needs_quoting(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    s.chars().any(|c| {
+        if c.is_ascii() {
+            let b = c as u8;
+            b != b'\\' && (b == b' ' || b == b'=' || !json_safe(b))
+        } else {
+            c == '\u{fffd}' || is_go_space(c) || !is_go_print(c)
+        }
+    })
+}
+
+/// encoding/json's safeSet: printable ASCII and DEL, not `"` or `\`.
+fn json_safe(b: u8) -> bool {
+    b >= 0x20 && b != b'"' && b != b'\\'
+}
+
+/// unicode.IsSpace beyond ASCII.
+fn is_go_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+/// unicode.IsPrint (strconv's tables).
+pub(crate) fn is_go_print(c: char) -> bool {
+    let u = c as u32;
+    crate::strconv_print::PRINT
+        .binary_search_by(|&(lo, hi)| {
+            if hi < u {
+                std::cmp::Ordering::Less
+            } else if lo > u {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// slog's appendEscapedJSONString, quoted: `"` and `\` escaped, \n \r \t,
+/// other controls as \u00XX, U+2028 and U+2029 escaped, the rest (DEL and
+/// `<>&` included) as it is.
+fn slog_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        slog_json_char(out, c);
+    }
+    out.push('"');
+}
+
+fn slog_json_char(out: &mut String, c: char) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if (c as u32) < 0x20 => {
+            out.push_str("\\u00");
+            out.push(HEX[(c as usize) >> 4] as char);
+            out.push(HEX[(c as usize) & 0xf] as char);
+        }
+        '\u{2028}' => out.push_str("\\u2028"),
+        '\u{2029}' => out.push_str("\\u2029"),
+        c => out.push(c),
+    }
+}
+
+/// encoding/json's string form without HTML escaping: slog's, except that
+/// \b and \f have short forms.
+fn encoding_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c => slog_json_char(out, c),
+        }
+    }
+    out.push('"');
+}
+
+/// A record some module still formats as one line, "message key=value…"
+/// (values plain or quoted with Rust's `{:?}`): the trailing key=value
+/// tokens become attributes (numbers and booleans unquoted), the rest is
+/// the message. Printed only: Go logs these before logx.SetAppSink or at
+/// Info, so nothing is copied into app_logs.
+pub fn line(sev: impl Into<Sev>, component: &str, text: &str) {
+    let (message, attrs) = split_line(text);
+    let mut kept = vec![("component".to_string(), Val::Str(component.to_string()))];
+    for (key, value) in attrs {
+        let value = if is_secret_key(&key) {
+            Val::Str("***".into())
+        } else {
+            value
+        };
+        kept.push((key, value));
+    }
+    write_record(sev.into(), "", &safe_log_string(&message, 1024), &kept);
+}
+
+/// "message k=v k2=\"x y\"" → ("message", [(k, v), (k2, "x y")]): the
+/// earliest split after which the rest is nothing but ` key=value` tokens.
+fn split_line(text: &str) -> (String, Vec<(String, Val)>) {
+    for (i, _) in text.match_indices(' ') {
+        if let Some(attrs) = parse_attrs(&text[i..]) {
+            return (text[..i].to_string(), attrs);
+        }
+    }
+    (text.to_string(), Vec::new())
+}
+
+fn parse_attrs(mut rest: &str) -> Option<Vec<(String, Val)>> {
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        rest = rest.strip_prefix(' ')?;
+        let eq = rest.find('=')?;
+        let key = &rest[..eq];
+        let mut chars = key.chars();
+        if !chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            return None;
+        }
+        rest = &rest[eq + 1..];
+        let value = if rest.starts_with('"') {
+            // A Rust `{:?}` string: up to the first unescaped quote.
+            let mut end = None;
+            let mut escaped = false;
+            for (j, c) in rest.char_indices().skip(1) {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => {
+                        end = Some(j);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let end = end?;
+            let quoted = &rest[..=end];
+            rest = &rest[end + 1..];
+            Val::Str(unquote_debug(quoted)?)
+        } else {
+            let end = rest.find(' ').unwrap_or(rest.len());
+            let v = &rest[..end];
+            rest = &rest[end..];
+            if v == "true" || v == "false" || v.parse::<i64>().is_ok() {
+                Val::Raw(v.to_string())
+            } else {
+                Val::Str(v.to_string())
+            }
+        };
+        out.push((key.to_string(), value));
+    }
+    Some(out)
+}
+
+/// The string a Rust `{:?}` of a str printed.
+fn unquote_debug(q: &str) -> Option<String> {
+    let inner = q.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            'u' => {
+                let hex: String = chars.by_ref().skip(1).take_while(|c| *c != '}').collect();
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// logx.Fatal(component, message, err): the record at Error, then exit 1.
+/// (Its Flush is Sentry's, which is not ported.)
+pub fn fatal(component: &str, message: &str, err: Option<&str>) -> ! {
+    let message = crate::redact::redact_secrets(message);
+    let mut rec = Rec::error(component, &message).at("fatal.go:21");
+    if let Some(e) = err {
+        rec = rec.err("err", e);
+    }
+    rec.log();
+    std::process::exit(1);
 }
 
 /// A component logger's Warn, outside a request.
@@ -600,5 +1123,122 @@ mod tests {
         assert_eq!(unescape_path("/a/%FF/b%20c"), "/a/\u{fffd}/b c");
         assert_eq!(unescape_path("/a%2"), "/a%2");
         assert_eq!(unescape_path("/%FF%FE/x"), "/\u{fffd}/x");
+    }
+
+    /// Records written by Go 1.27.5's slog (generator: parity-notes/
+    /// w13-startup.md): TextHandler, JSONHandler and the standard log's
+    /// default handler, each without the time, plus both time formats.
+    #[test]
+    fn records_match_go_slog_output() {
+        let vectors = include_str!("../tests/logx_slog_go_vectors.jsonl");
+        let mut checked = 0;
+        for line in vectors.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let handler = v["h"].as_str().unwrap();
+            if handler == "time" {
+                let nanos = i128::from(v["unix_nanos"].as_i64().unwrap());
+                let offset = v["offset"].as_i64().unwrap();
+                let text = v["text"].as_str().unwrap();
+                let want = text
+                    .strip_prefix("time=")
+                    .and_then(|t| t.split(' ').next())
+                    .unwrap();
+                assert_eq!(rfc3339_millis_at(nanos, offset), want);
+                // A zone with this fixed offset (a Windows zone without DST).
+                let zone = crate::localtime::Zone::from_windows(
+                    &crate::localtime::WindowsZone {
+                        bias: -(offset / 60) as i32,
+                        ..Default::default()
+                    },
+                    2026,
+                );
+                let json = v["json"].as_str().unwrap();
+                let want = &json["{\"time\":\"".len()..json.find("\",").unwrap()];
+                assert_eq!(crate::localtime::rfc3339_nano_in(&zone, nanos), want);
+                checked += 1;
+                continue;
+            }
+            let sev = match v["level"].as_str().unwrap() {
+                "DEBUG" => Sev::Debug,
+                "INFO" => Sev::Info,
+                "WARN" => Sev::Warn,
+                _ => Sev::Error,
+            };
+            let msg = v["msg"].as_str().unwrap();
+            let attrs: Vec<(String, Val)> = v["attrs"]
+                .as_array()
+                .map(|a| a.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .map(|a| {
+                    let key = a["k"].as_str().unwrap().to_string();
+                    let value = match a["t"].as_str().unwrap() {
+                        "str" => Val::Str(a["v"].as_str().unwrap().into()),
+                        "int" | "bool" => Val::Raw(a["v"].to_string()),
+                        "dur" => Val::Dur(a["v"].as_i64().unwrap()),
+                        "strs" => Val::Strs(
+                            a["v"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|e| e.as_str().unwrap().to_string())
+                                .collect(),
+                        ),
+                        other => panic!("kind {other}"),
+                    };
+                    (key, value)
+                })
+                .collect();
+            let got = match handler {
+                "text" => text_line(None, sev, msg, &attrs),
+                "json" => json_line(None, sev, msg, &attrs),
+                // The default handler drops Debug (slog's default level).
+                _ if sev < Sev::Info => String::new(),
+                _ => std_line(None, "", sev, msg, &attrs),
+            };
+            assert_eq!(got, v["out"].as_str().unwrap(), "{line}");
+            checked += 1;
+        }
+        assert_eq!(checked, 236);
+    }
+
+    #[test]
+    fn legacy_lines_split_into_message_and_attributes() {
+        let (m, a) = split_line(r#"cycle start db_only=false n=3 path="a b" x=y"#);
+        assert_eq!(m, "cycle start");
+        assert_eq!(
+            a,
+            vec![
+                ("db_only".to_string(), Val::Raw("false".into())),
+                ("n".to_string(), Val::Raw("3".into())),
+                ("path".to_string(), Val::Str("a b".into())),
+                ("x".to_string(), Val::Str("y".into())),
+            ]
+        );
+        assert_eq!(split_line("disabled (HF_TOKEN not set)").1, vec![]);
+        let (m, a) = split_line(r#"failed err="x \"q\" \u{1b}" a=b=c"#);
+        assert_eq!(m, "failed");
+        assert_eq!(a[0].1, Val::Str("x \"q\" \u{1b}".into()));
+        assert_eq!(a[1].1, Val::Str("b=c".into()));
+        // A space-separated tail that is not all key=value stays in the message.
+        assert_eq!(split_line("a b=c d").0, "a b=c d");
+    }
+
+    #[test]
+    fn quoting_follows_needs_quoting() {
+        for (s, quoted) in [
+            ("", true),
+            ("a\\b", false),
+            ("\\", false),
+            ("a b", true),
+            ("\u{7f}", false),
+            ("\u{a0}", true),
+            ("\u{fffd}", true),
+            ("\u{ad}", true),
+            ("é", false),
+            ("127.0.0.1:9090", false),
+        ] {
+            assert_eq!(needs_quoting(s), quoted, "{s:?}");
+        }
     }
 }

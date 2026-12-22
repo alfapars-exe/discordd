@@ -17,10 +17,12 @@ use regex::Regex;
 use sqlx::{PgPool, Row};
 use std::path::Path;
 
-/// Logs one line in the server's plain format, tagged `startup`.
+/// startupLogger's record (startup_repair.go:28): `startup` component,
+/// trailing key=value tokens as attributes. These run before
+/// logx.SetAppSink, so nothing reaches app_logs.
 macro_rules! log {
     ($level:literal, $($arg:tt)*) => {
-        eprintln!(concat!($level, " startup {}"), format!($($arg)*))
+        crate::logx::line(crate::logx::Sev::named($level), "startup", &format!($($arg)*))
     };
 }
 
@@ -803,7 +805,11 @@ async fn seed_platform_livekit(pool: &PgPool, cfg: &Config) {
                 Err(e) => Err(e),
             };
             if let Err(e) = read_back {
-                crate::fatal(&format!("failed to seed platform livekit instance: {e}"));
+                crate::logx::fatal(
+                    "startup",
+                    "failed to seed platform livekit instance",
+                    Some(&crate::logx::db_err_text(&e)),
+                );
             }
             log!(
                 "INFO",

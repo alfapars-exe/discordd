@@ -464,7 +464,6 @@ pub struct Music {
 impl Music {
     /// NewMusicBotService (loads the paused sessions) and the limiter.
     pub async fn new(pool: sqlx::PgPool) -> Music {
-        log_deps();
         if std::env::var("HICHAT_MUSIC_WORKER_TOKEN").is_ok_and(|v| !v.is_empty()) {
             // startMusicWorkerBridge: the remote executor bridge is not ported.
             eprintln!(
@@ -499,17 +498,58 @@ impl Music {
     }
 }
 
-/// logMusicBotDeps: which of yt-dlp and ffmpeg are on PATH.
-fn log_deps() {
-    for tool in ["yt-dlp", "ffmpeg"] {
-        match metadata::look_path(tool) {
-            Some(p) => eprintln!(
-                "INFO music bot dependency found tool={tool} path={}",
-                p.display()
-            ),
-            None => eprintln!("WARN music bot dependency missing tool={tool}"),
+/// logMusicBotDeps (bootstrap.go:28-47): `yt-dlp --version` and
+/// `ffmpeg -version` run as exec.Command(…).Output() does; their first
+/// line, strconv.Quote'd, or the error.
+pub fn log_deps() {
+    for (tool, flag) in [("yt-dlp", "--version"), ("ffmpeg", "-version")] {
+        match version_of(tool, flag) {
+            Ok(out) => {
+                let text = if tool == "ffmpeg" {
+                    out.split('\n').next().unwrap_or("").to_string()
+                } else {
+                    out
+                };
+                crate::logx::Rec::info("boot", &format!("{tool} version detected"))
+                    .str("version", &crate::social::go_quote(text.trim()))
+                    .log();
+            }
+            Err(e) => crate::logx::Rec::warn(
+                "boot",
+                &format!("{tool} not available \u{2014} music bot will fail"),
+            )
+            .err("err", &e)
+            .log(),
         }
     }
+}
+
+/// exec.Command(name, arg).Output(): LookPath's error, the start error, or
+/// the exit status; stdout otherwise.
+fn version_of(tool: &str, flag: &str) -> Result<String, String> {
+    let path_var = if cfg!(windows) { "%PATH%" } else { "$PATH" };
+    let Some(bin) = metadata::look_path(tool) else {
+        return Err(format!(
+            "exec: {}: executable file not found in {path_var}",
+            crate::social::go_quote(tool)
+        ));
+    };
+    let out = std::process::Command::new(&bin)
+        .arg(flag)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "fork/exec {}: {}",
+                bin.display(),
+                crate::ops::backup::os_text(&e)
+            )
+        })?;
+    if !out.status.success() {
+        return Err(crate::ops::backup::exit_text(out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// uuid.Parse (google/uuid): the 36-character form, `urn:uuid:` (any case)

@@ -1,0 +1,236 @@
+{"h":"text","level":"INFO","msg":"","attrs":[{"k":"v","t":"str","v":""}],"out":"level=INFO msg=\"\" v=\"\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"","t":"str","v":"x"}],"out":"level=WARN msg=k \"\"=x\n"}
+{"h":"text","level":"INFO","msg":" ","attrs":[{"k":"v","t":"str","v":" "}],"out":"level=INFO msg=\" \" v=\" \"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":" ","t":"str","v":"x"}],"out":"level=WARN msg=k \" \"=x\n"}
+{"h":"text","level":"INFO","msg":"a b","attrs":[{"k":"v","t":"str","v":"a b"}],"out":"level=INFO msg=\"a b\" v=\"a b\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"a b","t":"str","v":"x"}],"out":"level=WARN msg=k \"a b\"=x\n"}
+{"h":"text","level":"INFO","msg":"=","attrs":[{"k":"v","t":"str","v":"="}],"out":"level=INFO msg=\"=\" v=\"=\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"=","t":"str","v":"x"}],"out":"level=WARN msg=k \"=\"=x\n"}
+{"h":"text","level":"INFO","msg":"a=b","attrs":[{"k":"v","t":"str","v":"a=b"}],"out":"level=INFO msg=\"a=b\" v=\"a=b\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"a=b","t":"str","v":"x"}],"out":"level=WARN msg=k \"a=b\"=x\n"}
+{"h":"text","level":"INFO","msg":"\"","attrs":[{"k":"v","t":"str","v":"\""}],"out":"level=INFO msg=\"\\\"\" v=\"\\\"\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\"","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\\"\"=x\n"}
+{"h":"text","level":"INFO","msg":"\\","attrs":[{"k":"v","t":"str","v":"\\"}],"out":"level=INFO msg=\\ v=\\\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\\","t":"str","v":"x"}],"out":"level=WARN msg=k \\=x\n"}
+{"h":"text","level":"INFO","msg":"a\\b","attrs":[{"k":"v","t":"str","v":"a\\b"}],"out":"level=INFO msg=a\\b v=a\\b\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"a\\b","t":"str","v":"x"}],"out":"level=WARN msg=k a\\b=x\n"}
+{"h":"text","level":"INFO","msg":"\u0000","attrs":[{"k":"v","t":"str","v":"\u0000"}],"out":"level=INFO msg=\"\\x00\" v=\"\\x00\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\u0000","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\x00\"=x\n"}
+{"h":"text","level":"INFO","msg":"\u0001","attrs":[{"k":"v","t":"str","v":"\u0001"}],"out":"level=INFO msg=\"\\x01\" v=\"\\x01\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\u0001","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\x01\"=x\n"}
+{"h":"text","level":"INFO","msg":"\t","attrs":[{"k":"v","t":"str","v":"\t"}],"out":"level=INFO msg=\"\\t\" v=\"\\t\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\t","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\t\"=x\n"}
+{"h":"text","level":"INFO","msg":"\n","attrs":[{"k":"v","t":"str","v":"\n"}],"out":"level=INFO msg=\"\\n\" v=\"\\n\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\n","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\n\"=x\n"}
+{"h":"text","level":"INFO","msg":"\r","attrs":[{"k":"v","t":"str","v":"\r"}],"out":"level=INFO msg=\"\\r\" v=\"\\r\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\r","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\r\"=x\n"}
+{"h":"text","level":"INFO","msg":"","attrs":[{"k":"v","t":"str","v":""}],"out":"level=INFO msg= v=\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"","t":"str","v":"x"}],"out":"level=WARN msg=k =x\n"}
+{"h":"text","level":"INFO","msg":" ","attrs":[{"k":"v","t":"str","v":" "}],"out":"level=INFO msg=\"\\u00a0\" v=\"\\u00a0\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":" ","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\u00a0\"=x\n"}
+{"h":"text","level":"INFO","msg":"​","attrs":[{"k":"v","t":"str","v":"​"}],"out":"level=INFO msg=\"\\u200b\" v=\"\\u200b\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"​","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\u200b\"=x\n"}
+{"h":"text","level":"INFO","msg":"\u2028","attrs":[{"k":"v","t":"str","v":"\u2028"}],"out":"level=INFO msg=\"\\u2028\" v=\"\\u2028\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\u2028","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\u2028\"=x\n"}
+{"h":"text","level":"INFO","msg":"\u2029","attrs":[{"k":"v","t":"str","v":"\u2029"}],"out":"level=INFO msg=\"\\u2029\" v=\"\\u2029\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\u2029","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\u2029\"=x\n"}
+{"h":"text","level":"INFO","msg":"�","attrs":[{"k":"v","t":"str","v":"�"}],"out":"level=INFO msg=\"�\" v=\"�\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"�","t":"str","v":"x"}],"out":"level=WARN msg=k \"�\"=x\n"}
+{"h":"text","level":"INFO","msg":"😀","attrs":[{"k":"v","t":"str","v":"😀"}],"out":"level=INFO msg=😀 v=😀\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"😀","t":"str","v":"x"}],"out":"level=WARN msg=k 😀=x\n"}
+{"h":"text","level":"INFO","msg":"é","attrs":[{"k":"v","t":"str","v":"é"}],"out":"level=INFO msg=é v=é\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"é","t":"str","v":"x"}],"out":"level=WARN msg=k é=x\n"}
+{"h":"text","level":"INFO","msg":"plain","attrs":[{"k":"v","t":"str","v":"plain"}],"out":"level=INFO msg=plain v=plain\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"plain","t":"str","v":"x"}],"out":"level=WARN msg=k plain=x\n"}
+{"h":"text","level":"INFO","msg":"\u003c\u003e\u0026","attrs":[{"k":"v","t":"str","v":"\u003c\u003e\u0026"}],"out":"level=INFO msg=\u003c\u003e\u0026 v=\u003c\u003e\u0026\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\u003c\u003e\u0026","t":"str","v":"x"}],"out":"level=WARN msg=k \u003c\u003e\u0026=x\n"}
+{"h":"text","level":"INFO","msg":"","attrs":[{"k":"v","t":"str","v":""}],"out":"level=INFO msg=\"\\u0085\" v=\"\\u0085\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\u0085\"=x\n"}
+{"h":"text","level":"INFO","msg":"　","attrs":[{"k":"v","t":"str","v":"　"}],"out":"level=INFO msg=\"\\u3000\" v=\"\\u3000\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"　","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\u3000\"=x\n"}
+{"h":"text","level":"INFO","msg":"­","attrs":[{"k":"v","t":"str","v":"­"}],"out":"level=INFO msg=\"\\u00ad\" v=\"\\u00ad\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"­","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\u00ad\"=x\n"}
+{"h":"text","level":"INFO","msg":"󠀁","attrs":[{"k":"v","t":"str","v":"󠀁"}],"out":"level=INFO msg=\"\\U000e0001\" v=\"\\U000e0001\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"󠀁","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\U000e0001\"=x\n"}
+{"h":"text","level":"INFO","msg":"-","attrs":[{"k":"v","t":"str","v":"-"}],"out":"level=INFO msg=- v=-\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"-","t":"str","v":"x"}],"out":"level=WARN msg=k -=x\n"}
+{"h":"text","level":"INFO","msg":"{}","attrs":[{"k":"v","t":"str","v":"{}"}],"out":"level=INFO msg={} v={}\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"{}","t":"str","v":"x"}],"out":"level=WARN msg=k {}=x\n"}
+{"h":"text","level":"INFO","msg":"[x]","attrs":[{"k":"v","t":"str","v":"[x]"}],"out":"level=INFO msg=[x] v=[x]\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"[x]","t":"str","v":"x"}],"out":"level=WARN msg=k [x]=x\n"}
+{"h":"text","level":"INFO","msg":"\u001b[31m","attrs":[{"k":"v","t":"str","v":"\u001b[31m"}],"out":"level=INFO msg=\"\\x1b[31m\" v=\"\\x1b[31m\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"\u001b[31m","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\x1b[31m\"=x\n"}
+{"h":"text","level":"INFO","msg":"x́","attrs":[{"k":"v","t":"str","v":"x́"}],"out":"level=INFO msg=x́ v=x́\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"x́","t":"str","v":"x"}],"out":"level=WARN msg=k x́=x\n"}
+{"h":"text","level":"INFO","msg":"͸","attrs":[{"k":"v","t":"str","v":"͸"}],"out":"level=INFO msg=\"\\u0378\" v=\"\\u0378\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"͸","t":"str","v":"x"}],"out":"level=WARN msg=k \"\\u0378\"=x\n"}
+{"h":"text","level":"INFO","msg":"'","attrs":[{"k":"v","t":"str","v":"'"}],"out":"level=INFO msg=' v='\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"'","t":"str","v":"x"}],"out":"level=WARN msg=k '=x\n"}
+{"h":"text","level":"INFO","msg":"exec: \"yt-dlp\": executable file not found in %PATH%","attrs":[{"k":"v","t":"str","v":"exec: \"yt-dlp\": executable file not found in %PATH%"}],"out":"level=INFO msg=\"exec: \\\"yt-dlp\\\": executable file not found in %PATH%\" v=\"exec: \\\"yt-dlp\\\": executable file not found in %PATH%\"\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"exec: \"yt-dlp\": executable file not found in %PATH%","t":"str","v":"x"}],"out":"level=WARN msg=k \"exec: \\\"yt-dlp\\\": executable file not found in %PATH%\"=x\n"}
+{"h":"text","level":"INFO","msg":"127.0.0.1:9090","attrs":[{"k":"v","t":"str","v":"127.0.0.1:9090"}],"out":"level=INFO msg=127.0.0.1:9090 v=127.0.0.1:9090\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"127.0.0.1:9090","t":"str","v":"x"}],"out":"level=WARN msg=k 127.0.0.1:9090=x\n"}
+{"h":"text","level":"INFO","msg":"5m0s","attrs":[{"k":"v","t":"str","v":"5m0s"}],"out":"level=INFO msg=5m0s v=5m0s\n"}
+{"h":"text","level":"WARN","msg":"k","attrs":[{"k":"5m0s","t":"str","v":"x"}],"out":"level=WARN msg=k 5m0s=x\n"}
+{"h":"text","level":"WARN","msg":"typed","attrs":[{"k":"component","t":"str","v":"boot"},{"k":"i","t":"int","v":-5},{"k":"i2","t":"int","v":1099511627776},{"k":"b","t":"bool","v":true},{"k":"b2","t":"bool","v":false},{"k":"d","t":"dur","v":300000000000},{"k":"d2","t":"dur","v":1500000000},{"k":"d3","t":"dur","v":40000000000},{"k":"d0","t":"dur","v":0},{"k":"d4","t":"dur","v":7200000003000},{"k":"l","t":"strs","v":["a b","c"]},{"k":"l2","t":"strs","v":["x"]},{"k":"l3","t":"strs","v":[]},{"k":"l4","t":"strs","v":["\"q\"","\u003c\u0026\u003e"]}],"out":"level=WARN msg=typed component=boot i=-5 i2=1099511627776 b=true b2=false d=5m0s d2=1.5s d3=40s d0=0s d4=2h0m0.000003s l=\"[a b c]\" l2=[x] l3=[] l4=\"[\\\"q\\\" \u003c\u0026\u003e]\"\n"}
+{"h":"text","level":"ERROR","msg":"ERROR msg","attrs":null,"out":"level=ERROR msg=\"ERROR msg\"\n"}
+{"h":"text","level":"DEBUG","msg":"dbg","attrs":null,"out":"level=DEBUG msg=dbg\n"}
+{"h":"json","level":"INFO","msg":"","attrs":[{"k":"v","t":"str","v":""}],"out":"{\"level\":\"INFO\",\"msg\":\"\",\"v\":\"\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":" ","attrs":[{"k":"v","t":"str","v":" "}],"out":"{\"level\":\"INFO\",\"msg\":\" \",\"v\":\" \"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":" ","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\" \":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"a b","attrs":[{"k":"v","t":"str","v":"a b"}],"out":"{\"level\":\"INFO\",\"msg\":\"a b\",\"v\":\"a b\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"a b","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"a b\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"=","attrs":[{"k":"v","t":"str","v":"="}],"out":"{\"level\":\"INFO\",\"msg\":\"=\",\"v\":\"=\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"=","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"=\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"a=b","attrs":[{"k":"v","t":"str","v":"a=b"}],"out":"{\"level\":\"INFO\",\"msg\":\"a=b\",\"v\":\"a=b\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"a=b","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"a=b\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\"","attrs":[{"k":"v","t":"str","v":"\""}],"out":"{\"level\":\"INFO\",\"msg\":\"\\\"\",\"v\":\"\\\"\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\"","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\\"\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\\","attrs":[{"k":"v","t":"str","v":"\\"}],"out":"{\"level\":\"INFO\",\"msg\":\"\\\\\",\"v\":\"\\\\\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\\","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\\\\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"a\\b","attrs":[{"k":"v","t":"str","v":"a\\b"}],"out":"{\"level\":\"INFO\",\"msg\":\"a\\\\b\",\"v\":\"a\\\\b\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"a\\b","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"a\\\\b\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\u0000","attrs":[{"k":"v","t":"str","v":"\u0000"}],"out":"{\"level\":\"INFO\",\"msg\":\"\\u0000\",\"v\":\"\\u0000\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\u0000","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\u0000\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\u0001","attrs":[{"k":"v","t":"str","v":"\u0001"}],"out":"{\"level\":\"INFO\",\"msg\":\"\\u0001\",\"v\":\"\\u0001\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\u0001","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\u0001\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\t","attrs":[{"k":"v","t":"str","v":"\t"}],"out":"{\"level\":\"INFO\",\"msg\":\"\\t\",\"v\":\"\\t\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\t","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\t\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\n","attrs":[{"k":"v","t":"str","v":"\n"}],"out":"{\"level\":\"INFO\",\"msg\":\"\\n\",\"v\":\"\\n\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\n","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\n\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\r","attrs":[{"k":"v","t":"str","v":"\r"}],"out":"{\"level\":\"INFO\",\"msg\":\"\\r\",\"v\":\"\\r\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\r","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\r\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"","attrs":[{"k":"v","t":"str","v":""}],"out":"{\"level\":\"INFO\",\"msg\":\"\",\"v\":\"\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":" ","attrs":[{"k":"v","t":"str","v":" "}],"out":"{\"level\":\"INFO\",\"msg\":\" \",\"v\":\" \"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":" ","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\" \":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"​","attrs":[{"k":"v","t":"str","v":"​"}],"out":"{\"level\":\"INFO\",\"msg\":\"​\",\"v\":\"​\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"​","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"​\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\u2028","attrs":[{"k":"v","t":"str","v":"\u2028"}],"out":"{\"level\":\"INFO\",\"msg\":\"\\u2028\",\"v\":\"\\u2028\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\u2028","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\u2028\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\u2029","attrs":[{"k":"v","t":"str","v":"\u2029"}],"out":"{\"level\":\"INFO\",\"msg\":\"\\u2029\",\"v\":\"\\u2029\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\u2029","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\u2029\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"�","attrs":[{"k":"v","t":"str","v":"�"}],"out":"{\"level\":\"INFO\",\"msg\":\"�\",\"v\":\"�\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"�","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"�\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"😀","attrs":[{"k":"v","t":"str","v":"😀"}],"out":"{\"level\":\"INFO\",\"msg\":\"😀\",\"v\":\"😀\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"😀","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"😀\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"é","attrs":[{"k":"v","t":"str","v":"é"}],"out":"{\"level\":\"INFO\",\"msg\":\"é\",\"v\":\"é\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"é","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"é\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"plain","attrs":[{"k":"v","t":"str","v":"plain"}],"out":"{\"level\":\"INFO\",\"msg\":\"plain\",\"v\":\"plain\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"plain","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"plain\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\u003c\u003e\u0026","attrs":[{"k":"v","t":"str","v":"\u003c\u003e\u0026"}],"out":"{\"level\":\"INFO\",\"msg\":\"\u003c\u003e\u0026\",\"v\":\"\u003c\u003e\u0026\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\u003c\u003e\u0026","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\u003c\u003e\u0026\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"","attrs":[{"k":"v","t":"str","v":""}],"out":"{\"level\":\"INFO\",\"msg\":\"\",\"v\":\"\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"　","attrs":[{"k":"v","t":"str","v":"　"}],"out":"{\"level\":\"INFO\",\"msg\":\"　\",\"v\":\"　\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"　","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"　\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"­","attrs":[{"k":"v","t":"str","v":"­"}],"out":"{\"level\":\"INFO\",\"msg\":\"­\",\"v\":\"­\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"­","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"­\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"󠀁","attrs":[{"k":"v","t":"str","v":"󠀁"}],"out":"{\"level\":\"INFO\",\"msg\":\"󠀁\",\"v\":\"󠀁\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"󠀁","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"󠀁\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"-","attrs":[{"k":"v","t":"str","v":"-"}],"out":"{\"level\":\"INFO\",\"msg\":\"-\",\"v\":\"-\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"-","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"-\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"{}","attrs":[{"k":"v","t":"str","v":"{}"}],"out":"{\"level\":\"INFO\",\"msg\":\"{}\",\"v\":\"{}\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"{}","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"{}\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"[x]","attrs":[{"k":"v","t":"str","v":"[x]"}],"out":"{\"level\":\"INFO\",\"msg\":\"[x]\",\"v\":\"[x]\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"[x]","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"[x]\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"\u001b[31m","attrs":[{"k":"v","t":"str","v":"\u001b[31m"}],"out":"{\"level\":\"INFO\",\"msg\":\"\\u001b[31m\",\"v\":\"\\u001b[31m\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"\u001b[31m","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"\\u001b[31m\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"x́","attrs":[{"k":"v","t":"str","v":"x́"}],"out":"{\"level\":\"INFO\",\"msg\":\"x́\",\"v\":\"x́\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"x́","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"x́\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"͸","attrs":[{"k":"v","t":"str","v":"͸"}],"out":"{\"level\":\"INFO\",\"msg\":\"͸\",\"v\":\"͸\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"͸","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"͸\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"'","attrs":[{"k":"v","t":"str","v":"'"}],"out":"{\"level\":\"INFO\",\"msg\":\"'\",\"v\":\"'\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"'","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"'\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"exec: \"yt-dlp\": executable file not found in %PATH%","attrs":[{"k":"v","t":"str","v":"exec: \"yt-dlp\": executable file not found in %PATH%"}],"out":"{\"level\":\"INFO\",\"msg\":\"exec: \\\"yt-dlp\\\": executable file not found in %PATH%\",\"v\":\"exec: \\\"yt-dlp\\\": executable file not found in %PATH%\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"exec: \"yt-dlp\": executable file not found in %PATH%","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"exec: \\\"yt-dlp\\\": executable file not found in %PATH%\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"127.0.0.1:9090","attrs":[{"k":"v","t":"str","v":"127.0.0.1:9090"}],"out":"{\"level\":\"INFO\",\"msg\":\"127.0.0.1:9090\",\"v\":\"127.0.0.1:9090\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"127.0.0.1:9090","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"127.0.0.1:9090\":\"x\"}\n"}
+{"h":"json","level":"INFO","msg":"5m0s","attrs":[{"k":"v","t":"str","v":"5m0s"}],"out":"{\"level\":\"INFO\",\"msg\":\"5m0s\",\"v\":\"5m0s\"}\n"}
+{"h":"json","level":"WARN","msg":"k","attrs":[{"k":"5m0s","t":"str","v":"x"}],"out":"{\"level\":\"WARN\",\"msg\":\"k\",\"5m0s\":\"x\"}\n"}
+{"h":"json","level":"WARN","msg":"typed","attrs":[{"k":"component","t":"str","v":"boot"},{"k":"i","t":"int","v":-5},{"k":"i2","t":"int","v":1099511627776},{"k":"b","t":"bool","v":true},{"k":"b2","t":"bool","v":false},{"k":"d","t":"dur","v":300000000000},{"k":"d2","t":"dur","v":1500000000},{"k":"d3","t":"dur","v":40000000000},{"k":"d0","t":"dur","v":0},{"k":"d4","t":"dur","v":7200000003000},{"k":"l","t":"strs","v":["a b","c"]},{"k":"l2","t":"strs","v":["x"]},{"k":"l3","t":"strs","v":[]},{"k":"l4","t":"strs","v":["\"q\"","\u003c\u0026\u003e"]}],"out":"{\"level\":\"WARN\",\"msg\":\"typed\",\"component\":\"boot\",\"i\":-5,\"i2\":1099511627776,\"b\":true,\"b2\":false,\"d\":300000000000,\"d2\":1500000000,\"d3\":40000000000,\"d0\":0,\"d4\":7200000003000,\"l\":[\"a b\",\"c\"],\"l2\":[\"x\"],\"l3\":[],\"l4\":[\"\\\"q\\\"\",\"\u003c\u0026\u003e\"]}\n"}
+{"h":"json","level":"ERROR","msg":"ERROR msg","attrs":null,"out":"{\"level\":\"ERROR\",\"msg\":\"ERROR msg\"}\n"}
+{"h":"json","level":"DEBUG","msg":"dbg","attrs":null,"out":"{\"level\":\"DEBUG\",\"msg\":\"dbg\"}\n"}
+{"h":"std","level":"INFO","msg":"","attrs":[{"k":"v","t":"str","v":""}],"out":"INFO  v=\"\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"","t":"str","v":"x"}],"out":"WARN k \"\"=x\n"}
+{"h":"std","level":"INFO","msg":" ","attrs":[{"k":"v","t":"str","v":" "}],"out":"INFO   v=\" \"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":" ","t":"str","v":"x"}],"out":"WARN k \" \"=x\n"}
+{"h":"std","level":"INFO","msg":"a b","attrs":[{"k":"v","t":"str","v":"a b"}],"out":"INFO a b v=\"a b\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"a b","t":"str","v":"x"}],"out":"WARN k \"a b\"=x\n"}
+{"h":"std","level":"INFO","msg":"=","attrs":[{"k":"v","t":"str","v":"="}],"out":"INFO = v=\"=\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"=","t":"str","v":"x"}],"out":"WARN k \"=\"=x\n"}
+{"h":"std","level":"INFO","msg":"a=b","attrs":[{"k":"v","t":"str","v":"a=b"}],"out":"INFO a=b v=\"a=b\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"a=b","t":"str","v":"x"}],"out":"WARN k \"a=b\"=x\n"}
+{"h":"std","level":"INFO","msg":"\"","attrs":[{"k":"v","t":"str","v":"\""}],"out":"INFO \" v=\"\\\"\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\"","t":"str","v":"x"}],"out":"WARN k \"\\\"\"=x\n"}
+{"h":"std","level":"INFO","msg":"\\","attrs":[{"k":"v","t":"str","v":"\\"}],"out":"INFO \\ v=\\\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\\","t":"str","v":"x"}],"out":"WARN k \\=x\n"}
+{"h":"std","level":"INFO","msg":"a\\b","attrs":[{"k":"v","t":"str","v":"a\\b"}],"out":"INFO a\\b v=a\\b\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"a\\b","t":"str","v":"x"}],"out":"WARN k a\\b=x\n"}
+{"h":"std","level":"INFO","msg":"\u0000","attrs":[{"k":"v","t":"str","v":"\u0000"}],"out":"INFO \u0000 v=\"\\x00\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\u0000","t":"str","v":"x"}],"out":"WARN k \"\\x00\"=x\n"}
+{"h":"std","level":"INFO","msg":"\u0001","attrs":[{"k":"v","t":"str","v":"\u0001"}],"out":"INFO \u0001 v=\"\\x01\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\u0001","t":"str","v":"x"}],"out":"WARN k \"\\x01\"=x\n"}
+{"h":"std","level":"INFO","msg":"\t","attrs":[{"k":"v","t":"str","v":"\t"}],"out":"INFO \t v=\"\\t\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\t","t":"str","v":"x"}],"out":"WARN k \"\\t\"=x\n"}
+{"h":"std","level":"INFO","msg":"\n","attrs":[{"k":"v","t":"str","v":"\n"}],"out":"INFO \n v=\"\\n\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\n","t":"str","v":"x"}],"out":"WARN k \"\\n\"=x\n"}
+{"h":"std","level":"INFO","msg":"\r","attrs":[{"k":"v","t":"str","v":"\r"}],"out":"INFO \r v=\"\\r\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\r","t":"str","v":"x"}],"out":"WARN k \"\\r\"=x\n"}
+{"h":"std","level":"INFO","msg":"","attrs":[{"k":"v","t":"str","v":""}],"out":"INFO  v=\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"","t":"str","v":"x"}],"out":"WARN k =x\n"}
+{"h":"std","level":"INFO","msg":" ","attrs":[{"k":"v","t":"str","v":" "}],"out":"INFO   v=\"\\u00a0\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":" ","t":"str","v":"x"}],"out":"WARN k \"\\u00a0\"=x\n"}
+{"h":"std","level":"INFO","msg":"​","attrs":[{"k":"v","t":"str","v":"​"}],"out":"INFO ​ v=\"\\u200b\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"​","t":"str","v":"x"}],"out":"WARN k \"\\u200b\"=x\n"}
+{"h":"std","level":"INFO","msg":"\u2028","attrs":[{"k":"v","t":"str","v":"\u2028"}],"out":"INFO \u2028 v=\"\\u2028\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\u2028","t":"str","v":"x"}],"out":"WARN k \"\\u2028\"=x\n"}
+{"h":"std","level":"INFO","msg":"\u2029","attrs":[{"k":"v","t":"str","v":"\u2029"}],"out":"INFO \u2029 v=\"\\u2029\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\u2029","t":"str","v":"x"}],"out":"WARN k \"\\u2029\"=x\n"}
+{"h":"std","level":"INFO","msg":"�","attrs":[{"k":"v","t":"str","v":"�"}],"out":"INFO � v=\"�\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"�","t":"str","v":"x"}],"out":"WARN k \"�\"=x\n"}
+{"h":"std","level":"INFO","msg":"😀","attrs":[{"k":"v","t":"str","v":"😀"}],"out":"INFO 😀 v=😀\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"😀","t":"str","v":"x"}],"out":"WARN k 😀=x\n"}
+{"h":"std","level":"INFO","msg":"é","attrs":[{"k":"v","t":"str","v":"é"}],"out":"INFO é v=é\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"é","t":"str","v":"x"}],"out":"WARN k é=x\n"}
+{"h":"std","level":"INFO","msg":"plain","attrs":[{"k":"v","t":"str","v":"plain"}],"out":"INFO plain v=plain\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"plain","t":"str","v":"x"}],"out":"WARN k plain=x\n"}
+{"h":"std","level":"INFO","msg":"\u003c\u003e\u0026","attrs":[{"k":"v","t":"str","v":"\u003c\u003e\u0026"}],"out":"INFO \u003c\u003e\u0026 v=\u003c\u003e\u0026\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\u003c\u003e\u0026","t":"str","v":"x"}],"out":"WARN k \u003c\u003e\u0026=x\n"}
+{"h":"std","level":"INFO","msg":"","attrs":[{"k":"v","t":"str","v":""}],"out":"INFO  v=\"\\u0085\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"","t":"str","v":"x"}],"out":"WARN k \"\\u0085\"=x\n"}
+{"h":"std","level":"INFO","msg":"　","attrs":[{"k":"v","t":"str","v":"　"}],"out":"INFO 　 v=\"\\u3000\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"　","t":"str","v":"x"}],"out":"WARN k \"\\u3000\"=x\n"}
+{"h":"std","level":"INFO","msg":"­","attrs":[{"k":"v","t":"str","v":"­"}],"out":"INFO ­ v=\"\\u00ad\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"­","t":"str","v":"x"}],"out":"WARN k \"\\u00ad\"=x\n"}
+{"h":"std","level":"INFO","msg":"󠀁","attrs":[{"k":"v","t":"str","v":"󠀁"}],"out":"INFO 󠀁 v=\"\\U000e0001\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"󠀁","t":"str","v":"x"}],"out":"WARN k \"\\U000e0001\"=x\n"}
+{"h":"std","level":"INFO","msg":"-","attrs":[{"k":"v","t":"str","v":"-"}],"out":"INFO - v=-\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"-","t":"str","v":"x"}],"out":"WARN k -=x\n"}
+{"h":"std","level":"INFO","msg":"{}","attrs":[{"k":"v","t":"str","v":"{}"}],"out":"INFO {} v={}\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"{}","t":"str","v":"x"}],"out":"WARN k {}=x\n"}
+{"h":"std","level":"INFO","msg":"[x]","attrs":[{"k":"v","t":"str","v":"[x]"}],"out":"INFO [x] v=[x]\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"[x]","t":"str","v":"x"}],"out":"WARN k [x]=x\n"}
+{"h":"std","level":"INFO","msg":"\u001b[31m","attrs":[{"k":"v","t":"str","v":"\u001b[31m"}],"out":"INFO \u001b[31m v=\"\\x1b[31m\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"\u001b[31m","t":"str","v":"x"}],"out":"WARN k \"\\x1b[31m\"=x\n"}
+{"h":"std","level":"INFO","msg":"x́","attrs":[{"k":"v","t":"str","v":"x́"}],"out":"INFO x́ v=x́\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"x́","t":"str","v":"x"}],"out":"WARN k x́=x\n"}
+{"h":"std","level":"INFO","msg":"͸","attrs":[{"k":"v","t":"str","v":"͸"}],"out":"INFO ͸ v=\"\\u0378\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"͸","t":"str","v":"x"}],"out":"WARN k \"\\u0378\"=x\n"}
+{"h":"std","level":"INFO","msg":"'","attrs":[{"k":"v","t":"str","v":"'"}],"out":"INFO ' v='\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"'","t":"str","v":"x"}],"out":"WARN k '=x\n"}
+{"h":"std","level":"INFO","msg":"exec: \"yt-dlp\": executable file not found in %PATH%","attrs":[{"k":"v","t":"str","v":"exec: \"yt-dlp\": executable file not found in %PATH%"}],"out":"INFO exec: \"yt-dlp\": executable file not found in %PATH% v=\"exec: \\\"yt-dlp\\\": executable file not found in %PATH%\"\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"exec: \"yt-dlp\": executable file not found in %PATH%","t":"str","v":"x"}],"out":"WARN k \"exec: \\\"yt-dlp\\\": executable file not found in %PATH%\"=x\n"}
+{"h":"std","level":"INFO","msg":"127.0.0.1:9090","attrs":[{"k":"v","t":"str","v":"127.0.0.1:9090"}],"out":"INFO 127.0.0.1:9090 v=127.0.0.1:9090\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"127.0.0.1:9090","t":"str","v":"x"}],"out":"WARN k 127.0.0.1:9090=x\n"}
+{"h":"std","level":"INFO","msg":"5m0s","attrs":[{"k":"v","t":"str","v":"5m0s"}],"out":"INFO 5m0s v=5m0s\n"}
+{"h":"std","level":"WARN","msg":"k","attrs":[{"k":"5m0s","t":"str","v":"x"}],"out":"WARN k 5m0s=x\n"}
+{"h":"std","level":"WARN","msg":"typed","attrs":[{"k":"component","t":"str","v":"boot"},{"k":"i","t":"int","v":-5},{"k":"i2","t":"int","v":1099511627776},{"k":"b","t":"bool","v":true},{"k":"b2","t":"bool","v":false},{"k":"d","t":"dur","v":300000000000},{"k":"d2","t":"dur","v":1500000000},{"k":"d3","t":"dur","v":40000000000},{"k":"d0","t":"dur","v":0},{"k":"d4","t":"dur","v":7200000003000},{"k":"l","t":"strs","v":["a b","c"]},{"k":"l2","t":"strs","v":["x"]},{"k":"l3","t":"strs","v":[]},{"k":"l4","t":"strs","v":["\"q\"","\u003c\u0026\u003e"]}],"out":"WARN typed component=boot i=-5 i2=1099511627776 b=true b2=false d=5m0s d2=1.5s d3=40s d0=0s d4=2h0m0.000003s l=\"[a b c]\" l2=[x] l3=[] l4=\"[\\\"q\\\" \u003c\u0026\u003e]\"\n"}
+{"h":"std","level":"ERROR","msg":"ERROR msg","attrs":null,"out":"ERROR ERROR msg\n"}
+{"h":"std","level":"DEBUG","msg":"dbg","attrs":null,"out":""}
+{"h":"time","json":"{\"time\":\"2026-12-22T15:04:05+03:00\",\"level\":\"INFO\",\"msg\":\"m\"}\n","offset":10800,"text":"time=2026-12-22T15:04:05.000+03:00 level=INFO msg=m\n","unix_nanos":1797941045000000000}
+{"h":"time","json":"{\"time\":\"2026-12-22T15:04:05.12+03:00\",\"level\":\"INFO\",\"msg\":\"m\"}\n","offset":10800,"text":"time=2026-12-22T15:04:05.120+03:00 level=INFO msg=m\n","unix_nanos":1797941045120000000}
+{"h":"time","json":"{\"time\":\"2026-12-22T15:04:05.1234567Z\",\"level\":\"INFO\",\"msg\":\"m\"}\n","offset":0,"text":"time=2026-12-22T15:04:05.123Z level=INFO msg=m\n","unix_nanos":1797951845123456700}
+{"h":"time","json":"{\"time\":\"2026-01-02T03:04:05.999999999-05:30\",\"level\":\"INFO\",\"msg\":\"m\"}\n","offset":-19800,"text":"time=2026-01-02T03:04:05.999-05:30 level=INFO msg=m\n","unix_nanos":1767342845999999999}
+{"h":"time","json":"{\"time\":\"2026-01-02T03:04:05.99995Z\",\"level\":\"INFO\",\"msg\":\"m\"}\n","offset":0,"text":"time=2026-01-02T03:04:05.999Z level=INFO msg=m\n","unix_nanos":1767323045999950000}

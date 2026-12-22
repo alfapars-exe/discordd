@@ -18,8 +18,13 @@ pub enum MigrateError {
 impl std::fmt::Display for MigrateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MigrateError::Db(e) => write!(f, "{e}"),
-            MigrateError::Script(name, e) => write!(f, "PostgreSQL migration {name}: {e}"),
+            // pgconn.PgError.Error(): "SEVERITY: message (SQLSTATE code)".
+            MigrateError::Db(e) => f.write_str(&crate::logx::db_err_text(e)),
+            MigrateError::Script(name, e) => write!(
+                f,
+                "PostgreSQL migration {name}: {}",
+                crate::logx::db_err_text(e)
+            ),
         }
     }
 }

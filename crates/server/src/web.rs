@@ -276,6 +276,9 @@ impl Cors {
                     .map(str::to_string),
             );
         }
+        crate::logx::Rec::info("boot", "CORS allowed origins configured")
+            .list("origins", &list)
+            .log();
         let mut cors = Cors {
             origins: Vec::new(),
             wildcards: Vec::new(),
