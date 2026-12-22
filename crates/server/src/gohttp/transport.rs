@@ -1338,9 +1338,13 @@ impl Transport {
                 // context is done, its error is the answer, bare (no
                 // proxyconnect prefix), whatever the dial itself says; the
                 // dial's own text only while the context is live.
-                None => self
-                    .dial_conn(&cm, key, ctx)
-                    .map_err(|e| ctx.err().unwrap_or(e))?,
+                None => self.dial_conn(&cm, key, ctx).map_err(|e| match ctx.err() {
+                    Some(done) => Cause {
+                        at_ctx_end: true,
+                        ..done
+                    },
+                    None => e,
+                })?,
             };
             conn.attach(ctx);
             let reused = conn.reused;

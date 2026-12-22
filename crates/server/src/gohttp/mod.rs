@@ -129,6 +129,10 @@ pub struct Cause {
     pub canceled: bool,
     /// A caller's sentinel in the chain (the dial or redirect hook's).
     pub tag: Option<&'static str>,
+    /// The request's context ended while it waited for a connection:
+    /// getConn returns the context's error the moment it is done
+    /// (transport.go:1634-1655), however long the dial itself goes on.
+    pub(crate) at_ctx_end: bool,
 }
 
 impl Cause {
@@ -138,6 +142,7 @@ impl Cause {
             timeout: false,
             canceled: false,
             tag: None,
+            at_ctx_end: false,
         }
     }
 
@@ -386,17 +391,20 @@ impl Client {
         // didTimeout. With the transport itself as RoundTripper it is
         // time.Now().After(deadline) when asked (client.go:374). Around a
         // wrapper it is the timer goroutine's flag (client.go:405-421),
-        // set when the client's own deadline arrives. Either way a failure
-        // that a deadline caused happened at that deadline, the earlier of
-        // the two: when the context's came first, the client's timer had
-        // not fired yet, however late the failure is looked at here.
+        // set when the client's own deadline arrives. A request that was
+        // still waiting for its connection fails the moment its context is
+        // done (getConn), so it is asked at the context's deadline: a
+        // client timer due later has not fired. Once the request is on a
+        // connection Go waits for the connection's reader to stop before
+        // it answers, and a client deadline a moment after the context's
+        // has fired by then: that is asked when the failure comes back.
         let did_timeout = |cause: &Cause| {
             let Some(d) = client_deadline else {
                 return false;
             };
             let now = Instant::now();
             let ended_at = match deadline {
-                Some(t) if cause.timeout && now >= t => t,
+                Some(t) if cause.at_ctx_end && cause.timeout && now >= t => t,
                 _ => now,
             };
             ended_at >= d
