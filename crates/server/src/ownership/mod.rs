@@ -183,11 +183,16 @@ pub fn remove_application(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         .await;
         match result {
             Ok(()) => {
-                // ownershipInvalidator.InvalidateUser: the voice access
-                // recheck; then afterBoundSessionRevocation.
+                // The commit precedes the runtime effects, in Go's order
+                // (auth_application_removal.go:43-46). None of them depends
+                // on the client: the handler runs in its own task
+                // (web::gate), as Go's does not stop between these calls.
+                // ownershipInvalidator.InvalidateUser: the permission
+                // caches and the voice access recheck.
                 crate::voice::permissions_invalidated(&bot).await;
-                crate::permcache::invalidate_user(&bot);
-                publish::disconnect_user(&bot);
+                // afterBoundSessionRevocation: the cached identity, the
+                // sockets, and the voice session ended before the next step.
+                crate::auth::account::after_bound_session_revocation(&bot).await;
                 // musicRequesterRetirement.AnonymizeMusicRequester(botID).
                 crate::auth::music_retirement::anonymize_music_requester(&bot).await;
                 no_store(goresp::success(
