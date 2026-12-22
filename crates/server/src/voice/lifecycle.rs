@@ -994,6 +994,99 @@ mod tests {
         assert!(ops.child().is_none());
     }
 
+    /// The voice service's operations are the counted ones: each root
+    /// (voice_state.go:167, voice_admin.go:44, 202, 822) is running while it
+    /// waits for the database, here one that never answers, and is finished
+    /// once it ends; what a leave leaves running in the background
+    /// (voice_state.go:721-730) is counted after the leave itself returned.
+    #[tokio::test]
+    async fn the_voice_operations_are_tracked() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("an ephemeral port");
+        let port = listener.local_addr().expect("address").port();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(60))
+            .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/d"))
+            .expect("lazy pool");
+        let audit = crate::audit::Audit::start(pool.clone());
+        let app_log = crate::admin::applog::AppLog::start(pool.clone());
+        let voice = Arc::new(Voice::new(
+            pool,
+            [0; 32],
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            audit,
+            app_log,
+        ));
+        voice.lock().st.states.insert(
+            "target".into(),
+            super::super::state::VoiceState {
+                user_id: "target".into(),
+                channel_id: "c".into(),
+                server_id: "s".into(),
+                username: String::new(),
+                display_name: String::new(),
+                avatar_url: String::new(),
+                is_muted: false,
+                is_deafened: false,
+                is_streaming: false,
+                is_server_muted: false,
+                is_server_deafened: false,
+                last_activity: Instant::now(),
+                joined_at: SystemTime::now() - Duration::from_secs(120),
+                usage_session_id: "session".into(),
+                channel_generation: 0,
+                livekit_instance_id: "i".into(),
+                livekit_is_cloud: true,
+                force_moved: false,
+                session: 1,
+            },
+        );
+        let active = || OPERATIONS.state().active;
+        let until = async |want: usize| {
+            for _ in 0..200 {
+                if active() == want {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        assert_eq!(active(), 0);
+        let v = voice.clone();
+        let join = async move { drop(v.join("u", "u", "", "", "c", false, false).await) };
+        let v = voice.clone();
+        let mute = async move { drop(v.admin_update_state("a", "target", Some(true), None).await) };
+        let v = voice.clone();
+        let moved = async move { drop(v.move_user("a", "target", "c2").await) };
+        let v = voice.clone();
+        let kick = async move { drop(v.admin_disconnect("a", "target").await) };
+        let roots: [(&str, std::pin::Pin<Box<dyn Future<Output = ()> + Send>>); 4] = [
+            ("JoinChannel", Box::pin(join)),
+            ("AdminUpdateState", Box::pin(mute)),
+            ("MoveUser", Box::pin(moved)),
+            ("AdminDisconnectUser", Box::pin(kick)),
+        ];
+        for (name, root) in roots {
+            let task = tokio::spawn(root);
+            assert!(until(1).await, "{name} is not counted while it runs");
+            task.abort();
+            assert!(until(0).await, "{name} is still counted after its end");
+        }
+        voice.leave("target", true).await;
+        // The LiveKit removal and the usage credit.
+        assert_eq!(active(), 2);
+    }
+
     /// Before the stop nothing is refused, and the wait returns at once
     /// when nothing runs.
     #[tokio::test]
