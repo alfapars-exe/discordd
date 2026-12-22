@@ -78,11 +78,28 @@ const show = ({ buf, how }) => {
 };
 const H = `Host: 127.0.0.1:${port}\r\n`;
 const run = async (parts, opts) => show(await exchange([].concat(parts), opts));
+// Every answer on the connection, one by one: status, the headers that tell
+// the requests apart or end the connection, and the body or its length.
+const runAll = async (parts, opts) => {
+  const { buf, how } = await exchange([].concat(parts), opts);
+  const answers = buf.toString("latin1").split(/(?=HTTP\/1\.[01] \d{3} )/).filter(Boolean).map((text) => {
+    const split = text.indexOf("\r\n\r\n");
+    const [status, ...headers] = text.slice(0, split).replace(UUID, "uuid").split("\r\n");
+    const kept = headers.map((l) => l.replace(/^[^:]*/, (n) => n.toLowerCase())).filter((l) => /^(x-request-id|location|connection|content-length):/.test(l)).sort();
+    const body = text.slice(split + 4);
+    return [status, ...kept, body.length > 200 ? `${body.length} bytes` : body.replace(UUID, "uuid")].join(" | ");
+  });
+  return [...answers, how];
+};
 
 const out = {};
 try {
   await h.register(["alice"]);
   const auth = `Authorization: Bearer ${h.users.alice.token}\r\n`;
+
+  // A file under /static/landing/, which is streamed.
+  mkdirSync(join(h.runDir, "data", "landing"), { recursive: true });
+  writeFileSync(join(h.runDir, "data", "landing", "blob.bin"), Buffer.alloc(300_000, 1));
 
   // ---- readRequest: the request line
   out.requestLine = {};
@@ -146,9 +163,14 @@ try {
     ["header of 8000 bytes", `GET /api/nope HTTP/1.1\r\n${H}X-Big: ${"b".repeat(8000)}\r\n\r\n`],
     ["header of 500000 bytes", `GET /api/nope HTTP/1.1\r\n${H}X-Big: ${"b".repeat(500000)}\r\n\r\n`],
     // What a large head carries besides its size still counts.
-    ["header of 500000 bytes, then a request id and a login", `GET /api/bots HTTP/1.1\r\n${H}X-Big: ${"b".repeat(500000)}\r\nX-Request-Id: after-the-big-one\r\n${auth}\r\n`],
+    ["header of 1000000 bytes, then a request id and a login", `GET /api/bots HTTP/1.1\r\n${H}X-Big: ${"b".repeat(1000000)}\r\nX-Request-Id: after-the-big-one\r\n${auth}\r\n`],
     ["499 headers and Host", `GET /api/nope HTTP/1.1\r\n${H}${Array.from({ length: 499 }, (_, i) => `X-H${i}: v\r\n`).join("")}\r\n`],
     ["500 headers and Host", `GET /api/nope HTTP/1.1\r\n${H}${Array.from({ length: 500 }, (_, i) => `X-H${i}: v\r\n`).join("")}\r\n`],
+    ["150 Connection lines", `GET /api/nope HTTP/1.1\r\n${H}${"Connection: x\r\n".repeat(150)}\r\n`],
+    ["150 Connection lines, the last one close", `GET /api/nope HTTP/1.1\r\n${H}${"Connection: x\r\n".repeat(150)}Connection: close\r\n\r\n`],
+    ["header name of 70000 bytes", `GET /api/nope HTTP/1.1\r\n${H}X${"n".repeat(70000)}: v\r\n\r\n`],
+    ["5000 folded lines", `GET /api/nope HTTP/1.1\r\n${H}X-A: b\r\n${` ${"a".repeat(97)}\r\n`.repeat(5000)}\r\n`],
+    ["CR before a name and after a value", `GET /api/nope HTTP/1.1\r\n${H}\rX-Request-Id: seen\r\r\n\r\n`],
     ["header of 1100000 bytes", `GET /api/nope HTTP/1.1\r\n${H}X-Big: ${"b".repeat(1100000)}\r\n\r\n`],
     ["headers of 1100000 bytes in many lines", `GET /api/nope HTTP/1.1\r\n${H}${Array.from({ length: 110 }, (_, i) => `X-B${i}: ${"b".repeat(10000)}\r\n`).join("")}\r\n`],
   ]) out.headers[name] = await run(raw);
@@ -205,7 +227,104 @@ try {
     ["GET http://host", `GET http://127.0.0.1:${port} HTTP/1.1\r\n${H}\r\n`],
     ["GET http://host?x=1", `GET http://127.0.0.1:${port}?x=1 HTTP/1.1\r\n${H}\r\n`],
     ["GET http://host/api/nope", `GET http://127.0.0.1:${port}/api/nope HTTP/1.1\r\n${H}\r\n`],
+    // Bytes and forms the http crate refuses, or reads otherwise.
+    ["GET /api/health#x", `GET /api/health#x HTTP/1.1\r\n${H}\r\n`],
+    ["GET /api//health with a raw query", `GET /api//health?a=<\xc3\xbc\xff>"#x HTTP/1.1\r\n${H}\r\n`],
+    ["GET /api//<health>[%2f", `GET /api//<health>[%2f HTTP/1.1\r\n${H}\r\n`],
+    ["GET /static/landing/blob.bin/ with a raw query", `GET /static/landing/blob.bin/?a=<\xc3\xbc\xff>"#x HTTP/1.1\r\n${H}\r\n`],
+    ["GET http:/api/nope", `GET http:/api/nope HTTP/1.1\r\n${H}\r\n`],
+    ["GET http:///api/nope", `GET http:///api/nope HTTP/1.1\r\n${H}\r\n`],
+    ["GET http://a<b/api/nope", `GET http://a<b/api/nope HTTP/1.1\r\n${H}\r\n`],
+    ["GET http://h:99999?<", `GET http://h:99999?< HTTP/1.1\r\n${H}\r\n`],
+    ["GET mailto:x", `GET mailto:x HTTP/1.1\r\n${H}\r\n`],
+    ["CONNECT a:1/api/nope", `CONNECT a:1/api/nope HTTP/1.1\r\n${H}\r\n`],
+    ["CONNECT *", `CONNECT * HTTP/1.1\r\n${H}\r\n`],
+    ["CONNECT a:1?x", `CONNECT a:1?x HTTP/1.1\r\n${H}\r\n`],
   ]) out.targets[name] = await run(raw);
+  // r.Host is an absolute target's host (CheckOrigin compares it).
+  const upgrade = `Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n`;
+  for (const origin of ["h.test", `127.0.0.1:${port}`]) {
+    const { status } = await run(`GET http://h.test/ws?token=${h.users.alice.token} HTTP/1.1\r\n${H}Origin: http://${origin}\r\n${upgrade}\r\n`);
+    out.targets[`GET http://h.test/ws from ${origin.replace(/:.*/, "")}`] = status;
+  }
+  // Every byte value in a path and in a query.
+  out.bytes = {};
+  for (const [name, target] of [["path", (c) => `/api/n${c}x`], ["query", (c) => `/api/nope?a=${c}x`]]) {
+    const got = {};
+    await Promise.all(Array.from({ length: 16 }, async (_, w) => {
+      for (let i = w; i < 256; i += 16) {
+        const { status, connection } = await run(`GET ${target(String.fromCharCode(i))} HTTP/1.1\r\n${H}\r\n`, { quiet: 500 });
+        (got[`${status}, ${connection}`] ??= []).push(i);
+      }
+    }));
+    out.bytes[name] = Object.fromEntries(Object.entries(got).sort().map(([k, v]) => [k, v.sort((a, b) => a - b).join(" ")]));
+  }
+
+  // ---- several requests in one packet: Go reads one at a time, so every
+  // answer is the one to its own request, in order, and a refusal comes
+  // after the answers owed.
+  {
+    const lines = Array.from({ length: 150 }, (_, i) => `X-H${i}: v\r\n`).join("");
+    const get = (path, id, extra = "") => `GET ${path} HTTP/1.1\r\n${H}${extra}X-Request-Id: ${id}\r\n\r\n`;
+    const bad = `G(T / HTTP/1.1\r\n${H}\r\n`;
+    const plain = get("/api/bots", "plain");
+    const large = get("/api/bots", "large", lines + auth);
+    const login = `POST /api/auth/login HTTP/1.1\r\n${H}Content-Type: application/json\r\n`;
+    const file = "/static/landing/blob.bin";
+    out.pipelined = {};
+    for (const [name, raw, opts] of [
+      ["no login, then 150 lines with one", plain + large],
+      ["150 lines with a login, then none", large + plain],
+      ["no login, then a 1000000-byte head with one", plain + get("/api/bots", "big", `X-Big: ${"b".repeat(1000000)}\r\n${auth}`)],
+      ["POST with a body, then 150 lines with a login", `${login}Content-Length: 2\r\n\r\n{}${large}`],
+      ["chunked POST, then 150 lines with a login", `${login}Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n${large}`],
+      ["empty path, then 404", get(`http://127.0.0.1:${port}`, "a") + get("/api/nope", "b")],
+      ["404, then empty path", get("/api/nope", "a") + get(`http://127.0.0.1:${port}`, "b")],
+      ["raw query, then none", get("/api//health?<", "a") + get("/api//health?b", "b")],
+      ["good, good, bad", get("/api/n1", "a") + get("/api/n2", "b") + bad],
+      ["good, good with a login, bad", get("/api/n1", "a") + get("/api/bots", "b", auth) + bad],
+      ["five good with a login, bad", ["a", "b", "c", "d", "e"].map((i) => get("/api/bots", i, auth)).join("") + bad],
+      // The next head waits for the end of each kind of answer.
+      ["a streamed file, then 404", get(file, "a") + get("/api/nope", "b")],
+      ["HEAD of a file, then 404", get(file, "a").replace("GET", "HEAD") + get("/api/nope", "b")],
+      ["a range, then 404", get(file, "a", "Range: bytes=10-19\r\n") + get("/api/nope", "b")],
+      ["a preflight, then 404", get("/api/bots", "a", "Origin: http://localhost\r\nAccess-Control-Request-Method: GET\r\n").replace("GET", "OPTIONS") + get("/api/nope", "b")],
+      ["OPTIONS *, then 404", `OPTIONS * HTTP/1.1\r\n${H}\r\n${get("/api/nope", "b")}`],
+      ["an unread body, then 404", `POST /api/bots HTTP/1.1\r\n${H}X-Request-Id: a\r\nContent-Length: 20000\r\n\r\n${"x".repeat(20000)}${get("/api/nope", "b")}`],
+      ["Connection: close, then 404", get("/api/nope", "a", "Connection: close\r\n") + get("/api/nope", "b")],
+      ["half a head, the rest later", [get("/api/nope", "a") + "GET /api/n", `ope2 HTTP/1.1\r\n${H}X-Request-Id: b\r\n\r\n`], { gap: 500 }],
+      ["half a head, then the end", `${get("/api/nope", "a")}GET /api/n`, { halfClose: true }],
+      ["three bytes, then the end", `${get("/api/nope", "a")}GET`, { halfClose: true }],
+      ["POST, CRLF, then the end", `${login}Content-Length: 2\r\n\r\n{}\r\n`, { halfClose: true }],
+    ]) out.pipelined[name] = await runAll(raw, opts);
+    // Ten bytes of a next head end the idle wait: 15 s from the answer.
+    const began = Date.now();
+    out.pipelined["half a head, never finished"] = [...await runAll(`${get("/api/nope", "a")}GET /api/n`, { quiet: 25000, limit: 25000 }), `after ${Math.round((Date.now() - began) / 1000)} s`];
+    // A connection that is reused after each kind of answer.
+    out.pipelined["one after another"] = await runAll([get(file, "a"), get("/api/bots", "b", auth), get(file, "c").replace("GET", "HEAD"), large, get("/api/nope", "e")], { gap: 200 });
+  }
+
+  // ---- a body nobody reads, on a connection that closes anyway: Go
+  // answers at once, and an HTTP/1.0 answer has no `Connection: close`.
+  {
+    const post = (version, extra) => `POST /api/nope HTTP/${version}\r\n${H}${extra}\r\n`;
+    const expect = "Expect: 100-continue\r\nContent-Length: 2\r\n";
+    const quick = async (raw) => {
+      const began = Date.now();
+      const answers = await runAll(raw, { quiet: 4000 });
+      return [...answers, Date.now() - began < 3000 || answers.at(-1) === "open" ? "at once" : "late"];
+    };
+    out.closing = {
+      "1.0 Expect with its body": await quick(post("1.0", expect) + "ab"),
+      "1.0 Expect without its body": await quick(post("1.0", expect)),
+      "1.1 Expect without its body": await quick(post("1.1", expect)),
+      "1.0 body held back": await quick(post("1.0", "Content-Length: 2\r\n")),
+      "1.0 Content-Length 300000": await quick(post("1.0", "Content-Length: 300000\r\n") + "x".repeat(300000)),
+      "1.1 close, body held back": await quick(post("1.1", "Connection: close\r\nContent-Length: 2\r\n")),
+      "1.1 close, Content-Length 300000": await quick(post("1.1", "Connection: close\r\nContent-Length: 300000\r\n") + "x".repeat(300000)),
+      "1.0 keep-alive, a body, then 404": await quick(`${post("1.0", "Connection: keep-alive\r\nContent-Length: 2\r\n")}ab${post("1.0", "Connection: keep-alive\r\n")}`),
+    };
+  }
 
   // ---- the connection after the answer
   out.after = {};
@@ -301,8 +420,6 @@ try {
   await run([`POST /api/access-trickle HTTP/1.1\r\n${H}Content-Length: 200000\r\n\r\n`, ...Array(10).fill("x".repeat(20000))], { gap: 200 });
   await run([`POST /api/servers HTTP/1.1\r\n${H}Content-Type: application/json\r\nContent-Length: 200000\r\n\r\n`, ...Array(10).fill("x".repeat(20000))], { gap: 200 });
   // A streamed file: its bytes are counted, and none for a HEAD.
-  mkdirSync(join(h.runDir, "data", "landing"), { recursive: true });
-  writeFileSync(join(h.runDir, "data", "landing", "blob.bin"), Buffer.alloc(300_000, 1));
   await run(`GET /static/landing/blob.bin HTTP/1.1\r\n${H}\r\n`);
   await run(`HEAD /static/landing/blob.bin HTTP/1.1\r\n${H}\r\n`);
   await run(`GET /static/landing/blob.bin HTTP/1.1\r\n${H}Range: bytes=10-99\r\n\r\n`);

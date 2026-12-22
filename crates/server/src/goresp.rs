@@ -239,15 +239,21 @@ pub fn http_error(status: StatusCode, message: &str) -> Response<Body> {
     res
 }
 
-/// net/http.Redirect with 307 for a URL that already starts with "/".
-pub fn redirect_307(method: &str, location: &str) -> Response<Body> {
+/// net/http.Redirect with 307 for a URL that already starts with "/". The
+/// query in it may hold any byte Go takes in a request line: the page has it
+/// as it is, the Location with non-ASCII escaped (hexEscapeNonASCII, in
+/// lower-case hex).
+pub fn redirect_307(method: &str, location: &[u8]) -> Response<Body> {
     let body = if method == "GET" {
-        format!(
-            "<a href=\"{}\">Temporary Redirect</a>.\n\n",
-            html_escape(location)
-        )
+        let mut page = b"<a href=\"".to_vec();
+        for chunk in location.utf8_chunks() {
+            page.extend_from_slice(html_escape(chunk.valid()).as_bytes());
+            page.extend_from_slice(chunk.invalid());
+        }
+        page.extend_from_slice(b"\">Temporary Redirect</a>.\n\n");
+        page
     } else {
-        String::new()
+        Vec::new()
     };
     // A HEAD is answered by WriteHeader alone: no Content-Length.
     let mut res = Response::new(if method == "HEAD" {
@@ -257,7 +263,14 @@ pub fn redirect_307(method: &str, location: &str) -> Response<Body> {
     });
     *res.status_mut() = StatusCode::TEMPORARY_REDIRECT;
     let h = res.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(location) {
+    let location: String = location
+        .iter()
+        .map(|c| match c {
+            0x80.. => format!("%{c:x}"),
+            c => char::from(*c).to_string(),
+        })
+        .collect();
+    if let Ok(v) = HeaderValue::from_str(&location) {
         h.insert(header::LOCATION, v);
     }
     if method == "GET" || method == "HEAD" {
@@ -282,6 +295,19 @@ fn html_escape(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// What Go answered for `GET /api//x?a=<\xc3\xbc\xff>` (http-wire.mjs,
+    /// `targets`).
+    #[tokio::test]
+    async fn a_redirect_repeats_the_query_as_sent() {
+        let res = redirect_307("GET", b"/api/x?a=<\xc3\xbc\xff>&b");
+        assert_eq!(res.headers()["location"], "/api/x?a=<%c3%bc%ff>&b");
+        let body = axum::body::to_bytes(res.into_body(), 1000).await.unwrap();
+        assert_eq!(
+            &body[..],
+            b"<a href=\"/api/x?a=&lt;\xc3\xbc\xff&gt;&amp;b\">Temporary Redirect</a>.\n\n"
+        );
+    }
 
     #[test]
     fn encodes_like_go_json_encoder() {

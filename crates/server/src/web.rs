@@ -424,6 +424,7 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     };
     let csp = app.csp.clone();
     let rid = request_id.clone();
+    let raw_query = RawQuery::of(&request);
     let mut response = if socket {
         match AssertUnwindSafe(dispatch(app, request, request_id))
             .catch_unwind()
@@ -480,6 +481,9 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
         turn.hijacked();
         return response;
     }
+    if let Some(query) = raw_query {
+        query.restore(&mut response);
+    }
     let headers = response.headers_mut();
     set_security_headers(headers, &csp);
     if !rid.is_empty()
@@ -489,6 +493,45 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     }
     crate::nethttp::status_text(&mut response);
     turn.respond(response).await
+}
+
+/// A query the http crate has only in escaped form (`linger::RawQuery`):
+/// r.URL.RawQuery, and what `Uri::query` gives for it.
+struct RawQuery {
+    raw: Vec<u8>,
+    escaped: String,
+}
+
+impl RawQuery {
+    fn of(request: &Request) -> Option<RawQuery> {
+        let crate::linger::RawQuery(raw) = request.extensions().get()?;
+        Some(RawQuery {
+            raw: raw.clone(),
+            escaped: request.uri().query().unwrap_or("").to_string(),
+        })
+    }
+
+    /// `location` with the query as it was sent: Go's redirects repeat
+    /// r.URL.RawQuery.
+    fn in_location(&self, location: &[u8]) -> Option<Vec<u8>> {
+        let path = location
+            .strip_suffix(self.escaped.as_bytes())
+            .filter(|path| path.ends_with(b"?"))?;
+        Some([path, self.raw.as_slice()].concat())
+    }
+
+    /// localRedirect (net/http fs.go) sets the query unescaped.
+    fn restore(&self, response: &mut Response<Body>) {
+        if response.status() != StatusCode::MOVED_PERMANENTLY {
+            return;
+        }
+        let location = response.headers().get(header::LOCATION);
+        if let Some(location) = location.and_then(|v| self.in_location(v.as_bytes()))
+            && let Ok(v) = HeaderValue::from_bytes(&location)
+        {
+            response.headers_mut().insert(header::LOCATION, v);
+        }
+    }
 }
 
 /// globalOptionsHandler (net/http server.go) reads an `OPTIONS *` body
@@ -704,6 +747,9 @@ async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Respo
     let raw_query = request.uri().query().map(str::to_string);
     match app.mux.find(&method, &raw_path, raw_query.as_deref()) {
         Outcome::Redirect(location) => {
+            let location = RawQuery::of(&request)
+                .and_then(|q| q.in_location(location.as_bytes()))
+                .unwrap_or(location.into_bytes());
             finish_unread(&mut request, goresp::redirect_307(&method, &location)).await
         }
         Outcome::NotFound => {
@@ -807,7 +853,9 @@ const MAX_POST_HANDLER_READ: usize = 256 << 10;
 /// (chunkWriter.writeHeader): up to 256 KiB more is read and discarded, so
 /// the client sees the answer instead of a reset connection; a longer body,
 /// or one still waiting for `100 Continue`, closes the connection after the
-/// answer (`Connection: close`).
+/// answer (`Connection: close`). When the connection closes in any case
+/// (closeAfterReply: `closes_anyway`), nothing is read and the answer goes
+/// out at once.
 pub(crate) async fn finish_unread(
     request: &mut Request,
     mut res: Response<Body>,
@@ -816,13 +864,13 @@ pub(crate) async fn finish_unread(
     // The handler has answered: the discard below is the server's, after
     // `next.ServeHTTP` returned (finishRequest), and not timed.
     crate::ops::http_stats::answered(&res);
+    if closes_anyway(request) {
+        return res;
+    }
     // The expectContinueReader exists only for a body (ContentLength != 0):
     // without one, `Expect: 100-continue` changes nothing.
     let expects_continue = !axum::body::HttpBody::is_end_stream(request.body())
-        && request
-            .headers()
-            .get(header::EXPECT)
-            .is_some_and(|v| crate::conn_head::has_token(v.as_bytes(), b"100-continue"));
+        && crate::linger::expects_continue(request);
     // A body declared longer than the limit is not read at all
     // (body.unreadDataSizeLocked; nothing of it has been read here).
     let declared = request
@@ -855,6 +903,20 @@ pub(crate) async fn finish_unread(
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     res
+}
+
+/// The connection ends after this request whatever becomes of its body:
+/// response.wantsClose (`Connection: close`), or a request older than
+/// HTTP/1.1 without `Connection: keep-alive` (net/http server.go:1391-1403).
+fn closes_anyway(request: &Request) -> bool {
+    let has = |token: &[u8]| {
+        request
+            .headers()
+            .get_all(header::CONNECTION)
+            .iter()
+            .any(|v| crate::conn_head::has_token(v.as_bytes(), token))
+    };
+    has(b"close") || (request.version() < axum::http::Version::HTTP_11 && !has(b"keep-alive"))
 }
 
 /// The gates in front of the handler: the per-IP limiter, authentication,

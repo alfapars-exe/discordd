@@ -67,12 +67,14 @@ use std::time::Duration;
 use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Request};
-use axum::http::{HeaderName, HeaderValue, Response, Version, header};
+use axum::http::{HeaderValue, Response, Version, header};
 use axum::serve::{IncomingStream, Listener};
 use futures_util::Stream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, Sleep};
+
+use crate::conn_head::{Beside, HeadReader, Verdict};
 
 /// net/http rstAvoidanceDelay.
 const RST_AVOIDANCE_DELAY: Duration = Duration::from_millis(500);
@@ -383,11 +385,10 @@ struct Deadlines {
     /// The tasks blocked in a read and in a write, woken by `kill`.
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
-    /// The head gate's word on the next request: its target is absolute
-    /// with no path (r.URL.Path ""), which the http crate reads as "/".
-    empty_path: bool,
-    /// The header lines of the next request that went around hyper.
-    aside: Vec<(HeaderName, HeaderValue)>,
+    /// What the head gate has for the request it let through beside its
+    /// head. One place is enough: the gate lets the next head through only
+    /// after the answer to this request.
+    beside: Beside,
 }
 
 /// One connection's deadlines, shared by its stream and `web::entry`.
@@ -417,8 +418,7 @@ impl Conn {
                 closing: false,
                 read_waker: None,
                 write_waker: None,
-                empty_path: false,
-                aside: Vec::new(),
+                beside: Beside::default(),
             }),
             accepted: unix_now(),
             server: server.cloned(),
@@ -583,14 +583,17 @@ impl Conn {
     /// The stream's write buffer is empty. After the end of a response this
     /// is finishRequest: the write deadline is cleared and the idle wait
     /// begins (or, with four bytes of the next request already here, its
-    /// 15 s). Returns the new read deadline to arm.
-    fn flushed(&self) -> Option<Instant> {
+    /// 15 s). `held`: the bytes of the next request the head gate holds,
+    /// those that came in one read with this request's own included.
+    /// Returns the new read deadline to arm.
+    fn flushed(&self, held: usize) -> Option<Instant> {
         let mut d = self.lock();
         if d.hijacked || !d.response_done || d.phase != Phase::Request {
             return None;
         }
         d.response_done = false;
         d.write = None;
+        d.ahead = d.ahead.max(held);
         let now = Instant::now();
         if d.ahead >= PEEK {
             d.phase = Phase::Head;
@@ -601,7 +604,7 @@ impl Conn {
         }
         let (read, waker) = (d.read, d.read_waker.take());
         drop(d);
-        // A refusal of the next head waits for this answer (`HeadGate`).
+        // The next head waits for this answer (`Gate::Head`).
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -612,19 +615,12 @@ impl Conn {
         self.lock().hijacked
     }
 
-    /// The gate's word on the head it let through (see `Deadlines`).
-    fn set_head(&self, empty_path: bool, aside: Vec<(HeaderName, HeaderValue)>) {
-        let mut d = self.lock();
-        d.empty_path = empty_path;
-        d.aside = aside;
+    fn set_beside(&self, beside: Beside) {
+        self.lock().beside = beside;
     }
 
-    fn take_head(&self) -> (bool, Vec<(HeaderName, HeaderValue)>) {
-        let mut d = self.lock();
-        (
-            std::mem::take(&mut d.empty_path),
-            std::mem::take(&mut d.aside),
-        )
+    fn take_beside(&self) -> Beside {
+        std::mem::take(&mut self.lock().beside)
     }
 
     fn read_deadline(&self) -> Option<Instant> {
@@ -713,7 +709,8 @@ enum Gate {
         written: usize,
         lingers: bool,
     },
-    /// After a refusal: the connection reads as ended.
+    /// After a refusal, or a client that closed before the next request:
+    /// the connection reads as ended.
     Refused,
     /// A CONNECT went through, or the connection was hijacked: the gate
     /// stands aside for good.
@@ -728,12 +725,11 @@ struct HeadGate {
     out: Vec<u8>,
     /// The client closed its side.
     eof: bool,
-    /// The last request was a POST (leading CR/LF after it are skipped).
-    after_post: bool,
-    /// A head went through and its answer is not on the socket yet.
+    /// The next head, as far as the pending bytes have it.
+    reader: HeadReader,
+    /// A head went through and its answer is not on the socket yet: the
+    /// next one is not looked at before it is.
     in_flight: bool,
-    /// How many of the pending bytes were judged to be an unfinished head.
-    judged: usize,
 }
 
 impl HeadGate {
@@ -743,24 +739,9 @@ impl HeadGate {
             pending: Vec::new(),
             out: Vec::new(),
             eof: false,
-            after_post: false,
+            reader: HeadReader::first(),
             in_flight: false,
-            judged: 0,
         }
-    }
-
-    /// The pending bytes were judged unfinished, and what came since cannot
-    /// change that: no line ended in it, and no line starts with it. Keeps a
-    /// long line that arrives in many small pieces from being read from its
-    /// start each time.
-    fn settled(&self) -> bool {
-        let (judged, rest) = self.pending.split_at(self.judged.min(self.pending.len()));
-        // The first four bytes are looked at as a whole after a POST, and
-        // the byte after a line end decides whether the line goes on.
-        judged.len() >= 4
-            && !self.eof
-            && self.pending.len() < crate::conn_head::READ_LIMIT
-            && (rest.is_empty() || (judged.last() != Some(&b'\n') && !rest.contains(&b'\n')))
     }
 }
 
@@ -1013,45 +994,38 @@ impl LingerStream {
                         ready!(self.fill(cx))?;
                         continue;
                     }
-                    // Without a new line end nothing about the head changed.
-                    if self.gate.settled() {
-                        ready!(self.fill(cx))?;
-                        continue;
-                    }
-                    let verdict = crate::conn_head::judge(
-                        &self.gate.pending,
-                        self.gate.after_post,
-                        self.gate.eof,
-                    );
-                    match verdict {
-                        crate::conn_head::Verdict::More => {
-                            self.gate.judged = self.gate.pending.len();
-                            ready!(self.fill(cx))?;
+                    // conn.serve reads one request at a time: the next head
+                    // waits, accepted or refused, until this request's
+                    // answer is out (`Conn::flushed` wakes the read). As
+                    // Go's background read, nothing more is read meanwhile.
+                    if self.gate.in_flight {
+                        if let Some(at) = self.conn.read_deadline()
+                            && arm(&mut self.read_timer, at, cx)
+                        {
+                            return Poll::Ready(Err(timed_out()));
                         }
-                        crate::conn_head::Verdict::Accept(head) => {
-                            self.gate.judged = 0;
+                        if self.conn.park(cx, true) {
+                            return Poll::Ready(Err(closed()));
+                        }
+                        return Poll::Pending;
+                    }
+                    match self.gate.reader.judge(&self.gate.pending, self.gate.eof) {
+                        Verdict::More => ready!(self.fill(cx))?,
+                        Verdict::Ended => self.gate.at = Gate::Refused,
+                        Verdict::Accept(head) => {
                             let rest = self.gate.pending.split_off(head.consumed);
                             let raw = std::mem::replace(&mut self.gate.pending, rest);
                             self.gate.out = head.rewritten.unwrap_or(raw);
-                            self.gate.after_post = head.method == "POST";
+                            self.gate.reader = HeadReader::next(head.method == "POST");
                             self.gate.in_flight = true;
                             self.gate.at = match head.body {
                                 _ if head.method == "CONNECT" => Gate::Off,
                                 None => Gate::Chunked(Chunk::new()),
                                 some => Gate::Body(some),
                             };
-                            self.conn.set_head(head.empty_path, head.aside);
+                            self.conn.set_beside(head.beside);
                         }
-                        crate::conn_head::Verdict::Refuse(refusal) => {
-                            // Go reads the next request only once the
-                            // previous answer is out, so this answer waits
-                            // for it (`Conn::flushed` wakes the read).
-                            if self.gate.in_flight {
-                                if self.conn.park(cx, true) {
-                                    return Poll::Ready(Err(closed()));
-                                }
-                                return Poll::Pending;
-                            }
+                        Verdict::Refuse(refusal) => {
                             self.gate.at = Gate::Refusing {
                                 answer: refusal.answer(),
                                 written: 0,
@@ -1145,7 +1119,7 @@ impl AsyncWrite for LingerStream {
         // The read that waits for the next request may already be pending
         // (hyper watches for EOF while a handler runs) and will not be
         // polled again, so the idle deadline is armed here.
-        if let Some(at) = this.conn.flushed() {
+        if let Some(at) = this.conn.flushed(this.gate.pending.len()) {
             this.response_ended();
             let _ = arm(&mut this.read_timer, at, cx);
         }
@@ -1223,7 +1197,7 @@ struct Open {
     /// The connection closes after this answer whatever happens to the body
     /// (response.wantsClose, or a request older than HTTP/1.1).
     closing: bool,
-    /// `Expect: 100-continue`.
+    /// The client waits for `100 Continue` (`expects_continue`).
     expects_continue: bool,
     /// The method is CONNECT.
     connect: bool,
@@ -1237,6 +1211,22 @@ struct Open {
 /// "/".
 #[derive(Clone, Copy)]
 pub struct EmptyPath;
+
+/// In a request's extensions: r.URL.RawQuery, when it has bytes the http
+/// crate does not take and `Uri::query` has them escaped.
+#[derive(Clone)]
+pub struct RawQuery(pub Vec<u8>);
+
+/// conn.serve (net/http server.go:2131): the request is given an
+/// expectContinueReader. An HTTP/1.0 client's `Expect: 100-continue` changes
+/// nothing. (Neither does one without a body; the callers look at that.)
+pub(crate) fn expects_continue(request: &Request) -> bool {
+    request.version() >= Version::HTTP_11
+        && request
+            .headers()
+            .get(header::EXPECT)
+            .is_some_and(|v| crate::conn_head::has_token(v.as_bytes(), b"100-continue"))
+}
 
 /// net/http's maxPostHandlerReadBytes: what the server reads of a body the
 /// handler left unread before it answers, to keep the connection usable.
@@ -1256,11 +1246,14 @@ impl Turn {
             return Turn(None);
         };
         request.extensions_mut().insert(ConnectInfo(peer.addr));
-        let (empty_path, aside) = peer.conn.take_head();
-        if empty_path {
+        let beside = peer.conn.take_beside();
+        if beside.empty_path {
             request.extensions_mut().insert(EmptyPath);
         }
-        for (name, value) in aside {
+        if let Some(query) = beside.raw_query {
+            request.extensions_mut().insert(RawQuery(query));
+        }
+        for (name, value) in beside.aside {
             request.headers_mut().append(name, value);
         }
         let turn = peer.conn.request_started();
@@ -1282,11 +1275,9 @@ impl Turn {
                 v.split(|b| *b == b',')
                     .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"close"))
             });
-        // expectsContinue: hasToken(Expect, "100-continue").
-        let expects_continue =
-            first(header::EXPECT).is_some_and(|v| crate::conn_head::has_token(v, b"100-continue"));
         let connect = request.method() == axum::http::Method::CONNECT;
         let http11 = request.version() >= Version::HTTP_11;
+        let expects_continue = expects_continue(request);
         Turn(Some(Open {
             conn: peer.conn,
             turn,
@@ -2055,14 +2046,14 @@ mod tests {
     #[tokio::test]
     async fn lines_put_aside_are_back_on_the_request() {
         let conn = Arc::new(Conn::new(SERVER, None));
-        let name = HeaderName::from_static("x-one");
-        conn.set_head(
-            false,
-            vec![
+        let name = axum::http::HeaderName::from_static("x-one");
+        conn.set_beside(Beside {
+            aside: vec![
                 (name.clone(), HeaderValue::from_static("1")),
                 (name, HeaderValue::from_static("2")),
             ],
-        );
+            ..Beside::default()
+        });
         let mut request = Request::new(Body::empty());
         request.extensions_mut().insert(ConnectInfo(Peer {
             addr: SocketAddr::from(([127, 0, 0, 1], 1)),
@@ -2071,7 +2062,7 @@ mod tests {
         let _turn = Turn::begin(&mut request);
         let values: Vec<_> = request.headers().get_all("x-one").iter().collect();
         assert_eq!(values, ["1", "2"]);
-        assert!(conn.take_head().1.is_empty(), "taken once");
+        assert!(conn.take_beside().aside.is_empty(), "taken once");
     }
 
     #[test]
