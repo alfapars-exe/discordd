@@ -5,7 +5,7 @@
 //! fails is logged to the app log and left out without failing the
 //! request.
 
-use super::forms::{self, MAX_FILES, form_value};
+use super::forms::{self, MAX_FILES, StoreError, form_value};
 use super::internal;
 use crate::admin::applog::Level;
 use crate::auth::handlers::{body_limit, go_atoi, query_get, read_body, with_retry_after};
@@ -14,7 +14,7 @@ use crate::gojson::{self, Kind};
 use crate::goresp::{self, GoError, Obj, Sentinel, error_message};
 use crate::gotime;
 use crate::ratelimit::format_retry_message;
-use crate::uploads::multipart::{FilePart, parse_limited_n};
+use crate::uploads::multipart::{SpooledFile, parse_limited_n_spooled};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::http::{StatusCode, header};
 use sqlx::postgres::PgRow;
@@ -37,15 +37,16 @@ fn is_multipart(ctx: &Ctx) -> bool {
         .is_some_and(|v| v.as_bytes().starts_with(b"multipart/"))
 }
 
-/// FeedbackUploadService.Upload: the image on disk and its row, as the
-/// FeedbackAttachment JSON of the response (created_at is not read back).
+/// `fh.Open()` and FeedbackUploadService.Upload: the image on disk and its
+/// row, as the FeedbackAttachment JSON of the response (created_at is not
+/// read back).
 async fn upload(
     app: &App,
     ticket_id: &str,
     reply_id: Option<&str>,
-    part: &FilePart,
-) -> Result<String, GoError> {
-    let image = forms::store_image(
+    part: SpooledFile,
+) -> Result<String, StoreError> {
+    let (image, file) = forms::store_image(
         &app.admin.upload_dir,
         part,
         crate::media::limits::upload_max_size(),
@@ -53,25 +54,31 @@ async fn upload(
     )
     .await?;
     let id = crate::social::repo::new_uuid();
-    sqlx::query(
-        "INSERT INTO feedback_attachments (id, ticket_id, reply_id, filename, file_url, file_size, mime_type) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(&id)
-    .bind(ticket_id)
-    .bind(reply_id)
-    .bind(&image.filename)
-    .bind(&image.file_url)
-    .bind(image.file_size)
-    .bind(&image.mime_type)
-    .execute(&app.admin.pool)
-    .await
-    // Dropping `image` here removes the file, as Go does.
-    .map_err(|e| {
-        internal(
-            "failed to create feedback attachment record",
-            format!("failed to create feedback attachment: {e}"),
+    // The file is kept the moment the row is written, and removed when it
+    // is not.
+    file.record(async {
+        sqlx::query(
+            "INSERT INTO feedback_attachments (id, ticket_id, reply_id, filename, file_url, file_size, mime_type) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
-    })?;
+        .bind(&id)
+        .bind(ticket_id)
+        .bind(reply_id)
+        .bind(&image.filename)
+        .bind(&image.file_url)
+        .bind(image.file_size)
+        .bind(&image.mime_type)
+        .execute(&app.admin.pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            internal(
+                "failed to create feedback attachment record",
+                format!("failed to create feedback attachment: {e}"),
+            )
+        })
+    })
+    .await
+    .map_err(StoreError::Upload)?;
     let mut o = Obj::new().str("id", &id).str("ticket_id", ticket_id);
     if let Some(rid) = reply_id {
         o = o.str("reply_id", rid);
@@ -83,24 +90,56 @@ async fn upload(
         .str("mime_type", &image.mime_type)
         .str("created_at", "")
         .finish();
-    image.keep();
     Ok(json)
 }
 
+/// Which file loop: the ticket's or a reply's. Each has its own log texts.
+#[derive(Clone, Copy)]
+enum Files<'a> {
+    Ticket,
+    Reply(&'a str),
+}
+
+/// The app-log text of a file that was left out, for its sanitized name.
+/// pkg.ErrText of the error is its text with the secrets masked.
+fn failure_text(files: Files<'_>, ticket_id: &str, name: &str, error: &StoreError) -> String {
+    let redact = crate::redact::redact_secrets;
+    match (files, error) {
+        (Files::Ticket, StoreError::Open(text)) => {
+            format!("failed to open uploaded file {name}: {}", redact(text))
+        }
+        (Files::Ticket, StoreError::Upload(e)) => format!(
+            "failed to upload file {name} for ticket {ticket_id}: {}",
+            redact(&e.message())
+        ),
+        (Files::Reply(_), StoreError::Open(text)) => {
+            format!("failed to open reply attachment {name}: {}", redact(text))
+        }
+        (Files::Reply(_), StoreError::Upload(e)) => format!(
+            "failed to upload reply attachment {name}: {}",
+            redact(&e.message())
+        ),
+    }
+}
+
 /// The file loop of CreateTicket and parseAndCreateReply: each "files"
-/// part stored in turn; a failure is an error row in the app log
-/// (`failed` is its text up to the error) and the file is left out.
+/// part opened and stored in turn. A failure is an error row in the app
+/// log and the file is left out.
 async fn upload_all(
     app: &App,
     request_id: &str,
     user_id: &str,
     ticket_id: &str,
-    reply_id: Option<&str>,
-    files: &[FilePart],
-    failed: impl Fn(&str) -> String,
+    files: Files<'_>,
+    parts: Vec<SpooledFile>,
 ) -> Vec<String> {
+    let reply_id = match files {
+        Files::Ticket => None,
+        Files::Reply(id) => Some(id),
+    };
     let mut attachments = Vec::new();
-    for part in files {
+    for part in parts {
+        let name = crate::uploads::sniff::sanitize_filename(&part.filename);
         match upload(app, ticket_id, reply_id, part).await {
             Ok(json) => attachments.push(json),
             Err(e) => app.admin.app_log.log(
@@ -108,11 +147,7 @@ async fn upload_all(
                 "feedback",
                 Some(user_id),
                 None,
-                &format!(
-                    "{}: {}",
-                    failed(&crate::uploads::sniff::sanitize_filename(&part.filename)),
-                    crate::redact::redact_secrets(&e.message())
-                ),
+                &failure_text(files, ticket_id, &name, &e),
                 &std::collections::BTreeMap::new(),
                 request_id,
             ),
@@ -419,7 +454,7 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         }
         let (kind, kind_shown, subject, content, files) = if is_multipart(&ctx) {
             let max = crate::media::limits::upload_max_size();
-            let Ok(mut form) = parse_limited_n(&mut ctx, max, MAX_FILES).await else {
+            let Ok(mut form) = parse_limited_n_spooled(&mut ctx, max, MAX_FILES).await else {
                 return error_message(StatusCode::BAD_REQUEST, "invalid multipart form");
             };
             let kind = form_value(&ctx, &form, "type");
@@ -476,9 +511,8 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             &ctx.request_id,
             &user_id,
             &created.id,
-            None,
-            &files,
-            |name| format!("failed to upload file {name} for ticket {}", created.id),
+            Files::Ticket,
+            files,
         )
         .await;
         // FeedbackTicket: the fields without the user ones.
@@ -527,7 +561,7 @@ async fn reply(app: &App, ctx: &mut Ctx, user_id: &str, is_admin: bool) -> Resul
     let ticket_id = ctx.path_value("id");
     let (content, files) = if is_multipart(ctx) {
         let max = crate::media::limits::upload_max_size();
-        let Ok(mut form) = parse_limited_n(ctx, max, MAX_FILES).await else {
+        let Ok(mut form) = parse_limited_n_spooled(ctx, max, MAX_FILES).await else {
             return Err(GoError::new(Sentinel::BadRequest, "invalid multipart form"));
         };
         (
@@ -588,9 +622,8 @@ async fn reply(app: &App, ctx: &mut Ctx, user_id: &str, is_admin: bool) -> Resul
         &ctx.request_id,
         user_id,
         &ticket_id,
-        Some(&id),
-        &files,
-        |name| format!("failed to upload reply attachment {name}"),
+        Files::Reply(&id),
+        files,
     )
     .await;
     let mut o = Obj::new()
@@ -728,9 +761,10 @@ pub fn admin_status(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 status.as_str(),
                 "open" | "in_progress" | "resolved" | "closed"
             ) {
+                // The service's pkg.ErrText of the validation error.
                 return Err(GoError::new(
                     Sentinel::BadRequest,
-                    format!("invalid feedback status: {status}"),
+                    crate::redact::redact_secrets(&format!("invalid feedback status: {status}")),
                 ));
             }
             let r = sqlx::query(
@@ -752,4 +786,45 @@ pub fn admin_status(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             Err(e) => goresp::error(&e, &ctx.request_id),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The four log texts of handlers/feedback.go, with the error through
+    /// pkg.ErrText and the name as it is.
+    #[test]
+    fn a_left_out_file_has_gos_log_text() {
+        let open = StoreError::Open("open T\\multipart-1: gone token=abc".into());
+        let refused = StoreError::Upload(GoError::new(
+            Sentinel::BadRequest,
+            "only images are allowed (got: text/plain)",
+        ));
+        let failed = StoreError::Upload(GoError::chain(
+            Sentinel::Internal,
+            "failed to finalize file: close U\\a_b.png: password=x y",
+        ));
+        let text = |files, e| failure_text(files, "t1", "token=n.png", e);
+        assert_eq!(
+            text(Files::Ticket, &open),
+            "failed to open uploaded file token=n.png: open T\\multipart-1: gone token=***"
+        );
+        assert_eq!(
+            text(Files::Reply("r1"), &open),
+            "failed to open reply attachment token=n.png: open T\\multipart-1: gone token=***"
+        );
+        assert_eq!(
+            text(Files::Ticket, &refused),
+            "failed to upload file token=n.png for ticket t1: bad request: only images are allowed (got: text/plain)"
+        );
+        assert_eq!(
+            text(Files::Reply("r1"), &refused),
+            "failed to upload reply attachment token=n.png: bad request: only images are allowed (got: text/plain)"
+        );
+        assert_eq!(
+            text(Files::Ticket, &failed),
+            "failed to upload file token=n.png for ticket t1: failed to finalize file: close U\\a_b.png: password=*** y"
+        );
+    }
 }

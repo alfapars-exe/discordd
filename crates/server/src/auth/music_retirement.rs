@@ -1,7 +1,8 @@
 //! services.MusicRequesterRetirementObserver: what the auth service calls
 //! once an identity is retired (DeleteAccount, RemoveApplication), after the
 //! retirement committed and the identity's sessions, sockets and voice were
-//! revoked. Go wires the music bot service in as the observer
+//! revoked (`account::after_bound_session_revocation`, which waits for the
+//! voice session to end). Go wires the music bot service in as the observer
 //! (account_security_wiring.go: `WithAccountAnonymization(repo,
 //! deps.MusicRetirement)`); main.rs does the same here.
 //!
@@ -25,9 +26,11 @@ pub fn set_observer(observer: Observer) {
 }
 
 /// `s.musicRequesterRetirement.AnonymizeMusicRequester(id)`: a no-op without
-/// an observer, as Go's nil check. The request waits for it, as Go's does,
-/// but it runs as its own task: it works on context.Background() in Go, so
-/// a client that hangs up after the commit must not stop the publication.
+/// an observer, as Go's nil check. The request waits for it, as Go's does
+/// (for at most the observer's own time limits, music/service.rs). It works
+/// on context.Background() in Go, so nothing a client does stops it: the
+/// handlers that call this run in their own task (web::gate), and the
+/// observer is a task of its own besides, for any other caller.
 pub async fn anonymize_music_requester(id: &str) {
     let Some(observer) = OBSERVER.get() else {
         return;

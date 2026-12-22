@@ -10,6 +10,7 @@
 
 pub mod anniversary;
 pub mod delivery;
+mod godecode;
 pub mod recovery;
 pub mod resend;
 #[rustfmt::skip] // generated from pkg/email (Go's raw string templates)
@@ -276,6 +277,7 @@ impl Sender {
         description: &str,
         filename: &str,
         attachment: &[u8],
+        deadline: std::time::Instant,
     ) -> Result<(), SendError> {
         let text = format!(
             "Yeni tanılama raporu.\n\nBildiren: {reporter}\n\nAçıklama:\n{description}\n\n(Log paketi ektedir.)\n"
@@ -303,7 +305,7 @@ impl Sender {
         att.push('}');
         req.push_str(&format!(",\"attachments\":[{att}]}}\n"));
         self.client
-            .send(req, None, resend::CLIENT_TIMEOUT)
+            .send_until(req, None, Some(deadline))
             .await
             .map(|_| ())
             .map_err(|e| match e {

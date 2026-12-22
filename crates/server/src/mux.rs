@@ -310,10 +310,19 @@ impl Mux {
         set.join(", ")
     }
 
-    /// server.go findHandler for a non-CONNECT request. `escaped_path` is the
-    /// request path as sent; `raw_query` is appended to redirects.
+    /// server.go findHandler. `escaped_path` is the request path as sent;
+    /// `raw_query` is appended to redirects. A CONNECT path is matched as it
+    /// is: only the trailing-slash redirect applies to it, so the empty path
+    /// of `CONNECT host:port` is not found where any other method is sent
+    /// to "/".
     pub fn find(&self, method: &str, escaped_path: &str, raw_query: Option<&str>) -> Outcome {
-        let path = clean_path(escaped_path);
+        // findHandler: "CONNECT requests are not canonicalized".
+        let connect = method == "CONNECT";
+        let path = if connect {
+            escaped_path.to_string()
+        } else {
+            clean_path(escaped_path)
+        };
         let with_query = |p: &str| match raw_query {
             Some(q) if !q.is_empty() => format!("{p}?{q}"),
             _ => p.to_string(),
@@ -330,7 +339,7 @@ impl Mux {
                 return Outcome::Redirect(with_query(&slashed));
             }
         }
-        if path != escaped_path {
+        if !connect && path != escaped_path {
             return Outcome::Redirect(with_query(&path));
         }
         match found {
@@ -454,6 +463,36 @@ mod tests {
         assert_eq!(
             m.find("GET", "/api/files/a%2Fb/c", None),
             Outcome::Route(5, vec!["a/b/c".into()])
+        );
+    }
+
+    /// findHandler: "CONNECT requests are not canonicalized". Measured on
+    /// Go: `CONNECT host:port` (an empty path) and `CONNECT /api//health`
+    /// are 404, where GET is sent to the cleaned path.
+    #[test]
+    fn a_connect_path_is_not_cleaned() {
+        let m = mux();
+        assert_eq!(m.find("GET", "", None), Outcome::Redirect("/".into()));
+        assert_eq!(
+            m.find("GET", "", Some("x=1")),
+            Outcome::Redirect("/?x=1".into())
+        );
+        assert_eq!(m.find("CONNECT", "", None), Outcome::NotFound);
+        assert_eq!(m.find("CONNECT", "/", None), Outcome::NotFound);
+        assert_eq!(m.find("CONNECT", "/api//health", None), Outcome::NotFound);
+        assert_eq!(
+            m.find("CONNECT", "/api/auth/../health", None),
+            Outcome::NotFound
+        );
+        // What is left for CONNECT: the methods of a pattern its path
+        // matches as sent, with or without the subtree's slash.
+        assert_eq!(
+            m.find("CONNECT", "/api/health", None),
+            Outcome::MethodNotAllowed("GET, HEAD".into())
+        );
+        assert_eq!(
+            m.find("CONNECT", "/api/uploads", None),
+            Outcome::MethodNotAllowed("GET, HEAD".into())
         );
     }
 }

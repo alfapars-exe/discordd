@@ -744,11 +744,21 @@ impl Users {
                     if let Err(e) = &created {
                         errors.push(crate::logx::db_err_text(e));
                     }
-                    // Go never sets Actor on this notification: actor is null.
-                    if created.is_ok()
-                        && let Ok(Some(n)) = notify::created_json(db, &id, false).await
-                    {
-                        notify::create(&friend.user_id, &n);
+                    // The frame is the struct Create filled. Go never sets
+                    // Actor on it, and a failed read-back only leaves
+                    // created_at empty.
+                    if created.is_ok() {
+                        let created_at = notify::stored_created_at(db, &id).await;
+                        let n = notify::Built {
+                            id: &id,
+                            user_id: &friend.user_id,
+                            kind: "system",
+                            actor_id: Some(actor),
+                            payload: r#"{"action":"profile_update"}"#,
+                            created_at: &created_at,
+                            ..Default::default()
+                        };
+                        notify::create(&friend.user_id, &n.to_json());
                     }
                 }
             }

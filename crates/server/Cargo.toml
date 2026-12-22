@@ -21,6 +21,8 @@ sha2 = "0.11"
 base64 = "0.23"
 uuid = { version = "1.29", features = ["v4"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+# Already in the tree through tokio; named for the keep-alive probes net.Dialer sets.
+socket2 = { version = "0.6", features = ["all"] }
 # Already in the tree through axum; named for hyper::ext::ReasonPhrase.
 hyper = { version = "1", default-features = false, features = ["http1"] }
 subtle = "2"
@@ -32,6 +34,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 webpki-roots = "1"
 regex = { version = "1.13", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 flate2 = "1.1"
+idna = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [dev-dependencies]
