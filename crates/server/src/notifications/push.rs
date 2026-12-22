@@ -147,6 +147,34 @@ impl Built<'_> {
     }
 }
 
+/// The read-back that ends NotificationRepository.Create and
+/// CreateReactionIfAbsent: the stored `created_at` as database/sql hands a
+/// timestamptz to a string (RFC 3339 in UTC, which dbTextToRFC3339 passes
+/// through). It is best effort: a failed read leaves the empty string, and
+/// the writer still sends its notification.
+pub async fn stored_created_at(conn: &mut PgConnection, id: &str) -> String {
+    let sql = concat!(
+        "SELECT ",
+        crate::epoch_micros!("created_at"),
+        " FROM notifications WHERE id = $1"
+    );
+    match sqlx::query_scalar::<_, Option<i64>>(sql)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+    {
+        Ok(Some(Some(micros))) => crate::gotime::rfc3339_nano(micros),
+        _ => String::new(),
+    }
+}
+
+/// The actor a reaction notification carries: users.GetByID then
+/// ToPublicUser, or nil when the lookup fails.
+pub async fn actor_json(conn: &mut PgConnection, actor: &str) -> Option<String> {
+    let user = crate::auth::repo::user_by_id(conn, actor).await.ok()??;
+    Some(crate::messages::PublicUser::from_user(&user).to_json())
+}
+
 /// repository.dbTextToRFC3339: text shaped `YYYY-MM-DD HH:MM:SS` (SQLite's
 /// form, with or without a fraction) becomes RFC 3339 in UTC without the
 /// fraction; anything else passes through unchanged. PostgreSQL's

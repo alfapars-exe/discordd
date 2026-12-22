@@ -219,11 +219,23 @@ impl Social {
         )
         .await
         {
-            Ok(id) => match notify::created_json(&mut conn, &id, true).await {
-                Ok(Some(n)) => notify::create(&target.id, &n),
-                Ok(None) => {}
-                Err(e) => eprintln!("ERROR failed to read friend_request notification: {e}"),
-            },
+            // The frame is the struct Create filled, with the sender as
+            // actor; a failed read-back only leaves created_at empty.
+            Ok((id, payload)) => {
+                let created_at = notify::stored_created_at(&mut conn, &id).await;
+                let actor = crate::messages::PublicUser::from_user(&sender).to_json();
+                let n = notify::Built {
+                    id: &id,
+                    user_id: &target.id,
+                    kind: "friend_request",
+                    actor_id: Some(&sender.id),
+                    actor: Some(&actor),
+                    payload: &payload,
+                    created_at: &created_at,
+                    ..Default::default()
+                };
+                notify::create(&target.id, &n.to_json());
+            }
             Err(e) => {
                 eprintln!("ERROR failed to write friend_request notification: {e}");
                 crate::logx::Rec::error(
