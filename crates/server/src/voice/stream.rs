@@ -496,7 +496,7 @@ async fn deliver(
     let mut tx = conn.begin().await.map_err(|e| e.to_string())?;
     let out = deliver_tx(&mut tx, publication, server, channel, actor, recipient)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::logx::db_err_text(&e))?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(out)
 }

@@ -63,6 +63,8 @@ tokio-tungstenite = { version = "0.29", default-features = false }
 
 [dev-dependencies]
 hex = "0.4"
+# The paused clock (tokio::time::pause) for tests that measure deadlines.
+tokio = { version = "1.54", features = ["test-util"] }
 
 [profile.release]
 lto = "thin"

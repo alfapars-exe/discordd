@@ -193,9 +193,10 @@ The review's points and what was done:
 ## How it was verified
 
 `contract/parity/w8-admin.mjs`, Go on 9660 and Rust on 9670, fakes on
-9664/9674 (Resend) and 9668/9678 (LiveKit). **Result: identical except
-the `undecodable2xx` key**, which records the one difference this branch
-could not fix (see "What still differs"). Three Go runs gave the same bytes.
+9664/9674 (Resend) and 9668/9678 (LiveKit). **Result then: identical except
+the `undecodable2xx` key.** Three Go runs gave the same bytes. On the
+wave 13 base (8bd70514) that key matches too and the whole output is
+identical (see "Wave 13").
 
 Run against the build before the fixes (bbe653af), the same script
 differs in the time-limit case as well: the deletion answers after 14 s
@@ -204,7 +205,8 @@ both listeners then get a `music_bot_state`, and no log record is
 written. The reads right after a ban and a deletion in voice do not
 differ on that build: its separate task nearly always ran before the next
 request arrived. They guard the behaviour; they did not catch the old
-code, and nothing a client can observe reliably would.
+code, and nothing a client can observe reliably would. Since
+`server/w12-misc` unit tests do (see "Follow-ups" below).
 
 The script ends with exit code 1 and a `preconditionsFailed` list when a
 voice or music precondition did not hold: the listeners are in voice, the
@@ -302,6 +304,100 @@ password, reset and MFA state, Go reads it) passes.
 `cargo clippy --release --offline --all-targets -- -D warnings` and
 `cargo fmt --check` are clean.
 
+## Follow-ups (`server/w12-misc`)
+
+From the verification of this wave:
+
+- **The voice-disconnect await now has checks that fail without it.**
+  `account::after_bound_session_revocation` is `revoke_bound_sessions`
+  with the voice service passed in, and the ban's three steps are
+  `admin::users::end_banned_sessions`. `the_voice_session_is_gone_when_
+  revocation_returns` and `a_ban_ends_the_voice_session_before_it_goes_on`
+  seat a user in a voice service of their own and check the state is gone
+  when the call returns; they run on a one-thread runtime, where a
+  disconnect left to a task of its own has not run yet. Both fail when the
+  `.await` is replaced by `tokio::spawn` (checked).
+- **The two time limits of the requester anonymisation now have checks
+  that fail without them** (`music::service::tests`, on a fake database
+  that lets the pool log in and then never answers a statement):
+  `the_channels_share_one_deadline` (two channels whose requester reads
+  hang take 5 s together, the second failing at once; with a deadline per
+  channel it takes 10 s, checked) and `the_broadcast_has_its_own_time_limit`
+  (a channel touched only through the bot's last requester: its
+  publication is cut at 5 s; without that limit the call waits for the
+  pool's 30 s, checked). The tests live in `music/service.rs`; the code
+  under test is unchanged.
+- **Found on the way:** `music::repo::sanitize_pool` took a pooled
+  connection before `sanitize` looked at the tracks (fixed in wave 13, see
+  below).
+- **`mfa-login` and `reverse`** take other arguments than the one-server
+  scripts: `mfa-login.mjs <go-exe> <exe> <port>` (Go always enables MFA;
+  the second binary is the server under test) and `reverse.mjs
+  <writer-exe> <reader-exe> <port>`. Their header comments now give the
+  exact runs: `mfa-login` Go/Go against Go/Rust; `reverse` Go/Go against
+  Rust/Go and Go/Rust. They were not rerun in w12 (the fixture's client
+  certificates were gone then); wave 13 ran them, see below.
+
+## Wave 13 (`server/w12-misc` on 8bd70514)
+
+- **The undecodable 2xx answer is settled on the base.** The review's
+  point (Rust logged `undecodable provider response`) no longer holds in
+  the code this branch builds: since a5995b65 `email/resend.rs` `perform`
+  (`:195-198`) words the failure with `email::godecode::decode_error`
+  (`godecode.rs:18`), which gives Go's decoder texts (`EOF`, `unexpected
+  EOF`, `invalid character …`, `json: cannot unmarshal …`; Go
+  `admin_user_service.go:117-118`, resend-go v3.17.0 `resend.go:213`).
+  `w8-admin.mjs` on this branch, Go on 9780 and Rust on 9800, one after
+  the other: identical, the `undecodable2xx.logRows` included. Only the
+  notes were wrong; they are fixed above. `server/w12-net` (b8d09b41,
+  not merged here) goes further, with the order of a read error against a
+  syntax error for a body that stalls or is reset; nothing in this note
+  depends on it.
+- **`sanitize_pool` asks for no connection when no track names a
+  requester** (`music/repo.rs`), as `sanitizeMusicTracks` returns before
+  any query (`repository/music_requester_privacy.go:69-71`). Before, the
+  anonymisation's step that "reads no database" still waited for a pooled
+  connection outside its deadline, up to the pool's 30 s. Check:
+  `music::repo::tests::no_requester_needs_no_database` (a pool on a dead
+  port: the call must succeed without a requester and fail with one;
+  without the early return it fails, checked).
+- **The live-bot publication is covered**
+  (`music::service::tests::a_live_bot_is_marked_published_after_the_retirement`,
+  Go `services/music_requester_privacy.go:222-226`): a bot in its room
+  whose last requester retires is published to the channel's current
+  listener over a scripted Postgres (it answers the channel, membership,
+  channel and role reads by statement text), and the bot is then marked
+  `published_active`. Without the mark the test fails (checked).
+- **The two time-limit tests run on the test's clock.**
+  `the_channels_share_one_deadline` and
+  `the_broadcast_has_its_own_time_limit` use tokio's paused clock
+  (`start_paused`, the `test-util` feature as a dev-dependency only in
+  `Cargo.toml`): the clock moves only to the next timer when nothing can
+  run, so the time taken is exactly the limits that fired, 5 s, on any
+  machine. With a deadline per channel the first takes 10 s and fails;
+  without the broadcast's own limit the second runs into the test's 20 s
+  guard and fails (both checked).
+- **Runs on this branch** (Go on 9780, Rust on 9800, each server alone,
+  one after the other; outputs read, not only compared, since an empty
+  or errored output is a failed run):
+  - `mfa-login.mjs $GO $GO` against `$GO $RS`: identical (2214 bytes each:
+    setup, confirm, ten recovery codes, the MFA_REQUIRED / MFA_INVALID
+    answers, TOTP and recovery logins, replay refused, logout-all, refresh
+    reuse).
+  - `reverse.mjs $GO $GO` against `$RS $GO` and against `$GO $RS`: both
+    identical (330 bytes: the writer's five steps, the old password
+    refused, MFA required, TOTP and recovery logins, nine recovery codes
+    left, disable, the reset password's login).
+  - `w8-admin`: identical (118491 bytes), on the merge of 8bd70514 and on
+    the final build.
+  - `hub-rest`, `music`, `admin-delete`, `account`, `ownership`,
+    `lifecycle`, `admin`, `admin-badges-users`, `admin-feedback`: identical
+    on the final build. A first `hub-rest` run on the merge build is a
+    failed run: the Go server stopped answering about 17 s in and the
+    output ends in `"error": "TypeError: fetch failed"` (cause unknown;
+    the Windows Application log has no fault for it). Run again alone it
+    was identical.
+
 ## What still differs, and why
 
 - **The Resend client's known differences stay** (`email-notify-export.md`):
@@ -314,18 +410,6 @@ password, reset and MFA state, Go reads it) passes.
   `…: Post "<url>": provider rejected immutable email payload`; Rust
   leaves out the `Post "<url>": ` part. The notices carry no idempotency
   key, so the provider has no reason to answer this.
-- **A 2xx provider answer that does not decode.** Go logs the JSON
-  decoder's own text after `failed to send platform ban notification: `
-  (resend-go `Perform`, `resend.go:205-216`): `EOF` for an empty body,
-  `unexpected EOF` for a cut one,
-  `invalid character 'o' looking for beginning of value`,
-  `json: cannot unmarshal number into Go struct field SendEmailResponse.id of type string`,
-  `json: cannot unmarshal array into Go value of type resend.SendEmailResponse`.
-  Rust logs `undecodable provider response` for all five
-  (`src/email/resend.rs:177`). Which answers fail and which succeed is
-  the same. The file belongs to another change; the script's
-  `undecodable2xx` key differs until it is fixed there. The hard-delete
-  and server-delete notices share the code.
 - **The ban notice when the admin's client hangs up during the send.**
   Go sends with the request's context (`admin_user_service.go:117`), so
   the send is cancelled and one `failed to send ban notification email`
@@ -347,9 +431,12 @@ password, reset and MFA state, Go reads it) passes.
 - **Not compared with Go: a live music bot.** The Rust build has no audio
   (`music.md`, `NoMedia` in `src/music/mod.rs:364`), so the retirement of
   a requester of a playing bot (`music_requester_privacy.go:174-191`: the
-  current track and the bot's own user name) cannot be run against Go. A
-  unit test covers the in-memory part; paused queues are compared by the
-  script. The code path is the same function.
+  current track and the bot's own user name) cannot be run against Go.
+  Unit tests cover it instead: the in-memory part
+  (`retired_requester_is_tombstoned_in_live_and_restored_copies`) and,
+  since wave 13, the publication and the `published_active` mark
+  (`a_live_bot_is_marked_published_after_the_retirement`); paused queues
+  are compared by the script. The code path is the same function.
 - **Other callers of `hub::publish::disconnect_user`** still only start
   the voice disconnect (`hub.rs:749-757`), where Go's is complete before
   they go on: the session revocations in `auth/mod.rs:554` and `:720` and

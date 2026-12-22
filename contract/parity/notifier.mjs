@@ -10,7 +10,15 @@
 //    epoch rule (a refused or failed recipient is tried again, a recipient
 //    who had opted out is not), a recipient who is offline, the row, the
 //    frame, the unread counts, the inbox list, and the app_logs record of
-//    a failed run (bad recipient preferences; a lock that cannot be taken).
+//    a failed run (bad recipient preferences; a lock that cannot be taken,
+//    checked to be held while the run goes; a NULL updated_at on the
+//    actor's preferences row; a run whose 5 s run out while its insert
+//    waits on a lock, so one recipient fails with the statement's text and
+//    the next finds the deadline passed, and the cut statement is
+//    cancelled on the server: its SHARE locks are gone before the lock it
+//    waited behind is). The process log's closing line of each first
+//    connect ("user connected with status from pref_status") is read too:
+//    it comes after the run, and also when a reconnect skips the run.
 // 2. Each notification_create frame as sent, with nothing hidden but ids
 //    and the digits of times: a time keeps its layout ("T" or a space, the
 //    zone as written) and its precision (none, up to microseconds, finer).
@@ -19,14 +27,30 @@
 // 3. Group notifications go out before the delivery transaction commits: a
 //    commit that fails (a deferred trigger refuses it) still delivers the
 //    frames, and the failure is logged.
+// 4. An inbox insert the database refuses, for friend_request and
+//    profile_update: the logged error carries notificationRepo.Create's
+//    "failed to create notification: " prefix.
+// 5. The server is stopped (CTRL_BREAK through tools/ctrlrun.rs) while a
+//    run's insert waits behind a lock: Stop cancels the run's context and
+//    pgx cancels the statement on the server, so the run's SHARE locks go
+//    away soon after the signal, long before the lock it waited behind or
+//    the run's own 5 s; a statement left running keeps them until the
+//    holder commits. pgx's cancel is asynchronous (asyncClose), and an idle
+//    Go server exits about 0.2 s after the signal, before it lands; so a
+//    request whose body is still arriving keeps the stop in its HTTP drain
+//    meanwhile, as on any server with work in flight
+//    (parity-notes/w9-notifier.md, "Wave 13b").
 // Usage: node contract/parity/notifier.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { spawn } from "node:child_process";
+import net from "node:net";
+import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
 import { diskNames, wsClients } from "./wsclient.mjs";
 
 const [exe, port] = process.argv.slice(2);
-const h = await open(exe, port);
+// Under the console launcher, for the stop of section 5.
+const h = await open(exe, port, { wrap: ctrlrun() });
 const { q, call, anon, label, users, as } = h;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -46,7 +70,7 @@ const J = (method, path, body, u) => call(method, path, body === undefined ? und
 const ws = wsClients(h, port);
 const out = {};
 try {
-  const names = ["alice", "bob", "carol", "dave", "erin", "frank", "hank"];
+  const names = ["alice", "bob", "carol", "dave", "erin", "frank", "hank", "ivan", "judy", "kim"];
   await h.register(names);
   const id = (u) => users[u].id;
   const nameOf = (uid) => names.find((u) => users[u].id === uid) ?? uid;
@@ -62,6 +86,11 @@ try {
   prefs("dave", ON); prefs("erin", ON); prefs("hank", ON);
   prefs("frank", `{"notifications":{"onlineFriendNotifications":"yes"}}`);
   q(`UPDATE users SET is_platform_banned=1 WHERE id='${id("erin")}'`);
+  // ivan's two friends, both opted in: whichever comes first, the run
+  // reads the same.
+  friend("ivan", "judy"); friend("kim", "ivan");
+  const BOTH = `{"notifications":{"onlineFriendNotifications":true,"profileUpdateNotifications":true}}`;
+  prefs("judy", BOTH); prefs("kim", BOTH);
 
   // ---- observation
   const listeners = {};
@@ -93,7 +122,24 @@ try {
   const logs = () => JSON.parse(times(anon(ids(q(`SELECT coalesce(json_agg(t ORDER BY t.message, t.metadata), '[]') FROM (
     SELECT level, category, user_id, message, metadata, event_code, component, error_kind, occurrence_count FROM app_logs
     WHERE created_at > '${since}'::timestamptz AND (message LIKE 'online friend%' OR message LIKE 'committed group inbox%')) t`) || "[]"))
-    .replace(/\\"duration_ms\\":\\"\d+\\"/g, '\\"duration_ms\\":\\"N\\"')));
+    .replace(/\\"duration_ms\\":\\"\d+\\"/g, '\\"duration_ms\\":\\"N\\"')))
+    // The rows' order once masked: the database's order follows the raw
+    // ids and durations, which differ from run to run.
+    .map((r) => [JSON.stringify([r.message, r.metadata]), r]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map((p) => p[1]);
+  // The process log of alice's first connects since the last look, in order:
+  // a failed run's record, and the closing line with its status. The
+  // closing line comes after the run, also when the run is skipped.
+  let lineMark = h.log().length;
+  const connectLines = () => {
+    const text = h.log().slice(lineMark);
+    lineMark += text.length;
+    return text.split(/\r?\n/).filter((l) => l.includes(id("alice"))).flatMap((l) => {
+      if (l.includes("online friend notification failed")) return ["run failed"];
+      if (l.includes("user connected as invisible")) return ["connected as invisible"];
+      if (l.includes("user connected with status from pref_status")) return [`connected ${/ status=(\S+)/.exec(l)?.[1]}`];
+      return [];
+    });
+  };
   const say = (c, status, extra = {}) => c.send({ op: "presence_update", d: { status, ...extra } });
 
   // ---- 1. the notifier
@@ -105,6 +151,7 @@ try {
   n.firstConnect = await look();
   n.firstConnectInbox = await inbox("bob");
   n.firstConnectLogs = logs();
+  n.firstConnectLines = connectLines();
   prefs("frank", "{}");
 
   // The same epoch: other visible statuses and an automatic idle tell
@@ -140,6 +187,7 @@ try {
   await sleep(1500);
   a1 = await ws.open("alice");
   n.reconnectInGrace = await look();
+  n.reconnectInGraceLines = connectLines();
   say(a1, "dnd");
   n.afterReconnectDnd = await look();
 
@@ -150,6 +198,7 @@ try {
   n.wentOffline = await look(200);
   a1 = await ws.open("alice");
   n.connectAsDnd = await look();
+  n.connectAsDndLines = connectLines();
 
   // An invisible connection tells nobody; becoming visible does.
   say(a1, "offline");
@@ -159,6 +208,7 @@ try {
   await look(200);
   a1 = await ws.open("alice");
   n.connectInvisible = await look();
+  n.connectInvisibleLines = connectLines();
   say(a1, "online");
   n.invisibleToOnline = await look();
 
@@ -207,16 +257,78 @@ try {
   const container = process.env.HICHAT_E2E_PG_CONTAINER;
   const dbName = q("SELECT current_database()");
   const holder = spawn("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-c",
-    "BEGIN; LOCK TABLE friendships IN ROW EXCLUSIVE MODE; SELECT pg_sleep(4); COMMIT;"], { stdio: "ignore" });
+    "BEGIN; LOCK TABLE friendships IN ROW EXCLUSIVE MODE; SELECT pg_sleep(6); COMMIT;"], { stdio: "ignore" });
   const released = new Promise((r) => holder.on("exit", r));
-  for (let i = 0; i < 40 && q(`SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='friendships' AND l.mode='RowExclusiveLock'`) === "0"; i++) await sleep(50);
+  const held = (table, mode) => q(`SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='${table}' AND l.mode='${mode}' AND l.granted`) !== "0";
+  const waitHeld = async (table, mode) => {
+    for (let i = 0; i < 100; i++) {
+      if (held(table, mode)) return true;
+      await sleep(50);
+    }
+    throw new Error(`the ${mode} on ${table} was never taken`);
+  };
+  n.lockSeen = await waitHeld("friendships", "RowExclusiveLock");
   say(a1, "offline");
   await sleep(500);
   say(a1, "online");
   n.lockHeld = await look(1500);
-  await released;
+  // Still held after the run: the failure above is the lock's.
+  n.lockStillHeldAfterRun = held("friendships", "RowExclusiveLock");
+  if (!n.lockStillHeldAfterRun) throw new Error("the friendships lock ended before the run was seen");
+  const code = await released;
+  if (code !== 0) throw new Error(`the friendships lock holder exited ${code}`);
   say(a1, "idle");
   n.lockReleased = await look();
+
+  // ivan: a first connection tells judy and kim.
+  const iv = await ws.open("ivan");
+  n.ivanFirst = await look();
+  // A NULL updated_at on the actor's own preferences row: prefs.Get cannot
+  // scan it, so the run fails before anyone is tried.
+  prefs("ivan", "{}");
+  q(`UPDATE user_preferences SET updated_at=NULL WHERE user_id='${id("ivan")}'`);
+  say(iv, "offline");
+  await sleep(600);
+  say(iv, "online");
+  n.actorNullUpdatedAt = await look();
+  q(`UPDATE user_preferences SET updated_at=${T} WHERE user_id='${id("ivan")}'`);
+  // The run's 5 s run out while its insert waits behind a lock on the
+  // inbox table: the recipient tried counts as failed with the statement's
+  // text, and the next one meets the passed deadline, which is joined
+  // under it.
+  const holder2 = spawn("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-c",
+    "BEGIN; LOCK TABLE notifications IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(10); COMMIT;"], { stdio: "ignore" });
+  const released2 = new Promise((r) => holder2.on("exit", r));
+  n.deadlineLockSeen = await waitHeld("notifications", "AccessExclusiveLock");
+  say(iv, "offline");
+  await sleep(600);
+  say(iv, "online");
+  // While the insert waits, its transaction holds the SHARE locks of the
+  // guarded write. At the deadline pgx cancels the statement on the server
+  // (pgconn asyncClose), so they go away then, well before the holder
+  // commits; a statement left running would keep them until it does.
+  const guardLocks = () => q(`SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    WHERE l.pid<>pg_backend_pid() AND ((c.relname IN ('account_lifecycle','friendships','user_preferences') AND l.mode='ShareLock')
+    OR (c.relname='notifications' AND NOT l.granted))`);
+  const started = Date.now();
+  let taken = false, gone = false;
+  while (Date.now() - started < 6000) {
+    const now = guardLocks() !== "0";
+    if (now) taken = true;
+    else if (taken) gone = true;
+    if (gone) break;
+    await sleep(100);
+  }
+  n.deadlineGuardLocksTaken = taken;
+  n.deadlineGuardLocksGoneBeforeHolderEnds = gone;
+  while (Date.now() - started < 6000) await sleep(100);
+  n.deadlineLockHeldPastRun = held("notifications", "AccessExclusiveLock");
+  if (!n.deadlineLockHeldPastRun) throw new Error("the notifications lock ended before the run's deadline");
+  const code2 = await released2;
+  if (code2 !== 0) throw new Error(`the notifications lock holder exited ${code2}`);
+  n.deadline = await look();
+  iv.end();
+  await sleep(300);
 
   // The counts and the list after all of it, and the acknowledgement.
   n.finalInbox = await inbox("bob");
@@ -281,8 +393,70 @@ try {
   await sleep(1500);
   c.logs = logs().filter((r) => r.message.startsWith("committed group inbox"));
 
+  // ---- 4. an inbox insert the database refuses
+  const r4 = (out.refusedInsert = {});
+  q(`CREATE FUNCTION parity_refuse_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN RAISE EXCEPTION 'parity: insert refused'; END $$;
+     CREATE TRIGGER parity_refuse_insert BEFORE INSERT ON notifications FOR EACH ROW
+       WHEN (NEW.kind = 'friend_request' OR NEW.payload::text LIKE '%profile_update%') EXECUTE FUNCTION parity_refuse_insert();`);
+  r4.request = sum(await J("POST", "/api/friends/requests", { username: "carol" }, "judy"));
+  r4.rename = sum(await J("PATCH", "/api/users/me/profile", { display_name: "Ivan" }, "ivan"));
+  r4.seen = await look();
+  q(`DROP TRIGGER parity_refuse_insert ON notifications; DROP FUNCTION parity_refuse_insert();`);
+  await sleep(1500);
+  r4.logs = JSON.parse(times(anon(ids(q(`SELECT coalesce(json_agg(t ORDER BY t.message, t.metadata), '[]') FROM (
+    SELECT level, category, user_id, message, metadata, event_code, component, error_kind FROM app_logs
+    WHERE created_at > '${since}'::timestamptz AND message IN ('failed to write friend_request notification', 'failed to notify profile update')) t`) || "[]"))));
+  if (r4.logs.length < 2) throw new Error("the refused inserts were not logged");
+
   // runtime_telemetry belongs to the runtime stats logger.
   out.tables = h.tables().replace(/runtime_telemetry=\d+,/, "");
+
+  // ---- 5. a stop while a run waits on a lock
+  const s5 = (out.stopDuringRun = {});
+  // A request whose body never completes: the stop waits in its HTTP drain
+  // (up to five seconds) until the socket goes below.
+  const slow = net.connect(Number(port), "127.0.0.1");
+  slow.on("error", () => {});
+  await new Promise((r) => slow.on("connect", r));
+  slow.write(`POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"a":`);
+  await sleep(300);
+  // bob is opted in; a new epoch of alice's tries him first or after
+  // others, and his insert waits behind the inbox table's lock.
+  const holder3 = spawn("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-c",
+    "BEGIN; LOCK TABLE notifications IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(15); COMMIT;"], { stdio: "ignore" });
+  let holder3Ended = false;
+  const released3 = new Promise((r) => holder3.on("exit", (c) => { holder3Ended = true; r(c); }));
+  s5.lockSeen = await waitHeld("notifications", "AccessExclusiveLock");
+  say(a1, "offline");
+  await sleep(600);
+  say(a1, "online");
+  const runAt = Date.now();
+  let taken3 = false;
+  while (Date.now() - runAt < 3000 && !(taken3 = guardLocks() !== "0")) await sleep(50);
+  s5.guardLocksTaken = taken3;
+  if (!taken3) throw new Error("the run never waited on the inbox lock");
+  // The signal, well inside the run's 5 s.
+  const proc = h.proc();
+  let exitedAt = null, exitCode = null;
+  const exited = new Promise((r) => proc.once("exit", (c) => { exitedAt = Date.now(); exitCode = c; r(); }));
+  const signalAt = Date.now();
+  proc.stdin.write("break\n");
+  let goneAt = null;
+  while (Date.now() - signalAt < 9000 && !holder3Ended) {
+    if (guardLocks() === "0") { goneAt = Date.now(); break; }
+    await sleep(100);
+  }
+  s5.guardLocksGoneBeforeHolderEnds = goneAt !== null;
+  // Before the run's own deadline could have cut the statement.
+  s5.guardLocksGoneBeforeRunDeadline = goneAt !== null && goneAt - runAt < 4500;
+  s5.lockHeldWhenSeen = held("notifications", "AccessExclusiveLock");
+  slow.destroy();
+  await Promise.race([exited, sleep(30000)]);
+  s5.exitCode = exitCode;
+  s5.exitedBeforeHolderEnds = exitedAt !== null && !holder3Ended;
+  const code3 = await released3;
+  if (code3 !== 0) throw new Error(`the notifications lock holder exited ${code3}`);
 } finally {
   ws.closeAll();
 }

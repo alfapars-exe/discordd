@@ -197,7 +197,8 @@ Unit tests (`cargo test --release --offline`, 331 passed):
   `the_row_keeps_or_removes_the_file` (kept once the insert returned,
   whatever happens after; removed when the insert fails or is abandoned),
   `write_failures_have_gos_texts_and_remove_the_file` (create, write, short
-  write, read and close failures), `a_stored_file_is_flushed`,
+  write, read and close failures), `a_stored_file_is_whole_after_its_close`
+  (was `a_stored_file_is_flushed`), `finalize_is_the_close_on_a_pipe` (Unix),
   `names_and_create_failures`, `path_error_text`, `field_forms`.
 - `admin::feedback`: `a_left_out_file_has_gos_log_text` (the four log
   texts).
@@ -212,6 +213,19 @@ or the handlers changed: `admin-feedback`, `admin`, `multipart-sends`,
 `uploads-cleanup`, `applog-http`, `timeouts`: identical. `path-ids`:
 identical apart from the known 30-against-31-second cooldown text (two
 lines).
+
+## Wave 13 runs (`server/w12-misc` on 8bd70514)
+
+Go on 9780 and Rust on 9800, each server alone, one after the other, on
+the final build: `forms` identical except its `knownDifferences` (the same
+10 lines as before: `Connection: close` and the temp files left by an
+over-cap body); `uploads-avatar`, `uploads-serve`, `uploads-expressions`,
+`uploads-cleanup`, `uploads-cleanup-bound`, `media-uploads`,
+`multipart-sends`, `groups`, `dms`, `admin-feedback`: identical. All of
+them but `forms` and `admin-feedback` were also run on the plain merge of
+8bd70514 before any change: identical as well, except one `dms` run whose
+rate-limit wait read 5 s in Go and 4 s in Rust; run again alone it was
+identical.
 
 ## What still differs, and why
 
@@ -247,17 +261,24 @@ Seen by the script (`knownDifferences` in `forms.mjs`):
 
 Not seen by the script:
 
-- **`failed to finalize file` is an fsync.** Go reports what `Close`
-  returns. Rust's std reports nothing from a close, and the crate has no
-  `unsafe` to call the system's close itself, so `Dest::finalize` calls
-  `File::sync_data` before the file is dropped: that is where the system
-  reports a write that did not reach the disk. The text is Go's
-  (`failed to finalize file: close {path}: {system text}`) and the file is
-  removed, as in Go. Two consequences: every stored feedback or report
-  image costs one flush to the device, and a flush can fail where Go's
-  close would have succeeded (the error would then show up later, or
-  never, in Go). The form's temp file is not flushed that way; tokio's
-  `flush` on it reports a failed write, which refuses the form as Go's
+- **`failed to finalize file` is the close.** Go reports what `Close`
+  returns. Since `server/w12-misc`, `Dest::finalize` takes the handle out
+  of the std File and closes it itself (`close(2)`, or `CloseHandle` on
+  Windows, as os.File.Close does) and returns that result; there is no
+  flush to the device any more. The text is Go's (`failed to finalize
+  file: close {path}: {system text}`) and the file is removed, as in Go.
+  No script makes a close fail; `finalize_is_the_close` shows that a
+  handle a flush would fail on closes fine and that the file is gone from
+  the handle at once. That test only bites on Windows (fdatasync on a
+  read-only file succeeds on Linux), so wave 13 adds
+  `finalize_is_the_close_on_a_pipe` (`#[cfg(unix)]`): the write end of a
+  pipe closes fine, and fdatasync on it fails with EINVAL, so a finalize
+  that flushed fails there. Run on Linux (local `rust:1.99.1-bookworm`
+  container, no network, wave 13b): the whole suite passes, 516 passed and
+  2 ignored; with `finalize` changed back to `sync_data()` this test alone
+  fails, with `Os { code: 22, kind: InvalidInput }`, while
+  `finalize_is_the_close` still passes. The form's temp file is closed by tokio; its
+  `flush` reports a failed write, which refuses the form as Go's
   `file.Close()` error does.
 - **Database error text in a log row.** If the attachment row cannot be
   written, the logged message ends with the driver's error text, which is
@@ -279,9 +300,63 @@ Not seen by the script:
 - **Quoted-printable corners that depend on Go's buffer state.** A final
   line of exactly 4096 bytes with no line end is accepted or refused in Go
   depending on where its bufio buffer happens to be filled; Rust refuses
-  it. A part without a name is passed over undecoded in both, but Go's
-  `Part.Close` still runs the decoder over it and stops quietly at the
-  first error; nothing of that is visible.
+  it. A part without a name: the next part closes it with `Part.Close`,
+  which runs the decoder over it and stops quietly at the first error.
+  What the decoder's 4096-byte bufio.Reader had not taken stays in the
+  stream, and the next `nextPart` refuses it ("unexpected line"). The
+  decoder has always taken the failing line whole and at most 4096 bytes
+  from its start, so Rust (`QuotedSkip`) refuses the form when the part
+  goes on past the failing line's start plus 4096 bytes and keeps it when
+  the failing line ends the part (also for a line that fills the 4096
+  bytes exactly with no line end: the reader has then taken all of it).
+  Between those two, how much Go's reader had taken depends on the reads
+  that fed it, and Rust keeps the form there. Go-produced vectors for both
+  clear sides (`qp_no_name_*` in `uploads/multipart.rs`) and `forms.mjs`
+  `ticketQuoted.noNameLong` / `noNameLongLastLine` (a part over 8 KiB
+  whose first or last line fails) check it.
+
+  **The middle zone, measured (wave 13).** The zone is: the part goes on
+  after the line the decoder failed on, but ends no more than 4096 bytes
+  after that line's start. Go's answer there is not a property of the
+  form, even for a request written in one piece. The decoder's first
+  fill is `partReader.Read` (`mime/multipart/multipart.go:206-239`), which
+  hands over only what `mr.bufReader` (`multipart.go:134`, 4096 bytes)
+  already holds before the boundary. That buffer is filled from the body,
+  and the body's first bytes come out of the connection's own 4096-byte
+  `bufio.Reader` after the request head (net/http `server.go:2059` and
+  `:897-906`, `bufio.NewReader`; `bufio.Reader.Read` returns only what is
+  buffered). So the split depends on the length of the request head,
+  on the fields before the part, and on how the bytes arrived. The probe
+  `C:/Users/PARS/Desktop/PROJELER/HiChat/.deps/scratch-backup/misc/qp-zone-probe.mjs`
+  (a scratch file, not in the repository; copy it next to `harness.mjs`
+  to run it; its outputs `qp-go.json` and `qp-rs.json` are beside it)
+  sends a feedback ticket whose form starts with a
+  nameless quoted-printable part of N body bytes and a failing 5-byte
+  first line (`==\x01\r\n`), to hichat-go.exe and to Rust, on a raw
+  socket. Go's answers (201 = kept, 400 = refused); Rust gave 201 in
+  every cell:
+
+  | N | one write | + 1500-byte header | + 3000-byte header | + 2000-byte field first | 512-byte writes | head, 60 bytes, rest |
+  |---|---|---|---|---|---|---|
+  | 200 | 201 | 201 | 201 | 201 | 201 | 201 |
+  | 2000 | 201 | 201 | 400 | 400 | 400 | 201 |
+  | 3500 | 201 | 400 | 400 | 400 | 400 | 201 |
+  | 4000 | 400 | 400 | 400 | 400 | 400 | 201 |
+  | 4096 | 400 | 400 | 400 | 400 | 400 | 400 |
+
+  The same body flips between 201 and 400 with nothing but a longer
+  header, so a rule computed from the multipart body alone cannot match
+  Go, and Rust does not see the request head's byte length (hyper parses
+  it away). Not ported; the difference is this zone. In practice: a
+  client that sends a nameless quoted-printable part (browsers never do)
+  with an undecodable line, a part no longer than 4096 bytes past that
+  line. A part of exactly 4096 bytes from the failing line's start was
+  refused in every way it was sent to Go. Go keeps it only when the one
+  read that brought the failing line's end also brought the rest of the
+  part, which needs `mr.bufReader`'s 4096-byte window to line up with the
+  part exactly (`scanUntilBoundary`, `multipart.go:251-293`, may hand over
+  everything it holds when no boundary is in view). That is possible, so
+  it belongs to the zone too, and Rust keeps it.
 - **A handler that is no longer waited for.** Every handler runs in its own
   task now (`web::detached`, `parity-notes/w6-conn.md`), so a client that
   goes away no longer drops a handler between the file and its row. In Go

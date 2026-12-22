@@ -21,13 +21,15 @@
 //! A proxy value that does not parse as a URL with a scheme and a host is
 //! read again as `http://` + value; one that fails both ways is no proxy.
 //!
-//! What Go does and this does not: IDNA. Go turns a non-ASCII host name
-//! into its `xn--` form before it compares or dials; here it is compared
-//! as written.
+//! A non-ASCII host name, in the request URL or in a NO_PROXY domain entry,
+//! is compared in its `xn--` form, as Go's idnaASCII gives it
+//! (`idna.Lookup.ToASCII`, here `gohttp::idna::lookup_to_ascii`); a name
+//! that does not convert is compared as written.
 //!
 //! Vectors from Go: tests/httpproxy_go_vectors.json, written by
 //! tools/httpproxy-vectors.go.
 
+use crate::gohttp::idna;
 use crate::msgextras::gourl::{self, Url};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -342,6 +344,7 @@ impl Config {
             if match_host {
                 phost.insert(0, '.');
             }
+            phost = idna_ascii(&phost);
             f.domain_matchers.push(Matcher::Domain {
                 host: phost,
                 port: pport,
@@ -363,10 +366,20 @@ pub fn scheme_port(scheme: &[u8]) -> &'static str {
     }
 }
 
-/// httpproxy's canonicalAddr: the URL's host with a port, the scheme's when
-/// the URL names none (http, https and socks5 only).
+/// idnaASCII: an ASCII name as it is, any other through idna.Lookup's
+/// ToASCII; the name as written when that fails.
+pub fn idna_ascii(host: &str) -> String {
+    match idna::lookup_to_ascii(host.as_bytes()) {
+        Ok(v) => String::from_utf8_lossy(&v).into_owned(),
+        Err(()) => host.to_string(),
+    }
+}
+
+/// httpproxy's canonicalAddr: the URL's host, in its IDNA form, with a
+/// port, the scheme's when the URL names none (http, https and socks5
+/// only).
 fn canonical_addr(url: &Url) -> String {
-    let host = String::from_utf8_lossy(&url.hostname()).into_owned();
+    let host = idna_ascii(&String::from_utf8_lossy(&url.hostname()));
     let mut port = String::from_utf8_lossy(&url.port()).into_owned();
     if port.is_empty() {
         port = match url.scheme.as_slice() {

@@ -29,9 +29,15 @@ const MFA_SETUP_TTL: i64 = 10 * 60;
 /// this returns the session is gone, as in Go: a caller's next broadcast or
 /// publication, and the next read of the voice states, come after it.
 pub(crate) async fn after_bound_session_revocation(user_id: &str) {
+    revoke_bound_sessions(crate::voice::get(), user_id).await;
+}
+
+/// The body of `after_bound_session_revocation`, with the voice service
+/// given (the tests give their own).
+async fn revoke_bound_sessions(voice: Option<std::sync::Arc<crate::voice::Voice>>, user_id: &str) {
     crate::permcache::invalidate_user(user_id);
     publish::disconnect_user(user_id);
-    if let Some(voice) = crate::voice::get() {
+    if let Some(voice) = voice {
         voice.disconnect_user(user_id).await;
     }
 }
@@ -602,8 +608,62 @@ impl super::Auth {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A voice service on a pool that never connects, with `user` seated in
+    /// a channel.
+    pub(crate) fn voice_with_seated(user: &str) -> std::sync::Arc<crate::voice::Voice> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        let voice = std::sync::Arc::new(crate::voice::Voice::new(
+            pool.clone(),
+            [0; 32],
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            crate::audit::Audit::start(pool.clone()),
+            crate::admin::applog::AppLog::start(pool),
+        ));
+        voice.lock().st.states.insert(
+            user.to_string(),
+            crate::voice::state::VoiceState {
+                user_id: user.to_string(),
+                channel_id: "c1".into(),
+                server_id: "s1".into(),
+                username: "u".into(),
+                display_name: String::new(),
+                avatar_url: String::new(),
+                is_muted: false,
+                is_deafened: false,
+                is_streaming: false,
+                is_server_muted: false,
+                is_server_deafened: false,
+                last_activity: std::time::Instant::now(),
+                joined_at: std::time::SystemTime::now(),
+                usage_session_id: String::new(),
+                channel_generation: 0,
+                livekit_instance_id: String::new(),
+                livekit_is_cloud: false,
+                force_moved: false,
+                session: 1,
+            },
+        );
+        voice
+    }
+
+    /// voiceKit.DisconnectUser returns with the voice state gone, and so
+    /// does the revocation: on this one-thread runtime a disconnect left to
+    /// a task of its own would not have run yet.
+    #[tokio::test]
+    async fn the_voice_session_is_gone_when_revocation_returns() {
+        let voice = voice_with_seated("revoked-user");
+        assert!(voice.user_state("revoked-user").is_some());
+        revoke_bound_sessions(Some(voice.clone()), "revoked-user").await;
+        assert!(voice.user_state("revoked-user").is_none());
+    }
 
     #[test]
     fn base32_matches_go_nopad() {
