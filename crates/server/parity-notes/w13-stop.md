@@ -1,6 +1,7 @@
 # Wave 13: the stop sequence and statement cancellation (review follow-ups)
 
-Branch `server/w13-stop`, from `8bd70514`. It closes the minor points of
+Branch `server/w13-stop` from `8bd70514`, settled after its review on
+`server/w13-stop-settle`. It closes the minor points of
 `reviews/w12-shutdown.json` and `reviews/w12-export-time.json` that concern
 the stop and `pgcancel`. Each item below gives the Go source it follows and
 the check that fails without the change.
@@ -29,7 +30,10 @@ once the closed queue is empty.
 
 Checks:
 - unit test `voice::ops::tests::an_enqueue_racing_the_stop_is_never_counted_as_dropped`
-  (200 rounds of four senders racing one stop);
+  (200 rounds of four senders racing one stop, after which the receiver
+  closes, as the worker does; every update reported as queued must be in
+  the queue and none counted as dropped). With an enqueue that checks and
+  sends without holding the lock it fails (`left: 1, right: 0`);
 - `a_full_queue_counts_and_a_stopped_writer_does_not`;
 - `shutdown.mjs` `windowTimeout` (record text, stop within 3..7.5 s, no
   UPDATE waiting at 8 s).
@@ -64,13 +68,23 @@ Checks:
   (`cancel(); <-done`).
 - **`cancel_only`:** stop cancels and does not wait.
 
-Workers whose Go loop logs a batch cut by the cancel now see the cancel:
+Workers whose Go loop logs a batch cut by the cancel see the cancel. Every
+repository call of a batch runs through `pgcancel::under` (`CallCtx` when
+a batch makes several), the port of the `context.WithTimeout` Go gives the batch:
+- the call in flight when the context ends fails with pgconn's text
+  (`context canceled`, `timeout: context deadline exceeded`), and its
+  statement is cancelled on the server;
+- every later call is refused with `ctx.Err()` (`context deadline
+  exceeded`), as database/sql refuses an ended context;
+- the worker's own error paths then build Go's text.
 
 | Worker | Go | Rust |
 | --- | --- | --- |
-| e-mail delivery | `email_delivery.go:291-312`. The stop only cancels (`once.Do(cancel)`, no wait). The batch fails step by step under the cancelled `batchCtx`, and `email delivery batch incomplete` is logged with `delivered` and the joined texts. | `cancel_only`. `deliver_batch` runs every repository call and the send through `Ctx::step`, which fails the call once the context (stop or 45 s) has ended. The existing error paths then join Go's texts (for example `email delivery retry persistence failed` once per remaining job). The deadline case also stops being a flat `context deadline exceeded` with `delivered=0`. |
-| message reminders | `reminder_service.go:181-222`. Cancel and wait; `DeliverDue` fails and logs `reminder delivery failed`. | `cooperative`. The stop during `DeliverDue` logs the warning with `context canceled`. |
-| channel notifications | `channel_message_notification_worker.go:114-136`. Cancel and wait; `channel notification batch failed`. | `cooperative`. The stop during a batch logs the error with `context canceled`. This approximates the text, as the 15 s case already did. Go's text depends on the step (for example `read channel notification preferences: context canceled (also failed to schedule retry: context canceled)`). |
+| e-mail delivery, 45 s | `email_delivery.go:291-312`. The stop only cancels, without waiting. `email delivery batch incomplete` is logged with `delivered` and one joined text per failed step. | `cancel_only`. |
+| message reminders, 10 s | `reminder_service.go:181-222`. Cancel and wait. `reminder delivery failed`. | `cooperative`. |
+| channel notifications, 15 s | `channel_message_notification_worker.go:114-140`, `failBatch` `:107-112`. Cancel and wait. `channel notification batch failed`, with the step's prefix and `(also failed to schedule retry: ...)`. | `cooperative`. |
+| channel delivery, 10 s a tick | `channel_delivery.go:176, 208-288`. Cancel and wait. The claim is silent on a stop and logged on the deadline. A cut publication logs `channel outbox retry scheduling failed`, a cut acknowledgement `channel outbox acknowledgement failed`. The viewers are resolved under `BroadcastContext`, which the stop does not cut. | `cooperative`. |
+| DM delivery, 10 s a tick | `dm_delivery.go:88, 113-167`, likewise. The preparation and retention sweeps log a cut too. | `cooperative`. |
 
 Kept as `new` (abort), because Go writes nothing for a batch cut by the
 stop:
@@ -83,42 +97,56 @@ stop:
   any record when `ctx.Err()`);
 - the maintenance sweeper, readiness and the owner watch.
 
-**Not converted:** channel and DM delivery. Their claim is silent on a
-cancel (`channel_delivery.go:264-270`). A cancel landing between the claim
-and the acknowledgement makes Go log `channel outbox acknowledgement
-failed` / `retry scheduling failed` (`:276-285`), and Rust drops that
-record. That window is a few milliseconds per event.
-
 Checks:
 - unit tests `shutdown::tests::a_cooperative_worker_finishes_its_record_before_stop_returns`
-  and `a_cancel_only_stop_does_not_wait`.
+  and `a_cancel_only_stop_does_not_wait`;
+- `shutdown.mjs` `workerBatches`: a reminder claim and a notification
+  commit held on locks until their own bounds, then again at the stop;
+- `shutdown.mjs` `deliveries`: a channel and a DM event claimed and held
+  before publication, once until the tick's ten seconds, then at the stop;
+- `shutdown.mjs` `emailBatch`: two claimed jobs, the first held in its
+  eligibility read at the stop.
 
-**Not verified:** no parity script yet holds an e-mail batch, a reminder or
-a notification batch open across the stop.
+Go and Rust are identical in all three. The server built from `d2ce913e`
+differs in each: bare `context canceled` / `context deadline exceeded`
+texts, cut statements still waiting (2 for 1 at 17 s), and no delivery
+records at all.
 
 ## 4. voiceOperations admission (`src/voice/lifecycle.rs`)
 
 `Operations` ports `voiceOperations` (`voice_usage_operations.go:13-66`):
-- `child` is refused once `closeAndWait` has closed admission and nothing
-  admitted is running;
-- while something runs, a child still joins it and is waited for.
+- `begin` admits a root operation until `closeAndWait` closes admission.
+  The roots are JoinChannel, leaveChannel, AdminUpdateState, MoveUser,
+  AdminDisconnectUser and the orphan sweep, which are refused afterwards
+  (`voice_state.go:167, 656`, `voice_admin.go:44, 202, 822`,
+  `voice_lifecycle.go:77`), and DisconnectServerMember, the access recheck,
+  DeleteVoiceChannel and EnforceModerationOnJoin, which go on unadmitted
+  (`voice_state.go:896, 1001`, `voice_channel_delete.go:35`,
+  `voice_lifecycle.go:764`);
+- `child` counts what a root leaves running: usage credits, LiveKit
+  removals and mutes, the entrance sound, deleted-channel cleanup. It is
+  refused once admission is closed and nothing admitted is running;
+- `closeAndWait` waits for both, so a leave running when admission closes
+  is waited for, and its credit is admitted as its child.
 
-**A refused credit.** Go runs it in the late caller's goroutine. That
-goroutine is not counted, and main does not wait for it; the one late
-caller main runs itself is ShutdownVoiceSessions, whose credits Rust
-writes synchronously (`State::shutdown`). Rust's callers are synchronous
-functions (`disconnect_locked`), so the refused credit runs in a task that
-is likewise not counted.
+**A refused credit** belongs to the late caller. The access recheck
+awaits it in place, as Go does.
 
-**What still differs:** the late caller goes on before its credit is
-written. Whether the exit cuts such a credit is the same race in both.
-Before this change Rust counted every credit, so the second
-ShutdownUsageProducers in `voice::shutdown` waited for late ones that Go
-does not wait for.
+**What still differs:** DisconnectServerMember and DeleteVoiceChannel are
+synchronous functions called from `hub.rs`, so a credit refused there runs
+in a task that is not counted and the caller goes on first. It takes a
+request that outlives the five second drain to get there. Its connection
+is closed by then, and neither server's exit waits for the credit.
 
 Checks:
-- unit tests `closing_admission_refuses_late_credits_once_idle` and
-  `open_admission_takes_every_credit`.
+- unit tests `closing_waits_for_a_running_root_and_its_late_child`,
+  `closing_admission_refuses_late_credits_once_idle` and
+  `open_admission_takes_every_credit`;
+- unit test `the_voice_operations_are_tracked`: join, mute, move and
+  disconnect are counted while they wait for a database that never
+  answers, and a leave's removal and credit after it returned. With
+  `begin` taken out of `move_user` it fails (`MoveUser is not counted
+  while it runs`).
 
 ## 5. `email/mod.rs`
 
@@ -203,29 +231,28 @@ the session. No API raises them at one console.
 
 ## Parity
 
-Each script was run alone: Go (`hichat-go.exe`) on 9860, then Rust on 9880.
-
-Results are given per run, in order.
+After the settle pass (`server/w13-stop-settle`), Go on 9860 and Rust on
+9880, one server at a time, on a busy machine.
 
 | Script | Result |
 | --- | --- |
-| shutdown | **Run 1:** with the probe of the new scenario still matching only the statement's start, it differed. Rust's `INSERT` is laid out over several lines, so the probe read 0 waiting for Go and 1 for Rust. The archive scenario also differed: at the signal Go was still building the archive (`building|`, then `failed|archive_failed`), while Rust had finished it (`ready|`, ledger `ready|t|f|t`). That is the build racing the signal. **Run 2** (probe whitespace-insensitive): identical, including the archive scenario (both `building|` then `failed|archive_failed`) and the new `collectorStatements` and `close` scenarios. Both log `insert failed` / `purge failed` with `context canceled`, leave no statement waiting, and write no row. Under `close` both exit 0 with the idle stop's records. |
-| export-bound | **Runs 1 and 2:** 6 lines; the reservations list was ordered by the random export id. **Run 3**, with the list in the names' order: identical. |
-| ops | **Run 1:** 18 lines. Both sides failed on timing-bound waits: Go on the backup cycle, Rust on the telemetry tick after the CHECK constraint. **Run 2:** identical. |
-| notifier | **Run 1:** 63 lines. Go's online-friend notification hit a lock timeout (`could not obtain lock on relation "friendships"`); Rust matched the earlier reference run. **Run 2:** identical. |
-| dms | **Run 1:** 4 lines (rate-limit wait 4 s against 5 s). **Run 2:** identical. |
-| messages-extras | **Run 1:** the Rust server stopped answering just before the link-preview step (`fetch failed`). The cause was not determined: the server log went with the run directory, and the Application event log has no crash event for it. **Runs 2, 3 and 4** (Rust alone for 3 and 4): identical to Go. |
-| uploads-cleanup-bound, pool-conn, lifecycle, diagnostics, ws, startup, voice, email, messages | identical |
-| lock-handover | PASS |
+| shutdown | identical, twice, with `workerBatches`, `deliveries` and `emailBatch` |
+| email, campaign, messages, dms, voice, voice-gaps, voice-recheck-pool, ws, hub-rest, messages-core2, notifications, notifier, viewers-errors, lifecycle, startup, diagnostics, channels, members, moderation, server-events, admin-delete, music, p2p, groups, media, verification, export-bound, uploads-cleanup-bound, ops, maintenance, pool-conn | identical |
 | outbound | 3 lines (known: Go offers ALPN h2) |
-| voice-gaps | 1 line (known) |
+| messages-extras | **Run 1:** the Rust server stopped answering partway (`fetch failed`). **Runs 2 and 3:** identical. |
+| multipart-sends | **Run 1:** the Go server stopped answering partway (`fetch failed`). **Run 2:** identical. |
+| lock-handover | chains, refuse, zero, lost: no difference. **orphan: inconclusive**, for Rust in the full run and for both servers when run alone: the records named only the owners of other databases on the shared cluster, where other servers were running. Not proved for this branch. |
+
+A server went away in the middle of a run once for Go and once for Rust,
+and not when the run was repeated. The cause was not found.
 
 ## What still differs
 
-- The channel notification record on a stop says `context canceled`. Go's
-  text depends on the step (see 3).
-- Channel and DM delivery drop the acknowledgement or retry records of an
-  event cut by the stop (see 3).
-- A refused late usage credit does not hold up its caller (see 4).
+- A usage credit refused in DisconnectServerMember or DeleteVoiceChannel
+  does not hold up its caller (see 4).
 - The cancel connection is a full session that counts against
   `max_connections`, where pgx's CancelRequest does not.
+- `messages::delivery::recover`, the channel outbox's startup recovery, has
+  no bound. Go gives it ten seconds and starts anyway
+  (`StartChannelDelivery` in `channel_delivery.go`). It is part of the
+  start and predates this branch.
