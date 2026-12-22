@@ -14,6 +14,37 @@ DATABASE_URL=... PORT=9091 target/debug/hichat-server
 Versions (checked against current docs, 2026-12-17): axum 0.8.9, tokio 1.54,
 sqlx 0.9.0 (postgres, rustls-ring). `livekit-api` 0.10.0 is cached for later.
 
+### Music audio (webrtc-rs, 2026-12-22)
+
+The music bot publishes ffmpeg's Ogg/Opus pages as Go's bot does, through a
+LiveKit client written in pure Rust on webrtc-rs (`src/music/lk/`). Nothing
+of libwebrtc is built or linked, and no C or C++ is compiled for it.
+
+- **Pins:** `webrtc = "=0.21.5"` and `rtc = "=0.21.5"` (webrtc-rs is pre-1.0;
+  its API moves between minor versions), `tokio-rustls` with `ring` only. The
+  crate list and its licences are in `parity-notes/w13-lk-deps.md`.
+- **Licence gate:** `node tools/licence-gate.mjs --self-test` and
+  `node tools/licence-gate.mjs` (add `--offline` without network). It walks
+  the crates linked into the binary for linux-gnu and windows-msvc, accepts
+  only permissive licences and refuses aws-lc, openssl, native-tls,
+  libwebrtc, webrtc-sys, livekit and opus crates. CI runs it before the
+  build (`.github/workflows/rust-server.yml`).
+- **State:** the bot joins, publishes its encrypted track, plays and leaves
+  as Go's does. A lost connection is not resumed yet: the bot is recovered
+  the way Go recovers after its SDK gives up (plan-v2 step 12). What is in
+  place, what was compared and what differs is in `parity-notes/music.md`.
+- **The test tools are a crate of their own**, `tools/music-audio/`
+  (stand-ins for yt-dlp and ffmpeg, and a LiveKit listener). That listener
+  still links the prebuilt libwebrtc (`LK_CUSTOM_WEBRTC` must name an
+  unpacked `webrtc-a545de4` archive) and is test-only: it is never part of
+  the server. It is to be replaced by a webrtc-rs listener (plan-v2 §17).
+  Its `ffmpeg` binary does not link with the crate's own `crt-static` flag
+  (`__imp_floor` unresolved, from libopus); build that one alone with
+  `RUSTFLAGS="-C target-feature=-crt-static"` and another target directory.
+- `contract/parity/music-audio.mjs` runs the bot against a LiveKit server of
+  your own and `contract/parity/music-join.mjs` its join when the media
+  cannot connect; `parity-notes/music.md` says what they cover.
+
 ## Kept identical to Go
 
 | Rule | Go source | Here |

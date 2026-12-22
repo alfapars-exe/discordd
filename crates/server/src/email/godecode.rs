@@ -16,7 +16,11 @@ enum Stop {
 
 /// None when the decode succeeds.
 pub fn decode_error(payload: &[u8]) -> Option<String> {
-    let mut s = Scanner { b: payload, i: 0 };
+    let mut s = Scanner {
+        b: payload,
+        i: 0,
+        depth: 0,
+    };
     s.space();
     if s.i >= payload.len() {
         return Some("EOF".into());
@@ -63,6 +67,8 @@ pub fn decode_error(payload: &[u8]) -> Option<String> {
 struct Scanner<'a> {
     b: &'a [u8],
     i: usize,
+    /// Containers open around `i`.
+    depth: usize,
 }
 
 impl Scanner<'_> {
@@ -85,7 +91,20 @@ impl Scanner<'_> {
         ))
     }
 
+    /// One value; the recursion ends where encoding/json's nesting does,
+    /// which the worker threads' stack holds (gojson::WORKER_STACK).
     fn value(&mut self) -> Result<(), Stop> {
+        let container = matches!(self.peek()?, b'{' | b'[');
+        if container && self.depth >= crate::gojson::MAX_DEPTH {
+            return Err(Stop::Syntax("exceeded max depth".into()));
+        }
+        self.depth += usize::from(container);
+        self.value_inside()?;
+        self.depth -= usize::from(container);
+        Ok(())
+    }
+
+    fn value_inside(&mut self) -> Result<(), Stop> {
         match self.peek()? {
             b'{' => {
                 self.i += 1;
@@ -329,6 +348,25 @@ fn escape(what: &[u8]) -> Stop {
 #[cfg(test)]
 mod tests {
     use crate::gohttp::testwire::{VECTORS, unhex};
+
+    /// The 10001st open container, as Go 1.27.5 refuses it.
+    #[test]
+    fn nesting_ends_where_gos_does() {
+        let run = |n: usize| {
+            std::thread::Builder::new()
+                .stack_size(crate::gojson::WORKER_STACK)
+                .spawn(move || {
+                    let body = format!("{{\"a\":{}{}}}", "[".repeat(n), "]".repeat(n));
+                    super::decode_error(body.as_bytes())
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        assert_eq!(run(9_999), None);
+        assert_eq!(run(10_000).as_deref(), Some("exceeded max depth"));
+        assert_eq!(run(200_000).as_deref(), Some("exceeded max depth"));
+    }
 
     #[test]
     fn decode_errors_match_go() {

@@ -1,0 +1,6 @@
+control-waits	10	websocket: write timeout
+message-after	0	write tcp LOCAL->REMOTE: use of closed network connection
+close-returns	0	<nil>
+control-stuck	10	write tcp LOCAL->REMOTE: i/o timeout
+after-stuck	0	write tcp LOCAL->REMOTE: i/o timeout
+control-again	0	write tcp LOCAL->REMOTE: i/o timeout

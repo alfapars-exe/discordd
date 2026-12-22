@@ -10,6 +10,17 @@ description = "HiChat server, Rust port (Phase 2). Not yet a replacement for ser
 name = "hichat-server"
 path = "src/main.rs"
 
+# The music publisher against a real LiveKit, for the comparisons with the
+# Go bot in parity-notes/music.md. Dev only: it is built with
+# `--features dev-examples` and by nothing else.
+[[example]]
+name = "lk-join"
+path = "examples/lk-join.rs"
+required-features = ["dev-examples"]
+
+[features]
+dev-examples = []
+
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs", "io-util"] }
@@ -36,6 +47,19 @@ regex = { version = "1.13", default-features = false, features = ["std", "unicod
 flate2 = "1.1"
 idna = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Music bot audio: a pure-Rust LiveKit publisher (plan-v2 section 15.2).
+# Exact pins: webrtc-rs is pre-1.0 and its API moves between minor versions.
+# webrtc's default features (runtime-tokio, crypto-ring) stay on; turn-tls
+# gives `turns:` ICE servers as pion has them.
+webrtc = { version = "=0.21.5", features = ["turn-tls"] }
+# Named for MediaEngine, SettingEngine, interceptor and RTCP types;
+# crypto-ring and turn-tls arrive through webrtc.
+rtc = { version = "=0.21.5", default-features = false }
+async-trait = "0.1"
+# Default features include aws_lc_rs: they must stay off (licence gate).
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+# Already in the tree through axum; only WebSocketStream::from_raw_socket is used.
+tokio-tungstenite = { version = "0.29", default-features = false }
 
 [dev-dependencies]
 hex = "0.4"

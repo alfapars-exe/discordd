@@ -9,16 +9,18 @@
 //! extraction and search with the URL guard, and the in-memory bot state
 //! machine (queue edits, play loop, repeat, seek, idle leave, stop).
 //!
-//! Two boundaries are not ported and sit behind traits:
-//! - [`MusicMedia`]: joining the LiveKit room and publishing the E2EE Opus
-//!   track (pion WebRTC in Go). This build has no WebRTC stack, so
-//!   [`NoMedia`] fails the connect the way Go fails when it cannot join, and
-//!   no bot ever goes live.
+//! Two boundaries sit behind traits:
+//! - [`MusicMedia`]: joining the LiveKit room, publishing the E2EE Opus
+//!   track and feeding it (pion WebRTC in Go; a pure-Rust LiveKit client on
+//!   webrtc-rs here: `media`, `lk` and `pipeline`).
 //! - [`MusicVoice`]: the in-memory voice state, read from the voice
 //!   service by [`LiveVoice`] (GetUserVoiceState, GetChannelParticipants).
 
 pub mod handlers;
+pub(crate) mod lk;
+mod media;
 pub mod metadata;
+mod pipeline;
 pub mod repo;
 pub mod service;
 
@@ -320,15 +322,29 @@ impl MusicVoice for LiveVoice {
     }
 }
 
-/// What connectBotToRoom gets: the room (`serverID:channelID`) and a hook
-/// for the room's OnDisconnected callback.
-// Read by a MusicMedia that joins LiveKit; NoMedia does not.
-#[allow(dead_code)]
+/// What connectBotToRoom gets: the room (`serverID:channelID`), the access
+/// re-check Go runs between the join, the track and the publication
+/// (RecheckMusicAccess), and a hook for the room's OnDisconnected callback.
 pub struct ConnectRequest {
     pub server_id: String,
     pub channel_id: String,
     pub room_name: String,
+    /// The caller's context (plan-v2 3, item 1): the join fails with its
+    /// error once it ends, as lksdk's JoinWithContextAndToken does.
+    pub ctx: service::CallerCtx,
+    pub recheck: service::AccessCheck,
+    /// The room's OnDisconnected callback.
     pub on_disconnected: Box<dyn Fn() + Send + Sync>,
+}
+
+/// Why connectBotToRoom did not produce a room.
+pub enum ConnectErr {
+    /// The connect failure. `deadline`: errors.Is(err,
+    /// context.DeadlineExceeded).
+    Failed { text: String, deadline: bool },
+    /// A re-check refused the caller while the bot was dialing. The room
+    /// is already left.
+    Access(MusicErr),
 }
 
 /// The LiveKit side of the bot: join + publish (connectBotToRoom), and
@@ -336,51 +352,31 @@ pub struct ConnectRequest {
 pub trait MusicMedia: Send + Sync {
     /// connectBotToRoom: the E2EE frame encryptor from the voice room key,
     /// the LiveKit instance of the server, the bot token, the join and the
-    /// Opus track publication. Err is the (log-only) connect failure.
-    fn connect(&self, req: ConnectRequest) -> BoxFut<'_, Result<Arc<dyn MediaRoom>, String>>;
+    /// Opus track publication.
+    fn connect(&self, req: ConnectRequest) -> BoxFut<'_, Result<Arc<dyn MediaRoom>, ConnectErr>>;
 }
 
 /// A connected bot room.
 pub trait MediaRoom: Send + Sync {
-    /// playTrack after its URL guard: yt-dlp | ffmpeg | Ogg/Opus pages into
+    /// The published track's write half and readiness gate for one track's
+    /// pump (playTrack's `sink` and `ready`).
+    fn output(&self) -> pipeline::TrackOut;
+    /// playTrack after its URL guard: yt-dlp | ffmpeg's Ogg/Opus pages into
     /// the published track until the stream ends or `ctl` is cancelled.
-    /// The implementation reports the first emitted sample and the audio
-    /// time sent through `ctl`, and gates samples on `ctl.paused()`.
+    /// Every page goes through the controller `ctl` builds, which is the
+    /// pause gate, the delivery clock and the first-sample report.
     fn play<'a>(
         &'a self,
         track: &'a Track,
         offset_seconds: u64,
         ctl: service::PlaybackCtl,
-    ) -> BoxFut<'a, Result<(), metadata::Failure>>;
-    /// Room.Disconnect.
-    fn disconnect(&self);
-}
-
-/// No WebRTC stack in this build. connectBotToRoom's steps before the
-/// LiveKit join run as in Go (the voice room key, which MusicRoomKey
-/// creates when the room has none, and the server's LiveKit instance);
-/// the join itself always fails. The HTTP answer for any connect failure
-/// is the same 500 as Go's failed join.
-pub struct NoMedia;
-
-impl MusicMedia for NoMedia {
-    fn connect(&self, req: ConnectRequest) -> BoxFut<'_, Result<Arc<dyn MediaRoom>, String>> {
-        Box::pin(async move {
-            let Some(voice) = crate::voice::get() else {
-                return Err(
-                    "prepare music room E2EE key: music room E2EE key source is unavailable"
-                        .to_string(),
-                );
-            };
-            let _ = voice.music_room_key(&req.room_name);
-            match crate::voice::repo::instance_by_server(&voice.pool, &req.server_id).await {
-                Err(e) => return Err(format!("livekit instance lookup: {e}")),
-                Ok(None) => return Err("livekit instance lookup: not found".to_string()),
-                Ok(Some(_)) => {}
-            }
-            Err("livekit connect: WebRTC publishing is not available in this build".to_string())
-        })
+    ) -> BoxFut<'a, Result<(), metadata::Failure>> {
+        Box::pin(pipeline::play(self.output(), track, offset_seconds, ctl))
     }
+    /// Room.Disconnect: returns once the bot has left.
+    fn disconnect(&self) -> BoxFut<'_, ()>;
+    /// The published track's sid (the "bot joined room" record).
+    fn pub_sid(&self) -> String;
 }
 
 /// Everything a music call can fail with, mapped to Go's error chains.
@@ -399,6 +395,10 @@ pub enum MusicErr {
         deadline: bool,
         message: String,
     },
+    /// connectBotToRoom's failure. The text is never searched for a
+    /// context error: `could not connect after timeout` and `timed out
+    /// publishing track` are none, and a dial's own error may end like one.
+    Connect { text: String, deadline: bool },
     /// Anything else; a 500.
     Internal(String),
 }
@@ -429,6 +429,10 @@ impl MusicErr {
                 deadline,
                 message: format!("{prefix}: {message}"),
             },
+            MusicErr::Connect { text, deadline } => MusicErr::Connect {
+                text: format!("{prefix}: {text}"),
+                deadline,
+            },
             MusicErr::Internal(m) => MusicErr::Internal(format!("{prefix}: {m}")),
             other => other,
         }
@@ -441,6 +445,7 @@ impl MusicErr {
         match self {
             MusicErr::Go(e) => e.message(),
             MusicErr::Playback { message, .. } => message.clone(),
+            MusicErr::Connect { text, .. } => text.clone(),
             MusicErr::Internal(m) => m.clone(),
             other => format!("{other:?}"),
         }
@@ -471,7 +476,8 @@ impl Music {
                 "WARN service.musicbot HICHAT_MUSIC_WORKER_TOKEN is set but the remote music executor is not ported; yt-dlp runs locally"
             );
         }
-        let service = service::Service::new(pool, Arc::new(LiveVoice), Arc::new(NoMedia)).await;
+        let service =
+            service::Service::new(pool, Arc::new(LiveVoice), Arc::new(media::LiveKitMedia)).await;
         // voiceService.SetMusicBotHook: the last listener leaving stops the
         // channel's bot (dispatched, as Go's operations.child).
         let weak = Arc::downgrade(&service);

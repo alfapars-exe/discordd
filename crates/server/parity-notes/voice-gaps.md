@@ -13,7 +13,7 @@ Branch `server/w3-voice-gaps` (from `baff1202`). Commits:
 | --- | --- |
 | `handlers/livekit_webhook.go` `notifyScreenShareStart`, `services/stream_start_notifier.go`, `services/voice_stream_verifier.go` (`VerifyCurrentScreenShare`), `repository/sqlite_stream_start_notification.go` (the PG branch) | `voice/stream.rs`, called from `voice/webhook.rs` on `track_published`. A fresh screen-share video track (at most 30 s ahead and 120 s old, the `_ss` identity stripped) is verified against the server's LiveKit instance (`GetParticipant` on the main identity, then `{actor}_ss`; Twirp `not_found` is "authorized screen share not visible yet"). Up to 200 due recipients get a `stream_start_deliveries` row, a `notifications` row (kind `system`, payload `{"action":"stream_start"}`) and `notification_create`. Any failure answers 503 "temporarily unavailable" and logs "failed to process stream start notification". `livekit::Track` now carries the track type. |
 | `channel_permission_cache.go` `afterInvalidation` → `recheckVoiceAccess` (`InvalidateUser` / `InvalidateAll`) | `voice::permissions_invalidated(user)` (`""` = everyone), which runs `Voice::recheck_access` synchronously as Go does. Hooks: kick and ban (`servers/moderation.rs`), member-role changes (`servers/member_roles.rs`), role delete and role permission edits (`servers/roles.rs`), join and leave (`servers/lifecycle.rs`), ownership transfer and application removal (`ownership/mod.rs`). Sessions that lost View/Connect get `voice_force_disconnect`, the leave fanout and the LiveKit removals. |
-| `MusicVoice` over the voice hub | `music::LiveVoice` (reads `crate::voice::get()`); `NoMedia::connect` does the room key and instance lookup, then fails as a failed join; the voice port's music stop hook is installed. `MusicMedia` stays `NoMedia` (no libwebrtc). |
+| `MusicVoice` over the voice hub | `music::LiveVoice` (reads `crate::voice::get()`); the voice port's music stop hook is installed. `MusicMedia` is the LiveKit implementation since wave 7 (`parity-notes/music.md`); against this script's fake LiveKit its join fails as Go's does. |
 | `config.Load` `UPLOAD_MAX_SIZE`, `DATA_EXPORT_MAX_ARCHIVE_BYTES`, `DATA_EXPORT_MAX_TOTAL_ARCHIVE_BYTES` | `media/limits.rs`: one parser (strconv.ParseInt rules and texts, Go's order and messages), loaded once in `main.rs` before the database connect; a bad value is fatal ("failed to load config: …", exit 1). Every reader (media, diagnostics, dms, groups, messages, export) now reads `media::limits`. |
 
 No new jobs.
@@ -30,13 +30,13 @@ No new jobs.
 
 ## Known differences
 
-- **The music bot's signal dial**: when the bot's join fails, Go's lksdk has
-  already dialed the instance's `/rtc` and `/rtc/validate`; Rust has no
-  WebRTC stack and fails without dialing. The HTTP answers, rows and frames
-  are the same.
-- **Play is not run by a test**: both servers resolve the YouTube host
-  before yt-dlp (a DNS lookup outside the machine). After it, Play reaches
-  the same failed join as Restore (500 "failed to queue track" / INTERNAL).
+- **The music bot's signal dial**: when the bot's join fails, each
+  server's SDK has dialed the instance once and asked its validate route:
+  Go's lksdk `/rtc` and `/rtc/validate`, the Rust SDK `/rtc/v1` and
+  `/rtc/v1/validate`. The HTTP answers, rows and frames are the same.
+- **Play** runs in `contract/parity/music-audio.mjs` (wave 7), against a
+  real LiveKit on this machine. Both servers resolve the YouTube host
+  before yt-dlp (a DNS lookup outside the machine).
 - **Hooks not exercised by a test**: join (`servers/lifecycle.rs`),
   ownership transfer and application removal (`ownership/mod.rs`) need a
   credential proof flow. They call the same seam as the tested hooks.

@@ -8,7 +8,8 @@
 //   role deletion and role permission edits (voice_force_disconnect and the
 //   leave fanout, the LiveKit removals);
 // - the music routes with the caller in voice (the voice gate passes, the
-//   bot's connect fails as Go's failed join does; the audience frames).
+//   bot's join fails against the fake; the audience frames). The bot's
+//   audio against a real LiveKit is music-audio.mjs.
 // Run once per server and diff.
 // Usage: node contract/parity/voice-gaps.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
@@ -83,7 +84,7 @@ const fake = http.createServer((req, res) => {
     res.end();
   });
 });
-// The bot's signal connection (Go only: Rust has no WebRTC stack).
+// The bot's signal connection: both servers dial it and fail here.
 fake.on("upgrade", (req, socket) => { rtc.push(`upgrade ${req.url.split("?")[0]}`); socket.destroy(); });
 await new Promise((r) => fake.listen(0, "127.0.0.1", r));
 const FAKE = `127.0.0.1:${fake.address().port}`;
@@ -249,8 +250,8 @@ try {
   await musicStep("otherChannel", "POST", M("v2", "skip"));
   await musicStep("notInVoiceViewer", "POST", M("v1", "skip"), undefined, "ivan");
   await musicStep("search", "GET", M("v1", "search?q=hello"));
-  // Restore joins the bot for the paused queue: Go dials the fake LiveKit
-  // and fails; Rust has no WebRTC and fails at the same step.
+  // Restore joins the bot for the paused queue: both servers dial the fake
+  // LiveKit and fail there.
   await musicStep("restore", "POST", M("v1", "restore"));
   await sleep(1500);
   out.music.restoreLateFrames = await ws.step(c, 600);
@@ -274,11 +275,12 @@ try {
   await musicStep("stateEnd", "GET", M("v1", "state"));
   out.music.rows = norm(q(`SELECT channel_id, revision, repeat_mode, queue_json FROM music_sessions ORDER BY channel_id`).split("\n"));
   out.music.heads = norm(q(`SELECT channel_id, revision FROM music_control_heads ORDER BY channel_id`).split("\n"));
-  // The fake LiveKit's Twirp calls (the bot's /rtc dial is Go only).
+  // The fake LiveKit's Twirp calls.
   out.music.calls = takeCalls();
-  // Go's lksdk dials the fake's /rtc signal endpoint before it fails; Rust
-  // has no WebRTC stack and fails without dialing (parity-notes/voice.md).
-  if (rtc.length) process.stderr.write(`rtc dials (Go only): ${rtc.join(", ")}\n`);
+  // Each server's SDK dials the fake's signal endpoint once and then asks
+  // its validate route why that failed. The paths are the SDKs' own (Go's
+  // lksdk: /rtc; the Rust SDK: /rtc/v1), so they go to stderr.
+  if (rtc.length) process.stderr.write(`rtc dials: ${rtc.join(", ")}\n`);
   rtc.length = 0;
 
   // ---- the voice access recheck

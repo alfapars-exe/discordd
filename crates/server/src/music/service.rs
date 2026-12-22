@@ -3,18 +3,20 @@
 //! music_requester_privacy.go, music_bot_clock.go, music_worker_lifecycle.go
 //! and the control flow of music_bot_pipeline.go (playLoop, nextTrack,
 //! repeat, seek replay, idle leave). The LiveKit connect and the per-track
-//! audio pipeline are the [`MusicMedia`] boundary.
+//! audio pipeline are behind the [`MusicMedia`] boundary (media.rs,
+//! pipeline.rs, lk/).
 //!
 //! Locks follow Go's order: the channel lifecycle stripe, then the bot's
 //! session lock, then its state lock (`st`, never held across an await);
 //! the service maps lock is never held together with a bot state lock
 //! except where Go holds both (publisher ownership checks).
 
+use super::lk::pump::{BotGate, Ctx, CtxErr, LockedBot, SampleController, ThreadClock, TrackSink};
 use super::metadata::{self, Failure, Reason};
 use super::repo::{self, Commit, Operation};
 use super::{
-    ConnectRequest, Head, MAX_QUEUE_LEN, MediaRoom, MusicErr, MusicMedia, MusicVoice, Session,
-    State, Track, VoiceState, go_uuid_parse, new_uuid,
+    ConnectErr, ConnectRequest, Head, MAX_QUEUE_LEN, MediaRoom, MusicErr, MusicMedia, MusicVoice,
+    Session, State, Track, VoiceState, go_uuid_parse, new_uuid,
 };
 use crate::goresp::{Sentinel, json_string};
 use sqlx::PgPool;
@@ -32,7 +34,6 @@ const SESSION_REPO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EXTRACTIONS: usize = 4;
 /// maxConsecutiveTrackFailures.
 const MAX_TRACK_FAILURES: u32 = 3;
-#[allow(dead_code)]
 const DELETED_REQUESTER: &str = "Deleted User";
 
 fn errf(s: Sentinel, detail: &str) -> MusicErr {
@@ -80,6 +81,82 @@ impl CancelToken {
     }
 }
 
+/// The caller's context.Context as the music work sees it: cancellation
+/// and an optional deadline. HTTP calls carry none of their own (a handler
+/// runs to its end, web::detached); reconnect recovery carries Go's 12 s
+/// (music_bot_service.go:1060).
+#[derive(Clone, Default)]
+pub struct CallerCtx {
+    pub cancel: CancelToken,
+    pub deadline: Option<tokio::time::Instant>,
+}
+
+impl CallerCtx {
+    /// context.WithTimeout(context.Background(), d).
+    pub fn with_timeout(d: Duration) -> CallerCtx {
+        CallerCtx {
+            cancel: CancelToken::default(),
+            deadline: Some(tokio::time::Instant::now() + d),
+        }
+    }
+
+    /// ctx.Err(): None while the context is live.
+    pub fn err(&self) -> Option<CtxErr> {
+        if self.cancel.is_cancelled() {
+            Some(CtxErr::Canceled)
+        } else if self
+            .deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            Some(CtxErr::DeadlineExceeded)
+        } else {
+            None
+        }
+    }
+
+    /// <-ctx.Done(), then ctx.Err().
+    pub async fn done(&self) -> CtxErr {
+        let deadline = async {
+            match self.deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = self.cancel.cancelled() => CtxErr::Canceled,
+            _ = deadline => CtxErr::DeadlineExceeded,
+        }
+    }
+
+    /// beginMusicWork's context (music_worker_lifecycle.go:11-23):
+    /// context.WithCancel(parent) cancelled as well when `owner` (the music
+    /// lifetime, ended by StopAll) ends. The guard stops the forwarding.
+    fn child_of(&self, owner: &CancelToken) -> (CallerCtx, ForwardGuard) {
+        let child = CallerCtx {
+            cancel: CancelToken::default(),
+            deadline: self.deadline,
+        };
+        let (parent, owner, to) = (self.cancel.clone(), owner.clone(), child.cancel.clone());
+        let forward = tokio::spawn(async move {
+            tokio::select! {
+                _ = parent.cancelled() => {}
+                _ = owner.cancelled() => {}
+            }
+            to.cancel();
+        });
+        (child, ForwardGuard(forward.abort_handle()))
+    }
+}
+
+/// context.AfterFunc's stop: the forwarding task of [`CallerCtx::child_of`].
+struct ForwardGuard(tokio::task::AbortHandle);
+
+impl Drop for ForwardGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 // ---------------------------------------------------------------- the call context
 
 /// The trusted per-request values Go carries in a context.Context: the
@@ -90,6 +167,8 @@ pub struct Call {
     pub access: Option<Arc<AccessScope>>,
     pub pending: Option<Arc<Pending>>,
     pub reconnect: bool,
+    /// The context's cancellation and deadline.
+    pub ctx: CallerCtx,
 }
 
 pub type AccessCheck = Box<dyn Fn() -> super::BoxFut<'static, Result<(), MusicErr>> + Send + Sync>;
@@ -115,15 +194,34 @@ pub struct Pending {
 }
 
 impl Call {
-    /// RecheckMusicAccess.
+    /// RecheckMusicAccess (music_access_scope.go:25-32): the context's own
+    /// error first, with or without a scope; then the scope's check, which
+    /// ends with the context or after sessionRepoTimeout.
     pub async fn recheck(&self) -> Result<(), MusicErr> {
+        if let Some(e) = self.ctx.err() {
+            return Err(MusicErr::Internal(e.to_string()));
+        }
         let Some(scope) = &self.access else {
             return Ok(());
         };
-        match tokio::time::timeout(SESSION_REPO_TIMEOUT, (scope.check)()).await {
-            Ok(r) => r,
-            Err(_) => Err(MusicErr::Internal("context deadline exceeded".into())),
+        tokio::select! {
+            r = (scope.check)() => r,
+            e = self.ctx.done() => Err(MusicErr::Internal(e.to_string())),
+            _ = tokio::time::sleep(SESSION_REPO_TIMEOUT) => {
+                Err(MusicErr::Internal(CtxErr::DeadlineExceeded.to_string()))
+            }
         }
+    }
+
+    /// The call under beginMusicWork's context: the caller's, ended too by
+    /// StopAll. The guard is `defer finish()`.
+    fn owned(&self, lifetime: &CancelToken) -> (Call, ForwardGuard) {
+        let (ctx, guard) = self.ctx.child_of(lifetime);
+        let call = Call {
+            ctx,
+            ..self.clone()
+        };
+        (call, guard)
     }
     fn mark_created(&self, bot: &Arc<Bot>) {
         if let Some(scope) = &self.access {
@@ -230,15 +328,21 @@ impl Bot {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// waitReady.
-    async fn wait_ready(&self) -> Result<(), MusicErr> {
+    /// waitReady (music_bot_service.go:179-195): the connect's result, or
+    /// ctx.Err() when the caller's context ends first.
+    async fn wait_ready(&self, ctx: &CallerCtx) -> Result<(), MusicErr> {
         let mut rx = self.ready.subscribe();
         loop {
             if let Some(r) = rx.borrow_and_update().clone() {
                 return r;
             }
-            if rx.changed().await.is_err() {
-                return Err(bot_stopping());
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(bot_stopping());
+                    }
+                }
+                e = ctx.done() => return Err(MusicErr::Internal(e.to_string())),
             }
         }
     }
@@ -253,9 +357,10 @@ impl Bot {
             current_track: st.current.clone(),
             queue: st.queue.clone(),
             is_paused: st.is_paused,
-            // Go marshals time.Now() with the local zone offset; this is UTC.
+            // Go marshals the time.Now() it took at the first sample: the
+            // local zone's offset.
             started_at: st.started_at.map(|t| {
-                crate::gotime::rfc3339_nanos(
+                crate::localtime::rfc3339_nano(
                     t.duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_nanos() as i128),
                 )
@@ -269,89 +374,133 @@ impl Bot {
 
 /// The handle a [`MediaRoom`] gets for one track: cancellation, the pause
 /// gate and the delivery clock (musicSampleController).
-// Driven by a MusicMedia's audio pipeline; NoMedia never plays.
-#[allow(dead_code)]
 pub struct PlaybackCtl {
     pub cancel: CancelToken,
     bot: Arc<Bot>,
     service: Weak<Service>,
-    next: Option<std::time::Instant>,
 }
 
-#[allow(dead_code)]
 impl PlaybackCtl {
-    /// musicSampleController.WriteSample: waits for the next frame slot,
-    /// holding samples while paused or while `ready` is false, then calls
-    /// `write`. Err(None) is a cancellation (Skip/Seek/Stop).
-    pub async fn write_sample(
-        &mut self,
-        duration: Duration,
-        ready: impl Fn() -> bool,
-        write: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), Option<String>> {
-        let mut write = Some(write);
-        loop {
-            if self.cancel.is_cancelled() {
-                return Err(None);
+    /// musicSampleController for one track (music_bot_clock.go:25-76,
+    /// music_bot_pipeline.go:689-700), run by the pump thread: the track's
+    /// context, the bot lock, the thread clock, the track's write half and
+    /// `ready`, and onStart = broadcastState(bot), which Go runs on the
+    /// pump goroutine after the first written sample. The caller must be on
+    /// the runtime (the broadcast is driven through its handle).
+    pub fn controller<S: TrackSink>(
+        &self,
+        sink: S,
+        ready: Box<dyn Fn() -> bool + Send>,
+    ) -> SampleController<TrackCtx, BotLock, ThreadClock, S> {
+        let clock = ThreadClock::new();
+        let bot = BotLock {
+            bot: self.bot.clone(),
+            wall: clock.wall(Duration::ZERO),
+        };
+        let mut c = SampleController::new(TrackCtx(self.cancel.clone()), bot, clock, sink);
+        c.ready = Some(ready);
+        let (service, bot) = (self.service.clone(), self.bot.clone());
+        let handle = tokio::runtime::Handle::try_current().ok();
+        c.on_start = Some(Box::new(move || {
+            if let (Some(handle), Some(svc)) = (&handle, service.upgrade()) {
+                handle.block_on(svc.broadcast_state(&bot));
             }
-            let step = {
-                let mut st = self.bot.st();
-                if st.kill_requested(self.bot.stopping()) {
-                    return Err(None);
-                }
-                let paused = st.is_paused;
-                let is_ready = ready();
-                let now = std::time::Instant::now();
-                if paused || !is_ready {
-                    self.next = None;
-                }
-                let until = self
-                    .next
-                    .map(|n| n.saturating_duration_since(now))
-                    .unwrap_or_default();
-                if !paused && is_ready && until.is_zero() {
-                    let deadline = match self.next {
-                        Some(n) if now.saturating_duration_since(n) < duration => n,
-                        _ => now,
-                    };
-                    let result = (write.take().expect("one write"))();
-                    let first = st.started_at.is_none();
-                    if result.is_ok() {
-                        if first {
-                            st.started_at = Some(SystemTime::now());
-                        }
-                        st.elapsed += duration;
-                        self.next = Some(deadline + duration);
-                    }
-                    Err((result, first))
-                } else if paused || !is_ready || until > Duration::from_millis(20) {
-                    Ok(Duration::from_millis(20))
-                } else {
-                    Ok(until)
-                }
-            };
-            let delay = match step {
-                Ok(delay) => delay,
-                Err((result, first)) => {
-                    if result.is_ok()
-                        && first
-                        && let Some(svc) = self.service.upgrade()
-                    {
-                        svc.broadcast_state(&self.bot).await;
-                    }
-                    return result.map_err(Some);
-                }
-            };
-            tokio::select! {
-                _ = self.cancel.cancelled() => return Err(None),
-                _ = tokio::time::sleep(delay) => {}
-            }
-        }
+        }));
+        c
     }
 
-    pub fn paused(&self) -> bool {
-        self.bot.st().is_paused
+    /// The bot flags playTrack reads outside the sample clock.
+    pub fn probe(&self) -> Probe {
+        Probe(self.bot.clone())
     }
+}
+
+/// The track's context (playTrack's ctx): ended by Skip, Seek, Stop and the
+/// stall watchdog, which all cancel it.
+pub struct TrackCtx(CancelToken);
+
+impl Ctx for TrackCtx {
+    fn err(&self) -> Option<CtxErr> {
+        self.0.is_cancelled().then_some(CtxErr::Canceled)
+    }
+}
+
+/// bot.mu as the sample clock takes it. `wall` is the wall time of the
+/// clock's origin, so `startedAt` is the clock reading that drove the first
+/// write (music_bot_clock.go:58-61).
+pub struct BotLock {
+    bot: Arc<Bot>,
+    wall: SystemTime,
+}
+
+struct LockedState<'a> {
+    bot: &'a Bot,
+    st: &'a mut BotState,
+    wall: SystemTime,
+}
+
+impl LockedBot for LockedState<'_> {
+    fn kill_requested(&self) -> bool {
+        self.st.kill_requested(self.bot.stopping())
+    }
+    fn is_paused(&self) -> bool {
+        self.st.is_paused
+    }
+    fn started(&self) -> bool {
+        self.st.started_at.is_some()
+    }
+    fn mark_started(&mut self, now: Duration) {
+        self.st.started_at = Some(self.wall + now);
+    }
+    fn add_elapsed(&mut self, d: Duration) {
+        self.st.elapsed += d;
+    }
+}
+
+impl BotGate for BotLock {
+    fn lock(&self, f: &mut dyn FnMut(&mut dyn LockedBot)) {
+        let mut st = self.bot.st();
+        let mut locked = LockedState {
+            bot: &self.bot,
+            st: &mut st,
+            wall: self.wall,
+        };
+        f(&mut locked);
+    }
+}
+
+/// What playTrack reads from its bot under bot.mu.
+#[derive(Clone)]
+pub struct Probe(Arc<Bot>);
+
+impl Probe {
+    pub fn channel_id(&self) -> &str {
+        &self.0.channel_id
+    }
+    /// killRequestedLocked.
+    pub fn kill_requested(&self) -> bool {
+        self.0.st().kill_requested(self.0.stopping())
+    }
+    /// skipFlag || stopFlag || stopping: the pipeline was ended on purpose
+    /// (a Seek is not: its kill is reported like a failure).
+    pub fn skipped_or_stopped(&self) -> bool {
+        let st = self.0.st();
+        st.skip_flag || st.stop_flag || self.0.stopping()
+    }
+    pub fn paused(&self) -> bool {
+        self.0.st().is_paused
+    }
+}
+
+/// How one connect attempt of getOrCreateBot ended.
+enum Attempt {
+    /// The bot is connected and handed out.
+    Ready(Arc<Bot>),
+    /// getOrCreateBot returns this error.
+    Failed(MusicErr),
+    /// The bot was stopping: the loop tries again, with this as the error
+    /// if it was the last attempt.
+    Retry(MusicErr),
 }
 
 // ---------------------------------------------------------------- the service
@@ -433,8 +582,33 @@ pub struct Service {
     work_done: Notify,
     lifetime: CancelToken,
     me: Weak<Service>,
+    timing: Timing,
+    /// A test's database without a control head.
+    #[cfg(test)]
+    no_heads: AtomicBool,
+}
+
+/// The service's waits; tests shorten them.
+struct Timing {
     idle_after: Duration,
     reconnect_delays: Vec<Duration>,
+    /// The context of one reconnect attempt.
+    reconnect_timeout: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            idle_after: IDLE_LEAVE_AFTER,
+            reconnect_delays: vec![
+                Duration::ZERO,
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            ],
+            reconnect_timeout: Duration::from_secs(12),
+        }
+    }
 }
 
 /// A request identity's lock and its waiter count.
@@ -465,14 +639,14 @@ impl Service {
         voice: Arc<dyn MusicVoice>,
         media: Arc<dyn MusicMedia>,
     ) -> Arc<Service> {
-        Self::build(pool, voice, media, IDLE_LEAVE_AFTER).await
+        Self::build(pool, voice, media, Timing::default()).await
     }
 
     async fn build(
         pool: PgPool,
         voice: Arc<dyn MusicVoice>,
         media: Arc<dyn MusicMedia>,
-        idle_after: Duration,
+        timing: Timing,
     ) -> Arc<Service> {
         let mut restored = HashMap::new();
         match repo::list(&pool).await {
@@ -507,13 +681,9 @@ impl Service {
             work_done: Notify::new(),
             lifetime: CancelToken::default(),
             me: me.clone(),
-            idle_after,
-            reconnect_delays: vec![
-                Duration::ZERO,
-                Duration::from_millis(500),
-                Duration::from_secs(1),
-                Duration::from_secs(2),
-            ],
+            timing,
+            #[cfg(test)]
+            no_heads: AtomicBool::new(false),
         })
     }
 
@@ -581,9 +751,28 @@ impl Service {
 
     // ------------------------------------------------------------ protocol 2
 
-    /// CheckLegacyControl.
+    /// MusicControlHead under the caller's context.
+    async fn head(&self, ctx: &CallerCtx, channel_id: &str) -> Result<Option<Head>, MusicErr> {
+        #[cfg(test)]
+        if self.no_heads.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        repo::head_in(&self.pool, ctx, channel_id).await
+    }
+
+    /// CheckLegacyControl for a caller whose context never ends.
     pub async fn check_legacy_control(&self, channel_id: &str) -> Result<(), MusicErr> {
-        if repo::head(&self.pool, channel_id).await?.is_some() {
+        self.check_legacy_control_in(&CallerCtx::default(), channel_id)
+            .await
+    }
+
+    /// CheckLegacyControl.
+    async fn check_legacy_control_in(
+        &self,
+        ctx: &CallerCtx,
+        channel_id: &str,
+    ) -> Result<(), MusicErr> {
+        if self.head(ctx, channel_id).await?.is_some() {
             return Err(MusicErr::ProtocolRequired);
         }
         Ok(())
@@ -716,7 +905,8 @@ impl Service {
     ) -> Result<(), MusicErr> {
         call.recheck().await?;
         let Some(pending) = &call.pending else {
-            self.check_legacy_control(&bot.channel_id).await?;
+            self.check_legacy_control_in(&call.ctx, &bot.channel_id)
+                .await?;
             repo::save_enqueue(&self.pool, &self.session_snapshot(bot), actor).await?;
             self.refresh_requester_cache(bot).await;
             return Ok(());
@@ -1084,9 +1274,10 @@ impl Service {
         let Some(_work) = self.begin_work() else {
             return Err(stopped_explicitly());
         };
+        let (call, _forward) = &call.owned(&self.lifetime);
         call.recheck().await?;
         if call.pending.is_none() {
-            self.check_legacy_control(channel_id).await?;
+            self.check_legacy_control_in(&call.ctx, channel_id).await?;
         }
         eprintln!(
             "INFO service.musicbot enqueue request channel_id={channel_id} user_id={user_id}"
@@ -1558,7 +1749,7 @@ impl Service {
             st.room.take()
         };
         if let Some(room) = room {
-            room.disconnect();
+            room.disconnect().await;
         }
         if self
             .lookup_bot(&bot.channel_id)
@@ -1899,9 +2090,10 @@ impl Service {
         let Some(_work) = self.begin_work() else {
             return Err(stopped_explicitly());
         };
+        let (call, _forward) = &call.owned(&self.lifetime);
         call.recheck().await?;
         if !call.reconnect {
-            self.check_legacy_control(channel_id).await?;
+            self.check_legacy_control_in(&call.ctx, channel_id).await?;
         }
         let Some(session) = self.restored(channel_id) else {
             return Err(MusicErr::bare(Sentinel::NotFound));
@@ -1920,7 +2112,7 @@ impl Service {
             .lock_live_bot(call, &session.server_id, channel_id)
             .await?;
         if !call.reconnect
-            && let Err(e) = self.check_legacy_control(channel_id).await
+            && let Err(e) = self.check_legacy_control_in(&call.ctx, channel_id).await
         {
             return Err(e);
         }
@@ -1961,37 +2153,37 @@ impl Service {
 
     /// recoverDisconnectedBot.
     async fn recover_disconnected(self: Arc<Self>, channel_id: String) {
-        for (attempt, delay) in self.reconnect_delays.clone().into_iter().enumerate() {
+        for (attempt, delay) in self.timing.reconnect_delays.clone().into_iter().enumerate() {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
             if self.restored(&channel_id).is_none() {
                 return;
             }
+            // context.WithTimeout(context.Background(), 12 s), passed down
+            // to the join: restore is never dropped half-way, the join sees
+            // the deadline (music_bot_service.go:1060-1062).
             let call = Call {
                 reconnect: true,
+                ctx: CallerCtx::with_timeout(self.timing.reconnect_timeout),
                 ..Call::default()
             };
-            let result =
-                tokio::time::timeout(Duration::from_secs(12), self.restore(&call, &channel_id))
-                    .await;
+            let result = self.restore(&call, &channel_id).await;
+            call.ctx.cancel.cancel();
             match result {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     eprintln!(
                         "INFO service.musicbot music publisher reconnected channel_id={channel_id} attempt={}",
                         attempt + 1
                     );
                     return;
                 }
-                other => {
+                Err(e) => {
                     eprintln!(
-                        "WARN service.musicbot music publisher reconnect failed channel_id={channel_id} attempt={} err={other:?}",
+                        "WARN service.musicbot music publisher reconnect failed channel_id={channel_id} attempt={} err={e:?}",
                         attempt + 1
                     );
-                    let err = match &other {
-                        Ok(Err(e)) => e.text(),
-                        _ => "context deadline exceeded".to_string(),
-                    };
+                    let err = e.text();
                     crate::logx::Rec::warn("service.musicbot", "music publisher reconnect failed")
                         .str("channel_id", &channel_id)
                         .raw("attempt", attempt + 1)
@@ -2005,7 +2197,7 @@ impl Service {
         );
         crate::logx::Rec::error("service.musicbot", "music publisher reconnect exhausted")
             .str("channel_id", &channel_id)
-            .raw("attempts", self.reconnect_delays.len())
+            .raw("attempts", self.timing.reconnect_delays.len())
             .forward();
     }
 
@@ -2078,10 +2270,11 @@ impl Service {
         let Some(_work) = self.begin_work() else {
             return Err(stopped_explicitly());
         };
+        let (call, _forward) = &call.owned(&self.lifetime);
         let mut err = bot_stopping();
         for _ in 0..2 {
             let lifecycle = self.lifecycle(channel_id).lock().await;
-            let head = repo::head(&self.pool, channel_id).await?;
+            let head = self.head(&call.ctx, channel_id).await?;
             if let Some(p) = &call.pending {
                 let matches = head.as_ref().is_some_and(|h| {
                     h.session_id == p.op.session_id && h.revision == p.op.expected_revision
@@ -2123,7 +2316,7 @@ impl Service {
                 Ok(bot) => bot,
                 Err(existing) => {
                     drop(lifecycle);
-                    match existing.wait_ready().await {
+                    match existing.wait_ready(&call.ctx).await {
                         Ok(()) => {
                             call.recheck().await?;
                             return Ok(existing);
@@ -2140,46 +2333,60 @@ impl Service {
                 }
             };
             drop(lifecycle);
-            let mut cerr = call.recheck().await.err();
-            if cerr.is_none() {
-                cerr = self.connect_bot(call, &bot).await.err();
-            }
-            if cerr.is_none() {
-                cerr = call.recheck().await.err();
-            }
-            match cerr {
-                None => {
-                    let still_current = {
-                        let _l = self.lifecycle(channel_id).lock().await;
-                        let m = self.maps();
-                        m.bots.get(channel_id).is_some_and(|b| Arc::ptr_eq(b, &bot))
-                            && !bot.stopping()
-                            && !m.shutting_down
-                    };
-                    if still_current {
-                        bot.ready.send_replace(Some(Ok(())));
-                        return Ok(bot);
-                    }
-                    self.abandon_connecting_bot(&bot, bot_stopping()).await;
-                    if bot.explicit_stop.load(Ordering::SeqCst) {
-                        return Err(stopped_explicitly());
-                    }
-                    err = bot_stopping();
-                }
-                Some(cerr) => {
-                    let stopping = is_bot_stopping(&cerr);
-                    err = cerr.wrap("livekit connect failed");
-                    self.abandon_connecting_bot(&bot, err.clone()).await;
-                    if !stopping {
-                        return Err(err);
-                    }
-                    if bot.explicit_stop.load(Ordering::SeqCst) {
-                        return Err(stopped_explicitly());
-                    }
-                }
+            match self.connect_created_bot(call, &bot).await {
+                Attempt::Ready(bot) => return Ok(bot),
+                Attempt::Failed(e) => return Err(e),
+                Attempt::Retry(e) => err = e,
             }
         }
         Err(err)
+    }
+
+    /// getOrCreateBot after the new bot is published in the map
+    /// (music_bot_service.go:1272-1305): the connect under the caller's
+    /// context, then the bot is handed out or abandoned, which releases
+    /// every waiter on `ready`.
+    async fn connect_created_bot(&self, call: &Call, bot: &Arc<Bot>) -> Attempt {
+        let channel_id = bot.channel_id.as_str();
+        let mut cerr = call.recheck().await.err();
+        if cerr.is_none() {
+            cerr = self.connect_bot(call, bot).await.err();
+        }
+        if cerr.is_none() {
+            cerr = call.recheck().await.err();
+        }
+        match cerr {
+            None => {
+                let still_current = {
+                    let _l = self.lifecycle(channel_id).lock().await;
+                    let m = self.maps();
+                    m.bots.get(channel_id).is_some_and(|b| Arc::ptr_eq(b, bot))
+                        && !bot.stopping()
+                        && !m.shutting_down
+                };
+                if still_current {
+                    bot.ready.send_replace(Some(Ok(())));
+                    return Attempt::Ready(bot.clone());
+                }
+                self.abandon_connecting_bot(bot, bot_stopping()).await;
+                if bot.explicit_stop.load(Ordering::SeqCst) {
+                    return Attempt::Failed(stopped_explicitly());
+                }
+                Attempt::Retry(bot_stopping())
+            }
+            Some(cerr) => {
+                let stopping = is_bot_stopping(&cerr);
+                let err = cerr.wrap("livekit connect failed");
+                self.abandon_connecting_bot(bot, err.clone()).await;
+                if !stopping {
+                    return Attempt::Failed(err);
+                }
+                if bot.explicit_stop.load(Ordering::SeqCst) {
+                    return Attempt::Failed(stopped_explicitly());
+                }
+                Attempt::Retry(err)
+            }
+        }
     }
 
     /// connectBotToRoom through the media boundary.
@@ -2197,10 +2404,28 @@ impl Service {
             );
             let weak = self.me.clone();
             let target = Arc::downgrade(bot);
+            let refused = target.clone();
+            let recheck = call.clone();
             let req = ConnectRequest {
                 server_id: bot.server_id.clone(),
                 channel_id: bot.channel_id.clone(),
                 room_name: bot.room_name.clone(),
+                ctx: call.ctx.clone(),
+                // A refusal marks the bot before the media leaves the room
+                // (music_bot_pipeline.go:73-77, 84-88): the server's answer
+                // to that Leave must not start a recovery.
+                recheck: Box::new(move || {
+                    let (call, bot) = (recheck.clone(), refused.clone());
+                    Box::pin(async move {
+                        let r = call.recheck().await;
+                        if r.is_err()
+                            && let Some(bot) = bot.upgrade()
+                        {
+                            bot.stopping.store(true, Ordering::SeqCst);
+                        }
+                        r
+                    })
+                }),
                 on_disconnected: Box::new(move || {
                     let (Some(svc), Some(bot)) = (weak.upgrade(), target.upgrade()) else {
                         return;
@@ -2220,25 +2445,62 @@ impl Service {
                     });
                 }),
             };
-            let room = match self.media.connect(req).await {
-                Ok(r) => r,
+            // The context is observed where Go observes it and nowhere else:
+            // the instance lookup, the join and every re-check
+            // (music_bot_pipeline.go:45, 73, 78, 85, 102, 119). PublishTrack
+            // has its own 10 s; a context that ends in it leaves the room at
+            // the re-check after it. The task
+            // is only there to catch a panic. This future is always polled
+            // to its end (web::detached, launch), so nobody can be left
+            // with a room without an owner.
+            let media = self.media.clone();
+            let joined = tokio::spawn(async move { media.connect(req).await }).await;
+            let room = match joined {
+                Ok(Ok(r)) => r,
+                // The media logged the step that failed, as Go does.
+                Ok(Err(ConnectErr::Failed { text, deadline })) => {
+                    return Err(MusicErr::Connect { text, deadline });
+                }
+                Ok(Err(ConnectErr::Access(e))) => return Err(e),
+                // connectBot's recover (music_bot_service.go:1318-1323).
                 Err(e) => {
-                    eprintln!("ERROR service.musicbot connectBotToRoom failed err={e}");
-                    return Err(MusicErr::Internal(e));
+                    let text = match e.try_into_panic() {
+                        Ok(panic) => panic
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string()),
+                        Err(e) => e.to_string(),
+                    };
+                    return Err(MusicErr::Internal(format!("livekit connect panic: {text}")));
                 }
             };
-            if let Err(e) = call.recheck().await {
-                bot.stopping.store(true, Ordering::SeqCst);
-                room.disconnect();
-                return Err(e);
-            }
-            let mut st = bot.st();
-            if st.stop_flag || bot.stopping() {
-                drop(st);
-                room.disconnect();
+            let stopped = {
+                let mut st = bot.st();
+                if st.stop_flag || bot.stopping() {
+                    true
+                } else {
+                    st.room = Some(room.clone());
+                    false
+                }
+            };
+            if stopped {
+                // stopBot ran while the bot was dialing and found no room
+                // to leave: this connection is ours to close.
+                room.disconnect().await;
+                eprintln!(
+                    "INFO service.musicbot connectBotToRoom: bot stopped while dialing, disconnected channel_id={}",
+                    bot.channel_id
+                );
                 return Err(bot_stopping());
             }
-            st.room = Some(room);
+            eprintln!(
+                "INFO service.musicbot bot joined room room={} identity={}:{} pub_sid={}",
+                bot.room_name,
+                crate::voice::MUSIC_BOT_USER_ID,
+                bot.channel_id,
+                room.pub_sid()
+            );
             Ok(())
         })
     }
@@ -2264,7 +2526,7 @@ impl Service {
             st.room.take()
         };
         if let Some(room) = room {
-            room.disconnect();
+            room.disconnect().await;
         }
         self.broadcast_private_state(bot, true, true).await;
         bot.ready.send_replace(Some(Err(err)));
@@ -2596,19 +2858,44 @@ impl Service {
 
     /// playTrack's URL guard and bookkeeping around the media pipeline.
     async fn play_track(&self, bot: &Arc<Bot>, track: &Track) -> Result<(), Failure> {
-        let guard = metadata::validate_url_network(&track.url, Duration::from_secs(5)).await;
-        let (room, offset) = {
+        eprintln!(
+            "INFO service.musicbot playTrack start channel_id={} video_id={} title={}",
+            bot.channel_id, track.video_id, track.title
+        );
+        const GUARD_TIMEOUT: Duration = Duration::from_secs(5);
+        let guard_started = std::time::Instant::now();
+        let guard = metadata::validate_url_network(&track.url, GUARD_TIMEOUT).await;
+        let guard_timed_out = guard_started.elapsed() >= GUARD_TIMEOUT;
+        let picked = {
             let st = bot.st();
             if st.kill_requested(bot.stopping()) || self.lifetime.is_cancelled() {
-                return Ok(());
+                None
+            } else {
+                Some((st.room.clone(), st.playback_offset))
             }
-            (st.room.clone(), st.playback_offset)
+        };
+        let Some((room, offset)) = picked else {
+            eprintln!(
+                "INFO service.musicbot playTrack: skipped or stopped before the pipeline started channel_id={} video_id={}",
+                bot.channel_id, track.video_id
+            );
+            return Ok(());
         };
         if let Err(e) = guard {
             let message = match &e {
                 MusicErr::Go(g) => g.message(),
                 other => format!("{other:?}"),
             };
+            if guard_timed_out {
+                // The guard reports a resolver timeout as its generic "DNS
+                // lookup failed"; the deadline makes it a network failure.
+                let message = format!("{message} (context deadline exceeded)");
+                return Err(Failure {
+                    reason: metadata::classify(&message, false, false, true, ""),
+                    deadline: true,
+                    message,
+                });
+            }
             return Err(Failure {
                 reason: metadata::classify(&message, false, false, false, ""),
                 deadline: false,
@@ -2628,11 +2915,29 @@ impl Service {
             cancel: cancel.clone(),
             bot: bot.clone(),
             service: self.me.clone(),
-            next: None,
         };
         let lifetime = self.lifetime.clone();
+        // safePlay: a panic in one track is a counted failure, not the end
+        // of the play loop.
+        let play = std::panic::AssertUnwindSafe(room.play(track, offset.as_secs(), ctl));
         let result = tokio::select! {
-            r = room.play(track, offset.as_secs(), ctl) => r,
+            r = futures_util::FutureExt::catch_unwind(play) => r.unwrap_or_else(|panic| {
+                let text = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                crate::logx::Rec::error("service.musicbot", "playTrack panic recovered")
+                    .str("channel_id", &bot.channel_id)
+                    .str("video_id", &track.video_id)
+                    .str("panic", &text)
+                    .log();
+                Err(Failure {
+                    reason: Reason::Unknown,
+                    deadline: false,
+                    message: format!("playTrack panic: {text}"),
+                })
+            }),
             _ = lifetime.cancelled() => Ok(()),
         };
         let (skipped, stopped) = {
@@ -2783,7 +3088,7 @@ impl Service {
         let generation = st.idle_gen;
         let svc = self.arc();
         let b = bot.clone();
-        let delay = self.idle_after;
+        let delay = self.timing.idle_after;
         let task = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let s2 = svc.clone();
@@ -2910,7 +3215,6 @@ async fn requester_name(pool: &PgPool, user_id: &str) -> String {
 }
 
 /// stripMusicRequester.
-#[allow(dead_code)]
 fn strip_requester(tracks: &mut [Track], id: &str) -> bool {
     let mut matched = false;
     for t in tracks.iter_mut() {
@@ -2992,8 +3296,9 @@ mod tests {
         let service = Service::build(
             pool,
             Arc::new(super::super::LiveVoice),
-            Arc::new(super::super::NoMedia),
-            IDLE_LEAVE_AFTER,
+            // No connect happens here: the media layer is never asked.
+            Arc::new(super::super::media::LiveKitMedia),
+            Timing::default(),
         )
         .await;
         let track = |item: &str, user: &str, name: &str, title: &str| Track {
@@ -3114,33 +3419,525 @@ mod tests {
         assert!(reorder_strict(&q, &["a".into()]).is_none());
     }
 
+    /// The samples written, and the error the next write returns.
+    type Recorded = (Vec<Vec<u8>>, Option<String>);
+
+    /// The track sink of the clock test: every write is recorded, and the
+    /// next result can be set.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<Recorded>>);
+
+    impl TrackSink for Recorder {
+        fn write_sample(&mut self, data: &[u8], _duration: Duration) -> Result<(), String> {
+            let mut r = self.0.lock().unwrap();
+            if let Some(e) = r.1.take() {
+                return Err(e);
+            }
+            r.0.push(data.to_vec());
+            Ok(())
+        }
+    }
+
+    /// musicSampleController on the bot (music_bot_clock.go:25-76), driven
+    /// on its own thread as the pump drives it: the first write stamps
+    /// startedAt, each write adds a frame, a failed write keeps the clock,
+    /// and a paused bot waits until Skip ends the wait as context.Canceled.
     #[tokio::test]
     async fn sample_clock_like_go() {
+        use super::super::lk::pump::{SampleWriter, WriteError};
         let bot = Arc::new(Bot::new("c", "s"));
-        let mut ctl = PlaybackCtl {
+        let ctl = PlaybackCtl {
             cancel: CancelToken::default(),
             bot: bot.clone(),
             service: Weak::new(),
-            next: None,
         };
+        let sink = Recorder::default();
+        let mut c = ctl.controller(sink.clone(), Box::new(|| true));
         let frame = Duration::from_millis(20);
-        assert_eq!(ctl.write_sample(frame, || true, || Ok(())).await, Ok(()));
-        assert!(bot.st().started_at.is_some());
-        assert_eq!(ctl.write_sample(frame, || true, || Ok(())).await, Ok(()));
-        assert_eq!(bot.st().elapsed, frame * 2);
-        // A failed write keeps the clock.
-        let failed = ctl.write_sample(frame, || true, || Err("x".into())).await;
-        assert_eq!(failed, Err(Some("x".to_string())));
-        assert_eq!(bot.st().elapsed, frame * 2);
-        // Paused samples wait; Skip ends the wait as a cancellation.
-        bot.st().is_paused = true;
-        let b2 = bot.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            b2.st().skip_flag = true;
+        let b = bot.clone();
+        let s2 = sink.clone();
+        let skipper = bot.clone();
+        let run = tokio::task::spawn_blocking(move || {
+            assert_eq!(c.write_sample(&[1], frame), Ok(()));
+            assert!(b.st().started_at.is_some());
+            assert_eq!(c.write_sample(&[2], frame), Ok(()));
+            assert_eq!(b.st().elapsed, frame * 2);
+            // A failed write keeps the clock.
+            s2.0.lock().unwrap().1 = Some("x".into());
+            assert_eq!(
+                c.write_sample(&[3], frame),
+                Err(WriteError::Failed("x".into()))
+            );
+            assert_eq!(b.st().elapsed, frame * 2);
+            // Paused samples wait; Skip ends the wait as a cancellation.
+            b.st().is_paused = true;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                skipper.st().skip_flag = true;
+            });
+            let started = std::time::Instant::now();
+            assert_eq!(
+                c.write_sample(&[4], frame),
+                Err(WriteError::Ctx(CtxErr::Canceled))
+            );
+            assert!(started.elapsed() >= Duration::from_millis(50));
+            assert_eq!(b.st().elapsed, frame * 2);
         });
-        assert_eq!(ctl.write_sample(frame, || true, || Ok(())).await, Err(None));
-        assert_eq!(bot.st().elapsed, frame * 2);
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the clock must not hang")
+            .expect("the clock thread");
+        assert_eq!(sink.0.lock().unwrap().0, vec![vec![1u8], vec![2u8]]);
+    }
+
+    /// onStart = broadcastState(bot) runs on the pump thread after the
+    /// first written sample, outside the bot lock (music_bot_clock.go:25-76,
+    /// music_bot_pipeline.go:690): a real service's broadcast neither
+    /// deadlocks on the bot nor needs a runtime thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_start_broadcasts_from_the_pump_thread() {
+        use super::super::lk::pump::SampleWriter;
+        let service = service_with(Arc::new(WaitingMedia)).await;
+        let bot = Arc::new(Bot::new("chan", "srv"));
+        let ctl = PlaybackCtl {
+            cancel: CancelToken::default(),
+            bot: bot.clone(),
+            service: Arc::downgrade(&service),
+        };
+        let mut c = ctl.controller(Recorder::default(), Box::new(|| true));
+        let started = Arc::new(AtomicBool::new(false));
+        let inner = c.on_start.take().expect("onStart is set");
+        let (seen, mut inner) = (started.clone(), inner);
+        c.on_start = Some(Box::new(move || {
+            inner();
+            seen.store(true, Ordering::SeqCst);
+        }));
+        let run = std::thread::spawn(move || {
+            c.write_sample(&[1], Duration::from_millis(20)).unwrap();
+            c.write_sample(&[2], Duration::from_millis(20)).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !run.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first write deadlocked"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        run.join().unwrap();
+        assert!(started.load(Ordering::SeqCst));
+        assert!(bot.st().started_at.is_some());
+    }
+
+    /// A media layer whose join waits for the caller's context, as lksdk's
+    /// does without a server, and one whose publication outlives it.
+    struct WaitingMedia;
+
+    impl MusicMedia for WaitingMedia {
+        fn connect(
+            &self,
+            req: ConnectRequest,
+        ) -> super::super::BoxFut<'_, Result<Arc<dyn MediaRoom>, ConnectErr>> {
+            Box::pin(async move {
+                let e = req.ctx.done().await;
+                Err(ConnectErr::Failed {
+                    text: format!("livekit connect: {e}"),
+                    deadline: e == CtxErr::DeadlineExceeded,
+                })
+            })
+        }
+    }
+
+    struct LateMedia(Arc<AtomicBool>);
+
+    impl MusicMedia for LateMedia {
+        fn connect(
+            &self,
+            _req: ConnectRequest,
+        ) -> super::super::BoxFut<'_, Result<Arc<dyn MediaRoom>, ConnectErr>> {
+            let left = self.0.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(Arc::new(LateRoom(left)) as Arc<dyn MediaRoom>)
+            })
+        }
+    }
+
+    struct LateRoom(Arc<AtomicBool>);
+
+    impl MediaRoom for LateRoom {
+        fn output(&self) -> super::super::pipeline::TrackOut {
+            unreachable!("never played")
+        }
+        fn disconnect(&self) -> super::super::BoxFut<'_, ()> {
+            self.0.store(true, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+        fn pub_sid(&self) -> String {
+            "TR_late".into()
+        }
+    }
+
+    async fn service_with(media: Arc<dyn MusicMedia>) -> Arc<Service> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        Service::build(
+            pool,
+            Arc::new(super::super::LiveVoice),
+            media,
+            Timing::default(),
+        )
+        .await
+    }
+
+    /// w12-music's major defect: reconnect recovery's 12 s context must
+    /// reach the join and fail it, as Go's ctx does
+    /// (music_bot_service.go:1060-1062 -> getOrCreateBot -> connectBot),
+    /// and abandon the bot so nobody waits on it for ever
+    /// (abandonConnectingBot, music_bot_service.go:1298-1299).
+    #[tokio::test]
+    async fn a_join_ends_with_the_context() {
+        let service = service_with(Arc::new(WaitingMedia)).await;
+        let bot = Arc::new(Bot::new("chan", "srv"));
+        service.maps_mut().bots.insert("chan".into(), bot.clone());
+        // A Play on the same channel waits for this bot (no context of its own).
+        let waiter = {
+            let bot = bot.clone();
+            tokio::spawn(async move { bot.wait_ready(&CallerCtx::default()).await })
+        };
+        let call = Call {
+            reconnect: true,
+            ctx: CallerCtx::with_timeout(Duration::from_millis(150)),
+            ..Call::default()
+        };
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.connect_created_bot(&call, &bot),
+        )
+        .await
+        .expect("the attempt must end with its context");
+        let want = "livekit connect failed: livekit connect: context deadline exceeded";
+        match attempt {
+            Attempt::Failed(e) => assert_eq!(
+                e,
+                MusicErr::Connect {
+                    text: want.into(),
+                    deadline: true
+                }
+            ),
+            _ => panic!("the attempt must fail"),
+        }
+        let released = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter must be released")
+            .expect("waiter task");
+        assert_eq!(released.unwrap_err().text(), want);
+        assert!(!service.maps().bots.contains_key("chan"));
+        assert!(bot.stopping());
+        assert!(matches!(&*bot.ready.borrow(), Some(Err(_))));
+    }
+
+    /// PublishTrack does not observe the context (localparticipant.go:
+    /// 196-206), but the re-check after it does, with or without an access
+    /// scope (music_access_scope.go:26-28, music_bot_service.go:1277-1279):
+    /// a context that ended while the track was being published abandons
+    /// the bot and leaves the room.
+    #[tokio::test]
+    async fn a_context_that_ends_in_the_publication_leaves_the_room() {
+        let left = Arc::new(AtomicBool::new(false));
+        let service = service_with(Arc::new(LateMedia(left.clone()))).await;
+        let bot = Arc::new(Bot::new("chan", "srv"));
+        service.maps_mut().bots.insert("chan".into(), bot.clone());
+        let call = Call {
+            reconnect: true,
+            ctx: CallerCtx::with_timeout(Duration::from_millis(50)),
+            ..Call::default()
+        };
+        match service.connect_created_bot(&call, &bot).await {
+            Attempt::Failed(e) => {
+                assert_eq!(
+                    e.text(),
+                    "livekit connect failed: context deadline exceeded"
+                );
+            }
+            _ => panic!("the attempt must fail"),
+        }
+        assert!(left.load(Ordering::SeqCst));
+        assert!(bot.stopping());
+        assert!(!service.maps().bots.contains_key("chan"));
+    }
+
+    /// A context that is over before the join fails at the re-check in
+    /// front of it, as Go's bare context error, and marks the bot
+    /// (music_bot_pipeline.go:73-77). A check in progress ends with it too.
+    #[tokio::test]
+    async fn a_recheck_ends_with_the_context() {
+        let seen = Arc::new(Mutex::new(None));
+        let bot = Arc::new(Bot::new("chan", "srv"));
+        let service = service_with(Arc::new(RecheckMedia(seen.clone(), bot.clone()))).await;
+        let over = Call {
+            ctx: CallerCtx::with_timeout(Duration::ZERO),
+            ..Call::default()
+        };
+        let want = Err(MusicErr::Internal("context deadline exceeded".into()));
+        assert_eq!(service.connect_bot(&over, &bot).await, want);
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+
+        let call = Call {
+            access: Some(AccessScope::new(Box::new(|| {
+                Box::pin(std::future::pending())
+            }))),
+            ..Call::default()
+        };
+        let cancel = call.ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel.cancel();
+        });
+        let r = tokio::time::timeout(Duration::from_secs(2), call.recheck())
+            .await
+            .expect("the check must end with the context");
+        assert_eq!(r, Err(MusicErr::Internal("context canceled".into())));
+    }
+
+    fn fast() -> Timing {
+        Timing {
+            reconnect_delays: vec![Duration::ZERO, Duration::from_millis(20)],
+            reconnect_timeout: Duration::from_millis(200),
+            ..Timing::default()
+        }
+    }
+
+    /// A paused session of a channel, as a disconnect leaves it; without a
+    /// queue, so that the recovery has nothing to play.
+    fn pause(service: &Service, channel: &str) {
+        let session = Session {
+            session_id: String::new(),
+            channel_id: channel.into(),
+            server_id: "srv".into(),
+            queue: Vec::new(),
+            repeat_mode: "off".into(),
+            revision: 0,
+        };
+        service.maps_mut().restored.insert(channel.into(), session);
+    }
+
+    /// recoverDisconnectedBot (music_bot_service.go:1047-1084) against a
+    /// database that accepts and never answers: getOrCreateBot reads the
+    /// control head under the attempt's context and with the channel's
+    /// lifecycle stripe held (music_bot_service.go:1201-1206), so each
+    /// attempt, and the stripe with it, ends with those 12 s.
+    #[tokio::test]
+    async fn a_recovery_ends_with_its_context_when_the_database_hangs() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        // The listing at the start gives up with the pool.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(4))
+            .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/none"))
+            .expect("lazy pool");
+        let voice = Arc::new(super::super::LiveVoice);
+        let service = Service::build(pool, voice, Arc::new(WaitingMedia), fast()).await;
+        pause(&service, "chan");
+        let started = std::time::Instant::now();
+        let recovery = tokio::spawn(service.clone().recover_disconnected("chan".into()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(service.lifecycle("chan").try_lock().is_err());
+        tokio::time::timeout(Duration::from_secs(2), recovery)
+            .await
+            .expect("two attempts of 200 ms each")
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert!(service.lifecycle("chan").try_lock().is_ok());
+        assert!(service.restored("chan").is_some());
+    }
+
+    /// repo's text for a head read whose context is over before it starts.
+    #[tokio::test]
+    async fn a_head_read_reports_the_context() {
+        let service = service_with(Arc::new(WaitingMedia)).await;
+        let ctx = CallerCtx::with_timeout(Duration::ZERO);
+        assert_eq!(
+            service.head(&ctx, "chan").await.err(),
+            Some(MusicErr::Internal(
+                "read music control head: context deadline exceeded".into()
+            ))
+        );
+    }
+
+    /// Joins fail until the `.1`th; each notes the time its context has.
+    struct FlakyMedia(Mutex<Vec<Duration>>, usize);
+
+    impl MusicMedia for FlakyMedia {
+        fn connect(
+            &self,
+            req: ConnectRequest,
+        ) -> super::super::BoxFut<'_, Result<Arc<dyn MediaRoom>, ConnectErr>> {
+            let left = req.ctx.deadline.expect("a recovery's context has one")
+                - tokio::time::Instant::now();
+            let n = {
+                let mut seen = self.0.lock().unwrap();
+                seen.push(left);
+                seen.len()
+            };
+            let ok = n == self.1;
+            Box::pin(async move {
+                if ok {
+                    return Ok(Arc::new(LateRoom(Arc::default())) as Arc<dyn MediaRoom>);
+                }
+                Err(ConnectErr::Failed {
+                    text: "livekit connect: no".into(),
+                    deadline: false,
+                })
+            })
+        }
+    }
+
+    /// The attempts of recoverDisconnectedBot: a new context for each, the
+    /// next one after a failure, none after a success or without a paused
+    /// queue, and the queue kept when all of them failed.
+    #[tokio::test]
+    async fn recovery_tries_again_until_it_joins() {
+        for (joins_at, attempts) in [(2, 2), (1, 1), (9, 2)] {
+            let media = Arc::new(FlakyMedia(Mutex::default(), joins_at));
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(50))
+                .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+                .expect("lazy pool");
+            let voice = Arc::new(super::super::LiveVoice);
+            let service = Service::build(pool, voice, media.clone(), fast()).await;
+            service.no_heads.store(true, Ordering::SeqCst);
+            service.clone().recover_disconnected("chan".into()).await;
+            assert!(media.0.lock().unwrap().is_empty(), "nothing to recover");
+
+            pause(&service, "chan");
+            service.clone().recover_disconnected("chan".into()).await;
+            let seen = media.0.lock().unwrap().clone();
+            assert_eq!(seen.len(), attempts);
+            for left in seen {
+                assert!(
+                    left > Duration::from_millis(100),
+                    "a used context: {left:?}"
+                );
+            }
+            let joined = joins_at <= attempts;
+            assert_eq!(service.lookup_bot("chan").is_some(), joined);
+            assert_eq!(service.restored("chan").is_none(), joined);
+        }
+        let real = Timing::default();
+        let ms: Vec<u128> = real
+            .reconnect_delays
+            .iter()
+            .map(|d| d.as_millis())
+            .collect();
+        assert_eq!(ms, [0, 500, 1000, 2000]);
+        assert_eq!(real.reconnect_timeout, Duration::from_secs(12));
+    }
+
+    /// A media layer that asks for the re-check as the real one does, and
+    /// notes whether the bot was `stopping` when it left the room.
+    struct RecheckMedia(Arc<Mutex<Option<bool>>>, Arc<Bot>);
+
+    impl MusicMedia for RecheckMedia {
+        fn connect(
+            &self,
+            req: ConnectRequest,
+        ) -> super::super::BoxFut<'_, Result<Arc<dyn MediaRoom>, ConnectErr>> {
+            Box::pin(async move {
+                let refused = (req.recheck)().await.expect_err("the check refuses");
+                *self.0.lock().unwrap() = Some(self.1.stopping());
+                Err(ConnectErr::Access(refused))
+            })
+        }
+    }
+
+    /// `bot.stopping.Store(true)` comes before `room.Disconnect()` on every
+    /// refused re-check (music_bot_pipeline.go:73-77, 84-88), so that the
+    /// disconnect callback starts no recovery.
+    #[tokio::test]
+    async fn a_refused_recheck_marks_the_bot_before_the_leave() {
+        let seen = Arc::new(Mutex::new(None));
+        let bot = Arc::new(Bot::new("chan", "srv"));
+        let service = service_with(Arc::new(RecheckMedia(seen.clone(), bot.clone()))).await;
+        let call = Call {
+            access: Some(AccessScope::new(Box::new(|| {
+                Box::pin(async { Err(MusicErr::bare(Sentinel::Forbidden)) })
+            }))),
+            ..Call::default()
+        };
+        let e = service.connect_bot(&call, &bot).await;
+        assert_eq!(e, Err(MusicErr::bare(Sentinel::Forbidden)));
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+    }
+
+    /// StopAll's end of the music lifetime cancels a join in flight
+    /// (beginMusicWork: AfterFunc(owner, cancel)).
+    #[tokio::test]
+    async fn the_music_lifetime_cancels_the_join() {
+        let service = service_with(Arc::new(WaitingMedia)).await;
+        let (call, _guard) = Call::default().owned(&service.lifetime);
+        let bot = Arc::new(Bot::new("chan", "srv"));
+        service.maps_mut().bots.insert("chan".into(), bot.clone());
+        let s2 = service.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s2.lifetime.cancel();
+        });
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.connect_created_bot(&call, &bot),
+        )
+        .await
+        .expect("the lifetime must end the attempt");
+        match attempt {
+            Attempt::Failed(e) => assert_eq!(
+                e.text(),
+                "livekit connect failed: livekit connect: context canceled"
+            ),
+            _ => panic!("the attempt must fail"),
+        }
+    }
+
+    /// waitReady returns ctx.Err() when the caller's context ends first.
+    #[tokio::test]
+    async fn wait_ready_ends_with_the_context() {
+        let bot = Bot::new("c", "s");
+        let ctx = CallerCtx::with_timeout(Duration::from_millis(30));
+        let r = tokio::time::timeout(Duration::from_secs(5), bot.wait_ready(&ctx))
+            .await
+            .expect("waitReady must observe the context");
+        assert_eq!(r.unwrap_err().text(), "context deadline exceeded");
+        bot.ready.send_replace(Some(Ok(())));
+        assert!(bot.wait_ready(&CallerCtx::default()).await.is_ok());
+    }
+
+    /// No voice service gives Go's bare text, unwrapped
+    /// (music_bot_connection_setup.go:18, music_bot_pipeline.go:41-44).
+    #[tokio::test]
+    async fn a_connect_without_voice_is_gos_text() {
+        let req = ConnectRequest {
+            server_id: "s".into(),
+            channel_id: "c".into(),
+            room_name: "s:c".into(),
+            ctx: CallerCtx::default(),
+            recheck: Box::new(|| Box::pin(async { Ok(()) })),
+            on_disconnected: Box::new(|| {}),
+        };
+        match super::super::media::connect_with(None, req).await {
+            Err(ConnectErr::Failed { text, deadline }) => {
+                assert_eq!(text, "music room E2EE key source is unavailable");
+                assert!(!deadline);
+            }
+            _ => panic!("the connect must refuse"),
+        }
     }
 
     #[test]

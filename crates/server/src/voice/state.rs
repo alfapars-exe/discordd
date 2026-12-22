@@ -86,6 +86,9 @@ pub struct State {
     delete_epoch: u64,
     pending: HashMap<u64, PendingJoin>,
     next_id: u64,
+    /// sessionsFinalized (voice_service.go:171): set by the final cleanup of
+    /// ShutdownVoiceSessions; no room key may be created after it.
+    sessions_finalized: bool,
 }
 
 /// ws.VoiceStateUpdateBroadcast.
@@ -483,10 +486,16 @@ impl Voice {
         self.lock().room_media_key(room)
     }
 
-    /// MusicRoomKey (for the music bot).
-    pub fn music_room_key(&self, room: &str) -> (String, u32) {
-        let (p, v, _) = self.lock().room_media_key(room);
-        (p, v)
+    /// MusicRoomKey (for the music bot). Once the sessions are finalized
+    /// it fails with context.Canceled, as getOrCreateRoomPassphraseLocked
+    /// does (voice_e2ee.go:17-20, 45-53), and creates nothing.
+    pub fn music_room_key(&self, room: &str) -> Result<(String, u32), String> {
+        let mut l = self.lock();
+        if l.st.sessions_finalized {
+            return Err("context canceled".to_string());
+        }
+        let (p, v, _) = l.room_media_key(room);
+        Ok((p, v))
     }
 
     fn already_in(&self, user: &str, channel: &str) -> bool {
@@ -1669,7 +1678,9 @@ impl Voice {
         for (channel, removed) in &detached {
             self.finish_detached(channel, removed).await;
         }
+        // clearFinalVoiceMetadata (voice_shutdown.go:78-90).
         let mut l = self.lock();
+        l.st.sessions_finalized = true;
         if !l.st.viewers.is_empty() {
             l.bump();
         }

@@ -124,8 +124,16 @@ fn config_fatal(err: &str) -> ! {
     fatal(&format!("failed to load config: {err}"));
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(gojson::WORKER_STACK)
+        .build()
+        .expect("runtime")
+        .block_on(run());
+}
+
+async fn run() {
     eprintln!("INFO boot HiChat server starting");
     // 1. config.Load, in its order: the first bad value is the one reported,
     // and the two warnings come out only when everything before them parsed.

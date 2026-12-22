@@ -1,0 +1,35 @@
+# The tools of the music audio test (contract/parity/music-audio.mjs): a
+# crate of its own, so that building, testing and linting the server needs
+# neither cmake nor libopus. Nothing here is part of the server binary.
+[package]
+name = "hichat-music-audio-tools"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "Stand-ins for yt-dlp and ffmpeg and a LiveKit listener, for the music audio parity test."
+
+# Not a member of any workspace: its own Cargo.lock and target directory.
+[workspace]
+
+# The stand-ins carry the names the servers look up on PATH.
+[[bin]]
+name = "yt-dlp"
+path = "yt-dlp.rs"
+
+[[bin]]
+name = "ffmpeg"
+path = "ffmpeg.rs"
+
+[[bin]]
+name = "music-subscriber"
+path = "subscriber.rs"
+
+[dependencies]
+# The listener: the same SDK and libwebrtc the server's bot uses.
+livekit = { version = "0.10.0", default-features = false, features = ["tokio", "rustls-tls-webpki-roots"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+serde_json = "1"
+# The stand-in ffmpeg encodes Ogg/Opus for the Go server (needs cmake).
+opus2 = "0.4.0"
