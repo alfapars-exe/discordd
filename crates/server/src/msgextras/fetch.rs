@@ -106,15 +106,17 @@ fn blocked(what: &str) -> Cause {
 }
 
 /// net.DefaultResolver.LookupIPAddr: an IP literal is itself. The error is
-/// Go's `lookup HOST: no such host`.
+/// Go's `lookup HOST: no such host`; an empty name is refused before any
+/// server is asked, so only a name that was looked up names the resolver's
+/// server (Linux; `gohttp::no_such_host`).
 fn lookup(host: &str) -> Result<Vec<IpAddr>, Cause> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![ip]);
     }
-    let none = || Cause::new(format!("lookup {host}: no such host"));
     if host.is_empty() {
-        return Err(none());
+        return Err(Cause::new("lookup : no such host"));
     }
+    let none = || Cause::new(crate::gohttp::no_such_host(host));
     let ips: Vec<IpAddr> = (host, 0)
         .to_socket_addrs()
         .map_err(|_| none())?

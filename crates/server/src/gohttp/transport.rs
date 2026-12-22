@@ -147,6 +147,60 @@ pub(crate) fn os_text(e: &io::Error) -> String {
     text
 }
 
+/// The text of Go's net.DNSError for a name the resolver says does not
+/// exist: `lookup HOST: no such host`. On Linux Go's own resolver (the
+/// server is built without cgo) also names the server that said so
+/// (DNSError.Error, net.go): the first nameserver of /etc/resolv.conf, as
+/// host:53. Without a usable one it is defaultNS's first, 127.0.0.1:53
+/// (dnsconfig_unix.go dnsReadConfig, dnsconfig.go defaultNS). With
+/// `options rotate` Go moves through the servers from query to query; that
+/// is not followed.
+pub(crate) fn no_such_host(host: &str) -> String {
+    if cfg!(unix) {
+        let server = std::fs::read("/etc/resolv.conf")
+            .ok()
+            .and_then(|text| first_nameserver(&text))
+            .unwrap_or_else(|| "127.0.0.1:53".to_string());
+        return format!("lookup {host} on {server}: no such host");
+    }
+    format!("lookup {host}: no such host")
+}
+
+/// dnsReadConfig's servers[0]: the first `nameserver` line whose address
+/// netip.ParseAddr takes, joined with port 53 (JoinHostPort brackets an
+/// IPv6 address). Lines starting with ';' or '#' are comments; fields are
+/// split on space, tab, CR and LF (getFields).
+fn first_nameserver(text: &[u8]) -> Option<String> {
+    for line in text.split(|b| *b == b'\n') {
+        if matches!(line.first(), Some(b';' | b'#')) {
+            continue;
+        }
+        let mut fields = line
+            .split(|b| matches!(b, b' ' | b'\r' | b'\t'))
+            .filter(|f| !f.is_empty());
+        if fields.next() != Some(b"nameserver".as_slice()) {
+            continue;
+        }
+        let Some(addr) = fields.next().and_then(|f| std::str::from_utf8(f).ok()) else {
+            continue;
+        };
+        // netip.ParseAddr: an IPv6 address may carry a non-empty zone, an
+        // IPv4 address may not.
+        let valid = match addr.split_once('%') {
+            Some((ip, zone)) => !zone.is_empty() && ip.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => addr.parse::<IpAddr>().is_ok(),
+        };
+        if valid {
+            return Some(if addr.contains(':') {
+                format!("[{addr}]:53")
+            } else {
+                format!("{addr}:53")
+            });
+        }
+    }
+    None
+}
+
 fn is_timeout(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -178,7 +232,7 @@ pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
                 .unwrap_or_default(),
         };
         if addrs.is_empty() {
-            return Err(Cause::new(format!("dial tcp: lookup {host}: no such host")));
+            return Err(Cause::new(format!("dial tcp: {}", no_such_host(&host))));
         }
         let mut last = Cause::new("dial tcp: missing address");
         for (i, addr) in addrs.iter().enumerate() {
@@ -425,6 +479,10 @@ struct Conn {
     reused: bool,
     idle_at: Instant,
     registration: Option<(Cancel, u64)>,
+    /// The local and remote address as the dial left them (netFD's laddr
+    /// and raddr): on Linux a socket the peer reset no longer has a peer
+    /// name (getpeername gives ENOTCONN), but Go prints the one it kept.
+    addrs: Option<(SocketAddr, SocketAddr)>,
 }
 
 impl Conn {
@@ -471,7 +529,7 @@ impl Conn {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             return Cause::new("unexpected EOF");
         }
-        let (Ok(local), Ok(peer)) = (self.sock.local_addr(), self.sock.peer_addr()) else {
+        let Some((local, peer)) = self.addrs else {
             return Cause::new(format!("{op}: {}", os_text(e)));
         };
         let call = match (cfg!(windows), op) {
@@ -1476,6 +1534,7 @@ impl Transport {
         };
         let sock = (self.dial)(&host, &port, ctx).map_err(wrap)?;
         let _ = sock.set_nodelay(true);
+        let addrs = sock.local_addr().ok().zip(sock.peer_addr().ok());
         let ctl = Arc::new(Ctl::default());
         ctl.set_deadline(ctx.deadline);
         *ctl.cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.cancel.clone());
@@ -1499,6 +1558,7 @@ impl Transport {
             reused: false,
             idle_at: Instant::now(),
             registration: None,
+            addrs,
         })
     }
 
@@ -1795,6 +1855,91 @@ mod tests {
     /// The errno text Go prints: on Linux the C library's description with
     /// its first letter lower-cased (Go's table), never Rust's
     /// " (os error N)" tail.
+    /// dnsReadConfig's first server, for the lines Go's parser treats
+    /// specially (dnsconfig_unix.go): comments, an address ParseAddr
+    /// refuses, IPv6 with and without a zone, a file without any.
+    #[test]
+    fn first_nameserver_follows_dns_read_config() {
+        let cases: &[(&str, Option<&str>)] = &[
+            (
+                "nameserver 127.0.0.11\noptions ndots:0\n",
+                Some("127.0.0.11:53"),
+            ),
+            (
+                "# nameserver 1.1.1.1\n; nameserver 2.2.2.2\nnameserver 10.0.0.2\n",
+                Some("10.0.0.2:53"),
+            ),
+            (
+                "nameserver not-an-ip\nnameserver 01.2.3.4\nnameserver 192.168.65.7 # dns\r\n",
+                Some("192.168.65.7:53"),
+            ),
+            (
+                "search x.test\n\tnameserver\tfd00::1\n",
+                Some("[fd00::1]:53"),
+            ),
+            ("nameserver fe80::1%eth0\n", Some("[fe80::1%eth0]:53")),
+            ("nameserver 10.0.0.1%eth0\nnameserver fe80::1%\n", None),
+            ("nameserver\ndomain x.test\n", None),
+            ("", None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(
+                first_nameserver(text.as_bytes()).as_deref(),
+                *want,
+                "{text:?}"
+            );
+        }
+    }
+
+    /// A connection the peer resets: Go prints the addresses the dial
+    /// left in the netFD (`read tcp L->R: read: ...`). On Linux the socket
+    /// has no peer name any more after the reset, so they are taken at the
+    /// dial.
+    #[test]
+    fn a_reset_names_both_ends() {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            // SO_LINGER 0: the close sends RST.
+            socket2::SockRef::from(&sock)
+                .set_linger(Some(Duration::ZERO))
+                .expect("linger");
+            drop(sock);
+        });
+        let transport = Arc::new(Transport::new(
+            default_dial(Duration::from_secs(5), Duration::from_secs(30)),
+            ProxySource::None,
+            Arc::new(rustls::RootCertStore::empty()),
+            false,
+        ));
+        let client = super::super::Client {
+            transport,
+            timeout: Some(Duration::from_secs(10)),
+            check_redirect: None,
+            wrapped_transport: false,
+        };
+        let url =
+            crate::msgextras::gourl::parse(format!("http://{addr}/x").as_bytes()).expect("url");
+        let err = client
+            .do_(super::super::Request::get(url, &[]), &Ctx::default())
+            .err()
+            .expect("reset");
+        server.join().expect("server");
+        let text = err.text();
+        let head = format!("Get \"http://{addr}/x\": read tcp 127.0.0.1:");
+        assert!(text.starts_with(&head), "{text}");
+        assert!(text.contains(&format!("->{addr}: ")), "{text}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            text.ends_with(&format!("->{addr}: read: connection reset by peer")),
+            "{text}"
+        );
+    }
+
     #[test]
     fn os_text_is_gos_errno_text() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");

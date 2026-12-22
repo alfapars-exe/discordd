@@ -23,8 +23,8 @@ pub mod roots;
 pub mod testwire;
 mod transport;
 
-pub(crate) use transport::os_text;
 pub use transport::{Body, DialFn, ProxySource, Transport, default_dial};
+pub(crate) use transport::{no_such_host, os_text};
 
 use crate::msgextras::gourl::Url;
 use std::net::TcpStream;
