@@ -3,14 +3,13 @@
 Branch `server/w13-image-harden`, from 8b5372e7. Only the Rust image changed;
 `./Dockerfile` (Go, production) stays as it is. No server code changed.
 
-**Cutover blocker found on the way (server, not image):** the Rust server
-does not read `HICHAT_PG_CA_PEM`, `HICHAT_PG_CERT_PEM` and
+**Cutover blocker found on the way (server, not image), fixed since:** the
+Rust server did not read `HICHAT_PG_CA_PEM`, `HICHAT_PG_CERT_PEM` and
 `HICHAT_PG_KEY_PEM`, which is how the Space supplies its PostgreSQL TLS
-material (`deploy/infra/README.md:27`; Go: `server/database/postgres.go:35`).
-`crates/server/src/db.rs:33-41` accepts only file paths in the DSN. With the
-three variables set and a DSN of `?sslmode=verify-full`, the image ends with
-`FATAL PostgreSQL requires sslmode=verify-full, sslrootcert, sslcert and
-sslkey`. The build preflight does not catch it, because that is the Go probe.
+material (`deploy/infra/README.md:27`; Go: `server/database/postgres.go:35`),
+and ended at the start. It reads them now (`src/pgconfig.rs`), see
+`w13-pg-pem.md`; the cases are in `contract/parity/pg-pem.mjs`, and the image
+was run with the three variables and no paths in the DSN.
 
 ## What changed
 
@@ -208,7 +207,8 @@ both images. For the Rust image the path is now
 
 ## Cutover checks on the real Space (the owner's)
 
-1. Settle the PEM blocker above first.
+1. Done: the server takes the three PostgreSQL PEM secrets (`w13-pg-pem.md`,
+   tested by `contract/parity/pg-pem.mjs` and with the image).
 2. Set `HICHAT_RUN_UID=0` as a Space **Variable** (not a Secret) before the
    build, and see in the build log that it was used.
 3. The Space builds a file named `Dockerfile`. If `Dockerfile.rust` is renamed
