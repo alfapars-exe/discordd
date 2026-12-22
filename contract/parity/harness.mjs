@@ -12,7 +12,10 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function open(exe, port) {
+// `opts.wrap`: a launcher program that starts the server as its child and
+// takes commands on stdin (tools/ctrlrun.rs, for console control events);
+// `h.proc()` is then the launcher's process.
+export async function open(exe, port, opts = {}) {
   const container = process.env.HICHAT_E2E_PG_CONTAINER;
   if (!container) throw new Error("set HICHAT_E2E_PG_CONTAINER");
   const runId = `run-${Math.floor(Date.now() / 1000)}-${process.pid}-${randomBytes(8).toString("hex")}`;
@@ -23,7 +26,9 @@ export async function open(exe, port) {
   const fxEnv = { ...process.env, HICHAT_PG_CA_PEM: "", HICHAT_PG_CERT_PEM: "", HICHAT_PG_KEY_PEM: "" };
   let server = null;
   let created = false;
-  const stop = () => { if (server) spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" }); server = null; };
+  // A server that already ended on its own (shutdown.mjs) is not killed: its
+  // process id may belong to something else by now.
+  const stop = () => { if (server && server.exitCode === null && server.signalCode === null) spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" }); server = null; };
   process.on("exit", () => { stop(); if (created) spawnSync(fixture, ["drop", runDir, runId], { env: fxEnv, stdio: "ignore" }); rmSync(runDir, { recursive: true, force: true }); });
 
   if (spawnSync("go", ["build", "-o", fixture, join(root, "e2e", "scripts", "pg-fixture.go")], { cwd: join(root, "server"), env: { ...process.env, CGO_ENABLED: "0" } }).status !== 0) throw new Error("fixture build");
@@ -38,9 +43,10 @@ export async function open(exe, port) {
   const base = `http://127.0.0.1:${port}`;
   const launch = async (extraEnv = {}) => {
     const fd = openSync(logFile, "a");
-    server = spawn(resolve(exe), [], { cwd: runDir, env: { ...process.env, SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
+    const [cmd, args] = opts.wrap ? [resolve(opts.wrap), [resolve(exe)]] : [resolve(exe), []];
+    server = spawn(cmd, args, { cwd: runDir, env: { ...process.env, SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
       JWT_SECRET: "hichat-playwright-e2e-secret-key-not-for-production-use", ENCRYPTION_KEY: "0123456789abcdef".repeat(4),
-      LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development", ...extraEnv }, stdio: ["ignore", fd, fd] });
+      LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development", ...opts.env, ...extraEnv }, stdio: [opts.wrap ? "pipe" : "ignore", fd, fd] });
     closeSync(fd);
     server.on("error", (e) => { console.error(e); process.exit(2); });
     for (let i = 0; ; i++) {
@@ -87,5 +93,5 @@ export async function open(exe, port) {
   const tables = () => q(`SELECT string_agg(t.tablename || '=' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', t.schemaname, t.tablename), false, true, '')))[1]::text, ',' ORDER BY t.tablename) FROM pg_tables t WHERE t.schemaname='public' AND t.tablename <> 'app_logs'`);
   // The child server keeps the event loop alive: end the run explicitly.
   const done = (out) => { if (out !== undefined) console.log(JSON.stringify(out, null, 1)); process.exit(0); };
-  return { q, call, label, anon, users, register, as, tables, done, restart, log, runDir };
+  return { q, call, label, anon, users, register, as, tables, done, restart, log, runDir, base, proc: () => server };
 }
