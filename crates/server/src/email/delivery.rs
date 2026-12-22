@@ -13,6 +13,7 @@
 use super::resend::SendError;
 use super::{Payload, Sender};
 use crate::gotime::{fixed_nanos, now_nanos};
+use crate::shutdown::Cancel;
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,40 +95,62 @@ fn claim_token() -> String {
 pub struct Delivery {
     pool: PgPool,
     sender: Option<Arc<Sender>>,
+    /// The worker's context (Start's `worker`), which stopEmailDelivery
+    /// cancels.
+    stop: Cancel,
+}
+
+/// The text of a statement or send refused because the context is done.
+const CANCELED: &str = "context canceled";
+
+/// One statement under the worker's context. A context already done fails
+/// it before it is sent (pgx's pool checks the context before it hands out
+/// a connection); one that ends while it runs fails it there. Either way
+/// the batch goes on through its own error paths, as Go's DeliverBatch does
+/// under a cancelled context.
+async fn under<T>(
+    stop: &Cancel,
+    statement: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+) -> DbResult<T> {
+    if stop.is_cancelled() {
+        return Err(CANCELED.into());
+    }
+    match stop.clone().alive(statement).await {
+        Some(r) => r.map_err(db),
+        None => Err(CANCELED.into()),
+    }
 }
 
 impl Delivery {
-    pub fn new(pool: PgPool, sender: Option<Arc<Sender>>) -> Delivery {
-        Delivery { pool, sender }
+    /// `stop`: the worker's context, cancelled by stopEmailDelivery.
+    pub fn new(pool: PgPool, sender: Option<Arc<Sender>>, stop: Cancel) -> Delivery {
+        Delivery { pool, sender, stop }
     }
 
     /// ClaimDue.
     async fn claim_due(&self, now: i128, limit: i64) -> DbResult<Vec<Job>> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query(
+        let mut tx = under(&self.stop, self.pool.begin()).await?;
+        under(&self.stop, sqlx::query(
             "UPDATE email_delivery_jobs SET status='cancelled',claim_token=NULL,lease_expires_at=NULL,\
              last_error='campaign expired' WHERE status IN ('pending','delivering') AND expires_at IS NOT NULL AND expires_at<=$1::timestamptz",
         )
         .bind(campaign_time(now))
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        sqlx::query(
+        .execute(&mut *tx))
+        .await?;
+        under(&self.stop, sqlx::query(
             "UPDATE email_delivery_jobs SET status=CASE WHEN attempts>=$1 THEN 'cancelled' ELSE 'pending' END,claim_token=NULL,lease_expires_at=NULL,last_error=CASE WHEN attempts>=$2 THEN 'delivery lease expired; retry limit reached' ELSE 'delivery lease expired' END WHERE status='delivering' AND (lease_expires_at IS NULL OR lease_expires_at<=$3::timestamptz)",
         )
         .bind(MAX_ATTEMPTS)
         .bind(MAX_ATTEMPTS)
         .bind(email_time(now))
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        sqlx::query(
+        .execute(&mut *tx))
+        .await?;
+        under(&self.stop, sqlx::query(
             "UPDATE email_delivery_attempts SET outcome='review' WHERE outcome='prepared' AND job_id IN (SELECT id FROM email_delivery_jobs WHERE status='cancelled')",
         )
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        let rows = sqlx::query(concat!(
+        .execute(&mut *tx))
+        .await?;
+        let rows = under(&self.stop, sqlx::query(concat!(
             "SELECT j.id,j.user_id,j.category,j.subject,j.body_html,j.attempts,u.email,j.server_event_id,",
             crate::epoch_micros!("j.server_event_starts_at"),
             ",",
@@ -140,9 +163,8 @@ impl Delivery {
         .bind(email_time(now))
         .bind(campaign_time(now))
         .bind(limit)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db)?;
+        .fetch_all(&mut *tx))
+        .await?;
         let mut jobs = Vec::new();
         for r in &rows {
             let address: Option<String> = r.try_get(6).map_err(db)?;
@@ -180,16 +202,15 @@ impl Delivery {
         let mut claimed = Vec::new();
         for mut j in jobs {
             let token = claim_token();
-            let n = sqlx::query(
+            let n = under(&self.stop, sqlx::query(
                 "UPDATE email_delivery_jobs SET status='delivering',attempts=attempts+1,claim_token=$1,lease_expires_at=$2::timestamptz WHERE id=$3 AND status='pending' AND attempts<$4",
             )
             .bind(&token)
             .bind(email_time(now + LEASE_NANOS))
             .bind(&j.id)
             .bind(MAX_ATTEMPTS)
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?
+            .execute(&mut *tx))
+            .await?
             .rows_affected();
             if n > 0 {
                 j.attempts += 1;
@@ -197,7 +218,7 @@ impl Delivery {
                 claimed.push(j);
             }
         }
-        tx.commit().await.map_err(db)?;
+        under(&self.stop, tx.commit()).await?;
         Ok(claimed)
     }
 
@@ -206,13 +227,12 @@ impl Delivery {
         &self,
         user_id: &str,
     ) -> DbResult<Option<(Option<String>, Option<i64>, Option<String>)>> {
-        let row = sqlx::query(
+        let row = under(&self.stop, sqlx::query(
             "SELECT u.email,u.email_verified_at,p.data FROM users u LEFT JOIN user_preferences p ON p.user_id=u.id WHERE u.id=$1 AND u.deleted_at IS NULL AND u.is_bot=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db)?;
+        .fetch_optional(&self.pool))
+        .await?;
         match row {
             None => Ok(None),
             Some(r) => Ok(Some((
@@ -232,15 +252,14 @@ impl Delivery {
             return Ok(false);
         }
         if !j.claim_token.is_empty() {
-            let owns: i64 = sqlx::query_scalar(
+            let owns: i64 = under(&self.stop, sqlx::query_scalar(
                 "SELECT COUNT(*) FROM email_delivery_jobs WHERE id=$1 AND status='delivering' AND claim_token=$2 AND lease_expires_at>$3::timestamptz",
             )
             .bind(&j.id)
             .bind(&j.claim_token)
             .bind(email_time(now + 10 * 1_000_000_000))
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db)?;
+            .fetch_one(&self.pool))
+            .await?;
             if owns != 1 {
                 return Ok(false);
             }
@@ -260,7 +279,7 @@ impl Delivery {
                 return Ok(false);
             }
             j.dm_unread_count = 0;
-            let count: i64 = sqlx::query_scalar(
+            let count: i64 = under(&self.stop, sqlx::query_scalar(
                 "SELECT COALESCE(MAX(dr.unread_count),0)::bigint FROM dm_messages m \
                  JOIN dm_channels dc ON dc.id=m.dm_channel_id AND dc.status='accepted' \
                  JOIN dm_reads dr ON dr.dm_channel_id=dc.id AND dr.user_id=$1 AND dr.unread_count>0 \
@@ -284,9 +303,8 @@ impl Delivery {
             .bind(&j.user_id)
             .bind(&j.user_id)
             .bind(email_time(now))
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db)?;
+            .fetch_one(&self.pool))
+            .await?;
             if count <= 0 {
                 return Ok(false);
             }
@@ -297,7 +315,7 @@ impl Delivery {
             if j.category != "social" {
                 return Ok(false);
             }
-            let current: bool = sqlx::query_scalar(
+            let current: bool = under(&self.stop, sqlx::query_scalar(
                 "SELECT EXISTS( \
                  SELECT 1 FROM friendships f \
                  WHERE f.id=$1 AND ( \
@@ -313,9 +331,8 @@ impl Delivery {
             .bind(&j.user_id)
             .bind(&j.friendship_event)
             .bind(&j.user_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(db)?;
+            .fetch_one(&self.pool))
+            .await?;
             return Ok(current);
         }
         if j.server_event_id.is_empty() {
@@ -327,19 +344,21 @@ impl Delivery {
         let Some(start) = j.server_event_starts_at else {
             return Ok(false);
         };
-        let current: Option<i64> = sqlx::query_scalar(concat!(
-            "SELECT ",
-            crate::epoch_micros!("e.starts_at"),
-            " FROM server_events e \
+        let current: Option<i64> = under(
+            &self.stop,
+            sqlx::query_scalar(concat!(
+                "SELECT ",
+                crate::epoch_micros!("e.starts_at"),
+                " FROM server_events e \
              JOIN server_members sm ON sm.server_id=e.server_id AND sm.user_id=$1 \
              JOIN server_event_rsvps rsvp ON rsvp.event_id=e.id AND rsvp.user_id=sm.user_id \
              WHERE e.id=$2 AND e.status='scheduled'"
-        ))
-        .bind(&j.user_id)
-        .bind(&j.server_event_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db)?;
+            ))
+            .bind(&j.user_id)
+            .bind(&j.server_event_id)
+            .fetch_optional(&self.pool),
+        )
+        .await?;
         let Some(current) = current else {
             return Ok(false);
         };
@@ -366,7 +385,7 @@ impl Delivery {
         } else {
             max
         };
-        let n = sqlx::query(
+        let n = under(&self.stop, sqlx::query(
             "UPDATE email_delivery_jobs SET status=CASE WHEN attempts>=$1 THEN 'cancelled' ELSE 'pending' END,next_attempt_at=$2::timestamptz,last_error=$3,claim_token=NULL,lease_expires_at=NULL WHERE id=$4 AND status='delivering' AND claim_token=$5 AND lease_expires_at>$6::timestamptz",
         )
         .bind(max)
@@ -375,9 +394,8 @@ impl Delivery {
         .bind(&j.id)
         .bind(&j.claim_token)
         .bind(email_time(now_nanos()))
-        .execute(&self.pool)
-        .await
-        .map_err(db)?
+        .execute(&self.pool))
+        .await?
         .rows_affected();
         if n == 0 {
             return Err("stale email delivery claim".into());
@@ -387,13 +405,12 @@ impl Delivery {
 
     /// ReadAttempt.
     async fn read_attempt(&self, id: &str) -> DbResult<Option<Attempt>> {
-        let row = sqlx::query(
+        let row = under(&self.stop, sqlx::query(
             "SELECT provider_key,payload,first_attempt_ms,provider_id,outcome FROM email_delivery_attempts WHERE job_id=$1",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db)?;
+        .fetch_optional(&self.pool))
+        .await?;
         let Some(r) = row else {
             return Ok(None);
         };
@@ -432,7 +449,7 @@ impl Delivery {
     /// PrepareAttempt: the immutable payload, once per job.
     async fn prepare_attempt(&self, j: &Job, p: &Payload) -> DbResult<Option<Attempt>> {
         let now = now_nanos();
-        let n = sqlx::query(
+        let n = under(&self.stop, sqlx::query(
             "INSERT INTO email_delivery_attempts(job_id,provider_key,payload,first_attempt_ms,outcome) SELECT id,$1,$2,$3,'prepared' FROM email_delivery_jobs WHERE id=$4 AND status='delivering' AND claim_token=$5 AND lease_expires_at>$6::timestamptz ON CONFLICT(job_id) DO NOTHING",
         )
         .bind(format!("hichat-email/{}", j.id))
@@ -441,9 +458,8 @@ impl Delivery {
         .bind(&j.id)
         .bind(&j.claim_token)
         .bind(email_time(now))
-        .execute(&self.pool)
-        .await
-        .map_err(db)?
+        .execute(&self.pool))
+        .await?
         .rows_affected();
         if n == 0 {
             return Err("stale email delivery claim".into());
@@ -459,8 +475,8 @@ impl Delivery {
             "failed" => ("cancelled", "provider rejected immutable payload"),
             _ => ("cancelled", "delivery requires review"),
         };
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        let n = sqlx::query(
+        let mut tx = under(&self.stop, self.pool.begin()).await?;
+        let n = under(&self.stop, sqlx::query(
             "UPDATE email_delivery_jobs SET status=$1,last_error=$2,delivered_at=CASE WHEN $3='delivered' THEN $4::timestamptz ELSE delivered_at END,claim_token=NULL,lease_expires_at=NULL WHERE id=$5 AND status='delivering' AND claim_token=$6 AND lease_expires_at>$7::timestamptz",
         )
         .bind(status)
@@ -470,41 +486,48 @@ impl Delivery {
         .bind(&j.id)
         .bind(&j.claim_token)
         .bind(email_time(now))
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?
+        .execute(&mut *tx))
+        .await?
         .rows_affected();
         if n != 1 {
             return Err("stale email delivery claim".into());
         }
-        let n = sqlx::query(
-            "UPDATE email_delivery_attempts SET provider_id=$1,outcome=$2 WHERE job_id=$3",
+        let n = under(
+            &self.stop,
+            sqlx::query(
+                "UPDATE email_delivery_attempts SET provider_id=$1,outcome=$2 WHERE job_id=$3",
+            )
+            .bind(provider_id)
+            .bind(outcome)
+            .bind(&j.id)
+            .execute(&mut *tx),
         )
-        .bind(provider_id)
-        .bind(outcome)
-        .bind(&j.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?
+        .await?
         .rows_affected();
         if n != 1 {
             return Err("missing prepared delivery".into());
         }
-        tx.commit().await.map_err(db)
+        under(&self.stop, tx.commit()).await
     }
 
     /// issueEmailUnsubscribeLink.
     async fn unsubscribe_link(&self, sender: &Sender, j: &Job, now: i128) -> Option<String> {
         let base = super::unsubscribe_base_url(sender.app_url())?;
-        let token = super::unsubscribe::issue_for_address(
-            &self.pool,
-            &j.user_id,
-            &j.category,
-            &j.address,
-            (now / 1_000_000_000) as i64,
-        )
-        .await
-        .ok()?;
+        if self.stop.is_cancelled() {
+            return None;
+        }
+        let token = self
+            .stop
+            .clone()
+            .alive(super::unsubscribe::issue_for_address(
+                &self.pool,
+                &j.user_id,
+                &j.category,
+                &j.address,
+                (now / 1_000_000_000) as i64,
+            ))
+            .await?
+            .ok()?;
         if token.is_empty() || token.len() > 512 {
             return None;
         }
@@ -659,10 +682,20 @@ impl Delivery {
                 }
                 continue;
             }
-            match sender
-                .send_prepared(&attempt.key, &attempt.payload, SEND_TIMEOUT)
-                .await
-            {
+            // sendCtx derives from the worker's context: a send in flight
+            // when stopEmailDelivery cancels it fails at once (its socket
+            // is shut as the future is dropped), and one not yet started
+            // fails before it dials.
+            let sent = if self.stop.is_cancelled() {
+                Err(SendError::Failed(CANCELED.into()))
+            } else {
+                self.stop
+                    .clone()
+                    .alive(sender.send_prepared(&attempt.key, &attempt.payload, SEND_TIMEOUT))
+                    .await
+                    .unwrap_or_else(|| Err(SendError::Failed(CANCELED.into())))
+            };
+            match sent {
                 Err(e) => {
                     let immutable = e == SendError::Immutable;
                     if immutable || j.attempts >= 5 {
@@ -706,12 +739,16 @@ fn footer(link: &str) -> String {
     )
 }
 
-/// EmailDeliveryService.Start: a batch now, then one a minute.
+/// EmailDeliveryService.Start: a batch now, then one a minute, until the
+/// worker's context (the Delivery's `stop`) is cancelled. A batch in flight
+/// then fails through its own paths and is logged as Go logs it; the task
+/// ends after that (email_delivery.go:291-311).
 pub fn start(delivery: Arc<Delivery>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.tick().await;
+        let mut done = delivery.stop.clone();
         loop {
-            ticker.tick().await;
             let started = now_nanos();
             match tokio::time::timeout(BATCH_TIMEOUT, delivery.deliver_batch(started)).await {
                 Ok((done, errs)) if !errs.is_empty() => {
@@ -741,6 +778,10 @@ pub fn start(delivery: Arc<Delivery>) -> tokio::task::JoinHandle<()> {
                     .forward();
                 }
             }
+            tokio::select! {
+                _ = done.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
         }
     })
 }
@@ -748,6 +789,61 @@ pub fn start(delivery: Arc<Delivery>) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// stopEmailDelivery under a batch in flight: the worker's context is
+    /// cancelled, the statement waiting on the database fails with it, the
+    /// batch ends through its error path and the worker returns, at once
+    /// (email_delivery.go:291-311). The database here accepts and never
+    /// answers, so without the cancel the batch would wait a minute.
+    #[tokio::test]
+    async fn a_stop_ends_the_batch_in_flight_and_the_worker() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = silent.local_addr().expect("addr").port();
+        let held = std::thread::spawn(move || {
+            let conns: Vec<_> = silent.incoming().take(1).collect();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(conns);
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(60))
+            .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/d"))
+            .expect("pool");
+        let env = |k: &str| match k {
+            "RESEND_API_KEY" => Some("re_test".to_string()),
+            "RESEND_FROM" => Some("HiChat <a@example.test>".to_string()),
+            "APP_URL" => Some("http://127.0.0.1:9".to_string()),
+            "RESEND_BASE_URL" => Some("http://127.0.0.1:9/".to_string()),
+            _ => None,
+        };
+        let sender = Sender::from_env(env).map(Arc::new);
+        assert!(sender.is_some());
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let delivery = Arc::new(Delivery::new(pool, sender, Cancel::new(stopped)));
+        // The batch alone: the claim fails with the context.
+        let batch = {
+            let delivery = delivery.clone();
+            tokio::spawn(async move { delivery.deliver_batch(now_nanos()).await })
+        };
+        let worker = start(delivery);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!batch.is_finished() && !worker.is_finished());
+        let at = std::time::Instant::now();
+        stop.send_replace(true);
+        let (done, errs) = tokio::time::timeout(Duration::from_secs(2), batch)
+            .await
+            .expect("the batch outlived the stop")
+            .expect("join");
+        assert_eq!(
+            (done, errs),
+            (0, vec!["email delivery claim failed".to_string()])
+        );
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .expect("the worker outlived the stop")
+            .expect("join");
+        assert!(at.elapsed() < Duration::from_secs(2));
+        let _ = held.join();
+    }
 
     #[test]
     fn time_forms_like_go() {

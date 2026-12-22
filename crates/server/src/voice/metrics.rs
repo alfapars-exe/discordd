@@ -1,6 +1,11 @@
-//! pkg/promparse and the LiveKit /metrics fetch of GetInstanceMetrics.
+//! pkg/promparse and the LiveKit /metrics fetch of GetInstanceMetrics and
+//! of the metrics collector.
 
+use crate::gohttp;
 use std::collections::HashMap;
+use std::io::Read;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 struct Entry {
     labels: HashMap<String, String>,
@@ -174,28 +179,77 @@ pub struct InstanceMetrics {
     pub available: bool,
 }
 
-/// GET {url}/metrics with `timeout`: the parsed first 5 MB of a 200
-/// answer, or None.
-pub async fn scrape(url: &str, timeout: std::time::Duration) -> Option<Metrics> {
-    let full = metrics_url(url);
-    // The path is everything after the authority; http() splits it again.
-    let t = super::livekit::target(&full, "").ok()?;
-    let base = format!("{}://{}", if t.tls { "https" } else { "http" }, t.authority);
-    let (status, _, body) = super::livekit::http("GET", &base, &t.path, &[], Vec::new(), timeout)
-        .await
-        .ok()?;
-    if status != 200 {
-        return None;
+/// The http.Client that scrapes /metrics: LiveKitAdminService's (5 s,
+/// livekit_admin_service.go:92) or the metrics collector's (10 s,
+/// metrics_collector.go:107), each `&http.Client{Timeout, Transport:
+/// &http.Transport{TLSClientConfig: liveKitTLSConfig()}}` with a transport
+/// of its own. Besides its TLS configuration that transport is a zero
+/// one: no proxy, no ALPN (a TLS configuration of one's own leaves HTTP/2
+/// off), no dial or handshake limit of its own (the zero net.Dialer's
+/// fifteen-second keep-alive), kept connections with no idle limit, gzip
+/// asked for and undone. LIVEKIT_INSECURE_TLS is not ported: the
+/// certificate is always verified (parity-notes/w12-net.md).
+fn client(timeout: Duration) -> gohttp::Client {
+    static ADMIN: OnceLock<Arc<gohttp::Transport>> = OnceLock::new();
+    static COLLECTOR: OnceLock<Arc<gohttp::Transport>> = OnceLock::new();
+    // The collector scrapes with its ten seconds, the admin route with five.
+    let cell = if timeout >= Duration::from_secs(10) {
+        &COLLECTOR
+    } else {
+        &ADMIN
+    };
+    let transport = cell
+        .get_or_init(|| {
+            // A year stands for "no limit": the client's timeout ends the
+            // dial long before.
+            let mut t = gohttp::Transport::new(
+                gohttp::default_dial(Duration::from_secs(365 * 86_400), Duration::from_secs(15)),
+                gohttp::ProxySource::None,
+                gohttp::roots::system(),
+                false,
+            );
+            t.idle_timeout = None;
+            Arc::new(t)
+        })
+        .clone();
+    gohttp::Client {
+        transport,
+        timeout: Some(timeout),
+        check_redirect: None,
+        wrapped_transport: false,
     }
-    let body = &body[..body.len().min(5 << 20)];
-    Some(Metrics::parse(&String::from_utf8_lossy(body)))
+}
+
+/// GET {url}/metrics with the client of `timeout`: the parsed first 5 MB
+/// of a 200 answer, or None (a URL that does not parse, a failed request,
+/// another status, a body that fails). The request is cancelled, its
+/// socket shut, when the caller stops waiting (the admin request's
+/// context, the collector's stop).
+pub async fn scrape(url: &str, timeout: Duration) -> Option<Metrics> {
+    let full = metrics_url(url);
+    let parsed = crate::msgextras::gourl::parse(full.as_bytes())?;
+    let http = client(timeout);
+    let ctx = gohttp::Ctx::default();
+    let _abort = gohttp::CancelOnDrop(ctx.cancel.clone());
+    let job = tokio::task::spawn_blocking(move || {
+        let mut resp = http.do_(gohttp::Request::get(parsed, &[]), &ctx).ok()?;
+        if resp.status != 200 {
+            return None;
+        }
+        // io.ReadAll(io.LimitReader(resp.Body, 5 MiB)).
+        let mut body = Vec::new();
+        (&mut resp.body).take(5 << 20).read_to_end(&mut body).ok()?;
+        Some(body)
+    });
+    let body = job.await.ok()??;
+    Some(Metrics::parse(&String::from_utf8_lossy(&body)))
 }
 
 /// The /metrics half of GetInstanceMetrics: a 5 s GET; any failure leaves
 /// the zero metrics with available false.
 pub async fn fetch(url: &str) -> InstanceMetrics {
     let mut out = InstanceMetrics::default();
-    let Some(m) = scrape(url, std::time::Duration::from_secs(5)).await else {
+    let Some(m) = scrape(url, Duration::from_secs(5)).await else {
         return out;
     };
     out.goroutines = m.int("go_goroutines");
@@ -216,6 +270,66 @@ pub async fn fetch(url: &str) -> InstanceMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scrape's request as Go's client writes it (captured from the Go
+    /// server against a listener: `GET /metrics HTTP/1.1`, Host,
+    /// `User-Agent: Go-http-client/1.1`, `Accept-Encoding: gzip`), a gzip
+    /// answer undone, and the connection kept for the next scrape.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_scrape_goes_out_as_go_sends_it() {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(usize, String)>::new()));
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for (n, conn) in l.incoming().enumerate() {
+                let Ok(mut conn) = conn else { return };
+                let record = record.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            match conn.read(&mut byte) {
+                                Ok(1) => head.push(byte[0]),
+                                _ => return,
+                            }
+                        }
+                        record
+                            .lock()
+                            .unwrap()
+                            .push((n, String::from_utf8_lossy(&head).into_owned()));
+                        let mut gz = flate2::write::GzEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::default(),
+                        );
+                        gz.write_all(b"go_goroutines 7\n").unwrap();
+                        let body = gz.finish().unwrap();
+                        let mut answer = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        answer.extend(body);
+                        if conn.write_all(&answer).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let url = format!("ws://127.0.0.1:{port}");
+        for _ in 0..2 {
+            let m = scrape(&url, Duration::from_secs(5)).await.expect("scraped");
+            assert_eq!(m.int("go_goroutines"), 7);
+        }
+        let seen = seen.lock().unwrap().clone();
+        let head = format!(
+            "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Go-http-client/1.1\r\nAccept-Encoding: gzip\r\n\r\n"
+        );
+        assert_eq!(seen, [(0, head.clone()), (0, head)]);
+    }
 
     #[test]
     fn parses_like_promparse() {

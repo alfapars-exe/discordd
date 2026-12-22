@@ -482,86 +482,6 @@ fn to_http_url(raw: &str) -> String {
     }
 }
 
-/// The target of a base URL plus a path (url.Parse for http and https).
-pub(crate) fn target(base: &str, path: &str) -> Result<crate::email::resend::Target, String> {
-    let (scheme, rest) = match base.split_once("://") {
-        Some((s, r)) => (s.to_ascii_lowercase(), r),
-        None => ("http".to_string(), base),
-    };
-    let tls = match scheme.as_str() {
-        "https" => true,
-        "http" => false,
-        other => return Err(format!("unsupported protocol scheme {other:?}")),
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = rest[..end].rsplit('@').next().unwrap_or("").to_string();
-    let mut prefix = &rest[end..];
-    if let Some(i) = prefix.find(['?', '#']) {
-        prefix = &prefix[..i];
-    }
-    if authority.is_empty() {
-        return Err("no Host in request URL".into());
-    }
-    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-        let (h, tail) = v6.split_once(']').ok_or("bad host")?;
-        (
-            h.to_string(),
-            tail.strip_prefix(':').unwrap_or("").to_string(),
-        )
-    } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.to_string()),
-            None => (authority.clone(), String::new()),
-        }
-    };
-    let port = if port.is_empty() {
-        if tls { 443 } else { 80 }
-    } else {
-        port.parse().map_err(|_| format!("invalid port {port:?}"))?
-    };
-    Ok(crate::email::resend::Target {
-        tls,
-        host,
-        port,
-        authority,
-        path: format!("{prefix}{path}"),
-    })
-}
-
-/// One blocking HTTP exchange off the runtime: (status, content type, body).
-pub(crate) async fn http(
-    method: &str,
-    url_base: &str,
-    path: &str,
-    headers: &[(&str, String)],
-    body: Vec<u8>,
-    timeout: Duration,
-) -> Result<(u16, String, Vec<u8>), String> {
-    let target = target(url_base, path)?;
-    let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Go-http-client/1.1\r\n",
-        target.path, target.authority
-    );
-    if method != "GET" || !body.is_empty() {
-        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    for (k, v) in headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    head.push_str("Connection: close\r\n\r\n");
-    let mut request = head.into_bytes();
-    request.extend_from_slice(&body);
-    let deadline = Instant::now() + timeout;
-    let job = tokio::task::spawn_blocking(move || {
-        crate::email::resend::exchange(&target, None, &request, deadline)
-    });
-    match tokio::time::timeout(timeout, job).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("context deadline exceeded".into()),
-    }
-}
-
 impl RoomClient {
     pub fn new(url: &str, api_key: &str, api_secret: &str) -> RoomClient {
         RoomClient {
@@ -912,7 +832,5 @@ mod tests {
         assert_eq!(back.string(2), "id");
         assert_eq!(back.varint(4), 1);
         assert_eq!(to_http_url("wss://a/ws"), "https://a/ws");
-        let t = target("http://127.0.0.1:9/x", "/twirp/a").unwrap();
-        assert_eq!((t.port, t.path.as_str()), (9, "/x/twirp/a"));
     }
 }

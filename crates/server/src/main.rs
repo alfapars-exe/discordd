@@ -337,8 +337,14 @@ async fn main() {
     let exports = export::Exports::new(pool.clone());
     let mut server_events = Worker::new(notifications::server_events::start(pool.clone()));
     let mut friend_anniversaries = Worker::new(email::anniversary::start(pool.clone()));
-    let mut email_delivery = Worker::new(email::delivery::start(Arc::new(
-        email::delivery::Delivery::new(pool.clone(), sender),
+    // EmailDeliveryService.Start: the worker's context is cancelled by
+    // stopEmailDelivery, and the batch in flight fails through its own
+    // paths (services/email_delivery.go:291-311).
+    let (email_delivery_stop, email_delivery_stopped) = tokio::sync::watch::channel(false);
+    let email_delivery = email::delivery::start(Arc::new(email::delivery::Delivery::new(
+        pool.clone(),
+        sender,
+        shutdown::Cancel::new(email_delivery_stopped),
     )));
     let dms = dms::Dms::new(pool.clone(), uploads::upload_dir_from_env());
     // StartDMDelivery: the startup recovery (fatal on failure), the worker,
@@ -576,7 +582,10 @@ async fn main() {
     channel_notifications.stop().await;
     server_events.stop().await;
     friend_anniversaries.stop().await;
-    email_delivery.stop().await;
+    // stopEmailDelivery: cancel; the batch in flight ends at its next
+    // statement or send, logs as Go logs it, and the loop returns.
+    email_delivery_stop.send_replace(true);
+    let _ = email_delivery.await;
     readiness.stop().await;
     // stopHubCallbacks: the presence debouncer's timers, the game activity
     // worker, then the voice activity writer's bounded drain.

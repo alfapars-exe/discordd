@@ -20,9 +20,14 @@ use std::time::{Duration, Instant};
 /// How often a wait looks at the context's cancellation.
 const POLL: Duration = Duration::from_millis(5);
 
-/// Strips " (os error N)"; on Unix the first letter is lower-cased, since Go
-/// prints an errno as its lower-case description.
+/// An errno as Go prints it: on Linux the text of Go's own table
+/// (`errno::errno_text`); elsewhere the system's text without Rust's
+/// " (os error N)", its first letter lower-cased on Unix.
 pub fn os_text(e: &io::Error) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(n) = e.raw_os_error() {
+        return super::errno::errno_text(n);
+    }
     os_text_for(&e.to_string(), cfg!(unix))
 }
 
@@ -111,12 +116,24 @@ fn name_server_of(conf: &str) -> String {
     "127.0.0.1:53".to_string()
 }
 
-/// The `Err` of a *DNSError for a getaddrinfo failure: not found is Go's
-/// "no such host", a temporary failure (SERVFAIL; glibc's EAI_AGAIN) Go's
-/// "server misbehaving", anything else the resolver's own words. `server`
-/// is the name server Go's pure resolver (Linux) names; Windows resolves
-/// through the system and names none.
-pub fn dns_error_text(host: &str, raw: &str, unix: bool, server: Option<&str>) -> String {
+/// The `Err` of a *DNSError for a getaddrinfo failure. On Linux (Go's
+/// pure resolver) not found is "no such host", a temporary failure
+/// (SERVFAIL; glibc's EAI_AGAIN) "server misbehaving", anything else the
+/// resolver's own words; glibc's getaddrinfo errors carry no errno, and the
+/// server runs in the C locale, so its words decide. On Windows Go decides
+/// by the error code (lookup_windows.go:31-36 winError: WSAHOST_NOT_FOUND
+/// 11001, DNS_ERROR_RCODE_NAME_ERROR 9003 and DNS_INFO_NO_RECORDS 9501 are
+/// errNoSuchHost; anything else, WSANO_DATA 11004 included, is
+/// `getaddrinfow: <text>`), whatever language the system's text is in.
+/// `server` is the name server Go's pure resolver (Linux) names; Windows
+/// resolves through the system and names none.
+pub fn dns_error_text(
+    host: &str,
+    raw: &str,
+    code: Option<i32>,
+    unix: bool,
+    server: Option<&str>,
+) -> String {
     let text = os_text_for(raw, false);
     let text = text
         .strip_prefix("failed to lookup address information: ")
@@ -126,18 +143,19 @@ pub fn dns_error_text(host: &str, raw: &str, unix: bool, server: Option<&str>) -
         "Name or service not known",
         "No address associated with hostname",
         "nodename nor servname provided, or not known",
-        "No such host is known.",
-        "The requested name is valid, but no data of the requested type was found.",
     ];
-    let err = if not_found.contains(&text.as_str()) {
+    let err = if !unix {
+        match code {
+            Some(11001 | 9003 | 9501) => "no such host".to_string(),
+            // lookup_windows.go: os.NewSyscallError("getaddrinfow", err).
+            _ => format!("getaddrinfow: {text}"),
+        }
+    } else if not_found.contains(&text.as_str()) {
         "no such host".to_string()
-    } else if unix && text == "Temporary failure in name resolution" {
+    } else if text == "Temporary failure in name resolution" {
         "server misbehaving".to_string()
-    } else if unix {
-        os_text_for(&text, true)
     } else {
-        // lookup_windows.go: os.NewSyscallError("getaddrinfow", err).
-        format!("getaddrinfow: {text}")
+        os_text_for(&text, true)
     };
     match server {
         Some(s) if unix => format!("lookup {host} on {s}: {err}"),
@@ -146,12 +164,18 @@ pub fn dns_error_text(host: &str, raw: &str, unix: bool, server: Option<&str>) -
 }
 
 /// A lookup's failure as Go's *DNSError prints it.
-fn dns_cause(host: &str, raw: &str) -> Cause {
+fn dns_cause(host: &str, raw: &str, code: Option<i32>) -> Cause {
     #[cfg(unix)]
     let server = Some(first_name_server());
     #[cfg(not(unix))]
     let server: Option<String> = None;
-    Cause::new(dns_error_text(host, raw, cfg!(unix), server.as_deref()))
+    Cause::new(dns_error_text(
+        host,
+        raw,
+        code,
+        cfg!(unix),
+        server.as_deref(),
+    ))
 }
 
 /// Resolver.LookupIPAddr(ctx, host): an IP literal is itself; a name is
@@ -173,7 +197,7 @@ pub fn lookup_ip(host: &str, ctx: &Ctx) -> Result<Vec<IpAddr>, Cause> {
             (name.as_str(), 0)
                 .to_socket_addrs()
                 .map(|a| a.map(|a| a.ip()).collect::<Vec<IpAddr>>())
-                .map_err(|e| e.to_string())
+                .map_err(|e| (e.to_string(), e.raw_os_error()))
         },
         ctx.deadline,
         ctx,
@@ -181,8 +205,13 @@ pub fn lookup_ip(host: &str, ctx: &Ctx) -> Result<Vec<IpAddr>, Cause> {
     );
     match found {
         Ok(Ok(ips)) if !ips.is_empty() => Ok(ips),
-        Ok(Ok(_)) => Err(dns_cause(host, "Name or service not known")),
-        Ok(Err(raw)) => Err(dns_cause(host, &raw)),
+        // An answer without addresses: not found on either system.
+        Ok(Ok(_)) => Err(dns_cause(
+            host,
+            "Name or service not known",
+            cfg!(windows).then_some(11001),
+        )),
+        Ok(Err((raw, code))) => Err(dns_cause(host, &raw, code)),
         Err(Ended::Canceled) => Err(Cause {
             canceled: true,
             ..Cause::new(format!("lookup {host}: operation was canceled"))
@@ -388,7 +417,7 @@ mod tests {
             "failed to lookup address information: No address associated with hostname",
         ] {
             assert_eq!(
-                dns_error_text("x.invalid", raw, true, s),
+                dns_error_text("x.invalid", raw, None, true, s),
                 "lookup x.invalid on 10.0.0.2:53: no such host"
             );
         }
@@ -396,6 +425,7 @@ mod tests {
             dns_error_text(
                 "x.test",
                 "failed to lookup address information: Temporary failure in name resolution",
+                None,
                 true,
                 s
             ),
@@ -405,25 +435,48 @@ mod tests {
             dns_error_text(
                 "x.test",
                 "failed to lookup address information: System error",
+                None,
                 true,
                 s
             ),
             "lookup x.test on 10.0.0.2:53: system error"
         );
-        // Windows: the system resolver, no server.
+        // Windows: the system resolver, no server; the code decides, in
+        // any language (lookup_windows.go:31-36).
+        for (code, raw) in [
+            (11001, "No such host is known. (os error 11001)"),
+            (
+                11001,
+                "B\u{f6}yle bir ana bilgisayar bilinmiyor. (os error 11001)",
+            ),
+            (9003, "DNS name does not exist. (os error 9003)"),
+            (
+                9501,
+                "No records found for given DNS query. (os error 9501)",
+            ),
+        ] {
+            assert_eq!(
+                dns_error_text("x.invalid", raw, Some(code), false, None),
+                "lookup x.invalid: no such host",
+                "{code}"
+            );
+        }
+        // WSANO_DATA is not errNoSuchHost in Go.
         assert_eq!(
             dns_error_text(
-                "x.invalid",
-                "No such host is known. (os error 11001)",
+                "x.test",
+                "The requested name is valid, but no data of the requested type was found. (os error 11004)",
+                Some(11004),
                 false,
                 None
             ),
-            "lookup x.invalid: no such host"
+            "lookup x.test: getaddrinfow: The requested name is valid, but no data of the requested type was found."
         );
         assert_eq!(
             dns_error_text(
                 "x.test",
                 "This is usually a temporary error during hostname resolution and means that the local server did not receive a response from an authoritative server. (os error 11002)",
+                Some(11002),
                 false,
                 None
             ),

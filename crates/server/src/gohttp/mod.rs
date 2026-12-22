@@ -16,6 +16,7 @@
 //! HTTP/1.1 only: there is no HTTP/2 here (parity-notes/w9-outbound.md).
 //! Everything is blocking; callers run it inside `spawn_blocking`.
 
+pub mod errno;
 pub mod idna;
 pub mod net;
 pub mod proxy;
@@ -382,7 +383,24 @@ impl Client {
             (Some(c), Some(d)) if c <= d && !self.wrapped_transport => None,
             (_, d) => d,
         };
-        let did_timeout = || client_deadline.is_some_and(|d| Instant::now() >= d);
+        // didTimeout. With the transport itself as RoundTripper it is
+        // time.Now().After(deadline) when asked (client.go:374). Around a
+        // wrapper it is the timer goroutine's flag (client.go:405-421),
+        // set when the client's own deadline arrives. Either way a failure
+        // that a deadline caused happened at that deadline, the earlier of
+        // the two: when the context's came first, the client's timer had
+        // not fired yet, however late the failure is looked at here.
+        let did_timeout = |cause: &Cause| {
+            let Some(d) = client_deadline else {
+                return false;
+            };
+            let now = Instant::now();
+            let ended_at = match deadline {
+                Some(t) if cause.timeout && now >= t => t,
+                _ => now,
+            };
+            ended_at >= d
+        };
         let first = req.clone();
         let op = url_error_op(first.method);
         let uerr = |url: Vec<u8>, cause: Cause| Error {
@@ -420,7 +438,7 @@ impl Client {
             let mut resp = match self.transport.round_trip(&sent, &tctx) {
                 Ok(r) => r,
                 Err(mut cause) => {
-                    if did_timeout() {
+                    if did_timeout(&cause) {
                         cause
                             .text
                             .push_str(" (Client.Timeout exceeded while awaiting headers)");
@@ -429,7 +447,11 @@ impl Client {
                     return Err(uerr(strip_password(&req.url), cause));
                 }
             };
-            resp.body.client_deadline = client_deadline;
+            // cancelTimerBody's suffix: a body read that a deadline ends
+            // ends at the earlier one, and the client's timer has fired by
+            // then only if its deadline is that one.
+            resp.body.client_deadline =
+                client_deadline.filter(|d| deadline.is_some_and(|t| t >= *d));
             // redirectBehavior.
             let (redirect_method, should_redirect, include_body_on_hop) = match resp.status {
                 301..=303 => {

@@ -19,6 +19,7 @@
 //	proxy <http_proxy> <https_proxy> <no_proxy> <cgi 0|1> <url> <proxy URL | - | !error>
 //	idna <hex host> <Host header | !> <dialled host | !>
 //	decode <hex 2xx body> <hex id> <hex error text, empty for none>
+//	ctxend <case> <hex error text> <timeout true|false>
 //	scenario <name> <client preview|email> <url> <http_proxy> <https_proxy> <no_proxy> <sends> <timeout_ms> <listeners>
 //	conn <listener> <kind http|socks>
 //	step <mode http|tls> <delay_ms> <close 0|1|2> <hex reply>   (2: reset 300 ms after the reply)
@@ -704,7 +705,91 @@ func decodeVectors() {
 	}
 }
 
+// wrapped is a RoundTripper that is not an *http.Transport, as the e-mail
+// client's idempotencyTransport and lksdk's failover transport are: Client
+// then arms its own timer (setRequestCancel) instead of relying on the
+// request's context.
+type wrapped struct{ base http.RoundTripper }
+
+func (w wrapped) RoundTrip(r *http.Request) (*http.Response, error) { return w.base.RoundTrip(r) }
+
+// ctxVectors: what a request answers when its context ends while the
+// connection is being made (a lookup that stalls) or while the body is
+// read, for the transport used directly (the preview client) and behind a
+// wrapper (the e-mail client), with the context's deadline just before the
+// client's own (the diagnostics e-mail: a minute each, the context first).
+// The opposite order behind a wrapper is left out: there Go races the
+// request's deadline against Request.Cancel, and both its text ("context
+// deadline exceeded" or "net/http: request canceled ...") and its suffix
+// vary from run to run.
+func ctxVectors() {
+	stall := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// The dial runs on context.WithoutCancel(ctx): it never sees the
+		// request's end, and fails later with the resolver's own text.
+		time.Sleep(400 * time.Millisecond)
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "i/o timeout", Name: "stall.test", IsTimeout: true}}
+	}
+	run := func(name string, rt http.RoundTripper, clientTimeout, ctxTimeout, cancelAfter time.Duration, method, url string) {
+		ctx := context.Background()
+		var cancel context.CancelFunc = func() {}
+		if ctxTimeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, ctxTimeout)
+		}
+		if cancelAfter > 0 {
+			ctx, cancel = context.WithCancel(ctx)
+			time.AfterFunc(cancelAfter, cancel)
+		}
+		defer cancel()
+		client := &http.Client{Transport: rt, Timeout: clientTimeout}
+		req, _ := http.NewRequestWithContext(ctx, method, url, nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			_, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		text := ""
+		if err != nil {
+			text = err.Error()
+		}
+		fmt.Printf("ctxend\t%s\t%s\t%v\n", name, hx([]byte(text)), err != nil && isTimeout(err))
+	}
+	direct := func() http.RoundTripper {
+		return &http.Transport{DialContext: stall, DisableKeepAlives: true}
+	}
+	run("lookup outlives the client timeout", direct(), 150*time.Millisecond, 0, 0, "GET", "http://stall.test/")
+	run("lookup outlives a cancel", direct(), 5*time.Second, 0, 100*time.Millisecond, "GET", "http://stall.test/")
+	run("lookup outlives the context, wrapped", wrapped{direct()}, 5*time.Second, 150*time.Millisecond, 0, "POST", "http://stall.test/emails")
+	run("lookup outlives the context just before the client, wrapped", wrapped{direct()}, 151*time.Millisecond, 150*time.Millisecond, 0, "POST", "http://stall.test/emails")
+	// A body that stalls after its head.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				readRequest(bufio.NewReader(c))
+				c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"id\""))
+				time.Sleep(time.Second)
+				c.Close()
+			}(c)
+		}
+	}()
+	body := "http://" + l.Addr().String() + "/emails"
+	plain := func() http.RoundTripper { return &http.Transport{DisableKeepAlives: true} }
+	run("body outlives the context just before the client, wrapped", wrapped{plain()}, 301*time.Millisecond, 300*time.Millisecond, 0, "POST", body)
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "ctx" {
+		ctxVectors()
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "child" {
 		sends, _ := strconv.Atoi(os.Args[2])
 		timeout, _ := strconv.Atoi(os.Args[3])
@@ -714,6 +799,7 @@ func main() {
 	proxyVectors()
 	idnaVectors()
 	decodeVectors()
+	ctxVectors()
 
 	page := "<html><head><title>T</title></head><body></body></html>"
 	html := []string{"Content-Type: text/html; charset=utf-8"}

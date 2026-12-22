@@ -35,6 +35,7 @@ const DEFAULT_USER_AGENT: &str = "Go-http-client/1.1";
 const MAX_IDLE_PER_HOST: usize = 2;
 /// DefaultTransport's MaxIdleConns and IdleConnTimeout.
 const MAX_IDLE: usize = 100;
+/// DefaultTransport's IdleConnTimeout.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Transport's read buffer (bufio.NewReaderSize(pconn, 4096)).
 const READ_BUFFER: usize = 4096;
@@ -48,6 +49,9 @@ pub struct Transport {
     pub disable_keep_alives: bool,
     /// TLSHandshakeTimeout.
     pub tls_handshake_timeout: Option<Duration>,
+    /// IdleConnTimeout: how long a kept connection may wait for its next
+    /// request (None: no limit, a zero http.Transport's).
+    pub idle_timeout: Option<Duration>,
     /// The origin's TLS configuration, and the one for the hop to an HTTPS
     /// proxy (Go clears NextProtos there).
     tls: Arc<rustls::ClientConfig>,
@@ -165,6 +169,7 @@ impl Transport {
             proxy,
             disable_keep_alives: false,
             tls_handshake_timeout: None,
+            idle_timeout: Some(IDLE_TIMEOUT),
             tls: tls_config(&roots, alpn),
             tls_proxy: tls_config(&roots, false),
             idle: Mutex::new(Idle::default()),
@@ -324,26 +329,60 @@ struct Timed {
     ctl: Arc<Ctl>,
 }
 
+/// How long one wait on the socket lasts while a cancel can come: the
+/// shutdown a cancel sends does not end a blocked receive on Windows (it
+/// does only once the peer answers it), so the wait is cut into slices and
+/// the cancel is looked at between them.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+impl Timed {
+    /// One read or write under the deadline and the cancel.
+    fn wait<T>(
+        &mut self,
+        set: fn(&TcpStream, Option<Duration>) -> io::Result<()>,
+        mut op: impl FnMut(&mut TcpStream) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let polled = self
+            .ctl
+            .cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        loop {
+            if self.ctl.canceled() {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "canceled"));
+            }
+            let left = self.ctl.left()?;
+            let slice = if polled {
+                Some(left.map_or(CANCEL_POLL, |l| l.min(CANCEL_POLL)))
+            } else {
+                left
+            };
+            set(&self.sock, slice)?;
+            match op(&mut self.sock) {
+                Err(e) if is_timeout(&e) => {
+                    if slice == left {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline"));
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.ctl.probing.load(Ordering::SeqCst) {
             return self.sock.read(buf);
         }
-        self.sock.set_read_timeout(self.ctl.left()?)?;
-        match self.sock.read(buf) {
-            Err(e) if is_timeout(&e) => Err(io::Error::new(io::ErrorKind::TimedOut, "deadline")),
-            r => r,
-        }
+        self.wait(TcpStream::set_read_timeout, |s| s.read(buf))
     }
 }
 
 impl Write for Timed {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.sock.set_write_timeout(self.ctl.left()?)?;
-        match self.sock.write(buf) {
-            Err(e) if is_timeout(&e) => Err(io::Error::new(io::ErrorKind::TimedOut, "deadline")),
-            r => r,
-        }
+        self.wait(TcpStream::set_write_timeout, |s| s.write(buf))
     }
     fn flush(&mut self) -> io::Result<()> {
         self.sock.flush()
@@ -1250,7 +1289,11 @@ impl Transport {
                 let i = idle.conns.iter().rposition(|c| c.key == key)?;
                 idle.conns.remove(i)
             };
-            if conn.idle_at.elapsed() >= IDLE_TIMEOUT || !conn.alive() {
+            if self
+                .idle_timeout
+                .is_some_and(|d| conn.idle_at.elapsed() >= d)
+                || !conn.alive()
+            {
                 continue;
             }
             conn.reused = true;
@@ -1291,7 +1334,13 @@ impl Transport {
             };
             let mut conn = match idle {
                 Some(c) => c,
-                None => self.dial_conn(&cm, key, ctx)?,
+                // getConn (transport.go:1634-1655): when the request's
+                // context is done, its error is the answer, bare (no
+                // proxyconnect prefix), whatever the dial itself says; the
+                // dial's own text only while the context is live.
+                None => self
+                    .dial_conn(&cm, key, ctx)
+                    .map_err(|e| ctx.err().unwrap_or(e))?,
             };
             conn.attach(ctx);
             let reused = conn.reused;
@@ -1982,8 +2031,9 @@ fn reap(transport: Weak<Transport>) {
             return;
         };
         let mut idle = t.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = t.idle_timeout;
         idle.conns
-            .retain_mut(|c| c.idle_at.elapsed() < IDLE_TIMEOUT && c.alive());
+            .retain_mut(|c| limit.is_none_or(|d| c.idle_at.elapsed() < d) && c.alive());
         if idle.conns.is_empty() {
             idle.reaper = false;
             return;
@@ -2255,5 +2305,155 @@ mod tests {
                 "no route to host"
             );
         }
+    }
+
+    /// tools/outbound-vectors.go ctxVectors: a request whose context ends
+    /// while its connection is being made (a lookup that stalls, and comes
+    /// back with the resolver's own words only after the end) or while its
+    /// body is read. Go answers the context's error (getConn), and adds the
+    /// Client.Timeout suffix only when the client's own deadline is the one
+    /// that ended it, even when the failure is looked at later.
+    #[test]
+    fn a_context_that_ends_first_is_the_answer() {
+        let want: std::collections::HashMap<String, (String, bool)> =
+            crate::gohttp::testwire::VECTORS
+                .lines()
+                .filter(|l| l.starts_with("ctxend\t"))
+                .map(|l| {
+                    let f: Vec<&str> = l.split('\t').collect();
+                    let text = crate::gohttp::testwire::unhex(f[2]);
+                    (
+                        f[1].to_string(),
+                        (String::from_utf8(text).expect("utf8"), f[3] == "true"),
+                    )
+                })
+                .collect();
+        assert_eq!(want.len(), 5);
+        // The system lookup runs until the context ends, and its answer
+        // (the resolver's text) arrives a little after that.
+        let stall: Arc<DialFn> = Arc::new(|host: &[u8], _: &[u8], ctx: &Ctx| {
+            let host = String::from_utf8_lossy(host).into_owned();
+            while ctx.err().is_none() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            Err(if ctx.cancel.is_canceled() {
+                Cause {
+                    canceled: true,
+                    ..Cause::new(format!("dial tcp: lookup {host}: operation was canceled"))
+                }
+            } else {
+                Cause::timeout(format!("dial tcp: lookup {host}: i/o timeout"))
+            })
+        });
+        let plain: Arc<DialFn> = Arc::new(|_: &[u8], port: &[u8], _: &Ctx| {
+            let port: u16 = String::from_utf8_lossy(port).parse().expect("port");
+            TcpStream::connect(("127.0.0.1", port)).map_err(|e| Cause::new(e.to_string()))
+        });
+        let client = |dial: &Arc<DialFn>, timeout: u64, wrapped: bool| {
+            let mut t = Transport::new(
+                dial.clone(),
+                ProxySource::None,
+                Arc::new(rustls::RootCertStore::empty()),
+                false,
+            );
+            t.disable_keep_alives = true;
+            crate::gohttp::Client {
+                transport: Arc::new(t),
+                timeout: Some(Duration::from_millis(timeout)),
+                check_redirect: None,
+                wrapped_transport: wrapped,
+            }
+        };
+        let run = |c: &crate::gohttp::Client, ctx: Ctx, method: &'static str, url: &str| {
+            let url = crate::msgextras::gourl::parse(url.as_bytes()).expect("url");
+            let req = Request {
+                method,
+                url,
+                header: Vec::new(),
+                body: None,
+                known_length: false,
+            };
+            match c.do_(req, &ctx) {
+                Err(e) => (e.text(), e.cause.timeout),
+                Ok(mut resp) => {
+                    let mut out = Vec::new();
+                    match resp.body.read_to_end(&mut out) {
+                        Err(e) => (e.to_string(), e.kind() == io::ErrorKind::TimedOut),
+                        Ok(_) => (String::new(), false),
+                    }
+                }
+            }
+        };
+        let after = |ms: u64| Ctx::with_deadline(Instant::now() + Duration::from_millis(ms));
+        let check = |name: &str, got: (String, bool)| {
+            assert_eq!(Some(&got), want.get(name), "{name}");
+        };
+        check(
+            "lookup outlives the client timeout",
+            run(
+                &client(&stall, 150, false),
+                Ctx::default(),
+                "GET",
+                "http://stall.test/",
+            ),
+        );
+        let cancelled = Ctx::default();
+        let cancel = cancelled.cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.cancel();
+        });
+        check(
+            "lookup outlives a cancel",
+            run(
+                &client(&stall, 5000, false),
+                cancelled,
+                "GET",
+                "http://stall.test/",
+            ),
+        );
+        check(
+            "lookup outlives the context, wrapped",
+            run(
+                &client(&stall, 5000, true),
+                after(150),
+                "POST",
+                "http://stall.test/emails",
+            ),
+        );
+        check(
+            "lookup outlives the context just before the client, wrapped",
+            run(
+                &client(&stall, 151, true),
+                after(150),
+                "POST",
+                "http://stall.test/emails",
+            ),
+        );
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && c.read(&mut byte).is_ok_and(|n| n == 1) {
+                        head.push(byte[0]);
+                    }
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"id\"");
+                    std::thread::sleep(Duration::from_secs(1));
+                });
+            }
+        });
+        check(
+            "body outlives the context just before the client, wrapped",
+            run(
+                &client(&plain, 301, true),
+                after(300),
+                "POST",
+                &format!("http://127.0.0.1:{port}/emails"),
+            ),
+        );
     }
 }

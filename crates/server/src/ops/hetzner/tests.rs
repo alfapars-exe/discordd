@@ -1,7 +1,9 @@
 //! The client against a fake on 127.0.0.1. Go cannot be pointed at a fake
 //! (hcloud-go's endpoint is a constant), so the expected requests, results
 //! and error texts below were recorded from hcloud-go v2.53.0 itself, run
-//! against the same answers with `hcloud.WithEndpoint`.
+//! against the same answers with `hcloud.WithEndpoint`; the redirect, the
+//! early end of a body and the refused proxy tunnel come from
+//! tools/hetzner-vectors.go.
 
 use super::*;
 use std::io::{Read, Write};
@@ -131,12 +133,6 @@ async fn the_requests_are_the_ones_hcloud_go_sends() {
 fn the_endpoint_is_hcloud_gos() {
     let client = Client::new("t");
     assert_eq!(client.endpoint, "https://api.hetzner.cloud/v1");
-    let target = crate::voice::livekit::target(&client.endpoint, "/servers/7").expect("target");
-    assert!(target.tls);
-    assert_eq!(
-        (target.host.as_str(), target.port, target.path.as_str()),
-        ("api.hetzner.cloud", 443, "/v1/servers/7")
-    );
 }
 
 #[tokio::test]
@@ -495,44 +491,106 @@ async fn a_token_that_cannot_be_a_header_is_refused_before_any_request() {
     assert!(fake.requests().is_empty());
 }
 
-#[test]
-fn the_proxy_tunnel_names_the_hetzner_api() {
+/// hcloud's client over a transport whose HTTPS proxy is `proxy`, as
+/// HTTPS_PROXY gives DefaultTransport.
+fn through_proxy(proxy: u16) -> gohttp::Client {
+    let env = gohttp::proxy::Env {
+        http_proxy: String::new(),
+        https_proxy: format!("http://127.0.0.1:{proxy}"),
+        no_proxy: String::new(),
+        cgi: false,
+    };
+    gohttp::Client {
+        transport: Arc::new(gohttp::Transport::new(
+            gohttp::default_dial(Duration::from_secs(30), Duration::from_secs(30)),
+            gohttp::ProxySource::Fixed(Arc::new(gohttp::proxy::Config::new(&env))),
+            gohttp::roots::system(),
+            true,
+        )),
+        timeout: None,
+        check_redirect: None,
+        wrapped_transport: false,
+    }
+}
+
+/// tools/hetzner-vectors.go "proxy refuses the tunnel".
+#[tokio::test]
+async fn the_proxy_tunnel_names_the_hetzner_api() {
     // A proxy that refuses the tunnel: nothing ever leaves this machine.
     let proxy = Fake::start(vec![b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec()]);
     let client = Client::new("tok-123");
-    let target = crate::voice::livekit::target(&client.endpoint, "/servers/42").expect("target");
-    let got = client.once(
-        "/servers/42",
-        Ok(Some(("127.0.0.1".into(), proxy.port))),
-        target,
-        soon(),
-    );
+    let got = client
+        .get_over(&through_proxy(proxy.port), "/servers/42".into(), soon())
+        .await;
     assert_eq!(
-        got.err(),
-        Some(Failure::Net(
-            "Get \"https://api.hetzner.cloud/v1/servers/42\": proxy refused CONNECT: 403".into()
-        ))
+        got.err().map(|f| f.text()),
+        Some("Get \"https://api.hetzner.cloud/v1/servers/42\": Forbidden".into())
     );
     assert_eq!(
         proxy.requests(),
-        ["CONNECT api.hetzner.cloud:443 HTTP/1.1\r\nHost: api.hetzner.cloud:443"]
+        [
+            "CONNECT api.hetzner.cloud:443 HTTP/1.1\r\nHost: api.hetzner.cloud:443\r\nUser-Agent: Go-http-client/1.1"
+        ]
     );
-    // A proxy setting that cannot be used fails the call; it never falls
-    // back to a direct connection.
-    let target = crate::voice::livekit::target(&client.endpoint, "/servers/42").expect("target");
-    let got = client.once(
-        "/servers/42",
-        Err("unsupported proxy scheme \"socks5\"".into()),
-        target,
-        soon(),
-    );
+}
+
+fn head(path: &str, port: u16, referer: Option<&str>) -> String {
+    let referer = referer.map_or(String::new(), |r| {
+        format!("Referer: http://127.0.0.1:{port}{r}\r\n")
+    });
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: hcloud-go/2.53.0\r\nAccept: application/json\r\nAuthorization: Bearer tok-123\r\n{referer}Accept-Encoding: gzip"
+    )
+}
+
+/// tools/hetzner-vectors.go "a redirect is followed" and "too many
+/// redirects": http.Client's rules, with the Referer it adds and the
+/// Location as written in the error.
+#[tokio::test]
+async fn redirects_are_followed_as_net_http_follows_them() {
+    let fake = Fake::start(vec![
+        response(302, &[("Location", "/v1/servers/43")], ""),
+        json(200, SERVER_OK),
+    ]);
+    assert_eq!(fake.client().server_cores(42, soon()).await, Ok(Some(4)));
+    let p = fake.port;
     assert_eq!(
-        got.err().map(|f| f.text()),
-        Some(
-            "Get \"https://api.hetzner.cloud/v1/servers/42\": unsupported proxy scheme \"socks5\""
-                .into()
-        )
+        fake.requests(),
+        [
+            head("/v1/servers/42", p, None),
+            head("/v1/servers/43", p, Some("/v1/servers/42")),
+        ]
     );
+    let fake = Fake::start(vec![response(301, &[("Location", "/v1/again")], "")]);
+    assert_eq!(
+        fake.client().server_cores(42, soon()).await,
+        Err("Get \"/v1/again\": stopped after 10 redirects".into())
+    );
+    let p = fake.port;
+    let mut want = vec![
+        head("/v1/servers/42", p, None),
+        head("/v1/again", p, Some("/v1/servers/42")),
+    ];
+    want.extend((0..8).map(|_| head("/v1/again", p, Some("/v1/again"))));
+    assert_eq!(fake.requests(), want);
+}
+
+/// tools/hetzner-vectors.go "the body ends early" and "an error body
+/// ends early": populateBody's read error, bare, before any status rule.
+#[tokio::test]
+async fn a_body_that_ends_early_is_the_bare_read_error() {
+    for status in ["200 OK", "503 Service Unavailable"] {
+        let fake = Fake::start(vec![format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{\"server\""
+        )
+        .into_bytes()]);
+        assert_eq!(
+            fake.client().server_cores(42, soon()).await,
+            Err("unexpected EOF".into()),
+            "{status}"
+        );
+        assert_eq!(fake.requests().len(), 1);
+    }
 }
 
 #[test]
@@ -711,6 +769,64 @@ pub(crate) fn silent() -> (u16, std::sync::mpsc::Receiver<()>) {
 
 fn cancellable(port: u16, stopped: tokio::sync::watch::Receiver<bool>) -> Client {
     client_at(port).with_cancel(crate::shutdown::Cancel::new(stopped))
+}
+
+/// A server that takes one connection, never answers, and reports when
+/// the client closes it.
+fn hung_up() -> (u16, std::sync::mpsc::Receiver<Instant>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (closed, at) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((mut conn, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        while matches!(conn.read(&mut buf), Ok(n) if n > 0) {}
+        let _ = closed.send(Instant::now());
+    });
+    (port, at)
+}
+
+/// A cancelled call (the collector's stop, or its caller dropping it)
+/// releases its socket at once, as cancelling Go's request context does.
+#[tokio::test]
+async fn a_cancelled_call_releases_its_socket_at_once() {
+    let (port, closed) = hung_up();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let client = cancellable(port, stopped);
+    let call = tokio::spawn(async move { client.server_cores(42, soon()).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stop_at = Instant::now();
+    stop.send_replace(true);
+    let _ = call.await;
+    let at = tokio::task::spawn_blocking(move || closed.recv_timeout(Duration::from_secs(10)))
+        .await
+        .expect("join")
+        .expect("the socket stayed open");
+    assert!(
+        at.saturating_duration_since(stop_at) < Duration::from_secs(2),
+        "{:?}",
+        at.saturating_duration_since(stop_at)
+    );
+    // The same when the caller stops waiting: the future is dropped.
+    let (port, closed) = hung_up();
+    let client = client_at(port);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), client.server_cores(42, soon()))
+            .await
+            .is_err()
+    );
+    let dropped_at = Instant::now();
+    let at = tokio::task::spawn_blocking(move || closed.recv_timeout(Duration::from_secs(10)))
+        .await
+        .expect("join")
+        .expect("the socket stayed open");
+    assert!(
+        at.saturating_duration_since(dropped_at) < Duration::from_secs(2),
+        "{:?}",
+        at.saturating_duration_since(dropped_at)
+    );
 }
 
 /// metricsCollector.Stop cancels the lifecycle context under a request in

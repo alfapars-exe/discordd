@@ -347,22 +347,10 @@ fn run_command(inv: Invocation) -> (Vec<u8>, Option<String>) {
     (out, err)
 }
 
-/// A system error's own text, as Go prints an errno.
+/// A system error's own text, as Go prints an errno: on Linux Go's table
+/// (zerrors_linux_*.go), not the C library's words lower-cased.
 pub(crate) fn os_text(e: &std::io::Error) -> String {
-    let text = e.to_string();
-    let text = match text.rfind(" (os error ") {
-        Some(i) => text[..i].to_string(),
-        None => text,
-    };
-    if cfg!(unix) {
-        // strerror capitalises; Go's table does not.
-        let mut chars = text.chars();
-        return match chars.next() {
-            Some(first) => first.to_lowercase().chain(chars).collect(),
-            None => text,
-        };
-    }
-    text
+    crate::gohttp::net::os_text(e)
 }
 
 /// syscall.ENOTDIR's text. On Windows Go defines it as
