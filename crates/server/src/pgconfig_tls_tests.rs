@@ -155,7 +155,9 @@ async fn server(identity: &Identity, client_ca: &Identity) -> (u16, Seen) {
                     .await
                     .ok()?;
                 // And ready again after whatever comes: a ping.
-                while tls.read(&mut [0; 1024]).await.ok()? > 0 {
+                // Terminate ends it.
+                let mut message = [0; 1024];
+                while tls.read(&mut message).await.ok()? > 0 && message[0] != b'X' {
                     tls.write_all(b"Z\0\0\0\x05I").await.ok()?;
                 }
                 Some(())
@@ -319,4 +321,22 @@ async fn the_pool_waits_for_a_connection_and_not_for_the_server() {
         other => panic!("{:?}", other.map(drop)),
     }
     assert!(start.elapsed() < limit);
+}
+
+/// The refusal of `after_connect` (target_session_attrs) reaches the caller
+/// at once, and the server gets its connection back.
+#[tokio::test]
+async fn a_refused_connection_is_not_waited_for() {
+    let ca = Identity::new("ca", None);
+    let (port, _) = server(&Identity::new("pg", Some(&ca)), &ca).await;
+    let client = Identity::new("u", Some(&ca));
+    let limit = std::time::Duration::from_secs(5);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(limit)
+        .after_connect(|_, _| Box::pin(async { Err(sqlx::Error::RowNotFound) }))
+        .connect_lazy_with(target(port, &ca.cert_pem(), &client).options);
+    let start = std::time::Instant::now();
+    let refused = pool.acquire().await.map(drop);
+    assert!(matches!(refused, Err(sqlx::Error::RowNotFound)));
+    assert!(start.elapsed() < limit / 2);
 }

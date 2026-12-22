@@ -370,8 +370,9 @@ impl<DB: Database> PoolInner<DB> {
                         Ok(()) => Ok(Floating::new_live(raw, guard)),
                         Err(error) => {
                             tracing::error!(%error, "error returned from after_connect");
-                            // The connection is broken, don't try to close nicely.
-                            let _ = raw.close_hard().await;
+                            // HiChat: close(), which says Terminate. After
+                            // close_hard() TLS waits for the server to speak.
+                            let _ = raw.close().await;
 
                             Err(error)
                         }
