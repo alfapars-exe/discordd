@@ -1,249 +1,145 @@
 # W13: the merged server on Linux, built, tested and run against Go's Linux build
 
-Branch `server/w13-linux-run`, from 8bd70514. Everything below ran on this
-Windows machine in Docker Desktop containers of my own. Their names all
-start with `hichat-w13-linux`. No network was used: build containers ran
-with `--network none`, and nothing was pulled or downloaded.
+Branch `server/w13-linux-run-settle` (from `server/w13-linux-run`, from
+8bd70514). Everything ran on this Windows machine in Docker Desktop
+containers of my own, named `hichat-w13-linux*`. The network was used for
+`rustup component add clippy` and inside the two `docker build`s (npm, Go
+modules, crates.io, Debian, PyPI, yt-dlp, as the Dockerfiles say), nothing
+else.
 
-## 1. Build and tests on Linux
+What the branch changes in the server:
+1. a reset connection's error names both ends (section 4);
+2. `no such host` names the resolver's server, and names Go refuses before
+   asking one are refused the same way (section 4);
+3. **directories and files get Go's permission bits** (section 5).
 
-Setup:
-- Container from the local rust image `9181b56c2a21` (Rust 1.99.1, Debian 12
-  bookworm), started with `--network none`.
-- The host's `~/.cargo/registry/{cache,index}` (420 MB) was copied into the
-  volume `hichat-w13-linux-cargo`.
-- The source was a `git -c core.autocrlf=false archive` of HEAD, so it had
-  LF endings as on CI (the Windows working tree has CRLF). It covered
-  `crates/server`, `server`, `contract` and `testdata`.
-- Script: `crates/server/tools/linux-run/build.sh`. The other scripts are
-  next to it: `debugtest.sh`, `negctl.sh`, `stage3.sh`, and `setup.sh`,
-  which holds the PostgreSQL, certificate-volume, Go-build and
-  build-container commands.
+`Dockerfile.rust` needed no change: it built as it was.
+
+The commands are in `crates/server/tools/linux-run/`: `setup.sh` (source,
+build container, images, PostgreSQL), `build.sh` (build, tests, clippy),
+`image.sh` (an image as it ships), `debugtest.sh`, and the negative controls
+`negctl.sh`, `negctl-lookup.sh` and `negctl-modes.sh`.
+
+## 1. Build, tests and clippy on Linux
+
+Container from `rust:1.99.1-bookworm`, the host's cargo registry copied into
+a volume, `rustup component add clippy`, then disconnected from the network.
+The source is a `git archive` of HEAD with LF endings, as CI has it.
 
 | Command (crates/server, `--locked --offline`) | 8bd70514 | this branch |
 |---|---|---|
-| `cargo build --release` | clean, 4 min 26 s | clean |
-| `cargo test --release` | 500 passed, 2 ignored | 502 passed, 2 ignored |
-| `cargo test` (debug, as CI runs it) | not run | 502 passed, 2 ignored |
-| `cargo clippy --release --all-targets -D warnings` | **not run** | **not run** |
+| `cargo build --release` | clean | clean |
+| `cargo test --release` | 500 passed, 2 ignored | 507 passed, 2 ignored |
+| `cargo clippy --release --all-targets -- -D warnings` | not run | clean, no finding in `cfg(unix)` code |
+| `cargo test` (debug, as CI runs it) | not run | 507 passed, 2 ignored |
 
-Clippy could not run. The local rust image has no clippy component
-(`rustup component list --installed` shows only cargo, rustc and rust-std),
-and adding one needs the network. The host has no `x86_64-unknown-linux-gnu`
-target either, so a cross clippy from Windows was not possible. CI's Linux
-job (`.github/workflows/rust-server.yml`) does run clippy.
+Windows (`--offline`): build and clippy clean, 499 passed, 2 ignored, `cargo
+fmt` applied.
 
-Every `cfg(unix)` test compiled and passed on Linux, among them:
-- `shutdown::tests::both_unix_signals_are_received`;
-- `localtime::tests::unix_zone_sources`, `the_process_zone_resolves`,
-  `matches_go_zone_vectors`;
-- `ops::backup::tests::exit_text_names_signals_as_go_does`,
-  `a_killed_child_reads_as_its_signal`, `a_missing_program_reads_like_go`;
-- `music::metadata::tests::look_path_and_run_errors_follow_go`;
-- `gohttp::transport::tests::os_text_is_gos_errno_text`;
-- `media::limits::tests::a_value_that_is_not_utf8_is_quoted_byte_for_byte`.
+Every `cfg(unix)` test passes on Linux, among them
+`shutdown::tests::both_unix_signals_are_received`, the `localtime` zone
+tests, the `exit_text` signal names, `look_path` and `os_text`.
 
-None failed, so the existing unix code needed no compile or test fix. The
-two defects fixed on this branch (section 4) were found by running the
-servers.
+## 2. The image, built and run
 
-Windows after the fixes (crates/server, `--offline`):
-- `cargo build --release` and `cargo clippy --release --all-targets -D
-  warnings`: clean.
-- `cargo test --release`: 497 passed, 2 ignored.
-- `cargo fmt`: applied.
+`docker build -f Dockerfile.rust -t hichat-w13-linux:test` and `docker build
+-f Dockerfile -t hichat-w13-linux:go`, both from the same `git archive`
+directory, both without `--pull` and without secrets. Both succeeded at the
+first try, so all four stages of `Dockerfile.rust` ran as written, with its
+checks (package floors, yt-dlp checksum, tool versions, the libopus encode,
+`hichat-pgprobe --build-preflight`, which skips without secrets).
 
-## Go for Linux
+`image.sh` runs each as it ships: its own `CMD`, port 7860 and
+`HEALTHCHECK`, with only the database URL, secrets and empty LiveKit
+settings given.
 
-The Go server was built in the local golang image `4fa7c968ba93`:
-- `GOTOOLCHAIN=local`, `CGO_ENABLED=0`, `GOPROXY=off`, `-buildvcs=false`;
-- the host's module cache mounted read-only;
-- `--network none`;
-- a plain `go build`, as `hichat-go.exe` was built (`go version -m`: no
-  tags, no ldflags).
+| | Rust | Go |
+|---|---|---|
+| Health status | healthy at the first check, 6 s | the same |
+| `/api/health` | 200, `status ok`, `database true`, same fields in the same order | the same |
+| `/` and its first script (367,779 bytes) | same bytes, `Content-Type` and `Cache-Control` | the same |
+| `docker stop` | exit 0, `server stopped gracefully` | the same |
+| Image config (`.Config`: ENV, CMD, HEALTHCHECK, ports) | equal | equal |
+| Size, `docker image ls` DISK USAGE | **1.58 GB** (1,577,400,175 bytes) | **1.65 GB** (1,653,985,290) |
+| Size, CONTENT SIZE (compressed) | 440 MB | 458 MB |
+| `/app/hichat-server` with the client embedded | 97.0 MB | 126.2 MB |
 
-That image is Go 1.27.4. `go.mod` asks for 1.26.12, so the 1.26.10 and
-1.26.8 images refuse it, and there is no local 1.27.5 image. The reference
-`hichat-go.exe` is 1.27.5.
+The rest of the two images is the same: Debian 85 MB, deno 96 MB, apt, pip
+and yt-dlp 682 MB, the helper programs 66 MB. Each server binary counts
+twice, because `chown -R /app` copies it into another layer (as in
+`./Dockerfile`).
 
-The stdlib files these texts come from were compared between the two
-versions:
-- identical: `syscall/zerrors_linux_amd64.go`, `syscall/syscall_linux.go`,
-  `mime/type.go`, `mime/type_unix.go`, `os/exec_posix.go`, `os/signal/*`,
-  `time/zoneinfo_unix.go`, `time/zoneinfo_read.go`,
-  `net/dnsclient_unix.go`, `net/dnsconfig_unix.go`, `net/net.go`;
-- different: only `net/http/transport.go`. 1.27.5 stops offering h2 to an
-  HTTP proxy, which no script here reaches.
+Not covered: arm64; a build with the Hugging Face secrets mounted (the
+preflight against a real database); a real LiveKit, music or backup run in
+the image.
 
-## The run environment (items 2 to 4)
+## The run environment (sections 3 to 5)
 
-- **PostgreSQL:** `hichat-w13-linux-pg`, from the fixture image
-  `hichat-e2e-pg-8edbcce1d54f61e1:fixture` (PostgreSQL 18.6).
-  - Data on tmpfs.
-  - The image's own certificates have expired. Its entrypoint was wrapped
-    to copy in the current shared test CA, server certificate and
-    `pg_hba.conf`, with the key at mode 0600, through the volume
-    `hichat-w13-linux-certs`.
-  - verify-full mutual TLS, as the server requires
-    (`server/database/postgres.go:59`).
-  - `--dns 127.0.0.1`, so the namespace's resolv.conf is `nameserver
-    127.0.0.1`. Nothing outside it can answer a lookup.
-  - Ports 9940-9959 are published on 127.0.0.1.
-- **The servers:** each Linux binary is mounted into
-  `hichat-primary-qa:20261024-fatal-logging`, which is Go's own runtime
-  image built from `./Dockerfile` (debian bookworm-slim with Go's apt set).
-  So tzdata, `/usr/share/mime/globs2`, `/etc/mime.types` and the CA files
-  are production's.
-  - The binary runs as PID 1 through `sh -c 'exec bin 2>&1'`, so stdout and
-    stderr are one ordered stream.
-  - It shares the PostgreSQL container's network namespace, because the
-    server certificate names 127.0.0.1 only.
+- **The servers** are `/app/hichat-server` copied out of each image, so Go
+  is 1.27.5 with `CGO_ENABLED=1`, as production builds it, and each runs in
+  its own image (`LINUX_IMAGE`). The first round used Go 1.27.4 with
+  `CGO_ENABLED=0`; every script below was run again with these binaries.
+- **PostgreSQL:** `hichat-w13-linux-pg`, from the fixture image (18.6), data
+  on tmpfs, verify-full mutual TLS with the shared test certificates copied
+  into a volume. `--dns 127.0.0.1`, so nothing outside answers a lookup.
+- **Network:** the servers share the PostgreSQL container's namespace,
+  because the server certificate names 127.0.0.1 only. Host requests come
+  through Docker Desktop's port forwarder; that is why `TRUSTED_PROXIES` is
+  set, and why connection-level facts are observed inside the namespace.
 - **The harness:** `contract/parity/linux-docker.mjs`, the docker
-  counterpart of `harness.mjs`. It makes a fresh database per run and
-  offers the same `q`/`call`/`register`/`restart`/`log`, plus `signal()`
-  (`docker stop -t 60`, or `docker kill -s SIG`) and `exec()`.
-  - Requests reach the server through Docker Desktop's port forwarder.
-    That is why `TRUSTED_PROXIES=0.0.0.0/0` is set, and why the Windows
-    script's connection-level checks are not repeated: a refused connect,
-    or how a socket ended, would describe the forwarder.
-
-## 2. The image: not built
-
-`docker image inspect` on the exact references `Dockerfile.rust` names:
-
-| Reference | Local? |
-|---|---|
-| `node:26-alpine` (stage 1) | missing |
-| `golang:1.27.5-bookworm` (stage 2) | missing (only an untagged 1.27.4) |
-| `rust:1.99.1-bookworm` (stage 3) | missing as a tag; the untagged `9181b56c2a21` is that toolchain, but `FROM` would pull |
-| `denoland/deno:bin-2.9.8@sha256:b507…` | missing |
-| `debian:bookworm-slim` (stage 4) | local |
-
-The build would also need the network for npm, Go modules, `cargo fetch`,
-apt, pip and yt-dlp. So `docker build` and `docker build --check` were not
-run, the tag `hichat-w13-linux:test` does not exist, and no image size was
-measured.
-
-What was run instead, offline. **These are substitutes, not the image.**
-- **Stage 3, step by step** (`crates/server/tools/linux-run/stage3.sh`), in
-  `9181b56c2a21`:
-  - the `/app/crates/server` layout;
-  - `Cargo.toml` and `Cargo.lock` with the stub `main.rs`, then `cargo
-    fetch --locked --target <host>` (with `--offline` added). It passed, so
-    the manifest and lock are fine with the stub;
-  - the migrations copied to `/app/server/database/postgres_migrations`;
-  - the crate copied over;
-  - `HICHAT_EMBED_FRONTEND_DIR` set to a two-file stand-in for the client
-    dist, plus `CARGO_PROFILE_RELEASE_STRIP=symbols`, then `cargo build
-    --release --locked --offline` and `install`.
-
-  Result: a 19,462,192-byte stripped binary, built in 4 min 4 s.
-- **Stage 4's runtime contract:** that binary ran in Go's runtime image
-  with `Dockerfile.rust`'s `ENV` (SERVER_HOST, SERVER_PORT=7860,
-  UPLOAD_DIR, DATA_EXPORT_DIR, DATABASE_PATH) and its `HEALTHCHECK`, given
-  as `--health-cmd 'curl -fsS http://localhost:${SERVER_PORT}/api/health ||
-  exit 1'` with interval 30 s, timeout 5 s, start period 60 s and 3
-  retries. `--health-start-interval 5s` was added to shorten the wait.
-  - It turned **healthy** on the third check.
-  - `/api/health` answered 200: `status ok`, `database true`,
-    `readiness_polled true`.
-  - `GET /` served the embedded stand-in `index.html`.
-  - `/data/uploads` and `/data/exports` were created.
-  - `docker stop`: exit 0 in 1.7 s, ending `server stopped gracefully`.
-- **Sizes:**
-  - Go image `hichat-primary-qa:20261024-fatal-logging`: 1.45 GB. Layers:
-    the Go binary with the client 94.2 MB, the same again from `chown -R
-    /app`, apt/pip/yt-dlp 684 MB.
-  - Rust binary: 19.5 MB stripped, with a stand-in client; 22.5 MB
-    unstripped without a client (the plain `cargo build --release`).
-  - The Rust image's size stays unmeasured. It would be Go's layers with
-    the Go server replaced by the Rust one plus the real client (and the
-    same `chown` copy), and with the four Go helper binaries added.
-  - That image predates the current `./Dockerfile`: its `ENV` has no
-    `DATA_EXPORT_DIR`, which today's `./Dockerfile:240` and
-    `Dockerfile.rust` both set.
-
-No defect was found in `Dockerfile.rust` or its `.dockerignore`. The ignore
-file keeps everything stage 3 reads: `crates/server` except `target`, and
-`server/database`.
+  counterpart of `harness.mjs`, with `signal()` and `exec()`.
 
 ## 3. Stopping on Linux: `contract/parity/shutdown-linux.mjs`
 
-Both runs used the same port (9940), each alone. In each scenario the
-servers ran Go's 1.27.4 Linux build and this branch's Linux release build.
-
 | Scenario | What happens |
 |---|---|
-| `term` | `docker stop -t 60` (SIGTERM) |
-| `int` | `docker kill -s INT` |
-| `second` | `docker stop`, then `kill -s INT` 0.4 s later and a second SIGTERM 0.3 s after that, during the drain |
-| `deadline` | `docker stop` with a request that never completes |
+| `term` | `docker stop -t 60` (SIGTERM), four WebSocket clients (two in voice on a fake LiveKit, one just gone), a paused music queue, a login whose body arrives 1 s after the signal |
+| `int` | the same with `docker kill -s INT` |
+| `second` | `docker stop`, then INT and a second TERM during the drain |
+| `deadline` | a request that never completes |
+| `sockets` | `tools/linux-stop-probe.mjs`, a node process **inside the namespace**, holding the connections of a drain, of the five second bound, and one that never sent a byte |
+| `window` | the voice activity write held on a locked row: the server still serves between the signal and the drain |
+| `windowTimeout` | the same write held past its own five seconds |
+| `archive` | a 480 MB data export being built when the signal comes, and the next start |
+| `collector` | a metrics collection hanging on a proxy that never answers |
 
-In `term` and `int`, these were in place when the signal came:
-- a paused music queue row;
-- four WebSocket clients, two of them in a voice channel on a fake LiveKit;
-- one client already gone, with its offline transition pending;
-- a login whose body was still arriving, completed 1 s after the signal.
+**Identical** in every field but the complete log stream (each server alone,
+port 9940, nothing else running in Docker). Among them:
+- exit code 0 in all scenarios; the time to exit in the same band;
+- the stop's records in the same order;
+- the presence rows (left `online`), the music row (untouched), every
+  table's row count, the export job (`failed`, `archive_failed`, no
+  reservation left, not picked up again), the app_logs rows;
+- the four `RemoveParticipant` calls;
+- both later signals ignored;
+- seen by the probe: a new connect during the drain gets `ECONNREFUSED`; a
+  keep-alive connection, a connection that never sent a byte and one with
+  half a request line (both over five seconds old) get FIN at about 0.1 s;
+  WebSocket clients get FIN at about 0.1 s with no close frame; the request
+  in flight gets `401` with `Connection: close`, then FIN; a request past
+  the bound gets FIN at 5.1 s and no answer; a young silent connection is
+  closed when it is five seconds old. No RST anywhere, on either server.
 
-Compared:
-- the exit code;
-- the time to exit, in bands (after the held request's body for
-  term/int/second, and in total for deadline);
-- the answer to the request in flight;
-- the stop's log records, in order;
-- the complete log stream from boot to exit;
-- the close frames and frames each socket got;
-- the LiveKit calls;
-- the presence rows before and after;
-- the music rows;
-- every table's row count before and after;
-- for `deadline`, the app_logs row.
+Raw times to exit (ms, signal sent to container gone):
 
-Result:
-- **Identical** for every field but the complete stream:
-  - exit 0;
-  - the exit 0-1 s after the held request's body, and the `deadline` stop
-    within 4.5-8 s;
-  - `401` with `Connection: close` to the request in flight;
-  - the same 10 stop records in the same order (`shutting down`, `stopped`,
-    `hub shut down connections_closed=3`, four `removeParticipant`,
-    `audit log service stopped`, `shutdown backup skipped`, `server stopped
-    gracefully`);
-  - no close frame on any socket;
-  - four `RemoveParticipant` calls;
-  - presence rows left `online`, the pending transition dropped;
-  - the music row untouched;
-  - the table counts equal;
-  - in `second`, both later signals ignored, the server still alive at
-    2 s, then the answer and the exit;
-  - the `HTTP shutdown deadline exceeded` warning and its app_logs row
-    (`err: context deadline exceeded`).
-- Raw times (ms):
+| Server | term | int | second | deadline | drain | deadline (probe) | fresh | window | windowTimeout | archive | collector |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Go | 1938 | 1961 | 2470 | 5328 | 2987 | 5381 | 2464 | 1587 | 3997 | 549 | 323 |
+| Rust | 1950 | 1951 | 2478 | 5289 | 2988 | 5286 | 2387 | 1534 | 3816 | 990 | 310 |
 
-  | Server | term | int | second | deadline |
-  |---|---|---|---|---|
-  | Go | 1947 | 1480 | 2479 | 5340 |
-  | Rust | 1537 | 1527 | 2403 | 5355 |
+They include what the script waits before it completes a body or releases
+the lock.
 
-  Each includes the 1 s (or 2 s) the script waits before completing the
-  body.
-- **The complete stream differs.** It is not a Linux difference, and it is
-  outside this task's files:
-  - Go prints slog text records: its two `log` lines at start, `structured
-    logging initialised`, `yt-dlp/ffmpeg version detected`, `foreign key
-    enforcement enabled`, the i18n lines, `CORS allowed origins
-    configured`, `server listening addr=…`, one `http request` access
-    record per request, `ws.hub client connected`, `user connected with
-    status from pref_status`, `voice user joined voice channel` and `ws.hub
-    user fully disconnected`;
-  - Rust prints `LEVEL component message` lines, and it has none of the
-    records above, on any platform. `git grep` finds no `"http request"`,
-    `client connected` or `user joined voice channel` in `crates/server/src`.
-    These are missing records, not only a different layout. `shutdown.mjs`
-    drops access lines from its comparison, so the Windows parity never
-    showed it. Rust prints `music bot dependency found` and `listening on
-    http://…` instead;
-  - each server's stream is in its JSON output (`stream`).
+**The complete stream differs** (another group's work; only listed here). It
+is not a Linux difference. Go only: `structured logging initialised`,
+`yt-dlp version detected`, `ffmpeg version detected`, `foreign key
+enforcement enabled`, i18n `loaded translation keys`, `CORS allowed origins
+configured`, `server listening`, one `http request` per request, `ws.hub
+client connected`, `user connected with status from pref_status`, `voice user
+joined voice channel`, `ws.hub user fully disconnected`. Rust only: `music
+bot dependency found`, `listening on http://...`. Layout and component differ
+for the PostgreSQL and the e-mail line. With the image's defaults Go writes
+JSON records, Rust `LEVEL component message` text.
 
 ## 4. Linux-only texts: `contract/parity/linux-texts.mjs`
 
@@ -312,15 +208,10 @@ link-preview lookup in `src/msgextras/fetch.rs` uses it too).
     (the base build differs, this build matches);
   - the `link preview, no such host` case, for `fetch.rs` `lookup` (the
     base build differs, this build matches).
-- cgo: the Linux Go build here is `CGO_ENABLED=0`, but production's
-  `./Dockerfile:81` builds the server with `CGO_ENABLED=1`. Go still picks
-  its own resolver for `hosts: files dns` and a resolv.conf it understands
-  (`net/conf.go:232` hostLookupOrder). To check, the cgo binary was copied
-  out of `hichat-primary-qa:20261024-fatal-logging` (go1.27.2,
-  `CGO_ENABLED=1`) and run through `linux-texts.mjs errno`. Its five
-  diagnostics texts matched the 1.27.4 build. Only the link preview case
-  differed, because that older build predates the preview's correlation
-  id and record.
+- cgo: production builds Go with `CGO_ENABLED=1` (`./Dockerfile:81`). Go
+  still picks its own resolver for `hosts: files dns` and a resolv.conf it
+  understands (`net/conf.go:232` hostLookupOrder), and the image's cgo binary
+  prints the same texts as the `CGO_ENABLED=0` build of the first round.
 
 **Fixed after review: names Go refuses before asking a server**
 (`src/gohttp/transport.rs` `lookup_host`, `refused_before_dns`,
@@ -456,83 +347,90 @@ step failed` with `error: "hf sync: signal: user defined signal 1 (output:
 )"`, `step: "hf sync uploads"`, then `backup cycle complete`.
 **Identical.**
 
-The MIME, TZ and signal runs used the base build (8bd70514). This branch
-does not touch that code.
+All of section 4 was run again with the two images' binaries (Go 1.27.5,
+`CGO_ENABLED=1`), with the results above.
 
-## Parity scripts run (Go and Rust, each alone, on my ports)
+## 5. File modes: `linux-texts.mjs modes`
 
-| Script | Where | Result |
-|---|---|---|
-| `shutdown-linux.mjs` (new) | Linux, 9940 | identical except `stream` (the log format, above) |
-| `linux-texts.mjs errno` (new) | Linux, 9940 | 1 difference: the resolver that does not answer (above); the base build had 4 |
-| `linux-texts.mjs mime tz` (new) | Linux, 9940 | identical |
-| `linux-texts.mjs signal` (new) | Linux, 9945/9955 | identical |
-| `messages-extras` | Windows, Go 9960 / Rust 9970 | identical |
-| `diagnostics` | Windows | identical |
-| `email` | Windows | identical |
-| `outbound` | Windows | 3 lines: Go offers ALPN `h2`, the difference w9-outbound.md lists |
-| `verification-provider` (dummy RESEND_*, HTTPS_PROXY at a closed port) | Windows | identical |
-| `shutdown` | Windows | identical. A first run differed on `writeHeld` (1 against 2) in `window` and `windowTimeout`; it counts waiting UPDATEs in `pg_stat_activity` of the shared database, where other agents' runs were active. Rerun alone, identical. |
+Found by looking into the running images: Go's `/data/exports` was
+`drwx------` and `/data/uploads` `drwxr-x---`, Rust's were both
+`drwxr-xr-x`. Rust used std's defaults (0777 and 0666 less the umask) at
+every place but the multipart temp files and the backup directory, so any
+other local account could read export archives, avatars and DM files.
 
-The Windows runs used `hichat-go.exe` and this branch's Windows release
-build. Ports 9940-9959 were published by my PostgreSQL container, so the
-Windows runs used 9960 (Go) and 9970 (Rust).
+| Made by | Go | Rust before | Rust now |
+|---|---|---|---|
+| upload directory (`main.go:156`) and its `soundboard`, `entrance`, `emojis`, `stickers`, `badges` (`services/soundboard_service.go:152`, `entrance_service.go:114,179`, `emoji_service.go:114`, `sticker_service.go:105`, `handlers/badge.go:244`) | 0750 | 0755 | 0750 |
+| export directory (`repository/sqlite_data_export_archive.go:149-163`), also one that was there before (chmod) | 0700 | 0755 | 0700 |
+| export archive (`:239`, os.CreateTemp) | 0600 | 0644 | 0600 |
+| avatar, banner, wallpaper, server icon (`handlers/avatar.go:463`) | 0600 | 0644 | 0600 |
+| emoji, sticker, badge (`services/expression_files.go:41`, `handlers/badge.go:269`, os.CreateTemp, then rename) | 0600 | 0644 | 0600 |
+| staged DM file (`services/dm_upload_service.go:110`) | 0600 | 0644 | 0600 |
+| channel, group, feedback, report, soundboard, entrance files (os.Create) | 0644 | 0644 | 0644 |
 
-### After review (the isDomainName fix, commit after a2bfa246)
+The code is `src/gofs.rs` (`mkdir_all`, `private_file`, `write_private`),
+used by `uploads/{mod,avatar,expressions}.rs`, `admin/badge_icon.rs`,
+`media/{mod,entrance}.rs`, `dms/uploads.rs` and `export/archive.rs`. On
+Windows the modes do nothing, in Go as here.
 
-Rebuilt from scratch in the same setup (`tools/linux-run/setup.sh` steps
-1 to 4, then `negctl-lookup.sh`), with Go's 1.27.4 Linux build from the
-first run, because `server/` is unchanged.
+Files an earlier Rust run made keep their modes, except the export
+directory. Go does not repair them either.
 
-| Check | Where | Result |
-|---|---|---|
-| `cargo build --release --locked --offline` | Linux | clean, 4 min 9 s |
-| `cargo test --release --locked --offline` | Linux | 505 passed, 2 ignored |
-| `negctl-lookup.sh` (gate taken out) | Linux | `names_go_refuses_name_no_server` FAILED; passes again with the gate restored |
-| clippy | Linux | not run (no clippy component, as before) |
-| `cargo build/test/clippy --release --offline`, `cargo fmt` | Windows | clean; 499 passed, 2 ignored; clippy clean |
-| `linux-texts.mjs errno` | Linux, 9940 | 12 cases. Go against this build: 1 difference, the resolver that does not answer (as before). Go against the previous build: 6 differences, that one and the 5 new cases. |
-| `messages-extras` | Windows, 9960/9970 | identical |
-| `diagnostics` | Windows | identical |
-| `email` | Windows | identical |
-| `outbound` | Windows | 3 lines: Go offers ALPN `h2` (as listed) |
-| `verification-provider` (env as above) | Windows | identical |
-| `shutdown` (its `window` scenario previews `https://example.com/window`) | Windows | identical |
+Checks:
+- `linux-texts.mjs modes`: the tree's modes after a start, after a start
+  with an export directory of 0755, and after one upload of each kind (all
+  but report and group files) and an export. Go and this build are
+  identical; the build before the fix differs in every directory and in
+  seven of the eleven files.
+- `cfg(unix)` unit tests: `gofs::tests::modes_are_gos`,
+  `uploads::avatar::tests::an_avatar_is_its_owners_file_only`, and mode
+  assertions in `publish_file_renames_into_place`,
+  `staged_write_reports_a_file_it_cannot_create` and
+  `storage_must_be_separate`. Negative control `negctl-modes.sh` (the mode
+  calls taken out): the first four FAIL. `storage_must_be_separate` still
+  passes there, because the chmod alone gives 0700.
 
-Not rerun after review:
-- `shutdown-linux.mjs` and `linux-texts.mjs mime tz signal`.
-  `lookup_host` serves only the Resend client (`email/resend.rs`, through
-  `default_dial`) and the link preview (`msgextras/fetch.rs`). Those
-  scripts send no e-mail and fetch no preview by host name; the fake
-  LiveKit is an IP literal.
-- `admin-delete`, `campaign` and `w8-admin`: their Resend fakes are at
-  `http://127.0.0.1:<port>/`, an IP literal that never reaches
-  `lookup_host`.
+## Parity scripts run (Go and Rust, each alone)
+
+Linux (Go 1.27.5 cgo and Rust, each from and in its own image):
+
+| Script | Result |
+|---|---|
+| `shutdown-linux.mjs` (9 scenarios) | identical except the log stream |
+| `linux-texts.mjs errno` (11 cases) | 1 difference: the resolver that does not answer |
+| `linux-texts.mjs tz` | identical |
+| `linux-texts.mjs mime` (4114 names, twice) | identical |
+| `linux-texts.mjs signal` | identical (both servers at once, ports 9945 and 9955; nothing in it is timed) |
+| `linux-texts.mjs modes` | identical |
+
+Windows (`hichat-go.exe` on 9962, this branch's release build on 9972):
+
+| Script | Result |
+|---|---|
+| `uploads-avatar`, `uploads-expressions`, `media-uploads`, `multipart-sends`, `uploads-serve`, `uploads-cleanup`, `uploads-cleanup-bound` | identical |
+| `admin-delete`, `admin-badges-users`, `dms`, `export`, `export-bound`, `startup` | identical |
+| `diagnostics`, `email`, `verification-provider` (dummy RESEND_*, HTTPS_PROXY at a closed port) | identical |
+| `groups`, `messages-extras` | identical. In the first batch the Rust run of each ended in `fetch failed` part way; the script does not record why. Rerun alone: identical, and three more Rust runs of each gave the same output. The cause was not found. |
+| `shutdown` | identical. A run while a Linux build loaded the machine had one line more from Go, after its last one: `expired data export cleanup failed` with `sql: database is closed`. |
+| `outbound` | 3 lines: Go offers ALPN `h2` (w9-outbound.md). A run under the same load also differed in the text and the time of one 65 s timeout. |
+| `forms` | 8 lines, all inside its `knownDifferences` |
 
 ## Not run
 
-- clippy on Linux (no clippy in the local rust image; see section 1).
-- `docker build -f Dockerfile.rust` and the image itself: four base images
-  are not local, and the build needs the network (section 2). There is no
-  measured image size and no `docker history` of a Rust image. The arm64
-  build was not tried either.
-- `Dockerfile.rust` stages 1, 2 and 4 as written: npm, the Go helpers,
-  apt, pip, yt-dlp and deno. Stage 4's run-time contract was checked on
-  Go's runtime image, an older build of the same package list.
-- Go 1.27.5 for Linux: there is no local image, so Go 1.27.4 was used (the
-  stdlib files compared are identical, above).
-- The Windows `shutdown.mjs` connection-level checks (a refused connect, an
-  idle keep-alive closed, a socket's FIN or RST) on Linux: Docker Desktop's
-  port forwarder sits in between.
-- The `archive` and `collector` scenarios of `shutdown.mjs` on Linux: they
-  do not depend on the signal path.
+- The log stream's records: another group's work.
+- arm64, the secrets preflight, and real LiveKit, music and backups in the
+  image (section 2).
+- `services/report_upload_service.go` and group files in the `modes` case:
+  both sides use the os.Create default there, read in the code.
+- The CheckRedirect lookup of a non-ASCII host, end to end: a redirect needs
+  a public origin.
 
 ## Leftovers
 
-Containers, volumes and the image list are back as they were; the report
-lists what was removed. Scratch files are in `$SP/w13-linux-run/`: the
-scripts, the Linux binaries and the JSON outputs. The review round's are
-in `$SP/w13-linux-run-settle/`: the Go vector program (`vec/`), the
-Linux build log, the Linux binary (`rs/`) and the errno and Windows
-outputs. No secrets: the test
-database's certificates were only copied into a volume, which is removed.
+My containers, volumes and both image tags are removed. The BuildKit cache
+of the two builds stays (no prune: the cache is shared with other work), and
+so do the base images the lead pulled. Scratch files are in
+`$SP/w13-linux-image/` (build logs, both server binaries, JSON outputs) and,
+from the earlier rounds, `$SP/w13-linux-run/` and
+`$SP/w13-linux-run-settle/`. No secrets: the test certificates were only in
+a volume, which is removed.
