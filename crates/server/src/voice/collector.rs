@@ -7,6 +7,7 @@
 //! scrapes. The two sources fail independently: a snapshot is "unavailable"
 //! only when both did.
 
+use crate::shutdown::Cancel;
 use crate::state::State;
 use crate::web::App;
 use sqlx::PgPool;
@@ -24,7 +25,7 @@ struct Previous {
     at: SystemTime,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 struct Snapshot {
     room_count: i64,
     participant_count: i64,
@@ -76,27 +77,11 @@ pub fn start(app: Arc<App>) -> Collector {
     );
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
-        let mut memory = Memory::default();
-        let mut ticker = tokio::time::interval(INTERVAL);
-        loop {
-            tokio::select! {
-                _ = stopped.wait_for(|s| *s) => {
-                    log("INFO", "stopped");
-                    return;
-                }
-                _ = ticker.tick() => {}
-            }
-            let state = &app.state;
-            // collectAll's 60 s context, which Stop cancels.
-            let deadline = Instant::now() + Duration::from_secs(60);
-            tokio::select! {
-                _ = stopped.wait_for(|s| *s) => return,
-                _ = tokio::time::timeout_at(
-                    deadline.into(),
-                    collect_all(&state.pool, state, &mut memory, deadline),
-                ) => {}
-            }
-        }
+        let collector = Live {
+            app,
+            memory: Memory::default(),
+        };
+        run(&mut stopped, INTERVAL, collector).await;
     });
     Collector {
         stop,
@@ -104,19 +89,101 @@ pub fn start(app: Arc<App>) -> Collector {
     }
 }
 
-async fn collect_all(pool: &PgPool, state: &State, memory: &mut Memory, deadline: Instant) {
-    let instances: Vec<(String, String, String)> = match sqlx::query_as(
-        "SELECT id, url, hetzner_server_id FROM livekit_instances ORDER BY priority ASC, created_at ASC",
-    )
-    .fetch_all(pool)
-    .await
-    {
+/// One collection (collectAll), to be finished by `deadline`.
+///
+/// `cancel` is the collector's lifecycle. A collection it interrupts ends
+/// where Go's does: whatever it awaited is abandoned without a record,
+/// except a Hetzner request, whose "context canceled" error is logged like
+/// any other before the collection returns.
+trait Collect: Send {
+    fn collect(&mut self, deadline: Instant, cancel: Cancel) -> impl Future<Output = ()> + Send;
+}
+
+/// The real one: every platform instance of the database.
+struct Live {
+    app: Arc<App>,
+    memory: Memory,
+}
+
+impl Collect for Live {
+    async fn collect(&mut self, deadline: Instant, mut cancel: Cancel) {
+        let state = &self.app.state;
+        collect_all(&state.pool, state, &mut self.memory, deadline, &mut cancel).await;
+    }
+}
+
+/// The worker of metricsCollector.Start: one collection now, then one per
+/// interval, each within collectAll's 60 s context, which Stop cancels.
+///
+/// Where Go says "stopped": its worker checks the lifecycle silently before
+/// and after the first collection, and only the select of the ticker loop
+/// logs. So a stop before or during the first collection ends without the
+/// line; a stop while waiting for a tick, or during any later collection
+/// (which then returns to that select), prints it.
+async fn run(
+    stopped: &mut tokio::sync::watch::Receiver<bool>,
+    interval: Duration,
+    mut collector: impl Collect,
+) {
+    let mut first = true;
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    loop {
+        if first {
+            if *stopped.borrow() {
+                return;
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = stopped.wait_for(|s| *s) => {
+                    log("INFO", "stopped");
+                    return;
+                }
+                _ = ticker.tick() => {}
+            }
+        }
+        // collectAll's 60 s context under the lifecycle.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let cancel = Cancel::new(stopped.clone());
+        let _ = tokio::time::timeout_at(deadline.into(), collector.collect(deadline, cancel)).await;
+        if *stopped.borrow() {
+            if !first {
+                log("INFO", "stopped");
+            }
+            return;
+        }
+        first = false;
+    }
+}
+
+async fn collect_all(
+    pool: &PgPool,
+    state: &State,
+    memory: &mut Memory,
+    deadline: Instant,
+    cancel: &mut Cancel,
+) {
+    let listed = cancel
+        .alive(
+            sqlx::query_as(
+                "SELECT id, url, hetzner_server_id FROM livekit_instances ORDER BY priority ASC, created_at ASC",
+            )
+            .fetch_all(pool),
+        )
+        .await;
+    let Some(listed) = listed else { return };
+    let instances: Vec<(String, String, String)> = match listed {
         Ok(v) => v,
         Err(e) => {
-            log(
-                "ERROR",
-                &format!("failed to list instances err=\"failed to list livekit instances: {e}\""),
-            );
+            crate::logx::Rec::error("service.metrics", "failed to list instances")
+                .err(
+                    "err",
+                    &format!(
+                        "failed to list livekit instances: {}",
+                        crate::logx::db_err_text(&e)
+                    ),
+                )
+                .log();
             return;
         }
     };
@@ -130,23 +197,43 @@ async fn collect_all(pool: &PgPool, state: &State, memory: &mut Memory, deadline
             url,
             hetzner_server_id,
         };
-        collect_one(pool, state, memory, &instance, now, deadline).await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let hetzner = crate::ops::hetzner::client();
+        let measured = measure(state, memory, &instance, hetzner, now, deadline, cancel).await;
+        let Some(snapshot) = measured else { return };
+        if cancel.alive(insert(pool, id, &snapshot)).await.is_none() {
+            return;
+        }
+    }
+    if cancel.is_cancelled() {
+        return;
     }
     let unix = now
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let cutoff = super::localtime::sql_text(unix - RETENTION_DAYS * 86_400, false);
-    match sqlx::query(
-        "DELETE FROM livekit_metrics_history WHERE collected_at < $1::text::timestamptz",
-    )
-    .bind(&cutoff)
-    .execute(pool)
-    .await
-    {
-        Err(e) => log(
-            "ERROR",
-            &format!("purge failed err=\"failed to purge old metrics: {e}\""),
-        ),
+    let purged = cancel
+        .alive(
+            sqlx::query(
+                "DELETE FROM livekit_metrics_history WHERE collected_at < $1::text::timestamptz",
+            )
+            .bind(&cutoff)
+            .execute(pool),
+        )
+        .await;
+    let Some(purged) = purged else { return };
+    match purged {
+        Err(e) => crate::logx::Rec::error("service.metrics", "purge failed")
+            .err(
+                "err",
+                &format!(
+                    "failed to purge old metrics: {}",
+                    crate::logx::db_err_text(&e)
+                ),
+            )
+            .log(),
         Ok(r) if r.rows_affected() > 0 => log(
             "INFO",
             &format!("purged old snapshots count={}", r.rows_affected()),
@@ -161,18 +248,30 @@ struct Instance<'a> {
     hetzner_server_id: &'a str,
 }
 
-/// collectOne: the LiveKit scrape and the Hetzner read are independent;
-/// either can fail and the other is still recorded.
-async fn collect_one(
-    pool: &PgPool,
+/// collectOne up to its row: the LiveKit scrape and the Hetzner read are
+/// independent; either can fail and the other is still recorded. `hetzner`
+/// is the API client when HETZNER_API_TOKEN is set. None when the stop came
+/// in between: nothing is recorded then.
+async fn measure(
     state: &State,
     memory: &mut Memory,
     instance: &Instance<'_>,
+    hetzner_client: Option<&crate::ops::hetzner::Client>,
     now: SystemTime,
     deadline: Instant,
-) {
+    cancel: &mut Cancel,
+) -> Option<Snapshot> {
     let id = instance.id;
-    let scraped = super::metrics::scrape(instance.url, Duration::from_secs(10)).await;
+    let scraped = cancel
+        .alive(super::metrics::scrape(
+            instance.url,
+            Duration::from_secs(10),
+        ))
+        .await?;
+    // Cancellation is not a LiveKit outage.
+    if cancel.is_cancelled() {
+        return None;
+    }
     if scraped.is_some() {
         state.report_livekit_reachable();
     }
@@ -180,13 +279,13 @@ async fn collect_one(
     // instance, the scrape deltas otherwise or when it fails.
     let mut hetzner = None;
     if !instance.hetzner_server_id.is_empty()
-        && let Some(client) = crate::ops::hetzner::client()
+        && let Some(client) = hetzner_client
     {
         let unix = now
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         match crate::ops::hetzner::collector_fetch(
-            client,
+            &client.with_cancel(cancel.clone()),
             &mut memory.vcpus,
             instance.hetzner_server_id,
             unix,
@@ -203,9 +302,11 @@ async fn collect_one(
                 .log(),
         }
     }
+    if cancel.is_cancelled() {
+        return None;
+    }
     if scraped.is_none() && hetzner.is_none() {
-        insert(pool, id, &Snapshot::default()).await;
-        return;
+        return Some(Snapshot::default());
     }
     let mut s = Snapshot {
         available: true,
@@ -252,7 +353,7 @@ async fn collect_one(
         );
     }
     s.screen_shares = super::screen_share_stats().0 as i64;
-    insert(pool, id, &s).await;
+    Some(s)
 }
 
 async fn insert(pool: &PgPool, id: &str, s: &Snapshot) {
@@ -283,9 +384,298 @@ async fn insert(pool: &PgPool, id: &str, s: &Snapshot) {
         } else {
             "insert unavailable snapshot failed"
         };
-        log(
-            "ERROR",
-            &format!("{what} instance_id={id} err=\"failed to insert metrics snapshot: {e}\""),
+        crate::logx::Rec::error("service.metrics", what)
+            .str("instance_id", id)
+            .err(
+                "err",
+                &format!(
+                    "failed to insert metrics snapshot: {}",
+                    crate::logx::db_err_text(&e)
+                ),
+            )
+            .log();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::hetzner::tests::{Fake, METRICS_OK, SERVER_OK, json, response, silent};
+    use std::sync::Mutex;
+
+    const SCRAPE: &str = "# HELP go_goroutines x\ngo_goroutines 42\nprocess_resident_memory_bytes 1.5e+06\n\
+        livekit_room_total 2\nlivekit_participant_total 5\n\
+        livekit_packet_bytes{direction=\"incoming\"} 1000\nlivekit_packet_bytes{direction=\"outgoing\"} 2000\n\
+        process_cpu_seconds_total 12.5\n";
+
+    fn scrape_ok(body: &str) -> Vec<u8> {
+        response(200, &[("Content-Type", "text/plain")], body)
+    }
+
+    /// A State that never reaches its database.
+    fn state() -> State {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        State::new(pool, true)
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(20)
+    }
+
+    fn at(unix: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(unix)
+    }
+
+    async fn measured(
+        state: &State,
+        memory: &mut Memory,
+        livekit: &Fake,
+        hetzner: Option<&Fake>,
+        hetzner_server_id: &str,
+        now: SystemTime,
+    ) -> Option<Snapshot> {
+        let url = format!("ws://127.0.0.1:{}", livekit.port);
+        let instance = Instance {
+            id: "lk1",
+            url: &url,
+            hetzner_server_id,
+        };
+        let client = hetzner.map(Fake::client);
+        measure(
+            state,
+            memory,
+            &instance,
+            client.as_ref(),
+            now,
+            soon(),
+            &mut Cancel::never(),
+        )
+        .await
+    }
+
+    /// collectOne with both sources answering: the scrape's counters, the
+    /// Hetzner CPU (divided by the vCPU count) and bandwidth.
+    #[tokio::test]
+    async fn both_sources_make_one_snapshot() {
+        let livekit = Fake::start(vec![scrape_ok(SCRAPE)]);
+        let hetzner = Fake::start(vec![json(200, SERVER_OK), json(200, METRICS_OK)]);
+        let (state, mut memory) = (state(), Memory::default());
+        let got = measured(
+            &state,
+            &mut memory,
+            &livekit,
+            Some(&hetzner),
+            "42",
+            at(1_797_934_272),
+        )
+        .await;
+        assert_eq!(
+            got,
+            Some(Snapshot {
+                room_count: 2,
+                participant_count: 5,
+                memory_bytes: 1_500_000,
+                goroutines: 42,
+                bytes_in: 1000,
+                bytes_out: 2000,
+                cpu_pct: 87.5,
+                bw_in: 1000.5,
+                bw_out: 7.0,
+                screen_shares: 0,
+                available: true,
+            })
         );
+        assert!(state.livekit_reachable());
+        assert_eq!(memory.vcpus.get(&42), Some(&4));
+        assert!(memory.prev.contains_key("lk1"));
+        assert!(livekit.requests()[0].starts_with("GET /metrics HTTP/1.1"));
+        let asked = hetzner.requests();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0].starts_with("GET /v1/servers/42 HTTP/1.1"));
+        // The window is the collector's interval, ending now.
+        assert!(asked[1].starts_with(
+            "GET /v1/servers/42/metrics?end=2026-12-22T10%3A11%3A12Z&start=2026-12-22T10%3A06%3A12Z&type=cpu&type=network "
+        ));
+    }
+
+    /// LiveKit down, Hetzner up: an available snapshot with Hetzner's
+    /// numbers and no counters; reachability is not reported.
+    #[tokio::test]
+    async fn hetzner_alone_keeps_the_instance_available() {
+        let livekit = Fake::start(vec![response(503, &[], "")]);
+        let hetzner = Fake::start(vec![json(200, SERVER_OK), json(200, METRICS_OK)]);
+        let (state, mut memory) = (state(), Memory::default());
+        let got = measured(&state, &mut memory, &livekit, Some(&hetzner), "42", at(600)).await;
+        assert_eq!(
+            got,
+            Some(Snapshot {
+                cpu_pct: 87.5,
+                bw_in: 1000.5,
+                bw_out: 7.0,
+                available: true,
+                ..Snapshot::default()
+            })
+        );
+        assert!(!state.livekit_reachable());
+        assert!(memory.prev.is_empty());
+    }
+
+    /// Hetzner failing (or not set up): CPU and bandwidth are the deltas of
+    /// two scrapes; both failing is the unavailable snapshot.
+    #[tokio::test]
+    async fn the_scrape_deltas_stand_in_for_hetzner() {
+        let later = SCRAPE
+            .replace("\"incoming\"} 1000", "\"incoming\"} 4000")
+            .replace("\"outgoing\"} 2000", "\"outgoing\"} 8000")
+            .replace(
+                "process_cpu_seconds_total 12.5",
+                "process_cpu_seconds_total 42.5",
+            );
+        let livekit = Fake::start(vec![
+            scrape_ok(SCRAPE),
+            scrape_ok(&later),
+            response(500, &[], ""),
+        ]);
+        let failing = Fake::start(vec![json(500, "{}")]);
+        let (state, mut memory) = (state(), Memory::default());
+        // First scrape: nothing to compare with.
+        let first = measured(
+            &state,
+            &mut memory,
+            &livekit,
+            Some(&failing),
+            "42",
+            at(1000),
+        )
+        .await
+        .expect("snapshot");
+        assert_eq!((first.cpu_pct, first.bw_in, first.bw_out), (0.0, 0.0, 0.0));
+        assert!(first.available);
+        // 300 s later, without a Hetzner server id: 30 CPU seconds is 10 %.
+        let second = measured(&state, &mut memory, &livekit, Some(&failing), "", at(1300))
+            .await
+            .expect("snapshot");
+        assert_eq!(
+            (second.cpu_pct, second.bw_in, second.bw_out),
+            (10.0, 10.0, 20.0)
+        );
+        // Both sources down: available false, every number zero.
+        let third = measured(
+            &state,
+            &mut memory,
+            &livekit,
+            Some(&failing),
+            "42",
+            at(1600),
+        )
+        .await;
+        assert_eq!(third, Some(Snapshot::default()));
+    }
+
+    /// Stop during the Hetzner request: the call ends at once (its error is
+    /// logged) and the instance gets no row.
+    #[tokio::test]
+    async fn a_stop_during_the_hetzner_request_ends_the_collection() {
+        let livekit = Fake::start(vec![scrape_ok(SCRAPE)]);
+        let (port, accepted) = silent();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let state = state();
+        let url = format!("ws://127.0.0.1:{}", livekit.port);
+        let work = tokio::spawn(async move {
+            let mut memory = Memory::default();
+            let instance = Instance {
+                id: "lk1",
+                url: &url,
+                hetzner_server_id: "42",
+            };
+            let hanging = crate::ops::hetzner::tests::client_at(port);
+            let got = measure(
+                &state,
+                &mut memory,
+                &instance,
+                Some(&hanging),
+                at(600),
+                soon(),
+                &mut Cancel::new(stopped),
+            )
+            .await;
+            (got, memory.prev.len())
+        });
+        tokio::task::spawn_blocking(move || accepted.recv_timeout(Duration::from_secs(10)))
+            .await
+            .expect("join")
+            .expect("the Hetzner request never started");
+        let stop_at = Instant::now();
+        stop.send_replace(true);
+        let (got, remembered) = work.await.expect("join");
+        assert!(stop_at.elapsed() < Duration::from_secs(2));
+        assert_eq!(got, None);
+        // The delta reference is not moved by a cancelled collection.
+        assert_eq!(remembered, 0);
+    }
+
+    /// A collection that takes `takes`, or until it is cancelled.
+    struct Slow {
+        takes: Duration,
+        runs: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Collect for Slow {
+        async fn collect(&mut self, _deadline: Instant, mut cancel: Cancel) {
+            let finished = cancel.alive(tokio::time::sleep(self.takes)).await.is_some();
+            self.runs.lock().expect("lock").push(finished);
+        }
+    }
+
+    /// Drives the worker; `stop_after` is when Stop comes. Returns each
+    /// collection (true when it ran to its end) once the worker is gone.
+    async fn worker(takes: Duration, interval: Duration, stop_after: Duration) -> Vec<bool> {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        let slow = Slow {
+            takes,
+            runs: runs.clone(),
+        };
+        let task = tokio::spawn(async move { run(&mut stopped, interval, slow).await });
+        tokio::time::sleep(stop_after).await;
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the worker ends with the stop")
+            .expect("join");
+        runs.lock().expect("lock").clone()
+    }
+
+    /// The worker's schedule and how a Stop ends it (which of these ends
+    /// print "stopped" is in `run`'s comment; the line itself goes to the
+    /// process log, which contract/parity/shutdown.mjs reads).
+    #[tokio::test]
+    async fn the_worker_collects_now_then_every_interval_and_ends_with_the_stop() {
+        let ms = Duration::from_millis;
+        // Stop while idle after the first collection.
+        assert_eq!(worker(ms(10), ms(5000), ms(150)).await, [true]);
+        // Stop during the first collection: it is cancelled.
+        assert_eq!(worker(ms(5000), ms(5000), ms(100)).await, [false]);
+        // Stop during a later collection: the first ran, the second is cut.
+        assert_eq!(worker(ms(250), ms(300), ms(400)).await, [true, false]);
+        // Several intervals.
+        let runs = worker(ms(10), ms(100), ms(350)).await;
+        assert!(runs.len() >= 3 && runs.iter().all(|r| *r), "{runs:?}");
+    }
+
+    /// A stop that was already called: no collection at all.
+    #[tokio::test]
+    async fn a_stopped_worker_never_collects() {
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        stop.send_replace(true);
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        let slow = Slow {
+            takes: Duration::from_millis(1),
+            runs: runs.clone(),
+        };
+        run(&mut stopped, Duration::from_millis(10), slow).await;
+        assert!(runs.lock().expect("lock").is_empty());
     }
 }

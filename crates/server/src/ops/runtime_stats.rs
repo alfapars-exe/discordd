@@ -252,12 +252,27 @@ async fn purge_older_than(pool: &PgPool, before: i64) -> Result<u64, String> {
     }
 }
 
+/// health.go's `now.Add(-time.Duration(retentionDays) * 24 * time.Hour)` as
+/// a Unix time. The product is Go's: int64 nanoseconds that wrap, so a
+/// retention above 106751 days (292 years) gives a cutoff that is not that
+/// many days back (999999 days puts it 184 years ahead, and the purge then
+/// deletes every row), exactly as the Go server does with the same setting.
+fn purge_cutoff(now_nanos: i128, retention_days: i64) -> i64 {
+    const HOUR_NANOS: i64 = 3_600_000_000_000;
+    let back = retention_days
+        .wrapping_neg()
+        .wrapping_mul(24)
+        .wrapping_mul(HOUR_NANOS);
+    (now_nanos + back as i128).div_euclid(1_000_000_000) as i64
+}
+
 /// One tick: the log line first (it must not depend on the database), then
 /// the row, then every 24th tick the purge.
 async fn tick(pool: &PgPool, app_log: &AppLog, started: Instant, tick: u64, retention_days: i64) {
-    let unix = SystemTime::now()
+    let now_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
+        .map_or(0, |d| d.as_nanos() as i128);
+    let unix = (now_nanos / 1_000_000_000) as i64;
     let sample = Sample::take(pool, app_log, started);
     eprintln!("{}", sample.log_line());
     if let Err(e) = insert(pool, &bucket_at(unix), &sample).await {
@@ -266,7 +281,7 @@ async fn tick(pool: &PgPool, app_log: &AppLog, started: Instant, tick: u64, rete
             .log();
     }
     if tick.is_multiple_of(PURGE_EVERY_N_TICKS) && retention_days > 0 {
-        match purge_older_than(pool, unix - retention_days * 86_400).await {
+        match purge_older_than(pool, purge_cutoff(now_nanos, retention_days)).await {
             Err(e) => crate::logx::Rec::warn("metrics", "runtime telemetry purge failed")
                 .err("err", &e)
                 .log(),
@@ -337,6 +352,32 @@ mod tests {
         assert_eq!(retention_days(env_of(Some("+9"))), 9);
         for bad in ["0", "-3", "x", " 5", "1.5", "5d", "99999999999999999999"] {
             assert_eq!(retention_days(env_of(Some(bad))), 30, "{bad}");
+        }
+    }
+
+    /// Vectors from Go: `now.Add(-time.Duration(days) * 24 * time.Hour)` for
+    /// now = time.Unix(1797934272, 123456789), as PurgeOlderThan formats it.
+    #[test]
+    fn the_purge_cutoff_wraps_like_go_durations() {
+        let now = 1_797_934_272_i128 * 1_000_000_000 + 123_456_789;
+        for (days, unix, text) in [
+            (1, 1_797_847_872, "2026-12-21 10:11:12"),
+            (30, 1_795_342_272, "2026-11-22 10:11:12"),
+            // The last retention the product holds: 292 years back.
+            (106_751, -7_425_352_128, "1734-09-13 10:11:12"),
+            // One day more wraps: a cutoff in the future, every row goes.
+            (106_752, 11_021_305_545, "2319-04-03 09:45:45"),
+            (999_999, 7_631_741_040, "2211-11-04 08:04:00"),
+            (213_504, 1_797_932_745, "2026-12-22 09:45:45"),
+            (2_147_483_647, -3_437_273_158, "1861-01-28 17:54:02"),
+            (i64::MAX, 1_798_020_672, "2026-12-23 10:11:12"),
+        ] {
+            assert_eq!(purge_cutoff(now, days), unix, "{days}");
+            assert_eq!(
+                crate::voice::localtime::sql_text(purge_cutoff(now, days), false),
+                text,
+                "{days}"
+            );
         }
     }
 

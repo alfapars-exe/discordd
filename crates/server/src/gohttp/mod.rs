@@ -23,6 +23,7 @@ pub mod roots;
 pub mod testwire;
 mod transport;
 
+pub(crate) use transport::os_text;
 pub use transport::{Body, DialFn, ProxySource, Transport, default_dial};
 
 use crate::msgextras::gourl::Url;

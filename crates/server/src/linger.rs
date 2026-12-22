@@ -42,13 +42,26 @@
 //! `Connection: close` on the answer ([`Turn::respond`]).
 //!
 //! **TCP_NODELAY** on every accepted socket, as net's newTCPConn sets it.
+//!
+//! **Shutdown and Close** of http.Server ([`Handle`]): the listener and the
+//! connections it accepted are one server, as `Server.activeConn` has them.
+//! `Handle::shutdown` is `Server.Shutdown(ctx)`: the listener closes, then
+//! connections are polled (1 ms, doubling up to 500 ms) and every idle one is
+//! closed; a connection whose first request has not been read yet counts as
+//! idle only once it is more than five seconds old; one with a request in
+//! hand is waited for; a hijacked one is not the server's any more. An
+//! answer written while the server shuts down says `Connection: close`
+//! (doKeepAlives). `Handle::close` is `Server.Close()`: everything is closed
+//! at once, without an answer.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, ready};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
@@ -83,20 +96,232 @@ const SERVER: Timeouts = Timeouts {
 /// wait.
 const PEEK: usize = 4;
 
-pub struct LingerListener(pub TcpListener);
+pub struct LingerListener {
+    /// None once the server closed it (closeListenersLocked).
+    listener: Option<TcpListener>,
+    addr: io::Result<SocketAddr>,
+    server: Arc<Server>,
+    close: tokio::sync::watch::Receiver<bool>,
+}
+
+impl LingerListener {
+    /// The listener and the handle that shuts its server down.
+    pub fn new(listener: TcpListener) -> (LingerListener, Handle) {
+        let server = Arc::new(Server::default());
+        let close = server.close_listener.subscribe();
+        let addr = listener.local_addr();
+        (
+            LingerListener {
+                listener: Some(listener),
+                addr,
+                server: server.clone(),
+                close,
+            },
+            Handle(server),
+        )
+    }
+}
 
 impl Listener for LingerListener {
     type Io = LingerStream;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (stream, addr) = Listener::accept(&mut self.0).await;
-        (LingerStream::new(stream, SERVER), addr)
+        loop {
+            let Some(listener) = self.listener.as_mut() else {
+                // http.Server.Serve returns ErrServerClosed; this loop has
+                // no way to return, so it accepts nothing more.
+                return std::future::pending().await;
+            };
+            tokio::select! {
+                biased;
+                _ = self.close.wait_for(|closed| *closed) => {
+                    // Dropping the socket is what refuses new connections.
+                    self.listener = None;
+                    self.server.listener_gone.send_replace(true);
+                }
+                (stream, addr) = Listener::accept(listener) => {
+                    let stream = LingerStream::new(stream, SERVER, Some(&self.server));
+                    return (stream, addr);
+                }
+            }
+        }
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        Listener::local_addr(&self.0)
+        match &self.addr {
+            Ok(addr) => Ok(*addr),
+            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+        }
     }
+}
+
+// ---------------------------------------------------------------- the server
+
+/// http.Server's side of its connections: `inShutdown`, the listener and
+/// `activeConn`.
+struct Server {
+    shutting_down: AtomicBool,
+    close_listener: tokio::sync::watch::Sender<bool>,
+    /// The accept loop dropped the listening socket.
+    listener_gone: tokio::sync::watch::Sender<bool>,
+    conns: Mutex<HashMap<u64, Weak<Conn>>>,
+    next_id: AtomicU64,
+}
+
+impl Default for Server {
+    fn default() -> Server {
+        Server {
+            shutting_down: AtomicBool::new(false),
+            close_listener: tokio::sync::watch::Sender::new(false),
+            listener_gone: tokio::sync::watch::Sender::new(false),
+            conns: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+        }
+    }
+}
+
+/// net/http's ConnState, as far as Shutdown looks at it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConnState {
+    /// Accepted; the first request has not been read yet.
+    New,
+    /// A request was read and its response is not on the socket yet.
+    Active,
+    /// Between requests.
+    Idle,
+    Hijacked,
+}
+
+impl Server {
+    fn conns(&self) -> MutexGuard<'_, HashMap<u64, Weak<Conn>>> {
+        self.conns.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn track(&self, conn: &Arc<Conn>) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.conns().insert(id, Arc::downgrade(conn));
+        id
+    }
+
+    /// Server.closeIdleConns: closes every idle connection and reports
+    /// whether none is left. (Issue 22682: a new connection is idle once its
+    /// first request has not been read for over five seconds.)
+    fn close_idle(&self) -> bool {
+        let now = unix_now();
+        let mut quiescent = true;
+        self.conns().retain(|_, weak| {
+            let Some(conn) = weak.upgrade() else {
+                return false;
+            };
+            let (state, since) = conn.state();
+            match at_shutdown(state, since, now) {
+                AtShutdown::Forget => false,
+                AtShutdown::Wait => {
+                    quiescent = false;
+                    true
+                }
+                AtShutdown::Close => {
+                    conn.kill();
+                    false
+                }
+            }
+        });
+        quiescent
+    }
+
+    /// inShutdown and closeListenersLocked.
+    fn close_listener(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.close_listener.send_replace(true);
+    }
+}
+
+/// What closeIdleConns does with one connection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AtShutdown {
+    /// Hijacked (trackConn(c, false)): not the server's any more.
+    Forget,
+    /// Serving a request, or too young to be called idle.
+    Wait,
+    Close,
+}
+
+/// `since` is the Unix second the connection was accepted, `now` the
+/// current one: `st == StateNew && unixSec < time.Now().Unix()-5` counts
+/// as idle.
+fn at_shutdown(state: ConnState, since: i64, now: i64) -> AtShutdown {
+    match state {
+        ConnState::Hijacked => AtShutdown::Forget,
+        ConnState::Active => AtShutdown::Wait,
+        ConnState::New if since >= now - 5 => AtShutdown::Wait,
+        ConnState::New | ConnState::Idle => AtShutdown::Close,
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// shutdownPollIntervalMax.
+const SHUTDOWN_POLL_MAX: Duration = Duration::from_millis(500);
+
+/// The server of one listener.
+#[derive(Clone)]
+pub struct Handle(Arc<Server>);
+
+impl Handle {
+    /// `Server.Shutdown(ctx)` with a context of `limit`: true when every
+    /// connection was idle and closed (nil), false when the limit passed
+    /// first (`context deadline exceeded`). The caller then calls `close`.
+    pub async fn shutdown(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let server = &self.0;
+        server.close_listener();
+        // listenerGroup.Wait(): the accept loop has let go of the socket.
+        // (Not waited for past the limit: an accept loop that is no longer
+        // polled has nothing to accept with either.)
+        let mut gone = server.listener_gone.subscribe();
+        let _ = tokio::time::timeout_at(deadline, gone.wait_for(|g| *g)).await;
+        let mut base = Duration::from_millis(1);
+        loop {
+            if server.close_idle() {
+                return true;
+            }
+            // Add 10% jitter; double and clamp for next time.
+            let jitter = base.as_nanos() as u64 / 10;
+            let wait = base + Duration::from_nanos(random_below(jitter));
+            base = (base * 2).min(SHUTDOWN_POLL_MAX);
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return false,
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    /// `Server.Close()`: the listener and every connection the server still
+    /// tracks, at once.
+    pub fn close(&self) {
+        let server = &self.0;
+        server.close_listener();
+        let conns: Vec<Weak<Conn>> = server.conns().drain().map(|(_, c)| c).collect();
+        for conn in conns.iter().filter_map(Weak::upgrade) {
+            if conn.state().0 != ConnState::Hijacked {
+                conn.kill();
+            }
+        }
+    }
+}
+
+/// rand.IntN(n), 0 for n == 0.
+fn random_below(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    (uuid::Uuid::new_v4().as_u128() % n as u128) as u64
 }
 
 /// What `into_make_service_with_connect_info` hands every request of a
@@ -148,35 +373,148 @@ struct Deadlines {
     /// `Peek`, or a pipelined request read while its predecessor ran).
     ahead: usize,
     hijacked: bool,
+    /// The server closed the connection (Server.Close, or closeIdleConns):
+    /// every read and write fails from here on.
+    killed: bool,
+    /// closeWriteAndWait is under way: the server sent FIN and gives the
+    /// client its half second. conn.serve has not returned yet, so the
+    /// connection still counts as active.
+    closing: bool,
+    /// The tasks blocked in a read and in a write, woken by `kill`.
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+    /// What to run when the request in hand is over: its response is on
+    /// the socket, or the connection is gone ([`at_request_end`]).
+    at_end: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// One connection's deadlines, shared by its stream and `web::entry`.
-pub struct Conn(Mutex<Deadlines>);
+pub struct Conn {
+    deadlines: Mutex<Deadlines>,
+    /// conn.curState's time: the accept, in Unix seconds.
+    accepted: i64,
+    server: Option<Arc<Server>>,
+}
 
 impl Conn {
-    fn new(timeouts: Timeouts) -> Self {
-        Conn(Mutex::new(Deadlines {
-            timeouts,
-            // The first readRequest: its deadline counts from the accept.
-            read: Some(Instant::now() + timeouts.read),
-            write: None,
-            phase: Phase::Head,
-            turn: 0,
-            body_done: false,
-            body_failed: false,
-            response_done: false,
-            ahead: 0,
-            hijacked: false,
-        }))
+    fn new(timeouts: Timeouts, server: Option<&Arc<Server>>) -> Self {
+        Conn {
+            deadlines: Mutex::new(Deadlines {
+                timeouts,
+                // The first readRequest: its deadline counts from the accept.
+                read: Some(Instant::now() + timeouts.read),
+                write: None,
+                phase: Phase::Head,
+                turn: 0,
+                body_done: false,
+                body_failed: false,
+                response_done: false,
+                ahead: 0,
+                hijacked: false,
+                killed: false,
+                closing: false,
+                read_waker: None,
+                write_waker: None,
+                at_end: None,
+            }),
+            accepted: unix_now(),
+            server: server.cloned(),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Deadlines> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.deadlines.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// conn.getState for Shutdown: the state and, for a new connection, the
+    /// second it was accepted in.
+    fn state(&self) -> (ConnState, i64) {
+        let d = self.lock();
+        let state = if d.hijacked {
+            ConnState::Hijacked
+        } else if d.phase == Phase::Request || d.closing {
+            ConnState::Active
+        } else if d.turn == 0 {
+            ConnState::New
+        } else {
+            ConnState::Idle
+        };
+        (state, self.accepted)
+    }
+
+    /// c.rwc.Close() from the server's side.
+    fn kill(&self) {
+        let (read, write, at_end) = {
+            let mut d = self.lock();
+            d.killed = true;
+            (d.read_waker.take(), d.write_waker.take(), d.at_end.take())
+        };
+        for waker in [read, write].into_iter().flatten() {
+            waker.wake();
+        }
+        if let Some(f) = at_end {
+            f();
+        }
+    }
+
+    fn is_killed(&self) -> bool {
+        self.lock().killed
+    }
+
+    /// Remembers the task a pending read or write belongs to, so `kill`
+    /// can wake it. True when the connection was killed meanwhile.
+    fn park(&self, cx: &mut Context<'_>, read: bool) -> bool {
+        let mut d = self.lock();
+        if d.killed {
+            return true;
+        }
+        let slot = if read {
+            &mut d.read_waker
+        } else {
+            &mut d.write_waker
+        };
+        if !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            *slot = Some(cx.waker().clone());
+        }
+        false
+    }
+
+    /// Server.shuttingDown() for this connection's server.
+    fn shutting_down(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|s| s.shutting_down.load(Ordering::SeqCst))
+    }
+
+    /// Runs `f` when the request in hand is over (see `Deadlines::at_end`);
+    /// at once when it already is.
+    fn at_request_end(&self, turn: u64, f: Box<dyn FnOnce() + Send>) {
+        let mut d = self.lock();
+        if d.turn == turn && d.phase == Phase::Request && !d.killed && !d.hijacked {
+            let previous = d.at_end.replace(f);
+            drop(d);
+            if let Some(previous) = previous {
+                previous();
+            }
+        } else {
+            drop(d);
+            f();
+        }
+    }
+
+    /// The connection is gone (its stream was dropped).
+    fn gone(&self) {
+        let at_end = self.lock().at_end.take();
+        if let Some(f) = at_end {
+            f();
+        }
     }
 
     /// readRequest returned: the head is parsed and the handler is about to
     /// run. Returns the request's turn for the later reports.
     pub fn request_started(&self) -> u64 {
+        // A previous request's end that no flush reported.
+        self.gone();
         let mut d = self.lock();
         let now = Instant::now();
         // A request whose head the stream never saw arrive on its own (it
@@ -245,10 +583,16 @@ impl Conn {
 
     /// The connection was hijacked (a 101): no HTTP deadline applies again.
     pub fn hijack(&self) {
-        let mut d = self.lock();
-        d.hijacked = true;
-        d.read = None;
-        d.write = None;
+        let at_end = {
+            let mut d = self.lock();
+            d.hijacked = true;
+            d.read = None;
+            d.write = None;
+            d.at_end.take()
+        };
+        if let Some(f) = at_end {
+            f();
+        }
     }
 
     /// `n` bytes arrived.
@@ -287,7 +631,12 @@ impl Conn {
             d.phase = Phase::Idle;
             d.read = Some(now + d.timeouts.idle);
         }
-        d.read
+        let (read, at_end) = (d.read, d.at_end.take());
+        drop(d);
+        if let Some(f) = at_end {
+            f();
+        }
+        read
     }
 
     fn read_deadline(&self) -> Option<Instant> {
@@ -301,6 +650,14 @@ impl Conn {
 
 fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")
+}
+
+/// net.ErrClosed, as a read or write on a connection the server closed.
+fn closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "use of closed network connection",
+    )
 }
 
 /// Wakes the task at `at`; true when that moment has passed.
@@ -327,18 +684,32 @@ pub struct LingerStream {
     inner: TcpStream,
     state: State,
     conn: Arc<Conn>,
+    /// The connection's key in its server's `activeConn`.
+    tracked: Option<u64>,
     read_timer: Option<Pin<Box<Sleep>>>,
     write_timer: Option<Pin<Box<Sleep>>>,
 }
 
+impl Drop for LingerStream {
+    fn drop(&mut self) {
+        if let (Some(id), Some(server)) = (self.tracked, &self.conn.server) {
+            server.conns().remove(&id);
+        }
+        self.conn.gone();
+    }
+}
+
 impl LingerStream {
-    fn new(inner: TcpStream, timeouts: Timeouts) -> Self {
+    fn new(inner: TcpStream, timeouts: Timeouts, server: Option<&Arc<Server>>) -> Self {
         // newTCPConn: setNoDelay(fd, true).
         let _ = inner.set_nodelay(true);
+        let conn = Arc::new(Conn::new(timeouts, server));
+        let tracked = server.map(|s| s.track(&conn));
         LingerStream {
             inner,
             state: State::Open,
-            conn: Arc::new(Conn::new(timeouts)),
+            conn,
+            tracked,
             read_timer: None,
             write_timer: None,
         }
@@ -350,6 +721,9 @@ impl LingerStream {
         cx: &mut Context<'_>,
         write: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
+        if self.conn.is_killed() {
+            return Poll::Ready(Err(closed()));
+        }
         let deadline = self.conn.write_deadline();
         if deadline.is_some_and(|at| Instant::now() >= at) {
             return Poll::Ready(Err(timed_out()));
@@ -357,6 +731,7 @@ impl LingerStream {
         match write(Pin::new(&mut self.inner), cx) {
             Poll::Pending => match deadline {
                 Some(at) if arm(&mut self.write_timer, at, cx) => Poll::Ready(Err(timed_out())),
+                _ if self.conn.park(cx, false) => Poll::Ready(Err(closed())),
                 _ => Poll::Pending,
             },
             ready => ready,
@@ -371,6 +746,9 @@ impl AsyncRead for LingerStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.conn.is_killed() {
+            return Poll::Ready(Err(closed()));
+        }
         let deadline = this.conn.read_deadline();
         if deadline.is_some_and(|at| Instant::now() >= at) {
             return Poll::Ready(Err(timed_out()));
@@ -387,6 +765,7 @@ impl AsyncRead for LingerStream {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => match deadline {
                 Some(at) if arm(&mut this.read_timer, at, cx) => Poll::Ready(Err(timed_out())),
+                _ if this.conn.park(cx, true) => Poll::Ready(Err(closed())),
                 _ => Poll::Pending,
             },
         }
@@ -418,6 +797,9 @@ impl AsyncWrite for LingerStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if this.conn.is_killed() {
+            return Poll::Ready(Err(closed()));
+        }
         ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
         // hyper flushes the stream only once its own write buffer is empty,
         // so after the end of a response this is its last byte going out.
@@ -432,6 +814,10 @@ impl AsyncWrite for LingerStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // A connection the server closed goes away at once (rwc.Close()).
+        if this.conn.is_killed() {
+            this.state = State::Closed;
+        }
         loop {
             match &mut this.state {
                 State::Open => {
@@ -440,6 +826,7 @@ impl AsyncWrite for LingerStream {
                         this.state = State::Closed;
                         continue;
                     }
+                    this.conn.lock().closing = true;
                     this.state = State::Waiting(Box::pin(tokio::time::sleep(RST_AVOIDANCE_DELAY)));
                 }
                 State::Waiting(_) => {
@@ -450,7 +837,13 @@ impl AsyncWrite for LingerStream {
                     let State::Waiting(sleep) = &mut this.state else {
                         unreachable!()
                     };
-                    ready!(sleep.as_mut().poll(cx));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        if this.conn.park(cx, true) {
+                            this.state = State::Closed;
+                            continue;
+                        }
+                        return Poll::Pending;
+                    }
                     this.state = State::Closed;
                 }
                 State::Closed => return Poll::Ready(Ok(())),
@@ -542,6 +935,16 @@ impl Turn {
         }))
     }
 
+    /// Runs `f` once this request's response is on the socket
+    /// (finishRequest), or when its connection goes away first. Outside a
+    /// served connection it runs at once.
+    pub fn at_end(&self, f: Box<dyn FnOnce() + Send>) {
+        match &self.0 {
+            Some(open) => open.conn.at_request_end(open.turn, f),
+            None => f(),
+        }
+    }
+
     /// The response is a 101: gorilla's Upgrade clears the deadlines the
     /// server set (`netConn.SetDeadline(time.Time{})`).
     pub fn hijacked(&self) {
@@ -574,7 +977,9 @@ impl Turn {
                     .get(header::CONNECTION)
                     .is_some_and(|v| v.as_bytes() == b"close")
         };
-        let mut close = conn.has_body_failed(turn);
+        // doKeepAlives is false while the server shuts down: the answer
+        // says `Connection: close` and no unread body is waited for.
+        let mut close = conn.has_body_failed(turn) || conn.shutting_down();
         let unread = !close && !closes(&response) && !conn.is_body_done(turn);
         if let Some(body) = open.body.filter(|_| unread) {
             let rest = lock_body(&body).size_hint().exact();
@@ -729,7 +1134,7 @@ mod tests {
         let client = tokio::spawn(TcpStream::connect(addr));
         let (server, _) = listener.accept().await.unwrap();
         (
-            LingerStream::new(server, timeouts),
+            LingerStream::new(server, timeouts, None),
             client.await.unwrap().unwrap(),
         )
     }
@@ -785,7 +1190,8 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_sockets_have_nodelay() {
-        let mut listener = LingerListener(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let (mut listener, _handle) =
+            LingerListener::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let addr = listener.local_addr().unwrap();
         let client = tokio::spawn(TcpStream::connect(addr));
         let (server, _) = listener.accept().await;
@@ -985,5 +1391,242 @@ mod tests {
     async fn serve_one_after(server: &mut LingerStream, turn: u64) {
         server.conn.response_done(turn);
         server.flush().await.unwrap();
+    }
+
+    // ------------------------------------------------ Shutdown and Close
+
+    #[test]
+    fn close_idle_conns_rules() {
+        use AtShutdown::*;
+        let now = 1_000;
+        assert_eq!(at_shutdown(ConnState::Idle, now, now), Close);
+        assert_eq!(at_shutdown(ConnState::Active, now - 100, now), Wait);
+        assert_eq!(at_shutdown(ConnState::Hijacked, now, now), Forget);
+        // A connection that has not sent its first request is idle only
+        // once it is over five seconds old, in whole seconds.
+        assert_eq!(at_shutdown(ConnState::New, now, now), Wait);
+        assert_eq!(at_shutdown(ConnState::New, now - 5, now), Wait);
+        assert_eq!(at_shutdown(ConnState::New, now - 6, now), Close);
+    }
+
+    /// A server as main.rs runs it, with a handler shaped like web::entry:
+    /// the turn begins, the body is read, the answer goes out through the
+    /// turn. Returns its address and the http.Server handle.
+    async fn serve() -> (std::net::SocketAddr, Handle) {
+        let (listener, handle) =
+            LingerListener::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().fallback(|mut request: Request| async move {
+            let turn = Turn::begin(&mut request);
+            let body = axum::body::to_bytes(std::mem::take(request.body_mut()), 1 << 20).await;
+            let text = match body {
+                Ok(b) => format!("got {}", b.len()),
+                Err(_) => "body failed".to_string(),
+            };
+            turn.respond(Response::new(Body::from(text))).await
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<Peer>(),
+            )
+            .await;
+        });
+        (addr, handle)
+    }
+
+    /// Reads until the peer closes; what arrived.
+    async fn read_to_close(client: &mut TcpStream) -> String {
+        let mut all = Vec::new();
+        let _ = client.read_to_end(&mut all).await;
+        String::from_utf8_lossy(&all).into_owned()
+    }
+
+    async fn read_answer(client: &mut TcpStream) -> String {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !String::from_utf8_lossy(&all).contains("got ") {
+            match client.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => all.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_idle_connections_and_waits_for_requests() {
+        let (addr, handle) = serve().await;
+        // An idle keep-alive connection.
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        idle.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let first = read_answer(&mut idle).await;
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        assert!(
+            !first.to_lowercase().contains("connection: close"),
+            "{first}"
+        );
+        // A request whose body is still arriving.
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n12345")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let started = Instant::now();
+        let stopping = handle.clone();
+        let shutdown = tokio::spawn(async move { stopping.shutdown(Duration::from_secs(5)).await });
+        // The idle one is closed at once, without a byte.
+        let closed = tokio::time::timeout(Duration::from_secs(1), read_to_close(&mut idle)).await;
+        assert_eq!(closed.as_deref(), Ok(""));
+        // The listener is closed: nobody answers a new connection.
+        let mut late =
+            match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+                Ok(Ok(late)) => Some(late),
+                _ => None,
+            };
+        if let Some(late) = &mut late {
+            let _ = late.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+            let got = tokio::time::timeout(Duration::from_millis(300), read_answer(late)).await;
+            assert!(
+                !matches!(got.as_deref(), Ok(a) if a.contains("200")),
+                "{got:?}"
+            );
+        }
+        // Shutdown is still waiting for the request.
+        assert!(!shutdown.is_finished());
+        slow.write_all(b"67890").await.unwrap();
+        // Its answer says the connection closes (doKeepAlives is false).
+        let answer = read_to_close(&mut slow).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(
+            answer.to_lowercase().contains("connection: close"),
+            "{answer}"
+        );
+        assert!(answer.ends_with("got 10"), "{answer}");
+        assert!(shutdown.await.unwrap(), "Shutdown returns nil");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_gives_up_at_its_deadline_and_close_drops_the_rest() {
+        let (addr, handle) = serve().await;
+        let mut stuck = TcpStream::connect(addr).await.unwrap();
+        stuck
+            .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n12345")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        // context deadline exceeded, at the deadline.
+        assert!(!handle.shutdown(Duration::from_millis(600)).await);
+        assert!(
+            near(started.elapsed(), Duration::from_millis(600)),
+            "{:?}",
+            started.elapsed()
+        );
+        // The request is still open until Close.
+        let mut buf = [0u8; 16];
+        let open = tokio::time::timeout(Duration::from_millis(150), stuck.read(&mut buf)).await;
+        assert!(
+            open.is_err(),
+            "nothing happens to the connection before Close"
+        );
+        handle.close();
+        let closed = tokio::time::timeout(Duration::from_secs(1), read_to_close(&mut stuck)).await;
+        assert_eq!(closed.as_deref(), Ok(""), "closed without an answer");
+    }
+
+    #[tokio::test]
+    async fn shutdown_keeps_a_new_connection_and_leaves_a_hijacked_one_alone() {
+        let server = Arc::new(Server::default());
+        let handle = Handle(server.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // A hijacked connection (a WebSocket): not the server's.
+        let hijacked_client = tokio::spawn(TcpStream::connect(addr));
+        let (inner, _) = listener.accept().await.unwrap();
+        let mut hijacked = LingerStream::new(inner, FAST, Some(&server));
+        let mut hijacked_client = hijacked_client.await.unwrap().unwrap();
+        hijacked.conn.request_started();
+        hijacked.conn.hijack();
+        // A connection that has sent nothing yet.
+        let fresh_client = tokio::spawn(TcpStream::connect(addr));
+        let (inner, _) = listener.accept().await.unwrap();
+        let fresh = LingerStream::new(inner, FAST, Some(&server));
+        let _fresh_client = fresh_client.await.unwrap().unwrap();
+        // No accept loop holds this server's listener.
+        server.listener_gone.send_replace(true);
+
+        // The new connection is under five seconds old: Shutdown waits for
+        // it to the deadline.
+        assert!(!handle.shutdown(Duration::from_millis(300)).await);
+        assert!(!fresh.conn.is_killed());
+        assert!(fresh.conn.shutting_down());
+        // Close drops it and leaves the hijacked one working.
+        handle.close();
+        assert!(fresh.conn.is_killed());
+        assert!(!hijacked.conn.is_killed());
+        hijacked.write_all(b"frame").await.unwrap();
+        hijacked.flush().await.unwrap();
+        let mut buf = [0u8; 5];
+        hijacked_client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"frame");
+        // With only hijacked connections left, Shutdown is done at once.
+        let started = Instant::now();
+        assert!(handle.shutdown(Duration::from_secs(5)).await);
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn a_request_end_is_reported_once_at_the_flush_or_when_the_connection_goes() {
+        use std::sync::atomic::AtomicUsize;
+        let count = Arc::new(AtomicUsize::new(0));
+        let hook = |count: &Arc<AtomicUsize>| -> Box<dyn FnOnce() + Send> {
+            let count = count.clone();
+            Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        // finishRequest: not when the response is handed over, but when its
+        // last byte is flushed.
+        let (mut server, _client) = pair_with(FAST).await;
+        let turn = server.conn.request_started();
+        server.conn.at_request_end(turn, hook(&count));
+        server.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        server.conn.response_done(turn);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        server.flush().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // Registered after the end: at once.
+        server.conn.at_request_end(turn, hook(&count));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // The connection is closed under the request (Server.Close).
+        let turn = server.conn.request_started();
+        server.conn.at_request_end(turn, hook(&count));
+        server.conn.kill();
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        server.conn.response_done(turn);
+        assert!(server.flush().await.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        // The stream is dropped under the request (the client went away).
+        let (server, _client) = pair_with(FAST).await;
+        let turn = server.conn.request_started();
+        server.conn.at_request_end(turn, hook(&count));
+        drop(server);
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        // A hijack ends the HTTP request too.
+        let (server, _client) = pair_with(FAST).await;
+        let turn = server.conn.request_started();
+        server.conn.at_request_end(turn, hook(&count));
+        server.conn.hijack();
+        assert_eq!(count.load(Ordering::SeqCst), 5);
     }
 }

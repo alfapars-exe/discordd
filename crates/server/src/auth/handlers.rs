@@ -568,9 +568,17 @@ pub(crate) fn query_all(raw: Option<&str>, key: &str) -> Vec<Vec<u8>> {
     out
 }
 
-/// r.URL.Query().Get(key): url.ParseQuery skips pairs with ';' or a bad
-/// escape and keeps the rest; the first value wins.
+/// r.URL.Query().Get(key) where the value is only ever ranged over or
+/// written as JSON, both of which read a byte that is not UTF-8 as U+FFFD.
 pub(crate) fn query_get(raw: Option<&str>, key: &str) -> String {
+    gojson::go_lossy(&query_get_bytes(raw, key))
+}
+
+/// r.URL.Query().Get(key): url.ParseQuery skips pairs with ';' or a bad
+/// escape and keeps the rest; the first value wins. The value is the Go
+/// string's bytes: an escape such as %ff leaves a byte that is not UTF-8,
+/// which %q and a comparison see as it is.
+pub(crate) fn query_get_bytes(raw: Option<&str>, key: &str) -> Vec<u8> {
     for pair in raw.unwrap_or("").split('&') {
         if pair.contains(';') || pair.is_empty() {
             continue;
@@ -580,10 +588,10 @@ pub(crate) fn query_get(raw: Option<&str>, key: &str) -> String {
             continue;
         };
         if k == key.as_bytes() {
-            return gojson::go_lossy(&v);
+            return v;
         }
     }
-    String::new()
+    Vec::new()
 }
 
 pub(crate) fn no_store(mut res: Response<Body>) -> Response<Body> {

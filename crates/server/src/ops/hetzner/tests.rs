@@ -10,13 +10,13 @@ use std::sync::Arc;
 
 /// Answers each connection with the next canned response (the last one
 /// again once they run out) and records every request head.
-struct Fake {
-    port: u16,
+pub(crate) struct Fake {
+    pub(crate) port: u16,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fake {
-    fn start(responses: Vec<Vec<u8>>) -> Fake {
+    pub(crate) fn start(responses: Vec<Vec<u8>>) -> Fake {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -42,20 +42,26 @@ impl Fake {
         Fake { port, requests }
     }
 
-    fn client(&self) -> Client {
-        Client {
-            token: "tok-123".into(),
-            endpoint: format!("http://127.0.0.1:{}/v1", self.port),
-            backoff: |_| Duration::from_millis(2),
-        }
+    pub(crate) fn client(&self) -> Client {
+        client_at(self.port)
     }
 
-    fn requests(&self) -> Vec<String> {
+    pub(crate) fn requests(&self) -> Vec<String> {
         self.requests.lock().expect("lock").clone()
     }
 }
 
-fn response(status: u16, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
+/// A client of the API on a local port.
+pub(crate) fn client_at(port: u16) -> Client {
+    Client {
+        token: "tok-123".into(),
+        endpoint: format!("http://127.0.0.1:{port}/v1"),
+        backoff: |_| Duration::from_millis(2),
+        cancel: crate::shutdown::Cancel::never(),
+    }
+}
+
+pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
     let mut out = format!(
         "HTTP/1.1 {status} Status\r\nContent-Length: {}\r\n",
         body.len()
@@ -68,7 +74,7 @@ fn response(status: u16, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn json(status: u16, body: &str) -> Vec<u8> {
+pub(crate) fn json(status: u16, body: &str) -> Vec<u8> {
     response(status, &[("Content-Type", "application/json")], body)
 }
 
@@ -90,7 +96,7 @@ async fn metrics(body: &str) -> Result<TimeSeries, String> {
         .await
 }
 
-const SERVER_OK: &str =
+pub(crate) const SERVER_OK: &str =
     r#"{"server":{"id":42,"name":"lk","server_type":{"id":1,"name":"cpx31","cores":4}}}"#;
 
 #[tokio::test]
@@ -548,7 +554,7 @@ fn server_ids_parse_like_strconv() {
     }
 }
 
-const METRICS_OK: &str = r#"{"metrics":{"time_series":{"cpu":{"values":[[1,"350"]]},
+pub(crate) const METRICS_OK: &str = r#"{"metrics":{"time_series":{"cpu":{"values":[[1,"350"]]},
     "network.0.bandwidth.in":{"values":[[1,"1000.5"]]},
     "network.0.bandwidth.out":{"values":[[1,"7"]]}}}}"#;
 
@@ -643,4 +649,103 @@ async fn the_admin_route_keeps_its_own_cache() {
         realtime_fetch(&client, "880043", 600, soon()).await,
         Ok((87.5, 1000.5, 7.0))
     );
+}
+
+/// Header.write trims every value (textproto.TrimString), so blanks around
+/// the token do not reach the wire; a token with a control character is
+/// still refused before any request.
+#[tokio::test]
+async fn the_token_goes_out_trimmed_as_go_writes_headers() {
+    for (token, sent) in [
+        ("tok-123 ", "Bearer tok-123"),
+        ("tok-123\t ", "Bearer tok-123"),
+        ("tok 123", "Bearer tok 123"),
+        (" tok-123", "Bearer  tok-123"),
+        ("  ", "Bearer"),
+    ] {
+        let fake = Fake::start(vec![json(200, SERVER_OK)]);
+        let client = Client {
+            token: token.into(),
+            ..fake.client()
+        };
+        assert_eq!(
+            client.server_cores(42, soon()).await,
+            Ok(Some(4)),
+            "{token:?}"
+        );
+        let head = fake.requests().remove(0);
+        let line = head
+            .split("\r\n")
+            .find(|l| l.starts_with("Authorization:"))
+            .expect("authorization")
+            .to_string();
+        assert_eq!(line, format!("Authorization: {sent}"), "{token:?}");
+    }
+    let fake = Fake::start(vec![json(200, SERVER_OK)]);
+    let client = Client {
+        token: "tok\n".into(),
+        ..fake.client()
+    };
+    assert_eq!(
+        client.server_cores(42, soon()).await,
+        Err("authorization token contains invalid characters".into())
+    );
+    assert!(fake.requests().is_empty());
+}
+
+/// A server that takes connections and never answers.
+pub(crate) fn silent() -> (u16, std::sync::mpsc::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (seen, accepted) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { return };
+            held.push(conn);
+            let _ = seen.send(());
+        }
+    });
+    (port, accepted)
+}
+
+fn cancellable(port: u16, stopped: tokio::sync::watch::Receiver<bool>) -> Client {
+    client_at(port).with_cancel(crate::shutdown::Cancel::new(stopped))
+}
+
+/// metricsCollector.Stop cancels the lifecycle context under a request in
+/// flight: the call fails at once with net/http's error for it.
+#[tokio::test]
+async fn a_request_in_flight_ends_when_its_context_is_cancelled() {
+    let (port, accepted) = silent();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let client = cancellable(port, stopped);
+    let call = tokio::spawn(async move { client.server_cores(42, soon()).await });
+    // The request is on its way before the stop.
+    tokio::task::spawn_blocking(move || accepted.recv_timeout(Duration::from_secs(10)))
+        .await
+        .expect("join")
+        .expect("the request never reached the server");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stop_at = Instant::now();
+    stop.send_replace(true);
+    let got = call.await.expect("join");
+    assert!(
+        stop_at.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        stop_at.elapsed()
+    );
+    let canceled = |port| {
+        Err(format!(
+            "Get \"http://127.0.0.1:{port}/v1/servers/42\": context canceled"
+        ))
+    };
+    assert_eq!(got, canceled(port));
+    // Cancelled before it starts: no request at all.
+    let (port, accepted) = silent();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    stop.send_replace(true);
+    let client = cancellable(port, stopped);
+    assert_eq!(client.server_cores(42, soon()).await, canceled(port));
+    assert!(accepted.try_recv().is_err());
 }
