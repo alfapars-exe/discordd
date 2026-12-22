@@ -107,8 +107,7 @@ fn notification_id(user: &str, channel: &str, message: &str) -> String {
 }
 
 /// NextBatch: the fairest due job and its next page of opted-in members.
-async fn next_batch(pool: &PgPool) -> DbResult<Option<(Job, Vec<String>)>> {
-    let mut conn = pool.acquire().await?;
+async fn next_batch(conn: &mut PgConnection) -> DbResult<Option<(Job, Vec<String>)>> {
     let Some(row) = sqlx::query(NEXT_JOB).fetch_optional(&mut *conn).await? else {
         return Ok(None);
     };
@@ -133,7 +132,7 @@ async fn next_batch(pool: &PgPool) -> DbResult<Option<(Job, Vec<String>)>> {
 /// PreferencesRepository.GetMany: the filtered documents, a malformed one
 /// read as "{}" (opt-out); a NULL updated_at fails the read as Go's scan
 /// into a string does.
-async fn preferences(pool: &PgPool, ids: &[String]) -> DbResult<HashMap<String, String>> {
+async fn preferences(conn: &mut PgConnection, ids: &[String]) -> DbResult<HashMap<String, String>> {
     let mut unique: Vec<String> = Vec::new();
     let mut seen = HashSet::new();
     for id in ids {
@@ -147,7 +146,7 @@ async fn preferences(pool: &PgPool, ids: &[String]) -> DbResult<HashMap<String, 
             "SELECT user_id, data, updated_at::text FROM user_preferences WHERE user_id = ANY($1)",
         )
         .bind(chunk)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
         for row in rows {
             let id: String = row.try_get(0)?;
@@ -168,7 +167,11 @@ async fn preferences(pool: &PgPool, ids: &[String]) -> DbResult<HashMap<String, 
 
 /// SuppressedRecipients: muted (channel, parent or server), blocked either
 /// way, or ignoring the author.
-async fn suppressed(pool: &PgPool, job: &Job, ids: &[String]) -> DbResult<HashMap<String, bool>> {
+async fn suppressed(
+    conn: &mut PgConnection,
+    job: &Job,
+    ids: &[String],
+) -> DbResult<HashMap<String, bool>> {
     let mut out = HashMap::new();
     if ids.is_empty() {
         return Ok(out);
@@ -180,7 +183,7 @@ async fn suppressed(pool: &PgPool, job: &Job, ids: &[String]) -> DbResult<HashMa
         .bind(&job.channel_id)
         .bind(&job.server_id)
         .bind(json_ids(ids))
-        .fetch_all(pool)
+        .fetch_all(conn)
         .await?;
     for row in rows {
         let id: String = row.try_get(0)?;
@@ -278,13 +281,13 @@ async fn readable(
 /// READ COMMITTED transaction. Ok(false) when another worker moved the
 /// cursor first.
 async fn commit_batch(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     job: &Job,
     next: &str,
     done: bool,
     eligible: &[String],
 ) -> DbResult<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = sqlx::Connection::begin(conn).await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
         .await?;
@@ -358,26 +361,56 @@ async fn commit_batch(
 }
 
 /// FailBatch: bounded exponential backoff, cursor untouched.
-async fn fail_batch(pool: &PgPool, job: &Job) -> DbResult<()> {
+async fn fail_batch(conn: &mut PgConnection, job: &Job) -> DbResult<()> {
     sqlx::query(FAIL)
         .bind(&job.message_id)
         .bind(&job.cursor_user_id)
         .bind(&job.last_batch_at)
-        .execute(pool)
+        .execute(conn)
         .await?;
     Ok(())
 }
 
-async fn failed(pool: &PgPool, job: &Job, cause: String) -> String {
-    match fail_batch(pool, job).await {
+/// The batch's context (workCtx: the worker's, cancelled by the stop,
+/// with a 15 s deadline). Every repository call runs under it
+/// (`pgcancel::under`): once it has ended, the call in flight fails with
+/// pgconn's text ("context canceled", "timeout: context deadline
+/// exceeded") and its statement is cancelled on the server, and every later
+/// call fails at once with ctx.Err(), as database/sql refuses an ended
+/// context. ProcessNextBatch's own error paths then build Go's text.
+pub struct BatchCtx<'a> {
+    pool: &'a PgPool,
+    cancel: &'a mut crate::shutdown::Cancel,
+    deadline: tokio::time::Instant,
+}
+
+impl BatchCtx<'_> {
+    async fn call<T>(
+        &mut self,
+        work: impl AsyncFnOnce(&mut PgConnection) -> DbResult<T>,
+    ) -> Result<T, String> {
+        match crate::export::pgcancel::under(self.pool, self.cancel, Some(self.deadline), work)
+            .await
+        {
+            Ok(done) => done.map_err(|e| e.to_string()),
+            Err(text) => Err(text),
+        }
+    }
+}
+
+/// failBatch (channel_message_notification_worker.go:107-112): the retry
+/// is scheduled under the same context; its failure is appended.
+async fn failed(ctx: &mut BatchCtx<'_>, job: &Job, cause: String) -> String {
+    match ctx.call(async |c| fail_batch(c, job).await).await {
         Ok(()) => cause,
         Err(e) => format!("{cause} (also failed to schedule retry: {e})"),
     }
 }
 
-/// ProcessNextBatch: one bounded page. Ok(true) when there was a job.
-pub async fn process_next_batch(pool: &PgPool) -> Result<bool, String> {
-    let Some((job, ids)) = next_batch(pool).await.map_err(|e| e.to_string())? else {
+/// ProcessNextBatch (channel_message_notification_worker.go:44-105): one
+/// bounded page. Ok(true) when there was a job.
+pub async fn process_next_batch(ctx: &mut BatchCtx<'_>) -> Result<bool, String> {
+    let Some((job, ids)) = ctx.call(async |c| next_batch(c).await).await? else {
         return Ok(false);
     };
     let next = ids
@@ -387,22 +420,22 @@ pub async fn process_next_batch(pool: &PgPool) -> Result<bool, String> {
     let done = ids.len() < BATCH_SIZE;
     let mut eligible = Vec::with_capacity(ids.len());
     if !ids.is_empty() {
-        let prefs = match preferences(pool, &ids).await {
+        let prefs = match ctx.call(async |c| preferences(c, &ids).await).await {
             Ok(p) => p,
             Err(e) => {
                 return Err(failed(
-                    pool,
+                    ctx,
                     &job,
                     format!("read channel notification preferences: {e}"),
                 )
                 .await);
             }
         };
-        let quiet = match suppressed(pool, &job, &ids).await {
+        let quiet = match ctx.call(async |c| suppressed(c, &job, &ids).await).await {
             Ok(s) => s,
             Err(e) => {
                 return Err(failed(
-                    pool,
+                    ctx,
                     &job,
                     format!("read channel notification suppression state: {e}"),
                 )
@@ -426,9 +459,12 @@ pub async fn process_next_batch(pool: &PgPool) -> Result<bool, String> {
             eligible.push(id.clone());
         }
     }
-    match commit_batch(pool, &job, &next, done, &eligible).await {
+    let committed = ctx
+        .call(async |c| commit_batch(c, &job, &next, done, &eligible).await)
+        .await;
+    match committed {
         Ok(_) => Ok(true),
-        Err(e) => Err(failed(pool, &job, e.to_string()).await),
+        Err(e) => Err(failed(ctx, &job, e).await),
     }
 }
 
@@ -476,30 +512,24 @@ pub fn start(
                 _ = tokio::time::sleep(delay) => {}
                 _ = wake.notified() => { poll.cur = poll.base; }
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            let outcome = tokio::select! {
-                biased;
-                ended = crate::export::pgcancel::ended(&mut cancel, Some(deadline)) => {
-                    let text = ended.text(false);
-                    Err((text.clone(), text))
-                }
-                r = process_next_batch(&pool) => {
-                    r.map_err(|e| (e.to_string(), crate::logx::err_text(&e)))
-                }
+            // workCtx: the worker's context with a 15 s deadline.
+            let mut ctx = BatchCtx {
+                pool: &pool,
+                cancel: &mut cancel,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(15),
             };
+            let outcome = process_next_batch(&mut ctx).await;
             let worked = match outcome {
                 Ok(worked) => worked,
-                Err((printed, forwarded)) => {
-                    let forwarded = forwarded.as_str();
-                    eprintln!(
-                        "ERROR service.channel_message_notification channel notification batch failed err={printed}"
-                    );
+                Err(e) => {
+                    // The record's console line quotes its value, as
+                    // slog's does.
                     crate::logx::Rec::error(
                         "service.channel_message_notification",
                         "channel notification batch failed",
                     )
-                    .err("err", forwarded)
-                    .forward();
+                    .err("err", &e)
+                    .log();
                     false
                 }
             };

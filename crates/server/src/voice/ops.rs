@@ -320,19 +320,23 @@ impl Activity {
         self.admission.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// enqueue: refused without a word once stopped; a full queue counts
-    /// the update as dropped. Under the admission lock, so a stop cannot
-    /// close the queue between the check and the send.
-    fn enqueue(&self, update: Update) {
+    /// enqueue (voice_activity_writer.go:71-84): refused without a word
+    /// once stopped; a full queue counts the update as dropped. Under the
+    /// admission lock, so a stop cannot close the queue between the check
+    /// and the send. True when the update is in the queue.
+    fn enqueue(&self, update: Update) -> bool {
         let admission = self.admission();
         if admission.stopped {
-            return;
+            return false;
         }
-        if let Some(queue) = &admission.queue
-            && queue.try_send(update).is_err()
-        {
+        let Some(queue) = &admission.queue else {
+            return false;
+        };
+        if queue.try_send(update).is_err() {
             self.add_dropped(1);
+            return false;
         }
+        true
     }
 
     /// The first half of stop: admission closes and the queue with it
@@ -376,7 +380,7 @@ static ACTIVITY_CANCEL: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
 const ACTIVITY_BUDGET: Duration = Duration::from_secs(5);
 
 fn enqueue_activity(user: &str, channel: &str) {
-    ACTIVITY.enqueue((user.to_string(), channel.to_string()));
+    let _ = ACTIVITY.enqueue((user.to_string(), channel.to_string()));
 }
 
 /// voiceActivityWriter.stop: admission closes and the queued updates are
@@ -583,16 +587,19 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    /// Go's enqueue and stop share w.mu: an update either gets into the
-    /// queue before it closes or is refused silently because the writer
-    /// stopped; it never fails on a queue the stop just closed, which would
-    /// count it as dropped. Many senders race one stop here, with room in
-    /// the queue for all of them.
+    /// Go's enqueue and stop share w.mu (voice_activity_writer.go:71-84,
+    /// 95-100): an update either gets into the queue before it closes or is
+    /// refused silently because the writer stopped; it never fails on a
+    /// queue the stop just closed, which would count it as dropped. Many
+    /// senders race one stop, and the receiver closes right after the stop
+    /// (the worker's end once its context is cancelled), so a send that
+    /// slipped past the stop would fail and count. Every update reported as
+    /// queued must be in the queue.
     #[test]
     fn an_enqueue_racing_the_stop_is_never_counted_as_dropped() {
         for _ in 0..200 {
             let activity = Arc::new(Activity::new());
-            let (tx, rx) = mpsc::channel::<Update>(10_000);
+            let (tx, mut rx) = mpsc::channel::<Update>(10_000);
             {
                 let mut admission = activity.admission();
                 admission.started = true;
@@ -604,19 +611,28 @@ mod tests {
                     let (activity, go) = (activity.clone(), go.clone());
                     std::thread::spawn(move || {
                         go.wait();
+                        let mut queued = 0usize;
                         for _ in 0..200 {
-                            activity.enqueue(("u".into(), "c".into()));
+                            if activity.enqueue(("u".into(), "c".into())) {
+                                queued += 1;
+                            }
+                            std::thread::yield_now();
                         }
+                        queued
                     })
                 })
                 .collect();
             go.wait();
+            std::thread::sleep(Duration::from_micros(200));
             activity.close();
-            for s in senders {
-                s.join().unwrap();
+            rx.close();
+            let queued: usize = senders.into_iter().map(|s| s.join().unwrap()).sum();
+            let mut drained = 0usize;
+            while rx.try_recv().is_ok() {
+                drained += 1;
             }
             assert_eq!(activity.dropped.load(Ordering::SeqCst), 0);
-            drop(rx);
+            assert_eq!(drained, queued);
         }
     }
 

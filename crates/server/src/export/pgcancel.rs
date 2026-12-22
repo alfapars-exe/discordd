@@ -128,6 +128,43 @@ pub(crate) fn settle<T>(out: Option<T>, session: Session) -> Option<T> {
     out
 }
 
+/// One repository call under a Go context (`cancel`, with `deadline` when
+/// it has one), as database/sql and pgx run it. A context that has already
+/// ended is refused before a connection is taken; one that ends while the
+/// call waits for a connection fails it with ctx.Err(); one that ends once
+/// the call talks to the server fails it with pgconn's text and has its
+/// statement cancelled on the server and its connection closed in the
+/// background (`Ended::text`, `Session`). Err is that text; Ok is what the
+/// call itself returned. A call that keeps one connection throughout (a
+/// transaction, as database/sql's Tx does) runs whole inside `work`.
+pub(crate) async fn under<T, E: From<sqlx::Error>>(
+    pool: &PgPool,
+    cancel: &mut Cancel,
+    deadline: Option<tokio::time::Instant>,
+    work: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>,
+) -> Result<Result<T, E>, String> {
+    let mut session = Session::new(pool);
+    let out = tokio::select! {
+        biased;
+        ended = ended(cancel, deadline) => Err(ended),
+        done = async {
+            let conn = session.conn().await.map_err(E::from)?;
+            work(conn).await
+        } => Ok(done),
+    };
+    match out {
+        Ok(done) => {
+            session.finish();
+            Ok(done)
+        }
+        Err(ended) => {
+            let text = ended.text(session.holds());
+            session.abort();
+            Err(text)
+        }
+    }
+}
+
 /// asyncClose for a pool connection whose statement was abandoned: it
 /// leaves the pool's count at once (database/sql discards a bad connection
 /// the same way), and in the background, within fifteen seconds in all,

@@ -45,6 +45,12 @@
 //               held on a lock when the stop comes: the record Go logs for
 //               the cancelled statement and its app_logs row, and whether
 //               the statement still lands once the lock is released
+//   workerBatches  a message reminder's claim and a channel notification
+//               batch's commit, held on locks: once until their own bounds
+//               end (10 s and 15 s), and then again when the stop comes.
+//               The records the workers log for the batch cut by each (the
+//               driver's text, failBatch's "(also failed to schedule retry:
+//               ...)"), their app_logs rows, and the rows once released
 //   close       CTRL_CLOSE_EVENT (the console closed), raised by closing
 //               the server's own pseudoconsole (ctrlrun with CTRLRUN_PTY=1)
 // CTRL_LOGOFF_EVENT and CTRL_SHUTDOWN_EVENT are not raised: Windows sends
@@ -471,6 +477,61 @@ try {
         appLogs: [...appRows("insert failed"), ...appRows("insert unavailable snapshot failed"), ...appRows("purge failed")],
         rows: q(`SELECT count(*)||' rows, '||count(*) FILTER (WHERE collected_at < now() - interval '30 days')||' old' FROM livekit_metrics_history`) };
     }
+  }
+
+  // ================= worker batches cut by their bound and by the stop =================
+  // The reminder worker runs at once and every 15 s, each run within 10 s;
+  // the notification worker polls (200 ms, doubling while idle), each batch
+  // within 15 s. A due reminder is held FOR UPDATE, so its claim waits; the
+  // server's fence CommitBatch takes (pg_advisory_xact_lock on the server
+  // id) is held, so the commit of a due job waits. (The global write
+  // barrier cannot be held instead: every ordinary write joins it.) At 17 s the reminder's
+  // first run has ended on its bound and its second is waiting, and the
+  // notification's first batch has ended on its bound and its next is
+  // waiting; then the stop. Go: the driver's text for a statement in flight
+  // ("timeout: context deadline exceeded" / "context canceled"), and
+  // failBatch's retry under the ended context fails with ctx.Err().
+  // Whether the statements cut by the stop still wait once the process has
+  // exited is not compared: pgx cancels them from a goroutine the exit can
+  // beat (Go's run showed them still waiting), and so can Rust's task. What
+  // is compared is that neither lands once the locks are released.
+  {
+    const db = q(`SELECT current_database()`);
+    q(`INSERT INTO messages(id,channel_id,user_id,content,created_at) VALUES ('wb1','c0','${id("alice")}','x',${T})`);
+    q(`INSERT INTO channel_message_notification_jobs(message_id,server_id,channel_id,actor_id) VALUES ('wb1','s0','c0','${id("alice")}')`);
+    q(`INSERT INTO message_reminders(id,user_id,source_kind,server_id,channel_id,message_id,due_at,status) VALUES ('wbr1','${id("alice")}','channel','s0','c0','wb1',now() - interval '1 minute','scheduled')`);
+    q(`DELETE FROM app_logs WHERE message IN ('reminder delivery failed', 'channel notification batch failed')`);
+    const p = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", db, "-At"], { stdio: ["pipe", "pipe", "ignore"] });
+    const closed = new Promise((res) => p.on("close", res));
+    let lockOut = "";
+    p.stdout.on("data", (d) => { lockOut += d; });
+    p.stdin.write("SELECT pg_advisory_lock(hashtextextended('s0',0));\nBEGIN;\nSELECT id FROM message_reminders WHERE id = 'wbr1' FOR UPDATE;\nSELECT 'locked';\n");
+    for (let i = 0; i < 100 && !lockOut.includes("locked"); i++) await sleep(100);
+    const waitingFor = (re) => q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND regexp_replace(query, '\\s+', ' ', 'g') ~* '${re}'`);
+    const CLAIM = "UPDATE message_reminders SET status=.delivered.";
+    const FENCE = "pg_advisory_xact_lock\\(hashtextextended";
+    const mark = h.log().length;
+    await h.restart();
+    await sleep(3000);
+    const waitingAt3s = { claim: waitingFor(CLAIM), commit: waitingFor(FENCE) };
+    await sleep(14000);
+    const waitingAt17s = { claim: waitingFor(CLAIM), commit: waitingFor(FENCE) };
+    const beforeStop = stopRecords(h.log().slice(mark));
+    const r = await stopWith("break");
+    p.stdin.end("ROLLBACK;\n\\q\n");
+    await closed;
+    await sleep(1500);
+    const mine = (recs) => recs.filter((x) => /reminder delivery failed|channel notification batch failed/.test(x)).sort();
+    const appRows = JSON.parse(anon(q(`SELECT coalesce(json_agg(t ORDER BY t.message, t.metadata::text), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE message IN ('reminder delivery failed', 'channel notification batch failed')) t`) || "[]"))
+      .map((x) => ({ ...x, metadata: typeof x.metadata === "string" ? JSON.parse(x.metadata) : x.metadata }));
+    out.workerBatches = { locked: lockOut.includes("locked"), waitingAt3s, waitingAt17s, onTheirBound: mine(beforeStop), exit: r.exit, onTheStop: mine(r.records),
+      quick: r.end.ms < 4000, appLogs: appRows,
+      reminder: q(`SELECT status||'|'||(notification_id IS NULL) FROM message_reminders WHERE id='wbr1'`),
+      job: q(`SELECT attempt_count||'|'||cursor_user_id FROM channel_message_notification_jobs WHERE message_id='wb1'`),
+      notifications: q(`SELECT count(*) FROM notifications`) };
+    q(`DELETE FROM message_reminders WHERE id='wbr1'`);
+    q(`DELETE FROM channel_message_notification_jobs WHERE message_id='wb1'`);
+    q(`DELETE FROM messages WHERE id='wb1'`);
   }
 
   // ================= CTRL_CLOSE_EVENT (the console closed) =================

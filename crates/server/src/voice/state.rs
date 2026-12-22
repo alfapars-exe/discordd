@@ -511,6 +511,14 @@ impl Voice {
         muted: bool,
         deafened: bool,
     ) -> Result<(), GoError> {
+        // voice_state.go:166-171: a root operation, refused with
+        // context.Canceled once ShutdownUsageProducers closed admission.
+        let Some(_operation) = lifecycle::begin() else {
+            return Err(GoError::chain(
+                Sentinel::Internal,
+                crate::export::pgcancel::CANCELED,
+            ));
+        };
         let (pending_id, delete_epoch) = {
             let mut l = self.lock();
             l.st.next_id += 1;
@@ -714,15 +722,21 @@ impl Voice {
         if let Some(o) = old {
             let v = self.clone();
             let (os, oc, u) = (o.server_id.clone(), o.channel_id.clone(), user.to_string());
-            tokio::spawn(async move { lifecycle::remove_departed(&v, &os, &oc, &u).await });
-            lifecycle::dispatch_credit(
+            lifecycle::spawn_child(
+                async move { lifecycle::remove_departed(&v, &os, &oc, &u).await },
+            );
+            if let Some(late) = lifecycle::dispatch_credit(
                 self,
                 &o.usage_session_id,
                 &o.livekit_instance_id,
                 o.livekit_is_cloud,
                 o.joined_at,
                 SystemTime::now(),
-            );
+            ) {
+                // Not reached: this join is an admitted root operation, so
+                // its credit is always admitted as a child.
+                late.spawn();
+            }
             if old_channel_empty {
                 super::music_stop_all_for_channel(&o.channel_id);
             }
@@ -734,6 +748,11 @@ impl Voice {
 
     /// leaveChannel: `departure` is the user's own voice_leave.
     pub async fn leave(self: &Arc<Self>, user: &str, departure: bool) {
+        // voice_state.go:655-660: a root operation; refused (context.Canceled,
+        // which every caller drops) once admission is closed.
+        let Some(_operation) = lifecycle::begin() else {
+            return;
+        };
         let d = {
             let mut l = self.lock();
             let Some(s) = l.st.states.get(user).cloned() else {
@@ -770,21 +789,23 @@ impl Voice {
         };
         let v = self.clone();
         let (server, channel, u) = (d.server.clone(), d.channel.clone(), d.user.clone());
-        tokio::spawn(async move {
+        lifecycle::spawn_child(async move {
             if departure {
                 lifecycle::remove_departed(&v, &server, &channel, &u).await;
             } else {
                 lifecycle::remove_with_screen_share(&v, &channel, &u).await;
             }
         });
-        lifecycle::dispatch_credit(
+        if let Some(late) = lifecycle::dispatch_credit(
             self,
             &d.usage_session,
             &d.instance,
             d.cloud,
             d.joined_at,
             SystemTime::now(),
-        );
+        ) {
+            late.run().await;
+        }
         if d.channel_empty {
             super::music_stop_all_for_channel(&d.channel);
         }
@@ -917,11 +938,16 @@ impl Voice {
 
     // ------------------------------------------------------------ moderation
 
-    /// disconnectVoiceLocked: consumes the lock.
-    pub fn disconnect_locked(self: &Arc<Self>, mut l: Locked<'_>, target: &str) {
-        let Some(s) = l.st.states.remove(target) else {
-            return;
-        };
+    /// disconnectVoiceLocked: consumes the lock. A usage credit refused
+    /// admission is returned to the caller, whose own it is (Go runs it in
+    /// the caller, voice_usage_operations.go:68-78).
+    #[must_use = "a refused credit is the caller's own: await it or spawn it"]
+    pub fn disconnect_locked(
+        self: &Arc<Self>,
+        mut l: Locked<'_>,
+        target: &str,
+    ) -> Option<lifecycle::LateCredit> {
+        let s = l.st.states.remove(target)?;
         l.st.grants.remove(target);
         l.broadcast(
             &s.server_id,
@@ -960,8 +986,10 @@ impl Voice {
         }
         let v = self.clone();
         let (channel, user) = (s.channel_id.clone(), target.to_string());
-        tokio::spawn(async move { lifecycle::remove_with_screen_share(&v, &channel, &user).await });
-        lifecycle::dispatch_credit(
+        lifecycle::spawn_child(async move {
+            lifecycle::remove_with_screen_share(&v, &channel, &user).await
+        });
+        let late = lifecycle::dispatch_credit(
             self,
             &s.usage_session_id,
             &s.livekit_instance_id,
@@ -972,6 +1000,7 @@ impl Voice {
         if remaining.is_empty() {
             super::music_stop_all_for_channel(&s.channel_id);
         }
+        late
     }
 
     /// AdminUpdateState.
@@ -982,6 +1011,13 @@ impl Voice {
         server_muted: Option<bool>,
         server_deafened: Option<bool>,
     ) -> Result<(), GoError> {
+        // voice_admin.go:44-48: a root operation.
+        let Some(_operation) = lifecycle::begin() else {
+            return Err(GoError::chain(
+                Sentinel::Internal,
+                crate::export::pgcancel::CANCELED,
+            ));
+        };
         let Some(channel) = self.user_state(target).map(|s| s.channel_id) else {
             return Err(GoError::new(
                 Sentinel::BadRequest,
@@ -1082,6 +1118,13 @@ impl Voice {
         actor: &str,
         target: &str,
     ) -> Result<(), GoError> {
+        // voice_admin.go:822-826: a root operation.
+        let Some(_operation) = lifecycle::begin() else {
+            return Err(GoError::chain(
+                Sentinel::Internal,
+                crate::export::pgcancel::CANCELED,
+            ));
+        };
         let Some(s) = self.user_state(target) else {
             return Err(GoError::new(
                 Sentinel::BadRequest,
@@ -1109,15 +1152,22 @@ impl Voice {
                 "move members permission required",
             ));
         }
-        let l = self.lock();
-        let Some(cur) = l.st.states.get(target) else {
-            return Err(GoError::new(
-                Sentinel::BadRequest,
-                "target user is not in a voice channel",
-            ));
+        // The lock ends inside the block: a guard must not live across an
+        // await.
+        let (late, channel, server) = {
+            let l = self.lock();
+            let Some(cur) = l.st.states.get(target) else {
+                return Err(GoError::new(
+                    Sentinel::BadRequest,
+                    "target user is not in a voice channel",
+                ));
+            };
+            let (channel, server) = (cur.channel_id.clone(), cur.server_id.clone());
+            (self.disconnect_locked(l, target), channel, server)
         };
-        let (channel, server) = (cur.channel_id.clone(), cur.server_id.clone());
-        self.disconnect_locked(l, target);
+        if let Some(late) = late {
+            late.run().await;
+        }
         self.audit.write(crate::audit::Entry {
             server_id: server,
             actor_user_id: Some(actor.to_string()),
@@ -1137,6 +1187,13 @@ impl Voice {
         target: &str,
         target_channel: &str,
     ) -> Result<(), GoError> {
+        // voice_admin.go:202-206: a root operation.
+        let Some(_operation) = lifecycle::begin() else {
+            return Err(GoError::chain(
+                Sentinel::Internal,
+                crate::export::pgcancel::CANCELED,
+            ));
+        };
         let self_move = mover == target;
         // startMoveReads.
         let source_channel = if self_move {
@@ -1438,6 +1495,9 @@ impl Voice {
 
     /// DisconnectServerMember.
     pub fn disconnect_server_member(self: &Arc<Self>, server: &str, user: &str) {
+        // voice_state.go:894-898: tracked when admitted; a late revocation
+        // goes on unadmitted.
+        let _operation = lifecycle::begin();
         let mut l = self.lock();
         for p in l.st.pending.values_mut() {
             if p.user == user {
@@ -1447,7 +1507,9 @@ impl Voice {
         if l.st.states.get(user).is_none_or(|s| s.server_id != server) {
             return;
         }
-        self.disconnect_locked(l, user);
+        if let Some(late) = self.disconnect_locked(l, user) {
+            late.spawn();
+        }
     }
 
     /// DisconnectUser.
@@ -1501,6 +1563,9 @@ impl Voice {
         user: &str,
         channel: &str,
     ) {
+        // voice_state.go:999-1003: tracked when admitted; a late revocation
+        // goes on unadmitted.
+        let _operation = lifecycle::begin();
         let mut by_channel: HashMap<String, Vec<(String, u64, u64)>> = HashMap::new();
         {
             let l = self.lock();
@@ -1546,23 +1611,34 @@ impl Voice {
                 if perms.get(&id).is_some_and(|p| perm::has(*p, CONNECT_VOICE)) {
                     continue;
                 }
-                let l = self.lock();
-                let current = l.st.states.get(&id).is_some_and(|s| {
-                    s.session == session
-                        && s.channel_generation == generation
-                        && s.channel_id == ch
-                        && !s.force_moved
-                });
-                if !current {
-                    continue;
+                let late = {
+                    let l = self.lock();
+                    let current = l.st.states.get(&id).is_some_and(|s| {
+                        s.session == session
+                            && s.channel_generation == generation
+                            && s.channel_id == ch
+                            && !s.force_moved
+                    });
+                    if !current {
+                        continue;
+                    }
+                    self.disconnect_locked(l, &id)
+                };
+                if let Some(late) = late {
+                    late.run().await;
                 }
-                self.disconnect_locked(l, &id);
             }
         }
     }
 
     /// DeleteVoiceChannel.
     pub fn delete_voice_channel(self: &Arc<Self>, server: &str, channel: &str) {
+        // voice_channel_delete.go:35-38, 61-66: tracked when admitted, and
+        // the credits and cleanup run as its child, which closeAndWait
+        // waits for. Once refused (a late deletion) the caller owns them;
+        // the caller is synchronous here, so they run in a task that is
+        // not counted.
+        let _operation = lifecycle::begin();
         if server.is_empty() || channel.is_empty() {
             return;
         }
@@ -1570,7 +1646,7 @@ impl Voice {
         let removed = self.detach_channel(server, channel);
         let v = self.clone();
         let channel = channel.to_string();
-        tokio::spawn(async move {
+        lifecycle::spawn_child(async move {
             for s in &removed {
                 v.credit_detached(s, ended).await;
             }
