@@ -10,6 +10,7 @@ use super::service::{can_read, channel_in_server, hydrate_one_payload};
 use super::{Messages, MessagesResult, internal};
 use crate::gojson;
 use crate::goresp::{GoError, Obj, Sentinel};
+use crate::hub::publish::ViewersError;
 use sqlx::{PgConnection, PgPool};
 use std::sync::Arc;
 use std::time::Duration;
@@ -412,6 +413,16 @@ async fn deliver_next(pool: &PgPool) -> bool {
     true
 }
 
+/// messageService.allowedViewers' error record: "allowedViewers channel
+/// fetch failed" or "bulk permission resolve failed", with the channel and
+/// the error text.
+fn viewers_failed(channel: &str, why: &ViewersError) {
+    crate::logx::Rec::error("service.message", why.message())
+        .str("channel_id", channel)
+        .err("err", why.text())
+        .log();
+}
+
 /// publishDelivery: a vanished channel or payload is published as done; the
 /// viewers are the online members who may read the channel, narrowed to the
 /// recipient for a per-user event.
@@ -427,15 +438,29 @@ async fn publish(pool: &PgPool, e: &Event) -> Result<(), String> {
         return Ok(());
     };
     drop(conn);
-    // allowedViewers, bounded like services.BroadcastContext.
-    let viewers = tokio::time::timeout(
+    // allowedViewers, bounded like services.BroadcastContext. A failure is
+    // the record Go's allowedViewers writes before the retry is scheduled.
+    let viewers = match tokio::time::timeout(
         Duration::from_secs(5),
         crate::hub::publish::channel_readers(pool, &e.channel),
     )
     .await
-    .ok()
-    .flatten()
-    .ok_or_else(|| "cannot resolve viewers".to_string())?;
+    {
+        Ok(Ok(viewers)) => viewers,
+        Ok(Err(why)) => {
+            viewers_failed(&e.channel, &why);
+            return Err("cannot resolve viewers".to_string());
+        }
+        Err(_) => {
+            // The BroadcastContext deadline: in Go it surfaces as the error
+            // of whichever read was in flight.
+            viewers_failed(
+                &e.channel,
+                &ViewersError::Resolve("context deadline exceeded".to_string()),
+            );
+            return Err("cannot resolve viewers".to_string());
+        }
+    };
     let viewers = match &e.recipient {
         Some(r) if viewers.contains(r) => vec![r.clone()],
         Some(_) => return Ok(()),

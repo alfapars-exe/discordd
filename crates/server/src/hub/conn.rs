@@ -28,6 +28,9 @@ use tokio::time::Instant;
 
 /// client.go writeWait.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
+/// gorilla conn.go writeWait: the deadline of the control frames gorilla
+/// writes from inside a read (the close echo, 1002 and 1009).
+const CONTROL_WAIT: Duration = Duration::from_secs(1);
 /// client.go pongWait.
 const PONG_WAIT: Duration = Duration::from_secs(90);
 /// client.go pingPeriod.
@@ -712,7 +715,7 @@ impl Validator {
     }
 }
 
-async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> bool {
+async fn close(socket: &mut WebSocket, code: u16, reason: &str) -> bool {
     let frame = Message::Close(Some(CloseFrame {
         code,
         reason: reason.into(),
@@ -721,6 +724,101 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> bool 
         tokio::time::timeout(WRITE_WAIT, socket.send(frame)).await,
         Ok(Ok(()))
     )
+}
+
+/// A Close frame gorilla writes by itself while reading (WriteControl with
+/// its own one-second deadline). `None` is the empty frame
+/// FormatCloseMessage gives for "no status received".
+async fn control_close(socket: &mut WebSocket, frame: Option<(u16, &str)>) {
+    let frame = Message::Close(frame.map(|(code, reason)| CloseFrame {
+        code,
+        reason: reason.into(),
+    }));
+    let _ = tokio::time::timeout(CONTROL_WAIT, socket.send(frame)).await;
+}
+
+/// Runs `step` unless the hub retires the connection first (None).
+/// removeClient closes the socket, which ends a write blocked on a slow
+/// peer at once; here the step is abandoned and the caller returns, so the
+/// socket closes and the connection leaves the hub without waiting for the
+/// write deadline.
+///
+/// Only for the awaits inside `pump`'s arms: `Client::kick` wakes one
+/// waiter, so this must never wait at the same time as `Client::kicked`.
+async fn unless_dropped<T>(client: &Client, step: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = client.dropped() => None,
+        v = step => Some(v),
+    }
+}
+
+/// What gorilla does about a read that tungstenite failed.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadFailure {
+    /// handleProtocolError: Close 1002 with this text, then the read fails.
+    Protocol(String),
+    /// A close payload of one byte: gorilla takes it as a Close without a
+    /// status, and its close handler echoes an empty Close frame.
+    EmptyClose,
+    /// SetReadLimit: Close 1009 with no text.
+    TooBig,
+    /// EOF inside the stream: close 1006 "unexpected EOF", only logged.
+    Eof,
+    /// Nothing is written (a network error; and invalid UTF-8, where
+    /// tungstenite cannot tell a text message, which gorilla does not
+    /// check, from a close reason; see parity-notes/hub.md).
+    Silent,
+}
+
+/// Maps the error of `WebSocket::recv` to gorilla's answer, by its text:
+/// tungstenite is not a direct dependency, so its error type cannot be
+/// named here. The texts are tungstenite 0.29's (error.rs); gorilla's are
+/// advanceFrame's (conn.go).
+fn read_failure(text: &str) -> ReadFailure {
+    if text.contains("Message too long") {
+        return ReadFailure::TooBig;
+    }
+    let Some(protocol) = text.strip_prefix("WebSocket protocol error: ") else {
+        return ReadFailure::Silent;
+    };
+    let opcode = |n: &str| ReadFailure::Protocol(format!("bad opcode {n}"));
+    let fixed = |s: &str| ReadFailure::Protocol(s.to_string());
+    if protocol == "Connection reset without closing handshake" {
+        ReadFailure::Eof
+    } else if protocol == "Invalid close sequence" {
+        ReadFailure::EmptyClose
+    } else if protocol == "Received an unmasked frame from client" {
+        fixed("bad MASK")
+    } else if let Some(n) = protocol
+        // A reserved opcode fails on the frame header, as in gorilla; the
+        // two "Unknown" texts are what the later checks would say.
+        .strip_prefix("Encountered invalid opcode: ")
+        .or_else(|| protocol.strip_prefix("Unknown control frame type: "))
+        .or_else(|| protocol.strip_prefix("Unknown data frame type: "))
+    {
+        opcode(n)
+    } else if protocol.starts_with("Control frame too big") {
+        fixed("len > 125 for control")
+    } else if protocol == "Fragmented control frame" {
+        fixed("FIN not set on control")
+    } else if protocol == "Continue frame but nothing to continue" {
+        fixed("continuation after FIN")
+    } else if let Some(kind) = protocol.strip_prefix("While waiting for more fragments received: ")
+    {
+        // A reserved data opcode in the middle of a fragmented message is
+        // still gorilla's "bad opcode".
+        match kind.strip_prefix("RESERVED_DATA_") {
+            Some(n) => opcode(n),
+            None => fixed("data before FIN"),
+        }
+    } else if protocol == "Reserved bits are non-zero" {
+        // tungstenite does not say which bit. RSV1 is the one a client
+        // sets in practice (a compressed frame nobody negotiated).
+        fixed("RSV1 set")
+    } else {
+        ReadFailure::Silent
+    }
 }
 
 async fn write(socket: &mut WebSocket, msg: Message) -> bool {
@@ -784,18 +882,25 @@ async fn pump(
             }
             out = rx.recv() => {
                 let Some(text) = out else { return };
-                if !write(&mut socket, Message::Text(text.as_ref().into())).await {
+                let sent = write(&mut socket, Message::Text(text.as_ref().into()));
+                if unless_dropped(client, sent).await != Some(true) {
                     return;
                 }
             }
             _ = ping.tick() => {
-                if let Err(revoked) = validator.check().await {
-                    if revoked {
-                        let _ = close(&mut socket, 4001, "session_revoked").await;
+                match unless_dropped(client, validator.check()).await {
+                    Some(Ok(())) => {}
+                    Some(Err(revoked)) => {
+                        if revoked {
+                            let closing = close(&mut socket, 4001, "session_revoked");
+                            let _ = unless_dropped(client, closing).await;
+                        }
+                        return;
                     }
-                    return;
+                    None => return,
                 }
-                if !write(&mut socket, Message::Ping(Default::default())).await {
+                let sent = write(&mut socket, Message::Ping(Default::default()));
+                if unless_dropped(client, sent).await != Some(true) {
                     return;
                 }
             }
@@ -814,6 +919,12 @@ async fn pump(
                             .map(|f| (f.code, f.reason.to_string()))
                             .unwrap_or((1005, String::new()));
                         unexpected_close(client, code, &reason);
+                        // gorilla's close handler echoes the Close frame
+                        // before the read returns. tungstenite has the
+                        // echo queued; the next read writes it and ends
+                        // the stream.
+                        let echo = tokio::time::timeout(CONTROL_WAIT, socket.recv());
+                        let _ = unless_dropped(client, echo).await;
                         return;
                     }
                     None => {
@@ -821,13 +932,21 @@ async fn pump(
                         return;
                     }
                     Some(Err(e)) => {
-                        // SetReadLimit: gorilla answers 1009 before failing.
-                        let text = e.to_string();
-                        if text.contains("Message too long") {
-                            let _ = close(&mut socket, 1009, "").await;
-                        } else if text.contains("reset without closing handshake") {
-                            // gorilla: EOF inside the stream is close 1006.
-                            unexpected_close(client, 1006, "unexpected EOF");
+                        // The stream has ended for tungstenite, but it
+                        // still writes: gorilla's Close goes out first.
+                        let answer = match read_failure(&e.to_string()) {
+                            ReadFailure::Protocol(text) => Some(Some((1002, text))),
+                            ReadFailure::TooBig => Some(Some((1009, String::new()))),
+                            ReadFailure::EmptyClose => Some(None),
+                            ReadFailure::Eof => {
+                                unexpected_close(client, 1006, "unexpected EOF");
+                                None
+                            }
+                            ReadFailure::Silent => None,
+                        };
+                        if let Some(frame) = answer {
+                            let frame = frame.as_ref().map(|(code, text)| (*code, text.as_str()));
+                            let _ = unless_dropped(client, control_close(&mut socket, frame)).await;
                         }
                         return;
                     }
@@ -883,6 +1002,209 @@ mod tests {
         let mut listed = OK.to_vec();
         listed.push(("origin", "capacitor://localhost"));
         assert_eq!(status(&listed), None);
+    }
+
+    #[test]
+    fn read_failures_get_gorillas_answer() {
+        let protocol = |tungstenite: &str, gorilla: &str| {
+            assert_eq!(
+                read_failure(&format!("WebSocket protocol error: {tungstenite}")),
+                ReadFailure::Protocol(gorilla.to_string()),
+                "{tungstenite}"
+            );
+        };
+        protocol("Received an unmasked frame from client", "bad MASK");
+        protocol("Encountered invalid opcode: 11", "bad opcode 11");
+        protocol("Encountered invalid opcode: 3", "bad opcode 3");
+        protocol("Unknown control frame type: 11", "bad opcode 11");
+        protocol("Unknown data frame type: 3", "bad opcode 3");
+        protocol(
+            "Control frame too big (payload must be 125 bytes or less)",
+            "len > 125 for control",
+        );
+        protocol("Fragmented control frame", "FIN not set on control");
+        protocol(
+            "Continue frame but nothing to continue",
+            "continuation after FIN",
+        );
+        protocol(
+            "While waiting for more fragments received: TEXT",
+            "data before FIN",
+        );
+        protocol(
+            "While waiting for more fragments received: BINARY",
+            "data before FIN",
+        );
+        protocol(
+            "While waiting for more fragments received: RESERVED_DATA_5",
+            "bad opcode 5",
+        );
+        protocol("Reserved bits are non-zero", "RSV1 set");
+        assert_eq!(
+            read_failure("WebSocket protocol error: Invalid close sequence"),
+            ReadFailure::EmptyClose
+        );
+        assert_eq!(
+            read_failure("WebSocket protocol error: Connection reset without closing handshake"),
+            ReadFailure::Eof
+        );
+        assert_eq!(
+            read_failure("Space limit exceeded: Message too long: 40000 > 32768"),
+            ReadFailure::TooBig
+        );
+        for silent in [
+            "UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 26",
+            "IO error: connection reset",
+            "WebSocket protocol error: Remote sent after having closed",
+        ] {
+            assert_eq!(read_failure(silent), ReadFailure::Silent, "{silent}");
+        }
+    }
+
+    // removeClient closes the socket under a blocked write; a Close kick
+    // (DisconnectUser) waits for the writer and is still reported.
+    #[tokio::test]
+    async fn a_drop_ends_a_stalled_step_and_a_close_kick_waits_for_it() {
+        let limit = Duration::from_secs(5);
+        let (c, _rx) = Client::new("drop-step".into(), String::new(), false);
+        let hub = c.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            hub.kick(Kick::Drop);
+        });
+        let stalled = std::future::pending::<()>();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            tokio::time::timeout(limit, unless_dropped(&c, stalled)).await,
+            Ok(None)
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let (c, _rx) = Client::new("close-step".into(), String::new(), false);
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let hub = c.clone();
+        tokio::spawn(async move {
+            // disconnect_user: the close request, then removal's drop.
+            hub.kick(Kick::Close(4001, "session_revoked"));
+            hub.kick(Kick::Drop);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = finish.send(());
+        });
+        let step = async {
+            let _ = finished.await;
+            7
+        };
+        assert_eq!(
+            tokio::time::timeout(limit, unless_dropped(&c, step)).await,
+            Ok(Some(7))
+        );
+        assert_eq!(
+            tokio::time::timeout(limit, c.kicked()).await,
+            Ok(Kick::Close(4001, "session_revoked"))
+        );
+    }
+
+    // slow_client_cleanup_test.go: a peer that stopped reading is retired
+    // when its send buffer overflows, not when the blocked write reaches
+    // its ten-second deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_reader_leaves_the_hub_when_its_buffer_overflows() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const USER: &str = "slow-reader-test-user";
+        const SERVER: &str = "slow-reader-test-server";
+
+        let (registered, mut clients) = tokio::sync::mpsc::channel::<Arc<Client>>(1);
+        let (retired, mut retirements) = tokio::sync::mpsc::channel::<()>(1);
+        let route = axum::routing::get(move |ws: WebSocketUpgrade| {
+            let (registered, retired) = (registered.clone(), retired.clone());
+            async move {
+                ws.on_upgrade(move |socket| async move {
+                    let (client, rx) = Client::new(USER.into(), String::new(), false);
+                    assert!(add_client(&client, vec![SERVER.into()], "online", None));
+                    let _ = registered.send(client.clone()).await;
+                    // The validator only runs on the 30 s keepalive tick.
+                    let options = sqlx::postgres::PgConnectOptions::new()
+                        .host("127.0.0.1")
+                        .port(9);
+                    let validator = Validator::Bot {
+                        pool: sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options),
+                        token: String::new(),
+                        bot: String::new(),
+                    };
+                    pump(socket, &client, rx, validator).await;
+                    remove_client(&client);
+                    let _ = retired.send(()).await;
+                })
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, axum::Router::new().route("/", route)).await;
+        });
+
+        // The peer upgrades and then never reads again.
+        let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+        peer.write_all(
+            b"GET / HTTP/1.1\r\nHost: slow.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(peer.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+
+        let limit = Duration::from_secs(20);
+        let client = tokio::time::timeout(limit, clients.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let online =
+            |user: &str| super::super::publish::online_user_ids().contains(&user.to_string());
+        let in_server = || {
+            super::super::publish::online_user_ids_for_server(SERVER).contains(&USER.to_string())
+        };
+        assert!(online(USER) && in_server());
+
+        // Fill the socket one frame at a time, until a frame stays queued:
+        // the pump is then blocked in the write of the frame before it.
+        let frame: Arc<str> = "x".repeat(1 << 20).into();
+        let flooding = std::time::Instant::now();
+        loop {
+            assert!(flooding.elapsed() < limit, "the socket never filled");
+            super::super::deliver(&client, "message_create", &frame);
+            let taken = async {
+                while client.tx.capacity() < super::super::SEND_BUFFER {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_millis(300), taken)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        assert!(client.kick.lock().unwrap().is_none());
+        assert!(online(USER) && in_server());
+        // Now the queue overflows under the blocked write.
+        for _ in 0..super::super::SEND_BUFFER {
+            super::super::deliver(&client, "message_create", &frame);
+        }
+        let overflowed = std::time::Instant::now();
+        assert_eq!(*client.kick.lock().unwrap(), Some(Kick::Drop));
+
+        tokio::time::timeout(Duration::from_secs(5), retirements.recv())
+            .await
+            .expect("the pump kept its socket after the hub dropped it")
+            .unwrap();
+        // Go's test allows 500 ms; the write deadline is 10 s.
+        assert!(overflowed.elapsed() < Duration::from_millis(500));
+        assert!(!online(USER) && !in_server());
+        server.abort();
     }
 
     #[test]

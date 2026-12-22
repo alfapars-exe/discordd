@@ -257,7 +257,7 @@ impl Bot {
             // Go marshals the time.Now() it took at the first sample: the
             // local zone's offset.
             started_at: st.started_at.map(|t| {
-                crate::voice::localtime::rfc3339_now_local(
+                crate::localtime::rfc3339_nano(
                     t.duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_nanos() as i128),
                 )
@@ -2493,12 +2493,10 @@ impl Service {
         {
             return false;
         }
-        let Ok(p) = crate::servers::overrides::resolve_channel(
-            &mut conn,
-            &expected.user_id,
-            &expected.channel_id,
-        )
-        .await
+        // ResolveChannelPermissionsFresh; any error drops the recipient.
+        let Ok(p) =
+            crate::permcache::channel_fresh(&mut conn, &expected.user_id, &expected.channel_id)
+                .await
         else {
             return false;
         };

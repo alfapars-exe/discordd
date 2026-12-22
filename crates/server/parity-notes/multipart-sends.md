@@ -83,6 +83,6 @@ Run each script against Go (9200) and Rust (9201), then diff:
 - **Group notifications:** `DeliverCommittedGroupNotifications` publishes
   after its transaction commits. Go publishes just before the commit. The
   frames are the same.
-- **Bad `UPLOAD_MAX_SIZE`:** Go refuses to start when the value does not
-  parse. Rust falls back to 25 MiB for these sends. That check belongs to
-  the shared config.
+- **Bad `UPLOAD_MAX_SIZE`:** closed. Go refuses to start when the value
+  does not parse, and so does Rust since `media/limits.rs` (voice-gaps.md,
+  `config-strict.mjs`). These sends read the limit from there.

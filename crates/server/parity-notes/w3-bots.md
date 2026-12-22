@@ -16,7 +16,7 @@ With these 15 handlers, every handler that answered 501 now has a port.
 - An invocation sends `application_action_invocation` to the bot with `publish::to_user`:
   - an action invocation carries the frame's `server_id`, and `message_content` only when the installation has the `read_message` scope;
   - a test invocation carries no `server_id`.
-- `InvokeAction` checks channel permissions with `servers::overrides::resolve_channel`. A missing channel gives 404 "failed to get channel for permission resolution: not found". A channel the actor cannot read gives 403.
+- `InvokeAction` checks channel permissions with `permcache::channel` (the 30 s cache of `perf.md`; on this branch it called `servers::overrides::resolve_channel` directly). A missing channel gives 404 "failed to get channel for permission resolution: not found". A channel the actor cannot read gives 403.
 - Go passes a missing row (`sql.ErrNoRows`) straight to `pkg.Error`. So these answer 500, as in Go: an unknown action, message, revoked installation, invocation, another user's invocation, and a test target that is not owned or not in test mode. Only the statements that count affected rows answer 404: manifest put, install, and revoke.
 - **CompleteInvocation always fails on PostgreSQL, in Go and now in Rust.** Go's statement ends with `(? IS NULL OR allow_response=1)`. PostgreSQL cannot determine that parameter's type, so it refuses to prepare the statement (42P18). Every completion that passes validation therefore answers 500 and changes nothing.
   - Rust sends the same statement with that parameter untyped (OID 0), so PostgreSQL refuses it in the same way.
@@ -47,7 +47,7 @@ With these 15 handlers, every handler that answered 501 now has a port.
   - a directory with an index.html serves that file;
   - otherwise a directory gets the listing. The listing honours If-Modified-Since (304 without Last-Modified). Names are sorted by bytes; links are escaped as `url.URL{Path}` escapes them, and text with htmlReplacer. A listing over 2048 bytes goes out chunked, as net/http sends it.
   - serveError drops Cache-Control.
-- serveContent is `uploads::serve::serve_content`, which is now `pub(crate)`. Content-Type comes from mime.TypeByExtension, else DetectContentType on the first 512 bytes. A 412 carries no Content-Type, because Go sets it only after the preconditions.
+- serveContent is `crate::servecontent::serve_content`, shared with `uploads::serve` (it moved there in `files.md`). Content-Type comes from mime.TypeByExtension, else DetectContentType on the first 512 bytes. A 412 carries no Content-Type, because Go sets it only after the preconditions.
 - mime.TypeByExtension is Go's built-in table plus the OS types, as the mime package loads them:
   - on Windows, `HKEY_CLASSES_ROOT\.<ext>\Content Type`, read through advapi32 FFI (no new crate), including the `.js` text/plain exception;
   - on Unix, globs2, then the mime.types files;
@@ -66,12 +66,12 @@ All were run against Go on port 9250 and Rust on port 9251. Each gives the SAME 
 
 These existing scripts were re-run:
 - `bots.mjs` and `uploads-serve.mjs` give SAME.
-- `path-ids.mjs` keeps only its two known clock-tick lines ("too many group actions" and "too many replies": Go says 31 seconds, Rust says 30). They come from earlier branches and are outside this scope. Its route filter does not pick up the `d.botHandler.*` names, so `bots-apps.mjs` and `game-grants.mjs` cover invalid-UTF-8 path ids for these routes themselves; every such id answers 500 on both servers.
+- `path-ids.mjs` keeps only its two known clock-tick lines ("too many group actions" and "too many replies": Go says 31 seconds, Rust says 30). They come from earlier branches and are outside this scope. On this branch its route filter did not pick up the `d.botHandler.*` names (it does since `files.md`), so `bots-apps.mjs` and `game-grants.mjs` cover invalid-UTF-8 path ids for these routes themselves; every such id answers 500 on both servers.
 
 ## Known differences
 
 - Landing:
-  - The whole file is read into memory before it is sent. Go streams it from disk. The bytes and headers are the same.
+  - On this branch the whole file was read into memory before it was sent. It is streamed from disk now, as in Go (`files.md`).
   - An invalid UTF-8 name is decoded lossily, as elsewhere in the mux. On Linux, Go could open a file whose name has those raw bytes.
 - mime: `ParseMediaType` is reduced to what setExtensionType needs: the type/subtype tokens, `key=value` parameters, and whether a charset is present. A registry value with unusual quoting could be accepted or refused differently.
 - `CompleteInvocation` mirrors the Go defect described above, deliberately. If Go fixes the SQL, both the fix and the Rust port need to change.

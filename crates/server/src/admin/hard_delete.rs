@@ -302,13 +302,11 @@ pub fn hard_delete_user(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 && let (Some(to), Some(sender)) = (target.email.as_deref(), app.email.sender.as_ref())
                 && let Err(e) = sender.send_account_delete(to, &reason).await
             {
-                eprintln!(
-                    "ERROR admin.user failed to send delete notification email target_id={target_id} err={e:?}"
-                );
+                // adminUserLogger.Error(…, "err", pkg.ErrText(emailErr)).
                 crate::logx::Rec::error("service.admin_user", "failed to send delete notification email")
                     .str("target_id", &target_id)
-                    .err("err", &format!("{e:?}"))
-                    .forward();
+                    .err("err", &e.text())
+                    .log();
             }
             // voiceKit.DisconnectUser: voice is not ported (no rooms to leave).
             publish::disconnect_user(&target_id);
@@ -432,17 +430,14 @@ pub fn admin_delete_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 && let Some(to) = owner.email.as_deref()
                 && let Err(e) = sender.send_server_delete(to, &server.name, &reason).await
             {
-                eprintln!(
-                    "ERROR admin.server failed to send server delete notification owner_id={} err={e:?}",
-                    server.owner_id
-                );
+                // adminServerLogger.Error(…, "err", pkg.ErrText(emailErr)).
                 crate::logx::Rec::error(
                     "service.admin_server",
                     "failed to send server delete notification",
                 )
                 .str("owner_id", &server.owner_id)
-                .err("err", &format!("{e:?}"))
-                .forward();
+                .err("err", &e.text())
+                .log();
             }
             Ok(())
         }

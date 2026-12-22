@@ -5,9 +5,9 @@
 //! voice ops (voice_join, voice_leave, voice_state_update_request,
 //! voice_admin_state_update, voice_move_user, voice_disconnect_user,
 //! screen_share_watch, voice_activity; see voice/ops.rs) and the game ops
-//! (game_activity_update, game_join_offer; see game/). The P2P call ops
-//! (p2p_call_*, p2p_signal) are accepted and rate-limited as Go does, then
-//! dropped: P2P calls are not ported.
+//! (game_activity_update, game_join_offer; see game/) and the P2P call ops
+//! (p2p_call_initiate, p2p_call_accept, p2p_call_decline, p2p_call_end,
+//! p2p_signal; client_p2p.go, see p2p/).
 
 use super::{Client, Frame, HUB, cached_username, client_presence, pool, publish};
 use crate::gojson::{self, Kind, Value};
@@ -103,14 +103,53 @@ const KNOWN_OPS: [&str; 19] = [
     "p2p_signal",
 ];
 
+/// The first number in `v` that float64 cannot hold, with the path
+/// encoding/json reports for it (object keys and array indexes joined by
+/// dots, below `path`).
+fn out_of_range(v: &Value, path: &str) -> Option<(String, String)> {
+    match v {
+        Value::Num(n) => {
+            (!n.parse::<f64>().is_ok_and(f64::is_finite)).then(|| (n.clone(), path.to_string()))
+        }
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(i, item)| out_of_range(item, &format!("{path}.{i}"))),
+        Value::Object(members) => members
+            .iter()
+            .find_map(|(k, item)| out_of_range(item, &format!("{path}.{k}"))),
+        _ => None,
+    }
+}
+
+/// UnmarshalTypeError's text for a number that does not fit the float64
+/// `d` decodes numbers into (ws.Event.Data is an `any`). A path that ends
+/// in an array index is not called a struct field.
+fn range_error(literal: &str, path: &str) -> String {
+    let last = path.rsplit('.').next().unwrap_or(path);
+    let what = if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        ""
+    } else {
+        "Go struct field "
+    };
+    format!("json: cannot unmarshal number {literal} into {what}Event.{path} of type float64")
+}
+
 /// json.Unmarshal into ws.Event: the op and the raw `d`, or None when the
 /// message does not decode (Go logs it and reads on).
+#[cfg(test)]
 fn decode_event(raw: &[u8]) -> Option<(String, Option<String>)> {
-    let members = match gojson::parse_document(raw)? {
+    decode_event_or(raw).ok()
+}
+
+/// decode_event with the refusal: Some(text) is encoding/json's own error
+/// where it is reproduced, None leaves the text to `decode_error`.
+fn decode_event_or(raw: &[u8]) -> Result<(String, Option<String>), Option<String>> {
+    let members = match gojson::parse_document(raw).ok_or(None)? {
         Value::Object(members) => members,
         // json.Unmarshal of null leaves the zero Event.
-        Value::Null => return Some((String::new(), None)),
-        _ => return None,
+        Value::Null => return Ok((String::new(), None)),
+        _ => return Err(None),
     };
     const FIELDS: [&str; 9] = [
         "dm_sequence",
@@ -123,7 +162,7 @@ fn decode_event(raw: &[u8]) -> Option<(String, Option<String>)> {
         "voice_epoch",
         "voice_revision",
     ];
-    let spans = gojson::object_spans(raw)?;
+    let spans = gojson::object_spans(raw).ok_or(None)?;
     let mut op = String::new();
     let mut data = None;
     for ((key, value), (_, range)) in members.iter().zip(spans.iter()) {
@@ -146,16 +185,21 @@ fn decode_event(raw: &[u8]) -> Option<(String, Option<String>)> {
             ("voice_revision", Value::Num(n)) => n.parse::<u64>().is_ok(),
             ("dm_sequence", Value::Str(s)) => gojson::go_int(s).is_some(),
             ("d", _) => {
+                // `d` becomes maps, slices, strings and float64 numbers: a
+                // number outside float64 fails the whole message.
+                if let Some((literal, path)) = out_of_range(value, "d") {
+                    return Err(Some(range_error(&literal, &path)));
+                }
                 data = Some(String::from_utf8_lossy(&raw[range.clone()]).into_owned());
                 true
             }
             _ => false,
         };
         if !ok {
-            return None;
+            return Err(None);
         }
     }
-    Some((op, data))
+    Ok((op, data))
 }
 
 /// The error json.Unmarshal gives for a message decode_event refuses, when
@@ -182,13 +226,17 @@ fn decode_data(data: &Option<String>, spec: &[(&str, Kind)]) -> Option<Vec<gojso
 
 /// Client.handleEvent.
 pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]) -> After {
-    let Some((op, data)) = decode_event(raw) else {
-        crate::logx::warn(
-            "ws.dispatch",
-            "invalid message from client",
-            &[("user_id", &client.user_id), ("err", &decode_error(raw))],
-        );
-        return After::Nothing;
+    let (op, data) = match decode_event_or(raw) {
+        Ok(event) => event,
+        Err(text) => {
+            let text = text.unwrap_or_else(|| decode_error(raw));
+            crate::logx::warn(
+                "ws.dispatch",
+                "invalid message from client",
+                &[("user_id", &client.user_id), ("err", &text)],
+            );
+            return After::Nothing;
+        }
     };
     if client.is_bot && op != "heartbeat" {
         crate::logx::warn(
@@ -199,6 +247,7 @@ pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]
         return After::Nothing;
     }
     if !limiter.allow(&op) {
+        crate::ops::runtime_stats::count_ws_rate_limit_drop();
         crate::logx::warn(
             "ws.dispatch",
             "rate limit exceeded, event dropped",
@@ -214,6 +263,7 @@ pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]
         );
         return After::Nothing;
     }
+    crate::ops::runtime_stats::count_ws_dispatch();
     match op.as_str() {
         "heartbeat" => {
             client.send_event(
@@ -238,9 +288,76 @@ pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]
         | "screen_share_watch" => voice_op(client, &op, &data),
         "game_activity_update" => game_activity_update(client, &data),
         "game_join_offer" => game_join_offer(client, data),
+        "p2p_call_initiate" | "p2p_call_accept" | "p2p_call_decline" | "p2p_call_end"
+        | "p2p_signal" => p2p_op(client, &op, &data),
         _ => {}
     }
     After::Nothing
+}
+
+/// The handleP2P* handlers (client_p2p.go): decode, refuse what they
+/// refuse, then the callback in the user's ordered dispatch. A payload that
+/// does not decode is dropped without a record; one that decodes but lacks
+/// a required field, or a signal that fails Validate, is dropped with a
+/// warning.
+fn p2p_op(client: &Client, op: &str, data: &Option<String>) {
+    use crate::p2p::signal;
+    // Every handler reads json.Marshal(event.Data).
+    let Some(normalized) = signal::normalize(data.as_deref()) else {
+        return;
+    };
+    let user = client.user_id.clone();
+    let refuse = |message: &str| {
+        crate::logx::warn("ws.dispatch", message, &[("user_id", &client.user_id)]);
+    };
+    let job: super::Job = match op {
+        "p2p_call_initiate" => {
+            let Some((receiver, call_type)) = signal::decode_initiate(&normalized) else {
+                return;
+            };
+            if receiver.is_empty() || call_type.is_empty() {
+                return refuse("p2p_call_initiate missing fields");
+            }
+            Box::pin(crate::p2p::initiate(user.clone(), receiver, call_type))
+        }
+        "p2p_call_accept" | "p2p_call_decline" => {
+            let Some(call_id) = signal::decode_call_id(&normalized) else {
+                return;
+            };
+            if call_id.is_empty() {
+                return refuse(if op == "p2p_call_accept" {
+                    "p2p_call_accept missing call_id"
+                } else {
+                    "p2p_call_decline missing call_id"
+                });
+            }
+            if op == "p2p_call_accept" {
+                Box::pin(crate::p2p::accept(user.clone(), call_id))
+            } else {
+                Box::pin(crate::p2p::decline(user.clone(), call_id))
+            }
+        }
+        "p2p_call_end" => {
+            let Some(call_id) = signal::decode_end(&normalized) else {
+                return;
+            };
+            Box::pin(crate::p2p::end(user.clone(), call_id))
+        }
+        _ => {
+            let Some(s) = signal::decode(&normalized) else {
+                return;
+            };
+            if !s.valid() {
+                return refuse("p2p_signal invalid payload");
+            }
+            Box::pin(crate::p2p::relay(user.clone(), s))
+        }
+    };
+    // dispatchOwnedCallback: nothing is admitted once the hub shuts down.
+    if super::lock().shutting_down {
+        return;
+    }
+    HUB.serial.submit(&user, job);
 }
 
 /// The handleVoice* handlers: decode, then the callback in the user's
@@ -397,11 +514,17 @@ fn typing(client: &Client, data: &Option<String>) {
                         return None;
                     }
                 };
+            // A sender missing from the bulk answer (not in the server's
+            // online set at that instant) is resolved alone.
             let sender_perms = match perms.get(&sender) {
                 Some(p) => *p,
-                None => crate::permcache::channel(&mut conn, &sender, &channel)
-                    .await
-                    .ok()?,
+                None => match crate::permcache::channel(&mut conn, &sender, &channel).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        sender_resolve_failed(&channel, &sender, &crate::logx::err_text(&e));
+                        return None;
+                    }
+                },
             };
             if !super::can_read(sender_perms) {
                 return None;
@@ -426,6 +549,29 @@ fn typing(client: &Client, data: &Option<String>) {
         };
         let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
     });
+}
+
+/// init_callbacks.go's "typing sender permission resolve failed": the
+/// attributes of hubLogger.Error in Go's order (area, channel_id, user_id,
+/// err), logged with the background context.
+fn sender_resolve_failure(channel: &str, sender: &str, err: &str) -> [(&'static str, String); 4] {
+    [
+        ("area", "typing".to_string()),
+        ("channel_id", channel.to_string()),
+        ("user_id", sender.to_string()),
+        ("err", crate::redact::redact_secrets(err)),
+    ]
+}
+
+fn sender_resolve_failed(channel: &str, sender: &str, err: &str) {
+    let attrs = sender_resolve_failure(channel, sender, err);
+    eprintln!(
+        "ERROR server typing sender permission resolve failed area=typing channel_id={channel} user_id={sender} err={err}"
+    );
+    let attrs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    crate::logx::Rec::error("server", "typing sender permission resolve failed")
+        .strs(&attrs)
+        .forward();
 }
 
 /// handleDMTyping and dmTypingCallback: to the conversation's other member.
@@ -497,6 +643,26 @@ mod tests {
             decode_error(br#""x""#),
             "json: cannot unmarshal string into Go value of type ws.Event"
         );
+        // A number float64 cannot hold fails the message, wherever it is in
+        // `d` (vectors from encoding/json, go1.27.5).
+        let refused = |raw: &str| decode_event_or(raw.as_bytes()).unwrap_err().unwrap();
+        assert_eq!(
+            refused(r#"{"op":"x","d":{"x":1e999}}"#),
+            "json: cannot unmarshal number 1e999 into Go struct field Event.d.x of type float64"
+        );
+        assert_eq!(
+            refused(r#"{"op":"x","d":1e999}"#),
+            "json: cannot unmarshal number 1e999 into Go struct field Event.d of type float64"
+        );
+        assert_eq!(
+            refused(r#"{"op":"x","d":[{"a":[1e999]}]}"#),
+            "json: cannot unmarshal number 1e999 into Event.d.0.a.0 of type float64"
+        );
+        assert_eq!(
+            refused(r#"{"op":"x","d":{"x":-1e400}}"#),
+            "json: cannot unmarshal number -1e400 into Go struct field Event.d.x of type float64"
+        );
+        assert!(decode_event(br#"{"op":"x","d":{"x":1e-999,"y":1e308}}"#).is_some());
         let f = decode_data(
             &Some(r#"{"status":"idle","is_auto":true}"#.into()),
             &[("status", Kind::Str), ("is_auto", Kind::Bool)],
@@ -506,6 +672,18 @@ mod tests {
         assert!(f[1].boolean());
         assert!(decode_data(&Some(r#"{"status":1}"#.into()), &[("status", Kind::Str)]).is_none());
         assert!(decode_data(&Some(r#""x""#.into()), &[("status", Kind::Str)]).is_none());
+    }
+
+    #[test]
+    fn typing_sender_failure_record_has_gos_attributes() {
+        let attrs = sender_resolve_failure("c1", "u1", "pq: boom password=hunter2");
+        let keys: Vec<&str> = attrs.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["area", "channel_id", "user_id", "err"]);
+        assert_eq!(attrs[0].1, "typing");
+        assert_eq!(attrs[1].1, "c1");
+        assert_eq!(attrs[2].1, "u1");
+        // pkg.ErrText: the redacted text.
+        assert_eq!(attrs[3].1, "pq: boom password=***");
     }
 
     #[test]

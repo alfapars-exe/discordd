@@ -7,8 +7,15 @@
 //! the purge, which also restarts pending work.
 //!
 //! The ZIP is written as Go's archive/zip writes it: stored entries with
-//! data descriptors, an extended-timestamp extra field and no zip64 (the
-//! per-archive cap stays far below 4 GiB by default).
+//! data descriptors and an extended-timestamp extra field, and the zip64
+//! records where an entry, an offset or the entry count passes what the
+//! 32-bit and 16-bit fields hold.
+//!
+//! The worker stops at shutdown as StopArchiveWorker stops it: no new
+//! worker starts, the running one is cancelled, and the job in hand is
+//! marked failed (`worker_interrupted` before the build, `archive_failed`
+//! from the build on) with its reservation released. Failed jobs are not
+//! retried; a job the process dies with is recovered by its lease.
 
 use crate::gojson::{Value, field_index, parse_document};
 use crate::goresp::json_string;
@@ -21,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 const MAX_ATTACHMENTS: usize = 10_000;
 const LEASE: Duration = Duration::from_secs(120);
@@ -35,7 +43,16 @@ pub struct Archive {
     archive_dir: String,
     max_bytes: i64,
     max_total: i64,
-    running: Mutex<bool>,
+    worker: Mutex<WorkerState>,
+}
+
+/// workerRunning, workerStopping, workerCancel and workerDone.
+#[derive(Default)]
+struct WorkerState {
+    running: bool,
+    stopping: bool,
+    cancel: Option<Arc<watch::Sender<bool>>>,
+    done: Option<watch::Receiver<bool>>,
 }
 
 static ARCHIVE: std::sync::OnceLock<Arc<Archive>> = std::sync::OnceLock::new();
@@ -50,7 +67,7 @@ pub fn install(pool: PgPool, upload_dir: &str, archive_dir: &str) -> Arc<Archive
                 archive_dir: archive_dir.to_string(),
                 max_bytes: crate::media::limits::get().export_max_archive_bytes,
                 max_total: crate::media::limits::get().export_max_total_archive_bytes,
-                running: Mutex::new(false),
+                worker: Mutex::new(WorkerState::default()),
             })
         })
         .clone()
@@ -310,18 +327,76 @@ fn manifest(exported_at: i128, files: &[Entry]) -> String {
 
 // ------------------------------------------------------------ zip
 
-/// The interruption checks Go makes through its context.
+/// The worker's context: cancelled by StopArchiveWorker (`parent`, the
+/// worker's own flag), by a lost lease (`own`, one job's flag) or by the
+/// fifteen-minute work limit.
 #[derive(Clone)]
 struct Work {
-    cancelled: Arc<AtomicBool>,
+    own: Arc<watch::Sender<bool>>,
+    parent: Option<watch::Receiver<bool>>,
     deadline: Instant,
 }
 
 impl Work {
+    fn new(deadline: Instant) -> Work {
+        Work {
+            own: Arc::new(watch::channel(false).0),
+            parent: None,
+            deadline,
+        }
+    }
+
+    /// context.WithCancel(parent).
+    fn child(&self) -> Work {
+        Work {
+            own: Arc::new(watch::channel(false).0),
+            parent: Some(self.own.subscribe()),
+            deadline: self.deadline,
+        }
+    }
+
+    fn cancel(&self) {
+        self.own.send_replace(true);
+    }
+
+    /// ctx.Err() != nil.
     fn done(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst) || Instant::now() >= self.deadline
+        *self.own.borrow()
+            || self.parent.as_ref().is_some_and(|p| *p.borrow())
+            || Instant::now() >= self.deadline
+    }
+
+    /// <-ctx.Done().
+    async fn cancelled(&self) {
+        let mut own = self.own.subscribe();
+        let parent = async {
+            match self.parent.clone() {
+                Some(mut p) => {
+                    let _ = p.wait_for(|c| *c).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = own.wait_for(|c| *c) => {}
+            _ = parent => {}
+            _ = tokio::time::sleep_until(self.deadline.into()) => {}
+        }
+    }
+
+    /// A step bound to the context: None when the context ends first, the
+    /// step abandoned where it was (an open transaction rolls back).
+    async fn run<T>(&self, step: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => None,
+            v = step => Some(v),
+        }
     }
 }
+
+const U32_MAX: u64 = 0xffff_ffff;
+const U16_MAX: u64 = 0xffff;
 
 struct ZipEntry {
     name: String,
@@ -329,13 +404,14 @@ struct ZipEntry {
     date: u16,
     extra: [u8; 9],
     crc: u32,
-    size: u32,
-    offset: u32,
+    size: u64,
+    offset: u64,
 }
 
-/// archive/zip's Writer over a byte-capped file (archiveLimitWriter).
-struct Zip {
-    out: std::io::BufWriter<LimitWriter>,
+/// archive/zip's Writer for stored entries. In the worker it writes to a
+/// byte-capped file (archiveLimitWriter).
+struct Zip<W: Write> {
+    out: std::io::BufWriter<W>,
     count: u64,
     dir: Vec<ZipEntry>,
 }
@@ -369,7 +445,16 @@ fn dos_time(nanos: i128) -> (u16, u16, u32) {
     (time, date, secs as u32)
 }
 
-impl Zip {
+impl<W: Write> Zip<W> {
+    /// zip.NewWriter: a 4096-byte buffer over the target.
+    fn new(target: W) -> Zip<W> {
+        Zip {
+            out: std::io::BufWriter::with_capacity(4096, target),
+            count: 0,
+            dir: Vec::new(),
+        }
+    }
+
     fn put(&mut self, b: &[u8]) -> std::io::Result<()> {
         self.out.write_all(b)?;
         self.count += b.len() as u64;
@@ -377,7 +462,8 @@ impl Zip {
     }
 
     /// CreateHeader for a stored entry: the local header with a data
-    /// descriptor to follow.
+    /// descriptor to follow. Its sizes are zero and it never carries a
+    /// zip64 field, whatever the entry turns out to hold (writeHeader).
     fn header(&mut self, name: &str, modified: i128) -> std::io::Result<()> {
         let (time, date, unix) = dos_time(modified);
         let mut extra = [0u8; 9];
@@ -385,7 +471,7 @@ impl Zip {
         extra[2..4].copy_from_slice(&5u16.to_le_bytes());
         extra[4] = 1;
         extra[5..].copy_from_slice(&unix.to_le_bytes());
-        let offset = self.count as u32;
+        let offset = self.count;
         let mut h = Vec::with_capacity(30 + name.len() + 9);
         h.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         h.extend_from_slice(&20u16.to_le_bytes());
@@ -411,58 +497,107 @@ impl Zip {
         Ok(())
     }
 
-    /// fileWriter.close: the data descriptor.
+    /// fileWriter.close: the data descriptor, with 64-bit sizes once the
+    /// entry is over 4 GiB - 1.
     fn finish_entry(&mut self, crc: u32, size: u64) -> std::io::Result<()> {
         let e = self.dir.last_mut().expect("entry");
         e.crc = crc;
-        e.size = size as u32;
-        let mut d = Vec::with_capacity(16);
+        e.size = size;
+        let mut d = Vec::with_capacity(24);
         d.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
         d.extend_from_slice(&crc.to_le_bytes());
-        d.extend_from_slice(&(size as u32).to_le_bytes());
-        d.extend_from_slice(&(size as u32).to_le_bytes());
+        if size > U32_MAX {
+            d.extend_from_slice(&size.to_le_bytes());
+            d.extend_from_slice(&size.to_le_bytes());
+        } else {
+            d.extend_from_slice(&(size as u32).to_le_bytes());
+            d.extend_from_slice(&(size as u32).to_le_bytes());
+        }
         self.put(&d)
     }
 
-    /// Writer.Close: the central directory and its end record.
-    fn close(mut self) -> std::io::Result<std::fs::File> {
+    /// Writer.Close: the central directory and its end records.
+    fn close(mut self) -> std::io::Result<W> {
         let start = self.count;
         let dir = std::mem::take(&mut self.dir);
+        let mut used_zip64 = false;
         for e in &dir {
-            let mut h = Vec::with_capacity(46 + e.name.len() + 9);
+            // A size or an offset that reaches 4 GiB - 1 moves into a
+            // zip64 extra field, which holds those values and no others:
+            // the size, the compressed size (the same, for a stored
+            // entry), then the offset.
+            let mut extra = e.extra.to_vec();
+            let mut reader_version = 20u16;
+            if e.size >= U32_MAX || e.offset >= U32_MAX {
+                used_zip64 = true;
+                reader_version = 45;
+                let mut fields = Vec::with_capacity(24);
+                if e.size >= U32_MAX {
+                    fields.extend_from_slice(&e.size.to_le_bytes());
+                    fields.extend_from_slice(&e.size.to_le_bytes());
+                }
+                if e.offset >= U32_MAX {
+                    fields.extend_from_slice(&e.offset.to_le_bytes());
+                }
+                extra.extend_from_slice(&1u16.to_le_bytes());
+                extra.extend_from_slice(&(fields.len() as u16).to_le_bytes());
+                extra.extend_from_slice(&fields);
+            }
+            let size32 = e.size.min(U32_MAX) as u32;
+            let mut h = Vec::with_capacity(46 + e.name.len() + extra.len());
             h.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
             h.extend_from_slice(&20u16.to_le_bytes());
-            h.extend_from_slice(&20u16.to_le_bytes());
+            h.extend_from_slice(&reader_version.to_le_bytes());
             h.extend_from_slice(&0x8u16.to_le_bytes());
             h.extend_from_slice(&0u16.to_le_bytes());
             h.extend_from_slice(&e.time.to_le_bytes());
             h.extend_from_slice(&e.date.to_le_bytes());
             h.extend_from_slice(&e.crc.to_le_bytes());
-            h.extend_from_slice(&e.size.to_le_bytes());
-            h.extend_from_slice(&e.size.to_le_bytes());
+            h.extend_from_slice(&size32.to_le_bytes());
+            h.extend_from_slice(&size32.to_le_bytes());
             h.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
-            h.extend_from_slice(&9u16.to_le_bytes());
+            h.extend_from_slice(&(extra.len() as u16).to_le_bytes());
             h.extend_from_slice(&0u16.to_le_bytes());
             h.extend_from_slice(&[0u8; 4]);
             h.extend_from_slice(&0u32.to_le_bytes());
-            h.extend_from_slice(&e.offset.to_le_bytes());
+            h.extend_from_slice(&(e.offset.min(U32_MAX) as u32).to_le_bytes());
             h.extend_from_slice(e.name.as_bytes());
-            h.extend_from_slice(&e.extra);
+            h.extend_from_slice(&extra);
             self.put(&h)?;
         }
-        let size = (self.count - start) as u32;
-        let records = dir.len().min(0xffff) as u16;
-        let mut end = Vec::with_capacity(22);
-        end.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-        end.extend_from_slice(&[0u8; 4]);
-        end.extend_from_slice(&records.to_le_bytes());
-        end.extend_from_slice(&records.to_le_bytes());
-        end.extend_from_slice(&size.to_le_bytes());
-        end.extend_from_slice(&(start as u32).to_le_bytes());
-        end.extend_from_slice(&0u16.to_le_bytes());
-        self.put(&end)?;
-        let w = self.out.into_inner().map_err(|e| e.into_error())?;
-        Ok(w.file)
+        let end = self.count;
+        let records = dir.len() as u64;
+        let size = end - start;
+        if used_zip64 || records >= U16_MAX || size >= U32_MAX || start >= U32_MAX {
+            // The zip64 end of central directory record and its locator.
+            let mut z = Vec::with_capacity(76);
+            z.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+            z.extend_from_slice(&44u64.to_le_bytes());
+            z.extend_from_slice(&45u16.to_le_bytes());
+            z.extend_from_slice(&45u16.to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(&records.to_le_bytes());
+            z.extend_from_slice(&records.to_le_bytes());
+            z.extend_from_slice(&size.to_le_bytes());
+            z.extend_from_slice(&start.to_le_bytes());
+            z.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(&end.to_le_bytes());
+            z.extend_from_slice(&1u32.to_le_bytes());
+            self.put(&z)?;
+        }
+        let records16 = records.min(U16_MAX) as u16;
+        let mut tail = Vec::with_capacity(22);
+        tail.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        tail.extend_from_slice(&[0u8; 4]);
+        tail.extend_from_slice(&records16.to_le_bytes());
+        tail.extend_from_slice(&records16.to_le_bytes());
+        tail.extend_from_slice(&(size.min(U32_MAX) as u32).to_le_bytes());
+        tail.extend_from_slice(&(start.min(U32_MAX) as u32).to_le_bytes());
+        tail.extend_from_slice(&0u16.to_le_bytes());
+        self.put(&tail)?;
+        self.out.into_inner().map_err(|e| e.into_error())
     }
 }
 
@@ -502,31 +637,58 @@ impl Archive {
     }
 
     /// kickArchiveWorker: at most one worker; a pending job committed while
-    /// the last one was finishing starts another.
+    /// the last one was finishing starts another. Nothing starts once the
+    /// worker has been stopped.
     pub fn kick(self: &Arc<Self>) {
         if !self.configured() {
             return;
         }
+        let work = Work::new(Instant::now() + WORK_LIMIT);
+        let (done_tx, done_rx) = watch::channel(false);
         {
-            let mut running = self.running.lock().expect("archive worker lock");
-            if *running {
+            let mut state = self.worker.lock().expect("archive worker lock");
+            if state.running || state.stopping {
                 return;
             }
-            *running = true;
+            state.running = true;
+            state.cancel = Some(work.own.clone());
+            state.done = Some(done_rx);
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let work = Work {
-                cancelled: Arc::new(AtomicBool::new(false)),
-                deadline: Instant::now() + WORK_LIMIT,
-            };
             me.worker_loop(&work).await;
-            *me.running.lock().expect("archive worker lock") = false;
+            {
+                let mut state = me.worker.lock().expect("archive worker lock");
+                state.running = false;
+                state.cancel = None;
+                state.done = None;
+            }
             let pending = tokio::time::timeout(Duration::from_secs(5), me.has_pending()).await;
             if matches!(pending, Ok(Ok(true))) {
                 me.kick();
             }
+            // close(done): what StopArchiveWorker waits for.
+            done_tx.send_replace(true);
         });
+    }
+
+    /// StopArchiveWorker: no worker starts from now on; the running one is
+    /// cancelled and waited for, up to `wait`. The error is the context's.
+    pub async fn stop(&self, wait: Duration) -> Result<(), &'static str> {
+        let (cancel, done) = {
+            let mut state = self.worker.lock().expect("archive worker lock");
+            state.stopping = true;
+            (state.cancel.clone(), state.done.clone())
+        };
+        let (Some(cancel), Some(mut done)) = (cancel, done) else {
+            return Ok(());
+        };
+        cancel.send_replace(true);
+        // A closed channel is a worker that is gone, which is done too.
+        match tokio::time::timeout(wait, done.wait_for(|d| *d)).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err("context deadline exceeded"),
+        }
     }
 
     async fn has_pending(&self) -> R<bool> {
@@ -551,22 +713,30 @@ impl Archive {
         Ok(row.is_some())
     }
 
+    /// archiveWorkerLoop. Every step is bound to the worker's context, as
+    /// Go's queries are: a cancelled context ends the loop where it is.
     async fn worker_loop(self: &Arc<Self>, work: &Work) {
         while !work.done() {
-            let job = match self.claim().await {
-                Ok(j) => j,
-                Err(_) => return,
+            let job = match work.run(self.claim()).await {
+                Some(Ok(j)) => j,
+                _ => return,
             };
             let Some(job) = job else {
-                if !matches!(self.has_building().await, Ok(true)) {
+                if !matches!(work.run(self.has_building()).await, Some(Ok(true))) {
                     return;
                 }
-                let left = work.deadline.saturating_duration_since(Instant::now());
-                if left < Duration::from_secs(30) {
+                if work
+                    .run(tokio::time::sleep(Duration::from_secs(30)))
+                    .await
+                    .is_none()
+                {
                     return;
                 }
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let _ = tokio::time::timeout(Duration::from_secs(5), self.recover_expired_leases())
+                let _ = work
+                    .run(tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.recover_expired_leases(),
+                    ))
                     .await;
                 continue;
             };
@@ -660,14 +830,10 @@ impl Archive {
 
     /// processPendingArchive.
     async fn process(self: &Arc<Self>, parent: &Work, job: Job) {
-        let work = Work {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            deadline: parent.deadline,
-        };
+        let work = parent.child();
         let heartbeat = {
             let me = self.clone();
-            let (id, worker, cancelled) =
-                (job.id.clone(), job.worker.clone(), work.cancelled.clone());
+            let (id, worker, lease) = (job.id.clone(), job.worker.clone(), work.clone());
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(LEASE / 3);
                 tick.tick().await;
@@ -682,7 +848,7 @@ impl Archive {
                     .execute(&me.pool)
                     .await;
                     if !matches!(r, Ok(ref d) if d.rows_affected() == 1) {
-                        cancelled.store(true, Ordering::SeqCst);
+                        lease.cancel();
                         return;
                     }
                 }
@@ -752,7 +918,20 @@ impl Archive {
                 return false;
             }
         };
-        match self.publish(job, &tmp, size, reservation).await {
+        // A context that ends before the file is renamed leaves nothing
+        // published; one that ends between the rename and the commit leaves
+        // an outcome nobody knows, which keeps the file and the reservation
+        // for lease recovery.
+        let renamed = AtomicBool::new(false);
+        let published = match work
+            .run(self.publish(job, &tmp, size, reservation, &renamed))
+            .await
+        {
+            Some(r) => r,
+            None if renamed.load(Ordering::SeqCst) => Err(Publish::Ambiguous),
+            None => Err(Publish::Failed),
+        };
+        match published {
             Ok(()) => true,
             Err(Publish::Ambiguous) => true,
             Err(Publish::Failed) => {
@@ -806,7 +985,10 @@ impl Archive {
         if reserve > self.max_bytes {
             return Err(ReserveError::Quota);
         }
-        self.reserve_budget(job, reserve).await?;
+        match work.run(self.reserve_budget(job, reserve)).await {
+            Some(r) => r?,
+            None => return Err(ReserveError::Other),
+        }
         Ok(reserve)
     }
 
@@ -940,18 +1122,11 @@ impl Archive {
         limit: i64,
     ) -> R<std::fs::File> {
         let exported_at = now_nanos();
-        let mut zip = Zip {
-            out: std::io::BufWriter::with_capacity(
-                4096,
-                LimitWriter {
-                    file,
-                    limit,
-                    written: 0,
-                },
-            ),
-            count: 0,
-            dir: Vec::new(),
-        };
+        let mut zip = Zip::new(LimitWriter {
+            file,
+            limit,
+            written: 0,
+        });
         let io = |e: std::io::Error| e.to_string();
         let mut total: i64 = 0;
         let mut entries = Vec::with_capacity(attachments.len());
@@ -1013,6 +1188,7 @@ impl Archive {
         zip.put(body.as_bytes()).map_err(io)?;
         zip.finish_entry(crc.sum(), body.len() as u64).map_err(io)?;
         zip.close()
+            .map(|w| w.file)
             .map_err(|e| format!("finalize export archive: {e}"))
     }
 
@@ -1023,9 +1199,9 @@ impl Archive {
         tmp: &Path,
         size: i64,
         reserved: i64,
+        renamed: &AtomicBool,
     ) -> Result<(), Publish> {
         let final_path = self.final_path(&job.id, &job.worker);
-        let mut renamed = false;
         let r: Result<bool, sqlx::Error> = async {
             let mut conn = self.pool.acquire().await?;
             let mut tx = conn.begin().await?;
@@ -1079,10 +1255,11 @@ impl Archive {
             if changed != 1 {
                 return Ok(false);
             }
-            if tokio::fs::rename(tmp, &final_path).await.is_err() {
+            // os.Rename, on this thread: the flag must not trail the file.
+            if std::fs::rename(tmp, &final_path).is_err() {
                 return Ok(false);
             }
-            renamed = true;
+            renamed.store(true, Ordering::SeqCst);
             match tx.commit().await {
                 Ok(()) => Ok(true),
                 Err(e) => Err(e),
@@ -1092,7 +1269,7 @@ impl Archive {
         match r {
             Ok(true) => Ok(()),
             Ok(false) => Err(Publish::Failed),
-            Err(_) if renamed => Err(Publish::Ambiguous),
+            Err(_) if renamed.load(Ordering::SeqCst) => Err(Publish::Ambiguous),
             Err(_) => Err(Publish::Failed),
         }
     }
@@ -1361,22 +1538,20 @@ enum Publish {
     Ambiguous,
 }
 
-/// The transaction of recoverExpiredArchiveLeases.
-/// The directory's entries with their names; entries that fail to read are
-/// skipped, as the std iterator's errors were.
+/// os.ReadDir: the directory's entries with their names. An error while
+/// reading, at the open or part-way through, is returned and the entries
+/// read so far are dropped: removeStaleArchives stops its pass on it, so a
+/// short listing never releases a reservation whose file is still there.
 async fn list_dir(dir: &str) -> std::io::Result<Vec<(String, tokio::fs::DirEntry)>> {
     let mut rd = tokio::fs::read_dir(dir).await?;
     let mut out = Vec::new();
-    loop {
-        match rd.next_entry().await {
-            Ok(Some(e)) => out.push((e.file_name().to_string_lossy().into_owned(), e)),
-            Ok(None) => break,
-            Err(_) => break,
-        }
+    while let Some(e) = rd.next_entry().await? {
+        out.push((e.file_name().to_string_lossy().into_owned(), e));
     }
     Ok(out)
 }
 
+/// The transaction of recoverExpiredArchiveLeases.
 async fn recover_tx(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1")
         .execute(&mut *tx)
@@ -1464,6 +1639,247 @@ mod tests {
         assert!(m.ends_with("    }\n  ],\n  \"encrypted_files_note\": \"Encrypted attachments are preserved as opaque bytes. Their message ciphertext and local device keys are required to decrypt them.\"\n}"));
     }
 
+    /// The recorder of tools/zip64-vectors.go: the stream with its runs of
+    /// 32 or more zero bytes counted instead of kept.
+    #[derive(Default)]
+    struct Recorder {
+        text: String,
+        literal: Vec<u8>,
+        zeros: u64,
+        total: u64,
+        tail: Vec<u8>,
+    }
+
+    impl Recorder {
+        fn token(&mut self, t: &str) {
+            if !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            self.text.push_str(t);
+        }
+
+        fn flush_zeros(&mut self) {
+            if self.zeros >= 32 {
+                if !self.literal.is_empty() {
+                    let t = format!("h{}", hex::encode(&self.literal));
+                    self.token(&t);
+                    self.literal.clear();
+                }
+                let t = format!("z{}", self.zeros);
+                self.token(&t);
+            } else {
+                self.literal
+                    .extend(std::iter::repeat_n(0u8, self.zeros as usize));
+            }
+            self.zeros = 0;
+        }
+
+        fn finish(mut self) -> (u64, String, Vec<u8>) {
+            self.flush_zeros();
+            if !self.literal.is_empty() {
+                let t = format!("h{}", hex::encode(&self.literal));
+                self.token(&t);
+            }
+            (self.total, self.text, self.tail)
+        }
+    }
+
+    impl Write for Recorder {
+        fn write(&mut self, p: &[u8]) -> std::io::Result<usize> {
+            self.total += p.len() as u64;
+            self.tail
+                .extend_from_slice(&p[p.len().saturating_sub(98)..]);
+            let cut = self.tail.len().saturating_sub(98);
+            self.tail.drain(..cut);
+            if p.iter().all(|&b| b == 0) {
+                self.zeros += p.len() as u64;
+                return Ok(p.len());
+            }
+            for &b in p {
+                if b == 0 {
+                    self.zeros += 1;
+                } else {
+                    self.flush_zeros();
+                    self.literal.push(b);
+                }
+            }
+            Ok(p.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The archives of tools/zip64-vectors.go, written here and compared
+    /// with what archive/zip wrote: the whole stream where it is short, its
+    /// digest, its length and its last records everywhere. They sit at the
+    /// sizes, offsets and entry counts where the zip64 records begin.
+    #[test]
+    fn zip64_records_match_go() {
+        const MODIFIED: i128 = 1_709_214_359 * 1_000_000_000;
+        let zeros = vec![0u8; 64 << 10];
+        let mut lines = include_str!("../../tests/zip64_go_vectors.txt")
+            .lines()
+            .peekable();
+        let mut cases = 0;
+        while let Some(line) = lines.next() {
+            let head: Vec<&str> = line.split(' ').collect();
+            assert_eq!(head[0], "case", "{line}");
+            let (name, total, digest) = (head[1], head[2].parse::<u64>().unwrap(), head[3]);
+            let mut zip = Zip::new(Recorder::default());
+            let mut tail = "";
+            let mut stream = None;
+            while let Some(next) = lines.next_if(|l| !l.starts_with("case ")) {
+                let f: Vec<&str> = next.splitn(4, ' ').collect();
+                match f[0] {
+                    "entry" => {
+                        zip.header(f[1], MODIFIED).unwrap();
+                        let mut crc = flate2::Crc::new();
+                        let size = if f[2] == "text" {
+                            crc.update(f[3].as_bytes());
+                            zip.put(f[3].as_bytes()).unwrap();
+                            f[3].len() as u64
+                        } else {
+                            let size: u64 = f[3].parse().unwrap();
+                            let mut left = size;
+                            while left > 0 {
+                                let n = left.min(zeros.len() as u64) as usize;
+                                crc.update(&zeros[..n]);
+                                zip.put(&zeros[..n]).unwrap();
+                                left -= n as u64;
+                            }
+                            size
+                        };
+                        zip.finish_entry(crc.sum(), size).unwrap();
+                    }
+                    "entries" => {
+                        for i in 0..f[1].parse::<usize>().unwrap() {
+                            zip.header(&format!("files/{:06}.bin", i + 1), MODIFIED)
+                                .unwrap();
+                            zip.finish_entry(0, 0).unwrap();
+                        }
+                    }
+                    "tail" => tail = f[1],
+                    "stream" => stream = Some(&next["stream ".len()..]),
+                    other => panic!("{other}"),
+                }
+            }
+            let (got_total, got_stream, got_tail) = zip.close().unwrap().finish();
+            if let Some(stream) = stream {
+                assert_eq!(got_stream, stream, "{name}");
+            }
+            assert_eq!(hex::encode(&got_tail), tail, "{name}");
+            assert_eq!(got_total, total, "{name}");
+            let sum: String = Sha256::digest(got_stream.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(sum, digest, "{name}");
+            cases += 1;
+        }
+        assert_eq!(cases, 8);
+    }
+
+    #[tokio::test]
+    async fn work_ends_with_its_parent_its_own_flag_or_the_deadline() {
+        let far = Instant::now() + Duration::from_secs(600);
+        let parent = Work::new(far);
+        let child = parent.child();
+        let other = parent.child();
+        assert!(!child.done());
+        assert_eq!(child.run(async { 7 }).await, Some(7));
+        // A lost lease ends one job, not the worker.
+        child.cancel();
+        assert!(child.done() && !parent.done() && !other.done());
+        assert_eq!(child.run(async { 7 }).await, None);
+        // StopArchiveWorker ends the worker and the job in hand, and a step
+        // that is waiting returns at once.
+        let waiting = {
+            let other = other.clone();
+            tokio::spawn(async move { other.run(std::future::pending::<()>()).await })
+        };
+        tokio::task::yield_now().await;
+        parent.cancel();
+        assert!(parent.done() && other.done());
+        assert_eq!(waiting.await.unwrap(), None);
+        // The work limit.
+        let late = Work::new(Instant::now() + Duration::from_millis(30));
+        assert_eq!(late.run(std::future::pending::<()>()).await, None);
+        assert!(late.done() && late.child().done());
+    }
+
+    fn archive_at(port: u16) -> Arc<Archive> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(60))
+            .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/d"))
+            .unwrap();
+        Arc::new(Archive {
+            pool,
+            upload_dir: "uploads".into(),
+            archive_dir: "archives".into(),
+            max_bytes: 1 << 20,
+            max_total: 1 << 20,
+            worker: Mutex::new(WorkerState::default()),
+        })
+    }
+
+    #[tokio::test]
+    async fn stop_without_a_worker_keeps_one_from_starting() {
+        let archive = archive_at(1);
+        assert_eq!(archive.stop(Duration::from_secs(1)).await, Ok(()));
+        archive.kick();
+        let state = archive.worker.lock().unwrap();
+        assert!(state.stopping && !state.running && state.cancel.is_none());
+    }
+
+    /// A worker whose claim query hangs (the database accepts the
+    /// connection and never answers) is cancelled by stop: the loop ends at
+    /// once, the worker's state is cleared, and no worker starts again.
+    /// What stop waits for is the goroutine's end, which comes after the
+    /// last five-second look for pending work; that look is not bound to
+    /// the worker's context, so a short wait runs out.
+    #[tokio::test]
+    async fn stop_cancels_a_worker_that_is_waiting_on_the_database() {
+        let listener = {
+            let mut bound = None;
+            for port in 9990..=9999u16 {
+                if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                    bound = Some(l);
+                    break;
+                }
+            }
+            bound.expect("a free port in 9990-9999")
+        };
+        let port = listener.local_addr().unwrap().port();
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let archive = archive_at(port);
+        archive.kick();
+        archive.kick();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(archive.worker.lock().unwrap().running);
+        let begun = Instant::now();
+        assert_eq!(
+            archive.stop(Duration::from_millis(500)).await,
+            Err("context deadline exceeded")
+        );
+        assert!(begun.elapsed() < Duration::from_secs(3));
+        {
+            let state = archive.worker.lock().unwrap();
+            assert!(state.stopping && !state.running);
+            assert!(state.cancel.is_none() && state.done.is_none());
+        }
+        // The worker is past its loop: a second stop has nothing to wait for.
+        assert_eq!(archive.stop(Duration::from_secs(1)).await, Ok(()));
+        archive.kick();
+        assert!(!archive.worker.lock().unwrap().running);
+        held.abort();
+    }
+
     #[test]
     fn dos_times() {
         // 2024-02-29 13:45:59 UTC
@@ -1482,6 +1898,40 @@ mod tests {
         assert!(ensure_storage(up.to_str().unwrap(), ex.to_str().unwrap()).is_err());
         assert!(ensure_storage(up.to_str().unwrap(), base.join("ex").to_str().unwrap()).is_ok());
         assert!(ensure_storage("", "x").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn list_dir_returns_every_entry_or_the_error() {
+        let base = std::env::temp_dir().join(format!(
+            "hichat-archive-list-{}-{}",
+            std::process::id(),
+            now_nanos()
+        ));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        for i in 0..70 {
+            std::fs::write(base.join(format!("{i:02}.zip")), b"z").unwrap();
+        }
+        let mut names: Vec<String> = list_dir(base.to_str().unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        let mut want: Vec<String> = (0..70).map(|i| format!("{i:02}.zip")).collect();
+        want.push("sub".into());
+        assert_eq!(names, want);
+
+        // A missing directory is the one error removeStaleArchives accepts.
+        let missing = list_dir(base.join("gone").to_str().unwrap()).await;
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        // Any other failure to read is an error, never a short listing.
+        assert!(
+            list_dir(base.join("00.zip").to_str().unwrap())
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

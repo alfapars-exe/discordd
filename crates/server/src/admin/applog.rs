@@ -536,9 +536,13 @@ async fn insert_batch(pool: &PgPool, rows: &[Row_]) -> Result<u64, sqlx::Error> 
     Ok(q.execute(pool).await?.rows_affected())
 }
 
-/// The purge cutoff: now minus seven days, "2006-01-02 15:04:05" in UTC.
+/// The purge cutoff, `time.Now().AddDate(0, 0, -7).UTC()` as
+/// "2006-01-02 15:04:05": seven calendar days back in the process's local
+/// zone (the same wall clock, so 167 or 169 hours across a daylight saving
+/// change), printed in UTC.
 fn purge_cutoff(now_nanos: i128) -> String {
-    let secs = (now_nanos.div_euclid(1_000_000_000) as i64) - RETENTION_DAYS * 86_400;
+    let cutoff = crate::localtime::add_days(now_nanos, -RETENTION_DAYS);
+    let secs = cutoff.div_euclid(1_000_000_000) as i64;
     let s = gotime::rfc3339_nano(secs * 1_000_000);
     s.trim_end_matches('Z').replacen('T', " ", 1)
 }
@@ -591,7 +595,8 @@ pub struct Filter {
 /// repository's count and page.
 pub async fn list(pool: &PgPool, mut f: Filter) -> Result<(String, i64), String> {
     let now = gotime::now_nanos();
-    let cutoff = now - i128::from(RETENTION_DAYS) * 86_400 * 1_000_000_000;
+    // time.Now().AddDate(0, 0, -7): calendar days in the local zone.
+    let cutoff = crate::localtime::add_days(now, -RETENTION_DAYS);
     match gotime::parse_rfc3339(&f.from) {
         Some(t) if t >= cutoff => {}
         _ => f.from = gotime::rfc3339_nanos(cutoff),

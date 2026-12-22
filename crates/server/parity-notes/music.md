@@ -155,17 +155,17 @@ The script seeds a server with a voice channel, joins two users over the WebSock
 
 - `account.mjs`, `lifecycle.mjs`, `startup.mjs`, `admin.mjs`, `groups.mjs`, `messages.mjs` and `messages-extras.mjs`: identical.
 - `path-ids.mjs`: all 84 music entries are identical. Four entries differ, none of them music: three group-DM message routes and one feedback reply. In two, Go answers 429 "too many messages" and Rust answers 500. The other two are the Windows 31/30-second cooldown. This change touches neither route nor their limiters.
-- `dms.mjs`: one difference, the multipart DM send already listed as 501 in `dms.md`.
-- `export.mjs`: one difference, the `attachments_status` already listed in `email-notify-export.md` (the archive worker is not ported).
+- `dms.mjs`: one difference at the time, the multipart DM send that then answered 501. It is ported (`multipart-sends.md`).
+- `export.mjs`: one difference at the time, the `attachments_status` of an export with attachments. The archive worker is ported (`w2-misc.md`).
 
-None of these differences come from this change.
+None of these differences came from this change.
 
 ## Differences
 
 - **Write timeout.** Go raises the per-response write deadline to 45 s for Play and 25 s for Search, over its global 15 s WriteTimeout. The Rust server has no write timeout, so there is nothing to raise and the behavior is the same.
 - **Remote yt-dlp executor.** The executor in `music_worker_bridge.go` and `musicworker/` is used only when `HICHAT_MUSIC_WORKER_TOKEN` is set, through the WS routes `/api/internal/music-worker/control` and `/job`, with the `hichat-media-exec` helper. It is not ported. When the token is set, Rust logs a warning and runs yt-dlp locally. With no token set, neither server routes those paths; the script compares both answers. The executor only moves yt-dlp and never touches LiveKit, so keeping its protocol would not add audio to the Rust build.
 - **Network probe.** The HF-Space diagnostics in `music_network_probe.go` are not ported. They are log-only.
-- **`AnonymizeMusicRequester`.** Go calls it on account deletion; the Rust function exists (`Service::anonymize_requester`) but is not called. The Rust anonymize path already rewrites the stored `music_sessions` names, and every state read or published applies the `deleted_at` tombstone. So only the in-memory copy of a paused queue keeps the old name until it is next read, and every reader sees "Deleted User".
+- **`AnonymizeMusicRequester`.** No longer a difference: account deletion and application removal call `Service::anonymize_requester` through `auth/music_retirement.rs` (`w8-admin.md`).
 - **`started_at`.** Written with the local offset, as Go's `time.Now()` marshals (the audio script compares its form).
 - **Opus bytes.** Go forwards ffmpeg's libopus packets (unconstrained VBR around 128 kbit/s); Rust encodes in libwebrtc (128 kbit/s maximum). Same codec, channels, frame length and nominal bitrate; a listener gets Opus in the same E2EE frame format. With the real ffmpeg and the test tones Go's stream measured about 213 kbit/s and Rust's 129 kbit/s at the receiver; with the stand-in encoder both measured about 129 kbit/s.
 - **Bitrate under congestion.** libwebrtc may lower the Opus bitrate when its bandwidth estimate drops; Go's bot always sends what ffmpeg produced. Not measured.
@@ -174,16 +174,16 @@ None of these differences come from this change.
 - **LiveKit Cloud regions.** Both SDKs ask a `*.livekit.cloud` host for its regions; not run.
 - **`OnDisconnected` after a failed publish.** Go's callback also runs when its own publish fails after the dial; Rust starts watching the room after the track is published.
 - **Tool check at startup.** Go runs `yt-dlp --version` and `ffmpeg -version`; Rust looks both up on PATH. Log only.
-- **Permission cache.** Permissions are read uncached. Go's `ResolveChannelPermissions` is cached and invalidated on writes; the results are the same.
-- **Logs.** The text differs from Go's slog lines.
+- **Permission cache.** Permissions are read uncached (`servers::overrides::resolve_channel`). Go's `requirePerm` reads through the 30 s cache, which every permission write through the API invalidates. The results are the same, except that a change made outside the API (raw SQL) shows at once in Rust and within 30 s in Go.
+- **Logs.** The stderr lines are not in slog's format. The `service.musicbot` records reach `app_logs` with Go's messages and keys (`logging.md`).
 
 ## HUB / VOICE spots
 
-The music audience is voice participants only (`broadcastMusicAudience`). The frames `music_bot_state` and `music_bot_error` go out through `crate::hub::publish::to_users` to each participant who is still a member with View rights. Today the list is always empty, so neither Go nor Rust sends a frame in parity:
+The music audience is voice participants only (`broadcastMusicAudience`). The frames `music_bot_state` and `music_bot_error` go out through `crate::hub::publish::to_users` to each participant who is still a member with View rights. Before the voice port the list was always empty. Now `music::LiveVoice` reads the voice module, and `voice-gaps.mjs` compares the frames the voice audience receives. The three former `// VOICE:` spots are wired:
 
-- `src/music/service.rs`, `broadcast_audience`: `// VOICE:` GetChannelParticipants.
-- `src/music/handlers.rs`, `require_perm`: `// VOICE:` GetUserVoiceChannelID.
-- `src/music/handlers.rs`, `access_context`: `// VOICE:` GetUserVoiceState (the voice binding of the re-check).
+- `src/music/service.rs`, `broadcast_audience`: GetChannelParticipants.
+- `src/music/handlers.rs`, `require_perm`: GetUserVoiceChannelID.
+- `src/music/handlers.rs`, `access_context`: GetUserVoiceState (the voice binding of the re-check).
 
 ## What stays 501
 

@@ -54,12 +54,6 @@ pub fn serve(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let creds = access::Creds::of(&ctx);
         let decision = match access::authorize(&app, &creds, &file_url).await {
             Ok(d) => d,
-            Err(access::Failure::BotToken) => {
-                return goresp::error_message(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "not implemented in the Rust server yet: bot token authentication",
-                );
-            }
             Err(access::Failure::Db(e)) => {
                 eprintln!(
                     "ERROR media access lookup failed request_id={} err={e}",

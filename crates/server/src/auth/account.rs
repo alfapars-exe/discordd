@@ -427,6 +427,9 @@ impl super::Auth {
                     data: r#"{"reason":"membership_changed"}"#,
                     ..Frame::default()
                 });
+                // The privacy publication comes last: cache, socket and
+                // voice revocation are already complete.
+                super::music_retirement::anonymize_music_requester(user_id).await;
                 Ok(())
             }
             Err(AnonymizeError::Unauthorized) => Err(bare(Sentinel::Unauthorized)),

@@ -10,6 +10,9 @@ use sqlx::{PgPool, Row};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The bound of one pass.
+const PASS_BOUND: Duration = Duration::from_secs(30);
+
 /// AssetCleanupResult (no JSON tags: the Go field names).
 #[derive(Default, Clone, Copy)]
 pub struct CleanupResult {
@@ -33,7 +36,8 @@ impl Status {
     /// The JSON as Go encodes the struct, in field order.
     pub fn json(&self) -> String {
         let time = |t: Option<i128>| match t {
-            Some(n) => format!("\"{}\"", gotime::rfc3339_nanos(n)),
+            // *time.Time of a time.Now(): the process's local zone.
+            Some(n) => format!("\"{}\"", crate::localtime::rfc3339_nano(n)),
             None => "null".into(),
         };
         let r = self.result;
@@ -94,14 +98,14 @@ pub fn start(app: Arc<App>) {
             ticker.tick().await;
             let now = gotime::now_nanos();
             let unix = (now / 1_000_000_000) as i64;
+            // The pass counts into `result` as it goes. When the bound
+            // expires Go's RunOnce returns what it had counted so far with
+            // the context's error: the step in flight is abandoned (its
+            // transaction rolls back) and is not counted.
+            let mut result = CleanupResult::default();
             let outcome =
-                tokio::time::timeout(Duration::from_secs(30), run_once(&pool, &dir, unix)).await;
-            let (result, failed) = match outcome {
-                Ok((r, err)) => (r, err.is_some()),
-                // The bound expired: Go's RunOnce returns the partial result
-                // with the context's error.
-                Err(_) => (CleanupResult::default(), true),
-            };
+                tokio::time::timeout(PASS_BOUND, run_once(&pool, &dir, unix, &mut result)).await;
+            let failed = !matches!(outcome, Ok(None));
             let checked = gotime::now_nanos();
             cleanup.update(|s| {
                 s.last_checked_at = Some(checked);
@@ -130,22 +134,28 @@ pub fn start(app: Arc<App>) {
     });
 }
 
-/// RunOnce: the partial result, and the error that stopped the pass.
-async fn run_once(pool: &PgPool, dir: &str, now: i64) -> (CleanupResult, Option<String>) {
-    let mut result = CleanupResult::default();
+/// RunOnce: counts each finished URL into `result` and returns the error
+/// that stopped the pass, if any. The caller bounds the pass; when it drops
+/// this future, `result` holds the URLs finished until then.
+async fn run_once(
+    pool: &PgPool,
+    dir: &str,
+    now: i64,
+    result: &mut CleanupResult,
+) -> Option<String> {
     if dir.is_empty() {
-        return (result, Some("upload cleanup is not configured".into()));
+        return Some("upload cleanup is not configured".into());
     }
     match tokio::fs::symlink_metadata(dir).await {
-        Err(e) => return (result, Some(e.to_string())),
+        Err(e) => return Some(e.to_string()),
         Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
-            return (result, Some("upload root must be a real directory".into()));
+            return Some("upload root must be a real directory".into());
         }
         Ok(_) => {}
     }
     let urls = match due(pool, now).await {
         Ok(u) => u,
-        Err(e) => return (result, Some(e.to_string())),
+        Err(e) => return Some(e.to_string()),
     };
     for url in urls {
         match process(pool, dir, &url, now).await {
@@ -153,10 +163,10 @@ async fn run_once(pool: &PgPool, dir: &str, now: i64) -> (CleanupResult, Option<
             Ok(Outcome::Referenced) => result.referenced += 1,
             Ok(Outcome::Retry) => result.retry += 1,
             Ok(Outcome::Skipped) => result.skipped += 1,
-            Err(e) => return (result, Some(e)),
+            Err(e) => return Some(e),
         }
     }
-    (result, None)
+    None
 }
 
 /// Due: at most 25 queued URLs whose next attempt is due.

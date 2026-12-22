@@ -263,3 +263,18 @@ pub async fn channel_perms(pool: &PgPool, user: &str, channel: &str) -> Result<i
     let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
     crate::servers::overrides::resolve_channel(&mut conn, user, channel).await
 }
+
+/// currentVoicePermissions (ResolveChannelPermissionsFresh): the uncached
+/// read behind Go's invalidation fence. Only for the sites where Go calls
+/// currentVoicePermissions; the others keep `channel_perms`.
+pub async fn channel_perms_fresh(
+    pool: &PgPool,
+    user: &str,
+    channel: &str,
+) -> Result<i64, crate::permcache::FreshError> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|e| crate::permcache::FreshError::Read(e.to_string()))?;
+    crate::permcache::channel_fresh(&mut conn, user, channel).await
+}

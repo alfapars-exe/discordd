@@ -188,6 +188,8 @@ pub fn remove_application(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 crate::voice::permissions_invalidated(&bot).await;
                 crate::permcache::invalidate_user(&bot);
                 publish::disconnect_user(&bot);
+                // musicRequesterRetirement.AnonymizeMusicRequester(botID).
+                crate::auth::music_retirement::anonymize_music_requester(&bot).await;
                 no_store(goresp::success(
                     StatusCode::OK,
                     r#"{"personal_asset_cleanup":"queued","removed":true,"shared_history":"retained"}"#,

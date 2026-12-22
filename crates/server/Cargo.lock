@@ -1041,6 +1041,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "hyper",
  "image",
  "livekit",
  "livekit-net",

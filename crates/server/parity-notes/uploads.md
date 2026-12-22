@@ -30,7 +30,7 @@ Each script runs against both servers (Go on 9170, Rust on 9171) on a fresh data
 |---|---|---|
 | `contract/parity/uploads-serve.mjs` | path rules, content types, the access rules per table, cookie auth, conditional requests, ranges | identical |
 | `contract/parity/uploads-expressions.mjs` | emoji and sticker create, update, delete and clone; caps; licence rules; stored image probes; the limiter | identical |
-| `contract/parity/uploads-avatar.mjs` | avatar, banner, wallpaper and icon; profile rows; notifications; stored image probes; the limiter | one known difference (below) |
+| `contract/parity/uploads-avatar.mjs` | avatar, banner, wallpaper and icon; profile rows; notifications; stored image probes; the limiter | identical since the identity cache (`perf.md`); on this branch, one difference (item 3 below) |
 | `contract/parity/uploads-cleanup.mjs` | queue outcomes, rows, files, the health check | identical |
 
 `contract/parity/uploads-images.mjs` holds the PNG and GIF builders and the probe that reads a stored file's format, size, frames, delays and loop count.
@@ -44,16 +44,15 @@ Each script runs against both servers (Go on 9170, Rust on 9171) on a fresh data
 2. **New crate: `image`.** Cargo.toml now has `image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }`.
    - It was already in the offline cache and builds offline.
    - Decoding and re-encoding images has no other source in the tree.
-3. **Wallpaper: stale-user cache.** This is the one remaining difference in `uploads-avatar.mjs`.
+3. **Wallpaper: stale-user cache.** Closed. It was the one difference in `uploads-avatar.mjs` on this branch.
    - Go's auth middleware caches the user for 30 s. `UploadUserWallpaper` and `DeleteUserWallpaper` delete the old file named by that cached copy, so Go often leaves the previous wallpaper file on disk.
-   - The Rust context user is read fresh, so the old file is removed.
-   - The responses and rows are identical; only the upload directory listing differs.
-   - The same listing also shows `entrance/` and `soundboard/`. Go creates those at startup for other domains; Rust does not.
+   - Rust now has the same 30 s cache, and the wallpaper write does not invalidate it on either server (`perf.md`). So Rust leaves the same file.
+   - The `entrance/` and `soundboard/` directories that Go creates at startup are created by Rust too (`media/mod.rs`).
 4. **Times.** The `last_checked_at` and `last_success_at` fields of the cleanup status, and the expression `created_at`, print in UTC. Go uses the process's local zone.
 5. **Cleanup timeout.** A pass that hits its 30 s bound reports an empty `last_result` in Rust. Go reports the partial counts. Both count it as a failure.
-6. **Cross-domain: the auth gate.** An unauthenticated multipart POST with a body of a few KB gets its connection reset by the Rust auth gate (fetch: "fetch failed"). Go answers 401.
-   - This is router or auth code, not uploads; I did not change it.
-   - `uploads-avatar.mjs` sends a tiny body for that case.
+6. **Cross-domain: the auth gate.** Closed (`w2-misc.md`). On this branch an unauthenticated multipart POST with a body of a few KB got its connection reset by the Rust auth gate, where Go answers 401.
+   - `web::finish_unread` now discards the unread body as net/http does, and `gate-body.mjs` compares the cases.
+   - `uploads-avatar.mjs` still sends a tiny body for that case.
 
 ## Left at 501
 
@@ -63,16 +62,16 @@ Each script runs against both servers (Go on 9170, Rust on 9171) on a fresh data
   - Everything else gives 501.
 - **Media requests authenticated with an `hb_` bot token in the `Authorization` header** (`UploadDownload.Serve`). The same token in the cookie is treated as no auth, as in Go.
 
-## HUB TODOs
+## Hub events
 
-The `/ws` hub is a no-op, and `App` holds no hub, so these are marked with comments:
+Done (`hub-rest.md`). On this branch the hub was a no-op and these were comments; they are sent now:
 
 | Location | Event | Payload | Audience |
 |---|---|---|---|
-| `src/uploads/expressions.rs:810` | `server_emoji_create` / `server_sticker_create` | the new row | server |
-| `src/uploads/expressions.rs:886` | `server_emoji_update` / `server_sticker_update` | the updated row | server |
-| `src/uploads/expressions.rs:918` | `server_emoji_delete` / `server_sticker_delete` | `{"id","server_id"}` | server |
-| `src/uploads/avatar.rs:409` | `server_update` | the server JSON | server |
+| `src/uploads/expressions.rs` | `server_emoji_create` / `server_sticker_create` | the new row | server |
+| `src/uploads/expressions.rs` | `server_emoji_update` / `server_sticker_update` | the updated row | server |
+| `src/uploads/expressions.rs` | `server_emoji_delete` / `server_sticker_delete` | `{"id","server_id"}` | server |
+| `src/uploads/avatar.rs` | `server_update` | the server JSON | server |
 
 The avatar and banner profile events (`member_update`, `profile_audience_invalidated`, `notification_create`) go through `users::Users::update_profile`, which already calls the hub seam.
 
@@ -84,15 +83,18 @@ This is for the multipart channel, DM and group sends: `UploadService.Upload` wi
 // pkg.LimitedParseMultipartFormN: per-file cap, at most n files.
 // On Err: 400 "failed to parse multipart form" (or the handler's text).
 let form = uploads::multipart::parse_limited_n(&mut ctx, max_size, n).await?;
-let max = uploads::storage::max_size_from_env()?; // UPLOAD_MAX_SIZE, else 25 MiB
+let max = media::limits::upload_max_size(); // UPLOAD_MAX_SIZE, else 25 MiB
 for part in form.files.get("files").into_iter().flatten() {
-    let stored = uploads::storage::store(&app.uploads.upload_dir, part, max, encrypted)?;
+    let stored = uploads::storage::store(&app.uploads.upload_dir, part, max, encrypted).await?;
     // INSERT the attachments / dm_attachments / group_dm_attachments row from
     // stored.filename, stored.file_url, stored.file_size, stored.mime_type.
     // If the insert fails:
-    uploads::storage::discard(&app.uploads.upload_dir, &stored);
+    uploads::storage::discard(&app.uploads.upload_dir, &stored).await;
 }
 ```
+
+The limit is read once at startup by `media::limits::load`, which refuses a
+value that does not parse, as Go does (`voice-gaps.md`).
 
 What `store` does, as Go does it:
 - **Size cap.** A part larger than `max` fails with `GoError` BadRequest "file too large (max {max/1MiB}MB)".

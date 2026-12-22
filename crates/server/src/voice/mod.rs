@@ -120,6 +120,20 @@ pub async fn permissions_invalidated(user: &str) {
     }
 }
 
+/// `permissions_invalidated` for a caller that still holds a pooled
+/// connection: the recheck reads on that connection instead of taking a
+/// second one from the pool. In Go the caller's statement has already given
+/// its connection back when the invalidation runs, so a request never needs
+/// two at once; here eight such requests would each wait for a ninth
+/// connection, starve the pool for the acquire timeout and then skip the
+/// recheck. The connection must not be inside a transaction.
+pub async fn permissions_invalidated_on(conn: &mut sqlx::PgConnection, user: &str) {
+    crate::permcache::invalidate_permissions(user);
+    if let Some(v) = get() {
+        v.recheck_access_on(conn, user, "").await;
+    }
+}
+
 /// The voice service, when started.
 pub fn get() -> Option<Arc<Voice>> {
     VOICE.get().cloned()

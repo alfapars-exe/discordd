@@ -209,7 +209,9 @@ async fn verify(
             return Ok(false);
         }
     }
-    let p = super::repo::channel_perms(&v.pool, actor, channel)
+    // currentVoicePermissions; the fence giving up reads
+    // "resolve actor voice permissions: forbidden", as Go wraps it.
+    let p = super::repo::channel_perms_fresh(&v.pool, actor, channel)
         .await
         .map_err(|e| format!("resolve actor voice permissions: {e}"))?;
     if !perm::has(p, perm::VIEW_CHANNEL)

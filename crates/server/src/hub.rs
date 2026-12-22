@@ -156,6 +156,10 @@ impl Client {
     }
 
     /// Asks the connection task to end; the first request wins.
+    ///
+    /// `notify_one` wakes a single waiter, and the connection task is the
+    /// only one: it waits either in `kicked` (between frames) or in
+    /// `dropped` (inside a write or a session check), never in both.
     pub(crate) fn kick(&self, how: Kick) {
         let mut k = self.kick.lock().unwrap_or_else(|e| e.into_inner());
         if k.is_none() {
@@ -170,6 +174,20 @@ impl Client {
         loop {
             if let Some(k) = *self.kick.lock().unwrap_or_else(|e| e.into_inner()) {
                 return k;
+            }
+            self.kicked.notified().await;
+        }
+    }
+
+    /// Resolves once the hub retired the connection (`Kick::Drop`:
+    /// removeClient closes the socket, which fails a write blocked on a slow
+    /// peer). A `Kick::Close` does not resolve it: the close frame waits for
+    /// the write in progress, as WriteControl waits for gorilla's writer,
+    /// and `kicked` reports it once that write is done.
+    pub(crate) async fn dropped(&self) {
+        loop {
+            if *self.kick.lock().unwrap_or_else(|e| e.into_inner()) == Some(Kick::Drop) {
+                return;
             }
             self.kicked.notified().await;
         }
@@ -830,27 +848,85 @@ pub mod publish {
         }
     }
 
+    /// Why allowedViewers could not name a channel's viewers, with the text
+    /// Go puts in the record's `err` attribute.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum ViewersError {
+        /// channelRepo.GetByID failed ("not found" for a missing row).
+        ChannelFetch(String),
+        /// ResolveChannelPermissionsBulk failed.
+        Resolve(String),
+    }
+
+    impl ViewersError {
+        /// The message of messageService.allowedViewers' error record.
+        pub fn message(&self) -> &'static str {
+            match self {
+                ViewersError::ChannelFetch(_) => "allowedViewers channel fetch failed",
+                ViewersError::Resolve(_) => "bulk permission resolve failed",
+            }
+        }
+
+        /// pkg.ErrText(err) of that record.
+        pub fn text(&self) -> &str {
+            match self {
+                ViewersError::ChannelFetch(text) | ViewersError::Resolve(text) => text,
+            }
+        }
+
+        /// sqliteChannelRepo.GetByID's wrap of a database error.
+        fn fetch(e: &sqlx::Error) -> ViewersError {
+            ViewersError::ChannelFetch(format!(
+                "failed to get channel by id: {}",
+                crate::logx::err_text(e)
+            ))
+        }
+    }
+
     /// messageService.allowedViewers: the online members of the channel's
-    /// server who may view and read it (cached permissions, as in Go). None when the
-    /// channel or a permission cannot be resolved (Go's `ok == false`).
-    pub async fn channel_readers(pool: &PgPool, channel: &str) -> Option<Vec<String>> {
-        let mut conn = pool.acquire().await.ok()?;
-        let ch = crate::servers::repo::channel_by_id(&mut conn, channel)
+    /// server who may view and read it (cached permissions, as in Go). The
+    /// error is Go's `ok == false`, with what failed and why so the caller
+    /// can write the record Go writes.
+    pub async fn channel_readers(
+        pool: &PgPool,
+        channel: &str,
+    ) -> Result<Vec<String>, ViewersError> {
+        let mut conn = pool.acquire().await.map_err(|e| ViewersError::fetch(&e))?;
+        channel_readers_on(&mut conn, channel).await
+    }
+
+    /// `channel_readers` on a connection the caller already holds, so a
+    /// request never needs a second one for its broadcast audience.
+    pub async fn channel_readers_on(
+        conn: &mut sqlx::PgConnection,
+        channel: &str,
+    ) -> Result<Vec<String>, ViewersError> {
+        let ch = match crate::servers::repo::channel_by_id(conn, channel).await {
+            Ok(Some(ch)) => ch,
+            Ok(None) => return Err(ViewersError::ChannelFetch("not found".to_string())),
+            Err(e) => return Err(ViewersError::fetch(&e)),
+        };
+        server_channel_readers(conn, &ch.server_id, channel)
             .await
-            .ok()
-            .flatten()?;
-        let online = online_user_ids_for_server(&ch.server_id);
+            .map_err(ViewersError::Resolve)
+    }
+
+    /// allowedViewers after the channel fetch, for a caller that already
+    /// holds the channel's server (reactionService.ToggleReaction): the
+    /// error is the bulk resolver's text.
+    pub async fn server_channel_readers(
+        conn: &mut sqlx::PgConnection,
+        server: &str,
+        channel: &str,
+    ) -> Result<Vec<String>, String> {
+        let online = online_user_ids_for_server(server);
         // ResolveChannelPermissionsBulk through the permission cache: only
         // the viewers without a cached entry are read (three queries).
-        let perms = crate::permcache::channel_bulk(&mut conn, channel, &online)
-            .await
-            .ok()?;
-        Some(
-            online
-                .into_iter()
-                .filter(|u| perms.get(u).is_some_and(|p| can_read(*p)))
-                .collect(),
-        )
+        let perms = crate::permcache::channel_bulk(conn, channel, &online).await?;
+        Ok(online
+            .into_iter()
+            .filter(|u| perms.get(u).is_some_and(|p| can_read(*p)))
+            .collect())
     }
 
     /// Runs `job` after every queued per-server broadcast of `server`, so
@@ -1266,6 +1342,36 @@ impl Serial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_errors_carry_the_go_record_and_text() {
+        use publish::ViewersError;
+        let fetch = ViewersError::ChannelFetch("not found".into());
+        assert_eq!(fetch.message(), "allowedViewers channel fetch failed");
+        assert_eq!(fetch.text(), "not found");
+        let resolve = ViewersError::Resolve("failed to get roles for users: boom".into());
+        assert_eq!(resolve.message(), "bulk permission resolve failed");
+        assert_eq!(resolve.text(), "failed to get roles for users: boom");
+    }
+
+    #[tokio::test]
+    async fn channel_readers_reports_an_unreachable_database_as_the_channel_fetch() {
+        // Nothing listens on port 1: the acquire fails and the error text is
+        // kept (it used to be dropped), under GetByID's wrap.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        match publish::channel_readers(&pool, "ch").await {
+            Err(publish::ViewersError::ChannelFetch(text)) => {
+                assert!(
+                    text.starts_with("failed to get channel by id: ") && text.len() > 29,
+                    "{text}"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     #[test]
     fn frames_marshal_like_ws_event() {

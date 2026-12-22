@@ -34,14 +34,17 @@ fn err(sentinel: Sentinel, detail: impl Into<String>) -> GoError {
     GoError::new(sentinel, detail)
 }
 
-/// strconv.Quote. Printable is unicode.IsPrint for the characters a name can
-/// hold; unassigned code points, which Go also escapes, are kept as they are.
+/// strconv.Quote, and so the %q verb: the quote and the backslash are
+/// escaped, a printable character (strconv.IsPrint) is kept, and anything
+/// else is written as \a \b \f \n \r \t \v, \xhh for the other controls,
+/// \uhhhh or \Uhhhhhhhh.
 pub fn go_quote(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            c if is_go_print(c) => out.push(c),
             '\u{7}' => out.push_str("\\a"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
@@ -52,7 +55,6 @@ pub fn go_quote(s: &str) -> String {
             c if (c as u32) < 0x20 || c == '\u{7f}' => {
                 out.push_str(&format!("\\x{:02x}", c as u32))
             }
-            c if is_go_print(c) => out.push(c),
             c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push_str(&format!("\\U{:08x}", c as u32)),
         }
@@ -61,20 +63,24 @@ pub fn go_quote(s: &str) -> String {
     out
 }
 
-/// unicode.IsPrint without the unassigned code points: not a control or
-/// format character, a separator other than U+0020, or private use.
+/// strconv.IsPrint, from Go's own tables (`strconv_print.rs`): letters,
+/// marks, numbers, punctuation, symbols and the ASCII space. Controls,
+/// the other separators, format and private-use characters, surrogates and
+/// code points Unicode has not assigned are not printable.
 fn is_go_print(c: char) -> bool {
+    use std::cmp::Ordering;
     let u = c as u32;
-    !(c.is_control()
-        || (c.is_whitespace() && c != ' ')
-        || matches!(u, 0xA0 | 0x1680 | 0x2000..=0x200F | 0x2028..=0x202F | 0x205F..=0x206F | 0x3000)
-        || matches!(
-            u,
-            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890 | 0x891 | 0x8E2 | 0x180E
-        )
-        || matches!(u, 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F)
-        || matches!(u, 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
-        || matches!(u, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD))
+    crate::strconv_print::PRINT
+        .binary_search_by(|&(lo, hi)| {
+            if hi < u {
+                Ordering::Less
+            } else if lo > u {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 pub struct Social {
@@ -585,5 +591,22 @@ mod tests {
             "\"a\\u00a0b\\u200b\\ufeff\""
         );
         assert_eq!(go_quote("\u{e0001}\u{f0000}"), r#""\U000e0001\U000f0000""#);
+        // Code points Unicode has not assigned are escaped too.
+        assert_eq!(go_quote("\u{378}\u{10ffff}"), r#""\u0378\U0010ffff""#);
+    }
+
+    /// strconv.Quote over Go's vectors: every edge of strconv.IsPrint.
+    #[test]
+    fn quotes_like_go_vectors() {
+        let vectors = include_str!("../../tests/quote_go_vectors.txt");
+        let mut n = 0;
+        for line in vectors.lines() {
+            let (input, want) = line.split_once(' ').unwrap();
+            let input = String::from_utf8(hex::decode(input).unwrap()).unwrap();
+            let want = String::from_utf8(hex::decode(want).unwrap()).unwrap();
+            assert_eq!(go_quote(&input), want, "{input:?}");
+            n += 1;
+        }
+        assert!(n >= 20);
     }
 }

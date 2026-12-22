@@ -970,7 +970,7 @@ pub fn create_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             livekit_key: f[3].string(),
             livekit_secret: f[4].string(),
         };
-        match app.servers.create_server(&user, req).await {
+        match app.servers.create_server(&user.id, req).await {
             Ok(json) => goresp::success(StatusCode::CREATED, &json),
             Err(e) => goresp::error(&e, &ctx.request_id),
         }

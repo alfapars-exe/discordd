@@ -94,7 +94,7 @@ fn limited(app: &App, user: &str) -> Option<Response<Body>> {
 /// The members of the top-level object (none for null).
 async fn decode(ctx: &mut Ctx) -> Option<Vec<(String, Value)>> {
     let body = read_body(ctx, 16_385).await;
-    if body.len() > 16_384 {
+    if body.len() > 16_384 || crate::linger::body_failed(&ctx.request) {
         return None;
     }
     let gojson::Scan::Complete(end) = gojson::scan_first(&body) else {

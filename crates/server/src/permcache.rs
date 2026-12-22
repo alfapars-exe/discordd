@@ -455,6 +455,75 @@ pub fn start_sweeper() {
     });
 }
 
+// ---------------------------------------------------------------- fenced fresh reads
+
+/// Why a fenced fresh read failed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FreshError {
+    /// The read itself failed: the uncached resolver's error text.
+    Read(String),
+    /// Three reads in a row were superseded by invalidations (pkg.ErrForbidden).
+    Superseded,
+}
+
+impl std::fmt::Display for FreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FreshError::Read(text) => f.write_str(text),
+            FreshError::Superseded => f.write_str("forbidden"),
+        }
+    }
+}
+
+impl ChannelPermCache {
+    fn current_revision(&self) -> u64 {
+        *lock(&self.revision)
+    }
+
+    /// cachingPermResolver.ResolveChannelPermissionsFresh with the read
+    /// supplied by the caller (`read(on)`, `on` being whatever the read
+    /// needs, a connection in production): no cache probe and no cache
+    /// write, but a read that an invalidation overtook is thrown away and
+    /// repeated, and three such losses end in ErrForbidden. A read error
+    /// ends the call at once.
+    pub async fn fresh<C, F>(&self, on: &mut C, mut read: F) -> Result<i64, FreshError>
+    where
+        C: ?Sized + Send,
+        F: for<'a> FnMut(&'a mut C) -> FreshRead<'a> + Send,
+    {
+        for _ in 0..3 {
+            let revision = self.current_revision();
+            let bits = read(on).await.map_err(FreshError::Read)?;
+            if self.current_revision() == revision {
+                return Ok(bits);
+            }
+        }
+        Err(FreshError::Superseded)
+    }
+}
+
+/// One uncached read of `ChannelPermCache::fresh`.
+pub type FreshRead<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<i64, String>> + Send + 'a>>;
+
+/// cachingPermResolver.ResolveChannelPermissionsFresh: the revalidation read
+/// of long-running authorized work (voice currentVoicePermissions, the music
+/// access check and the music audience).
+pub async fn channel_fresh(
+    conn: &mut PgConnection,
+    user: &str,
+    channel: &str,
+) -> Result<i64, FreshError> {
+    let mut on = (conn, user, channel);
+    CHANNEL_PERMS
+        .fresh(&mut on, |(conn, user, channel)| {
+            Box::pin(crate::servers::overrides::resolve_channel(
+                conn, user, channel,
+            ))
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +679,73 @@ mod tests {
         );
         invalidate_user("gu1");
         assert!(AUTH_USERS.get("gu1").is_none());
+    }
+
+    #[tokio::test]
+    async fn fresh_read_ignores_the_cache_and_writes_nothing() {
+        // channel_permission_fresh_test.go, first half: a positive cached
+        // entry is not reused, and the fresh result is not stored.
+        let c = ChannelPermCache::new();
+        let rev = c.probe("user", "ch").unwrap_err();
+        assert!(c.publish("user", "ch", rev, 3, s("ch")));
+        let r = c.fresh(&mut (), |_| Box::pin(async { Ok(1) })).await;
+        assert_eq!(r, Ok(1), "fresh authorization reused the positive cache");
+        assert_eq!(c.probe("user", "ch"), Ok(3), "no cache write");
+    }
+
+    #[tokio::test]
+    async fn fresh_read_superseded_by_an_invalidation_is_read_again() {
+        // channel_permission_fresh_test.go, second half: InvalidateUser
+        // lands during the first read, so its result (every bit) is
+        // discarded and the second read decides.
+        let c = ChannelPermCache::new();
+        let mut calls = 0;
+        let r = c
+            .fresh(&mut calls, |calls| {
+                *calls += 1;
+                let first = *calls == 1;
+                if first {
+                    c.invalidate_user("user");
+                }
+                Box::pin(async move { Ok(if first { -1 } else { 1 }) })
+            })
+            .await;
+        assert_eq!(r, Ok(1), "in-flight invalidation fence failed");
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn fresh_read_gives_up_after_three_superseded_reads() {
+        let c = ChannelPermCache::new();
+        let mut calls = 0;
+        let r = c
+            .fresh(&mut calls, |calls| {
+                *calls += 1;
+                c.invalidate_channel("elsewhere");
+                Box::pin(async { Ok(7) })
+            })
+            .await;
+        assert_eq!(r, Err(FreshError::Superseded));
+        assert_eq!(calls, 3);
+        assert_eq!(FreshError::Superseded.to_string(), "forbidden");
+    }
+
+    #[tokio::test]
+    async fn fresh_read_error_ends_the_call_at_once() {
+        let c = ChannelPermCache::new();
+        let mut calls = 0;
+        let r = c
+            .fresh(&mut calls, |calls| {
+                *calls += 1;
+                c.invalidate_all();
+                Box::pin(async { Err(s("failed to get user roles: boom")) })
+            })
+            .await;
+        assert_eq!(
+            r,
+            Err(FreshError::Read(s("failed to get user roles: boom"))),
+            "the error wins over the fence"
+        );
+        assert_eq!(calls, 1);
     }
 }

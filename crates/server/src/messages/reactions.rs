@@ -276,18 +276,23 @@ impl Messages {
             .str("message_id", message_id)
             .raw("reactions", &format!("[{}]", groups.join(",")))
             .finish();
-        let Some(allowed) =
-            crate::hub::publish::channel_readers(&self.pool, &message.channel_id).await
-        else {
-            eprintln!(
-                "ERROR service.reaction bulk permission resolve failed channel_id={}",
-                message.channel_id
-            );
-            crate::logx::Rec::error("service.reaction", "bulk permission resolve failed")
-                .str("channel_id", &message.channel_id)
-                .err("err", "")
-                .forward();
-            return Ok(());
+        // GetOnlineUserIDsForServer(channel.ServerID) and one bulk resolve:
+        // Go has no second channel fetch here.
+        let allowed = match crate::hub::publish::server_channel_readers(
+            &mut conn,
+            &channel.server_id,
+            &message.channel_id,
+        )
+        .await
+        {
+            Ok(allowed) => allowed,
+            Err(text) => {
+                crate::logx::Rec::error("service.reaction", "bulk permission resolve failed")
+                    .str("channel_id", &message.channel_id)
+                    .err("err", &text)
+                    .log();
+                return Ok(());
+            }
         };
         super::hubcast::to_users(&allowed, "reaction_update", &data);
         if added && user != message.user_id {

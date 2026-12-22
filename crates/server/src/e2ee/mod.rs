@@ -17,7 +17,7 @@ use crate::gotime;
 use crate::ratelimit::MessageRateLimiter;
 use crate::servers::{perm, repo::channel_by_id};
 use sqlx::{PgConnection, PgPool, Row};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub type E2eeResult<T> = Result<T, GoError>;
@@ -47,6 +47,16 @@ fn trim_space(s: &str) -> &str {
 /// models.PermCanReadChannel.
 fn can_read(p: i64) -> bool {
     perm::has(p, perm::VIEW_CHANNEL) && perm::has(p, perm::bit("PermReadMessages").unwrap_or(0))
+}
+
+/// The members who may read, in member-list order, each once; a member the
+/// resolver did not return has no permission (Go's zero map value).
+fn readers_in_order(members: Vec<String>, perms: &HashMap<String, i64>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    members
+        .into_iter()
+        .filter(|m| can_read(perms.get(m).copied().unwrap_or(0)) && seen.insert(m.clone()))
+        .collect()
 }
 
 /// models.CreateKeyBackupRequest.
@@ -406,20 +416,14 @@ impl E2ee {
                         "failed to list server members: failed to list member ids: {e}"
                     ))
                 })?;
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for member in members {
-            if !seen.insert(member.clone()) {
-                continue;
-            }
-            let p = crate::permcache::channel(conn, &member, channel)
-                .await
-                .map_err(|e| internal(format!("failed to resolve channel permissions: {e}")))?;
-            if can_read(p) {
-                out.push(member);
-            }
-        }
-        Ok(out)
+        // ResolveChannelPermissionsBulk: one probe and one batched read for
+        // the whole roster, so an invalidation that lands mid-way discards
+        // every verdict (cached hits included) instead of mixing old and new
+        // ones, and a cold cache costs three statements, not three a member.
+        let perms = crate::permcache::channel_bulk(conn, channel, &members)
+            .await
+            .map_err(|e| internal(format!("failed to resolve channel permissions: {e}")))?;
+        Ok(readers_in_order(members, &perms))
     }
 
     /// UpsertGroupSession: the recipients the event goes to.
@@ -666,6 +670,19 @@ impl E2ee {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_keeps_member_order_and_treats_a_missing_verdict_as_none() {
+        let read = perm::VIEW_CHANNEL | perm::bit("PermReadMessages").unwrap();
+        let members: Vec<String> = ["c", "a", "x", "b", "a"].map(String::from).into();
+        let perms: HashMap<String, i64> = [
+            ("a".to_string(), read),
+            ("b".to_string(), perm::VIEW_CHANNEL),
+            ("c".to_string(), perm::ALL),
+        ]
+        .into();
+        assert_eq!(readers_in_order(members, &perms), ["c", "a"]);
+    }
 
     fn parse(s: &str) -> Option<Distribution> {
         decode_distribution(crate::gojson::parse_document(s.as_bytes())?)

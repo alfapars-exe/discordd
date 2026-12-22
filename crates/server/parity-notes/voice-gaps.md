@@ -40,46 +40,19 @@ No new jobs.
 - **Hooks not exercised by a test**: join (`servers/lifecycle.rs`),
   ownership transfer and application removal (`ownership/mod.rs`) need a
   credential proof flow. They call the same seam as the tested hooks.
-- **Go's logx sink rows** (item 6, optional) are not ported: Go copies
-  every warn/error log record into `app_logs`; Rust writes only explicit
-  AppLog rows (the general difference in PARITY.md).
+- **Go's logx sink rows** (item 6, optional) were not ported on this
+  branch. They are now: warn and error records are copied into `app_logs`
+  as in Go (`logging.md`).
 
-## Not done: WebSocket game activity (item 3)
+## WebSocket game activity (item 3)
 
-Done on `server/w3-game`: see `game.md` (this section and the HUB TODO
-row below describe the state before it).
-
-`hub/inbound.rs` still accepts and rate-limits `game_activity_update` and
-`game_join_offer` and drops them, and `media/game_join.rs` (Targets, Mint,
-Consume) still answers Go's empty-state results. Porting it cleanly needs,
-all together (a partial service would publish activity without Go's
-privacy gating):
-
-- `services/game_activity_service.go` (706 lines): per-connection sources
-  with sequences, incarnations and a 90 s lease, selection, grants and
-  revisions, Snapshot on connect, Disconnect, the reconcile fanout over
-  friends and server members, MembershipAdded/Removed, ServerDeleted,
-  RelationshipChanged/PolicyChanged hooks, and the 10 s expiry worker.
-- `services/game_activity_privacy.go` (289 lines): CanView / CanPublish
-  (preferences, visible presence, blocks, friendship, membership, bans,
-  server overrides, the join-time audience snapshot
-  `GetMemberGameActivityAudience`).
-- `services/game_activity_transition.go`: the live-transition flag.
-- `services/game_join_service.go` (482 lines) and `game_join_policy.go`
-  (191 lines): offers bound to a physical connection and the selected
-  source, revisions, one-use tickets (30 s), `game_join_offer_state`.
-- `models` CS2 Steam join recipe decoding (`DecodeCS2SteamJoinRecipe`).
-- Hub: physical connection ids, `ValidateGameActivityConnection`,
-  `WithGameActivityConnection`, `HasGameActivityConnection`, the presence
-  callback queue for `game_join_offer`, and the connect/disconnect/
-  snapshot callbacks; the membership and relationship hooks in servers and
-  friends (`Hub` methods at `hub.rs:1008` and `:1081` are the seams).
+Not done on this branch. Done on `server/w3-game`: see `game.md`. The
+game-activity ops, the join offers and tickets, and the membership,
+relationship and policy hooks are all there.
 
 ## HUB TODOs
 
-| Where | Event | Audience |
-| --- | --- | --- |
-| `src/hub/inbound.rs` (`game_activity_update`, `game_join_offer`) and `src/media/game_join.rs:227/297/329` | `game_activity_update`, `game_join_offer_state`; joinable targets, tickets | the game activity service above |
+None. The game activity row that stood here is done (`game.md`).
 
 ## Left at 501
 

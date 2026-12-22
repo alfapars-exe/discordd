@@ -1,7 +1,8 @@
 // GET /api/uploads/... on a fresh database: the path rules, who may read
 // what (channel, group DM, DM, report and feedback attachments, the public
 // asset columns, the soundboard/ and badges/ prefixes), the Bearer header
-// and the hichat_media cookie, the sniffed type and the inline/attachment
+// and the hichat_media cookie, bot tokens (hb_...) in the header, the
+// sniffed type and the inline/attachment
 // split, and http.ServeContent: Last-Modified, the conditional headers,
 // single and multipart ranges, 416s and HEAD.
 // Usage: node contract/parity/uploads-serve.mjs <server-exe> <port>
@@ -133,6 +134,98 @@ try {
   out.basicAuth = await get("/api/uploads/4444444444444444_chan.png", { Authorization: "Basic x", Cookie: media });
   out.quotedCookie = await get("/api/uploads/4444444444444444_chan.png", { Cookie: media.replace("=", '="') + '"' });
   out.botCookie = await get("/api/uploads/4444444444444444_chan.png", { Cookie: "hichat_media=hb_abc" });
+
+  // ---- bot tokens (hb_...): accepted in Authorization only, then the same
+  // rules as for a person
+  const bots = {};
+  for (const name of ["bot_member", "bot_outsider", "bot_admin", "bot_revoked", "bot_banned", "bot_deleted", "bot_disabled", "bot_human"]) {
+    const r = await h.call("POST", "/api/bots", JSON.stringify({ username: name }), as("alice"));
+    bots[name] = { id: r.json?.data?.bot?.id, token: r.json?.data?.token };
+    if (!bots[name].token?.startsWith("hb_")) out[`botCreate ${name}`] = [r.status, h.anon(r.text)];
+  }
+  const bot = (name) => ({ Authorization: `Bearer ${bots[name].token}` });
+  const used = () => q(`SELECT b.username, t.last_used_at IS NOT NULL FROM bot_tokens t JOIN users b ON b.id=t.bot_user_id ORDER BY b.username`);
+  const member = bots.bot_member.id;
+  put("abcdefabcdefabcd_botdm.png", png);
+  put("bcdefabcdefabcde_botreport.png", png);
+  put("cdefabcdefabcdef_botfb.png", png);
+  q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${member}')`);
+  q(`INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${member}','r1','s1')`);
+  q(`INSERT INTO group_dm_members(group_id,user_id) VALUES ('g1','${member}')`);
+  q(`INSERT INTO dm_channels(id,user1_id,user2_id) VALUES ('dm2','${id("carol")}','${member}')`);
+  q(`INSERT INTO dm_messages(id,dm_channel_id,user_id,content) VALUES ('dmm2','dm2','${id("carol")}','x')`);
+  q(`INSERT INTO dm_attachments(id,dm_message_id,filename,file_url) VALUES ('da2','dmm2','botdm.png','/api/uploads/abcdefabcdefabcd_botdm.png')`);
+  q(`INSERT INTO reports(id,reporter_id,reported_user_id,reason,description) VALUES ('rp2','${member}','${id("alice")}','spam','d')`);
+  q(`INSERT INTO report_attachments(id,report_id,filename,file_url) VALUES ('ra2','rp2','botreport.png','/api/uploads/bcdefabcdefabcde_botreport.png')`);
+  q(`INSERT INTO feedback_tickets(id,user_id,type,subject,content) VALUES ('ft2','${member}','bug','s','c')`);
+  q(`INSERT INTO feedback_attachments(id,ticket_id,filename,file_url) VALUES ('fa2','ft2','botfb.png','/api/uploads/cdefabcdefabcdef_botfb.png')`);
+  // These five are members with the right to read, so that only the state
+  // of the token decides.
+  for (const name of ["bot_revoked", "bot_banned", "bot_deleted", "bot_disabled", "bot_human"]) {
+    q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${bots[name].id}')`);
+    q(`INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${bots[name].id}','r1','s1')`);
+  }
+  q(`UPDATE users SET is_platform_admin=1 WHERE id='${bots.bot_admin.id}'`);
+  const revoke = await h.call("POST", `/api/bots/${bots.bot_revoked.id}/revoke`, "", as("alice"));
+  out.botRevoke = revoke.status;
+  q(`UPDATE users SET is_platform_banned=1 WHERE id='${bots.bot_banned.id}'`);
+  q(`UPDATE users SET deleted_at=1766300000 WHERE id='${bots.bot_deleted.id}'`);
+  q(`INSERT INTO account_lifecycle(user_id,disabled_at) VALUES ('${bots.bot_disabled.id}',1)`);
+  q(`UPDATE users SET is_bot=0 WHERE id='${bots.bot_human.id}'`);
+  out.botUnused = used();
+  // A public file needs no credentials, whatever is sent with it.
+  out.botPublic = await get(av, bot("bot_member"));
+  out.botPublicBad = await get(av, { Authorization: "Bearer hb_nope" });
+  out.botPublicRevoked = await get(av, bot("bot_revoked"));
+  out.botAfterPublic = used();
+  const kinds = [["chan", "4444444444444444_chan.png"], ["orphan", "9999999999999999_orphan.png"], ["dm", "5555555555555555_dm.png"],
+    ["botdm", "abcdefabcdefabcd_botdm.png"], ["report", "6666666666666666_report.png"], ["botreport", "bcdefabcdefabcde_botreport.png"],
+    ["fb", "7777777777777777_fb.png"], ["botfb", "cdefabcdefabcdef_botfb.png"], ["group", "8888888888888888_group.png"]];
+  for (const [k, p] of kinds) {
+    for (const name of ["bot_member", "bot_outsider", "bot_admin"]) out[`${k} ${name}`] = await get(`/api/uploads/${p}`, bot(name));
+  }
+  out.botAfterReads = used();
+  // The bot's own DM, report and feedback files as its counterpart sees them.
+  out.botdmCarol = await get("/api/uploads/abcdefabcdefabcd_botdm.png", auth("carol"));
+  out.botdmBob = await get("/api/uploads/abcdefabcdefabcd_botdm.png", auth("bob"));
+  out.botreportAdmin = await get("/api/uploads/bcdefabcdefabcde_botreport.png", auth("admin"));
+  // Tokens that no longer stand for a bot.
+  const chan = "/api/uploads/4444444444444444_chan.png";
+  for (const name of ["bot_revoked", "bot_banned", "bot_deleted", "bot_disabled", "bot_human"]) {
+    out[`chan ${name}`] = await get(chan, bot(name));
+    out[`chanHead ${name}`] = await get(chan, bot(name), "HEAD");
+  }
+  // How the header has to be written, and where a bot token is not taken.
+  const t = bots.bot_member.token;
+  const forms = {
+    unknown: { Authorization: "Bearer hb_nope" },
+    prefixOnly: { Authorization: "Bearer hb_" },
+    lowerScheme: { Authorization: `bearer ${t}` },
+    upperScheme: { Authorization: `BEARER ${t}` },
+    twoSpaces: { Authorization: `Bearer  ${t}` },
+    tab: { Authorization: `Bearer\t${t}` },
+    noScheme: { Authorization: t },
+    basic: { Authorization: `Basic ${t}` },
+    upperPrefix: { Authorization: `Bearer HB_${t.slice(3)}` },
+    truncated: { Authorization: `Bearer ${t.slice(0, -1)}` },
+    longer: { Authorization: `Bearer ${t}x` },
+    cookieOnly: { Cookie: `hichat_media=${t}` },
+    cookieAccess: { Cookie: `hichat_access=${t}` },
+    unknownWithCookie: { Authorization: "Bearer hb_nope", Cookie: media },
+    revokedWithCookie: { ...bot("bot_revoked"), Cookie: media },
+    botWithCookie: { ...bot("bot_outsider"), Cookie: media },
+    personWithBotCookie: { ...auth("carol"), Cookie: `hichat_media=${t}` },
+    query: {},
+  };
+  for (const [k, hs] of Object.entries(forms)) out[`botForm ${k}`] = await get(k === "query" ? `${chan}?token=${t}&access_token=${t}` : chan, hs);
+  out.botHead = await get(chan, bot("bot_member"), "HEAD");
+  out.botRange = await get(chan, { ...bot("bot_member"), Range: "bytes=0-3" });
+  out.botHeadOutsider = await get(chan, bot("bot_outsider"), "HEAD");
+  // Leaving the server ends the bot's access at once.
+  q(`DELETE FROM server_members WHERE server_id='s1' AND user_id='${member}'`);
+  q(`DELETE FROM user_roles WHERE server_id='s1' AND user_id='${member}'`);
+  out.botLeft = await get(chan, bot("bot_member"));
+  out.botUsedAtEnd = used();
 
   // ---- conditionals
   const lm = "Sun, 21 Dec 2025 10:00:00 GMT";

@@ -2,7 +2,8 @@
 // strict body, the username rules, the token that then authenticates),
 // listing them (game applications marked), revoking every token, and the
 // ownership transfer requests (create, list, decline, accept with a fresh
-// token, expiry, bots refused). Run once per server and diff.
+// token, expiry, bots refused), and logout-all sent with a bot token. Run
+// once per server and diff.
 // Usage: node contract/parity/bots.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { open } from "./harness.mjs";
@@ -15,7 +16,7 @@ const maskTokens = (s) => s.replace(/hb_[A-Za-z0-9_-]{43}/g, "hb_TOKEN").replace
   if (!ids.has(v)) ids.set(v, `X${ids.size}`);
   return `"${k}":"${ids.get(v)}"`;
 });
-const live = (s) => s.replace(/"(created_at|expires_at)":"20[^"]+"/g, '"$1":"<live>"');
+const live = (s) => s.replace(/"(created_at|expires_at|last_seen_at)":"20[^"]+"/g, '"$1":"<live>"');
 const sum = (r) => [r.status, anon(r.json?.error ?? null), r.json?.code ?? null, r.json?.correlation_id ? "cid" : null,
   r.json === null ? anon(r.text) : (r.json?.data === undefined ? "<no data>" : JSON.parse(live(maskTokens(anon(JSON.stringify(r.json.data)))))), r.text.endsWith("\n")];
 const bearer = (t) => ({ Authorization: `Bearer ${t}` });
@@ -47,8 +48,22 @@ try {
   out.listEmpty = sum(await call("GET", "/api/bots", undefined, as("carol")));
   out.listAsBot = sum(await call("GET", "/api/bots", undefined, bearer(token)));
 
-  // Transfers.
+  // logout-all with a bot token: the request has no bound session, so the
+  // body is never read (a malformed one is not a 400) and LogoutAllDevices
+  // runs: token_version raised, the bot offline with last_seen_at stamped,
+  // both cookies cleared, and the bot token itself still valid.
   const botId = first.json?.data?.bot?.id;
+  q(`UPDATE users SET status='online', last_seen_at=NULL WHERE id='${botId}'`);
+  q(`INSERT INTO sessions(id,user_id,refresh_token,expires_at) VALUES ('botsess','${botId}','bot-refresh-token',now() + interval '1 day')`);
+  const versionBefore = q(`SELECT token_version FROM users WHERE id='${botId}'`);
+  const la = await fetch(`http://127.0.0.1:${port}/api/auth/logout-all`, { method: "POST", headers: { ...bearer(token), "Content-Type": "application/json" }, body: "{" });
+  out.botLogoutAll = [la.status, la.headers.get("content-type"), await la.text(), la.headers.getSetCookie()];
+  out.botLogoutAllRow = q(`SELECT status, last_seen_at IS NOT NULL, token_version - ${versionBefore}, (SELECT count(*) FROM sessions WHERE user_id=u.id) FROM users u WHERE id='${botId}'`);
+  out.botAfterLogoutAll = sum(await call("GET", "/api/users/me", undefined, bearer(token)));
+  const la2 = await fetch(`http://127.0.0.1:${port}/api/auth/logout-all`, { method: "POST", headers: bearer(token) });
+  out.botLogoutAllAgain = [la2.status, await la2.text(), la2.headers.getSetCookie().length, q(`SELECT token_version - ${versionBefore} FROM users WHERE id='${botId}'`)];
+
+  // Transfers.
   const req = (bot, body, u = "alice") => call("POST", `/api/bots/${bot}/transfer-requests`, typeof body === "string" ? body : JSON.stringify(body), as(u));
   out.reqBot = sum(await call("POST", `/api/bots/${botId}/transfer-requests`, JSON.stringify({ recipient_username: "bob" }), bearer(token)));
   for (const [name, [bot, body, u]] of Object.entries({

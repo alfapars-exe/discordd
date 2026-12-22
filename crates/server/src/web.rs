@@ -73,6 +73,7 @@ pub struct App {
     pub e2ee: crate::e2ee::E2ee,
     pub spam: crate::spam::Spam,
     pub diagnostics: crate::diagnostics::Diagnostics,
+    pub frontend: crate::frontend::Frontend,
 }
 
 /// The domain services the handlers call.
@@ -96,6 +97,7 @@ pub struct Domains {
     pub e2ee: crate::e2ee::E2ee,
     pub spam: crate::spam::Spam,
     pub diagnostics: crate::diagnostics::Diagnostics,
+    pub frontend: crate::frontend::Frontend,
 }
 
 impl App {
@@ -106,7 +108,11 @@ impl App {
         state: crate::state::State,
         domains: Domains,
     ) -> Self {
-        let table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
+        let mut table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
+        // registerPprofRoutes: on the mux only with HICHAT_PPROF=1.
+        if domains.frontend.pprof {
+            table.extend(crate::pprof::ROUTES.iter().map(|r| (r.method, r.pattern)));
+        }
         App {
             mux: Mux::new(&table),
             handlers,
@@ -132,6 +138,7 @@ impl App {
             e2ee: domains.e2ee,
             spam: domains.spam,
             diagnostics: domains.diagnostics,
+            frontend: domains.frontend,
         }
     }
 }
@@ -382,7 +389,15 @@ fn safe_request_id(id: &str) -> bool {
 
 // ---------------------------------------------------------------- entry point
 
-pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Body> {
+pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Response<Body> {
+    // readRequest returned: the connection's deadlines (linger.rs) follow
+    // this request from here to the last byte of its response.
+    let turn = crate::linger::Turn::begin(&mut request);
+    // net/http refuses a malformed path before any handler or middleware.
+    // The answer carries Connection: close, so no unread body is waited for.
+    if let Some(refused) = crate::nethttp::refuse(&request) {
+        return turn.respond(refused).await;
+    }
     // RequestLogger passes WebSocket paths straight through: no request id.
     let socket = matches!(
         request.uri().path(),
@@ -435,6 +450,8 @@ pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Bo
                     )
                 }
             };
+            // RequestLogger's HTTPStatsSink: every request it logs.
+            crate::ops::http_stats::observe(res.status().as_u16());
             if res.status().is_server_error() {
                 crate::logx::unreported(res.status().as_u16());
             }
@@ -445,6 +462,7 @@ pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Bo
     // A WebSocket upgrade is hijacked in Go: gorilla writes the 101 itself,
     // without the headers the middleware set.
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        turn.hijacked();
         return response;
     }
     let headers = response.headers_mut();
@@ -454,7 +472,8 @@ pub async fn entry(State(app): State<Arc<App>>, request: Request) -> Response<Bo
     {
         headers.insert(HeaderName::from_static("x-request-id"), v);
     }
-    response
+    crate::nethttp::status_text(&mut response);
+    turn.respond(response).await
 }
 
 async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Response<Body> {
@@ -462,6 +481,11 @@ async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Respon
     // WebSocket upgrades bypass CORS; ws.CheckOrigin does its own validation.
     if path == "/ws" {
         return route(app, request, request_id).await;
+    }
+    // finalHandler: outside /api/ and /static/ a server with a web client
+    // answers with the invite page for crawlers or the client, without CORS.
+    if crate::frontend::handles(&app, &request) {
+        return crate::frontend::serve(&app, request, &request_id).await;
     }
     let headers = request.headers().clone();
     let method = request.method().clone();
@@ -585,7 +609,9 @@ async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Respo
             finish_unread(&mut request, res).await
         }
         Outcome::Route(index, params) => {
-            let route = &ROUTES[index];
+            let route = ROUTES
+                .get(index)
+                .unwrap_or_else(|| crate::pprof::route_at(index - ROUTES.len()));
             crate::logx::set_route(route.method, route.pattern);
             let ctx = Ctx {
                 request,
@@ -608,8 +634,35 @@ async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
         return finish_unread(&mut ctx.request, refusal).await;
     }
     match app.handlers.get(ctx.route.handler).copied() {
-        Some(handler) => handler(app.clone(), ctx).await,
+        Some(handler) => detached(handler(app, ctx)).await,
         None => not_ported(&ctx, ctx.route.handler),
+    }
+}
+
+/// Runs a handler the way net/http runs one: in its own task, to its end,
+/// whether or not the client is still there. hyper drops the request future
+/// when the client closes the connection mid-request; a handler polled
+/// inside that future would stop at whatever await it had reached, between
+/// a file write and its row, or between a committed delete and its event,
+/// audit row or cache invalidation. A Go handler goroutine keeps running
+/// (parity-notes/w6-conn.md has what its cancelled request context changes).
+///
+/// The task keeps the request's logx scope, and a panic is raised again
+/// here, so `entry`'s catch_unwind answers 500 and records it as before.
+async fn detached(work: HandlerFuture) -> Response<Body> {
+    let task = match crate::logx::current() {
+        Some(req) => tokio::spawn(crate::logx::scope(req, work)),
+        None => tokio::spawn(work),
+    };
+    match task.await {
+        Ok(res) => res,
+        Err(e) => match e.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            // Cancelled: only when the runtime is shutting down.
+            Err(_) => {
+                goresp::error_message(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            }
+        },
     }
 }
 
@@ -631,7 +684,14 @@ pub(crate) async fn finish_unread(
         .headers()
         .get(header::EXPECT)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
-    let close = if expects_continue {
+    // A body declared longer than the limit is not read at all
+    // (body.unreadDataSizeLocked; nothing of it has been read here).
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    let close = if expects_continue || declared.is_some_and(|n| n >= MAX_POST_HANDLER_READ as u64) {
         true
     } else {
         let body = std::mem::replace(request.body_mut(), Body::empty());
@@ -986,5 +1046,69 @@ mod tests {
         assert!(safe_request_id("contract-req.1:a_b"));
         assert!(!safe_request_id("bad id!"));
         assert!(!safe_request_id(&"a".repeat(129)));
+    }
+
+    #[tokio::test]
+    async fn a_handler_runs_to_its_end_when_its_request_is_dropped() {
+        // hyper drops the request future when the client goes away.
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let work: HandlerFuture = Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let _ = done.send("row written, event sent");
+            Response::new(Body::empty())
+        });
+        let request = detached(work);
+        tokio::select! {
+            _ = request => panic!("the handler cannot be done yet"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        assert_eq!(finished.await, Ok("row written, event sent"));
+    }
+
+    #[tokio::test]
+    async fn a_detached_handler_keeps_the_request_scope() {
+        let req = crate::logx::Request::new("rid-1".into(), "GET", "/api/x");
+        let res = crate::logx::scope(
+            req.clone(),
+            detached(Box::pin(async {
+                // A handler's own awaits stay inside the scope.
+                tokio::task::yield_now().await;
+                let seen = crate::logx::current().expect("request scope");
+                crate::logx::set_route("GET", "/api/x");
+                assert!(crate::logx::claim_request_error());
+                let mut res = Response::new(Body::empty());
+                *res.status_mut() = if Arc::ptr_eq(&seen, &crate::logx::current().unwrap()) {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::IM_A_TEAPOT
+                };
+                res
+            })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        // What the handler recorded is on the request the logger reads.
+        assert_eq!(req.route(), "GET /api/x");
+        assert!(req.error_reported());
+        // Outside a request (the WebSocket paths) there is no scope to keep.
+        let res = detached(Box::pin(async {
+            assert!(crate::logx::current().is_none());
+            Response::new(Body::empty())
+        }))
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_detached_handler_panic_reaches_the_recover_layer() {
+        let caught = AssertUnwindSafe(detached(Box::pin(async {
+            tokio::task::yield_now().await;
+            panic!("handler bug");
+        })))
+        .catch_unwind()
+        .await;
+        let payload = caught.expect_err("the panic is raised again");
+        // The payload entry's recover layer classifies ("string").
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"handler bug"));
     }
 }

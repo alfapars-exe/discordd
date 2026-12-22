@@ -448,7 +448,10 @@ async fn attempt_mute(
     });
     perm.set_bool(2, !muted);
     if !muted {
-        let roles = super::repo::channel_perms(&v.pool, user, channel).await?;
+        // currentVoicePermissions; Go returns the error as it is.
+        let roles = super::repo::channel_perms_fresh(&v.pool, user, channel)
+            .await
+            .map_err(|e| e.to_string())?;
         let sources: Vec<u64> = super::token::publish_sources(roles, false)
             .into_iter()
             .map(source_number)
@@ -560,7 +563,9 @@ pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: 
     }
     let mut moderated = false;
     if user != format!("{}:{channel}", super::MUSIC_BOT_USER_ID) {
-        moderated = match super::repo::channel_perms(&v.pool, user, channel).await {
+        // currentVoicePermissions: any error, the fence giving up included,
+        // counts as moderated.
+        moderated = match super::repo::channel_perms_fresh(&v.pool, user, channel).await {
             Ok(p) => v.check_connect(user, channel, p).is_err(),
             Err(_) => true,
         };

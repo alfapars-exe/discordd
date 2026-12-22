@@ -167,8 +167,10 @@ with SQL but not covered), panics.
 - `invalid message from client` and the legacy `WS connect: invalid
   token` write Rust's error text for syntax/field-type errors (as
   before).
-- Go `path` is the decoded `r.URL.Path`; Rust uses the raw path (differs
-  only for `%xx` paths). `HTTP_PANIC`'s `panic_type`/`stack` are not Go's.
+- `HTTP_PANIC`'s `panic_type`/`stack` are not Go's (`stack` is empty). The
+  `path` attribute is the decoded path on both servers
+  (`logx::unescape_path`); an earlier version of this note said Rust
+  logged the raw path.
 - Not routed (no Rust code path, or Go logs before `SetAppSink` / after
   it is cleared): startup repair and dependency warnings, owner-wait,
   directory creation, p2p calls, JoinChannel cleanup and MoveUser

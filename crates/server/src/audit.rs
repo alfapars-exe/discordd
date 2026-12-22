@@ -154,8 +154,16 @@ async fn writer(pool: PgPool, mut rx: mpsc::Receiver<Entry>, inner: Arc<Inner>) 
     }
 }
 
-/// userSnapshot: None when the user cannot be read.
-async fn snapshot(pool: &PgPool, user_id: &str) -> Option<Snapshot> {
+/// userSnapshot: None when the user cannot be read. The read is
+/// userRepo.GetByID, every column of it: a row Go cannot scan (a NULL
+/// status, an infinite platform_banned_at) gives no snapshot here either.
+/// `deadline` is persistAndBroadcast's snapshot context, two seconds for
+/// the actor and the target together.
+async fn snapshot(
+    pool: &PgPool,
+    user_id: &str,
+    deadline: tokio::time::Instant,
+) -> Option<Snapshot> {
     let read = async {
         let mut conn = pool.acquire().await.ok()?;
         crate::auth::repo::user_by_id(&mut conn, user_id)
@@ -163,7 +171,7 @@ async fn snapshot(pool: &PgPool, user_id: &str) -> Option<Snapshot> {
             .ok()
             .flatten()
     };
-    let user = tokio::time::timeout(SNAPSHOT_TIMEOUT, read).await.ok()??;
+    let user = tokio::time::timeout_at(deadline, read).await.ok()??;
     Some(Snapshot {
         id: user.id,
         username: user.username,
@@ -174,15 +182,16 @@ async fn snapshot(pool: &PgPool, user_id: &str) -> Option<Snapshot> {
 
 /// persistAndBroadcast.
 async fn persist(pool: &PgPool, mut entry: Entry) {
+    let deadline = tokio::time::Instant::now() + SNAPSHOT_TIMEOUT;
     if entry.actor_snapshot.is_none()
         && let Some(id) = &entry.actor_user_id
     {
-        entry.actor_snapshot = snapshot(pool, id).await;
+        entry.actor_snapshot = snapshot(pool, id, deadline).await;
     }
     if entry.target_snapshot.is_none()
         && let Some(id) = &entry.target_user_id
     {
-        entry.target_snapshot = snapshot(pool, id).await;
+        entry.target_snapshot = snapshot(pool, id, deadline).await;
     }
     let id = crate::auth::repo::random_hex(8);
     let inserted = sqlx::query(concat!(

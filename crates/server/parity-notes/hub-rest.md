@@ -45,29 +45,33 @@ Checked: every `hub.Broadcast*`, `hub.DisconnectUser`, `DisconnectSession`,
 server/handlers was mapped to its route. The ones whose Rust code lives in
 these directories are all in the table above. The MFA paths, change e-mail,
 admin unban and set-admin, feedback and report status, user notes and the
-profile showcase have none. Calls whose routes are elsewhere or not ported:
-devices (`devices/mod.rs` HUB TODOs, not in this task), reminders
-(msgextras), media labels (media), the spam inbox and server ownership
-transfer (not ported, 501), admin server delete and admin user delete (501),
-bot removal (501), the online-friend notifier (driven by the hub's presence,
-not ported), and `UpdatePresence` (no caller in Go).
+profile showcase have none. Calls whose routes are elsewhere were not ported
+on this branch and are done now: devices, DMs, groups, messages and reminders
+(multipart-sends.md), media labels (voice.md), the spam inbox, server
+ownership transfer, admin server delete, admin user delete and application
+removal (w2-misc.md), bot revoke and transfer (w2-misc.md). Still open: the
+online-friend notifier (driven by the hub's presence, not ported, see
+`hub/presence.rs`). `UpdatePresence` has no caller in Go.
 
 ## Parity result
 
 `hub-rest.mjs`: identical against Go (ports 9210/9211). Frames that carry
 `dm_sequence` (the durable DM outbox: the trigger-written
 `dm_channel_status_change` and the dm_request `notification_create` that
-accepting a friend with a pending DM produces) are filtered out: Go sends
-them from its DM delivery worker, and the Rust DM worker does not publish yet
-(the dms domain's own HUB TODO in `dms/delivery.rs`).
+accepting a friend with a pending DM produces) are filtered out by the
+script. When it was written the Rust DM worker did not publish. It does now
+(`dms/delivery.rs`, dms.md), and `dms.mjs` compares the DM worker's frames; the filter
+in `hub-rest.mjs` was left as it is.
 
-Other scripts run on the same build: friends, users, profile, notifications,
-account, mfa-login, lifecycle, admin-badges-users, admin, uploads-expressions,
-server-events and ws are identical. uploads-avatar (Go's cached user leaves an
-old wallpaper file, uploads.md) and email (`Accept-Encoding: gzip`,
-email-notify-export.md) show only their documented differences. path-ids
-differs only on group-DM routes (rate-limit wording and a 500 where Go
-answers 429). No file of that domain changed here; this was not compared
+Other scripts run on the same build, at the time: friends, users, profile,
+notifications, account, mfa-login, lifecycle, admin-badges-users, admin,
+uploads-expressions, server-events and ws were identical. uploads-avatar
+(Go's cached user left an old wallpaper file, uploads.md) and email
+(`Accept-Encoding: gzip`, email-notify-export.md) showed only their
+documented differences; both are closed since (perf.md, w2-misc.md).
+path-ids differed only on group-DM routes (rate-limit wording and a 500
+where Go answers 429); later notes list only the 30-vs-31-second wording
+(files.md). No file of that domain changed here; this was not compared
 against a build of the base commit.
 
 Covered: friend request create/accept (with a pending DM and both settles),
@@ -97,21 +101,26 @@ settled ids. Both use the same helpers as the covered paths.
   Rust, where Go would still send its struct. The anniversary actor's
   `created_at` comes from the row as micros; Go parses `CAST(created_at AS
   TEXT)` and falls back to the zero time when that fails to parse.
-- The game-activity `RelationshipChanged` / `PolicyChanged` calls stay
-  no-ops (game activity is not ported). Voice disconnects (`voiceKit`) stay
-  no-ops (voice is not ported).
-- The HTTP user cache invalidation has no counterpart (Rust has no user cache).
+
+Closed since this note was written:
+
+- The game-activity `RelationshipChanged` / `PolicyChanged` calls reach the
+  game activity service (game.md).
+- Voice disconnects: `hub::publish::disconnect_user` also disconnects the
+  user's voice session (voice.md).
+- The HTTP user cache and its invalidation are ported (perf.md).
 
 ## HUB TODOs left
 
-None in the files of this task. Outside them: `src/audit.rs` (`audit_event`,
-listed in hub.md), and the dms, groups, messages and msgextras spots, which
-belong to other agents.
+None. `audit_event` is broadcast from `src/audit.rs` to the online members
+who may view the audit log, and the dms, groups, messages and msgextras
+spots are done (multipart-sends.md).
 
 ## Left 501
 
-Nothing new. Admin hard delete of a user and bot/application removal (where
-Go also calls `DisconnectUser`) are not ported and stay 501.
+Nothing. Admin hard delete of a user and bot/application removal (where
+Go also calls `DisconnectUser`) were ported later (w2-misc.md) and call
+`publish::disconnect_user`.
 
 ## Shared files changed
 

@@ -291,9 +291,14 @@ pub async fn screen_share(
             "must be in the voice channel to screen share",
         ));
     }
-    let perms = super::repo::channel_perms(&v.pool, user, channel)
+    // currentVoicePermissions: Go returns the resolver's error as it is, so
+    // the fence giving up is the bare ErrForbidden (403 "forbidden").
+    let perms = super::repo::channel_perms_fresh(&v.pool, user, channel)
         .await
-        .map_err(internal)?;
+        .map_err(|e| match e {
+            crate::permcache::FreshError::Superseded => GoError::bare(Sentinel::Forbidden),
+            crate::permcache::FreshError::Read(text) => internal(text),
+        })?;
     if !perm::has(perms, STREAM) {
         return Err(GoError::new(
             Sentinel::Forbidden,

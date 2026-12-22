@@ -62,13 +62,14 @@ Nothing in this domain answers 501.
 
 ## Known differences
 
-- **No 30-second channel permission cache.** Go resolves channel permissions
-  through `permCacheTTL = 30s` (and the 5-second gate cache), invalidated only
-  by writes made through the server. Saved (create and the read re-check),
-  `Reminder.Create` and `Search` in Go may therefore act on permissions up to
-  30 seconds old after a change written behind the server's back; Rust reads
-  them on every call. The parity script's three `settle()` waits exist only to
-  hide this.
+- **Channel permission cache.** No longer a difference. Go resolves channel
+  permissions through `permCacheTTL = 30s` (and the 5-second gate cache),
+  invalidated only by writes made through the server. Rust has the same
+  caches now (`perf.md`): Saved (create and the read re-check) and
+  `Reminder.Create` read through `permcache::channel`, and Search resolves
+  uncached, as Go's pass-through does. The parity script's three `settle()`
+  waits (31 s each) were written when Rust had no cache; the script still
+  has them.
 - **Link preview fetch:** no `Accept-Encoding: gzip` (Go's transport asks for
   gzip and decodes it; Rust sends no Accept-Encoding, so the bytes parsed are the
   same); TLS roots are the webpki (Mozilla) set, not the system store; host
@@ -81,8 +82,9 @@ Nothing in this domain answers 501.
 - **Panics** in the preview worker are not turned into 500
   `PREVIEW_INTERNAL`: a panic on the fetch thread would answer 502
   `PREVIEW_UPSTREAM`.
-- **Logs:** no `app_logs` diagnostics rows for 5xx answers (as elsewhere in
-  the port); warnings go to stderr.
+- **Logs:** the 5xx diagnostics rows and the `service.link_preview`,
+  `service.saved`, `service.search` and `message_reminders` records reach
+  `app_logs` since the logging port (`logging.md`).
 - **Query values with invalid UTF-8** reach `Search` and `Saved.List` lossily
   (`query_get`); `LinkPreview.Get` keeps the raw bytes, as Go does.
 
