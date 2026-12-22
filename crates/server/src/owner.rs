@@ -65,9 +65,7 @@ pub struct Holder {
 /// One attempt. Returns the owning connection, which must be kept open for as
 /// long as the service runs: closing it releases the lock.
 pub async fn acquire(options: &PgConnectOptions) -> Result<PgConnection, OwnerError> {
-    let mut conn = PgConnection::connect_with(options)
-        .await
-        .map_err(OwnerError::Db)?;
+    let mut conn = crate::db::connect(options).await.map_err(OwnerError::Db)?;
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(7341982,30)")
         .fetch_one(&mut conn)
         .await

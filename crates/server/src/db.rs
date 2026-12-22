@@ -2,49 +2,93 @@
 //!
 //! Go refuses anything but verified TLS with a client certificate, and names its
 //! sessions `hichat` in UTC. The stale-owner reclaim in `owner.rs` matches on that
-//! application name, so a Rust instance must use exactly the same one.
+//! application name, so a Rust instance must use exactly the same one. The DSN and
+//! the TLS material are read in `pgconfig.rs`.
 
-use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-use std::str::FromStr;
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
+use sqlx::{Connection, PgPool};
 use std::time::Duration;
 
 pub const APPLICATION_NAME: &str = "hichat";
 
-#[derive(Debug)]
-pub struct ConfigError(pub &'static str);
+/// openPostgres's cfg.ConnectTimeout, for each attempt of every connection.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-impl std::fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+/// A connection outside the pool, within the connect timeout.
+pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, sqlx::Error> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect_with(options)).await {
+        Ok(result) => result,
+        Err(_) => Err(sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connect timeout",
+        ))),
     }
 }
 
-/// Parses the DSN with the same requirements as Go: sslmode=verify-full plus
-/// sslrootcert, sslcert and sslkey. Errors never echo the DSN (it holds credentials).
-pub fn connect_options(dsn: &str) -> Result<PgConnectOptions, ConfigError> {
-    let query = dsn.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let param = |name: &str| {
-        query.split('&').find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
-            (key == name && !value.is_empty()).then_some(value)
-        })
-    };
-    if param("sslmode") != Some("verify-full")
-        || param("sslrootcert").is_none()
-        || param("sslcert").is_none()
-        || param("sslkey").is_none()
-    {
-        return Err(ConfigError(
-            "PostgreSQL requires sslmode=verify-full, sslrootcert, sslcert and sslkey",
-        ));
+/// pingPostgresWithRetry: three attempts, the last two only after a failure
+/// that can pass by itself. The error is openPostgres's. (The pool would not
+/// say why it failed: it retries a refused connection until its own timeout.)
+pub async fn ping_with_retry(options: &PgConnectOptions) -> Result<(), String> {
+    let mut attempt = 1;
+    loop {
+        let category = match ping(options).await {
+            Ok(()) => return Ok(()),
+            Err(category) => category,
+        };
+        if attempt == 3
+            || !matches!(
+                category,
+                "network_timeout" | "network_connection" | "server_unavailable"
+            )
+        {
+            return Err(format!(
+                "PostgreSQL connection failed ({category}); check TLS, credentials and reachability"
+            ));
+        }
+        eprintln!(
+            "WARN PostgreSQL startup connection retry attempt={} category={category}",
+            attempt + 1
+        );
+        tokio::time::sleep(Duration::from_millis(500) * attempt).await;
+        attempt += 1;
     }
-    let options = PgConnectOptions::from_str(dsn)
-        .map_err(|_| ConfigError("invalid PostgreSQL connection configuration"))?;
-    Ok(options
-        .ssl_mode(PgSslMode::VerifyFull)
-        .application_name(APPLICATION_NAME)
-        .options([("timezone", "UTC")]))
+}
+
+async fn ping(options: &PgConnectOptions) -> Result<(), &'static str> {
+    // Looked up on its own first: the resolver's error is an io::Error like
+    // any other once it comes out of sqlx.
+    if tokio::net::lookup_host((options.get_host(), options.get_port()))
+        .await
+        .is_err()
+    {
+        return Err("dns_lookup");
+    }
+    let conn = connect(options).await.map_err(|e| failure_code(&e))?;
+    let _ = conn.close().await;
+    Ok(())
+}
+
+/// postgresConnectFailureCode: a fixed category, never the driver's text.
+fn failure_code(err: &sqlx::Error) -> &'static str {
+    match err {
+        sqlx::Error::Database(e) => match e.code().as_deref() {
+            Some("28P01" | "28000") => "authentication",
+            Some("3D000") => "database_missing",
+            Some("53300" | "57P03") => "server_unavailable",
+            _ => "server_rejected",
+        },
+        sqlx::Error::Io(e) => match e.get_ref().and_then(|e| e.downcast_ref()) {
+            Some(rustls::Error::InvalidCertificate(_)) => "tls_certificate",
+            // crypto/tls wraps the server's alert in a net.OpError.
+            Some(rustls::Error::AlertReceived(_)) => "network_connection",
+            Some(_) => "connection_unknown",
+            None if e.kind() == std::io::ErrorKind::TimedOut => "network_timeout",
+            // Anything else the system reports is a net.OpError in Go.
+            None if e.raw_os_error().is_some() => "network_connection",
+            None => "connection_unknown",
+        },
+        _ => "connection_unknown",
+    }
 }
 
 /// postgresPoolLimits: POSTGRES_MAX_OPEN_CONNS (default 8) and
@@ -83,16 +127,13 @@ pub fn max_idle_time(env: impl Fn(&str) -> Option<String>) -> Result<Duration, S
     }
 }
 
-pub async fn pool(
-    options: PgConnectOptions,
-    max_open: u32,
-    idle_timeout: Duration,
-) -> Result<PgPool, sqlx::Error> {
+/// The pool. Its first connection is opened by its first query.
+pub fn pool(options: PgConnectOptions, max_open: u32, idle_timeout: Duration) -> PgPool {
     PgPoolOptions::new()
         .max_connections(max_open)
         .max_lifetime(Duration::from_secs(30 * 60))
         .idle_timeout(idle_timeout)
-        .acquire_timeout(Duration::from_secs(10))
+        .acquire_timeout(CONNECT_TIMEOUT)
         // pgx stdlib's Conn.ResetSession (Go's database/sql driver) pings a
         // pooled connection only when it sat idle for more than a second.
         // sqlx's default pings on every checkout: one extra round trip per
@@ -101,13 +142,12 @@ pub async fn pool(
         .before_acquire(|conn, meta| {
             Box::pin(async move {
                 if needs_ping(meta.idle_for) {
-                    sqlx::Connection::ping(conn).await?;
+                    conn.ping().await?;
                 }
                 Ok(true)
             })
         })
-        .connect_with(options)
-        .await
+        .connect_lazy_with(options)
 }
 
 /// A connection checked out of the pool.
@@ -152,19 +192,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refuses_dsn_without_verified_tls() {
-        for dsn in [
-            "postgres://u:p@127.0.0.1/db",
-            "postgres://u:p@127.0.0.1/db?sslmode=require&sslrootcert=a&sslcert=b&sslkey=c",
-            "postgres://u:p@127.0.0.1/db?sslmode=verify-full&sslrootcert=a&sslcert=b",
-            "postgres://u:p@127.0.0.1/db?sslmode=verify-full&sslrootcert=&sslcert=b&sslkey=c",
-        ] {
-            let err = connect_options(dsn).unwrap_err();
-            assert!(!err.0.contains("u:p"), "error must not leak credentials");
-        }
-    }
-
-    #[test]
     fn pings_only_after_a_second_idle() {
         assert!(!needs_ping(Duration::ZERO));
         assert!(!needs_ping(Duration::from_millis(1000)));
@@ -190,12 +217,27 @@ mod tests {
     }
 
     #[test]
-    fn accepts_verified_tls_and_sets_session_identity() {
-        let options = connect_options(
-            "postgres://u:p@127.0.0.1:5432/db?sslmode=verify-full&sslrootcert=a&sslcert=b&sslkey=c",
-        )
-        .unwrap();
-        assert_eq!(options.get_application_name(), Some(APPLICATION_NAME));
-        assert_eq!(options.get_options(), Some("-c timezone=UTC"));
+    fn failures_have_go_s_categories() {
+        use std::io::{Error, ErrorKind};
+        let io = |e: Error| failure_code(&sqlx::Error::Io(e));
+        let tls = |e: rustls::Error| io(Error::new(ErrorKind::InvalidData, e));
+        assert_eq!(
+            tls(rustls::CertificateError::UnknownIssuer.into()),
+            "tls_certificate"
+        );
+        assert_eq!(
+            tls(rustls::Error::AlertReceived(
+                rustls::AlertDescription::UnknownCA
+            )),
+            "network_connection"
+        );
+        assert_eq!(tls(rustls::Error::DecryptError), "connection_unknown");
+        assert_eq!(io(ErrorKind::TimedOut.into()), "network_timeout");
+        assert_eq!(io(Error::from_raw_os_error(1)), "network_connection");
+        assert_eq!(io(ErrorKind::UnexpectedEof.into()), "connection_unknown");
+        assert_eq!(
+            failure_code(&sqlx::Error::Tls("server does not support TLS".into())),
+            "connection_unknown"
+        );
     }
 }
