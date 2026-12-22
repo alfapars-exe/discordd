@@ -20,6 +20,9 @@
 //!   and its binding when an answer accepts it.
 //! - [`ReadyGate`]: kept up to date here, where each of its three
 //!   conditions changes.
+//! - what the server says of our own track (room.go:1144-1149, 1276-1314):
+//!   its mutes, the resync of a mute flag that differs, and
+//!   TrackUnpublished ([`Engine::unpublish_track`]).
 //!
 //! Not here yet (plan-v2 §8.6-8.8, step 12): the recovery worker, once
 //! claimed, ends at once the way Go's ends when it gives up
@@ -32,7 +35,8 @@ use super::super::service::CallerCtx;
 use super::pc::{PcEvents, PcParams, PcTransport, RegistryHook};
 use super::proto::{
     self, CandidateInit, ClientConfiguration, IceServer, JoinResponse, LeaveRequest,
-    ReconnectResponse, RegionInfo, Response, SessionDescription, TrackInfo, TrickleRequest,
+    ParticipantInfo, ReconnectResponse, RegionInfo, Response, SessionDescription, TrackInfo,
+    TrickleRequest,
 };
 use super::pump::ReadyGate;
 use super::track::MusicTrack;
@@ -58,6 +62,8 @@ pub const ERR_CONNECTION_TIMEOUT: &str = "could not connect after timeout";
 /// ErrNoPeerConnection, ErrTrackPublishTimeout (errors.go).
 pub const ERR_NO_PEER_CONNECTION: &str = "peer connection not established";
 pub const ERR_TRACK_PUBLISH_TIMEOUT: &str = "timed out publishing track";
+/// ErrCannotFindTrack (errors.go).
+const ERR_CANNOT_FIND_TRACK: &str = "could not find the track";
 /// trackPublishTimeout (localparticipant.go).
 const TRACK_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after Close the socket stays open for the server's answer to
@@ -439,7 +445,8 @@ pub trait EngineEvents: Send + Sync + 'static {
     /// right after (Room.OnDisconnected's cleanup, room.go:1063-1072).
     fn on_disconnected(&self, reason: i32);
     /// Every other message, for the room's own state (participant updates,
-    /// mutes, unpublished tracks, room updates).
+    /// mutes, unpublished tracks, room updates), after the engine has acted
+    /// on what it says of our own track.
     fn on_message(&self, _message: &Response) {}
     /// OnMediaTrack: a remote track of the subscriber connection.
     fn on_media_track(&self, _track: Arc<dyn TrackRemote>) {}
@@ -503,11 +510,23 @@ pub struct Engine {
     publisher_generation: StdMutex<u64>,
     /// The published track and its sender on the current publisher.
     local: StdMutex<Option<LocalTrack>>,
+    /// LocalParticipant's publication, which outlives a publisher
+    /// connection: PublishTrack makes it, TrackUnpublished removes it.
+    publication: StdMutex<Option<Publication>>,
+    /// Our own participant's sid and identity, as last told.
+    own: StdMutex<(String, String)>,
 }
 
 struct LocalTrack {
     track: Arc<MusicTrack>,
     sender: Arc<dyn RtpSender>,
+}
+
+/// LocalTrackPublication, as far as the server's messages reach it.
+struct Publication {
+    sid: String,
+    muted: bool,
+    track: Arc<MusicTrack>,
 }
 
 impl Engine {
@@ -533,6 +552,8 @@ impl Engine {
             gate,
             publisher_generation: StdMutex::new(0),
             local: StdMutex::new(None),
+            publication: StdMutex::new(None),
+            own: StdMutex::default(),
         })
     }
 
@@ -603,10 +624,84 @@ impl Engine {
         let answer = tokio::time::timeout(TRACK_PUBLISH_TIMEOUT, published).await;
         self.unregister_track_published(track.cid());
         match answer {
-            Ok(Ok(info)) => Ok(info.unwrap_or_default()),
+            Ok(Ok(info)) => {
+                let info = info.unwrap_or_default();
+                *lock(&self.publication) = Some(Publication {
+                    sid: info.sid.clone(),
+                    muted: info.muted,
+                    track: track.clone(),
+                });
+                Ok(info)
+            }
             // The sender of the listener is dropped with the engine only.
             Ok(Err(_)) | Err(_) => Err(ERR_TRACK_PUBLISH_TIMEOUT.to_string()),
         }
+    }
+
+    /// OnTrackRemoteMuted (room.go:1299-1307): only the flag. Sending goes
+    /// on, in Go as well.
+    fn track_remote_muted(&self, sid: &str, muted: bool) {
+        if let Some(p) = lock(&self.publication).as_mut()
+            && p.sid == sid
+        {
+            p.muted = muted;
+        }
+    }
+
+    /// OnParticipantUpdate for ourselves (room.go:1144-1149).
+    async fn participants_updated(&self, list: &[ParticipantInfo]) {
+        for p in list {
+            let ours = {
+                let own = lock(&self.own);
+                p.sid == own.0 || p.identity == own.1
+            };
+            if ours {
+                self.own_updated(p).await;
+            }
+        }
+    }
+
+    /// LocalParticipant.updateInfo (localparticipant.go:748-761): a track
+    /// the server has with another mute flag than ours is told ours. Go
+    /// does it for an outdated update too.
+    async fn own_updated(&self, info: &ParticipantInfo) {
+        *lock(&self.own) = (info.sid.clone(), info.identity.clone());
+        for t in &info.tracks {
+            let muted = match lock(&self.publication).as_ref() {
+                Some(p) if p.sid == t.sid => p.muted,
+                _ => continue,
+            };
+            if muted != t.muted {
+                let _ = self.signal.send(&proto::mute(&t.sid, muted)).await;
+            }
+        }
+    }
+
+    /// UnpublishTrack (localparticipant.go:675-705), which only the
+    /// server's TrackUnpublished calls: the sender is removed, which
+    /// unbinds the track, then a new offer goes out whatever came of that,
+    /// and the track ends. Nothing publishes it again: the gate stays shut
+    /// and the stall watchdog ends the song.
+    async fn unpublish_track(&self, sid: &str) -> Result<(), String> {
+        let publication = {
+            let mut p = lock(&self.publication);
+            if !p.as_ref().is_some_and(|p| p.sid == sid) {
+                return Err(ERR_CANNOT_FIND_TRACK.to_string());
+            }
+            p.take()
+        };
+        let transport = self.publisher().await.ok_or(ERR_NO_PEER_CONNECTION)?;
+        let local = lock(&self.local).take();
+        self.gate.bound.store(false, Ordering::SeqCst);
+        let removed = match &local {
+            Some(l) => transport.remove_track(&l.sender).await,
+            None => Ok(()),
+        };
+        transport.negotiate();
+        if let Some(p) = publication {
+            p.track.close();
+        }
+        removed
     }
 
     /// What pion does inside SetRemoteDescription(answer) for a sender that
@@ -813,11 +908,28 @@ impl Engine {
             }
             Response::Leave(l) => self.on_leave(l),
             Response::RefreshToken(t) => self.manager.set_token(&t),
-            Response::RoomMoved(m) => {
-                self.manager.set_token(&m.token);
-                self.events.on_message(&Response::RoomMoved(m));
+            other => {
+                match &other {
+                    Response::Update(list) => self.participants_updated(list).await,
+                    Response::Mute(sid, muted) => self.track_remote_muted(sid, *muted),
+                    Response::TrackUnpublished(sid) => {
+                        if let Err(e) = self.unpublish_track(sid).await {
+                            eprintln!(
+                                "ERROR {LOG} could not unpublish track err={e:?} track_id={sid}"
+                            );
+                        }
+                    }
+                    Response::RoomMoved(m) => {
+                        self.manager.set_token(&m.token);
+                        if let Some(p) = &m.participant {
+                            self.participants_updated(std::slice::from_ref(p)).await;
+                        }
+                        self.participants_updated(&m.other_participants).await;
+                    }
+                    _ => {}
+                }
+                self.events.on_message(&other);
             }
-            other => self.events.on_message(&other),
         }
         Ok(())
     }
@@ -829,6 +941,9 @@ impl Engine {
             eprintln!("DEBUG {LOG} could not configure err={e:?}");
             return;
         }
+        if let Some(p) = &join.participant {
+            self.own_updated(p).await;
+        }
         self.events.on_room_joined(&join);
         self.start_signal();
         if (!join.subscriber_primary || join.fast_publish)
@@ -837,6 +952,11 @@ impl Engine {
             p.negotiate();
         }
         if restarting {
+            // OnRestarted updates our own participant once more
+            // (room.go:1100).
+            if let Some(p) = &join.participant {
+                self.own_updated(p).await;
+            }
             self.events.on_restarted(&join);
         }
     }
@@ -1458,6 +1578,10 @@ mod tests {
         /// Our Leave is answered.
         answer_leave: AtomicBool,
         requests: StdMutex<Vec<&'static str>>,
+        /// The track is published muted.
+        muted: AtomicBool,
+        /// The offers and the mutes, as lk_room_go_vectors.txt has them.
+        told: StdMutex<Vec<String>>,
         remote_tracks: Arc<AtomicUsize>,
         gone: Notify,
     }
@@ -1495,6 +1619,24 @@ mod tests {
         String::from_utf8(field(b, n).unwrap_or_default().1).unwrap()
     }
 
+    /// "offer" without an audio section, else its direction and how many
+    /// msid and ssrc lines it has (tools/lk-room-vectors.go).
+    fn audio_section(sdp: &str) -> String {
+        let Some((_, audio)) = sdp.split_once("m=audio") else {
+            return "offer".to_string();
+        };
+        let audio = audio.split("\r\nm=").next().unwrap();
+        let dirs = ["a=sendrecv", "a=recvonly", "a=sendonly", "a=inactive"];
+        let dir = audio.lines().find(|l| dirs.contains(l)).unwrap_or("a=");
+        let count = |p: &str| audio.lines().filter(|l| l.starts_with(p)).count();
+        format!(
+            "offer:{}:{}:{}",
+            &dir[2..],
+            count("a=msid:"),
+            count("a=ssrc:")
+        )
+    }
+
     /// The server's end of one connection: candidates go to the client.
     struct ServerPc {
         target: &'static str,
@@ -1521,7 +1663,7 @@ mod tests {
         format!(r#"{{"{kind}":{{"type":"{kind}","sdp":{sdp}}}}}"#)
     }
 
-    const JOIN: &str = r#"{"join":{"room":{"name":"r"},"participant":{"sid":"PA_x"},"subscriberPrimary":true,"fastPublish":true}}"#;
+    const JOIN: &str = r#"{"join":{"room":{"name":"r"},"participant":{"sid":"PA_x","identity":"bot"},"subscriberPrimary":true,"fastPublish":true}}"#;
 
     /// Serves one signal connection as LiveKit does: Join, the subscriber's
     /// offer with a data channel (unless `silent`), answers, trickle.
@@ -1576,6 +1718,7 @@ mod tests {
                 if let Some((_, sd)) = field(&m, 1) {
                     let audio = string(&sd, 2).contains("m=audio");
                     say(if audio { "audio-offer" } else { "offer" });
+                    lock(&fake.told).push(audio_section(&string(&sd, 2)));
                     let sd = RTCSessionDescription::offer(string(&sd, 2)).unwrap();
                     if silent {
                         continue;
@@ -1603,9 +1746,13 @@ mod tests {
                 } else if let Some((_, a)) = field(&m, 4) {
                     say("add-track");
                     let cid = string(&a, 1);
+                    let muted = fake.muted.load(Ordering::SeqCst);
                     let _ = tx.send(format!(
-                        r#"{{"trackPublished":{{"cid":"{cid}","track":{{"sid":"TR_srv"}}}}}}"#
+                        r#"{{"trackPublished":{{"cid":"{cid}","track":{{"sid":"TR_srv","muted":{muted}}}}}}}"#
                     ));
+                } else if let Some((_, m)) = field(&m, 5) {
+                    let muted = field(&m, 2).is_some_and(|f| f.0 == 1);
+                    lock(&fake.told).push(format!("mute:{}:{muted}", string(&m, 1)));
                 } else if field(&m, 8).is_some() {
                     say("leave");
                     if fake.answer_leave.load(Ordering::SeqCst) {
@@ -1719,6 +1866,57 @@ mod tests {
         until("the gate shuts", || gate(&e) == (false, false, false)).await;
         assert_eq!(room.0.load(Ordering::SeqCst), 0);
         track.close();
+    }
+
+    /// The server's messages about our own track, frame by frame against
+    /// the SDK (tools/lk-room-vectors.go): what each makes us send, and
+    /// whether the track is bound, published and muted after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_servers_word_on_our_track_matches_go() {
+        let vectors = include_str!("../../../tests/lk_room_go_vectors.txt");
+        let mut steps = 0;
+        for scenario in vectors.split("scenario\t").skip(1) {
+            let mut lines = scenario.lines();
+            let head: Vec<&str> = lines.next().unwrap().split('\t').collect();
+            let (f, url, out) = fake(false).await;
+            f.muted.store(head[1] == "true", Ordering::SeqCst);
+            f.hold.store(head[2] == "true", Ordering::SeqCst);
+            let (e, _) = engine(&url, TEN);
+            e.join(&CallerCtx::default()).await.unwrap();
+            let track = MusicTrack::new(Box::new(Plain));
+            e.publish_track(&track).await.unwrap();
+            until("the audio offer", || {
+                lock(&f.requests).contains(&"audio-offer")
+            })
+            .await;
+            if head[2] == "false" {
+                until("the binding", || gate(&e).2).await;
+            }
+            lock(&f.told).clear();
+            for line in lines {
+                let want: Vec<&str> = line.split('\t').collect();
+                match want[1] {
+                    "release" => f.hold.store(false, Ordering::SeqCst),
+                    frame => out.send(frame.to_string()).unwrap(),
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let told = std::mem::take(&mut *lock(&f.told)).join(",");
+                let state = lock(&e.publication)
+                    .as_ref()
+                    .map_or("-".to_string(), |p| p.muted.to_string());
+                let got = [&told, &gate(&e).2.to_string(), &state].map(|s| s.to_string());
+                assert_eq!(got, want[2..], "{}: {line}", head[0]);
+                steps += 1;
+            }
+            // Its writer has ended with it.
+            assert_eq!(track.is_closed(), scenario.contains("trackUnpublished"));
+            if scenario.contains("tok2") {
+                assert_eq!(lock(&e.manager.0).token, "tok2");
+            }
+            e.disconnect().await;
+            track.close();
+        }
+        assert_eq!(steps, 21);
     }
 
     /// An answer that refuses the track binds nothing (rtpsender.go:301-375

@@ -727,6 +727,15 @@ impl PcTransport {
         Ok(sender)
     }
 
+    /// RemoveTrack (peerconnection.go:2519-2544): the sender is stopped and
+    /// its transceiver only receives from the next offer on.
+    pub async fn remove_track(&self, sender: &Arc<dyn RtpSender>) -> Result<(), String> {
+        self.pc.remove_track(sender).await.map_err(|e| match e {
+            webrtc::error::Error::ErrConnectionClosed => format!("InvalidStateError: {e}"),
+            e => e.to_string(),
+        })
+    }
+
     pub async fn set_configuration(&self, c: RTCConfiguration) -> Result<(), String> {
         self.pc
             .set_configuration(c)

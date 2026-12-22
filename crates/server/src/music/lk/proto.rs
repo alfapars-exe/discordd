@@ -753,7 +753,6 @@ pub fn add_track(r: &AddTrackRequest) -> Vec<u8> {
 }
 
 /// SignalRequest{mute}.
-#[allow(dead_code)] // the room's own state: server mutes and unpublished tracks (plan-v2 step 11)
 pub fn mute(sid: &str, muted: bool) -> Vec<u8> {
     let mut f = Fields::default();
     f.set_str(1, sid);
@@ -1097,7 +1096,7 @@ pub struct RoomMoved {
 }
 
 /// A SignalResponse: the member of its oneof.
-#[allow(dead_code)] // the room's own state: server mutes and unpublished tracks (plan-v2 step 11)
+#[allow(dead_code)] // a decoded message is complete; the tests compare it with Go's
 #[derive(Debug, Clone)]
 pub enum Response {
     Join(JoinResponse),

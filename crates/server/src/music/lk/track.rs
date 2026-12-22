@@ -163,7 +163,13 @@ impl MusicTrack {
         TrackOutput::new(self.writer.clone(), WriterChannel(self.packets.clone()))
     }
 
-    /// The room is left: ends both tasks. A pump thread that waits for a
+    #[cfg(test)]
+    pub fn is_closed(&self) -> bool {
+        lock(&self.tasks).is_empty()
+    }
+
+    /// The room is left, or the server has unpublished the track: ends both
+    /// tasks. A pump thread that waits for a
     /// slot is released at once and its packets go nowhere.
     pub fn close(&self) {
         lock(&self.waiting).take();
