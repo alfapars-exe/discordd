@@ -319,8 +319,10 @@ async fn run() {
         },
     )
     .await;
-    // startMaintenanceSweeper: once now, then hourly.
-    let mut maintenance_sweeper = Worker::new(maintenance::start(pool.clone()));
+    // startMaintenanceSweeper: once now, then hourly. Its stop starts no
+    // new sweep; a running one goes on (maintenance.go:216-227).
+    let mut maintenance_sweeper =
+        Worker::cancel_only(|stop| maintenance::start(pool.clone(), stop));
     // Stopped with the process, as Go's deferred cache stops are.
     let _perm_sweeper = permcache::start_sweeper();
     let servers = servers::Servers::new(
@@ -343,15 +345,26 @@ async fn run() {
     let dm_queue_waker = queue_waker.clone();
     // The waker is one of Go's deferred stops: it ends with the process.
     let _queue_waker = queue_waker.start(options.clone());
-    let mut channel_delivery = Worker::new(messages::delivery::start(delivery_pool, delivery_wake));
+    // Its stop cancels and waits (channel_delivery.go:176): an event cut
+    // between its claim and its acknowledgement is logged.
+    let mut channel_delivery = Worker::cooperative(|cancel| {
+        messages::delivery::start(delivery_pool, delivery_wake, cancel)
+    });
     // ChannelMessageNotificationWorker.Start, woken like Go's queueWake.
     let notify_wake = Arc::new(tokio::sync::Notify::new());
     dm_queue_waker.subscribe("channel_message_notification_jobs", notify_wake.clone());
-    let mut channel_notifications =
-        Worker::new(messages::notify_worker::start(pool.clone(), notify_wake));
+    // Its stop cancels and waits; a batch cut off logs "channel
+    // notification batch failed" (channel_message_notification_worker.go:
+    // 114-136).
+    let mut channel_notifications = Worker::cooperative(|cancel| {
+        messages::notify_worker::start(pool.clone(), notify_wake, cancel)
+    });
     let msgextras = msgextras::MsgExtras::new(pool.clone());
     // MessageReminderWorker.Start.
-    let mut message_reminders = Worker::new(msgextras::reminders::start_worker(msgextras.pool()));
+    // Cancel and wait; a DeliverDue cut off logs "reminder delivery failed"
+    // (reminder_service.go:181-222).
+    let mut message_reminders =
+        Worker::cooperative(|cancel| msgextras::reminders::start_worker(msgextras.pool(), cancel));
     let link_previews = msgextras.previews.clone();
     // configuredEmailProvider, the e-mail and inbox workers
     // (EmailDelivery, FriendAnniversaryWorker, ServerEventWorker).
@@ -361,9 +374,14 @@ async fn run() {
     let exports = export::Exports::new(pool.clone());
     let mut server_events = Worker::new(notifications::server_events::start(pool.clone()));
     let mut friend_anniversaries = Worker::new(email::anniversary::start(pool.clone()));
-    let mut email_delivery = Worker::new(email::delivery::start(Arc::new(
-        email::delivery::Delivery::new(pool.clone(), sender),
-    )));
+    // Its stop only cancels (email_delivery.go:291-312); the batch cut off
+    // logs "email delivery batch incomplete".
+    let mut email_delivery = Worker::cancel_only(|cancel| {
+        email::delivery::start(
+            Arc::new(email::delivery::Delivery::new(pool.clone(), sender)),
+            cancel,
+        )
+    });
     let dms = dms::Dms::new(pool.clone(), uploads::upload_dir_from_env());
     // StartDMDelivery: the startup recovery (fatal on failure), the worker,
     // then StartDMUploadCleanup.
@@ -372,7 +390,9 @@ async fn run() {
         fatal(&format!("failed to initialize DM outbox: {e}"));
     }
     dm_queue_waker.subscribe("dm_delivery_outbox", dm_wake.clone());
-    let mut dm_delivery = Worker::new(dms::delivery::start(dm_pool.clone(), dm_wake));
+    // Likewise (dm_delivery.go:88).
+    let mut dm_delivery =
+        Worker::cooperative(|cancel| dms::delivery::start(dm_pool.clone(), dm_wake, cancel));
     let mut dm_upload_cleanup = Worker::new(dms::cleanup::start(dm_pool, dms.upload_dir()));
     let devices = devices::Devices::new(pool.clone());
     let groups = groups::Groups::new(
@@ -657,18 +677,61 @@ async fn run() {
     std::process::exit(0);
 }
 
-/// db.Close: the pool takes no new work and its connections end with a
-/// Terminate message. sqlx waits for every connection to come home first; a
-/// handler srv.Close left running may hold one, and Go's Close waits only
-/// for the statement such a handler is in. So the wait is bounded here, and
-/// connections still out close with the process.
+/// db.Close: the pool takes no new work and its idle connections end with a
+/// Terminate message. One in use (a maintenance sweep still running, a
+/// handler srv.Close left behind) is not waited for: Go closes only
+/// db.freeConn (database/sql/sql.go:931-963), and the statement of a
+/// connection in use runs to its end on the server. sqlx's close waits for
+/// every connection to come home before it closes any, so the idle ones are
+/// closed first, and the wait is only for those on their way back (sqlx
+/// returns a connection from a task, with a ping).
 async fn close_pool(pool: &sqlx::PgPool) {
-    let _ = tokio::time::timeout(Duration::from_secs(10), pool.close()).await;
+    let idle = async {
+        while let Some(conn) = pool.try_acquire() {
+            let _ = conn.close().await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), idle).await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), pool.close()).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// db.Close with a connection in use (a sweep's statement waiting for a
+    /// lock): the idle connections are closed, the busy one is not waited
+    /// for, and its statement is left alone. Needs the test database
+    /// (HICHAT_E2E_POSTGRES_DSN) and passes without running when it is not
+    /// set; `pg_sleep` stands in for the lock.
+    #[tokio::test]
+    async fn closing_the_pool_does_not_wait_for_a_connection_in_use() {
+        let Ok(dsn) = std::env::var("HICHAT_E2E_POSTGRES_DSN") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .connect(&dsn)
+            .await
+            .unwrap();
+        let mut busy = pool.acquire().await.unwrap();
+        let idle = pool.acquire().await.unwrap();
+        drop(idle);
+        let running = tokio::spawn(async move {
+            sqlx::query("SELECT pg_sleep(3)")
+                .execute(&mut *busy)
+                .await
+                .is_ok()
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let began = std::time::Instant::now();
+        close_pool(&pool).await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(1), "closed after {took:?}");
+        assert!(pool.is_closed());
+        assert_eq!((pool.size(), pool.num_idle()), (1, 0));
+        assert!(running.await.unwrap(), "the statement in use was cut");
+    }
 
     #[test]
     fn owner_wait_follows_go_rules() {

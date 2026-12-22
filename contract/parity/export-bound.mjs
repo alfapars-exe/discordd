@@ -34,7 +34,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const waiting = () => q(`SELECT count(*)||' '||coalesce(string_agg(DISTINCT left(a.query, 60), ' / '), '') FROM pg_stat_activity a
   WHERE a.datname=current_database() AND a.pid<>pg_backend_pid() AND a.wait_event_type='Lock'`);
 const reservations = () => q(`SELECT coalesce(string_agg(job_id||' '||state||' lease='||(lease_until IS NOT NULL), ',' ORDER BY job_id), '') FROM data_export_archive_reservations`)
-  .replace(/[0-9a-f]{48}/g, (id) => names.get(id) ?? "other");
+  .replace(/[0-9a-f]{48}/g, (id) => names.get(id) ?? "other")
+  // In the names' order: the ids are random, so their own order is not the
+  // same from one run to the next.
+  .split(",").sort().join(",");
 const names = new Map();
 const band = (ms) => (ms < 1500 ? "at once" : ms < 4000 ? "early" : ms < 9000 ? "about 5 s" : "late");
 

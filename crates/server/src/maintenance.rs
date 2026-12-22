@@ -2,11 +2,12 @@
 //! delete expired refresh-token sessions and link-preview cache rows older
 //! than a week, then run the read-only orphan census, which only logs.
 //!
-//! Go's sweep also purges expired data exports and restarts their pending
-//! archive jobs; that part keeps archive files on disk and goes with the
-//! export domain (PARITY.md).
+//! In between it purges expired data exports and restarts their pending
+//! archive jobs (`export::purge_expired`).
 
+use crate::export::pgcancel::CallCtx;
 use crate::gotime;
+use crate::shutdown::Cancel;
 use sqlx::PgPool;
 use std::time::Duration;
 
@@ -65,15 +66,22 @@ const ORPHAN_CHECKS: [(&str, &str, &str); 8] = [
     ),
 ];
 
-/// Starts the sweeper; errors are logged, never fatal.
-pub fn start(pool: PgPool) -> tokio::task::JoinHandle<()> {
+/// Starts the sweeper; errors are logged, never fatal. The loop looks at
+/// its stop between sweeps only: Go's `func() { close(stop) }` is read by
+/// the loop's select (maintenance.go:216-227), and the sweep itself runs
+/// under context.Background() (:172), so a stop neither cuts a running
+/// sweep nor waits for it (`shutdown::Worker::cancel_only`).
+pub fn start(pool: PgPool, mut stop: Cancel) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // The first tick fires at once: Go sweeps at boot.
         let mut ticker = tokio::time::interval(INTERVAL);
+        // The first tick is immediate; Go's ticker has none.
+        ticker.tick().await;
         loop {
-            ticker.tick().await;
-            if tokio::time::timeout(DEADLINE, sweep(&pool)).await.is_err() {
-                eprintln!("ERROR maintenance sweep exceeded its one-minute deadline");
+            sweep(&pool).await;
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                _ = ticker.tick() => {}
             }
         }
     })
@@ -85,64 +93,77 @@ fn link_preview_cutoff(now_nanos: i128) -> String {
     gotime::rfc3339_nano(secs * 1_000_000)
 }
 
+/// One sweep under its minute. The statement in flight when that ends fails
+/// with the driver's text and is cancelled on the server, every later step
+/// is refused with ctx.Err(), and each writes its own record.
 async fn sweep(pool: &PgPool) {
-    if let Err(e) = sqlx::query("DELETE FROM sessions WHERE expires_at < CURRENT_TIMESTAMP")
-        .execute(pool)
-        .await
-    {
-        eprintln!(
-            "ERROR maintenance expired session sweep failed: failed to delete expired sessions: {e}"
-        );
+    let mut background = Cancel::never();
+    let mut ctx = CallCtx::new(pool, &mut background, DEADLINE);
+    let expired = ctx
+        .call(async |c| {
+            sqlx::query("DELETE FROM sessions WHERE expires_at < CURRENT_TIMESTAMP")
+                .execute(c)
+                .await
+        })
+        .await;
+    if let Err(e) = expired {
         maintenance_error(
             "expired session sweep failed",
-            &format!(
-                "failed to delete expired sessions: {}",
-                crate::logx::db_err_text(&e)
-            ),
+            &format!("failed to delete expired sessions: {e}"),
         );
     }
-    if let Err(e) = crate::export::purge_expired(pool).await {
-        eprintln!("ERROR maintenance expired data export cleanup failed: {e}");
+    // The export steps run on sessions of their own.
+    ctx.release();
+    let (purged, pending) = crate::export::purge_expired(pool, Some(ctx.deadline())).await;
+    if let Err(e) = purged {
         maintenance_error("expired data export cleanup failed", &e);
     }
-    match sqlx::query("DELETE FROM link_previews WHERE fetched_at < $1::timestamptz")
-        .bind(link_preview_cutoff(gotime::now_nanos()))
-        .execute(pool)
-        .await
-    {
-        Err(e) => {
-            eprintln!("ERROR maintenance link preview sweep failed: {e}");
-            maintenance_error("link preview sweep failed", &crate::logx::db_err_text(&e));
-        }
+    if let Err(e) = pending {
+        maintenance_error("data export archive worker recovery failed", &e);
+    }
+    let cutoff = link_preview_cutoff(gotime::now_nanos());
+    let previews = ctx
+        .call(async |c| {
+            sqlx::query("DELETE FROM link_previews WHERE fetched_at < $1::timestamptz")
+                .bind(cutoff)
+                .execute(c)
+                .await
+        })
+        .await;
+    match previews {
+        Err(e) => maintenance_error("link preview sweep failed", &e),
         Ok(r) if r.rows_affected() > 0 => eprintln!(
             "INFO maintenance link preview sweep deleted_rows={}",
             r.rows_affected()
         ),
         Ok(_) => {}
     }
-    // censusOrphans: the failed checks join into one error.
+    // censusOrphans: every check runs, the failed ones join into one error,
+    // and its record comes before the counts'.
     let mut errs = Vec::new();
+    let mut found = Vec::new();
     for (table, reason, sql) in ORPHAN_CHECKS {
-        match sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await {
-            Err(e) => {
-                eprintln!("ERROR maintenance orphan census failed: {table}: {e}");
-                errs.push(format!("{table}: {}", crate::logx::db_err_text(&e)));
-            }
-            Ok(n) if n > 0 => {
-                eprintln!(
-                    "WARN maintenance orphaned rows detected table={table} orphan_rows={n} reason=\"{reason}\""
-                );
-                crate::logx::Rec::warn("maintenance", "orphaned rows detected")
-                    .str("table", table)
-                    .raw("orphan_rows", n)
-                    .str("reason", reason)
-                    .forward();
-            }
+        let count = ctx
+            .call(async |c| sqlx::query_scalar::<_, i64>(sql).fetch_one(c).await)
+            .await;
+        match count {
+            Err(e) => errs.push(format!("{table}: {e}")),
+            Ok(n) if n > 0 => found.push((table, reason, n)),
             Ok(_) => {}
         }
     }
     if !errs.is_empty() {
         maintenance_error("orphan census failed", &errs.join("\n"));
+    }
+    for (table, reason, n) in found {
+        eprintln!(
+            "WARN maintenance orphaned rows detected table={table} orphan_rows={n} reason=\"{reason}\""
+        );
+        crate::logx::Rec::warn("maintenance", "orphaned rows detected")
+            .str("table", table)
+            .raw("orphan_rows", n)
+            .str("reason", reason)
+            .forward();
     }
 }
 
@@ -150,7 +171,7 @@ async fn sweep(pool: &PgPool) {
 fn maintenance_error(message: &str, err: &str) {
     crate::logx::Rec::error("maintenance", message)
         .err("err", err)
-        .forward();
+        .log();
 }
 
 #[cfg(test)]

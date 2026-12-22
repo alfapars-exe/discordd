@@ -7,6 +7,7 @@
 //! scrapes. The two sources fail independently: a snapshot is "unavailable"
 //! only when both did.
 
+use crate::export::pgcancel;
 use crate::shutdown::Cancel;
 use crate::state::State;
 use crate::web::App;
@@ -92,9 +93,11 @@ pub fn start(app: Arc<App>) -> Collector {
 /// One collection (collectAll), to be finished by `deadline`.
 ///
 /// `cancel` is the collector's lifecycle. A collection it interrupts ends
-/// where Go's does: whatever it awaited is abandoned without a record,
-/// except a Hetzner request, whose "context canceled" error is logged like
-/// any other before the collection returns.
+/// where Go's does. The LiveKit scrape and the instance list end without a
+/// record. A Hetzner request, the snapshot's insert and the purge fail
+/// with the context's error, which is logged like any other ("hetzner API
+/// error", "insert failed" or "insert unavailable snapshot failed", "purge
+/// failed") before the collection returns.
 trait Collect: Send {
     fn collect(&mut self, deadline: Instant, cancel: Cancel) -> impl Future<Output = ()> + Send;
 }
@@ -125,23 +128,28 @@ async fn run(
     interval: Duration,
     mut collector: impl Collect,
 ) {
-    let mut first = true;
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    // time.NewTicker(c.interval) comes after the first collectAll returns
+    // (metrics_collector.go:144-148): the schedule is anchored at its end.
+    let mut ticker: Option<tokio::time::Interval> = None;
     loop {
-        if first {
-            if *stopped.borrow() {
-                return;
-            }
-        } else {
-            tokio::select! {
-                biased;
-                _ = stopped.wait_for(|s| *s) => {
-                    log("INFO", "stopped");
+        match &mut ticker {
+            None => {
+                if *stopped.borrow() {
                     return;
                 }
-                _ = ticker.tick() => {}
+            }
+            Some(ticker) => {
+                tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(|s| *s) => {
+                        log("INFO", "stopped");
+                        return;
+                    }
+                    _ = ticker.tick() => {}
+                }
             }
         }
+        let first = ticker.is_none();
         // collectAll's 60 s context under the lifecycle.
         let deadline = Instant::now() + Duration::from_secs(60);
         let cancel = Cancel::new(stopped.clone());
@@ -152,8 +160,51 @@ async fn run(
             }
             return;
         }
-        first = false;
+        if first {
+            let mut t = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            // A Go ticker holds one missed tick and keeps its phase.
+            t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker = Some(t);
+        }
     }
+}
+
+/// One repository call under collectAll's context (the lifecycle with a
+/// 60 s deadline), as database/sql and pgx run it: a context that ends
+/// first fails the call with Go's text (`pgcancel::Ended::text`), the
+/// statement it cut off is cancelled on the server and its connection
+/// closed in the background. The caller logs the error as Go's does.
+async fn under<T>(
+    pool: &PgPool,
+    cancel: &mut Cancel,
+    deadline: Instant,
+    work: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<T, sqlx::Error>,
+) -> Result<T, String> {
+    let mut session = pgcancel::Session::new(pool);
+    let out = tokio::select! {
+        biased;
+        ended = pgcancel::ended(cancel, Some(deadline.into())) => Err(ended),
+        done = async {
+            let conn = session.conn().await?;
+            work(conn).await
+        } => Ok(done),
+    };
+    match out {
+        Ok(done) => {
+            session.finish();
+            done.map_err(|e| crate::logx::db_err_text(&e))
+        }
+        Err(ended) => {
+            let text = ended.text(session.holds());
+            session.abort();
+            Err(text)
+        }
+    }
+}
+
+/// ctx.Err() != nil for collectAll's context.
+fn ctx_done(cancel: &Cancel, deadline: Instant) -> bool {
+    cancel.is_cancelled() || Instant::now() >= deadline
 }
 
 async fn collect_all(
@@ -163,26 +214,22 @@ async fn collect_all(
     deadline: Instant,
     cancel: &mut Cancel,
 ) {
-    let listed = cancel
-        .alive(
-            sqlx::query_as(
-                "SELECT id, url, hetzner_server_id FROM livekit_instances ORDER BY priority ASC, created_at ASC",
-            )
-            .fetch_all(pool),
+    let listed = under(pool, cancel, deadline, async |c| {
+        sqlx::query_as(
+            "SELECT id, url, hetzner_server_id FROM livekit_instances ORDER BY priority ASC, created_at ASC",
         )
-        .await;
-    let Some(listed) = listed else { return };
+        .fetch_all(c)
+        .await
+    })
+    .await;
     let instances: Vec<(String, String, String)> = match listed {
         Ok(v) => v,
+        // A stop is not a failure (metrics_collector.go:183-186); the
+        // collection's own deadline is.
+        Err(_) if cancel.is_cancelled() => return,
         Err(e) => {
             crate::logx::Rec::error("service.metrics", "failed to list instances")
-                .err(
-                    "err",
-                    &format!(
-                        "failed to list livekit instances: {}",
-                        crate::logx::db_err_text(&e)
-                    ),
-                )
+                .err("err", &format!("failed to list livekit instances: {e}"))
                 .log();
             return;
         }
@@ -197,42 +244,38 @@ async fn collect_all(
             url,
             hetzner_server_id,
         };
-        if cancel.is_cancelled() {
+        if ctx_done(cancel, deadline) {
             return;
         }
         let hetzner = crate::ops::hetzner::client();
         let measured = measure(state, memory, &instance, hetzner, now, deadline, cancel).await;
         let Some(snapshot) = measured else { return };
-        if cancel.alive(insert(pool, id, &snapshot)).await.is_none() {
-            return;
-        }
+        // historyRepo.Insert under the context whatever its state: a stop
+        // that comes now fails it, and the failure is logged
+        // (metrics_collector.go:334-336, 425-427).
+        insert(pool, id, &snapshot, deadline, cancel).await;
     }
-    if cancel.is_cancelled() {
+    if ctx_done(cancel, deadline) {
         return;
     }
     let unix = now
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let cutoff = super::localtime::sql_text(unix - RETENTION_DAYS * 86_400, false);
-    let purged = cancel
-        .alive(
-            sqlx::query(
-                "DELETE FROM livekit_metrics_history WHERE collected_at < $1::text::timestamptz",
-            )
-            .bind(&cutoff)
-            .execute(pool),
+    // PurgeOlderThan, likewise logged when a stop cuts it off
+    // (metrics_collector.go:206-213).
+    let purged = under(pool, cancel, deadline, async |c| {
+        sqlx::query(
+            "DELETE FROM livekit_metrics_history WHERE collected_at < $1::text::timestamptz",
         )
-        .await;
-    let Some(purged) = purged else { return };
+        .bind(&cutoff)
+        .execute(c)
+        .await
+    })
+    .await;
     match purged {
         Err(e) => crate::logx::Rec::error("service.metrics", "purge failed")
-            .err(
-                "err",
-                &format!(
-                    "failed to purge old metrics: {}",
-                    crate::logx::db_err_text(&e)
-                ),
-            )
+            .err("err", &format!("failed to purge old metrics: {e}"))
             .log(),
         Ok(r) if r.rows_affected() > 0 => log(
             "INFO",
@@ -356,27 +399,30 @@ async fn measure(
     Some(s)
 }
 
-async fn insert(pool: &PgPool, id: &str, s: &Snapshot) {
-    let r = sqlx::query(
-        "INSERT INTO livekit_metrics_history (
+async fn insert(pool: &PgPool, id: &str, s: &Snapshot, deadline: Instant, cancel: &mut Cancel) {
+    let r = under(pool, cancel, deadline, async |c| {
+        sqlx::query(
+            "INSERT INTO livekit_metrics_history (
 			instance_id, room_count, participant_count, memory_bytes,
 			goroutines, bytes_in, bytes_out, cpu_pct,
 			bandwidth_in_bps, bandwidth_out_bps, screen_share_count, available
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-    )
-    .bind(id)
-    .bind(s.room_count)
-    .bind(s.participant_count)
-    .bind(s.memory_bytes as i64)
-    .bind(s.goroutines)
-    .bind(s.bytes_in as i64)
-    .bind(s.bytes_out as i64)
-    .bind(s.cpu_pct)
-    .bind(s.bw_in)
-    .bind(s.bw_out)
-    .bind(s.screen_shares)
-    .bind(i64::from(s.available))
-    .execute(pool)
+        )
+        .bind(id)
+        .bind(s.room_count)
+        .bind(s.participant_count)
+        .bind(s.memory_bytes as i64)
+        .bind(s.goroutines)
+        .bind(s.bytes_in as i64)
+        .bind(s.bytes_out as i64)
+        .bind(s.cpu_pct)
+        .bind(s.bw_in)
+        .bind(s.bw_out)
+        .bind(s.screen_shares)
+        .bind(i64::from(s.available))
+        .execute(c)
+        .await
+    })
     .await;
     if let Err(e) = r {
         let what = if s.available {
@@ -386,13 +432,7 @@ async fn insert(pool: &PgPool, id: &str, s: &Snapshot) {
         };
         crate::logx::Rec::error("service.metrics", what)
             .str("instance_id", id)
-            .err(
-                "err",
-                &format!(
-                    "failed to insert metrics snapshot: {}",
-                    crate::logx::db_err_text(&e)
-                ),
-            )
+            .err("err", &format!("failed to insert metrics snapshot: {e}"))
             .log();
     }
 }
@@ -659,10 +699,101 @@ mod tests {
         // Stop during the first collection: it is cancelled.
         assert_eq!(worker(ms(5000), ms(5000), ms(100)).await, [false]);
         // Stop during a later collection: the first ran, the second is cut.
-        assert_eq!(worker(ms(250), ms(300), ms(400)).await, [true, false]);
+        assert_eq!(worker(ms(100), ms(200), ms(370)).await, [true, false]);
+        // The ticker starts when the first collection ends: 250 ms in, so
+        // the second collection is due at 550 ms and a stop at 400 ms finds
+        // the worker idle.
+        assert_eq!(worker(ms(250), ms(300), ms(400)).await, [true]);
         // Several intervals.
         let runs = worker(ms(10), ms(100), ms(350)).await;
         assert!(runs.len() >= 3 && runs.iter().all(|r| *r), "{runs:?}");
+    }
+
+    /// A collection that records when it began and takes `takes[i]`.
+    struct Timed {
+        began: tokio::time::Instant,
+        takes: Vec<Duration>,
+        starts: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    impl Collect for Timed {
+        async fn collect(&mut self, _deadline: Instant, mut cancel: Cancel) {
+            let n = {
+                let mut starts = self.starts.lock().expect("lock");
+                starts.push(self.began.elapsed());
+                starts.len() - 1
+            };
+            let takes = self.takes.get(n).copied().unwrap_or_default();
+            cancel.alive(tokio::time::sleep(takes)).await;
+        }
+    }
+
+    /// metrics_collector.go:144-148: time.NewTicker comes after the first
+    /// collectAll returns, so the schedule counts from that collection's
+    /// end; a later collection that overruns the interval is followed by
+    /// one held tick, and the ticks keep their phase. With a first
+    /// collection of 600 ms and an interval of 200 ms the next ones begin
+    /// at 800 ms and 1000 ms (a ticker made before the first collection
+    /// would have had a tick waiting at 600 ms, and a burst after it).
+    #[tokio::test]
+    async fn the_schedule_starts_after_the_first_collection() {
+        let ms = Duration::from_millis;
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let timed = Timed {
+            began: tokio::time::Instant::now(),
+            takes: vec![ms(600), ms(10), ms(10), ms(10), ms(10)],
+            starts: starts.clone(),
+        };
+        let task = tokio::spawn(async move { run(&mut stopped, ms(200), timed).await });
+        tokio::time::sleep(ms(1100)).await;
+        stop.send_replace(true);
+        task.await.expect("join");
+        let starts = starts.lock().expect("lock").clone();
+        assert!(starts.len() >= 3, "{starts:?}");
+        assert!(starts[1] >= ms(790) && starts[1] < ms(950), "{starts:?}");
+        assert!(starts[2] >= ms(990) && starts[2] < ms(1100), "{starts:?}");
+    }
+
+    /// A statement under collectAll's context, with a database that takes
+    /// the connection and never answers: the stop fails it with
+    /// "context canceled", the deadline with "context deadline exceeded"
+    /// (the call never got past waiting for a connection). The caller logs
+    /// that error as "insert failed" or "purge failed", as Go's does.
+    #[tokio::test]
+    async fn a_statement_cut_off_fails_with_the_context_error() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("an ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(60))
+            .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/d"))
+            .unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let mut cancel = Cancel::new(stopped);
+        let stmt =
+            async |c: &mut sqlx::PgConnection| sqlx::query("SELECT 1").execute(c).await.map(|_| ());
+        let far = Instant::now() + Duration::from_secs(60);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.send_replace(true);
+            stop
+        });
+        let got = under(&pool, &mut cancel, far, stmt).await;
+        assert_eq!(got, Err("context canceled".to_string()));
+        drop(stopper.await);
+        let mut never = Cancel::never();
+        let soon = Instant::now() + Duration::from_millis(100);
+        let got = under(&pool, &mut never, soon, stmt).await;
+        assert_eq!(got, Err("context deadline exceeded".to_string()));
+        held.abort();
     }
 
     /// A stop that was already called: no collection at all.

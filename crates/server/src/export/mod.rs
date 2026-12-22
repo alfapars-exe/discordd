@@ -694,9 +694,6 @@ impl Exports {
     }
 }
 
-/// PurgeExpired (archive lease recovery, the expired rows, stale archive
-/// files), then StartPendingArchives, as Go's startup and hourly sweep run
-/// them back to back. A failure to restart pending work is only logged.
 /// cfg.DataExport.Dir.
 fn archive_dir_from_env() -> String {
     std::env::var("DATA_EXPORT_DIR")
@@ -705,7 +702,15 @@ fn archive_dir_from_env() -> String {
         .unwrap_or_else(|| "./data/exports".into())
 }
 
-pub async fn purge_expired(pool: &PgPool) -> Result<(), String> {
+/// PurgeExpired (archive lease recovery, the expired rows, stale archive
+/// files), then StartPendingArchives whatever became of it, as Go's startup
+/// (main.go:190-195) and hourly sweep (maintenance.go:184-191) run them back
+/// to back. `deadline` is the caller's context: none at the start, the
+/// sweep's minute in the sweep. Each outcome is the caller's to log.
+pub async fn purge_expired(
+    pool: &PgPool,
+    deadline: Option<tokio::time::Instant>,
+) -> (Result<(), String>, Result<(), String>) {
     // Startup purges before the domains are built: the worker is made here
     // then, from the same environment.
     let worker = archive::install(
@@ -713,11 +718,8 @@ pub async fn purge_expired(pool: &PgPool) -> Result<(), String> {
         &crate::uploads::upload_dir_from_env(),
         &archive_dir_from_env(),
     );
-    let purged = worker.purge_expired().await;
-    if let Err(e) = worker.start_pending().await {
-        eprintln!("WARN data export archive recovery failed err={e}");
-    }
-    purged
+    let purged = worker.purge_expired(deadline).await;
+    (purged, worker.start_pending(deadline).await)
 }
 
 #[cfg(test)]
