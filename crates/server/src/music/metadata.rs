@@ -450,10 +450,7 @@ fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
     let (stderr, saw_error) = err_thread.join().unwrap_or_default();
     let run_err = match status {
         Some(s) if s.success() && !overflow => None,
-        Some(s) if !s.success() => Some(match s.code() {
-            Some(c) => format!("exit status {c}"),
-            None => "signal: killed".into(),
-        }),
+        Some(s) if !s.success() => Some(super::pipeline::exit_status_text(s)),
         Some(_) => Some("short write".into()),
         None => Some("wait failed".into()),
     };

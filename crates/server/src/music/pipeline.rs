@@ -182,45 +182,81 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// (*exec.ExitError).Error / ProcessState.String for a finished child;
-/// None for a clean exit.
+/// (*exec.ExitError).Error for a finished child; None for a clean exit.
 fn exit_text(status: std::io::Result<ExitStatus>) -> Option<String> {
-    let status = match status {
-        Ok(s) => s,
-        Err(e) => return Some(e.to_string()),
-    };
-    if status.success() {
-        return None;
+    match status {
+        Ok(s) if s.success() => None,
+        Ok(s) => Some(exit_status_text(s)),
+        Err(e) => Some(e.to_string()),
     }
+}
+
+/// os.ProcessState.String for a child that did not exit cleanly.
+pub(super) fn exit_status_text(status: ExitStatus) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
         if let Some(sig) = status.signal() {
-            let name = match sig {
-                1 => "hangup".to_string(),
-                2 => "interrupt".to_string(),
-                3 => "quit".to_string(),
-                4 => "illegal instruction".to_string(),
-                6 => "aborted".to_string(),
-                8 => "floating point exception".to_string(),
-                9 => "killed".to_string(),
-                11 => "segmentation fault".to_string(),
-                13 => "broken pipe".to_string(),
-                15 => "terminated".to_string(),
-                n => format!("signal {n}"),
-            };
             let core = if status.core_dumped() {
                 " (core dumped)"
             } else {
                 ""
             };
-            return Some(format!("signal: {name}{core}"));
+            return format!("signal: {}{core}", signal_name(sig));
         }
     }
     match status.code() {
-        // Go prints the Windows exit code as an unsigned 32-bit number.
-        Some(code) => Some(format!("exit status {}", code as u32)),
-        None => Some("exit status unknown".to_string()),
+        // "windows uses large hex numbers": an NTSTATUS such as 0xc0000005.
+        Some(code) if cfg!(windows) && (code as u32) >= 1 << 16 => {
+            format!("exit status {:#x}", code as u32)
+        }
+        Some(code) => format!("exit status {code}"),
+        // ExitStatus() of a status that is neither an exit nor a signal.
+        None => "exit status -1".to_string(),
+    }
+}
+
+/// syscall.Signal.String on Linux (zerrors_linux_amd64.go), where the
+/// server runs; the numbers of the other Unixes differ above 15.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn signal_name(sig: i32) -> String {
+    const NAMES: [&str; 32] = [
+        "",
+        "hangup",
+        "interrupt",
+        "quit",
+        "illegal instruction",
+        "trace/breakpoint trap",
+        "aborted",
+        "bus error",
+        "floating point exception",
+        "killed",
+        "user defined signal 1",
+        "segmentation fault",
+        "user defined signal 2",
+        "broken pipe",
+        "alarm clock",
+        "terminated",
+        "stack fault",
+        "child exited",
+        "continued",
+        "stopped (signal)",
+        "stopped",
+        "stopped (tty input)",
+        "stopped (tty output)",
+        "urgent I/O condition",
+        "CPU time limit exceeded",
+        "file size limit exceeded",
+        "virtual timer expired",
+        "profiling timer expired",
+        "window changed",
+        "I/O possible",
+        "power failure",
+        "bad system call",
+    ];
+    match usize::try_from(sig).ok().and_then(|n| NAMES.get(n)) {
+        Some(name) if !name.is_empty() => (*name).to_string(),
+        _ => format!("signal {sig}"),
     }
 }
 
@@ -671,6 +707,83 @@ fn go_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What Go prints for a child's end (os.ProcessState.String): the
+    /// code in decimal, a Windows NTSTATUS in hexadecimal, a signal by its
+    /// Linux name.
+    #[test]
+    fn exit_texts_like_go() {
+        #[cfg(windows)]
+        let exited = |code: u32| {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(code)
+        };
+        #[cfg(unix)]
+        let exited = |code: u32| {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw((code as i32 & 0xff) << 8)
+        };
+        assert_eq!(exit_text(Ok(exited(0))), None);
+        assert_eq!(exit_text(Ok(exited(1))).as_deref(), Some("exit status 1"));
+        assert_eq!(
+            exit_text(Ok(exited(101))).as_deref(),
+            Some("exit status 101")
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                exit_text(Ok(exited(65535))).as_deref(),
+                Some("exit status 65535")
+            );
+            assert_eq!(
+                exit_text(Ok(exited(65536))).as_deref(),
+                Some("exit status 0x10000")
+            );
+            assert_eq!(
+                exit_text(Ok(exited(0xC000_0005))).as_deref(),
+                Some("exit status 0xc0000005")
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let signaled = |raw: i32| exit_text(Ok(ExitStatus::from_raw(raw)));
+            assert_eq!(signaled(9).as_deref(), Some("signal: killed"));
+            assert_eq!(signaled(15).as_deref(), Some("signal: terminated"));
+            assert_eq!(signaled(13).as_deref(), Some("signal: broken pipe"));
+            assert_eq!(
+                signaled(11 | 0x80).as_deref(),
+                Some("signal: segmentation fault (core dumped)")
+            );
+            assert_eq!(signaled(64).as_deref(), Some("signal: signal 64"));
+        }
+        let failed = std::io::Error::other("wait: no child processes");
+        assert_eq!(
+            exit_text(Err(failed)).as_deref(),
+            Some("wait: no child processes")
+        );
+    }
+
+    #[test]
+    fn signal_names_are_linuxs() {
+        assert_eq!(signal_name(1), "hangup");
+        assert_eq!(signal_name(7), "bus error");
+        assert_eq!(signal_name(9), "killed");
+        assert_eq!(signal_name(31), "bad system call");
+        assert_eq!(signal_name(0), "signal 0");
+        assert_eq!(signal_name(32), "signal 32");
+        assert_eq!(signal_name(-1), "signal -1");
+    }
+
+    /// A real child: the status the operating system reports for it.
+    #[test]
+    fn a_real_childs_exit_text() {
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+        let flag = if cfg!(windows) { "/C" } else { "-c" };
+        let run = |script: &str| Command::new(shell).args([flag, script]).status();
+        assert_eq!(exit_text(run("exit 0")), None);
+        assert_eq!(exit_text(run("exit 3")).as_deref(), Some("exit status 3"));
+    }
 
     #[test]
     fn tail_keeps_the_last_bytes() {
