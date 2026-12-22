@@ -3,9 +3,10 @@
 // Prints json.Unmarshal's syntax errors for the vectors that
 // crates/server/src/notifications/online_friends.rs checks
 // (tests/unmarshal_syntax_go_vectors.txt): one line per document, its hex,
-// a tab and the hex of the error text (empty when it decodes). Run with the
-// Go that builds the server (1.27.5, encoding/json on json/v2):
-//   GO111MODULE=off go run crates/server/tools/unmarshal-syntax-vectors.go > crates/server/tests/unmarshal_syntax_go_vectors.txt
+// a tab and the hex of the error text (empty when it decodes). Run from
+// server/ with the Go that builds the server (1.27.5, encoding/json on
+// json/v2; no json GODEBUG applies to the module's go version):
+//   go run ../crates/server/tools/unmarshal-syntax-vectors.go > ../crates/server/tests/unmarshal_syntax_go_vectors.txt
 package main
 
 import (

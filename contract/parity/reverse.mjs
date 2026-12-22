@@ -2,8 +2,8 @@
 // <reader-exe> must accept it on the same database (Rust writes, Go reads).
 // Usage: node contract/parity/reverse.mjs <writer-exe> <reader-exe> <port>
 // From the repository root, with GO the Go server binary and RS
-// crates/server/target/release/hichat-server.exe; every line must match the
-// Go-only baseline:
+// crates/server/target/release/hichat-server.exe; each mixed run is
+// compared with the Go-only baseline:
 //   node contract/parity/reverse.mjs $GO $GO 9591 > rev-go-go.json
 //   node contract/parity/reverse.mjs $RS $GO 9591 > rev-rs-go.json   (Rust writes, Go reads)
 //   node contract/parity/reverse.mjs $GO $RS 9591 > rev-go-rs.json   (Go writes, Rust reads)
