@@ -79,16 +79,26 @@ pub(crate) struct UserInfo {
     pub avatar_url: String,
 }
 
-static HUB: LazyLock<Inner> = LazyLock::new(|| Inner {
-    state: Mutex::new(State::default()),
-    seq: AtomicI64::new(0),
-    connection_seq: AtomicU64::new(0),
-    durable_channel_sends: AtomicBool::new(false),
-    game_activity_epoch: uuid::Uuid::new_v4().to_string(),
-    voice_epoch: uuid::Uuid::new_v4().to_string(),
-    serial: Serial::default(),
-    debouncer: presence::Debouncer::default(),
-});
+impl Inner {
+    fn new() -> Inner {
+        Inner {
+            state: Mutex::new(State::default()),
+            seq: AtomicI64::new(0),
+            connection_seq: AtomicU64::new(0),
+            durable_channel_sends: AtomicBool::new(false),
+            game_activity_epoch: uuid::Uuid::new_v4().to_string(),
+            voice_epoch: uuid::Uuid::new_v4().to_string(),
+            serial: Serial::default(),
+            debouncer: presence::Debouncer::default(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+static HUB: LazyLock<Inner> = LazyLock::new(Inner::new);
 
 static POOL: OnceLock<PgPool> = OnceLock::new();
 
@@ -104,7 +114,7 @@ fn pool() -> Option<PgPool> {
 }
 
 fn lock() -> MutexGuard<'static, State> {
-    HUB.state.lock().unwrap_or_else(|e| e.into_inner())
+    HUB.lock()
 }
 
 // ---------------------------------------------------------------- connections
@@ -529,12 +539,25 @@ pub fn stop_callbacks() {
     HUB.debouncer.stop_all();
 }
 
-/// Shutdown: closes admission and every connection. Returns how many were
-/// closed (the "hub shut down" line's `connections_closed`).
-pub fn shutdown() -> usize {
+/// Hub.Shutdown (server/ws/hub.go:261-298): closes admission; stops the
+/// ordered callbacks, discarding the queued ones and waiting for those
+/// running, before anything else (the caller closes the database after
+/// this); then closes every connection. Returns how many were closed (the
+/// "hub shut down" line's `connections_closed`).
+///
+/// The connections stay registered while the callbacks finish, as in Go,
+/// so what a running callback sends still reaches them.
+pub async fn shutdown() -> usize {
+    shutdown_of(&HUB).await
+}
+
+/// `shutdown` for one hub (the process has one; the tests make their own,
+/// as stopping the shared one would stop it for every other test).
+async fn shutdown_of(hub: &Inner) -> usize {
+    hub.lock().shutting_down = true;
+    hub.serial.stop().await;
     let clients: Vec<Arc<Client>> = {
-        let mut st = lock();
-        st.shutting_down = true;
+        let mut st = hub.lock();
         let all = st
             .clients
             .values()
@@ -1309,50 +1332,231 @@ type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// presenceCallbackDispatcher: the jobs of one key run one at a time, in
 /// submission order; different keys run concurrently.
+///
+/// A user's key holds the callbacks Go runs on that dispatcher (presence,
+/// game activity, the voice, typing, P2P and game join callbacks). The
+/// per-server keys (`server_key`) order this hub's own server broadcasts;
+/// Go has no dispatcher for those, and `stop` leaves them alone.
 #[derive(Default)]
 struct Serial {
-    queues: Mutex<HashMap<String, VecDeque<Job>>>,
+    state: Mutex<SerialState>,
+    /// Woken when the last running user callback ends after `stop`.
+    idle: Notify,
+}
+
+#[derive(Default)]
+struct SerialState {
+    queues: HashMap<String, VecDeque<Job>>,
+    /// presenceCallbackDispatcher.stopping.
+    stopping: bool,
+    /// User callbacks running now (Go's busy workers, workerWG).
+    running: usize,
+}
+
+/// Whether `key` is a user's (a dispatcher key), not a `server_key`.
+fn dispatcher_key(key: &str) -> bool {
+    !key.starts_with('\u{0}')
 }
 
 impl Serial {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, VecDeque<Job>>> {
-        self.queues.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, SerialState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn busy(&self, key: &str) -> bool {
-        self.lock().contains_key(key)
+        self.lock().queues.contains_key(key)
     }
 
+    /// reserve + submit. A user callback submitted after `stop` is dropped,
+    /// as reserve gives no ticket once the dispatcher is stopping.
     fn submit(&'static self, key: &str, job: impl Future<Output = ()> + Send + 'static) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let mut queues = self.lock();
-        if let Some(q) = queues.get_mut(key) {
+        let user = dispatcher_key(key);
+        let mut st = self.lock();
+        if user && st.stopping {
+            return;
+        }
+        if let Some(q) = st.queues.get_mut(key) {
             q.push_back(Box::pin(job));
             return;
         }
-        queues.insert(key.to_string(), VecDeque::new());
-        drop(queues);
+        st.queues.insert(key.to_string(), VecDeque::new());
+        drop(st);
         let key = key.to_string();
         rt.spawn(async move {
             let mut next: Option<Job> = Some(Box::pin(job));
             while let Some(job) = next {
+                {
+                    let mut st = self.lock();
+                    if user && st.stopping {
+                        // Its turn came after stop: discarded, like a
+                        // pending ticket (and stop cleared the rest).
+                        st.queues.remove(&key);
+                        drop(st);
+                        drop(job);
+                        return;
+                    }
+                    if user {
+                        st.running += 1;
+                    }
+                }
                 // A panicking job must not stall the key.
                 let _ = tokio::spawn(job).await;
-                let mut queues = self.lock();
-                next = queues.get_mut(&key).and_then(VecDeque::pop_front);
+                let mut st = self.lock();
+                if user {
+                    st.running -= 1;
+                    if st.stopping {
+                        st.queues.remove(&key);
+                        let last = st.running == 0;
+                        drop(st);
+                        if last {
+                            self.idle.notify_waiters();
+                        }
+                        return;
+                    }
+                }
+                next = st.queues.get_mut(&key).and_then(VecDeque::pop_front);
                 if next.is_none() {
-                    queues.remove(&key);
+                    st.queues.remove(&key);
                 }
             }
         });
+    }
+
+    /// presenceCallbackDispatcher.shutdown (hub_presence_callbacks.go:
+    /// 279-305): admission stops, the queued user callbacks are discarded
+    /// without running, and the running ones are waited for. Like Go's, the
+    /// wait has no bound of its own: "a callback that never returns cannot
+    /// be canceled"; each callback is bounded by its own contexts. A second
+    /// call waits as the first does.
+    async fn stop(&self) {
+        let discarded: Vec<Job> = {
+            let mut st = self.lock();
+            st.stopping = true;
+            st.queues
+                .iter_mut()
+                .filter(|(key, _)| dispatcher_key(key))
+                .flat_map(|(_, q)| q.drain(..))
+                .collect()
+        };
+        // Dropped outside the lock: a job's captures may take it.
+        drop(discarded);
+        loop {
+            let idle = self.idle.notified();
+            if self.lock().running == 0 {
+                return;
+            }
+            idle.await;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go's Hub.Shutdown joins the presence callbacks before main closes
+    /// the database (hub.go:270-275, hub_presence_callbacks.go:279-305): a
+    /// running callback finishes before `stop` returns, one still queued is
+    /// discarded, a later one is refused, and the server broadcasts (not
+    /// Go's dispatcher) go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_waits_for_the_running_callback_and_discards_the_queued() {
+        use std::sync::atomic::AtomicUsize;
+        let serial: &'static Serial = Box::leak(Box::default());
+        let finished = Arc::new(AtomicBool::new(false));
+        let ran_after = Arc::new(AtomicUsize::new(0));
+        let (started, running) = tokio::sync::oneshot::channel();
+        let f = finished.clone();
+        serial.submit("u1", async move {
+            let _ = started.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            f.store(true, Ordering::SeqCst);
+        });
+        for key in ["u1", "u1"] {
+            let r = ran_after.clone();
+            serial.submit(key, async move {
+                r.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        running.await.unwrap();
+        let begun = std::time::Instant::now();
+        serial.stop().await;
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "returned before the running callback ended"
+        );
+        assert!(begun.elapsed() >= std::time::Duration::from_millis(150));
+        let r = ran_after.clone();
+        serial.submit("u3", async move {
+            r.fetch_add(1, Ordering::SeqCst);
+        });
+        let (sent, broadcast) = tokio::sync::oneshot::channel();
+        serial.submit(&server_key("s1"), async move {
+            let _ = sent.send(());
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), broadcast)
+            .await
+            .expect("server broadcasts still run")
+            .unwrap();
+        serial.stop().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // u1's two queued callbacks and u3's never ran.
+        assert_eq!(ran_after.load(Ordering::SeqCst), 0);
+        assert!(!serial.busy("u1") && !serial.busy("u3"));
+    }
+
+    /// Hub.Shutdown (hub.go:261-298) itself, on a hub of the test's own:
+    /// the flag first, then presenceCallbacks.shutdown() joins the running
+    /// user callback (which still finds its connection registered and can
+    /// send to it) and discards the queued one, and only then are the
+    /// connections collected and closed. Without the join the connection
+    /// is gone before the callback's frame is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hub_shutdown_joins_the_running_callback_before_closing_connections() {
+        let hub: &'static Inner = Box::leak(Box::new(Inner::new()));
+        let (client, mut rx) = Client::new("u1".into(), String::new(), false);
+        hub.lock().clients.entry("u1".into()).or_default().insert(
+            client.id,
+            Slot {
+                client: client.clone(),
+                server_ids: vec![],
+                pref_status: String::new(),
+                status: "online".into(),
+            },
+        );
+        let (started, running) = tokio::sync::oneshot::channel();
+        let seen = Arc::new(Mutex::new(None::<(bool, bool)>));
+        let (s, c) = (seen.clone(), client.clone());
+        hub.serial.submit("u1", async move {
+            let _ = started.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let registered = hub.lock().clients.contains_key("u1");
+            let open = c.kick.lock().unwrap().is_none();
+            deliver(&c, "presence_update", &Arc::from("callback"));
+            *s.lock().unwrap() = Some((registered, open));
+        });
+        let queued_ran = Arc::new(AtomicBool::new(false));
+        let q = queued_ran.clone();
+        hub.serial
+            .submit("u1", async move { q.store(true, Ordering::SeqCst) });
+        running.await.unwrap();
+
+        assert_eq!(shutdown_of(hub).await, 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some((true, true)),
+            "the callback ran to its end with its connection registered and open"
+        );
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("callback"));
+        assert!(hub.lock().shutting_down && hub.lock().clients.is_empty());
+        assert!(client.removed.load(Ordering::Relaxed));
+        assert_eq!(*client.kick.lock().unwrap(), Some(Kick::Drop));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!queued_ran.load(Ordering::SeqCst), "the queued one ran");
+    }
 
     #[test]
     fn viewer_errors_carry_the_go_record_and_text() {

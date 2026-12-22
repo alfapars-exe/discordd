@@ -26,6 +26,10 @@
 //               driver's text) and its app_logs row, the stop's length, and
 //               whether the abandoned UPDATE still lands once the row is
 //               released (pgx cancels the statement on the server)
+//   hubCallback a presence callback (a first connect's status UPDATE, held
+//               on a locked users row) running at the signal: the stop
+//               waits for it before the sockets close and the database
+//               closes, so another connection still gets its presence
 //   drain       a request whose body is still arriving: more events during
 //               the drain (ignored), the listener closed, an idle
 //               keep-alive connection closed at once, the answer once the
@@ -308,6 +312,65 @@ try {
     out.windowTimeout = { writeHeld: held, exit: r.exit, records: r.records, stopWithin: between(r.end.ms, 3000, 7500),
       waitingAt8s: r.waitingAt8s, appLogs: rows.map((x) => ({ ...x, metadata: typeof x.metadata === "string" ? JSON.parse(x.metadata) : x.metadata })),
       lastVoiceActivitySet: q(`SELECT last_voice_activity IS NOT NULL FROM servers WHERE id='s1'`) };
+  }
+
+  // ================= a hub callback in flight at the signal =================
+  // Hub.Shutdown joins the presence callbacks before it closes the sockets,
+  // and main closes the database after it (hub.go:261-298,
+  // hub_presence_callbacks.go:279-305, main.go). alice's first-connect
+  // callback reads her row, then waits on its UPDATE (her row is held by
+  // another session) when the stop comes; it is released 1.5 s into the
+  // stop, inside the callback's own five seconds. bob, connected before,
+  // gets her presence only if the hub waited for the callback before it
+  // closed his socket.
+  await h.restart();
+  {
+    q(`UPDATE users SET status = 'offline' WHERE id = '${id("alice")}'`);
+    const ws = wsClients(h, port);
+    // carol's account is invisible: her first connect broadcasts offline
+    // and logs the invisible line (init_callbacks.go:166-176). She connects
+    // before bob, so her broadcast is not among his frames.
+    const carolPref = q(`SELECT pref_status FROM users WHERE id = '${id("carol")}'`);
+    q(`UPDATE users SET pref_status = 'offline' WHERE id = '${id("carol")}'`);
+    const carol = await ws.open("carol");
+    await sleep(800);
+    const invisibleLine = h.log().includes("user connected as invisible (pref_status=offline)");
+    carol.take();
+    const bob = await ws.open("bob");
+    await sleep(800);
+    bob.take();
+    const bobEnd = { socket: null };
+    bob.socket.on("end", () => { bobEnd.socket ??= "fin"; });
+    bob.socket.on("error", (e) => { bobEnd.socket ??= e.code; });
+    const locker = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q(`SELECT current_database()`), "-At"],
+      { stdio: ["pipe", "pipe", "ignore"] });
+    const lockerClosed = new Promise((res) => locker.on("close", res));
+    let lockOut = "";
+    locker.stdout.on("data", (d) => { lockOut += d; });
+    // NO KEY UPDATE: the status UPDATE waits, reads and key-share locks
+    // (foreign keys) do not.
+    locker.stdin.write(`BEGIN;\nSELECT id FROM users WHERE id = '${id("alice")}' FOR NO KEY UPDATE;\nSELECT 'locked';\n`);
+    for (let i = 0; i < 100 && !lockOut.includes("locked"); i++) await sleep(100);
+    const alice = await ws.open("alice");
+    await sleep(500);
+    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE users SET status%'`);
+    alice.take();
+    const mark = h.log().length;
+    const presenceOf = (frames) => frames.filter((f) => f.op === "presence_update").map((f) => anon(JSON.stringify(f.d)));
+    const r = await stopWith("break", async (t0, proc) => {
+      await sleep(1500);
+      const atRelease = { alive: proc.exitCode === null, hubShutDownLogged: h.log().slice(mark).includes("hub shut down"),
+        bobSocket: bobEnd.socket ?? "open", bobPresence: presenceOf(bob.frames) };
+      const releasedAt = Date.now() - t0;
+      locker.stdin.end("COMMIT;\n\\q\n");
+      return { atRelease, releasedAt };
+    });
+    await lockerClosed;
+    await sleep(300);
+    q(`UPDATE users SET pref_status = '${carolPref}' WHERE id = '${id("carol")}'`);
+    out.hubCallback = { invisibleLine, updateHeld: held, exit: r.exit, records: r.records, atRelease: r.atRelease, exitedAfterRelease: r.end.ms >= r.releasedAt,
+      bob: { presence: presenceOf(bob.take()), closeFrame: bob.closed, socket: bobEnd.socket },
+      aliceStatus: q(`SELECT status FROM users WHERE id = '${id("alice")}'`) };
   }
 
   // ================= the drain: a request in flight that completes =================

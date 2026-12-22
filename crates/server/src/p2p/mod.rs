@@ -15,33 +15,56 @@
 pub mod signal;
 
 use crate::admin::applog::{AppLog, Level};
+use crate::auth::user::User;
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::hub::{Frame, publish};
 use signal::Signal;
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 /// p2pRingTimeout.
 const RING_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What initCommunicationServices hands the service.
-struct Deps {
-    pool: PgPool,
-    app_log: AppLog,
+/// How long the missed-call e-mail job may take to write
+/// (expireRingingCall's context).
+const ENQUEUE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What the service reads and writes outside its own state: Go's
+/// FriendChecker, UserInfoGetter, EmailEnqueuer and P2PAppLogger. The
+/// server's is `Db`; the tests put their own in its place, as Go's tests do.
+trait Backend: Send + Sync + 'static {
+    /// friendChecker.GetByPair and InitiateCall's status check: whether the
+    /// two are accepted friends. A lookup that fails reads as "no".
+    fn friends(&self, a: &str, b: &str) -> impl Future<Output = bool> + Send;
+    /// userGetter.GetByID: the user, or err.Error().
+    fn user(&self, id: &str) -> impl Future<Output = Result<User, String>> + Send;
+    /// emailEnqueuer.Enqueue for the missed-call notice: Ok(false) when the
+    /// receiver cannot be mailed, Err when the write failed.
+    fn enqueue_missed_call(
+        &self,
+        user: &str,
+        call_id: &str,
+    ) -> impl Future<Output = Result<bool, String>> + Send;
+    /// appLogger.Log: an error row of category voice for `user`.
+    fn log_error(&self, user: &str, message: &str, metadata: &[(&str, &str)]);
 }
 
-static DEPS: OnceLock<Deps> = OnceLock::new();
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+/// p2pCallService.
+struct Service<B> {
+    backend: B,
+    state: Mutex<State>,
+    /// ringTimeout (Go's tests replace afterFunc; these replace the delay).
+    ring_timeout: Duration,
+}
+
+static SERVICE: OnceLock<Arc<Service<Db>>> = OnceLock::new();
 
 /// NewP2PCallService (main.go, through initCommunicationServices).
 pub fn init(pool: PgPool, app_log: AppLog) {
-    let _ = DEPS.set(Deps { pool, app_log });
-}
-
-fn lock() -> MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    let _ = SERVICE.set(Arc::new(Service::new(Db { pool, app_log }, RING_TIMEOUT)));
 }
 
 // ---------------------------------------------------------------- state
@@ -311,11 +334,7 @@ fn send(user: &str, op: &str, data: &str) {
 }
 
 /// buildBroadcast + json.Marshal(models.P2PCallBroadcast).
-fn broadcast_json(
-    call: &Call,
-    caller: &crate::auth::user::User,
-    receiver: &crate::auth::user::User,
-) -> String {
+fn broadcast_json(call: &Call, caller: &User, receiver: &User) -> String {
     Obj::new()
         .str("id", &call.id)
         .str("caller_id", &call.caller)
@@ -343,187 +362,327 @@ fn failed(message: &str, attrs: &[(&str, &str)], err: &str) {
         .log();
 }
 
-/// p2pCallService.logError: an AppLogger row (error, category voice).
-fn log_error(user: &str, message: &str, metadata: &[(&str, &str)]) {
-    let Some(deps) = DEPS.get() else { return };
-    let meta: BTreeMap<String, String> = metadata
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    deps.app_log
-        .log(Level::Error, "voice", Some(user), None, message, &meta, "");
+/// p2pLogger.Info: the service's own lines. They are below the level the
+/// application log takes, on both servers.
+fn info(message: &str, attrs: &[(&str, &str)]) {
+    let line: String = attrs.iter().map(|(k, v)| format!(" {k}={v:?}")).collect();
+    eprintln!("INFO service.p2p_call {message}{line}");
+}
+
+// ---------------------------------------------------------------- database
+
+/// The server's backend: the repositories and services Go's main hands
+/// NewP2PCallService.
+struct Db {
+    pool: PgPool,
+    app_log: AppLog,
+}
+
+/// "failed to get user by id: %w" (repository GetByID's wrap).
+fn user_lookup_error(e: &sqlx::Error) -> String {
+    format!("failed to get user by id: {}", crate::logx::db_err_text(e))
+}
+
+/// friendChecker.GetByPair with InitiateCall's status check. Only an
+/// accepted friendship may ring: a block on either side sorts first in
+/// GetByPair, and a failed lookup is "not friends".
+async fn accepted_friends(pool: &PgPool, a: &str, b: &str) -> bool {
+    let Ok(mut conn) = pool.acquire().await else {
+        return false;
+    };
+    matches!(
+        crate::social::repo::by_pair(&mut conn, a, b).await,
+        Ok(Some(f)) if f.status == "accepted"
+    )
+}
+
+/// userGetter.GetByID: the user, or the error text Go's repository returns.
+async fn user_by_id(pool: &PgPool, id: &str) -> Result<User, String> {
+    let mut conn = pool.acquire().await.map_err(|e| user_lookup_error(&e))?;
+    match crate::auth::repo::user_by_id(&mut conn, id).await {
+        Ok(Some(user)) => Ok(user),
+        Ok(None) => Err(GoError::bare(Sentinel::NotFound).message()),
+        Err(e) => Err(user_lookup_error(&e)),
+    }
+}
+
+impl Backend for Db {
+    // Each read takes its own pooled connection, as each repository call
+    // does in Go: a pool that fails after the friendship was read fails the
+    // user lookup, with the cleanup and the row that go with it.
+    async fn friends(&self, a: &str, b: &str) -> bool {
+        accepted_friends(&self.pool, a, b).await
+    }
+
+    async fn user(&self, id: &str) -> Result<User, String> {
+        user_by_id(&self.pool, id).await
+    }
+
+    /// EmailDeliveryService.Enqueue → EnqueueIfEligible: nothing is written
+    /// for a receiver who cannot be mailed (no verified address, a bot,
+    /// deleted, disabled, the category turned off).
+    async fn enqueue_missed_call(&self, user: &str, call_id: &str) -> Result<bool, String> {
+        let text = |e: sqlx::Error| crate::logx::db_err_text(&e);
+        let row: Option<(Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT u.email,u.email_verified_at,p.data FROM users u LEFT JOIN user_preferences p ON p.user_id=u.id \
+             WHERE u.id=$1 AND u.deleted_at IS NULL AND u.is_bot=0 \
+             AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)",
+        )
+        .bind(user)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(text)?;
+        let Some((address, verified, raw)) = row else {
+            return Ok(false);
+        };
+        if address.is_none_or(|a| a.is_empty()) || verified.is_none() {
+            return Ok(false);
+        }
+        if !crate::email::category_allowed(raw.as_deref(), "communication") {
+            return Ok(false);
+        }
+        let done = sqlx::query(
+            "INSERT INTO email_delivery_jobs(id,user_id,category,dedupe_key,subject,body_html,server_event_id,server_event_starts_at) \
+             VALUES($1,$2,'communication',$3,$4,$5,NULL,NULL) ON CONFLICT(user_id,category,dedupe_key) DO NOTHING",
+        )
+        .bind(crate::auth::repo::random_hex(8))
+        .bind(user)
+        .bind(format!("missed-call:{call_id}"))
+        .bind("You missed a HiChat call")
+        .bind("<p>You have a missed HiChat call. Open HiChat to see your recent activity.</p>")
+        .execute(&self.pool)
+        .await
+        .map_err(text)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// p2pCallService.logError.
+    fn log_error(&self, user: &str, message: &str, metadata: &[(&str, &str)]) {
+        let meta: BTreeMap<String, String> = metadata
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        self.app_log
+            .log(Level::Error, "voice", Some(user), None, message, &meta, "");
+    }
 }
 
 // ---------------------------------------------------------------- service
 
-/// userGetter.GetByID: the user, or the error text Go's repository returns.
-async fn user_by_id(
-    conn: &mut sqlx::PgConnection,
-    id: &str,
-) -> Result<crate::auth::user::User, String> {
-    match crate::auth::repo::user_by_id(conn, id).await {
-        Ok(Some(user)) => Ok(user),
-        Ok(None) => Err(GoError::bare(Sentinel::NotFound).message()),
-        Err(e) => Err(format!(
-            "failed to get user by id: {}",
-            crate::logx::db_err_text(&e)
-        )),
-    }
+/// How a ring deadline ended (expireRingingCall).
+#[derive(Debug, PartialEq, Eq)]
+enum Expiry {
+    /// Another transition won: the call was answered, declined, ended or
+    /// its party left.
+    Stale,
+    /// Both parties were told; the missed-call job was written or was not
+    /// due.
+    Ended,
+    /// Both parties were told, and the missed-call job could not be written
+    /// (reported).
+    EnqueueFailed,
 }
 
-/// InitiateCall: Err is err.Error().
-async fn initiate_call(caller: &str, receiver: &str, call_type: &str) -> Result<(), String> {
-    if caller == receiver {
-        return Err(err(Sentinel::BadRequest, "cannot call yourself").message());
-    }
-    let not_friends = || err(Sentinel::Forbidden, "not friends").message();
-    let deps = DEPS.get().ok_or_else(not_friends)?;
-    // Only an accepted friendship may ring: a block on either side sorts
-    // first in GetByPair, and any lookup failure reads as "not friends".
-    let mut conn = deps.pool.acquire().await.map_err(|_| not_friends())?;
-    match crate::social::repo::by_pair(&mut conn, caller, receiver).await {
-        Ok(Some(f)) if f.status == "accepted" => {}
-        _ => return Err(not_friends()),
-    }
-
-    let id = uuid::Uuid::new_v4().to_string();
-    let reserved = lock().reserve(&id, caller, receiver, call_type, crate::gotime::now_nanos());
-    match reserved {
-        Ok(_) => {}
-        Err(Busy::Caller) => return Err(err(Sentinel::BadRequest, "already in a call").message()),
-        Err(Busy::Receiver) => {
-            send(
-                caller,
-                "p2p_call_busy",
-                &Obj::new().str("receiver_id", receiver).finish(),
-            );
-            return Err(err(Sentinel::BadRequest, "user is busy").message());
+impl<B: Backend> Service<B> {
+    fn new(backend: B, ring_timeout: Duration) -> Self {
+        Service {
+            backend,
+            state: Mutex::new(State::default()),
+            ring_timeout,
         }
     }
-    eprintln!(
-        "INFO service.p2p_call call initiated caller_id={caller} receiver_id={receiver} call_type={call_type:?} call_id={id}"
-    );
 
-    let caller_user = match user_by_id(&mut conn, caller).await {
-        Ok(user) => user,
-        Err(e) => {
-            lock().remove(&id);
-            log_error(
-                caller,
-                "P2P call initiate: caller lookup failed",
-                &[
-                    ("call_id", &id),
-                    ("error", &crate::redact::redact_secrets(&e)),
-                ],
-            );
-            return Err(e);
-        }
-    };
-    let receiver_user = match user_by_id(&mut conn, receiver).await {
-        Ok(user) => user,
-        Err(e) => {
-            lock().remove(&id);
-            log_error(
-                caller,
-                "P2P call initiate: receiver lookup failed",
-                &[
-                    ("call_id", &id),
-                    ("receiver_id", receiver),
-                    ("error", &crate::redact::redact_secrets(&e)),
-                ],
-            );
-            return Err(e);
-        }
-    };
-    drop(conn);
-
-    // The call may have ended while the users were read (a disconnect, a
-    // hang-up from another device).
-    let broadcast = match lock().calls.get(&id) {
-        Some(current) => broadcast_json(current, &caller_user, &receiver_user),
-        None => {
-            return Err(err(Sentinel::NotFound, "call ended during initialization").message());
-        }
-    };
-    send(receiver, "p2p_call_initiate", &broadcast);
-    send(caller, "p2p_call_initiate", &broadcast);
-
-    // The server owns the ring deadline; it starts once the invite is out
-    // and only while the call still rings.
-    let mut st = lock();
-    if st.calls.get(&id).is_some_and(|c| !c.active) {
-        let timed = id.clone();
-        let timer = tokio::spawn(async move {
-            tokio::time::sleep(RING_TIMEOUT).await;
-            expire_ringing_call(timed).await;
-        });
-        st.timers.insert(id, timer.abort_handle());
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
-    Ok(())
-}
 
-/// expireRingingCall: the one no-answer transition. Both parties hear the
-/// end, the caller first; the receiver gets the missed-call e-mail job.
-async fn expire_ringing_call(call_id: String) {
-    let Some(call) = lock().expire(&call_id) else {
-        return;
-    };
-    let end = end_json(&call_id, "no_answer");
-    send(&call.caller, "p2p_call_end", &end);
-    send(&call.receiver, "p2p_call_end", &end);
-    let Some(deps) = DEPS.get() else { return };
-    let enqueued = tokio::time::timeout(
-        Duration::from_secs(3),
-        enqueue_missed_call(&deps.pool, &call.receiver, &call_id),
-    )
-    .await;
-    if !matches!(enqueued, Ok(Ok(_))) {
+    /// InitiateCall: Err is err.Error().
+    async fn initiate_call(
+        self: &Arc<Self>,
+        caller: &str,
+        receiver: &str,
+        call_type: &str,
+    ) -> Result<(), String> {
+        if caller == receiver {
+            return Err(err(Sentinel::BadRequest, "cannot call yourself").message());
+        }
+        if !self.backend.friends(caller, receiver).await {
+            return Err(err(Sentinel::Forbidden, "not friends").message());
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let reserved =
+            self.lock()
+                .reserve(&id, caller, receiver, call_type, crate::gotime::now_nanos());
+        match reserved {
+            Ok(_) => {}
+            Err(Busy::Caller) => {
+                return Err(err(Sentinel::BadRequest, "already in a call").message());
+            }
+            Err(Busy::Receiver) => {
+                send(
+                    caller,
+                    "p2p_call_busy",
+                    &Obj::new().str("receiver_id", receiver).finish(),
+                );
+                return Err(err(Sentinel::BadRequest, "user is busy").message());
+            }
+        }
+        info(
+            "call initiated",
+            &[
+                ("caller_id", caller),
+                ("receiver_id", receiver),
+                ("call_type", call_type),
+                ("call_id", &id),
+            ],
+        );
+
+        let caller_user = match self.backend.user(caller).await {
+            Ok(user) => user,
+            Err(e) => {
+                self.lock().remove(&id);
+                self.backend.log_error(
+                    caller,
+                    "P2P call initiate: caller lookup failed",
+                    &[
+                        ("call_id", &id),
+                        ("error", &crate::redact::redact_secrets(&e)),
+                    ],
+                );
+                return Err(e);
+            }
+        };
+        let receiver_user = match self.backend.user(receiver).await {
+            Ok(user) => user,
+            Err(e) => {
+                self.lock().remove(&id);
+                self.backend.log_error(
+                    caller,
+                    "P2P call initiate: receiver lookup failed",
+                    &[
+                        ("call_id", &id),
+                        ("receiver_id", receiver),
+                        ("error", &crate::redact::redact_secrets(&e)),
+                    ],
+                );
+                return Err(e);
+            }
+        };
+
+        // The call may have ended while the users were read (a disconnect,
+        // a hang-up from another device).
+        let broadcast = match self.lock().calls.get(&id) {
+            Some(current) => broadcast_json(current, &caller_user, &receiver_user),
+            None => {
+                return Err(err(Sentinel::NotFound, "call ended during initialization").message());
+            }
+        };
+        send(receiver, "p2p_call_initiate", &broadcast);
+        send(caller, "p2p_call_initiate", &broadcast);
+
+        // The server owns the ring deadline; it starts once the invite is
+        // out and only while the call still rings.
+        let mut st = self.lock();
+        if st.calls.get(&id).is_some_and(|c| !c.active) {
+            let (service, timed) = (self.clone(), id.clone());
+            let timer = tokio::spawn(async move {
+                tokio::time::sleep(service.ring_timeout).await;
+                service.expire_ringing_call(&timed).await;
+            });
+            st.timers.insert(id, timer.abort_handle());
+        }
+        Ok(())
+    }
+
+    /// expireRingingCall: the one no-answer transition. Both parties hear
+    /// the end, the caller first; the receiver gets the missed-call e-mail
+    /// job.
+    async fn expire_ringing_call(&self, call_id: &str) -> Expiry {
+        let Some(call) = self.lock().expire(call_id) else {
+            return Expiry::Stale;
+        };
+        let end = end_json(call_id, "no_answer");
+        send(&call.caller, "p2p_call_end", &end);
+        send(&call.receiver, "p2p_call_end", &end);
+        let enqueued = tokio::time::timeout(
+            ENQUEUE_TIMEOUT,
+            self.backend.enqueue_missed_call(&call.receiver, call_id),
+        )
+        .await;
+        if matches!(enqueued, Ok(Ok(_))) {
+            return Expiry::Ended;
+        }
         crate::logx::Rec::error("service.p2p_call", "missed call email enqueue failed")
             .str("category", "communication")
             .log();
+        Expiry::EnqueueFailed
     }
-}
 
-/// EmailDeliveryService.Enqueue → EnqueueIfEligible for the missed-call
-/// notice: Ok(false) when the receiver cannot be mailed (no verified
-/// address, a bot, deleted, disabled, the category turned off).
-async fn enqueue_missed_call(pool: &PgPool, user: &str, call_id: &str) -> sqlx::Result<bool> {
-    let row: Option<(Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT u.email,u.email_verified_at,p.data FROM users u LEFT JOIN user_preferences p ON p.user_id=u.id \
-         WHERE u.id=$1 AND u.deleted_at IS NULL AND u.is_bot=0 \
-         AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)",
-    )
-    .bind(user)
-    .fetch_optional(pool)
-    .await?;
-    let Some((address, verified, raw)) = row else {
-        return Ok(false);
-    };
-    if address.is_none_or(|a| a.is_empty()) || verified.is_none() {
-        return Ok(false);
+    /// AcceptCall: the caller hears it first, then every device of the
+    /// receiver (the ones that did not answer stop ringing on it).
+    fn accept_call(&self, user: &str, call_id: &str) -> Result<(), GoError> {
+        let caller = self.lock().accept(user, call_id)?;
+        info("call accepted", &[("user_id", user), ("call_id", call_id)]);
+        let data = call_id_json(call_id);
+        send(&caller, "p2p_call_accept", &data);
+        send(user, "p2p_call_accept", &data);
+        Ok(())
     }
-    if !crate::email::category_allowed(raw.as_deref(), "communication") {
-        return Ok(false);
+
+    /// DeclineCall: only the other party is told.
+    fn decline_call(&self, user: &str, call_id: &str) -> Result<(), GoError> {
+        let other = self.lock().decline(user, call_id)?;
+        info("call declined", &[("user_id", user), ("call_id", call_id)]);
+        send(&other, "p2p_call_decline", &call_id_json(call_id));
+        Ok(())
     }
-    let done = sqlx::query(
-        "INSERT INTO email_delivery_jobs(id,user_id,category,dedupe_key,subject,body_html,server_event_id,server_event_starts_at) \
-         VALUES($1,$2,'communication',$3,$4,$5,NULL,NULL) ON CONFLICT(user_id,category,dedupe_key) DO NOTHING",
-    )
-    .bind(crate::auth::repo::random_hex(8))
-    .bind(user)
-    .bind(format!("missed-call:{call_id}"))
-    .bind("You missed a HiChat call")
-    .bind("<p>You have a missed HiChat call. Open HiChat to see your recent activity.</p>")
-    .execute(pool)
-    .await?;
-    Ok(done.rows_affected() > 0)
+
+    /// EndCall: only the other party is told.
+    fn end_call(&self, user: &str, expected_call_id: &str) -> Result<(), GoError> {
+        let (call_id, other) = self.lock().end(user, expected_call_id)?;
+        info("call ended", &[("user_id", user), ("call_id", &call_id)]);
+        send(&other, "p2p_call_end", &call_id_json(&call_id));
+        Ok(())
+    }
+
+    /// RelaySignal: a validated signal goes to the other party of the
+    /// sender's active call.
+    fn relay_signal(&self, sender: &str, s: &Signal) -> Result<(), GoError> {
+        if !s.valid() {
+            return Err(err(Sentinel::BadRequest, "invalid signal"));
+        }
+        let other = self.lock().relay(sender, s)?;
+        send(&other, "p2p_signal", &s.to_json());
+        Ok(())
+    }
+
+    /// HandleDisconnect: the user's last connection closed. The call ends
+    /// for the other party with reason "disconnect".
+    fn handle_disconnect(&self, user: &str) {
+        let ended = self.lock().disconnect(user);
+        let Some((call_id, other)) = ended else {
+            return;
+        };
+        info(
+            "call ended due to disconnect",
+            &[("user_id", user), ("call_id", &call_id)],
+        );
+        self.backend.log_error(
+            user,
+            "P2P call ended due to WS disconnect",
+            &[("call_id", &call_id)],
+        );
+        send(&other, "p2p_call_end", &end_json(&call_id, "disconnect"));
+    }
 }
 
 // ---------------------------------------------------------------- callbacks
 
 /// OnP2PCallInitiate.
 pub async fn initiate(caller: String, receiver: String, call_type: String) {
-    if let Err(e) = initiate_call(&caller, &receiver, &call_type).await {
+    let Some(service) = SERVICE.get() else { return };
+    if let Err(e) = service.initiate_call(&caller, &receiver, &call_type).await {
         failed(
             "p2p call initiate failed",
             &[("caller_id", &caller), ("receiver_id", &receiver)],
@@ -532,87 +691,55 @@ pub async fn initiate(caller: String, receiver: String, call_type: String) {
     }
 }
 
-/// OnP2PCallAccept: the caller hears it first, then every device of the
-/// receiver (the ones that did not answer stop ringing on it).
+/// OnP2PCallAccept.
 pub async fn accept(user: String, call_id: String) {
-    let accepted = lock().accept(&user, &call_id);
-    match accepted {
-        Ok(caller) => {
-            eprintln!("INFO service.p2p_call call accepted user_id={user} call_id={call_id}");
-            let data = call_id_json(&call_id);
-            send(&caller, "p2p_call_accept", &data);
-            send(&user, "p2p_call_accept", &data);
-        }
-        Err(e) => failed(
+    let Some(service) = SERVICE.get() else { return };
+    if let Err(e) = service.accept_call(&user, &call_id) {
+        failed(
             "p2p call accept failed",
             &[("user_id", &user), ("call_id", &call_id)],
             &e.message(),
-        ),
+        );
     }
 }
 
-/// OnP2PCallDecline: only the other party is told.
+/// OnP2PCallDecline.
 pub async fn decline(user: String, call_id: String) {
-    let declined = lock().decline(&user, &call_id);
-    match declined {
-        Ok(other) => {
-            eprintln!("INFO service.p2p_call call declined user_id={user} call_id={call_id}");
-            send(&other, "p2p_call_decline", &call_id_json(&call_id));
-        }
-        Err(e) => failed(
+    let Some(service) = SERVICE.get() else { return };
+    if let Err(e) = service.decline_call(&user, &call_id) {
+        failed(
             "p2p call decline failed",
             &[("user_id", &user), ("call_id", &call_id)],
             &e.message(),
-        ),
+        );
     }
 }
 
-/// OnP2PCallEnd: only the other party is told.
+/// OnP2PCallEnd.
 pub async fn end(user: String, expected_call_id: String) {
-    let ended = lock().end(&user, &expected_call_id);
-    match ended {
-        Ok((call_id, other)) => {
-            eprintln!("INFO service.p2p_call call ended user_id={user} call_id={call_id}");
-            send(&other, "p2p_call_end", &call_id_json(&call_id));
-        }
-        Err(e) => failed("p2p call end failed", &[("user_id", &user)], &e.message()),
+    let Some(service) = SERVICE.get() else { return };
+    if let Err(e) = service.end_call(&user, &expected_call_id) {
+        failed("p2p call end failed", &[("user_id", &user)], &e.message());
     }
 }
 
-/// OnP2PSignal → RelaySignal: a validated signal goes to the other party
-/// of the sender's active call.
+/// OnP2PSignal.
 pub async fn relay(sender: String, s: Signal) {
-    let relayed = if s.valid() {
-        lock().relay(&sender, &s)
-    } else {
-        Err(err(Sentinel::BadRequest, "invalid signal"))
-    };
-    match relayed {
-        Ok(other) => send(&other, "p2p_signal", &s.to_json()),
-        Err(e) => failed(
+    let Some(service) = SERVICE.get() else { return };
+    if let Err(e) = service.relay_signal(&sender, &s) {
+        failed(
             "p2p signal relay failed",
             &[("sender_id", &sender), ("call_id", &s.call_id)],
             &e.message(),
-        ),
+        );
     }
 }
 
-/// HandleDisconnect: the user's last connection closed. The call ends for
-/// the other party with reason "disconnect".
+/// userFullyDisconnectedCallback's last step.
 pub async fn handle_disconnect(user: &str) {
-    let ended = lock().disconnect(user);
-    let Some((call_id, other)) = ended else {
-        return;
-    };
-    eprintln!(
-        "INFO service.p2p_call call ended due to disconnect user_id={user} call_id={call_id}"
-    );
-    log_error(
-        user,
-        "P2P call ended due to WS disconnect",
-        &[("call_id", &call_id)],
-    );
-    send(&other, "p2p_call_end", &end_json(&call_id, "disconnect"));
+    if let Some(service) = SERVICE.get() {
+        service.handle_disconnect(user);
+    }
 }
 
 #[cfg(test)]
@@ -1005,6 +1132,682 @@ mod tests {
         assert_eq!(
             end_json("c", "no_answer"),
             r#"{"call_id":"c","reason":"no_answer"}"#
+        );
+    }
+
+    // ------------------------------------------------ the service, end to end
+    //
+    // The state machine above is the synchronous half. These run the
+    // service itself (the reads, the frames, the ring deadline, the
+    // disconnect) against a backend of the test's own, as Go's
+    // p2p_call_timeout_test.go does with p2pFriendLookup, p2pUserLookup and
+    // stubEmailEnqueuer, and against the real hub: each "device" is a
+    // registered connection, so the audiences are the ones a socket sees.
+
+    use std::time::Instant;
+
+    /// One logged row: the user, the message, the metadata.
+    type Logged = (String, String, Vec<(String, String)>);
+
+    #[derive(Default)]
+    struct Fake {
+        /// GetByPair finds no accepted friendship.
+        strangers: bool,
+        /// user id -> GetByID's error.
+        failing: HashMap<String, String>,
+        /// GetByID waits for a permit when set.
+        gate: Option<tokio::sync::Semaphore>,
+        enqueue_fails: bool,
+        lookups: Mutex<Vec<String>>,
+        enqueued: Mutex<Vec<(String, String)>>,
+        logged: Mutex<Vec<Logged>>,
+    }
+
+    impl Backend for Fake {
+        async fn friends(&self, _: &str, _: &str) -> bool {
+            !self.strangers
+        }
+
+        async fn user(&self, id: &str) -> Result<User, String> {
+            self.lookups.lock().unwrap().push(id.to_string());
+            if let Some(gate) = &self.gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            match self.failing.get(id) {
+                Some(e) => Err(e.clone()),
+                None => Ok(User {
+                    id: id.to_string(),
+                    username: format!("name of {id}"),
+                    ..User::default()
+                }),
+            }
+        }
+
+        async fn enqueue_missed_call(&self, user: &str, call_id: &str) -> Result<bool, String> {
+            if self.enqueue_fails {
+                return Err("boom".into());
+            }
+            self.enqueued
+                .lock()
+                .unwrap()
+                .push((user.to_string(), call_id.to_string()));
+            Ok(true)
+        }
+
+        fn log_error(&self, user: &str, message: &str, metadata: &[(&str, &str)]) {
+            let metadata = metadata
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            self.logged
+                .lock()
+                .unwrap()
+                .push((user.to_string(), message.to_string(), metadata));
+        }
+    }
+
+    fn service(backend: Fake, ring: Duration) -> Arc<Service<Fake>> {
+        Arc::new(Service::new(backend, ring))
+    }
+
+    /// A deadline no test reaches.
+    const NEVER: Duration = Duration::from_secs(3600);
+
+    /// One received frame: the hub's seq, the op and `d` as it was sent.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Got {
+        seq: i64,
+        op: String,
+        d: String,
+    }
+
+    /// A connection registered with the hub.
+    struct Device {
+        client: Arc<crate::hub::Client>,
+        rx: tokio::sync::mpsc::Receiver<Arc<str>>,
+    }
+
+    fn device(user: &str) -> Device {
+        let (client, rx) = crate::hub::Client::new(user.to_string(), String::new(), false);
+        assert!(crate::hub::add_client(&client, Vec::new(), "", None));
+        Device { client, rx }
+    }
+
+    impl Drop for Device {
+        fn drop(&mut self) {
+            crate::hub::remove_client(&self.client);
+        }
+    }
+
+    /// `{"op":"…","d":…,"seq":N}`; other tests' presence frames are skipped.
+    fn parse(frame: &str) -> Option<Got> {
+        let rest = frame.strip_prefix(r#"{"op":"p2p_"#)?;
+        let (op, rest) = rest.split_once(r#"","d":"#)?;
+        let (d, seq) = rest.rsplit_once(r#","seq":"#)?;
+        Some(Got {
+            seq: seq.strip_suffix('}')?.parse().ok()?,
+            op: format!("p2p_{op}"),
+            d: d.to_string(),
+        })
+    }
+
+    impl Device {
+        /// The P2P frames that have arrived.
+        fn take(&mut self) -> Vec<Got> {
+            let mut out = Vec::new();
+            while let Ok(frame) = self.rx.try_recv() {
+                out.extend(parse(&frame));
+            }
+            out
+        }
+
+        /// The next P2P frame, waiting for it.
+        async fn next(&mut self) -> Got {
+            let wait = async {
+                loop {
+                    let frame = self.rx.recv().await.expect("connection closed");
+                    if let Some(got) = parse(&frame) {
+                        return got;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), wait)
+                .await
+                .expect("no frame")
+        }
+    }
+
+    fn call_of(service: &Service<Fake>, user: &str) -> Option<Call> {
+        let st = service.lock();
+        st.user_calls.get(user).map(|id| st.calls[id].clone())
+    }
+
+    #[tokio::test]
+    async fn a_ring_reaches_every_device_and_ends_unanswered_at_the_deadline() {
+        // TestP2PCallRingTimeoutEndsBothPartiesAndEnqueuesGenericMissedCall,
+        // with two devices a side and a real timer.
+        const RING: Duration = Duration::from_millis(400);
+        let svc = service(Fake::default(), RING);
+        let (mut a1, mut a2) = (device("ring-a"), device("ring-a"));
+        let (mut b1, mut b2) = (device("ring-b"), device("ring-b"));
+        let mut outsider = device("ring-c");
+
+        let rung = Instant::now();
+        svc.initiate_call("ring-a", "ring-b", "video")
+            .await
+            .unwrap();
+        let call = call_of(&svc, "ring-a").expect("ringing call");
+        assert_eq!(call_of(&svc, "ring-b"), Some(call.clone()));
+        assert!(!call.active && call.call_type == "video");
+        // GetByID for the caller, then the receiver.
+        assert_eq!(*svc.backend.lookups.lock().unwrap(), ["ring-a", "ring-b"]);
+
+        // One frame for the receiver, then one for the caller, each on all
+        // of that user's connections.
+        let (to_b, to_a) = (b1.take(), a1.take());
+        assert_eq!((to_a.len(), to_b.len()), (1, 1));
+        assert_eq!((a2.take(), b2.take()), (to_a.clone(), to_b.clone()));
+        assert!(to_b[0].seq < to_a[0].seq);
+        let user = |id: &str| User {
+            username: format!("name of {id}"),
+            ..User::default()
+        };
+        let announced = broadcast_json(&call, &user("ring-a"), &user("ring-b"));
+        for got in [&to_a[0], &to_b[0]] {
+            assert_eq!((got.op.as_str(), &got.d), ("p2p_call_initiate", &announced));
+        }
+        assert!(svc.lock().timers.contains_key(&call.id));
+
+        // The deadline: the caller hears it first, then the receiver.
+        let (end_a, end_b) = (a1.next().await, b1.next().await);
+        assert!(rung.elapsed() >= RING, "ended after {:?}", rung.elapsed());
+        assert!(end_a.seq < end_b.seq);
+        let ended = end_json(&call.id, "no_answer");
+        for got in [&end_a, &end_b] {
+            assert_eq!((got.op.as_str(), &got.d), ("p2p_call_end", &ended));
+        }
+        assert_eq!((a2.next().await, b2.next().await), (end_a, end_b));
+
+        // The missed-call job is the receiver's; both are free again.
+        for _ in 0..200 {
+            if !svc.backend.enqueued.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *svc.backend.enqueued.lock().unwrap(),
+            [("ring-b".to_string(), call.id.clone())]
+        );
+        {
+            let st = svc.lock();
+            assert!(st.calls.is_empty() && st.user_calls.is_empty() && st.timers.is_empty());
+        }
+        assert!(svc.backend.logged.lock().unwrap().is_empty());
+        assert!(outsider.take().is_empty());
+        svc.initiate_call("ring-b", "ring-a", "voice")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_on_one_device_reaches_all_and_outlives_the_deadline() {
+        const RING: Duration = Duration::from_millis(300);
+        let svc = service(Fake::default(), RING);
+        let (mut a1, mut a2) = (device("answer-a"), device("answer-a"));
+        let (mut b1, mut b2) = (device("answer-b"), device("answer-b"));
+        svc.initiate_call("answer-a", "answer-b", "voice")
+            .await
+            .unwrap();
+        let id = call_of(&svc, "answer-a").unwrap().id;
+        for d in [&mut a1, &mut a2, &mut b1, &mut b2] {
+            assert_eq!(d.take().len(), 1);
+        }
+
+        assert_eq!(
+            svc.accept_call("answer-a", &id).unwrap_err().message(),
+            "forbidden: only receiver can accept"
+        );
+        svc.accept_call("answer-b", &id).unwrap();
+        // The caller first; then every device of the receiver, the one that
+        // did not answer included ("answered elsewhere").
+        let (to_a, to_b) = (a1.take(), b1.take());
+        assert_eq!((to_a.len(), to_b.len()), (1, 1));
+        assert_eq!((a2.take(), b2.take()), (to_a.clone(), to_b.clone()));
+        assert!(to_a[0].seq < to_b[0].seq);
+        for got in [&to_a[0], &to_b[0]] {
+            assert_eq!(
+                (got.op.as_str(), got.d.clone()),
+                ("p2p_call_accept", call_id_json(&id))
+            );
+        }
+        assert!(svc.lock().timers.is_empty());
+
+        // The ring deadline passes: nothing ends, nothing is mailed.
+        tokio::time::sleep(RING * 3).await;
+        assert!(call_of(&svc, "answer-b").is_some_and(|c| c.active));
+        for d in [&mut a1, &mut a2, &mut b1, &mut b2] {
+            assert!(d.take().is_empty());
+        }
+        assert!(svc.backend.enqueued.lock().unwrap().is_empty());
+        assert_eq!(svc.expire_ringing_call(&id).await, Expiry::Stale);
+
+        // A signal goes to the other party's devices only.
+        svc.relay_signal("answer-a", &legacy_for(&id, "offer"))
+            .unwrap();
+        let relayed = b1.take();
+        assert_eq!(relayed.len(), 1);
+        assert_eq!(relayed[0].op, "p2p_signal");
+        assert_eq!(relayed[0].d, legacy_for(&id, "offer").to_json());
+        assert_eq!(b2.take(), relayed);
+        assert!(a1.take().is_empty() && a2.take().is_empty());
+
+        // The hang-up too.
+        svc.end_call("answer-b", &id).unwrap();
+        let ended = a1.take();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(
+            (ended[0].op.as_str(), ended[0].d.clone()),
+            ("p2p_call_end", call_id_json(&id))
+        );
+        assert_eq!(a2.take(), ended);
+        assert!(b1.take().is_empty() && b2.take().is_empty());
+        assert!(svc.lock().calls.is_empty());
+    }
+
+    fn legacy_for(call_id: &str, kind: &str) -> Signal {
+        Signal {
+            call_id: call_id.into(),
+            ..legacy(kind)
+        }
+    }
+
+    #[tokio::test]
+    async fn decline_and_cancel_stop_the_ring_for_the_other_party_only() {
+        const RING: Duration = Duration::from_millis(300);
+        let svc = service(Fake::default(), RING);
+        let (mut a1, mut a2) = (device("decline-a"), device("decline-a"));
+        let (mut b1, mut b2) = (device("decline-b"), device("decline-b"));
+        for by in ["decline-b", "decline-a"] {
+            svc.initiate_call("decline-a", "decline-b", "voice")
+                .await
+                .unwrap();
+            let id = call_of(&svc, "decline-a").unwrap().id;
+            for d in [&mut a1, &mut a2, &mut b1, &mut b2] {
+                assert_eq!(d.take().len(), 1);
+            }
+            svc.decline_call(by, &id).unwrap();
+            let (to_a, to_b) = (a1.take(), b1.take());
+            assert_eq!((a2.take(), b2.take()), (to_a.clone(), to_b.clone()));
+            // The receiver's other device is not told by a decline, nor the
+            // caller's by a cancel.
+            let (told, silent) = if by == "decline-b" {
+                (to_a, to_b)
+            } else {
+                (to_b, to_a)
+            };
+            assert!(silent.is_empty(), "{by}");
+            assert_eq!(told.len(), 1, "{by}");
+            assert_eq!(
+                (told[0].op.as_str(), told[0].d.clone()),
+                ("p2p_call_decline", call_id_json(&id))
+            );
+            assert!(svc.lock().timers.is_empty());
+        }
+        // Neither ring times out afterwards.
+        tokio::time::sleep(RING * 3).await;
+        for d in [&mut a1, &mut a2, &mut b1, &mut b2] {
+            assert!(d.take().is_empty());
+        }
+        assert!(svc.backend.enqueued.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_party_whose_last_device_left_ends_the_call_for_the_other() {
+        const RING: Duration = Duration::from_millis(300);
+        let svc = service(Fake::default(), RING);
+        let (mut b1, mut b2) = (device("left-b"), device("left-b"));
+        let mut rows = Vec::new();
+        // The caller leaves a ringing call; the receiver leaves an active
+        // one; in both the other party is connected on two devices.
+        for (leaver, answered) in [("left-a", false), ("left-b", true), ("left-a", true)] {
+            let (mut a1, mut a2) = (device("left-a"), device("left-a"));
+            svc.initiate_call("left-a", "left-b", "voice")
+                .await
+                .unwrap();
+            let id = call_of(&svc, "left-a").unwrap().id;
+            if answered {
+                svc.accept_call("left-b", &id).unwrap();
+            }
+            for d in [&mut a1, &mut a2, &mut b1, &mut b2] {
+                d.take();
+            }
+
+            svc.handle_disconnect("left-nobody");
+            assert!(call_of(&svc, leaver).is_some());
+            svc.handle_disconnect(leaver);
+            rows.push((
+                leaver.to_string(),
+                "P2P call ended due to WS disconnect".to_string(),
+                vec![("call_id".to_string(), id.clone())],
+            ));
+            let (to_a, to_b) = (a1.take(), b1.take());
+            assert_eq!((a2.take(), b2.take()), (to_a.clone(), to_b.clone()));
+            let (told, silent) = if leaver == "left-a" {
+                (to_b, to_a)
+            } else {
+                (to_a, to_b)
+            };
+            assert!(silent.is_empty(), "{leaver}");
+            assert_eq!(told.len(), 1, "{leaver}");
+            assert_eq!(
+                (told[0].op.as_str(), told[0].d.clone()),
+                ("p2p_call_end", end_json(&id, "disconnect"))
+            );
+            {
+                let st = svc.lock();
+                assert!(st.calls.is_empty() && st.user_calls.is_empty() && st.timers.is_empty());
+            }
+            // Leaving again ends nothing more.
+            svc.handle_disconnect(leaver);
+            svc.handle_disconnect("left-b");
+        }
+        assert_eq!(*svc.backend.logged.lock().unwrap(), rows);
+        // The ring of the first call does not time out afterwards.
+        tokio::time::sleep(RING * 3).await;
+        assert!(b1.take().is_empty() && b2.take().is_empty());
+        assert!(svc.backend.enqueued.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn who_may_ring_whom() {
+        let svc = service(Fake::default(), NEVER);
+        let (mut a, mut b, mut c1, mut c2) = (
+            device("busy-a"),
+            device("busy-b"),
+            device("busy-c"),
+            device("busy-c"),
+        );
+        assert_eq!(
+            svc.initiate_call("busy-a", "busy-a", "voice").await,
+            Err("bad request: cannot call yourself".into())
+        );
+        svc.initiate_call("busy-a", "busy-b", "voice")
+            .await
+            .unwrap();
+        let ringing = (a.take(), b.take());
+        // Either party of a ringing call is busy for a third user, who is
+        // told so on every device, and neither can start another call.
+        for busy in ["busy-a", "busy-b"] {
+            assert_eq!(
+                svc.initiate_call("busy-c", busy, "voice").await,
+                Err("bad request: user is busy".into())
+            );
+            let told = c1.take();
+            assert_eq!(told.len(), 1);
+            assert_eq!(
+                (told[0].op.as_str(), told[0].d.clone()),
+                (
+                    "p2p_call_busy",
+                    Obj::new().str("receiver_id", busy).finish()
+                )
+            );
+            assert_eq!(c2.take(), told);
+            assert_eq!(
+                svc.initiate_call(busy, "busy-c", "voice").await,
+                Err("bad request: already in a call".into())
+            );
+        }
+        assert!(a.take().is_empty() && b.take().is_empty() && c1.take().is_empty());
+        assert_eq!(svc.lock().calls.len(), 1);
+        assert_eq!((ringing.0.len(), ringing.1.len()), (1, 1));
+
+        // No accepted friendship: nothing is reserved and nobody is read.
+        let svc = service(
+            Fake {
+                strangers: true,
+                ..Fake::default()
+            },
+            NEVER,
+        );
+        assert_eq!(
+            svc.initiate_call("busy-a", "busy-b", "voice").await,
+            Err("forbidden: not friends".into())
+        );
+        assert!(svc.lock().user_calls.is_empty());
+        assert!(svc.backend.lookups.lock().unwrap().is_empty());
+        assert!(a.take().is_empty() && b.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_user_lookup_frees_both_parties_and_is_logged() {
+        let (mut a, mut b) = (device("lookup-a"), device("lookup-b"));
+        for (failing, text, message, lookups) in [
+            (
+                "lookup-a",
+                "failed to get user by id: boom password=hunter2",
+                "P2P call initiate: caller lookup failed",
+                vec!["lookup-a"],
+            ),
+            (
+                "lookup-b",
+                "not found",
+                "P2P call initiate: receiver lookup failed",
+                vec!["lookup-a", "lookup-b"],
+            ),
+        ] {
+            let svc = service(
+                Fake {
+                    failing: HashMap::from([(failing.to_string(), text.to_string())]),
+                    ..Fake::default()
+                },
+                Duration::from_millis(100),
+            );
+            // The error is GetByID's own.
+            assert_eq!(
+                svc.initiate_call("lookup-a", "lookup-b", "voice").await,
+                Err(text.to_string())
+            );
+            assert_eq!(*svc.backend.lookups.lock().unwrap(), lookups);
+            {
+                let st = svc.lock();
+                assert!(st.calls.is_empty() && st.user_calls.is_empty() && st.timers.is_empty());
+            }
+            // The row is the caller's, with the call that was given up and
+            // pkg.ErrText of the error.
+            let logged = svc.backend.logged.lock().unwrap().clone();
+            assert_eq!(logged.len(), 1, "{failing}");
+            let (user, logged_message, metadata) = &logged[0];
+            assert_eq!(
+                (user.as_str(), logged_message.as_str()),
+                ("lookup-a", message)
+            );
+            let keys: Vec<&str> = metadata.iter().map(|(k, _)| k.as_str()).collect();
+            let redacted = crate::redact::redact_secrets(text);
+            if failing == "lookup-a" {
+                assert_eq!(keys, ["call_id", "error"]);
+                assert_eq!(redacted, "failed to get user by id: boom password=***");
+            } else {
+                assert_eq!(keys, ["call_id", "receiver_id", "error"]);
+                assert_eq!(metadata[1].1, "lookup-b");
+            }
+            assert_eq!(metadata.last().unwrap().1, redacted);
+            assert_eq!(metadata[0].1.len(), 36);
+            // Nobody was rung, and no deadline is left behind.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(a.take().is_empty() && b.take().is_empty());
+            assert!(svc.backend.enqueued.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_ends_while_its_users_are_read_is_not_announced() {
+        let svc = service(
+            Fake {
+                gate: Some(tokio::sync::Semaphore::new(0)),
+                ..Fake::default()
+            },
+            Duration::from_millis(100),
+        );
+        let (mut a, mut b) = (device("early-a"), device("early-b"));
+        let starting = {
+            let svc = svc.clone();
+            tokio::spawn(async move { svc.initiate_call("early-a", "early-b", "voice").await })
+        };
+        // Both are reserved before the users are read.
+        for _ in 0..500 {
+            if !svc.backend.lookups.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let id = call_of(&svc, "early-b").expect("reserved").id;
+        // The receiver's last device closes meanwhile.
+        svc.handle_disconnect("early-b");
+        svc.backend.gate.as_ref().unwrap().add_permits(2);
+        assert_eq!(
+            starting.await.unwrap(),
+            Err("not found: call ended during initialization".into())
+        );
+        // The caller heard the end of a call that was never announced; no
+        // invite and no deadline follow.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let told = a.take();
+        assert_eq!(told.len(), 1);
+        assert_eq!(
+            (told[0].op.as_str(), told[0].d.clone()),
+            ("p2p_call_end", end_json(&id, "disconnect"))
+        );
+        assert!(b.take().is_empty());
+        assert!(svc.lock().timers.is_empty());
+        assert!(svc.backend.enqueued.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_deadline_ends_a_ringing_call_once_and_reports_a_job_that_was_not_written() {
+        for enqueue_fails in [false, true] {
+            let svc = service(
+                Fake {
+                    enqueue_fails,
+                    ..Fake::default()
+                },
+                NEVER,
+            );
+            let (mut a, mut b) = (device("expire-a"), device("expire-b"));
+            svc.initiate_call("expire-a", "expire-b", "voice")
+                .await
+                .unwrap();
+            let id = call_of(&svc, "expire-a").unwrap().id;
+            let timer = svc.lock().timers[&id].clone();
+            a.take();
+            b.take();
+            // expireRingingCall, as the timer calls it.
+            let expected = if enqueue_fails {
+                Expiry::EnqueueFailed
+            } else {
+                Expiry::Ended
+            };
+            assert_eq!(svc.expire_ringing_call(&id).await, expected);
+            let (to_a, to_b) = (a.take(), b.take());
+            assert_eq!((to_a.len(), to_b.len()), (1, 1));
+            assert!(to_a[0].seq < to_b[0].seq);
+            assert_eq!(to_b[0].d, end_json(&id, "no_answer"));
+            assert_eq!(
+                svc.backend.enqueued.lock().unwrap().len(),
+                usize::from(!enqueue_fails)
+            );
+            // The deadline forgot its timer without stopping it, and a
+            // second firing finds nothing.
+            assert!(svc.lock().timers.is_empty());
+            assert!(!timer.is_finished());
+            timer.abort();
+            assert_eq!(svc.expire_ringing_call(&id).await, Expiry::Stale);
+            assert!(a.take().is_empty() && b.take().is_empty());
+        }
+    }
+
+    /// An accept and the ring deadline at the same instant: exactly one
+    /// wins, as p2pCallService.mu orders AcceptCall and expireRingingCall
+    /// (p2p_call_service.go): either the call is active and the deadline
+    /// finds it stale, or it ended unanswered and the accept is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_accept_racing_the_deadline_has_one_winner() {
+        let svc = service(Fake::default(), NEVER);
+        let (mut a, mut b) = (device("race-a"), device("race-b"));
+        let (mut accepted, mut expired) = (0, 0);
+        for _ in 0..200 {
+            svc.initiate_call("race-a", "race-b", "voice")
+                .await
+                .unwrap();
+            let id = call_of(&svc, "race-a").unwrap().id;
+            svc.lock().timers.remove(&id).unwrap().abort();
+            a.take();
+            b.take();
+            let gate = Arc::new(tokio::sync::Barrier::new(2));
+            let (s1, g1, i1) = (svc.clone(), gate.clone(), id.clone());
+            let accept = tokio::spawn(async move {
+                g1.wait().await;
+                s1.accept_call("race-b", &i1)
+            });
+            let (s2, g2, i2) = (svc.clone(), gate.clone(), id.clone());
+            let expire = tokio::spawn(async move {
+                g2.wait().await;
+                s2.expire_ringing_call(&i2).await
+            });
+            let (accept, expire) = (accept.await.unwrap(), expire.await.unwrap());
+            let ops = |frames: Vec<Got>| {
+                frames
+                    .into_iter()
+                    .map(|g| g.op)
+                    .collect::<Vec<String>>()
+                    .join(",")
+            };
+            let (to_a, to_b) = (ops(a.take()), ops(b.take()));
+            match (accept, expire) {
+                (Ok(()), Expiry::Stale) => {
+                    accepted += 1;
+                    assert_eq!(
+                        (to_a, to_b),
+                        ("p2p_call_accept".to_string(), "p2p_call_accept".to_string())
+                    );
+                    svc.end_call("race-a", &id).unwrap();
+                    b.take();
+                }
+                (Err(e), Expiry::Ended) => {
+                    expired += 1;
+                    assert_eq!(e.message(), "not found: call not found");
+                    assert_eq!(
+                        (to_a, to_b),
+                        ("p2p_call_end".to_string(), "p2p_call_end".to_string())
+                    );
+                }
+                other => panic!("both or neither won: {other:?}"),
+            }
+            assert!(call_of(&svc, "race-a").is_none() && call_of(&svc, "race-b").is_none());
+        }
+        // Which side wins is the scheduler's; both are expected to occur.
+        eprintln!("accept won {accepted}, deadline won {expired}");
+        assert_eq!(accepted + expired, 200);
+    }
+
+    #[tokio::test]
+    async fn a_read_without_a_pool_connection_fails_as_gos_does() {
+        // What this covers: the error each of Db's reads gives when the
+        // pool cannot hand out a connection. Nothing listens on port 1: the
+        // friendship read is "not friends" and a user read is GetByID's own
+        // error, which InitiateCall cleans up after and logs. It does not
+        // count acquires: that Db takes one connection per read is in its
+        // code (Db::friends and Db::user each pass the pool), not proved
+        // here.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(2))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        assert!(!accepted_friends(&pool, "a", "b").await);
+        let text = user_by_id(&pool, "a").await.unwrap_err();
+        assert!(
+            text.starts_with("failed to get user by id: ") && text.len() > 26,
+            "{text}"
         );
     }
 }
