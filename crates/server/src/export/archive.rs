@@ -16,7 +16,13 @@
 //! marked failed (`worker_interrupted` before the build, `archive_failed`
 //! from the build on) with its reservation released. Failed jobs are not
 //! retried; a job the process dies with is recovered by its lease.
+//!
+//! Every database step runs on a `pgcancel::Session`. A step that its
+//! context or its five-second bound ends is not left running on the
+//! server: its statement is cancelled and its connection closed, as pgx
+//! does when a context ends.
 
+use super::pgcancel::{Session, settle};
 use crate::gojson::{Value, field_index, parse_document};
 use crate::goresp::json_string;
 use crate::gotime::{now_nanos, rfc3339_nanos};
@@ -385,7 +391,8 @@ impl Work {
     }
 
     /// A step bound to the context: None when the context ends first, the
-    /// step abandoned where it was (an open transaction rolls back).
+    /// step abandoned where it was. A database step is then settled with
+    /// its session (`pgcancel::settle`), which cancels what it left running.
     async fn run<T>(&self, step: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
@@ -628,9 +635,16 @@ impl Archive {
             return Ok(());
         }
         ensure_storage(&self.upload_dir, &self.archive_dir)?;
-        match tokio::time::timeout(Duration::from_secs(5), self.recover_expired_leases()).await {
-            Ok(r) => r?,
-            Err(_) => return Err("context deadline exceeded".into()),
+        let mut sess = Session::new(&self.pool);
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.recover_expired_leases(&mut sess),
+        )
+        .await
+        .ok();
+        match settle(recovered, sess) {
+            Some(r) => r?,
+            None => return Err("context deadline exceeded".into()),
         }
         self.kick();
         Ok(())
@@ -663,8 +677,11 @@ impl Archive {
                 state.cancel = None;
                 state.done = None;
             }
-            let pending = tokio::time::timeout(Duration::from_secs(5), me.has_pending()).await;
-            if matches!(pending, Ok(Ok(true))) {
+            let mut sess = Session::new(&me.pool);
+            let pending = tokio::time::timeout(Duration::from_secs(5), me.has_pending(&mut sess))
+                .await
+                .ok();
+            if matches!(settle(pending, sess), Some(Ok(true))) {
                 me.kick();
             }
             // close(done): what StopArchiveWorker waits for.
@@ -691,38 +708,43 @@ impl Archive {
         }
     }
 
-    async fn has_pending(&self) -> R<bool> {
+    async fn has_pending(&self, sess: &mut Session) -> R<bool> {
         let sql = format!(
             "SELECT 1 FROM data_exports WHERE status='ready' AND attachment_status='pending' AND expires_at>CURRENT_TIMESTAMP \
              AND NOT EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.user_id=data_exports.user_id AND r.state='building') AND {LIVE_USER} LIMIT 1"
         );
         let row: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .fetch_optional(&self.pool)
+            .fetch_optional(sess.conn().await.map_err(db)?)
             .await
             .map_err(db)?;
         Ok(row.is_some())
     }
 
-    async fn has_building(&self) -> R<bool> {
+    async fn has_building(&self, sess: &mut Session) -> R<bool> {
         let row: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM data_export_archive_reservations WHERE state='building' LIMIT 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(sess.conn().await.map_err(db)?)
         .await
         .map_err(db)?;
         Ok(row.is_some())
     }
 
     /// archiveWorkerLoop. Every step is bound to the worker's context, as
-    /// Go's queries are: a cancelled context ends the loop where it is.
+    /// Go's queries are: a cancelled context ends the loop where it is, and
+    /// the statement it was waiting on is cancelled.
     async fn worker_loop(self: &Arc<Self>, work: &Work) {
         while !work.done() {
-            let job = match work.run(self.claim()).await {
+            let mut sess = Session::new(&self.pool);
+            let claimed = work.run(self.claim(&mut sess)).await;
+            let job = match settle(claimed, sess) {
                 Some(Ok(j)) => j,
                 _ => return,
             };
             let Some(job) = job else {
-                if !matches!(work.run(self.has_building()).await, Some(Ok(true))) {
+                let mut sess = Session::new(&self.pool);
+                let building = work.run(self.has_building(&mut sess)).await;
+                if !matches!(settle(building, sess), Some(Ok(true))) {
                     return;
                 }
                 if work
@@ -732,12 +754,15 @@ impl Archive {
                 {
                     return;
                 }
-                let _ = work
+                let mut sess = Session::new(&self.pool);
+                let recovered = work
                     .run(tokio::time::timeout(
                         Duration::from_secs(5),
-                        self.recover_expired_leases(),
+                        self.recover_expired_leases(&mut sess),
                     ))
-                    .await;
+                    .await
+                    .and_then(|r| r.ok());
+                settle(recovered, sess);
                 continue;
             };
             self.process(work, job).await;
@@ -745,14 +770,14 @@ impl Archive {
     }
 
     /// claimPendingArchive.
-    async fn claim(&self) -> R<Option<Job>> {
+    async fn claim(&self, sess: &mut Session) -> R<Option<Job>> {
         loop {
             let sql = format!(
                 "SELECT id,user_id,COALESCE(attachment_payload,''),CAST(expires_at AS TEXT) FROM data_exports WHERE status='ready' AND attachment_status='pending' AND expires_at>CURRENT_TIMESTAMP \
                  AND NOT EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.user_id=data_exports.user_id AND r.state='building') AND {LIVE_USER} ORDER BY created_at,id LIMIT 1"
             );
             let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .fetch_optional(&self.pool)
+                .fetch_optional(sess.conn().await.map_err(db)?)
                 .await
                 .map_err(db)?
             else {
@@ -771,8 +796,7 @@ impl Archive {
                 Gone,
             }
             let outcome: Result<Claim, sqlx::Error> = async {
-                let mut conn = self.pool.acquire().await?;
-                let mut tx = conn.begin().await?;
+                let mut tx = sess.conn().await?.begin().await?;
                 let budget = sqlx::query(
                     "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes+1 WHERE id=1 AND reserved_bytes+1<=$1",
                 )
@@ -811,12 +835,14 @@ impl Archive {
             match outcome {
                 Ok(Claim::Gone) => continue,
                 Ok(Claim::Quota) => {
-                    let _ = sqlx::query(
-                        "UPDATE data_exports SET attachment_status='failed',attachment_error='quota_exceeded' WHERE id=$1 AND attachment_status='pending'",
-                    )
-                    .bind(&job.id)
-                    .execute(&self.pool)
-                    .await;
+                    if let Ok(conn) = sess.conn().await {
+                        let _ = sqlx::query(
+                            "UPDATE data_exports SET attachment_status='failed',attachment_error='quota_exceeded' WHERE id=$1 AND attachment_status='pending'",
+                        )
+                        .bind(&job.id)
+                        .execute(conn)
+                        .await;
+                    }
                     continue;
                 }
                 Err(e) => return Err(db(e)),
@@ -831,36 +857,58 @@ impl Archive {
     /// processPendingArchive.
     async fn process(self: &Arc<Self>, parent: &Work, job: Job) {
         let work = parent.child();
-        let heartbeat = {
+        // heartbeatArchiveLease: it ends when the job is done or its
+        // context ends, and a renewal it is waiting on ends with the
+        // context only.
+        let (done, mut job_done) = tokio::sync::oneshot::channel::<()>();
+        {
             let me = self.clone();
             let (id, worker, lease) = (job.id.clone(), job.worker.clone(), work.clone());
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(LEASE / 3);
                 tick.tick().await;
                 loop {
-                    tick.tick().await;
-                    let r = sqlx::query(
-                        "UPDATE data_export_archive_reservations SET lease_until=$1::timestamptz WHERE job_id=$2 AND lease_owner=$3 AND state='building'",
-                    )
-                    .bind(lease_until())
-                    .bind(&id)
-                    .bind(&worker)
-                    .execute(&me.pool)
-                    .await;
-                    if !matches!(r, Ok(ref d) if d.rows_affected() == 1) {
+                    tokio::select! {
+                        _ = &mut job_done => return,
+                        _ = lease.cancelled() => return,
+                        _ = tick.tick() => {}
+                    }
+                    let mut sess = Session::new(&me.pool);
+                    let renewed = lease
+                        .run(async {
+                            sqlx::query(
+                                "UPDATE data_export_archive_reservations SET lease_until=$1::timestamptz WHERE job_id=$2 AND lease_owner=$3 AND state='building'",
+                            )
+                            .bind(lease_until())
+                            .bind(&id)
+                            .bind(&worker)
+                            .execute(sess.conn().await?)
+                            .await
+                        })
+                        .await;
+                    if !matches!(settle(renewed, sess), Some(Ok(ref d)) if d.rows_affected() == 1) {
                         lease.cancel();
                         return;
                     }
                 }
-            })
-        };
-        let keep = self.process_inner(&work, &job).await;
-        heartbeat.abort();
-        if !keep {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(5), self.release(&job.id, &job.worker))
-                    .await;
+            });
         }
+        let keep = self.process_inner(&work, &job).await;
+        // Go's deferred calls, last one first: the heartbeat is told the
+        // job is done, the reservation is released under a fresh five
+        // seconds, and the job's context is cancelled.
+        drop(done);
+        if !keep {
+            let mut sess = Session::new(&self.pool);
+            let released = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.release(&mut sess, &job.id, &job.worker),
+            )
+            .await
+            .ok();
+            settle(released, sess);
+        }
+        work.cancel();
     }
 
     /// The body of processPendingArchive; true when the reservation stays.
@@ -923,10 +971,11 @@ impl Archive {
         // an outcome nobody knows, which keeps the file and the reservation
         // for lease recovery.
         let renamed = AtomicBool::new(false);
-        let published = match work
-            .run(self.publish(job, &tmp, size, reservation, &renamed))
-            .await
-        {
+        let mut sess = Session::new(&self.pool);
+        let published = work
+            .run(self.publish(&mut sess, job, &tmp, size, reservation, &renamed))
+            .await;
+        let published = match settle(published, sess) {
             Some(r) => r,
             None if renamed.load(Ordering::SeqCst) => Err(Publish::Ambiguous),
             None => Err(Publish::Failed),
@@ -985,7 +1034,9 @@ impl Archive {
         if reserve > self.max_bytes {
             return Err(ReserveError::Quota);
         }
-        match work.run(self.reserve_budget(job, reserve)).await {
+        let mut sess = Session::new(&self.pool);
+        let reserved = work.run(self.reserve_budget(&mut sess, job, reserve)).await;
+        match settle(reserved, sess) {
             Some(r) => r?,
             None => return Err(ReserveError::Other),
         }
@@ -993,10 +1044,14 @@ impl Archive {
     }
 
     /// reserveArchiveBudget.
-    async fn reserve_budget(&self, job: &Job, amount: i64) -> Result<(), ReserveError> {
+    async fn reserve_budget(
+        &self,
+        sess: &mut Session,
+        job: &Job,
+        amount: i64,
+    ) -> Result<(), ReserveError> {
         let r: Result<Result<(), ReserveError>, sqlx::Error> = async {
-            let mut conn = self.pool.acquire().await?;
-            let mut tx = conn.begin().await?;
+            let mut tx = sess.conn().await?.begin().await?;
             sqlx::query("UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1")
                 .execute(&mut *tx)
                 .await?;
@@ -1195,6 +1250,7 @@ impl Archive {
     /// publishArchive.
     async fn publish(
         &self,
+        sess: &mut Session,
         job: &Job,
         tmp: &Path,
         size: i64,
@@ -1203,8 +1259,7 @@ impl Archive {
     ) -> Result<(), Publish> {
         let final_path = self.final_path(&job.id, &job.worker);
         let r: Result<bool, sqlx::Error> = async {
-            let mut conn = self.pool.acquire().await?;
-            let mut tx = conn.begin().await?;
+            let mut tx = sess.conn().await?.begin().await?;
             let status: Option<String> = sqlx::query_scalar(
                 "SELECT attachment_status FROM data_exports WHERE id=$1 AND user_id=$2 AND expires_at>CURRENT_TIMESTAMP",
             )
@@ -1274,10 +1329,11 @@ impl Archive {
         }
     }
 
-    /// failArchive.
+    /// failArchive: under five seconds of its own, not the worker's
+    /// context.
     async fn fail(&self, id: &str, worker: &str, code: &str) {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
+        let mut sess = Session::new(&self.pool);
+        let failed = tokio::time::timeout(Duration::from_secs(5), async {
             sqlx::query(
                 "UPDATE data_exports SET attachment_status='failed',attachment_error=$1 WHERE id=$2 AND attachment_status='building' \
                  AND EXISTS(SELECT 1 FROM data_export_archive_reservations r WHERE r.job_id=data_exports.id AND r.state='building' AND r.lease_owner=$3)",
@@ -1285,15 +1341,17 @@ impl Archive {
             .bind(code)
             .bind(id)
             .bind(worker)
-            .execute(&self.pool),
-        )
-        .await;
+            .execute(sess.conn().await?)
+            .await
+        })
+        .await
+        .ok();
+        settle(failed, sess);
     }
 
     /// releaseArchiveReservation (`worker` "" releases a non-building one).
-    async fn release(&self, id: &str, worker: &str) -> R<()> {
-        let mut conn = self.pool.acquire().await.map_err(db)?;
-        let mut tx = conn.begin().await.map_err(db)?;
+    async fn release(&self, sess: &mut Session, id: &str, worker: &str) -> R<()> {
+        let mut tx = sess.conn().await.map_err(db)?.begin().await.map_err(db)?;
         sqlx::query(
             "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1",
         )
@@ -1345,31 +1403,33 @@ impl Archive {
     }
 
     /// recoverExpiredArchiveLeases.
-    async fn recover_expired_leases(&self) -> R<()> {
+    async fn recover_expired_leases(&self, sess: &mut Session) -> R<()> {
         {
-            let mut conn = self.pool.acquire().await.map_err(db)?;
-            let mut tx = conn.begin().await.map_err(db)?;
+            let mut tx = sess.conn().await.map_err(db)?.begin().await.map_err(db)?;
             recover_tx(&mut tx).await.map_err(db)?;
             tx.commit().await.map_err(db)?;
         }
-        self.remove_stale().await
+        self.remove_stale(sess).await
     }
 
-    /// PurgeExpired.
+    /// PurgeExpired. Its callers give it no bound (the start, and the
+    /// hourly sweep under the process's context), so nothing aborts it.
     pub async fn purge_expired(&self) -> R<()> {
+        let mut sess = Session::new(&self.pool);
+        let sess = &mut sess;
         if self.configured() {
             ensure_storage(&self.upload_dir, &self.archive_dir)?;
-            self.recover_expired_leases().await?;
+            self.recover_expired_leases(sess).await?;
         }
         sqlx::query("DELETE FROM data_exports WHERE expires_at<=CURRENT_TIMESTAMP")
-            .execute(&self.pool)
+            .execute(sess.conn().await.map_err(db)?)
             .await
             .map_err(db)?;
-        self.remove_stale().await
+        self.remove_stale(sess).await
     }
 
     /// removeStaleArchives.
-    async fn remove_stale(&self) -> R<()> {
+    async fn remove_stale(&self, sess: &mut Session) -> R<()> {
         if self.archive_dir.is_empty() {
             return Ok(());
         }
@@ -1396,7 +1456,7 @@ impl Archive {
         );
         let mut active = pairs(
             sqlx::query(sqlx::AssertSqlSafe(sql))
-                .fetch_all(&self.pool)
+                .fetch_all(sess.conn().await.map_err(db)?)
                 .await
                 .map_err(db)?,
         );
@@ -1404,31 +1464,35 @@ impl Archive {
             sqlx::query(
                 "SELECT job_id,lease_owner FROM data_export_archive_reservations WHERE state='building'",
             )
-            .fetch_all(&self.pool)
+            .fetch_all(sess.conn().await.map_err(db)?)
             .await
             .map_err(db)?,
         );
         // job -> (generation, expires as micros)
         let mut abandoned: HashMap<String, (String, i64)> = HashMap::new();
-        let lease_rows = |state: &'static str| {
+        async fn lease_rows(
+            sess: &mut Session,
+            state: &'static str,
+        ) -> Result<Vec<sqlx::postgres::PgRow>, sqlx::Error> {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT job_id,COALESCE(lease_owner,''),{} FROM data_export_archive_reservations WHERE state='{state}'",
                 crate::epoch_micros!("expires_at")
             )))
-            .fetch_all(&self.pool)
-        };
-        for r in lease_rows("abandoned").await.map_err(db)? {
+            .fetch_all(sess.conn().await?)
+            .await
+        }
+        for r in lease_rows(sess, "abandoned").await.map_err(db)? {
             abandoned.insert(r.get(0), (r.get(1), r.get(2)));
         }
         let mut orphaned = Vec::new();
-        for r in lease_rows("ready").await.map_err(db)? {
+        for r in lease_rows(sess, "ready").await.map_err(db)? {
             let (id, generation, expires): (String, String, i64) = (r.get(0), r.get(1), r.get(2));
             if !active.contains(&format!("{id}-{generation}")) {
                 orphaned.push((id, generation, expires));
             }
         }
         for (id, generation, expires) in orphaned {
-            let (marked, is_active) = self.abandon_orphan(&id, &generation).await?;
+            let (marked, is_active) = self.abandon_orphan(sess, &id, &generation).await?;
             if marked {
                 abandoned.insert(id, (generation, expires));
             } else if is_active {
@@ -1487,17 +1551,21 @@ impl Archive {
                 .iter()
                 .any(|n| n.starts_with(&prefix) || *n == zip)
             {
-                let _ = self.release(id, "").await;
+                let _ = self.release(sess, id, "").await;
             }
         }
         Ok(())
     }
 
     /// abandonOrphanedReadyArchive: (marked abandoned, still active).
-    async fn abandon_orphan(&self, id: &str, generation: &str) -> R<(bool, bool)> {
+    async fn abandon_orphan(
+        &self,
+        sess: &mut Session,
+        id: &str,
+        generation: &str,
+    ) -> R<(bool, bool)> {
         let live = "u.is_bot=0 AND u.deleted_at IS NULL AND u.is_platform_banned=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)";
-        let mut conn = self.pool.acquire().await.map_err(db)?;
-        let mut tx = conn.begin().await.map_err(db)?;
+        let mut tx = sess.conn().await.map_err(db)?.begin().await.map_err(db)?;
         sqlx::query(
             "UPDATE data_export_archive_budget SET reserved_bytes=reserved_bytes WHERE id=1",
         )
