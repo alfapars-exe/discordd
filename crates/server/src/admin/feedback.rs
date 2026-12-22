@@ -1,14 +1,20 @@
-//! handlers/feedback.go over services/feedback_service.go and
-//! repository/sqlite_feedback.go. JSON bodies only: a multipart body (the
-//! form with attachments) waits for the uploads domain and answers 501.
+//! handlers/feedback.go over services/feedback_service.go,
+//! feedback_upload_service.go and repository/sqlite_feedback.go. A ticket
+//! or a reply comes as JSON or as a multipart form with up to five files
+//! in all; the "files" ones are stored as image attachments, and one that
+//! fails is logged to the app log and left out without failing the
+//! request.
 
+use super::forms::{self, MAX_FILES, form_value};
 use super::internal;
+use crate::admin::applog::Level;
 use crate::auth::handlers::{body_limit, go_atoi, query_get, read_body, with_retry_after};
 use crate::epoch_micros;
 use crate::gojson::{self, Kind};
 use crate::goresp::{self, GoError, Obj, Sentinel, error_message};
 use crate::gotime;
 use crate::ratelimit::format_retry_message;
+use crate::uploads::multipart::{FilePart, parse_limited_n};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::http::{StatusCode, header};
 use sqlx::postgres::PgRow;
@@ -23,19 +29,96 @@ const TICKET_COLS: &str = concat!(
     ", u.username, u.display_name, (SELECT COUNT(*) FROM feedback_replies WHERE ticket_id = t.id) AS reply_count"
 );
 
+/// strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/").
 fn is_multipart(ctx: &Ctx) -> bool {
     ctx.request
         .headers()
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("multipart/"))
+        .is_some_and(|v| v.as_bytes().starts_with(b"multipart/"))
 }
 
-fn multipart_501() -> axum::response::Response {
-    error_message(
-        StatusCode::NOT_IMPLEMENTED,
-        "not implemented in the Rust server yet: multipart feedback",
+/// FeedbackUploadService.Upload: the image on disk and its row, as the
+/// FeedbackAttachment JSON of the response (created_at is not read back).
+async fn upload(
+    app: &App,
+    ticket_id: &str,
+    reply_id: Option<&str>,
+    part: &FilePart,
+) -> Result<String, GoError> {
+    let image = forms::store_image(
+        &app.admin.upload_dir,
+        part,
+        crate::media::limits::upload_max_size(),
+        "only images are allowed",
     )
+    .await?;
+    let id = crate::social::repo::new_uuid();
+    sqlx::query(
+        "INSERT INTO feedback_attachments (id, ticket_id, reply_id, filename, file_url, file_size, mime_type) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(&id)
+    .bind(ticket_id)
+    .bind(reply_id)
+    .bind(&image.filename)
+    .bind(&image.file_url)
+    .bind(image.file_size)
+    .bind(&image.mime_type)
+    .execute(&app.admin.pool)
+    .await
+    // Dropping `image` here removes the file, as Go does.
+    .map_err(|e| {
+        internal(
+            "failed to create feedback attachment record",
+            format!("failed to create feedback attachment: {e}"),
+        )
+    })?;
+    let mut o = Obj::new().str("id", &id).str("ticket_id", ticket_id);
+    if let Some(rid) = reply_id {
+        o = o.str("reply_id", rid);
+    }
+    let json = o
+        .str("filename", &image.filename)
+        .str("file_url", &image.file_url)
+        .raw("file_size", &image.file_size.to_string())
+        .str("mime_type", &image.mime_type)
+        .str("created_at", "")
+        .finish();
+    image.keep();
+    Ok(json)
+}
+
+/// The file loop of CreateTicket and parseAndCreateReply: each "files"
+/// part stored in turn; a failure is an error row in the app log
+/// (`failed` is its text up to the error) and the file is left out.
+async fn upload_all(
+    app: &App,
+    request_id: &str,
+    user_id: &str,
+    ticket_id: &str,
+    reply_id: Option<&str>,
+    files: &[FilePart],
+    failed: impl Fn(&str) -> String,
+) -> Vec<String> {
+    let mut attachments = Vec::new();
+    for part in files {
+        match upload(app, ticket_id, reply_id, part).await {
+            Ok(json) => attachments.push(json),
+            Err(e) => app.admin.app_log.log(
+                Level::Error,
+                "feedback",
+                Some(user_id),
+                None,
+                &format!(
+                    "{}: {}",
+                    failed(&crate::uploads::sniff::sanitize_filename(&part.filename)),
+                    crate::redact::redact_secrets(&e.message())
+                ),
+                &std::collections::BTreeMap::new(),
+                request_id,
+            ),
+        }
+    }
+    attachments
 }
 
 struct Ticket {
@@ -296,6 +379,35 @@ async fn ticket_detail(pool: &PgPool, id: &str, viewer: Option<&str>) -> Result<
     ))
 }
 
+/// models.CreateFeedbackRequest.Validate through the service's
+/// pkg.ErrText; `kind_shown` is the type as the error text prints it.
+fn validate_ticket(
+    kind: &str,
+    kind_shown: &str,
+    subject: &str,
+    content: &str,
+) -> Result<(), GoError> {
+    if !matches!(kind, "bug" | "suggestion" | "question" | "other") {
+        return Err(GoError::new(
+            Sentinel::BadRequest,
+            crate::redact::redact_secrets(&format!("invalid feedback type: {kind_shown}")),
+        ));
+    }
+    if subject.len() < 3 || subject.len() > 200 {
+        return Err(GoError::new(
+            Sentinel::BadRequest,
+            "subject must be 3-200 characters",
+        ));
+    }
+    if content.len() < 10 || content.len() > 5000 {
+        return Err(GoError::new(
+            Sentinel::BadRequest,
+            "content must be 10-5000 characters",
+        ));
+    }
+    Ok(())
+}
+
 /// POST /api/feedback.
 pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
@@ -305,43 +417,39 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         if let Some(resp) = limited(&app, &user_id, "too many feedback submissions") {
             return resp;
         }
-        if is_multipart(&ctx) {
-            return multipart_501();
-        }
-        let limit = body_limit(&ctx);
-        let body = read_body(&mut ctx, limit).await;
-        let (f, res) = gojson::decode(
-            &body,
-            &[
-                ("type", Kind::Str),
-                ("subject", Kind::Str),
-                ("content", Kind::Str),
-            ],
-        );
-        if res.is_err() {
-            return error_message(StatusCode::BAD_REQUEST, "invalid request body");
-        }
-        let (kind, subject, content) = (f[0].string(), f[1].string(), f[2].string());
+        let (kind, kind_shown, subject, content, files) = if is_multipart(&ctx) {
+            let max = crate::media::limits::upload_max_size();
+            let Ok(mut form) = parse_limited_n(&mut ctx, max, MAX_FILES).await else {
+                return error_message(StatusCode::BAD_REQUEST, "invalid multipart form");
+            };
+            let kind = form_value(&ctx, &form, "type");
+            (
+                kind.text(),
+                kind.shown(),
+                form_value(&ctx, &form, "subject").text(),
+                form_value(&ctx, &form, "content").text(),
+                form.files.remove("files").unwrap_or_default(),
+            )
+        } else {
+            let limit = body_limit(&ctx);
+            let body = read_body(&mut ctx, limit).await;
+            let (f, res) = gojson::decode(
+                &body,
+                &[
+                    ("type", Kind::Str),
+                    ("subject", Kind::Str),
+                    ("content", Kind::Str),
+                ],
+            );
+            if res.is_err() {
+                return error_message(StatusCode::BAD_REQUEST, "invalid request body");
+            }
+            let kind = f[0].string();
+            (kind.clone(), kind, f[1].string(), f[2].string(), Vec::new())
+        };
         let pool = &app.admin.pool;
         let result = async {
-            if !matches!(kind.as_str(), "bug" | "suggestion" | "question" | "other") {
-                return Err(GoError::new(
-                    Sentinel::BadRequest,
-                    format!("invalid feedback type: {kind}"),
-                ));
-            }
-            if subject.len() < 3 || subject.len() > 200 {
-                return Err(GoError::new(
-                    Sentinel::BadRequest,
-                    "subject must be 3-200 characters",
-                ));
-            }
-            if content.len() < 10 || content.len() > 5000 {
-                return Err(GoError::new(
-                    Sentinel::BadRequest,
-                    "content must be 10-5000 characters",
-                ));
-            }
+            validate_ticket(&kind, &kind_shown, &subject, &content)?;
             let id = crate::social::repo::new_uuid();
             sqlx::query(
                 "INSERT INTO feedback_tickets (id, user_id, type, subject, content, status) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -355,15 +463,30 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .execute(pool)
             .await
             .map_err(|e| internal("failed to create feedback ticket", e))?;
-            let created = ticket_by_id(pool, &id).await?;
-            // FeedbackTicket: the fields without the user ones.
-            Ok(created.fields.finish())
+            ticket_by_id(pool, &id).await
         }
         .await;
-        match result {
-            Ok(json) => goresp::success(StatusCode::CREATED, &json),
-            Err(e) => goresp::error(&e, &ctx.request_id),
+        let created = match result {
+            Ok(t) => t,
+            Err(e) => return goresp::error(&e, &ctx.request_id),
+        };
+        // File uploads are optional: a failure never fails the ticket.
+        let attachments = upload_all(
+            &app,
+            &ctx.request_id,
+            &user_id,
+            &created.id,
+            None,
+            &files,
+            |name| format!("failed to upload file {name} for ticket {}", created.id),
+        )
+        .await;
+        // FeedbackTicket: the fields without the user ones.
+        let mut o = created.fields;
+        if !attachments.is_empty() {
+            o = o.raw("attachments", &format!("[{}]", attachments.join(",")));
         }
+        goresp::success(StatusCode::CREATED, &o.finish())
     })
 }
 
@@ -399,16 +522,27 @@ pub fn get(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     })
 }
 
-/// parseAndCreateReply then the service's AddReply.
+/// parseAndCreateReply: the body, the service's AddReply, then the files.
 async fn reply(app: &App, ctx: &mut Ctx, user_id: &str, is_admin: bool) -> Result<String, GoError> {
     let ticket_id = ctx.path_value("id");
-    let limit = body_limit(ctx);
-    let body = read_body(ctx, limit).await;
-    let (f, res) = gojson::decode(&body, &[("content", Kind::Str)]);
-    if res.is_err() {
-        return Err(GoError::new(Sentinel::BadRequest, "invalid request body"));
-    }
-    let content = f[0].string();
+    let (content, files) = if is_multipart(ctx) {
+        let max = crate::media::limits::upload_max_size();
+        let Ok(mut form) = parse_limited_n(ctx, max, MAX_FILES).await else {
+            return Err(GoError::new(Sentinel::BadRequest, "invalid multipart form"));
+        };
+        (
+            form_value(ctx, &form, "content").text(),
+            form.files.remove("files").unwrap_or_default(),
+        )
+    } else {
+        let limit = body_limit(ctx);
+        let body = read_body(ctx, limit).await;
+        let (f, res) = gojson::decode(&body, &[("content", Kind::Str)]);
+        if res.is_err() {
+            return Err(GoError::new(Sentinel::BadRequest, "invalid request body"));
+        }
+        (f[0].string(), Vec::new())
+    };
     if content.is_empty() || content.len() > 5000 {
         return Err(GoError::new(
             Sentinel::BadRequest,
@@ -449,7 +583,17 @@ async fn reply(app: &App, ctx: &mut Ctx, user_id: &str, is_admin: bool) -> Resul
         .bind(&ticket.id)
         .execute(pool)
         .await;
-    Ok(Obj::new()
+    let attachments = upload_all(
+        app,
+        &ctx.request_id,
+        user_id,
+        &ticket_id,
+        Some(&id),
+        &files,
+        |name| format!("failed to upload reply attachment {name}"),
+    )
+    .await;
+    let mut o = Obj::new()
         .str("id", &id)
         .str("ticket_id", &ticket_id)
         .str("user_id", user_id)
@@ -458,8 +602,11 @@ async fn reply(app: &App, ctx: &mut Ctx, user_id: &str, is_admin: bool) -> Resul
         .str(
             "created_at",
             &created_at.map(gotime::rfc3339_nano).unwrap_or_default(),
-        )
-        .finish())
+        );
+    if !attachments.is_empty() {
+        o = o.raw("attachments", &format!("[{}]", attachments.join(",")));
+    }
+    Ok(o.finish())
 }
 
 /// POST /api/feedback/{id}/reply.
@@ -470,9 +617,6 @@ pub fn add_reply(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         };
         if let Some(resp) = limited(&app, &user_id, "too many replies") {
             return resp;
-        }
-        if is_multipart(&ctx) {
-            return multipart_501();
         }
         match reply(&app, &mut ctx, &user_id, false).await {
             Ok(json) => goresp::success(StatusCode::CREATED, &json),
@@ -561,9 +705,6 @@ pub fn admin_reply(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         let Some(admin_id) = ctx.user.as_ref().map(|u| u.id.clone()) else {
             return error_message(StatusCode::UNAUTHORIZED, "admin not found in context");
         };
-        if is_multipart(&ctx) {
-            return multipart_501();
-        }
         match reply(&app, &mut ctx, &admin_id, true).await {
             Ok(json) => goresp::success(StatusCode::CREATED, &json),
             Err(e) => goresp::error(&e, &ctx.request_id),

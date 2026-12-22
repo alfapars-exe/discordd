@@ -1,7 +1,11 @@
 //! handlers/report.go CreateReport and handlers/admin.go ListReports and
-//! UpdateReportStatus, over services/report_service.go and
-//! repository/sqlite_report.go.
+//! UpdateReportStatus, over services/report_service.go,
+//! report_upload_service.go and repository/sqlite_report.go. A report comes
+//! as JSON or as a multipart form whose "files" are stored as image
+//! evidence; its source message is read through the channel, DM or group
+//! reader of the reporter, whichever the source kind names.
 
+use super::forms::{self, MAX_FILES, form_value};
 use super::internal;
 use crate::auth::handlers::{body_limit, go_atoi, query_get, read_body};
 use crate::epoch_micros;
@@ -23,12 +27,13 @@ const REASONS: [&str; 5] = [
 ];
 const STATUSES: [&str; 4] = ["pending", "reviewed", "resolved", "dismissed"];
 const MAX_MESSAGE_LENGTH: usize = 999;
-/// The marker for a DM or group source, whose readers are not ported.
-const NOT_PORTED: &str = "not implemented in the Rust server yet: private message reports";
 
 #[derive(Debug, Default)]
 struct CreateRequest {
     reason: String,
+    /// The reason as the error text prints it, when it differs (a form
+    /// value that is not UTF-8).
+    reason_shown: Option<String>,
     description: String,
     source_kind: String,
     source_server_id: String,
@@ -43,7 +48,10 @@ impl CreateRequest {
     fn validate(&mut self) -> Result<(), String> {
         self.description = self.description.trim().to_string();
         if !REASONS.contains(&self.reason.as_str()) {
-            return Err(format!("invalid report reason: {}", self.reason));
+            return Err(format!(
+                "invalid report reason: {}",
+                self.reason_shown.as_deref().unwrap_or(&self.reason)
+            ));
         }
         let n = self.description.chars().count();
         if n < 10 {
@@ -200,52 +208,146 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .headers()
             .get("content-type")
             .is_some_and(|v| v.as_bytes().starts_with(b"multipart/form-data"));
-        if multipart {
-            // Evidence files are stored by the uploads domain, not ported yet.
-            return error_message(
-                StatusCode::NOT_IMPLEMENTED,
-                "not implemented in the Rust server yet: multipart reports",
+        let (mut req, files) = if multipart {
+            let max = crate::media::limits::upload_max_size();
+            let Ok(mut form) =
+                crate::uploads::multipart::parse_limited_n(&mut ctx, max, MAX_FILES).await
+            else {
+                return error_message(StatusCode::BAD_REQUEST, "failed to parse multipart form");
+            };
+            let value = |key: &str| form_value(&ctx, &form, key);
+            let reason = value("reason");
+            let evidence = value("evidence_content");
+            let req = CreateRequest {
+                reason: reason.text(),
+                reason_shown: Some(reason.shown()),
+                description: value("description").text(),
+                source_kind: value("source_kind").text(),
+                source_server_id: value("source_server_id").text(),
+                source_channel_id: value("source_channel_id").text(),
+                source_message_id: value("source_message_id").text(),
+                evidence_content: (!evidence.as_bytes().is_empty()).then(|| evidence.text()),
+                evidence_consent: value("evidence_consent").as_bytes() == b"true",
+            };
+            (req, form.files.remove("files").unwrap_or_default())
+        } else {
+            let limit = body_limit(&ctx);
+            let body = read_body(&mut ctx, limit).await;
+            let (f, res) = gojson::decode(
+                &body,
+                &[
+                    ("reason", Kind::Str),
+                    ("description", Kind::Str),
+                    ("source_kind", Kind::Str),
+                    ("source_server_id", Kind::Str),
+                    ("source_channel_id", Kind::Str),
+                    ("source_message_id", Kind::Str),
+                    ("evidence_content", Kind::OptStr),
+                    ("evidence_consent", Kind::Bool),
+                ],
             );
-        }
-        let limit = body_limit(&ctx);
-        let body = read_body(&mut ctx, limit).await;
-        let (f, res) = gojson::decode(
-            &body,
-            &[
-                ("reason", Kind::Str),
-                ("description", Kind::Str),
-                ("source_kind", Kind::Str),
-                ("source_server_id", Kind::Str),
-                ("source_channel_id", Kind::Str),
-                ("source_message_id", Kind::Str),
-                ("evidence_content", Kind::OptStr),
-                ("evidence_consent", Kind::Bool),
-            ],
-        );
-        if res.is_err() {
-            return error_message(StatusCode::BAD_REQUEST, "invalid request body");
-        }
-        let mut req = CreateRequest {
-            reason: f[0].string(),
-            description: f[1].string(),
-            source_kind: f[2].string(),
-            source_server_id: f[3].string(),
-            source_channel_id: f[4].string(),
-            source_message_id: f[5].string(),
-            evidence_content: match &f[6] {
-                Field::Str(s) => Some(s.clone()),
-                _ => None,
-            },
-            evidence_consent: f[7].boolean(),
-        };
-        match create_report(&app, &user_id, &target, &mut req).await {
-            Ok(r) => goresp::success(StatusCode::CREATED, &r.to_json()),
-            Err(e) if e.text.as_deref() == Some(NOT_PORTED) => {
-                error_message(StatusCode::NOT_IMPLEMENTED, NOT_PORTED)
+            if res.is_err() {
+                return error_message(StatusCode::BAD_REQUEST, "invalid request body");
             }
-            Err(e) => goresp::error(&e, &ctx.request_id),
+            let req = CreateRequest {
+                reason: f[0].string(),
+                reason_shown: None,
+                description: f[1].string(),
+                source_kind: f[2].string(),
+                source_server_id: f[3].string(),
+                source_channel_id: f[4].string(),
+                source_message_id: f[5].string(),
+                evidence_content: match &f[6] {
+                    Field::Str(s) => Some(s.clone()),
+                    _ => None,
+                },
+                evidence_consent: f[7].boolean(),
+            };
+            (req, Vec::new())
+        };
+        let mut report = match create_report(&app, &user_id, &target, &mut req).await {
+            Ok(r) => r,
+            Err(e) => return goresp::error(&e, &ctx.request_id),
+        };
+        // Evidence files are optional: one that fails is left out, silently.
+        let mut attachments = Vec::new();
+        for part in &files {
+            if let Ok(json) = upload(&app, &report.id, part).await {
+                attachments.push(json);
+            }
         }
+        report.attachments = format!("[{}]", attachments.join(","));
+        goresp::success(StatusCode::CREATED, &report.to_json())
     })
+}
+
+/// ReportUploadService.Upload: the image on disk and its row, as the
+/// ReportAttachment JSON of the response.
+async fn upload(
+    app: &App,
+    report_id: &str,
+    part: &crate::uploads::multipart::FilePart,
+) -> Result<String, GoError> {
+    let image = forms::store_image(
+        &app.admin.upload_dir,
+        part,
+        crate::media::limits::upload_max_size(),
+        "only images are allowed for report evidence",
+    )
+    .await?;
+    let pool = &app.admin.pool;
+    // generateID: 8 random bytes in hex.
+    let mut raw = [0u8; 8];
+    getrandom::fill(&mut raw).map_err(|e| {
+        internal(
+            "failed to create report attachment record",
+            format!("failed to create report attachment: failed to generate id: {e}"),
+        )
+    })?;
+    let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    sqlx::query(
+        "INSERT INTO report_attachments (id, report_id, filename, file_url, file_size, mime_type)
+		VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(&id)
+    .bind(report_id)
+    .bind(&image.filename)
+    .bind(&image.file_url)
+    .bind(image.file_size)
+    .bind(&image.mime_type)
+    .execute(pool)
+    .await
+    // Dropping `image` here removes the file, as Go does.
+    .map_err(|e| {
+        internal(
+            "failed to create report attachment record",
+            format!("failed to create report attachment: {e}"),
+        )
+    })?;
+    // Best-effort read-back of the default created_at: "" when it fails.
+    let created_at = sqlx::query_scalar::<_, i64>(concat!(
+        "SELECT ",
+        epoch_micros!("created_at"),
+        " FROM report_attachments WHERE id = $1"
+    ))
+    .bind(&id)
+    .fetch_one(pool)
+    .await
+    .ok();
+    let json = Obj::new()
+        .str("id", &id)
+        .str("report_id", report_id)
+        .str("filename", &image.filename)
+        .str("file_url", &image.file_url)
+        .raw("file_size", &image.file_size.to_string())
+        .str("mime_type", &image.mime_type)
+        .str(
+            "created_at",
+            &created_at.map(gotime::rfc3339_nano).unwrap_or_default(),
+        )
+        .finish();
+    image.keep();
+    Ok(json)
 }
 
 async fn create_report(
@@ -294,10 +396,19 @@ async fn create_report(
                 }
                 msgs[0]["user_id"].as_str().unwrap_or_default().to_string()
             }
-            // DMs and groups are read by their domains, not ported yet.
-            _ => {
-                return Err(GoError::chain(Sentinel::Internal, NOT_PORTED));
-            }
+            "dm" => app
+                .dms
+                .report_source_author(reporter, &req.source_channel_id, &req.source_message_id)
+                .await
+                .ok_or_else(unavailable)?,
+            "group" => app
+                .groups
+                .report_source_author(reporter, &req.source_channel_id, &req.source_message_id)
+                .await
+                .ok_or_else(unavailable)?,
+            // Validate admits the three kinds only; Go's switch leaves the
+            // author empty for anything else.
+            _ => String::new(),
         };
         if author != target {
             return Err(GoError::new(
