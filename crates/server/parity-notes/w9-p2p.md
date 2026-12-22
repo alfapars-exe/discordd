@@ -196,9 +196,11 @@ Unit tests cover what a script cannot reach or cannot time:
   one past it refused, and the ordered dispatch (run, discarded once
   shutdown began, panic recovered with Go's record).
 
-Existing scripts rerun on both servers after the wave 11 change, each
-identical between Go and Rust: `ws.mjs`, `applog-copy.mjs`, `game.mjs`,
-`hub-rest.mjs`, `email.mjs`, `voice.mjs`.
+Existing scripts rerun on both servers after the wave 11 change and again
+after the merge with a5995b65, each identical between Go and Rust:
+`p2p.mjs`, `ws.mjs`, `applog-copy.mjs`, `game.mjs`, `hub-rest.mjs`,
+`email.mjs`, `voice.mjs`, and after the merge also `notifier.mjs` (the
+online-friend notifier shares `fully_disconnected` with the P2P hook).
 
 `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`
 and `cargo fmt --check`, all `--release --offline`, are clean.
