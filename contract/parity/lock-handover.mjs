@@ -282,7 +282,10 @@ DO $$ BEGIN FOR i IN 1..160 LOOP PERFORM pg_stat_clear_snapshot();
 SELECT DISTINCT t, st, q FROM s ORDER BY t;`).split("\n").map((l) => l.split("|")).filter((r) => r.length === 3);
   const times = [...new Set(rows.map((r) => Number(r[0])))].sort((a, b) => a - b);
   const intervals = times.slice(1).map((t, i) => Math.round((t - times[i]) * 1000));
-  const statements = [...new Set(rows.map((r) => r[2]))];
+  // What runs again and again: the first sample may still show the
+  // one-time set_config when sampling began before the first probe.
+  const statements = [...new Set(rows.filter((r) => Number(r[0]) > times[0]).map((r) => r[2]))];
+  const first = rows.find((r) => Number(r[0]) === times[0])?.[2] ?? null;
   // The owner among the server's sessions, by backend start: the pool's
   // first connection is the one the startup opened.
   const order = run.q(`SELECT pid = ${h.pid}, backend_start = min(backend_start) OVER () FROM pg_stat_activity WHERE datname=current_database() AND application_name='hichat' ORDER BY backend_start`)
@@ -292,7 +295,7 @@ SELECT DISTINCT t, st, q FROM s ORDER BY t;`).split("\n").map((l) => l.split("|"
   const beh = { statements, probeEverySecond: median !== null && Math.abs(median - 1000) <= 60, idleBetween: rows.every((r) => r[1] === "idle" || r[1] === "active"),
     probesSeen: intervals.length >= 6 };
   await kill(s);
-  return { beh, meas: { intervalsMs: intervals, spreadMs: intervals.length ? Math.max(...intervals) - Math.min(...intervals) : null, ownerIsOldestSession: ownerFirst, sessionsByStart: order.length } };
+  return { beh, meas: { firstStatementSeen: first, intervalsMs: intervals, spreadMs: intervals.length ? Math.max(...intervals) - Math.min(...intervals) : null, ownerIsOldestSession: ownerFirst, sessionsByStart: order.length } };
 }
 
 // ---- an orphaned idle `hichat` holder is reclaimed after 60 s ----

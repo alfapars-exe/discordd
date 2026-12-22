@@ -140,6 +140,13 @@ over the four chains, refuse, zero, lost, orphan and probe.
 | owner is the server's oldest session | yes | yes |
 | owner session killed while serving | exit 1 after 526 ms, `level=ERROR msg="backend ownership lost; stopping service" component=boot`, lock free | exit 1 after 509 ms, same line, lock free |
 
+A second run on the final build (`... 9910 65 refuse,zero,lost,probe`):
+`differences: []`; probe intervals Go 1003 998 1001 999 1000 1000 1001 999,
+Rust 1019 999 989 1000 997 1005 1008 996; lost exit after 664 ms (Go) and
+468 ms (Rust). Its first run showed the one-time set_config for Go only
+(the sampling began before Go's first probe and after Rust's), so
+`statements` now lists what repeats and `firstStatementSeen` the first.
+
 No keep-alive statement besides the probe on either side: the 1 s probe
 keeps the session well inside its own 30 s idle_session_timeout.
 
