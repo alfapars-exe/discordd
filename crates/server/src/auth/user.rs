@@ -38,7 +38,9 @@ pub struct User {
     pub created_at: Option<i64>,
 }
 
-/// The columns of sqlite_user_lookup.go GetByUsername, in its order.
+/// The columns sqlite_user_lookup.go GetByID and GetByUsername scan. The
+/// three platform-ban columns come last here; nothing reads their values,
+/// but Go scans them, so a row they make unreadable is unreadable here too.
 macro_rules! user_columns {
     () => {
         concat!(
@@ -47,7 +49,9 @@ macro_rules! user_columns {
             "token_version, ",
             crate::epoch_micros!("created_at"),
             ", is_bot, owner_user_id, ",
-            "avatar_animated_url, banner_url, banner_animated_url, bio, pronouns, accent_color"
+            "avatar_animated_url, banner_url, banner_animated_url, bio, pronouns, accent_color, ",
+            "platform_ban_reason, platform_banned_by, ",
+            crate::epoch_micros!("platform_banned_at")
         )
     };
 }
@@ -69,6 +73,13 @@ impl User {
     pub fn from_row(row: &PgRow, with_last_seen: bool) -> Result<User, sqlx::Error> {
         let status: Option<String> = row.try_get(6)?;
         let created: Option<i64> = row.try_get(17)?;
+        // PlatformBanReason and PlatformBannedBy are plain strings in Go
+        // (NULL is a scan error) and PlatformBannedAt a *time.Time, which
+        // an infinite timestamp does not fit: the cast in the query fails
+        // on one, as Go's Scan does.
+        let _: String = row.try_get(26)?;
+        let _: String = row.try_get(27)?;
+        let _: Option<i64> = row.try_get(28)?;
         Ok(User {
             id: row.try_get(0)?,
             username: row.try_get(1)?,
@@ -98,7 +109,7 @@ impl User {
             pronouns: row.try_get(24)?,
             accent_color: row.try_get(25)?,
             last_seen_at: if with_last_seen {
-                row.try_get(26)?
+                row.try_get(29)?
             } else {
                 None
             },
