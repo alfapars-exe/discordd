@@ -296,8 +296,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// What Go answered for `GET /api//x?a=<\xc3\xbc\xff>` (http-wire.mjs,
-    /// `targets`).
+    /// The same form as Go's answer to `GET /api//health` with a raw query
+    /// (http-wire.mjs, `targets`).
     #[tokio::test]
     async fn a_redirect_repeats_the_query_as_sent() {
         let res = redirect_307("GET", b"/api/x?a=<\xc3\xbc\xff>&b");
