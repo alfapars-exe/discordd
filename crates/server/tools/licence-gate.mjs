@@ -290,8 +290,13 @@ function licenceFiles(p) {
   const dirs = [dirname(p.manifest_path), join(crateDir, "third-party", `${p.name}-${p.version}`), join(crateDir, "third-party", p.name)];
   for (const d of dirs) {
     if (!existsSync(d)) continue;
-    const files = readdirSync(d, { withFileTypes: true }).filter((e) => e.isFile() && LICENCE_FILE.test(e.name)).map((e) => join(d, e.name)).sort();
-    if (files.length) return files;
+    const files = readdirSync(d, { withFileTypes: true }).filter((e) => e.isFile() && LICENCE_FILE.test(e.name)).map((e) => join(d, e.name));
+    // REUSE layout (crc-catalog): one text per licence under LICENSES/.
+    const reuse = join(d, "LICENSES");
+    if (existsSync(reuse)) {
+      for (const e of readdirSync(reuse, { withFileTypes: true })) if (e.isFile()) files.push(join(reuse, e.name));
+    }
+    if (files.length) return files.sort();
   }
   return [];
 }
