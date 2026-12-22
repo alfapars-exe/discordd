@@ -7,15 +7,16 @@
 // SSL_CERT_FILE); the error text of a failed diagnostics e-mail, the
 // one-minute timeout included; and the link preview service answering 503
 // PREVIEW_STOPPING to a request in flight when the server is interrupted.
-// Run once per server and diff.
+// A 2xx answer whose body is reset, cut short or stalls gives the read's
+// own error. Run once per server and diff.
 //
 // The link preview fetch itself cannot be driven from here: its address
 // policy refuses this machine. Its wire format is compared with Go's by the
 // Rust unit tests that replay crates/server/tests/outbound_go_vectors.txt.
 //
 // Usage: node contract/parity/outbound.mjs <server-exe> <port>
-// The fakes listen on <port>+1 .. <port>+6. Takes about two minutes (the
-// timeout). Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER
+// The fakes listen on <port>+1 .. <port>+6. Takes about three minutes (the
+// two one-minute timeouts). Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER
 // (harness.mjs), and Go for the launcher (interrupt-launcher.go).
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
@@ -67,8 +68,9 @@ function selfSigned(names, subject) {
 // A scripted server: every complete request is recorded with the number of
 // its connection and answered by the next step of the queue.
 //   { reply, close }  write the reply; close the connection after it
+//   { reply, reset }  write the reply; reset the connection (RST) `reset` ms later
 //   { tunnel: port }  answer a CONNECT and join the connection to that port
-//   { hang: true }    never answer
+//   { hang: true }    never answer (after the reply, if there is one)
 function fake(name, secure) {
   const f = { name, seen: [], hello: [], queue: [], conns: 0 };
   const onConn = (sock) => {
@@ -97,7 +99,7 @@ function fake(name, secure) {
         f.seen.push({ conn, raw: buf.subarray(0, total) });
         buf = buf.subarray(total);
         const step = f.queue.shift() ?? { reply: json("200 OK", `{"id":"unscripted"}`) };
-        if (step.hang) return;
+        if (step.hang && !step.reply) return;
         if (step.tunnel) {
           tunnelled = true;
           const up = net.connect(step.tunnel, "127.0.0.1");
@@ -111,6 +113,8 @@ function fake(name, secure) {
         }
         if (step.reply) sock.write(step.reply);
         if (step.close) { sock.end(); return; }
+        if (step.reset) { setTimeout(() => sock.resetAndDestroy(), step.reset); return; }
+        if (step.hang) return;
       }
     });
   };
@@ -168,6 +172,9 @@ const { q, call, anon, users, as } = h;
 // ------------------------------------------------------------- what is kept
 const norm = (s) => {
   let out = String(s);
+  // The server's own port of a loopback connection ("->" is "-\u003e" in
+  // a JSON row).
+  out = out.replace(/127\.0\.0\.1:\d+(->|-\\u003e)/g, "127.0.0.1:LOCAL$1");
   for (const [name, p] of Object.entries(PORTS)) out = out.replaceAll(`:${p}`, `:${name}`);
   return anon(out).replace(/token=[A-Za-z0-9_%-]{20,}/g, "token=TOKEN").replace(/[0-9a-f]{64}/g, "HEX64");
 };
@@ -242,8 +249,12 @@ const diag = async (steps, wait = 8000) => {
   for (const f of Object.values(fakes)) f.queue.length = 0;
   // Which of the client's two timers a timeout is reported from is a race
   // inside Go's net/http: either text may come back, from the same binary.
+  // The same race while the body is read: the context's deadline, or the
+  // client's timer (with cancelTimerBody's note).
   const text = norm(rows).replace(/(context deadline exceeded|net\/http: request canceled) \(Client\.Timeout exceeded while awaiting headers\)/,
-    "<deadline exceeded or request canceled> (Client.Timeout exceeded while awaiting headers)");
+    "<deadline exceeded or request canceled> (Client.Timeout exceeded while awaiting headers)")
+    .replace(/(context deadline exceeded|net\/http: request canceled)( \(Client\.Timeout or context cancellation while reading body\))?/,
+      "<deadline exceeded or request canceled>[ (Client.Timeout or context cancellation while reading body)]");
   return { status: r.status, rows: text, wire: take() };
 };
 const ok = (id, extra) => ({ reply: json("200 OK", `{"id":"${id}"}`, extra) });
@@ -290,11 +301,22 @@ try {
   out["diag redirect to another scheme"] = await diag(P({ reply: json("302 Found", "", ["Location: ftp://127.0.0.1/x"]) }));
   out["diag garbage answer"] = await diag(P({ reply: "garbage\r\n\r\n", close: true }));
   out["diag closed without an answer"] = await diag(P({ close: true }));
+  // A 2xx whose body fails: the read's own error, unless a refused byte
+  // came first.
+  const head100 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n";
+  out["diag 2xx body reset"] = await diag(P({ reply: `${head100}{"id":"a`, reset: 300 }));
+  out["diag 2xx syntax error before a reset"] = await diag(P({ reply: `${head100}{"id" 1`, reset: 300 }));
+  out["diag 2xx syntax error before a stall"] = await diag(P({ reply: `${head100}{"id":x`, hang: true }));
+  out["diag 2xx body cut short"] = await diag(P({ reply: `${head100}{"id":"a`, close: true }));
   out["diag after the failures"] = await diag(P(ok("again")));
   // The one-minute timeout: the provider never answers.
   const started = Date.now();
   const timedOut = await diag(P({ hang: true }), 75000);
   out["diag timeout"] = { ...timedOut, after: Math.abs(Date.now() - started - 60500) < 4000 ? "about a minute" : Date.now() - started };
+  // The same minute while the body of a 2xx is read.
+  const stalledAt = Date.now();
+  const stalled = await diag(P({ reply: `${head100}{"id":"a`, hang: true }), 75000);
+  out["diag 2xx body stalls"] = { ...stalled, after: Math.abs(Date.now() - stalledAt - 60500) < 4000 ? "about a minute" : Date.now() - stalledAt };
   out["proxy untouched by loopback targets"] = fakes.PROXY.conns;
 
   // ------------------------------------------------------- an HTTP proxy

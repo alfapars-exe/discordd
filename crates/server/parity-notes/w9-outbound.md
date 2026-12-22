@@ -60,7 +60,9 @@ vendored), resend-go v3.
 - A 2xx answer that does not decode fails with the decoder's own text (`EOF`, `unexpected EOF`,
   `invalid character '<' looking for beginning of value`, `json: cannot unmarshal number into
   Go struct field SendEmailResponse.id of type string`, ...), `godecode.rs`.
-- The old one-shot client functions stay in `resend.rs` because `voice/livekit.rs` uses them.
+- The old one-shot client functions stay in `resend.rs` because the LiveKit metrics scrape
+  (`voice/metrics.rs`) and the Hetzner client (`ops/hetzner.rs`) use them. The LiveKit
+  RoomService client moved onto `gohttp` in w12 (below).
 
 ### Diagnostics e-mail (`src/diagnostics/mod.rs`)
 
@@ -110,7 +112,7 @@ vendored), resend-go v3.
 | Ports | dialer refuses every port but 80 and 443 (`:87`), on every hop | `fetch.rs` `safe_dial` (`:134`), same text `port N not allowed` |
 | Private ranges | `isPrivateIP` (`:675`): loopback, RFC 1918 and ULA, link-local, multicast, unspecified, 100.64/10, 192.0.0/24, the three TEST-NETs, 198.18/15, 240/4, with IPv4-mapped IPv6 unwrapped | `is_private_ip` (`fetch.rs:61`), same list (`private_ranges` test) |
 | DNS rebinding | the dialer resolves, refuses if any address is private, and dials `ips[0]` itself (`:92-101`): the checked address is the dialled one | same: resolve once, refuse on any private address, connect to the first address |
-| Redirects | at most 3 (`:116`); the target host is resolved and refused when private (`:120-129`); the dial of the hop is guarded again | same order and texts (`fetch.rs:205-218`, test `preview_wire_matches_go`); `too many redirects (max 3)`, `redirect DNS lookup failed`, `private redirect target` |
+| Redirects | at most 3 (`:116`); the target host is resolved and refused when private (`:120-129`); the dial of the hop is guarded again | same order and texts (`fetch.rs` `check_redirect`; unit test `policy_redirect_check` calls it with a private address, an IPv4-mapped private address, an unresolvable name and a fourth hop, and `preview_wire_matches_go` replays Go's redirect scenarios); `too many redirects (max 3)`, `redirect DNS lookup failed: lookup H: no such host`, `private redirect target` |
 | Response size | `io.LimitReader(resp.Body, 512 KiB)` after decoding (`:380`, `:438`) | `Limit` over the decoded body, `MAX_BODY` (`preview.rs:29`) |
 | Time | 5 s dial, 8 s whole exchange including the body, 10 s flight, 1 s cache read and write | same values |
 | Connections | `DisableKeepAlives`, no proxy (`Proxy` is nil), TLS 1.2 minimum, certificate verification on | same; the preview client never reads the proxy variables |
@@ -159,20 +161,111 @@ that difference is gone on Linux.
   resolver, which the production build with `CGO_ENABLED=1` can do) reads them as an address,
   which the private-range check then judges. Go's own result depends on its resolver choice;
   not testable without external DNS. No guard is bypassed either way.
-- **Address order and Happy Eyeballs.** The e-mail client dials the addresses in the order
-  `getaddrinfo` returns them, one after another; Go interleaves families and races them
-  (300 ms). The lookup itself cannot be cancelled in Rust; the timeout still ends the request.
+- **Address order.** The e-mail client now splits and races the families as Go's
+  `dialParallel` does (w12), but the order inside a family is the one `getaddrinfo` returns;
+  Go's pure resolver sorts by RFC 6724 itself. Equal on hosts with one address per family.
 - **Text of rare decode failures.** gzip and flate corruption texts are flate2's, not
   `compress/flate`'s (they reach only the preview's log record, where both are a 502
   `PREVIEW_UPSTREAM`). The YouTube oEmbed JSON error text is still generic.
-- **A flight cancelled during its cache write.** Go returns the preview it has; Rust answers
-  the cancellation. A window of microseconds at shutdown.
 - **`SSL_CERT_FILE` on Windows and macOS.** Go honours it there only with
   `GODEBUG=x509sslcertoverrideplatform=1` (the server's `go.mod` says go 1.26); Rust always
   does. `outbound.mjs` sets the variable. Linux is unaffected.
 - Not in this task and unchanged: an `Immutable` diagnostics send error is not wrapped
-  (`w2-misc.md`); axum's drain after the signal has no 5 s cap; the flight worker's log
-  records do not carry the first requester's request id.
+  (`w2-misc.md`); axum's drain after the signal has no 5 s cap.
+
+## w12 (`server/w12-net`, from a5995b65): the review of w9
+
+### Resolver and dialer (`src/gohttp/net.rs`, new)
+
+- `lookup_ip` runs the lookup on a helper thread and ends it at the context's deadline or
+  cancellation, with Go's `*net.DNSError` texts: `lookup H: no such host`, `lookup H: server
+  misbehaving`, `lookup H: i/o timeout`, `lookup H: operation was canceled`; on Linux with the
+  ` on <first nameserver of /etc/resolv.conf>:53` Go's pure resolver adds (127.0.0.1:53 when
+  there is none). Windows: `lookup H: getaddrinfow: <text>`.
+- `dial_serial` (Go's `dialSerial` with `partialDeadline`, 2 s sane minimum, first error kept)
+  and `dial_parallel` (Happy Eyeballs, 300 ms fallback). Errors read `dial tcp A: connectex:
+  <text>` on Windows and `dial tcp A: connect: <text>` on Linux, lower-cased there as Go's
+  `syscall.Errno` strings are; `dial tcp A: i/o timeout`; `operation was canceled`.
+- The preview's `safe_dial` keeps its order (port, lookup, private check, `ips[0]`) and texts,
+  now with the resolver's own error after `DNS lookup failed: `; the lookup is bounded by the
+  request context (8 s client timeout, the flight's cancellation), as Go's `DialContext` is.
+
+### TLS (`src/gohttp/transport.rs`)
+
+- Session resumption is off in every client config (`Resumption::disabled()`): Go's client
+  has no `ClientSessionCache` unless one is set, so it never resumes. Test
+  `tls_sessions_are_not_resumed` (three handshakes against one server; with the line removed
+  it sees `Full, Resumed, Resumed` and fails).
+- Certificate failures in `crypto/x509`'s order and words: validity first (`x509: certificate
+  has expired or is not yet valid: current time <local RFC 3339> is after <UTC>`), then the
+  name (`x509: certificate is valid for a, b, not c` and the other `HostnameError` texts), then
+  the chain (`certificate signed by unknown authority`); a remote alert as `remote error: tls:
+  <Go's alert name>`. Tests `certificate_errors_read_as_go`, `alert_names_are_go_names`.
+
+### Body read errors (`transport.rs`, `email/resend.rs`, `email/godecode.rs`)
+
+- A read that fails gives Go's error: `read tcp L->R: wsarecv: <text>` (Linux `read:
+  connection reset by peer`), `unexpected EOF` for a body shorter than its length, `context
+  deadline exceeded` / `context canceled` (with `(Client.Timeout or context cancellation while
+  reading body)` when the client's own timer ends it).
+- The Resend decode follows Go 1.27's `json.Decoder` (JSON v2 underneath): it reads in Go's
+  buffer steps (64 bytes, doubled at three quarters full) and feeds an incremental scanner
+  (`godecode::Stream`) that resumes where it stopped. A byte the decoder refuses ends the read
+  with the syntax error before any later read error; otherwise the read error; at the end of
+  the body `EOF` / `unexpected EOF`. Nesting deeper than 10000 is `exceeded max depth`. The
+  buffer has no size bound, as in Go (the client timeout bounds it). Vectors, Go against
+  Rust: a 2xx whose body stalls (in a string, in a number, chunked, after a syntax error), is
+  reset (alone, after a syntax error) or is cut short, and a 500 whose body is reset (resend-go
+  answers with the status text). `outbound.mjs` drives the same cases through the server
+  binaries and compares the `app_logs` rows.
+- A send whose future is dropped (or stopped) cancels its request context, and the blocking
+  exchange ends at once (`gohttp::CancelOnDrop`; test `dropped_send_ends_its_request`).
+
+### Link preview flight (`src/msgextras/preview.rs`)
+
+- The worker keeps its semaphore slot and its pending entry until the fetch has really ended:
+  a cancelled flight no longer frees its slot while its blocking fetch still runs (test
+  `cancelled_flight_holds_its_slot_until_the_fetch_ends`). The semaphore wait ends with the
+  flight's context (Canceled, or 504 at the deadline), as `loadPreview`'s select does.
+- The worker runs under the first requester's request id (Go's `pkg.WithRequestID` on the
+  flight context), so its log records carry it (test `worker_logs_with_the_first_requests_id`).
+- A flight cancelled during its cache write returns the preview it has, as Go does; the write
+  is skipped and logs nothing once the context has ended.
+
+### LiveKit RoomService client (`src/voice/livekit.rs`)
+
+- The calls go through `gohttp` on the transport the Resend client uses (Go's
+  `http.DefaultTransport`: system roots, keep-alive, every proxy form of
+  `ProxyFromEnvironment`, `Accept-Encoding: gzip`), with lksdk's `User-Agent:
+  livekit-server-sdk-go/2.19.0` (its failover transport sets it), the body with a declared
+  `Content-Length` as `http.NewRequest` over a bytes buffer makes it (written as
+  `bufio.Writer.ReadFrom` and the connection's `io.Copy` write it, sent again on a 307/308
+  through `GetBody`, test `known_length_write_pattern`), redirects followed as `http.Client`
+  follows them, one attempt bounded by lksdk's 10 s budget for a self-hosted server, and
+  Twirp's error texts (`twirp error internal: failed to do request: Post "<url>": <cause>`,
+  `failed to read response body: ...`, an unfollowed 3xx as `errorFromResponse` words it).
+  Dropping the call cancels it. Unit test `room_calls_go_out_as_lksdk_sends_them` (one kept
+  connection for two calls, the headers, a Twirp error read from the body). `voice.mjs`,
+  `voice-gaps.mjs` and `voice-recheck-pool.mjs` give identical output for Go and Rust after the
+  move.
+- The metrics scrape (`voice/metrics.rs`) and the Hetzner client still use the one-shot
+  exchange; those files are outside this task.
+
+### Still different after w12
+
+- **HTTP/2** (above) and the **listener during teardown / SIGTERM**: excluded from this task.
+- **An empty root store** (no system roots and no `SSL_CERT_FILE`): rustls' WebPKI verifier
+  cannot be built without a root, so the plain verifier reports `UnknownIssuer` before the
+  name check; Go would report a name mismatch first. Not reachable on the production image.
+- **A deadline that falls exactly between the semaphore and the context check** of a preview
+  flight: Go returns the raw `context.DeadlineExceeded` there (500); Rust answers 504. A
+  window of one statement.
+- **Stopping the diagnostics and delivery sends at shutdown**: Go cancels them through the
+  lifecycle context (`server/main.go`); the Rust client cancels on drop, but the wiring belongs
+  in `main.rs` and `diagnostics/mod.rs`, outside this task.
+- **Linux texts** (lower-cased errno strings, the nameserver suffix, `read: connection reset
+  by peer`) are written from Go's source and unit-tested through `os_text_for` and
+  `dns_error_text`, but this machine has no Linux target, so the Linux build was not compiled.
 
 ## Lines that are now false
 
