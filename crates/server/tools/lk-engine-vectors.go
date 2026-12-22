@@ -30,6 +30,7 @@
 //	neg <scenario> <step> <offers> <signaling state> <extra>   transport.go:432-503
 //	sdp <name> <hex SDP>                                        the publisher's offers, a subscriber's codecs
 //	dtls <gaps between a subscriber's unanswered ClientHellos in ms, to 50>
+//	tcp-passive <sdk|control> dialled=<whether a passive TCP candidate is>
 //	xr-case <name> <hex local ssrcs, 4 bytes each> <hex RTCP in> <hex RTCP out, one write per '|'> <onRTT calls>
 //	xr-send <name> <hex remote ssrcs bound> <hex remote ssrcs unbound> <sender ssrc hex> <blocks> <first after ms, rounded to 100>
 package main
@@ -162,6 +163,7 @@ func main() {
 	must(lksdk.ZZNegotiationVectors(os.Stdout))
 	must(lksdk.ZZOffers(os.Stdout))
 	must(lksdk.ZZDtlsRetransmissions(os.Stdout, 30*time.Second))
+	must(lksdk.ZZTCPPassive(os.Stdout))
 
 	rrtr := func(sender uint32, ntp uint64) *rtcp.ExtendedReport {
 		return &rtcp.ExtendedReport{SenderSSRC: sender, Reports: []rtcp.ReportBlock{

@@ -6,7 +6,7 @@
 //	GOFLAGS=-mod=mod GOPROXY=off go run ../crates/server/tools/lk-join-ref.go \
 //	  join <ws-url> <key> <secret> <room> <identity> <seconds> <out-dir> [publish]
 //	... list <http-url> <key> <secret> <room>   ListParticipants as JSON
-//	... fail <ws-url> <token> [give up after ms]
+//	... fail <ws-url> <token> [give up after ms] [the caller's deadline in ms]
 //	... token <key> <secret> <room> <identity>
 //
 // The output lines are the example's.
@@ -132,11 +132,18 @@ func fail(a []string) {
 	if len(a) > 2 {
 		limit, _ = strconv.Atoi(a[2])
 	}
+	ctx := context.Background()
+	if len(a) > 3 {
+		ms, _ := strconv.Atoi(a[3])
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+		defer cancel()
+	}
 	r := lksdk.NewRoom(&lksdk.RoomCallback{})
 	done := make(chan error, 1)
 	t0 := time.Now()
 	go func() {
-		done <- r.JoinWithContextAndToken(context.Background(), a[0], a[1], lksdk.WithConnectTimeout(10*time.Second))
+		done <- r.JoinWithContextAndToken(ctx, a[0], a[1], lksdk.WithConnectTimeout(10*time.Second))
 	}()
 	select {
 	case err := <-done:

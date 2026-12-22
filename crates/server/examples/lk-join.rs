@@ -4,7 +4,7 @@
 //!
 //!   cargo run --release --offline --features dev-examples --example lk-join -- \
 //!     join <ws-url> <key> <secret> <room> <identity> <seconds> <out-dir> [publish]
-//!   ... -- fail <ws-url> <token> [give up after ms]
+//!   ... -- fail <ws-url> <token> [give up after ms] [the caller's deadline in ms]
 //!
 //! `join` prints `key<TAB>value` lines and writes the descriptions it sent
 //! to <out-dir>; `publish` adds the music track and sends a silent Opus
@@ -370,7 +370,9 @@ async fn fail(a: &[String]) {
     let e = Engine::new(&a[0], &a[1], params(), log);
     let limit = a.get(2).map_or(30_000, |m| m.parse().unwrap());
     let t0 = Instant::now();
-    let ctx = CallerCtx::default();
+    let ctx = a.get(3).map_or_else(CallerCtx::default, |m| {
+        CallerCtx::with_timeout(Duration::from_millis(m.parse().unwrap()))
+    });
     let r = tokio::time::timeout(Duration::from_millis(limit), e.join(&ctx)).await;
     let ms = t0.elapsed().as_millis();
     match r {

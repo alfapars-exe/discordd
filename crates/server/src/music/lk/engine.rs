@@ -48,11 +48,13 @@ const LOG: &str = "service.musicbot";
 
 /// ErrConnectionTimeout (errors.go).
 pub const ERR_CONNECTION_TIMEOUT: &str = "could not connect after timeout";
-/// How long the socket stays open for the server's answer to our Leave. In
-/// Go nothing waits for it, but closing the two pion connections first takes
-/// 2.5-4 ms, in which a near server's Leave (2 ms) is read, and the room
-/// reports OnDisconnected; ours close in less.
-const LEAVE_ANSWER: Duration = Duration::from_millis(20);
+/// How long after Close the socket stays open for the server's answer to
+/// our Leave. In Go nothing waits for it, but closing the two pion
+/// connections first takes 2.5-4 ms, in which a near server's Leave (2 ms)
+/// is read and OnDisconnected reported; ours close in less. Not longer
+/// than Go's: the bot recovers itself on an OnDisconnected it did not
+/// expect (music_bot_pipeline.go:60-71).
+const LEAVE_ANSWER: Duration = Duration::from_millis(4);
 /// cOriginalRegion.
 pub const ORIGINAL_REGION: &str = "__original__";
 /// livekit.DisconnectReason SIGNAL_CLOSE: what the engine reports when it
@@ -975,6 +977,7 @@ impl Engine {
             return;
         }
         self.manager.set_closed();
+        let answer_by = Instant::now() + LEAVE_ANSWER;
         let e = self.clone();
         tokio::spawn(async move {
             while e.manager.is_recovering() {
@@ -989,7 +992,7 @@ impl Engine {
                 s.close().await;
             }
             if e.leave_sent.load(Ordering::SeqCst) && e.signal.is_started() {
-                let _ = tokio::time::timeout(LEAVE_ANSWER, e.leave_read.notified()).await;
+                let _ = tokio::time::timeout_at(answer_by, e.leave_read.notified()).await;
             }
             e.signal.close().await;
         });

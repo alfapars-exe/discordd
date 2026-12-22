@@ -1210,6 +1210,37 @@ mod tests {
         assert_gaps(&got, &go_gaps());
     }
 
+    /// A remote passive TCP candidate at a routable address is not dialled,
+    /// as Go's is not (`tcp-passive sdk`; pion told to use TCP does).
+    #[tokio::test]
+    async fn passive_tcp_is_not_dialled_like_go() {
+        let (peer, _) = transport().await;
+        peer.pc().create_data_channel("x", None).await.unwrap();
+        let offer = peer.pc.create_offer(None).await.unwrap();
+        let ip = {
+            let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            // Sends nothing: the local address of the default route.
+            s.connect("192.0.2.1:9").unwrap();
+            s.local_addr().unwrap().ip()
+        };
+        let l = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (t, _) = transport().await;
+        t.set_remote_description(offer).await.unwrap();
+        t.create_answer().await.unwrap();
+        let line = format!("1 1 tcp 1671430143 {ip} {port} typ host tcptype passive");
+        t.add_ice_candidate(CandidateInit::local(&line, "0", 0))
+            .await
+            .unwrap();
+        let dialled = tokio::time::timeout(Duration::from_secs(3), l.accept())
+            .await
+            .is_ok();
+        assert_eq!(format!("dialled={dialled}"), field("tcp-passive", "sdk", 2));
+        assert_eq!(field("tcp-passive", "control", 2), "dialled=true");
+        t.close().await;
+        peer.close().await;
+    }
+
     #[test]
     fn credentials_and_sections() {
         let sdp = "v=0\r\na=group:BUNDLE 1 0\r\nm=audio 9 X\r\na=mid:0\r\na=ice-ufrag:u\r\n\

@@ -474,3 +474,75 @@ func ZZDtlsRetransmissions(w io.Writer, run time.Duration) error {
 	fmt.Fprintf(w, "dtls\t%s\n", strings.Join(gaps, ","))
 	return nil
 }
+
+// ZZTCPPassive: whether a remote passive TCP candidate at a routable
+// address of this machine is dialled, by the SDK's transport and, to show
+// that the listener would notice, by pion told to use TCP.
+//
+//	tcp-passive <sdk|control> dialled=<bool>
+func ZZTCPPassive(w io.Writer) error {
+	peer, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		return err
+	}
+	defer peer.Close()
+	if _, err := peer.CreateDataChannel("x", nil); err != nil {
+		return err
+	}
+	offer, err := peer.CreateOffer(nil)
+	if err != nil {
+		return err
+	}
+	conn, err := net.Dial("udp4", "192.0.2.1:9") // sends nothing: the local address of the default route
+	if err != nil {
+		return err
+	}
+	ip := conn.LocalAddr().(*net.UDPAddr).IP
+	_ = conn.Close()
+	run := func(name string, pc *webrtc.PeerConnection) error {
+		l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: ip})
+		if err != nil {
+			return err
+		}
+		defer l.Close()
+		if err := pc.SetRemoteDescription(offer); err != nil {
+			return err
+		}
+		ans, err := pc.CreateAnswer(nil)
+		if err != nil {
+			return err
+		}
+		if err := pc.SetLocalDescription(ans); err != nil {
+			return err
+		}
+		mid, idx := "0", uint16(0)
+		c := fmt.Sprintf("candidate:1 1 tcp 1671430143 %s %d typ host tcptype passive", ip, l.Addr().(*net.TCPAddr).Port)
+		if err := pc.AddICECandidate(webrtc.ICECandidateInit{Candidate: c, SDPMid: &mid, SDPMLineIndex: &idx}); err != nil {
+			return err
+		}
+		_ = l.SetDeadline(time.Now().Add(3 * time.Second))
+		c2, err := l.Accept()
+		if err == nil {
+			_ = c2.Close()
+		}
+		fmt.Fprintf(w, "tcp-passive\t%s\tdialled=%v\n", name, err == nil)
+		return nil
+	}
+	t, err := NewPCTransport(PCTransportParams{Configuration: webrtc.Configuration{}})
+	if err != nil {
+		return err
+	}
+	defer t.Close()
+	t.SetLogger(logger)
+	if err := run("sdk", t.pc); err != nil {
+		return err
+	}
+	se := webrtc.SettingEngine{}
+	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeTCP4})
+	control, err := webrtc.NewAPI(webrtc.WithSettingEngine(se)).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		return err
+	}
+	defer control.Close()
+	return run("control", control)
+}
