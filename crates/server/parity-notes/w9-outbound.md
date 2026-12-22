@@ -413,6 +413,20 @@ Each script alone, Go (`hichat-go.exe`) then Rust, on 9740-9773, diffed:
   checked without a hop in `a_context_that_ends_first_is_the_answer`. The other clients are not affected: LiveKit's
   RoomService client has no client timeout, and the Hetzner, metrics and preview clients use
   the transport directly, where a context that ends first leaves the client's timer out.
+- **The metrics scrape's timeout** (`voice/metrics.rs` `scrape`): Go's 5 s and 10 s
+  `Client.Timeout` are armed by `Do` in the caller's goroutine (`net/http/client.go:623`;
+  callers `livekit_admin_service.go:392`, `metrics_collector.go:229`), and `Do` or the body
+  read fails when they run out. Rust counted them from when the blocking pool ran the request
+  and waited for the pool without a limit. Now they count from before the `spawn_blocking` hop
+  (`do_at`) and end the wait too; a request still queued then is cancelled and sends nothing.
+  Test `a_full_blocking_pool_does_not_stretch_the_timeout` (one blocking thread, busy for 2 s,
+  a 300 ms limit): the old code answers with metrics after 2.0 s, `do_at` without the limit on
+  the wait gives None after 2 s, the fix gives None at the limit and no connection. `do_at`
+  alone has no check of its own: the limit on the wait covers what it changes. It shows only
+  with a full pool, so no parity script reaches it.
+- **Same shape, not changed**: the link preview's 8 s client (`msgextras/preview.rs`, `do_`
+  inside `spawn_blocking`) still counts from the blocking thread and its wait has no limit of
+  its own. Only a full pool shows it. Found by reading.
 - **Stale notes**: the paragraph above that kept the one-shot functions in `resend.rs` is
   removed; `w8-ops.md`'s Hetzner proxy, transport-text and socket lines now say what the
   `gohttp` client does; `voice/metrics.rs` points here instead of a `w12-net.md` that does not
@@ -436,9 +450,12 @@ Parity of 062e6d57, each script alone, Go then Rust:
   (cause not looked into); the second pair differed in two lines that Go itself gives both ways
   between its two complete runs: `read music requester privacy: [timeout: ]context deadline exceeded`
   and `runtime_telemetry` 1 against 0 (the minute tick). Neither is in this branch's code.
-- Not run again since e8aa0381: `voice`, `voice-gaps`, `voice-recheck-pool`, `music`,
-  `shutdown`, `lifecycle`. What changed after it is the instant `send_until` counts from,
-  tests and comments; `Client::do_` still counts from its own call.
+- Not run for 062e6d57: `voice`, `voice-gaps`, `voice-recheck-pool`, `music`, `shutdown`,
+  `lifecycle`; all but `music` ran for a5f1662d, below.
+
+Parity of a5f1662d (the metrics scrape), each script alone, Go on 9740 and Rust on 9760:
+`ops`, `voice`, `voice-gaps`, `w8-admin`, `lifecycle`, `shutdown`, `voice-recheck-pool`,
+`localtime`, `quote-snapshot`: identical.
 
 ## Lines that are now false
 
