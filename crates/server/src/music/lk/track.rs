@@ -11,7 +11,7 @@
 //! - [`MusicTrack::output`]: the write half of one song. The pump thread
 //!   builds the packet under the bot lock and hands it to the writer task
 //!   after it, through a channel of [`WRITER_SLOTS`] (plan-v2 §10.4);
-//! - the writer task and the RTCP reader (rtcpWorker, localtrack.go:400-470:
+//! - the writer task and the RTCP reader (rtcpWorker, localtrack.go:597-634:
 //!   the bot uses nothing of what it reads; webrtc-rs needs it read).
 
 use super::pump::{

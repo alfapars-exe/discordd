@@ -126,8 +126,8 @@ Recovery (plan 8.6-8.8). Until it is built, a lost connection ends the way Go's 
 | The track: codec `{audio/opus, 48000, 2}`, ids `TR_` / `ST_` and 12 characters, the encryptor | music_bot_pipeline.go:91-95, localtrack.go:112-160 |
 | PublishTrack: sender, codec preferences, listener, AddTrackRequest (GCM, MICROPHONE, `music`, stereo, DTX off, RED on), the offer, 10 s for TrackPublishedResponse (`timed out publishing track`; no publisher: `peer connection not established`) | localparticipant.go:59-222 |
 | Binding: when the applied answer accepts the track's own section | peerconnection.go:1399-1407, 1923-1934; rtpsender.go:301-375; localtrack.go:210-269 |
-| New random sequence and timestamp for each binding; SSRC and payload type in every packet | localtrack.go:244-252, track_local_static.go:202-203 |
-| Unbound: a sample is no error and nothing goes out | localtrack.go WriteSample, track_local_static.go |
+| New random sequence and timestamp for each binding; SSRC and payload type in every packet | localtrack.go:241-242, 446-447; track_local_static.go:202-203 |
+| Unbound: a sample is no error and nothing goes out | before the first binding localtrack.go:404-409; after an unbind track_local_static.go:195-218 (no binding to write to) |
 | Readiness: bound, room connected, publisher connected | music_bot_pipeline.go:689-700 |
 | Leave: Leave request, Close, tracks closed | room.go:522-532, 784-786 |
 | Play's answer to a failed connect | handlers/music.go:59-78, 212-236 |
@@ -152,16 +152,18 @@ The pump thread encrypts and packetizes under the bot lock, as Go does, and hand
 | Go, first packet | 1454-1565 ms, mean 1489 | 1445-1537 ms, mean 1487 |
 | Rust, first packet | 1282-1333 ms, mean 1315 | 1276-1380 ms, mean 1337 |
 
-About a second of it is, in both, the publisher's ICE. One earlier Rust run, outside the five, took 2816 ms: its Play was answered after 1691 ms, and every stage of it was slow, those before LiveKit was contacted too.
+About a second of it is, in both, the publisher's ICE: 1.03-1.04 s in Go and 1.02-1.03 s in Rust from checking to connected, by LiveKit's log of three pairs on v1.9.12. One earlier Rust run, outside the five, took 2816 ms: its Play was answered after 1691 ms, and every stage of it was slow, those before LiveKit was contacted too.
 
 - `music-audio.mjs` with the stand-in ffmpeg: once on v1.9.12 and twice on v1.13.11, 1063 values each, equal but for Go's version runs at startup. An earlier pair on v1.9.12 differed in two rounded `elapsed_seconds` and one heard span, all from a slow Go run.
 - `music-join.mjs` on both versions and `music.mjs`: identical.
 
-LiveKit injects silence frames when a bot vanishes without a Leave and its track is still subscribed. A listener that joins within some 15 s of a killed server sees them, whichever server it was.
+- *LiveKit removes the bot in the middle of a song* (RoomService RemoveParticipant, one pair on each version): "bot disconnected", a new participant after 108-124 ms and its track again after 1.2 s (Rust) or 1.4 s (Go); the same five `music_bot_state` frames; the song starts over from the stored queue, in both.
+
+LiveKit sends silence frames of its own to a subscriber while a published track carries nothing. Seen in two cases: a bot whose server was killed is still in the room (after either server), and once, in the slow Rust run, for 0.6 s between the publication and the first packet. Go was not seen in the second state.
 
 ### Differences for plan section 20
 
-- A write error of the connection does not fail the track. Go's WriteSample returns it (`io: read/write on closed pipe` in the bind vectors) and the track ends with `pumpOggToTrack: WriteSample failed`; here the packet is dropped.
+- A write error of the connection does not fail the track. Go's WriteSample returns it (`io: read/write on closed pipe` in the bind vectors) and the track ends with the Error record `pumpOggToTrack: WriteSample failed`, which reaches app_logs; here the packet is dropped and nothing is logged there. Go's side was shown with a fake writer only; how often a real transport failure gets there before the readiness gate closes is to be measured in step 12.
 - Up to 8 packets wait between the pump and the socket. A pause that falls between the write and the hand-over lets one packet out after Pause was answered (`pause_between_write_and_hand_off_lets_one_packet_out`).
 - The SSRC is drawn with the track, not with the sender. One track has one sender, so nothing shows.
 
