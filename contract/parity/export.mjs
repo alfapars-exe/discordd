@@ -196,6 +196,9 @@ try {
   out.crash = String(e.stack);
 }
 await new Promise((r) => setTimeout(r, 300));
-// The archive's size varies by a byte with the times in it.
-out.accessLog = h.accessLog(/data-exports\/[^/]+\//).map((l) => l.replace(/[0-9a-f]{48}/, "<ID>").replace(new RegExp(` ${zipBytes}$`), " <zip>")).sort();
+// The archive's and the document's sizes vary by a byte or two with the times
+// in them, whose trailing zeros Go leaves out: the archive's is compared with
+// what the client got, the document's to the nearest hundred.
+out.accessLog = h.accessLog(/data-exports\/[^/]+\//).map((l) => l.replace(/[0-9a-f]{48}/, "<ID>").replace(new RegExp(` ${zipBytes}$`), " <zip>")
+  .replace(/(\/download 200 )(\d+)$/, (_, a, n) => `${a}about ${Math.round(n / 100) * 100}`)).sort();
 h.done(out);

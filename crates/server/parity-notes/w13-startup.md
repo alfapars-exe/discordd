@@ -327,10 +327,10 @@ opened (pg_stat_database.sessions). Compared: at most 40.
 
 | sessions opened | Go | Rust, decided on release | Rust |
 | --- | --- | --- | --- |
-| idle 1, 30 clients | 8 | 50 | 2 |
-| idle 0, 30 clients | 16 | 310 | 9 |
-| idle 1, 60 requests one by one | 0 | 30 | 4 |
-| idle 0, 60 requests one by one | 76 | 71 | 65 |
+| idle 1, 30 clients | 8-10 | 50 | 2-3 |
+| idle 0, 30 clients | 11-16 | 310 | 7-9 |
+| idle 1, 60 requests one by one | 0 | 30 | 4-7 |
+| idle 0, 60 requests one by one | 72-76 | 71 | 65-67 |
 
 Unit tests against a stand-in server that counts sessions:
 `waiting_requests_get_a_returned_connection_before_the_idle_cap`,
