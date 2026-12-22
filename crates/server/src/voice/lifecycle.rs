@@ -1070,7 +1070,8 @@ mod tests {
         let moved = async move { drop(v.move_user("a", "target", "c2").await) };
         let v = voice.clone();
         let kick = async move { drop(v.admin_disconnect("a", "target").await) };
-        let roots: [(&str, std::pin::Pin<Box<dyn Future<Output = ()> + Send>>); 4] = [
+        type Root = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+        let roots: [(&str, Root); 4] = [
             ("JoinChannel", Box::pin(join)),
             ("AdminUpdateState", Box::pin(mute)),
             ("MoveUser", Box::pin(moved)),
