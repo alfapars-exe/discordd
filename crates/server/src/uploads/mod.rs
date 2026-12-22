@@ -53,7 +53,16 @@ const UPLOAD_URL_PREFIX: &str = "/api/uploads/";
 /// cfg.Upload.Dir: UPLOAD_DIR as set (even empty, which turns cleanup off),
 /// else ./data/uploads.
 pub fn upload_dir_from_env() -> String {
-    match std::env::var_os("UPLOAD_DIR") {
+    upload_dir_from(std::env::var_os("UPLOAD_DIR"))
+}
+
+/// The value as the server keeps it: a String. A value that is valid UTF-8
+/// (every value on Windows, where Go's os.Getenv is UTF-16 decoded too)
+/// comes through byte for byte. Unix bytes that are not UTF-8, which Go
+/// keeps, are replaced with U+FFFD here: the server would then use another
+/// directory (parity-notes/w13-startup.md).
+fn upload_dir_from(raw: Option<std::ffi::OsString>) -> String {
+    match raw {
         Some(v) => v.to_string_lossy().into_owned(),
         None => "./data/uploads".to_string(),
     }
@@ -191,6 +200,36 @@ fn remove_files_by_url_blocking(upload_dir: &str, file_urls: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A valid UTF-8 UPLOAD_DIR reaches the filesystem unchanged: the
+    // directory MkdirAll makes and a file written under the kept String are
+    // where the original OS string says.
+    #[test]
+    fn a_utf8_upload_dir_reaches_the_filesystem_unchanged() {
+        let base = std::env::temp_dir().join(format!("w13-upload-{}", std::process::id()));
+        let raw = base
+            .join("y\u{fc}kleme \u{15f}\u{11f}\u{131} \u{1f600}")
+            .into_os_string();
+        let kept = upload_dir_from(Some(raw.clone()));
+        assert_eq!(std::ffi::OsStr::new(&kept), raw.as_os_str());
+        create_upload_dir(&kept).unwrap();
+        std::fs::write(std::path::Path::new(&kept).join("f"), b"x").unwrap();
+        let found = std::fs::read(std::path::Path::new(&raw).join("f"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(found.unwrap(), b"x");
+        assert_eq!(upload_dir_from(None), "./data/uploads");
+        assert_eq!(upload_dir_from(Some("".into())), "");
+    }
+
+    // The documented difference: Unix bytes that are not UTF-8 do not
+    // survive (Go would use them as they are).
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_upload_dir_is_not_kept() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(b"/tmp/up\xff".to_vec());
+        assert_eq!(upload_dir_from(Some(raw)), "/tmp/up\u{fffd}");
+    }
 
     #[test]
     fn joins_inside_the_base_only() {

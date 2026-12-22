@@ -1090,24 +1090,65 @@ mod tests {
     }
 
     /// findExecutable: a directory and a file nobody may execute are not
-    /// programs; cmd.Run's errors carry Go's texts.
+    /// programs, while a FIFO with execute bits is one (Eaccess decides; a
+    /// regular-file check would refuse it); cmd.Run's errors carry Go's
+    /// texts.
     #[cfg(unix)]
     #[test]
     fn look_path_and_run_errors_follow_go() {
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("hichat-lookpath-{}", std::process::id()));
+        /// Removes the directory however the test ends.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+        }
+        let dir =
+            Scratch(std::env::temp_dir().join(format!("hichat-lookpath-{}", std::process::id())));
+        let dir = &dir.0;
         std::fs::create_dir_all(dir.join("sub")).expect("dir");
         let plain = dir.join("plain");
         let tool = dir.join("tool");
+        let fifo = dir.join("fifo");
         std::fs::write(&plain, b"#!/bin/sh\n").expect("plain");
-        std::fs::write(&tool, b"#!/bin/sh\nkill -USR1 $$\n").expect("tool");
+        // Written, synced and closed before anything runs it: a write
+        // descriptor still open (or inherited by a child another test
+        // forks meanwhile) makes execve fail with ETXTBSY.
+        {
+            let mut f = std::fs::File::create(&tool).expect("tool");
+            f.write_all(b"#!/bin/sh\nkill -USR1 $$\n").expect("write");
+            f.sync_all().expect("sync");
+        }
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
+        // SAFETY: c is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { mkfifo(c.as_ptr(), 0o755) }, 0, "mkfifo");
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let p = |p: &std::path::Path| p.to_str().expect("utf-8").to_string();
         assert_eq!(look_path(&p(&plain)), None);
         assert_eq!(look_path(&p(&dir.join("sub"))), None);
+        assert_eq!(look_path(&p(&fifo)), Some(fifo.clone()));
         assert_eq!(look_path(&p(&tool)), Some(tool.clone()));
-        let run = run_bounded(tool.clone(), Vec::new(), Duration::from_secs(10));
+        // Go's own exec tests retry on ETXTBSY for the same reason.
+        let mut run = run_bounded(tool.clone(), Vec::new(), Duration::from_secs(10));
+        for _ in 0..20 {
+            if !run
+                .run_err
+                .as_deref()
+                .is_some_and(|e| e.ends_with("text file busy"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            run = run_bounded(tool.clone(), Vec::new(), Duration::from_secs(10));
+        }
         assert_eq!(
             run.run_err.as_deref(),
             Some("signal: user defined signal 1")
@@ -1121,6 +1162,5 @@ mod tests {
                 gone.display()
             ))
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

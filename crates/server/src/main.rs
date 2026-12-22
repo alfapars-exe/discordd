@@ -548,30 +548,14 @@ async fn main() {
         source: frontend_source,
     } = frontend::Frontend::from_env(env)
         .unwrap_or_else(|e| fatal("failed to access embedded frontend", &e.to_string()));
-    if frontend.pprof {
-        logx::warn("boot", pprof::BOOT_MESSAGE, &[]);
-        eprintln!("WARN boot {}", pprof::BOOT_NOTE);
-    }
-    if frontend.has_client() {
-        logx::Rec::info("boot", "embedded frontend detected, SPA serving enabled").log();
-    } else {
-        logx::Rec::info(
-            "boot",
-            "no embedded frontend, API-only mode (use Vite dev server for frontend)",
-        )
-        .log();
-    }
-    // Where the client came from and how many files: Go has no such line.
+    // The routes' boot records come after the services started
+    // (registerPprofRoutes, initFrontendFS, initCORS in main.go's router
+    // setup); what they need is kept until then.
+    let pprof_on = frontend.pprof;
+    let has_client = frontend.has_client();
     let _ = (frontend_source, frontend_files);
-    if !frontend_refused.is_empty() {
-        // Go's build stops on these names; here they are left out.
-        logx::warn(
-            "boot",
-            "frontend files with names go:embed refuses were left out",
-            &[("files", &frontend_refused.join(", "))],
-        );
-    }
     let cors = web::Cors::from_env(env);
+    let cors_origins = cors.configured.clone();
     let app = Arc::new(web::App::new(
         handlers::registry(),
         cors,
@@ -649,6 +633,30 @@ async fn main() {
         }
     });
 
+    if pprof_on {
+        logx::warn("boot", pprof::BOOT_MESSAGE, &[]);
+        eprintln!("WARN boot {}", pprof::BOOT_NOTE);
+    }
+    if has_client {
+        logx::Rec::info("boot", "embedded frontend detected, SPA serving enabled").log();
+    } else {
+        logx::Rec::info(
+            "boot",
+            "no embedded frontend, API-only mode (use Vite dev server for frontend)",
+        )
+        .log();
+    }
+    if !frontend_refused.is_empty() {
+        // Go's build stops on these names; here they are left out.
+        logx::warn(
+            "boot",
+            "frontend files with names go:embed refuses were left out",
+            &[("files", &frontend_refused.join(", "))],
+        );
+    }
+    logx::Rec::info("boot", "CORS allowed origins configured")
+        .list("origins", &cors_origins)
+        .log();
     let stopping = app.clone();
     let router = Router::new().fallback(web::entry).with_state(app);
     // 19. signal.Notify(done, os.Interrupt, syscall.SIGTERM), before the

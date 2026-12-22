@@ -236,6 +236,8 @@ fn set_security_headers(headers: &mut HeaderMap, csp: &str) {
 // ---------------------------------------------------------------- CORS (rs/cors v1.11.1)
 
 pub struct Cors {
+    /// corsOrigins as initCORS logs them.
+    pub configured: Vec<String>,
     origins: Vec<String>,
     wildcards: Vec<(String, String)>,
     all: bool,
@@ -276,10 +278,8 @@ impl Cors {
                     .map(str::to_string),
             );
         }
-        crate::logx::Rec::info("boot", "CORS allowed origins configured")
-            .list("origins", &list)
-            .log();
         let mut cors = Cors {
+            configured: list.clone(),
             origins: Vec::new(),
             wildcards: Vec::new(),
             all: false,
@@ -441,6 +441,22 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
             request.method().as_str(),
             request.uri().path(),
         );
+        // ratelimit.ExtractIP(r), the access log's ip.
+        let headers = request.headers();
+        let first = |name: &str| {
+            headers
+                .get(name)
+                .map(|v| crate::gojson::go_lossy(v.as_bytes()))
+        };
+        req.set_ip(crate::ratelimit::extract_ip(
+            request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| c.0),
+            first("x-forwarded-for").as_deref(),
+            first("x-real-ip").as_deref(),
+            &app.auth.trusted_proxies,
+        ));
         crate::logx::scope(req, async move {
             let res = match AssertUnwindSafe(dispatch(app, request, request_id))
                 .catch_unwind()
@@ -460,6 +476,11 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
                     )
                 }
             };
+            // statusRecorder.bytes: the body's length where it is known.
+            if let Some(request) = crate::logx::current() {
+                let hint = axum::body::HttpBody::size_hint(res.body());
+                request.set_bytes(hint.exact().unwrap_or(hint.lower()));
+            }
             // RequestLogger's HTTPStatsSink: every request it logs, timed
             // to the end of its response.
             crate::ops::http_stats::observe(stats_turn, res.status().as_u16());

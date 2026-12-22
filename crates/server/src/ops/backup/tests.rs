@@ -671,22 +671,48 @@ fn exit_text_names_signals_as_go_does() {
     );
 }
 
-/// os.StartProcess's error for a program that is not there.
+/// defaultRunCmd on an absolute path that is not there, as Go 1.27.5's
+/// exec.Command(...).CombinedOutput() reports it: os.StartProcess's error
+/// on Unix; on Windows lookExtensions' LookPath error without an extension
+/// and the CreateProcess error (ERROR_FILE_NOT_FOUND's text) with ".exe".
 #[test]
 fn a_missing_program_reads_like_go() {
     let dir = scratch();
     let bin = dir.join("no-such-program");
-    let err = std::process::Command::new(&bin)
-        .spawn()
-        .expect_err("no such program");
-    let text = format!("fork/exec {}: {}", bin.display(), os_text(&err));
-    #[cfg(unix)]
-    assert_eq!(
-        text,
-        format!("fork/exec {}: no such file or directory", bin.display())
-    );
-    assert!(!text.contains("os error"), "{text}");
+    let run = |name: &std::path::Path| {
+        let (_tx, inv) = invoke(
+            name.to_str().expect("utf-8"),
+            Vec::new(),
+            &[],
+            Duration::from_secs(10),
+        );
+        run_command(inv).1.expect("an error")
+    };
+    let text = run(&bin);
+    let exe = run(&bin.with_extension("exe"));
     let _ = std::fs::remove_dir_all(&dir);
+    if cfg!(windows) {
+        assert_eq!(
+            text,
+            format!(
+                "exec: {}: executable file not found in %PATH%",
+                crate::social::go_quote(bin.to_str().unwrap())
+            )
+        );
+        assert_eq!(
+            exe,
+            format!(
+                "fork/exec {}: {}",
+                bin.with_extension("exe").display(),
+                os_text(&std::io::Error::from_raw_os_error(2))
+            )
+        );
+    } else {
+        assert_eq!(
+            text,
+            format!("fork/exec {}: no such file or directory", bin.display())
+        );
+    }
 }
 
 /// syscall.Signal.String() on the platform's table (zerrors_*.go).

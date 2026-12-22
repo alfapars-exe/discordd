@@ -283,19 +283,44 @@ fn signal_name(signal: i32) -> String {
     }
 }
 
+/// exec.Command's program (exec.go Command): a bare name is looked up in
+/// PATH; a path is used as it is, except that on Windows an absolute path
+/// gets lookExtensions (kept when its extension is in PATHEXT, else looked
+/// up with the extensions). The error is LookPath's.
+pub(crate) fn command_path(name: &str) -> Result<std::path::PathBuf, String> {
+    let not_found = || {
+        let var = if cfg!(windows) { "%PATH%" } else { "$PATH" };
+        format!(
+            "exec: {}: executable file not found in {var}",
+            crate::social::go_quote(name)
+        )
+    };
+    let path = std::path::Path::new(name);
+    let has_sep = name.contains('/') || (cfg!(windows) && name.contains('\\'));
+    if !has_sep {
+        return crate::music::metadata::look_path(name).ok_or_else(not_found);
+    }
+    if cfg!(windows) && path.is_absolute() {
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".com;.exe;.bat;.cmd".into());
+        if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && pathext
+                .split(';')
+                .any(|e| e.len() > 1 && e[1..].eq_ignore_ascii_case(ext))
+        {
+            return Ok(path.to_path_buf());
+        }
+        return crate::music::metadata::look_path(name).ok_or_else(not_found);
+    }
+    Ok(path.to_path_buf())
+}
+
 /// defaultRunCmd: exec.CommandContext(ctx, name, args...) with the given
 /// environment, stdout and stderr into one buffer. The child is killed when
 /// the service stops or the limit passes, as CommandContext does.
 fn run_command(inv: Invocation) -> (Vec<u8>, Option<String>) {
-    let Some(bin) = crate::music::metadata::look_path(&inv.name) else {
-        let var = if cfg!(windows) { "%PATH%" } else { "$PATH" };
-        return (
-            Vec::new(),
-            Some(format!(
-                "exec: {}: executable file not found in {var}",
-                crate::social::go_quote(&inv.name)
-            )),
-        );
+    let bin = match command_path(&inv.name) {
+        Ok(bin) => bin,
+        Err(e) => return (Vec::new(), Some(e)),
     };
     let fork_err = |e: std::io::Error| {
         (

@@ -188,6 +188,8 @@ fn record(request: &crate::logx::Request, status: u16) {
     }
     let elapsed = request.elapsed();
     with(|a| a.observe_request(request.route(), status, elapsed));
+    // RequestLogger logs the request right after its sink call.
+    crate::logx::access_log(request, status);
 }
 
 /// The observation of the request in scope, made where RequestLogger makes

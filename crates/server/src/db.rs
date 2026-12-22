@@ -5,7 +5,7 @@
 //! application name, so a Rust instance must use exactly the same one.
 
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions, PgSslMode};
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -233,14 +233,26 @@ pub async fn open(
     idle_timeout: Duration,
 ) -> Result<PgPool, String> {
     let this = Arc::new(OnceLock::new());
-    let pool =
-        pool_options(max_open, max_idle, idle_timeout, this.clone()).connect_lazy_with(options);
+    let pool = pool_options(max_open, max_idle, idle_timeout, this.clone())
+        .connect_lazy_with(options.clone());
     // The release hook reads the pool's idle count (a reference cycle: the
     // pool lives as long as the process).
     let _ = this.set(pool.clone());
-    let ping = || async {
-        let mut conn = pool.acquire().await?;
-        sqlx::Connection::ping(&mut *conn).await
+    // PingContext opens the pool's first connection. sqlx's acquire keeps
+    // retrying a refused connect until its timeout, which would turn every
+    // dial error into a timeout; the dial is made here instead, bounded by
+    // pgx's ConnectTimeout (10 s), and the connection is closed after.
+    let ping = || {
+        let options = options.clone();
+        async move {
+            let connect = <PgConnection as sqlx::Connection>::connect_with(&options);
+            let mut conn = tokio::time::timeout(Duration::from_secs(10), connect)
+                .await
+                .map_err(|_| sqlx::Error::PoolTimedOut)??;
+            sqlx::Connection::ping(&mut conn).await?;
+            let _ = sqlx::Connection::close(conn).await;
+            Ok(())
+        }
     };
     if let Err(e) = ping_with_retry(ping).await {
         pool.close().await;
@@ -287,12 +299,14 @@ pub async fn probe_foreign_keys(pool: &PgPool) -> Result<bool, String> {
         ));
     }
     let inserted = sqlx::query(
-        "INSERT INTO sessions (id, user_id, refresh_token, expires_at) VALUES ($1, $2, $3, $4)",
+        // pgx sends the Go string as text for the timestamptz column; sqlx
+        // binds text, so the cast says what pgx's prepare inferred.
+        "INSERT INTO sessions (id, user_id, refresh_token, expires_at) VALUES ($1, $2, $3, $4::timestamptz)",
     )
     .bind(PROBE_SESSION_ID)
     .bind(PROBE_USER_ID)
     .bind(PROBE_SESSION_FILLER)
-    .bind(Untyped(PROBE_EXPIRES_AT))
+    .bind(PROBE_EXPIRES_AT)
     .execute(&mut *tx)
     .await;
     let _ = tx.rollback().await;
@@ -311,31 +325,59 @@ pub async fn probe_foreign_keys(pool: &PgPool) -> Result<bool, String> {
     }
 }
 
-/// A text parameter sent with no declared type (OID 0), as pgx sends a Go
-/// string: the server infers the column's type (here timestamptz).
-struct Untyped(&'static str);
-
-impl sqlx::Type<sqlx::Postgres> for Untyped {
-    fn type_info() -> sqlx::postgres::PgTypeInfo {
-        sqlx::postgres::PgTypeInfo::with_oid(sqlx::postgres::types::Oid(0))
-    }
-    fn compatible(_: &sqlx::postgres::PgTypeInfo) -> bool {
-        true
-    }
-}
-
-impl sqlx::Encode<'_, sqlx::Postgres> for Untyped {
-    fn encode_by_ref(
-        &self,
-        buf: &mut sqlx::postgres::PgArgumentBuffer,
-    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
-        <&str as sqlx::Encode<sqlx::Postgres>>::encode_by_ref(&self.0, buf)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // postgresConnectFailureCode for what a dial returns, and
+    // pingPostgresWithRetry's attempts: a refused dial is retried twice, an
+    // authentication failure never.
+    #[tokio::test]
+    async fn ping_retries_only_transient_failures() {
+        use std::io::{Error, ErrorKind};
+        let refused = || sqlx::Error::Io(Error::from(ErrorKind::ConnectionRefused));
+        assert_eq!(failure_category(&refused()), "network_connection");
+        assert_eq!(
+            failure_category(&sqlx::Error::Io(Error::from(ErrorKind::TimedOut))),
+            "network_timeout"
+        );
+        assert_eq!(
+            failure_category(&sqlx::Error::PoolTimedOut),
+            "network_timeout"
+        );
+        assert_eq!(
+            failure_category(&sqlx::Error::Protocol("x".into())),
+            "connection_unknown"
+        );
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        let r = ping_with_retry(|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err(refused()) }
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(started.elapsed() >= Duration::from_millis(1500));
+        calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        let r = ping_with_retry(|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err(sqlx::Error::Protocol("x".into())) }
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // A real dial to a closed loopback port is a refused connection.
+    #[tokio::test]
+    async fn a_dead_port_reads_as_network_connection() {
+        let options = PgConnectOptions::new().host("127.0.0.1").port(1);
+        let err = <PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .unwrap_err();
+        assert_eq!(failure_category(&err), "network_connection", "{err:?}");
+    }
 
     #[test]
     fn refuses_dsn_without_verified_tls() {

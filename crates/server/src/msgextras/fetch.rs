@@ -139,7 +139,13 @@ fn safe_dial(host: &[u8], port: &[u8], ctx: &Ctx) -> Result<TcpStream, Cause> {
         return Err(blocked("private target"));
     }
     let port_n: u16 = if port == "80" { 80 } else { 443 };
-    let addr = SocketAddr::new(ips[0], port_n);
+    dial(SocketAddr::new(ips[0], port_n), ctx)
+}
+
+/// The safe dialer's net.Dialer.DialContext (5 s, bounded by the context)
+/// and its error as net.OpError prints it: `dial tcp <addr>: connect:
+/// <errno text>` (connectex on Windows).
+fn dial(addr: SocketAddr, ctx: &Ctx) -> Result<TcpStream, Cause> {
     let mut timeout = Duration::from_secs(5);
     if let Some(d) = ctx.deadline {
         let left = d.saturating_duration_since(std::time::Instant::now());
@@ -315,6 +321,26 @@ mod tests {
     use super::*;
     use crate::gohttp::testwire;
     use std::sync::Mutex;
+
+    /// A refused dial reads as Go's: the errno text, not Rust's
+    /// "(os error N)" form (ECONNREFUSED; WSAECONNREFUSED on Windows).
+    #[test]
+    fn a_refused_dial_reads_like_go() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let err = dial(addr, &Ctx::default()).expect_err("refused");
+        if cfg!(windows) {
+            let text = gohttp::os_text(&io::Error::from_raw_os_error(10061));
+            assert_eq!(err.text, format!("dial tcp {addr}: connectex: {text}"));
+        } else {
+            assert_eq!(
+                err.text,
+                format!("dial tcp {addr}: connect: connection refused")
+            );
+        }
+        assert!(!err.timeout);
+    }
 
     /// One scenario of tools/outbound-vectors.go as its runPreview runs it:
     /// the service's client over a dialer that goes to 127.0.0.1 whatever

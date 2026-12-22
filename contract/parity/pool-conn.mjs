@@ -15,11 +15,17 @@
 // refused and an accepted send whose body arrives late while another request
 // runs, and a burst of all of them at once.
 //
-// Go keeps its ownership session inside the pool and Rust keeps it outside
-// (owner.rs), so the pool size that leaves two connections differs:
-//   POOL_OPEN=3 node contract/parity/pool-conn.mjs <go-exe> <port>
-//   POOL_OPEN=2 node contract/parity/pool-conn.mjs <rust-exe> <port>
+// Both servers keep their ownership session inside the pool (db.Conn), so
+// POOL_OPEN=3 leaves two connections for requests:
+//   POOL_OPEN=3 node contract/parity/pool-conn.mjs <exe> <port>
 // Run once per server and diff.
+//
+// Then `idle`: POSTGRES_MAX_OPEN_CONNS=8, POSTGRES_MAX_IDLE_CONNS=2,
+// POSTGRES_CONN_MAX_IDLE_SECONDS=3. Six requests are parked on a table lock
+// (six pool connections busy), the lock goes, and the server's sessions in
+// pg_stat_activity are counted every 500 ms for 7 s: the idle cap closes
+// what comes back beyond two, the idle time closes the rest, the owner
+// stays (`idle.owner`).
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -146,6 +152,28 @@ INSERT INTO messages(id,channel_id,user_id,content,created_at) SELECT 'h'||g,'t1
   out.parkedAnswer = await parked;
   out.messages = anon(q("SELECT string_agg(content, '|' ORDER BY created_at, id) FROM messages WHERE id NOT LIKE 'h%'"));
   out.tables = h.tables();
+
+  // The idle cap and idle time, over time.
+  await h.restart({ POSTGRES_MAX_OPEN_CONNS: "8", POSTGRES_MAX_IDLE_CONNS: "2", POSTGRES_CONN_MAX_IDLE_SECONDS: "3" });
+  const sessions = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='hichat' AND query NOT ILIKE 'LISTEN%'";
+  const ownerPid = "SELECT l.pid FROM pg_locks l WHERE l.locktype='advisory' AND l.classid=7341982 AND l.objid=30 AND l.granted AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())";
+  await sleep(4000); // the startup connections age out first
+  out.idle = { before: q(sessions) };
+  lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-v", "ON_ERROR_STOP=1"], { stdio: ["pipe", "ignore", "inherit"] });
+  lock.stdin.write("BEGIN;\nLOCK TABLE server_stickers IN ACCESS EXCLUSIVE MODE;\n");
+  for (let i = 0; i < 100 && q(locked) !== "1"; i++) await sleep(100);
+  const six = Array.from({ length: 6 }, () => fetch(`${base}/api/servers/s1/stickers`, { headers: as("owner") }).then((r) => r.status, (e) => `error ${e.cause?.code ?? e.message}`));
+  for (let i = 0; i < 100 && q(waiting) !== "6"; i++) await sleep(100);
+  out.idle.parked = q(waiting);
+  out.idle.busy = q(sessions);
+  lock.stdin.end("ROLLBACK;\n");
+  await new Promise((r) => lock.on("close", r));
+  lock = null;
+  out.idle.answers = await Promise.all(six);
+  const series = [];
+  for (let i = 0; i <= 14; i++) { series.push(q(sessions)); await sleep(500); }
+  out.idle.series = series.join(" ");
+  out.idle.owner = q(ownerPid) ? "held" : "none";
 } catch (e) {
   out.error = String(e.stack || e);
 }

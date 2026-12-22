@@ -52,6 +52,12 @@ pub struct Request {
     route: OnceLock<String>,
     /// The request's one HTTP-window observation (ops/http_stats.rs).
     pub stats: crate::ops::http_stats::Slot,
+    /// r.URL.Path, for the access log's level.
+    url_path: String,
+    /// ratelimit.ExtractIP(r), for the access log.
+    ip: OnceLock<String>,
+    /// The response body's length (statusRecorder.bytes).
+    bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Request {
@@ -64,7 +70,18 @@ impl Request {
             reported: AtomicBool::new(false),
             route: OnceLock::new(),
             stats: Default::default(),
+            url_path: unescape_path(raw_path),
+            ip: OnceLock::new(),
+            bytes: Default::default(),
         })
+    }
+    /// The client address RequestLogger logs.
+    pub fn set_ip(&self, ip: String) {
+        let _ = self.ip.set(ip);
+    }
+    /// The number of body bytes the answer carries.
+    pub fn set_bytes(&self, n: u64) {
+        self.bytes.store(n, Ordering::SeqCst);
     }
     /// pkg.RequestElapsedMillis.
     pub fn elapsed_ms(&self) -> u128 {
@@ -96,6 +113,38 @@ pub async fn scope<F: Future>(req: Arc<Request>, f: F) -> F::Output {
 /// The request context of the current task, if any.
 pub fn current() -> Option<Arc<Request>> {
     REQUEST.try_with(Arc::clone).ok()
+}
+
+/// RequestLogger's access-log record (request_logger.go:212-226), logged
+/// through slog.Default() (no component) once the request is observed.
+/// accessLogLevel: Debug for a routine endpoint answered below 400, Info
+/// otherwise and for anything slower than two seconds.
+pub fn access_log(request: &Request, status: u16) {
+    let elapsed = request.elapsed();
+    let p = request.url_path.as_str();
+    let routine = matches!(
+        p,
+        "/api/client-log" | "/api/version" | "/api/health" | "/api/ready"
+    ) || p.ends_with("/music/state");
+    let mut sev = if status < 400 && routine {
+        Sev::Debug
+    } else {
+        Sev::Info
+    };
+    if elapsed > std::time::Duration::from_secs(2) && sev < Sev::Info {
+        sev = Sev::Info;
+    }
+    Rec::bare(sev, "http request")
+        .str("event_kind", "http_access")
+        .str("route", request.route())
+        .str("request_id", &request.request_id)
+        .str("method", &request.method)
+        .str("path", &request.path)
+        .raw("status", status)
+        .raw("bytes", request.bytes.load(Ordering::SeqCst))
+        .raw("duration_ms", elapsed.as_millis())
+        .str("ip", request.ip.get().map(String::as_str).unwrap_or(""))
+        .log();
 }
 
 /// Records the matched route pattern ("METHOD /pattern").
