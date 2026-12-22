@@ -1,0 +1,287 @@
+// The online-friend notifier and the notification frames that are built in
+// memory, on a fresh database. Run once per server and diff.
+//
+// 1. The notifier: which presence transitions fire it (a first connection,
+//    a second tab, a reconnect inside the 8 s offline grace, a connection
+//    after the offline status was persisted, manual online/idle/dnd, going
+//    invisible and coming back, an invisible connection), who is notified
+//    (accepted friends who opted in; not a blocked pair, a banned
+//    recipient, a pending request, an actor who opted out), the one-per-
+//    epoch rule (a refused or failed recipient is tried again, a recipient
+//    who had opted out is not), a recipient who is offline, the row, the
+//    frame, the unread counts, the inbox list, and the app_logs record of
+//    a failed run (bad recipient preferences; a lock that cannot be taken).
+// 2. Each notification_create frame as sent, with nothing hidden but ids
+//    and the digits of times: a time keeps its layout ("T" or a space, the
+//    zone as written) and its precision (none, up to microseconds, finer).
+//    Kinds: friend_online, profile_update, friend_request, a channel
+//    reaction, a group reaction and a group message.
+// 3. Group notifications go out before the delivery transaction commits: a
+//    commit that fails (a deferred trigger refuses it) still delivers the
+//    frames, and the failure is logged.
+// Usage: node contract/parity/notifier.mjs <server-exe> <port>
+// Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
+import { spawn } from "node:child_process";
+import { open } from "./harness.mjs";
+import { diskNames, wsClients } from "./wsclient.mjs";
+
+const [exe, port] = process.argv.slice(2);
+const h = await open(exe, port);
+const { q, call, anon, label, users, as } = h;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// A fraction is "us" up to six digits and "ns" beyond; one that ends in 0
+// is not what Go prints and is shown as it is.
+const precision = (frac) => !frac ? "s" : /0$/.test(frac) ? `frac${frac}` : frac.length <= 7 ? "us" : "ns";
+const times = (s) => s
+  .replace(/\b(\d{4}-\d\d-\d\d)T\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d(?::?\d\d)?)/g, (m, d, frac, zone) => (d.startsWith("2025-") ? m : `<T ${precision(frac)} ${zone}>`))
+  .replace(/\b(\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d(\.\d+)?([+-]\d\d(?::?\d\d)?)?/g, (m, d, frac, zone = "no zone") => (d.startsWith("2025-") ? m : `<space ${precision(frac)} ${zone}>`));
+const ids = (s) => diskNames(h, s).replace(/(group-message|reaction)-[0-9a-f]{64}/g, (m) => label(m));
+const mask = (v) => JSON.parse(times(anon(ids(JSON.stringify(v)))));
+const sum = (r) => mask([r.status, r.json === null ? r.text : r.json]);
+const J = (method, path, body, u) => call(method, path, body === undefined ? undefined : JSON.stringify(body), as(u));
+
+const ws = wsClients(h, port);
+const out = {};
+try {
+  const names = ["alice", "bob", "carol", "dave", "erin", "frank", "hank"];
+  await h.register(names);
+  const id = (u) => users[u].id;
+  const nameOf = (uid) => names.find((u) => users[u].id === uid) ?? uid;
+  const T = `TIMESTAMPTZ '2025-03-04 10:11:12.345678+00'`;
+  const friend = (a, b, status = "accepted") => q(`INSERT INTO friendships(id,user_id,friend_id,status,created_at,updated_at) VALUES ('f_${a}_${b}','${id(a)}','${id(b)}','${status}',${T},${T})`);
+  const prefs = (u, data) => q(`INSERT INTO user_preferences(user_id,data) VALUES ('${id(u)}','${data}') ON CONFLICT(user_id) DO UPDATE SET data=excluded.data`);
+  const ON = `{"notifications":{"onlineFriendNotifications":true}}`;
+  // Both directions of the friendship edge, a blocked pair that still has
+  // its accepted row, and a request that was never accepted.
+  friend("alice", "bob"); friend("carol", "alice"); friend("alice", "dave"); friend("dave", "alice", "blocked");
+  friend("erin", "alice"); friend("alice", "frank"); friend("alice", "hank", "pending");
+  prefs("bob", `{"notifications":{"onlineFriendNotifications":true,"reactionMode":"all"}}`);
+  prefs("dave", ON); prefs("erin", ON); prefs("hank", ON);
+  prefs("frank", `{"notifications":{"onlineFriendNotifications":"yes"}}`);
+  q(`UPDATE users SET is_platform_banned=1 WHERE id='${id("erin")}'`);
+
+  // ---- observation
+  const listeners = {};
+  for (const u of ["bob", "carol", "dave", "frank", "hank"]) listeners[u] = await ws.open(u);
+  await ws.drain(listeners, 1500);
+  const since = q(`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`);
+  // What each listener got since the last look: every notification frame,
+  // and alice's presence as the others see it, in the order received.
+  const seen = async (wait = 1200) => {
+    await sleep(wait);
+    const r = {};
+    for (const [name, c] of Object.entries(listeners)) {
+      const frames = c.take().filter((f) => f.op.startsWith("notification_") || (f.op === "presence_update" && f.d?.user_id === id("alice")));
+      if (frames.length) r[name] = frames.map((f) => { const g = structuredClone(f); if (typeof g.seq === "number") g.seq = "N"; return JSON.stringify(mask(g)); });
+    }
+    return r;
+  };
+  let known = new Set();
+  // The inbox rows written since the last look, by recipient.
+  const rows = () => {
+    const all = JSON.parse(q(`SELECT coalesce(json_agg(json_build_object('id',id,'to',user_id,'kind',kind,'actor',actor_id,'server',server_id,'channel',channel_id,
+      'message',message_id,'dm',dm_channel_id,'group',group_dm_channel_id,'payload',payload,'read',read_at IS NOT NULL)),'[]') FROM notifications`));
+    const fresh = all.filter((n) => !known.has(n.id));
+    for (const n of fresh) known.add(n.id);
+    return fresh.map((n) => JSON.stringify(mask({ ...n, id: "ID", to: nameOf(n.to), actor: n.actor && nameOf(n.actor) }))).sort();
+  };
+  const look = async (wait) => ({ frames: await seen(wait), rows: rows() });
+  const inbox = async (u) => ({ count: sum(await J("GET", "/api/users/me/notifications/count", undefined, u)), list: sum(await J("GET", "/api/users/me/notifications", undefined, u)) });
+  const logs = () => JSON.parse(times(anon(ids(q(`SELECT coalesce(json_agg(t ORDER BY t.message, t.metadata), '[]') FROM (
+    SELECT level, category, user_id, message, metadata, event_code, component, error_kind, occurrence_count FROM app_logs
+    WHERE created_at > '${since}'::timestamptz AND (message LIKE 'online friend%' OR message LIKE 'committed group inbox%')) t`) || "[]"))
+    .replace(/\\"duration_ms\\":\\"\d+\\"/g, '\\"duration_ms\\":\\"N\\"')));
+  const say = (c, status, extra = {}) => c.send({ op: "presence_update", d: { status, ...extra } });
+
+  // ---- 1. the notifier
+  const n = (out.notifier = {});
+  // A first connection: bob is told; carol did not opt in, dave is blocked,
+  // erin is banned, hank never accepted, and frank's preferences do not
+  // decode (the run is logged as failed, the others are still served).
+  let a1 = await ws.open("alice");
+  n.firstConnect = await look();
+  n.firstConnectInbox = await inbox("bob");
+  n.firstConnectLogs = logs();
+  prefs("frank", "{}");
+
+  // The same epoch: other visible statuses and an automatic idle tell
+  // nobody again, and neither does a second tab.
+  say(a1, "dnd");
+  n.manualDnd = await look();
+  say(a1, "idle");
+  say(a1, "idle", { is_auto: true });
+  n.manualIdle = await look();
+  const a2 = await ws.open("alice");
+  n.secondTab = await look();
+  a2.end();
+  n.secondTabClosed = await look();
+
+  // The display name is what the body shows (HTML-escaped in the frame).
+  // The profile change itself notifies every friend (profile_update, no
+  // actor in the frame).
+  n.rename = sum(await J("PATCH", "/api/users/me/profile", { display_name: "Alice <&>" }, "alice"));
+  n.renameSeen = await look();
+
+  // Going invisible by hand ends the epoch; coming back starts a new one.
+  say(a1, "offline");
+  n.invisible = await look();
+  say(a1, "online");
+  n.visibleAgain = await look();
+
+  // A reconnect inside the offline grace tells nobody, also not erin, who
+  // became eligible meanwhile; the next manual change does tell her.
+  q(`UPDATE users SET is_platform_banned=0 WHERE id='${id("erin")}'`);
+  listeners.erin = await ws.open("erin");
+  await ws.drain({ erin: listeners.erin }, 800);
+  a1.end();
+  await sleep(1500);
+  a1 = await ws.open("alice");
+  n.reconnectInGrace = await look();
+  say(a1, "dnd");
+  n.afterReconnectDnd = await look();
+
+  // Offline for longer than the grace: the status is persisted, the epoch
+  // ends, and the next connection (preferred status dnd) tells both.
+  a1.end();
+  await sleep(9500);
+  n.wentOffline = await look(200);
+  a1 = await ws.open("alice");
+  n.connectAsDnd = await look();
+
+  // An invisible connection tells nobody; becoming visible does.
+  say(a1, "offline");
+  await sleep(600);
+  a1.end();
+  await sleep(9500);
+  await look(200);
+  a1 = await ws.open("alice");
+  n.connectInvisible = await look();
+  say(a1, "online");
+  n.invisibleToOnline = await look();
+
+  // The actor opts out of sharing: a new epoch tells nobody.
+  n.optOut = sum(await J("PATCH", "/api/users/me/preferences", { data: { privacy: { shareOnlineUpdates: false } } }, "alice"));
+  say(a1, "offline");
+  await sleep(600);
+  say(a1, "online");
+  n.actorOptedOut = await look();
+  // A stored null reads as "share" before the write and as "do not" inside
+  // it: nothing is written and nobody is marked, so the same epoch still
+  // delivers once the value is gone.
+  prefs("alice", `{"privacy":{"shareOnlineUpdates":null}}`);
+  say(a1, "offline");
+  await sleep(600);
+  say(a1, "online");
+  n.actorNull = await look();
+  prefs("alice", "{}");
+  say(a1, "idle");
+  n.actorSharesAgain = await look();
+
+  // A recipient who is opted out when the epoch reaches him stays out for
+  // that epoch, also after opting in again.
+  prefs("bob", `{"notifications":{"reactionMode":"all"}}`);
+  say(a1, "offline");
+  await sleep(600);
+  say(a1, "online");
+  n.recipientOptedOut = await look();
+  prefs("bob", `{"notifications":{"onlineFriendNotifications":true,"reactionMode":"all"}}`);
+  say(a1, "dnd");
+  n.recipientOptedInSameEpoch = await look();
+
+  // A recipient without a socket still gets the row.
+  listeners.bob.end();
+  delete listeners.bob;
+  say(a1, "offline");
+  await sleep(600);
+  say(a1, "online");
+  n.recipientOffline = await look();
+  listeners.bob = await ws.open("bob");
+  await ws.drain({ bob: listeners.bob }, 800);
+
+  // The guarded write takes its table locks with NOWAIT: while another
+  // transaction writes to friendships, the run fails for every recipient,
+  // is logged, and marks nobody; the same epoch delivers afterwards.
+  const container = process.env.HICHAT_E2E_PG_CONTAINER;
+  const dbName = q("SELECT current_database()");
+  const holder = spawn("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-c",
+    "BEGIN; LOCK TABLE friendships IN ROW EXCLUSIVE MODE; SELECT pg_sleep(4); COMMIT;"], { stdio: "ignore" });
+  const released = new Promise((r) => holder.on("exit", r));
+  for (let i = 0; i < 40 && q(`SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='friendships' AND l.mode='RowExclusiveLock'`) === "0"; i++) await sleep(50);
+  say(a1, "offline");
+  await sleep(500);
+  say(a1, "online");
+  n.lockHeld = await look(1500);
+  await released;
+  say(a1, "idle");
+  n.lockReleased = await look();
+
+  // The counts and the list after all of it, and the acknowledgement.
+  n.finalInbox = await inbox("bob");
+  n.readAll = sum(await J("POST", "/api/users/me/notifications/read-all", undefined, "bob"));
+  n.readAllSeen = await look();
+  n.afterReadInbox = (await inbox("bob")).count;
+  await sleep(1500);
+  n.logs = logs();
+
+  // ---- 2. the other frames built in memory
+  const f = (out.frames = {});
+  f.friendRequest = sum(await J("POST", "/api/friends/requests", { username: "carol" }, "frank"));
+  f.friendRequestSeen = await look();
+
+  const VIEW = 1 << 12, READ = 1 << 11, SEND = 1 << 5, REACT = 1 << 6;
+  q(`INSERT INTO servers(id,name,owner_id,created_at) VALUES ('s1','Main','${id("alice")}',${T})`);
+  q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${id("alice")}'),('s1','${id("bob")}')`);
+  q(`INSERT INTO roles(id,server_id,name,color,position,permissions,is_default,is_owner,mentionable,created_at) VALUES
+     ('every','s1','@everyone','#99AAB5',0,${VIEW | READ | SEND | REACT},1,0,0,${T}), ('own','s1','Owner','#FF0000',9,512,0,1,1,${T})`);
+  q(`INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${id("alice")}','own','s1'),('${id("alice")}','every','s1'),('${id("bob")}','every','s1')`);
+  q(`INSERT INTO channels(id,server_id,name,type,position,created_at) VALUES ('t1','s1','general','text',0,${T})`);
+  const posted = await J("POST", "/api/servers/s1/channels/t1/messages", { content: "react to me" }, "bob");
+  f.channelMessage = posted.status;
+  await look();
+  f.channelReaction = sum(await J("POST", `/api/servers/s1/messages/${posted.json?.data?.id}/reactions`, { emoji: "a<&>b" }, "alice"));
+  f.channelReactionSeen = await look();
+
+  q(`INSERT INTO user_devices(id,user_id,device_id,display_name,identity_key,signing_key,signed_prekey,signed_prekey_id,signed_prekey_signature,registration_id,last_seen_at,created_at) VALUES
+    ('0000000000000001','${id("alice")}','aa',NULL,'ik1','sk','sp',1,'sig',7,${T},${T})`);
+  listeners.alice = a1;
+  const made = await J("POST", "/api/group-dms", { name: "Pair", user_ids: [id("bob")] }, "alice");
+  const g = made.json?.data?.id;
+  f.groupCreate = made.status;
+  await look();
+  const epoch = Number(q(`SELECT key_epoch FROM group_dm_channels WHERE id='${g}'`));
+  const gsend = (text) => J("POST", `/api/group-dms/${g}/messages`, { ciphertext: text, sender_device_id: "aa", e2ee_metadata: "{}", key_epoch: epoch }, "alice");
+  const gm = await gsend("one");
+  f.groupMessage = gm.status;
+  f.groupMessageSeen = await look();
+  f.groupReaction = sum(await J("POST", `/api/group-dms/${g}/messages/${gm.json?.data?.id}/reactions`, { emoji: "👍" }, "bob"));
+  f.groupReactionSeen = await look();
+
+  // ---- 3. group notifications are pushed before the delivery commits
+  const c = (out.commitOrder = {});
+  // The delivery transaction only locks the group row and reads. This
+  // deferred trigger refuses the commit of a transaction that updated a
+  // group without inserting one of its messages, which is that one and not
+  // the send itself.
+  q(`CREATE FUNCTION parity_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+     BEGIN
+       IF NOT EXISTS (SELECT 1 FROM group_dm_messages m WHERE m.group_id = NEW.id AND m.xmin::text = (txid_current() % 4294967296)::text) THEN
+         RAISE EXCEPTION 'parity: commit refused';
+       END IF;
+       RETURN NULL;
+     END $$;
+     CREATE CONSTRAINT TRIGGER parity_refuse_commit AFTER UPDATE ON group_dm_channels DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION parity_refuse_commit();`);
+  c.send = (await gsend("two")).status;
+  c.seen = await look();
+  q(`DROP TRIGGER parity_refuse_commit ON group_dm_channels; DROP FUNCTION parity_refuse_commit();`);
+  c.sendAfter = (await gsend("three")).status;
+  c.seenAfter = await look();
+  await sleep(1500);
+  c.logs = logs().filter((r) => r.message.startsWith("committed group inbox"));
+
+  // runtime_telemetry belongs to the runtime stats logger.
+  out.tables = h.tables().replace(/runtime_telemetry=\d+,/, "");
+} finally {
+  ws.closeAll();
+}
+h.done(out);
