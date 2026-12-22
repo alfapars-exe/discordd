@@ -16,6 +16,7 @@
 //! - [`MusicVoice`]: the in-memory voice state, read from the voice
 //!   service by [`LiveVoice`] (GetUserVoiceState, GetChannelParticipants).
 
+mod ctx;
 pub mod handlers;
 pub(crate) mod lk;
 mod media;

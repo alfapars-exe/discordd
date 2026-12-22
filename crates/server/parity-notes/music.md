@@ -60,7 +60,7 @@ Unit tests: `a_join_ends_with_the_context`, `a_context_that_ends_in_the_publicat
 
 **Room keys after voice shutdown.** Go's clearFinalVoiceMetadata sets `sessionsFinalized` (voice_shutdown.go:78-81) and MusicRoomKey then returns `context.Canceled` (voice_e2ee.go:18-19), so a music connect after the voice shutdown fails with `prepare music room E2EE key: music room key: context canceled`. Rust's `Voice::shutdown` sets the same flag and `Voice::music_room_key` returns `context canceled` (unit test `voice_source_fails_after_shutdown_like_go`). In Go only MusicRoomKey reads the flag (`grep sessionsFinalized server/services/*.go`), so the voice token path is unchanged in both.
 
-**`tools/music-audio`** (the listener and the stand-in yt-dlp and ffmpeg of the audio scripts) still links libwebrtc through the LiveKit Rust SDK, needs `LK_CUSTOM_WEBRTC`, and is test-only. It is never part of the server build or of the shipped binary. Its `ffmpeg` binary fails to link under the crate's `crt-static` flag (`__imp_floor`, from libopus built for the DLL runtime); `RUSTFLAGS="-C target-feature=-crt-static"` with a target directory of its own builds it.
+**`tools/music-audio`** (the listener and the stand-in yt-dlp and ffmpeg of the audio scripts) is a crate of its own and test-only; see "The listener" below.
 
 **Binary size**: 51,464,704 bytes with libwebrtc (83104715), 31,414,784 bytes now; see "Binary size" below.
 
@@ -185,6 +185,24 @@ LiveKit sends silence frames of its own to a subscriber while a published track 
 - On Windows, the thread that copies a child's stderr stays while a grandchild holds the pipe. Go closes the pipe 5 s after the exit (WaitDelay, music_bot_pipeline.go:587-588), and so do we on unix (`a_held_stderr_pipe_is_given_up`). The error text and its time are Go's on both.
 - The SSRC is drawn with the track, not with the sender. One track has one sender, so nothing shows.
 
+## The listener (w13 step 9: tools/music-audio)
+
+The LiveKit Rust SDK listener on libwebrtc is gone. `subscriber.rs` now runs on webrtc-rs with the server's own files `src/music/lk/*`, compiled in by path (`lib.rs`), so signalling, join, key derivation and the frame format are those of this note and not a second copy. What `lk` names of its siblings is a real file too (`gohttp`, `gojson`, `msgextras/gourl.rs`, `music/ctx.rs`, `voice/wire.rs`; the last two were split out of `service.rs` and `livekit.rs` for this, unchanged) or a few lines of stand-in (logging, `%q`, the voice service).
+
+- **It reads every packet.** The bot's `Unread` interceptor passes one packet of a track (lk/unread.rs); the listener puts a pass-through in the same slot, through the hook `connParams.Interceptors` stands for.
+- **It never stretches.** Packets are decoded one after another in sequence order into 100 ms windows. A lost or undecryptable packet is concealed for its 20 ms; 250 ms without a packet is a stop, and from then on the windows are silent ones by the clock.
+- **It writes the audio level itself** (`ssrc-audio-level`, RFC 6464) when it speaks: with the extension left out once, the server reported no speaker and `listenerReportedWhileItSpoke` was false.
+- **A record per packet**: sequence and timestamp with their steps, marker, header extension ids, time of the socket read, the trailer (kid, the 12, IV not seen before), and the SHA-256 of the decrypted Opus packet. A packet that came before its key is recorded once the key is there. Frames LiveKit injects (`sif_trailer`; 0 to 4 a run were seen) are recorded as such and neither numbered nor heard.
+- **Tests**: `tests/listener.rs`, on Go's own sealed frames (`tests/music_e2ee_go_vectors.txt`): the key slot by kid, a cleared slot, injected frames, the trailer, steps over the wraps, a repeated IV, the audio level's byte, reordering, a hole's length, a pause. Each was seen to fail with the line it guards broken.
+
+**Old listener against new, Go server.** `music-audio.mjs` unchanged, stand-in ffmpeg. Old listener on v1.9.12, seven runs: six are byte-identical (39,054 bytes). One, taken while the server crate was being compiled, answered the first Play after 2,146 ms instead of 440 to 514, which turns `firstPlayAnswersWithinTwoSeconds` to false and two `elapsed_seconds` (1 to 2, 1 to 3). New listener on v1.9.12, four runs, byte-identical to each other; one more pair on v1.13.11. Against the old listener's output one field differs, on both versions:
+
+| Field | Old | New | Why |
+|---|---|---|---|
+| `received.codec` | `minptime=10;stereo=1;useinbandfec=1` | `minptime=10;sprop-stereo=1;useinbandfec=1` | The old SDK joined with a single peer connection and wrote `stereo=1` into its own offer (livekit 0.10.0 rtc_engine/peer_transport.rs:385-428), so the field showed what the listener had asked for, whatever the bot sent. The new one has two connections, where the server offers, and shows the server's line for the bot's track: `sprop-stereo=1` is there because the bot published stereo. |
+
+**What is left in the crate.** 236 locked crates, all but `opus2` 0.4.0 (MIT/Apache-2.0), `libopus_sys` 0.3.3 (MIT; it bundles libopus, BSD-3-Clause), `cmake` 0.1.58 and `pkg-config` 0.3.34 (both MIT/Apache-2.0) the server's own at the server's versions; every licence is permissive but the crate's own AGPL. C is compiled for libopus and for `ring`, which the server has too. No webrtc-sys, livekit, aws-lc-sys or openssl-sys (`cargo tree` for linux-gnu and windows-msvc). The licence gate's rules run on it refuse exactly one crate, `opus2`, which is on its list of names the server must not have.
+
 ## Binary size
 
 Windows, `cargo build --release --offline`, `hichat-server.exe`:
@@ -209,7 +227,7 @@ The results and measurements in this section and in "What the tests reach" are o
 |---|---|---|
 | `yt-dlp.exe` | `tools/music-audio/yt-dlp.rs` | Answers the metadata, search and play command lines of both servers. A video id `t<SS>L<FFF>R<FFF>` is a track of SS seconds with one tone left and another right, plus a tone that changes every 100 ms and so tells the position. Ids starting with `fail` have metadata but no audio. |
 | `ffmpeg.exe` | `tools/music-audio/ffmpeg.rs` | Paces its input like `-re` and writes what the command line asks: raw PCM (Rust) or Ogg/Opus with libopus at 128 kbit/s, one 20 ms packet per page (Go). |
-| `music-subscriber.exe` | `tools/music-audio/subscriber.rs` | A listener on the LiveKit Rust SDK. It joins with the token and passphrase the server gives a client, holds the passphrase only in the key slot the server named (slot 0 gets a wrong key unless it is the named one), and prints the participant, the track, the E2EE state, the room's active speakers and, per 100 ms, the level, the tone and the separation of each channel and the position. On request it publishes a short tone of its own. |
+| `music-subscriber.exe` | `tools/music-audio/subscriber.rs` | A listener on webrtc-rs and the server's own signalling ("The listener" below). It joins with the token and passphrase the server gives a client, holds the passphrase only in the key slot the server named (slot 0 gets a wrong key unless it is the named one), and prints the participant, the track, the E2EE state, the room's active speakers, a record of every RTP packet and, per 100 ms, the level, the tone and the separation of each channel and the position. On request it publishes a short tone of its own. |
 
 The script seeds a server with a voice channel, joins two users over the WebSocket, starts the listener with alice's voice token, lets the listener speak for 1.5 s (the room must report it as a speaker, or the next check would pass on a room that reports nobody) and then: plays A; queues B and a failing track; pauses at 3 s for 2 s; resumes; compares the position of the state route with the position heard; seeks to 9 s; lets A end (B starts); sets repeat to all; skips B (the failing track fails, the queue is empty, the bot stays); rotates the room key by kicking bob; plays C; rotates again while C plays; lets C repeat; turns repeat off; queues D and skips to it; stops (the bot leaves); plays E (the bot joins again); and has the last listener leave.
 
@@ -221,7 +239,7 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 - with tolerances: each channel 30 dB above the other everywhere; every track within 1 dB of the source's -11.4 dBFS and the median window within 0.5 dB (so the two servers are within 1 dB of each other); Play answered within 2 s and first audio within 2 s of the answer; Stop answered within 0.5 s and the bot gone from the room 250 ms after the answer; the bot gone 1 s after the last listener left;
 - the app log records with their reason, video id and error text (`error` or `err`, process ids masked): `playTrack failed` for the seek and for the failing track with the `yt-dlp exit:` / `ffmpeg exit:` chain, `music playback failed`, `pumpOggToTrack: oggreader init failed`;
 - E2EE: the listener decrypts both bots with the key in slot 0, then 1, then 2; the slots it was told to forget hold a wrong key;
-- no packet lost at the receiver, which negotiated `audio/opus 2ch minptime=10;stereo=1;useinbandfec=1`.
+- no packet lost at the receiver, which was offered `audio/opus 2ch minptime=10;sprop-stereo=1;useinbandfec=1`.
 
 `contract/parity/music-join.mjs` runs against a LiveKit whose media ports are not published and which is ICE-lite, so the signalling answers and no transport connects: the first Play answers after lksdk's 10 s with 500 and the record "connectBotToRoom: livekit dial failed" with "could not connect after timeout"; the bot was in the room while it tried and is gone within a second of the answer; a second Play fails the same way. Then the signal join itself fails, once with a wrong API secret (the server's 401 and its text, through the validate request) and once against a port nobody listens on (the validate request's dial error with its URL). A Rust build from before the join bound answered after 15 s with "engine: connection error: wait_pc_connection timed out" (measured); a build whose validate request lacked the path's leading slash (`GET rtc/validate?...`) got LiveKit's "400 Bad Request" (found with a raw listener that printed both servers' requests).
 
@@ -245,7 +263,7 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 **Not exercised:**
 
-- **A browser client.** The listener is the LiveKit Rust SDK (libwebrtc), not HiChat's client. It uses the same key derivation and frame format as livekit-client's E2EE worker, and it decrypts Go's frames and Rust's frames alike, but no browser was run.
+- **A browser client.** The listener is webrtc-rs (the LiveKit Rust SDK on libwebrtc until w13 step 9), not HiChat's client. It uses the same key derivation and frame format as livekit-client's E2EE worker, and it decrypts Go's frames and Rust's frames alike, but no browser was run.
 - **Linux.** The unit tests of the music client and pipeline only (see "Checks" of the join); the server and the scripts ran on Windows.
 - **Reconnect and an ICE drop.** Not built for webrtc-rs yet (plan-v2 step 12).
 - **A room close against a LiveKit that has gone away**, the stall watchdog, the idle leave after 5 minutes, StopAll at shutdown with a live bot, three failures in a row. By reading only; the scenario has one failing track.
@@ -263,7 +281,6 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 - parity notes: this file (the wave-7 history), `w12-linux.md`, `w13-lk-deps.md`;
 - the licence gate's forbidden names (`tools/licence-gate.mjs`), and the comment of its CI step and the README text about it;
-- `tools/music-audio` (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`) and the README paragraph about it;
 - `Dockerfile.rust:94-99`, a "not included yet" comment (a deploy file, not edited here);
 - `migration/` (the Flutter client's libwebrtc.dll evidence; not the server).
 

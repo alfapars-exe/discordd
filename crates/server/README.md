@@ -34,13 +34,12 @@ of libwebrtc is built or linked, and no C or C++ is compiled for it.
   the way Go recovers after its SDK gives up (plan-v2 step 12). What is in
   place, what was compared and what differs is in `parity-notes/music.md`.
 - **The test tools are a crate of their own**, `tools/music-audio/`
-  (stand-ins for yt-dlp and ffmpeg, and a LiveKit listener). That listener
-  still links the prebuilt libwebrtc (`LK_CUSTOM_WEBRTC` must name an
-  unpacked `webrtc-a545de4` archive) and is test-only: it is never part of
-  the server. It is to be replaced by a webrtc-rs listener (plan-v2 §17).
-  Its `ffmpeg` binary does not link with the crate's own `crt-static` flag
-  (`__imp_floor` unresolved, from libopus); build that one alone with
-  `RUSTFLAGS="-C target-feature=-crt-static"` and another target directory.
+  (stand-ins for yt-dlp and ffmpeg, and a LiveKit listener on the server's own
+  `src/music/lk/` modules, compiled in by path). It needs cmake for libopus
+  (opus2), which encodes and decodes the test signal and is never part of the
+  server. Build with `cargo build --release` there, test with `cargo test
+  --release` and lint with `cargo clippy --release --lib --bins --test
+  listener` (`--all-targets` would compile the server's unit tests into it).
 - `contract/parity/music-audio.mjs` runs the bot against a LiveKit server of
   your own and `contract/parity/music-join.mjs` its join when the media
   cannot connect; `parity-notes/music.md` says what they cover.

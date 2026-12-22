@@ -883,6 +883,10 @@ pub struct ParticipantInfo {
     pub metadata: String,
     pub kind: i32,
     pub is_publisher: bool,
+    /// ParticipantPermission, undecoded (the test listener reports it).
+    pub permission: Option<Fields>,
+    /// DisconnectReason, of a participant that left.
+    pub disconnect_reason: i32,
     /// The attributes map: the last value of each key, sorted by key.
     pub attributes: Vec<(String, String)>,
     pub tracks: Vec<TrackInfo>,
@@ -905,6 +909,8 @@ impl ParticipantInfo {
             metadata: f.string(5),
             kind: f.varint(14) as i32,
             is_publisher: f.flag(13),
+            permission: f.merged(11),
+            disconnect_reason: f.varint(16) as i32,
             attributes,
             tracks: f
                 .all_bytes(4)
