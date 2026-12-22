@@ -54,6 +54,7 @@ mod music;
 mod mux;
 mod nethttp;
 mod notifications;
+mod ops;
 mod owner;
 mod ownership;
 mod permcache;
@@ -79,6 +80,10 @@ mod web;
 use axum::Router;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Counts live heap bytes for the runtime stats logger (ops/heap.rs).
+#[global_allocator]
+static ALLOCATOR: ops::heap::Counting = ops::heap::Counting;
 
 const DEFAULT_OWNER_WAIT: Duration = Duration::from_secs(180);
 const MAX_OWNER_WAIT: Duration = Duration::from_secs(30 * 60);
@@ -137,6 +142,11 @@ async fn main() {
     // config.Load: UPLOAD_MAX_SIZE and the export archive caps, fatal on a
     // bad value before anything connects.
     media::limits::load().unwrap_or_else(|e| fatal(&format!("failed to load config: {e}")));
+    // config.Load's backup block (fatal on a bad interval) and
+    // TELEMETRY_RETENTION_DAYS (a bad value warns and keeps the default).
+    let backup_config = ops::backup::Config::load(env)
+        .unwrap_or_else(|e| fatal(&format!("failed to load config: {e}")));
+    let telemetry_retention_days = ops::runtime_stats::retention_days(env);
     let encryption_hex = env("ENCRYPTION_KEY").unwrap_or_default();
     if encryption_hex.is_empty() {
         fatal(
@@ -339,6 +349,7 @@ async fn main() {
     ));
     let pool_e2ee = pool.clone();
     let pool_game = pool.clone();
+    let pool_stats = pool.clone();
     let auth = auth::Auth::new(
         pool,
         auth::Config {
@@ -411,8 +422,22 @@ async fn main() {
             frontend,
         },
     ));
-    // metricsCollector.Start.
-    voice::collector::start(app.clone());
+    // NewMetricsCollector / NewLiveKitAdminService: the Hetzner Cloud API
+    // client when HETZNER_API_TOKEN is set, then metricsCollector.Start.
+    ops::hetzner::init(&env("HETZNER_API_TOKEN").unwrap_or_default());
+    let collector = voice::collector::start(app.clone());
+    // svcs.Backup.Start, after the app and audit log writers.
+    let backup = ops::backup::Backup::new(backup_config, app_log.clone());
+    backup.start();
+    // startRuntimeStatsLogger(hub, db, time.Minute, …), after the backup
+    // service and before the remaining workers, as in main.go.
+    let runtime_stats = ops::runtime_stats::start(
+        pool_stats,
+        app_log.clone(),
+        app.state.started,
+        ops::runtime_stats::INTERVAL,
+        telemetry_retention_days,
+    );
     // The game activity service (its hub callbacks and 10 s worker).
     game::start(pool_game, app.clone());
     // svcs.AccountAssetCleanup.Start, before serving.
@@ -462,10 +487,17 @@ async fn main() {
     .unwrap_or_else(|_| fatal("server error"));
     // svcs.MusicBot.StopAll: keep the queues as paused sessions.
     music_shutdown.stop_all().await;
+    // main.go's order from here: stopRuntimeStats, …, metricsCollector.Stop,
+    // hub.Shutdown, …, Backup.Stop, AppLog.Stop, AuditLog.Stop and last
+    // Backup.Shutdown.
+    runtime_stats.stop();
+    collector.stop().await;
     hub::shutdown();
     voice::shutdown().await;
+    backup.stop().await;
     app_log.stop().await;
     audit.stop().await;
+    backup.shutdown().await;
 }
 
 #[cfg(test)]

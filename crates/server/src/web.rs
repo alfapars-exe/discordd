@@ -450,6 +450,8 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
                     )
                 }
             };
+            // RequestLogger's HTTPStatsSink: every request it logs.
+            crate::ops::http_stats::observe(res.status().as_u16());
             if res.status().is_server_error() {
                 crate::logx::unreported(res.status().as_u16());
             }

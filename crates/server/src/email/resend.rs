@@ -414,7 +414,7 @@ pub(crate) fn exchange(
 
 /// The first value of a response header (canonical-name lookup, as
 /// http.Header.Get does), or "".
-fn header(head: &str, name: &str) -> String {
+pub(crate) fn header(head: &str, name: &str) -> String {
     head.split("\r\n")
         .skip(1)
         .filter_map(|l| l.split_once(':'))

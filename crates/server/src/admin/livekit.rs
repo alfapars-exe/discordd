@@ -718,6 +718,11 @@ pub fn quota_settings(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     })
 }
 
+/// How long the live-metrics route waits for the Hetzner API. Go has no
+/// limit of its own there, but its server stops writing an answer after
+/// WriteTimeout (15 s), so a later result could not be sent anyway.
+const HETZNER_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// GET /api/admin/livekit-instances/{id}/metrics.
 pub fn metrics(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
@@ -729,15 +734,51 @@ pub fn metrics(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         if let Err(e) = by_id(&v.pool, &id).await {
             return goresp::error(&e, &ctx.request_id);
         }
-        let url: String = sqlx::query_scalar("SELECT url FROM livekit_instances WHERE id = $1")
-            .bind(&id)
-            .fetch_optional(&v.pool)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let fetched_at = gotime::rfc3339_nanos(gotime::now_nanos());
+        let (url, hetzner_server_id): (String, String) =
+            sqlx::query_as("SELECT url, hetzner_server_id FROM livekit_instances WHERE id = $1")
+                .bind(&id)
+                .fetch_optional(&v.pool)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+        let now = gotime::now_nanos();
+        let fetched_at = gotime::rfc3339_nanos(now);
         let m = crate::voice::metrics::fetch(&url).await;
+        // The Hetzner Cloud API is an independent source for CPU and
+        // bandwidth; its failure only leaves hetzner_avail false.
+        let mut hetzner = None;
+        if !hetzner_server_id.is_empty()
+            && let Some(client) = crate::ops::hetzner::client()
+        {
+            hetzner = crate::ops::hetzner::realtime_fetch(
+                client,
+                &hetzner_server_id,
+                (now / 1_000_000_000) as i64,
+                std::time::Instant::now() + HETZNER_LIMIT,
+            )
+            .await
+            .ok();
+        }
+        let (cpu_pct, bw_in, bw_out) = hetzner.unwrap_or_default();
+        // encoding/json refuses NaN and the infinities (which ParseFloat
+        // reads from "NaN" and "Inf"), and response.JSON then answers 500.
+        if let Some(bad) = [cpu_pct, bw_in, bw_out]
+            .into_iter()
+            .find(|f| !f.is_finite())
+        {
+            let value = match bad {
+                f if f.is_nan() => "NaN",
+                f if f > 0.0 => "+Inf",
+                _ => "-Inf",
+            };
+            let e = GoError::chain(
+                Sentinel::Internal,
+                format!("json: unsupported value: {value}"),
+            );
+            return goresp::error(&e, &ctx.request_id);
+        }
+        let number = crate::music::go_float;
         let (streamers, viewers) = crate::voice::screen_share_stats();
         let json = Obj::new()
             .raw("goroutines", &m.goroutines.to_string())
@@ -754,14 +795,14 @@ pub fn metrics(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             .raw("packets_in", &m.packets_in.to_string())
             .raw("packets_out", &m.packets_out.to_string())
             .raw("nack_total", &m.nack_total.to_string())
-            .raw("cpu_pct", "0")
-            .raw("bw_in_bps", "0")
-            .raw("bw_out_bps", "0")
-            .bool("hetzner_avail", false)
+            .raw("cpu_pct", &number(cpu_pct))
+            .raw("bw_in_bps", &number(bw_in))
+            .raw("bw_out_bps", &number(bw_out))
+            .bool("hetzner_avail", hetzner.is_some())
             .raw("screen_share_count", &streamers.to_string())
             .raw("screen_share_viewers", &viewers.to_string())
             .str("fetched_at", &fetched_at)
-            .bool("available", m.available)
+            .bool("available", m.available || hetzner.is_some())
             .finish();
         goresp::success(StatusCode::OK, &json)
     })

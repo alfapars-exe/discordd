@@ -199,6 +199,7 @@ pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]
         return After::Nothing;
     }
     if !limiter.allow(&op) {
+        crate::ops::runtime_stats::count_ws_rate_limit_drop();
         crate::logx::warn(
             "ws.dispatch",
             "rate limit exceeded, event dropped",
@@ -214,6 +215,7 @@ pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]
         );
         return After::Nothing;
     }
+    crate::ops::runtime_stats::count_ws_dispatch();
     match op.as_str() {
         "heartbeat" => {
             client.send_event(
