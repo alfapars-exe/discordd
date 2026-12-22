@@ -1,10 +1,21 @@
 # HiChat! single-container image with the Rust server (crates/server).
 # ----------------------------------------------------------------
-# The same image as ./Dockerfile, with one difference: /app/hichat-server is
-# the Rust port instead of the Go binary. Production still builds
-# ./Dockerfile; switching to this one is the owner's decision.
+# The same image as ./Dockerfile, with three differences: hichat-server is the
+# Rust port instead of the Go binary; it runs as uid 1000 instead of root; and
+# it and hichat-pgprobe are in /usr/local/bin, owned by root, instead of /app,
+# which uid 1000 owns. Production still builds ./Dockerfile; switching to this one
+# is the owner's decision.
 #
 #   docker build -f Dockerfile.rust -t hichat-server-rust .
+#
+# Where the data mount belongs to root (a Hugging Face storage bucket at
+# /data), build with
+#   --build-arg HICHAT_RUN_UID=0
+# On a Space, set HICHAT_RUN_UID=0 as a Variable: Spaces pass Variables as
+# build arguments. deploy/rust-image/start.sh then still drops to uid 1000 if
+# that user can write the data, and logs a warning if it has to stay root.
+# Without it the container stops at start with one line saying why. See
+# crates/server/parity-notes/w13-image.md.
 #
 # Dockerfile.rust.dockerignore is this build's context filter (BuildKit reads
 # <Dockerfile>.dockerignore in place of .dockerignore).
@@ -18,12 +29,14 @@
 #          what Go's //go:embed all:dist does) and the migrations compiled in.
 # Stage 4: Debian runtime, the same contents as ./Dockerfile's.
 
-# ─── Stage 1: React (Vite) ─── (identical to ./Dockerfile)
+# ─── Stage 1: React (Vite) ─── (as ./Dockerfile, but without install scripts)
 # Static JS/WASM is target-independent. Avoid running npm/Vite under ARM emulation.
 FROM --platform=$BUILDPLATFORM node:26-alpine AS frontend
 WORKDIR /app/client
 COPY client/package.json client/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+# No dependency runs code at install time (Sonar docker:S6505). Only core-js (a
+# banner) and fsevents (macOS only) have install scripts in the lockfile.
+RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY client ./
 # Pure contracts are shared with the web build. Keep their repository-relative
 # locations without shipping Electron's privileged runtime into this stage.
@@ -133,8 +146,10 @@ RUN set -eux; \
     # --only-binary :all: refuses source distributions (Sonar docker:S8541).
     pip3 install --no-cache-dir --break-system-packages --only-binary :all: "huggingface_hub==${HF_HUB_VERSION}"; \
     BASE="https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}"; \
-    curl -fsSL "${BASE}/yt-dlp" -o /usr/local/bin/yt-dlp; \
-    curl -fsSL "${BASE}/SHA2-256SUMS" -o /tmp/yt-dlp-sums; \
+    # GitHub redirects a release download to another host; no hop may leave
+    # HTTPS (Sonar docker:S6506).
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE}/yt-dlp" -o /usr/local/bin/yt-dlp; \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE}/SHA2-256SUMS" -o /tmp/yt-dlp-sums; \
     EXPECTED=$(grep -E '  yt-dlp$' /tmp/yt-dlp-sums | awk '{print $1}'); \
     if [ -z "$EXPECTED" ]; then echo "yt-dlp checksum not found in SHA2-256SUMS"; exit 1; fi; \
     echo "${EXPECTED}  /usr/local/bin/yt-dlp" | sha256sum -c -; \
@@ -153,9 +168,12 @@ RUN ffmpeg -hide_banner -loglevel error -f lavfi -i anullsrc=r=48000:cl=stereo \
       -t 0.1 -c:a libopus -f ogg /tmp/hichat-music-smoke.ogg && \
     test -s /tmp/hichat-music-smoke.ogg && rm /tmp/hichat-music-smoke.ogg
 
+# No program is in /app: uid 1000 owns that directory (below), and with
+# HICHAT_RUN_UID=0 root may run these. A compromised server must not be able to
+# leave a file there that root executes after a restart.
 WORKDIR /app
-COPY --from=backend /out/hichat-server /app/hichat-server
-COPY --from=go-helpers /out/hichat-pgprobe /app/hichat-pgprobe
+COPY --from=backend /out/hichat-server /usr/local/bin/hichat-server
+COPY --from=go-helpers /out/hichat-pgprobe /usr/local/bin/hichat-pgprobe
 COPY --from=go-helpers /out/hichat-media-exec /usr/local/bin/hichat-media-exec
 COPY --from=go-helpers /out/hichat-music-worker /usr/local/bin/hichat-music-worker
 COPY --from=go-helpers /out/hichat-js-exec /usr/local/bin/hichat-js-exec
@@ -165,11 +183,18 @@ RUN --mount=type=secret,id=DATABASE_URL \
     --mount=type=secret,id=HICHAT_PG_CA_PEM \
     --mount=type=secret,id=HICHAT_PG_CERT_PEM \
     --mount=type=secret,id=HICHAT_PG_KEY_PEM \
-    /app/hichat-pgprobe --build-preflight
+    /usr/local/bin/hichat-pgprobe --build-preflight
 
-# HF Spaces Dev Mode: /app owned by uid 1000; the process runs as root for the
-# root-owned /data mount (see ./Dockerfile).
-RUN chown -R 1000:1000 /app
+# The user the server runs as, with a home for the caches of hf, yt-dlp and
+# deno. A fresh named volume at /data takes its ownership from here; a bind
+# mount or a storage bucket brings its own. HF Spaces Dev Mode needs /app
+# owned by uid 1000; it is empty here and only the working directory.
+RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin hichat && \
+    mkdir -p /data/uploads /data/exports /data/landing && \
+    chown -R 1000:1000 /data /app
+
+# Owned by root, like the server: with HICHAT_RUN_UID=0 root runs it.
+COPY --chmod=0755 deploy/rust-image/start.sh /usr/local/bin/hichat-start
 
 # HF Space defaults to port 7860 (the value of $PORT inside the container).
 ENV SERVER_HOST=0.0.0.0 \
@@ -185,14 +210,13 @@ EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD curl -fsS http://localhost:${SERVER_PORT}/api/health || exit 1
 
-# --- Self-host hardening (commented out for HF Space compatibility) ---
-#
-# RUN useradd --create-home --uid 1000 --shell /sbin/nologin hichat && \
-#     mkdir -p /data/uploads /data/landing && \
-#     chown -R hichat:hichat /data /app
-# USER hichat
-# -------------------------------------------------------------------
+# Last, so that every build step above still runs as root (the preflight reads
+# root-only secret mounts). 0 keeps root for a root-owned data mount; see the
+# top of this file.
+ARG HICHAT_RUN_UID=1000
+USER ${HICHAT_RUN_UID}
 
 # CMD (not ENTRYPOINT): HF Spaces Dev Mode starts and restarts the app as a
-# sub-process (see ./Dockerfile).
-CMD ["/app/hichat-server"]
+# sub-process (see ./Dockerfile). hichat-start checks the data directories and
+# then execs the server, which stays PID 1 and gets the stop signal itself.
+CMD ["/usr/local/bin/hichat-start", "/usr/local/bin/hichat-server"]

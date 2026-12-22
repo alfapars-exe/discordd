@@ -1,7 +1,8 @@
 # Build context filter for Dockerfile.rust only. BuildKit reads
 # <Dockerfile>.dockerignore in place of .dockerignore, so everything below
-# the first rule block is a copy of .dockerignore (keep the two in step) and
-# the first block adds what only the Rust build has to keep out.
+# the first rule block is a copy of .dockerignore (keep the two in step; the
+# one difference is `deploy`) and the first block adds what only the Rust
+# build has to keep out.
 
 # ─── Rust: build outputs and inputs Dockerfile.rust never reads ───
 # A local `cargo build` leaves gigabytes in crates/server/target; the image
@@ -95,7 +96,9 @@ icons
 bots
 loadtest
 e2e
-deploy
+# Dockerfile.rust copies its start script from here (.dockerignore: `deploy`).
+deploy/*
+!deploy/rust-image
 build.ps1
 docker-compose.yml
 livekit.yaml
