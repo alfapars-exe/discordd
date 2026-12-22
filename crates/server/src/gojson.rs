@@ -755,7 +755,17 @@ impl Parser<'_> {
             self.i += word.len();
             true
         } else {
+            self.cut_inside(|rest| word.starts_with(rest));
             false
+        }
+    }
+
+    /// Moves to the end of the input when all that is left there passes: it is
+    /// then the start of a token the input stops inside of, and a decoder
+    /// would read on rather than report a syntax error.
+    fn cut_inside(&mut self, starts: impl Fn(&[u8]) -> bool) {
+        if starts(&self.b[self.i.min(self.b.len())..]) {
+            self.i = self.b.len();
         }
     }
 
@@ -818,8 +828,9 @@ impl Parser<'_> {
                 b'\\' => {
                     push_lossy(&mut out, &raw);
                     raw.clear();
-                    let e = *self.b.get(self.i + 1)?;
-                    self.i += 2;
+                    self.i += 1;
+                    let e = *self.b.get(self.i)?;
+                    self.i += 1;
                     match e {
                         b'"' => out.push('"'),
                         b'\\' => out.push('\\'),
@@ -830,7 +841,12 @@ impl Parser<'_> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let r = self.hex4(self.i)?;
+                            let Some(r) = self.hex4(self.i) else {
+                                self.cut_inside(|rest| {
+                                    rest.len() < 4 && rest.iter().all(u8::is_ascii_hexdigit)
+                                });
+                                return None;
+                            };
                             self.i += 4;
                             if (0xD800..0xE000).contains(&r) {
                                 // utf16.DecodeRune with the next \u escape, if any.
@@ -854,7 +870,10 @@ impl Parser<'_> {
                                 out.push(char::from_u32(r)?);
                             }
                         }
-                        _ => return None,
+                        _ => {
+                            self.i -= 1;
+                            return None;
+                        }
                     }
                 }
                 0..=0x1F => return None,
@@ -1084,6 +1103,28 @@ pub(crate) mod tests {
                 assert!(parse_document(text.as_bytes()).unwrap() == v.into_any());
                 assert_eq!(crate::game::wire::remarshal(Some(&body)), Some(text));
             });
+        }
+    }
+
+    /// Input that stops inside a token is unfinished, not wrong: a body past
+    /// its limit is then a 413 (jsontext/decode.go: io.ErrUnexpectedEOF).
+    #[test]
+    fn input_cut_anywhere_is_incomplete() {
+        let whole = br#"{"a\u00e9\n":[true,false,null,-1.5e+3,"\ud83d\ude00\\\"x"],"b":{}}"#;
+        assert_eq!(scan_first(whole), Scan::Complete(whole.len()));
+        for n in 1..whole.len() {
+            let cut = String::from_utf8_lossy(&whole[..n]);
+            assert_eq!(scan_first(&whole[..n]), Scan::Incomplete, "{cut}");
+        }
+        for wrong in [
+            r#"["\u00g"#,
+            r#"["\u00g0"]"#,
+            r#"["\x"#,
+            "[tru]",
+            "[trx",
+            "[nul ",
+        ] {
+            assert_eq!(scan_first(wrong.as_bytes()), Scan::Syntax, "{wrong}");
         }
     }
 
