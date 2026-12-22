@@ -39,7 +39,8 @@ of libwebrtc is built or linked, and no C or C++ is compiled for it.
   (opus2), which encodes and decodes the test signal and is never part of the
   server. Build with `cargo build --release` there, test with `cargo test
   --release` and lint with `cargo clippy --release --lib --bins --test
-  listener` (`--all-targets` would compile the server's unit tests into it).
+  listener --test pagelog --test stretch` (`--all-targets` would compile the
+  server's unit tests into it).
 - `contract/parity/music-audio.mjs` runs the bot against a LiveKit server of
   your own and `contract/parity/music-join.mjs` its join when the media
   cannot connect; `parity-notes/music.md` says what they cover.

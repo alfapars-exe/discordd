@@ -203,6 +203,57 @@ The LiveKit Rust SDK listener on libwebrtc is gone. `subscriber.rs` now runs on 
 
 **What is left in the crate.** 236 locked crates, all but `opus2` 0.4.0 (MIT/Apache-2.0), `libopus_sys` 0.3.3 (MIT; it bundles libopus, BSD-3-Clause), `cmake` 0.1.58 and `pkg-config` 0.3.34 (both MIT/Apache-2.0) the server's own at the server's versions; every licence is permissive but the crate's own AGPL. C is compiled for libopus and for `ring`, which the server has too. No webrtc-sys, livekit, aws-lc-sys or openssl-sys (`cargo tree` for linux-gnu and windows-msvc). The licence gate's rules run on it refuse exactly one crate, `opus2`, which is on its list of names the server must not have.
 
+## The packets (w13 step 9: contract/parity/music-packets.mjs)
+
+`music-audio.mjs` now compares what a listener receives packet by packet with what ffmpeg wrote, for either server. The test's `ffmpeg.exe` logs every Ogg page before it passes it on (`tools/music-audio/pagelog.rs`); with `real-ffmpeg` it runs the real one behind it and passes its bytes on unchanged. Go hands each page to the track as one sample (music_bot_player.go, pumpOggToTrack; lk/ogg.rs and lk/pump.rs here).
+
+| Check | What must hold | Go and Rust |
+|---|---|---|
+| P1 | The decrypted packets are the pages, in order, none missing, twice or changed; every run begins at its first page, a run nobody cut ends at its last. The run a join begins with may start at page 1 (the listener subscribes to a track that is running). Asked once in the first second of track A and once at the end; a failure stops the script. | both |
+| P2 | A from 9 s: 150 packets, C: 300 (the real ffmpeg adds one more to each). None arrives between the pause's answer (+40 ms) and the resume. | equal |
+| P3 | Sequence +1 and timestamp +960 over pause, seek, track change and rotation; one SSRC a publication; payload type 111; no header extension; marker clear. (LiveKit clears it for its subscribers; the bot's own packets carry it, see below.) | equal |
+| P4 | Key index 0, 1, 2 as the epochs say (epoch % 256); frame = packet + 30; the 12; first byte in the clear and unchanged; no IV twice. | equal |
+| P5 | Mean gap 20 ms +- 0.5 over the run, +- 1 in each track; at most 7 packets in 100 ms; the first packet within 40 ms of the resume's answer. | both |
+| P6 | Payload bytes of the two uncut runs, with either ffmpeg. | equal |
+| P7 | The track's `mid`, and of its codec entry mime type, mid, cid and layers, besides the fields compared before. | equal |
+
+The plan's bound for P5 was 6 packets in 100 ms. That is what the schedule itself gives (a packet late by less than a frame, then five on time; music_bot_clock.go:43-48), and the network's jitter makes it 7 now and then, for Go as for Rust. `codecs[].fmtp` of P7 does not exist: LiveKit's SimulcastCodecInfo has no such field. The offer's fmtp is in `received`.
+
+**Seen to fail**, with a Rust bot broken for the purpose and v1.9.12: one page not sent (P1: "packet 499 ... is page 93 of run 2"); a timestamp step of 961, and a packet written over by the next (P3: steps [961] and [960, 1920]); no pause gate (P2: `nonePaused` false, last packet 2,025 ms after the answer). `music-packets.test.mjs` has the rest.
+
+**Read again by Go.** `tools/lk-packets-ref.go decrypt` opens the raw frames of a recorded run with the SDK's DecryptGCMAudioSample: in five runs (Go and Rust bot, stand-in and real ffmpeg, both LiveKit versions) all 5,481 hashes are the listener's, and the 12 frames it took for injected ones are.
+
+**After the last listener left.** The voice service then drops the room's key (voice_e2ee.go:74-95), and until StopAllForChannel, a goroutine of its own, has the bot leave, a bot that still sends makes a new one with index 0 (voice_e2ee.go:45-53, music_bot_e2ee.go:31-48). One Rust run sent two such packets; Go's code has the same window, but the runs did not show one. What arrives after that moment is not compared.
+
+**The 26.5 dB window.** After B1, one run of Rust on v1.13.11 had a 100 ms window of track D with 26.5 dB between the channels where the script asks 30. The listener did that, not the bot. libwebrtc's jitter buffer stretches time: that run inserted 12,134 samples and removed 1,737 with no packet lost. A splice takes one lag for both channels, and a whole number of periods of the left channel's 660 Hz is not one of the right's 880 Hz.
+
+- The old listener again on v1.13.11, 20 runs a server: the least of track D was 28.3 to 39.2 dB for Go (one run of 20 below 30) and 33.3 to 56.3 for Rust (none; one of its other tracks was below 30 once).
+- The new listener, which plays the packets as they are: 51.7 to 62.2 dB for track D in every run of either server, with P1 saying that the packets are ffmpeg's.
+- Offline (`tools/music-audio/tests/stretch.rs`): D's packets decoded after C's, at all five positions of the window among the packets, never below 51.7 dB; with one splice of 2, 4, 5, 7 or 8 periods of 660 Hz 33.7 to 35.5 dB, with 3, 6 or 9 (whole periods of 880 Hz too) above 53. Values below 30 were only seen live; they take more than the one clean splice modelled there.
+
+**The pace.** Three runs a server and system, in turn, on a machine that was busy with other work, v1.9.12, stand-in ffmpeg. "Written" is the time right before the sample write (music_bot_clock.go:53; pump.rs), from a build of each server with that one line added; "at LiveKit" is the sniffer in LiveKit's network namespace; "received" is the listener's socket. Gaps inside a run of a track, without the pause, about 3,250 each:
+
+| | mean | standard deviation | worst gap | gaps over 40 ms |
+|---|---|---|---|---|
+| Windows, written: Go / Rust | 20.00 / 20.03 ms | 1.03 / 1.06 ms | 34.4 / 57.2 ms | 0 / 2 |
+| Windows, at LiveKit | 19.99 / 20.02 | 1.94 / 1.79 | 40.5 / 86.7 | 1 / 2 |
+| Windows, received | 19.99 / 20.02 | 2.53 / 1.88 | 52.9 / 90.8 | 8 / 2 |
+| Linux, written | 20.00 / 20.00 | 0.35 / 0.47 | 27.5 / 31.9 | 0 / 0 |
+| Linux, at LiveKit | 19.99 / 19.99 | 0.84 / 0.68 | 37.3 / 30.3 | 0 / 0 |
+| Linux, received | 19.99 / 19.99 | 0.87 / 0.74 | 37.4 / 31.8 | 0 / 0 |
+
+On Linux the server, LiveKit and the listener share one network namespace, so "at LiveKit" is the bot's own socket. On Windows Docker's UDP proxy lies between. The two long gaps of Rust on Windows are one stall of 0.15 s in one run. A key rotation costs neither bot a late packet (19.5 to 20.7 ms around the first packet under the new key).
+
+**On the wire to LiveKit**, both bots, both systems: marker set, payload type 111, no extension, sequence +1, timestamp +960 over a whole publication.
+
+**Linux.** `MUSIC_AUDIO_CONTAINER` runs the server, the tools and the listener in a container (`harness.mjs`, `opts.container`). Built offline in rust:1.99.1-bookworm; that image has no cmake, so libopus was built from the crate's own sources with its Makefile.unix and given with `OPUS_LIB_DIR`. Three pairs on v1.9.12 and one on v1.13.11 with the stand-in ffmpeg: every check above holds and the output is equal, but for one value. That is the `elapsed_seconds` of the second queue frame, 1.40 to 1.42 with Go and 1.48 to 1.60 with Rust, which rounds to 1 or 2: a queued Play takes Rust 20 to 40 ms longer on Windows (100-120 ms against 80) and 40 to 100 ms longer on Linux. Part of it is that `metadata.rs` looks every 20 ms whether yt-dlp has ended (Go's Wait returns at once); the rest was not looked for.
+
+**Tools.** `sniff.py` (RTP headers, DTLS profiles, ICE-TCP; ports and interface are arguments) and `blackhole.py` (drops LiveKit's UDP) come from the gates; `music-packets.mjs <lines> <pages> [sniff [writes]]` does what their `compare.py` did, on a recorded run, and `lk-packets-ref.go` has their Go modes `decrypt` and `ogghash`.
+
+### Difference for plan section 20
+
+- On Windows ffmpeg runs further ahead of the bot. Its pipe takes less in Go than in Rust: when A was cut by the seek the test's ffmpeg was 13 to 14 pages ahead of the bot with Go (about 5 KB) and 147 with Rust, which is as far as its own pace lets it. On Linux both are at 148. Nothing outside shows it: a seek, skip or stop throws the pages away.
+
 ## Binary size
 
 Windows, `cargo build --release --offline`, `hichat-server.exe`:
@@ -226,7 +277,7 @@ The results and measurements in this section and in "What the tests reach" are o
 | Tool | Source | What it is |
 |---|---|---|
 | `yt-dlp.exe` | `tools/music-audio/yt-dlp.rs` | Answers the metadata, search and play command lines of both servers. A video id `t<SS>L<FFF>R<FFF>` is a track of SS seconds with one tone left and another right, plus a tone that changes every 100 ms and so tells the position. Ids starting with `fail` have metadata but no audio. |
-| `ffmpeg.exe` | `tools/music-audio/ffmpeg.rs` | Paces its input like `-re` and writes what the command line asks: raw PCM (Rust) or Ogg/Opus with libopus at 128 kbit/s, one 20 ms packet per page (Go). |
+| `ffmpeg.exe` | `tools/music-audio/ffmpeg.rs` | Logs every page it writes, and with `real-ffmpeg` is only that: the real one runs behind it. By itself it paces its input like `-re` and writes what the command line asks: raw PCM (Rust) or Ogg/Opus with libopus at 128 kbit/s, one 20 ms packet per page (Go). |
 | `music-subscriber.exe` | `tools/music-audio/subscriber.rs` | A listener on webrtc-rs and the server's own signalling ("The listener" below). It joins with the token and passphrase the server gives a client, holds the passphrase only in the key slot the server named (slot 0 gets a wrong key unless it is the named one), and prints the participant, the track, the E2EE state, the room's active speakers, a record of every RTP packet and, per 100 ms, the level, the tone and the separation of each channel and the position. On request it publishes a short tone of its own. |
 
 The script seeds a server with a voice channel, joins two users over the WebSocket, starts the listener with alice's voice token, lets the listener speak for 1.5 s (the room must report it as a speaker, or the next check would pass on a room that reports nobody) and then: plays A; queues B and a failing track; pauses at 3 s for 2 s; resumes; compares the position of the state route with the position heard; seeks to 9 s; lets A end (B starts); sets repeat to all; skips B (the failing track fails, the queue is empty, the bot stays); rotates the room key by kicking bob; plays C; rotates again while C plays; lets C repeat; turns repeat off; queues D and skips to it; stops (the bot leaves); plays E (the bot joins again); and has the last listener leave.
@@ -264,7 +315,7 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 **Not exercised:**
 
 - **A browser client.** The listener is webrtc-rs (the LiveKit Rust SDK on libwebrtc until w13 step 9), not HiChat's client. It uses the same key derivation and frame format as livekit-client's E2EE worker, and it decrypts Go's frames and Rust's frames alike, but no browser was run.
-- **Linux.** The unit tests of the music client and pipeline only (see "Checks" of the join); the server and the scripts ran on Windows.
+- **Linux.** `music-audio.mjs` with the stand-in ffmpeg ("The packets") and the unit tests of the music client and pipeline; not `music-join.mjs`, and no real ffmpeg.
 - **Reconnect and an ICE drop.** Not built for webrtc-rs yet (plan-v2 step 12).
 - **A room close against a LiveKit that has gone away**, the stall watchdog, the idle leave after 5 minutes, StopAll at shutdown with a live bot, three failures in a row. By reading only; the scenario has one failing track.
 - **wss:// and LiveKit Cloud.** All runs used ws:// on 127.0.0.1.
@@ -275,7 +326,7 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 **w13 (this branch, 2026-12-22).** `music.mjs` (Go 18180, Rust 18181): identical, 14,604 bytes. `music-join.mjs`: identical on v1.9.12 (1,417 bytes) and v1.13.11 (1,418). `music-audio.mjs`: see "The publication". `startup.mjs` and `shutdown.mjs`: identical, 5,931 and 10,879 bytes.
 
-**After the review of the join and the publication (2026-12-22).** `music.mjs` (14,604 bytes), `music-join.mjs` on both versions and `json-depth.mjs`: identical. `music-audio.mjs` on v1.9.12 and v1.13.11, with the stand-in and with the real ffmpeg n8.1.4: equal but for Go's version runs at startup, except that the first stand-in run of Rust on v1.13.11 reported `everyTrackInStereo: false`: the lowest 100 ms window of track D had 26.5 dB between the channels where the script asks 30 (no packet lost; the lowest of that track was 34.8 to 39.6 dB in the other stand-in runs looked at, of either server). Five further pairs there were equal. The cause of that window was not found.
+**After the review of the join and the publication (2026-12-22).** `music.mjs` (14,604 bytes), `music-join.mjs` on both versions and `json-depth.mjs`: identical. `music-audio.mjs` on v1.9.12 and v1.13.11, with the stand-in and with the real ffmpeg n8.1.4: equal but for Go's version runs at startup, except that the first stand-in run of Rust on v1.13.11 reported `everyTrackInStereo: false`: the lowest 100 ms window of track D had 26.5 dB between the channels where the script asks 30 (no packet lost; the lowest of that track was 34.8 to 39.6 dB in the other stand-in runs looked at, of either server). Five further pairs there were equal. The cause is the old listener's time stretch: see "The packets".
 
 **`git grep -i 'libwebrtc\|webrtc-sys\|LK_CUSTOM_WEBRTC\|crt-static'`** still finds:
 
