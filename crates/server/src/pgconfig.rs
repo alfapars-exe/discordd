@@ -54,9 +54,6 @@ pub struct Target {
     pub options: PgConnectOptions,
     /// statement_cache_capacity of zero or less: every query of pgx fails.
     pub no_statements: bool,
-    /// target_session_attrs=read-write or primary: a question to the server,
-    /// and the answer that ends the start.
-    pub unwanted: Option<(&'static str, &'static str)>,
 }
 
 /// openPostgres up to the pool: Go's checks in Go's order. An empty variable
@@ -174,16 +171,16 @@ pub fn connect_options(
         .ssl_client_key_from_pem(client.key);
     let settings_besides = crate::pgconn::Settings {
         dial_timeout: config.dial_timeout,
-    };
-    crate::pgconn::install(&options, settings_besides);
-    Ok(Target {
-        options,
-        no_statements,
         unwanted: match settings.get("target_session_attrs").map(String::as_str) {
             Some("read-write") => Some(("SHOW transaction_read_only", "on")),
             Some("primary") => Some(("SELECT pg_is_in_recovery()::text", "true")),
             _ => None,
         },
+    };
+    crate::pgconn::install(&options, settings_besides);
+    Ok(Target {
+        options,
+        no_statements,
     })
 }
 
@@ -440,7 +437,7 @@ fn parse_config(settings: &Settings, secrets: Option<(String, [Vec<u8>; 3])>) ->
         return None;
     }
     // A single host: a standby could not serve anyway, and a preference has
-    // nothing to choose from. `Target::unwanted` checks the other two.
+    // nothing to choose from. `pgconn::validate` checks the other two.
     if let Some(attrs) = settings.get("target_session_attrs")
         && !matches!(
             attrs.as_str(),

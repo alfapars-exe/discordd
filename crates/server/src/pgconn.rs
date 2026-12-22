@@ -4,7 +4,7 @@
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -20,6 +20,9 @@ pub struct Settings {
     /// connect_timeout: the limit of a dial to one address. None is none:
     /// only `db::CONNECT_TIMEOUT` ends it then.
     pub dial_timeout: Option<Duration>,
+    /// target_session_attrs=read-write or primary: a question to the server,
+    /// and the answer that refuses the connection.
+    pub unwanted: Option<(&'static str, &'static str)>,
 }
 
 /// By the server's host and port, all that sqlx tells `dial`.
@@ -40,6 +43,37 @@ fn settings(host: &str, port: u16) -> Settings {
     all.get(&(host.to_string(), port))
         .copied()
         .unwrap_or_default()
+}
+
+// ----------------------------------------------------------- ValidateConnect
+
+/// pgconn's ValidateConnect, for a connection just opened with `options`.
+pub async fn validate(
+    options: &PgConnectOptions,
+    conn: &mut PgConnection,
+) -> Result<(), sqlx::Error> {
+    ask(settings(options.get_host(), options.get_port()), conn).await
+}
+
+/// The same for every connection of a pool with `options`.
+pub fn validated(pool: PgPoolOptions, options: &PgConnectOptions) -> PgPoolOptions {
+    let settings = settings(options.get_host(), options.get_port());
+    match settings.unwanted {
+        None => pool,
+        Some(_) => pool.after_connect(move |conn, _| Box::pin(ask(settings, conn))),
+    }
+}
+
+async fn ask(settings: Settings, conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    if let Some((question, unwanted)) = settings.unwanted {
+        let answer: String = sqlx::query_scalar(question).fetch_one(conn).await?;
+        if answer == unwanted {
+            return Err(sqlx::Error::Configuration(
+                "target_session_attrs: not such a server".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------- dial
@@ -198,7 +232,10 @@ mod tests {
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
             .port(port);
-        let limit = |dial_timeout| Settings { dial_timeout };
+        let limit = |dial_timeout| Settings {
+            dial_timeout,
+            unwanted: None,
+        };
         install(&options, limit(Some(Duration::ZERO)));
         let dial = sqlx::__rt::DIAL.get().unwrap();
         let late = dial("127.0.0.1", port).await.unwrap_err();

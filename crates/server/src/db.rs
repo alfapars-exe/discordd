@@ -17,7 +17,12 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A connection outside the pool, within the connect timeout.
 pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, sqlx::Error> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect_with(options)).await {
+    let connected = async {
+        let mut conn = PgConnection::connect_with(options).await?;
+        crate::pgconn::validate(options, &mut conn).await?;
+        Ok(conn)
+    };
+    match tokio::time::timeout(CONNECT_TIMEOUT, connected).await {
         Ok(result) => result,
         Err(_) => Err(sqlx::Error::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -33,11 +38,10 @@ pub async fn ping_with_retry(target: Target) -> Result<PgConnectOptions, String>
     let Target {
         options,
         no_statements,
-        unwanted,
     } = target;
     let mut attempt = 1;
     loop {
-        let category = match ping(&options, unwanted).await {
+        let category = match ping(&options).await {
             Ok(()) if no_statements => {
                 return Err("expected PostgreSQL 18, got server_version_num 0".into());
             }
@@ -63,10 +67,7 @@ pub async fn ping_with_retry(target: Target) -> Result<PgConnectOptions, String>
     }
 }
 
-async fn ping(
-    options: &PgConnectOptions,
-    unwanted: Option<(&'static str, &'static str)>,
-) -> Result<(), &'static str> {
+async fn ping(options: &PgConnectOptions) -> Result<(), &'static str> {
     // Looked up on its own first: the resolver's error is an io::Error like
     // any other once it comes out of sqlx.
     if tokio::net::lookup_host((options.get_host(), options.get_port()))
@@ -75,20 +76,9 @@ async fn ping(
     {
         return Err("dns_lookup");
     }
-    let mut conn = connect(options).await.map_err(|e| failure_code(&e))?;
-    // pgconn's ValidateConnect. Its refusal is an error of no category.
-    let mut wanted = Ok(());
-    if let Some((question, bad)) = unwanted {
-        let answer: String = sqlx::query_scalar(question)
-            .fetch_one(&mut conn)
-            .await
-            .map_err(|e| failure_code(&e))?;
-        if answer == bad {
-            wanted = Err("connection_unknown");
-        }
-    }
+    let conn = connect(options).await.map_err(|e| failure_code(&e))?;
     let _ = conn.close().await;
-    wanted
+    Ok(())
 }
 
 /// postgresConnectFailureCode: a fixed category, never the driver's text.
@@ -158,7 +148,7 @@ pub fn max_idle_time(env: impl Fn(&str) -> Option<String>) -> Result<Duration, S
 
 /// The pool. Its first connection is opened by its first query.
 pub fn pool(options: PgConnectOptions, max_open: u32, idle_timeout: Duration) -> PgPool {
-    PgPoolOptions::new()
+    crate::pgconn::validated(PgPoolOptions::new(), &options)
         .max_connections(max_open)
         .max_lifetime(Duration::from_secs(30 * 60))
         .idle_timeout(idle_timeout)
