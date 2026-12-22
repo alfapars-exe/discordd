@@ -1107,11 +1107,11 @@ mod tests {
     }
 
     #[test]
-    fn a_deep_game_join_offer_is_decoded_before_it_is_queued() {
-        // game_join_offer reads `d` where the frame was read (here, as in
-        // handle(), the deep-frame thread) and queues only the decoded
-        // input: hub_offer takes an OfferInput, so no callback on a 2 MiB
-        // worker walks the client's value. Go answers a `d` whose
+    fn a_deep_game_join_offer_decodes_to_no_answer_on_the_deep_frame_thread() {
+        // What game_join_offer now runs where the frame was read (here, as
+        // in handle(), the deep-frame thread). This checks the decode's
+        // result only; that the queued job holds just the decoded input is
+        // hub_offer's signature (an OfferInput). Go answers a `d` whose
         // json.Marshal is over 2048 bytes with nothing
         // (server/game_join_offer_adapter.go:19-21).
         for depth in [MAX_NESTING - 2, 1_000, INLINE_NESTING + 1] {

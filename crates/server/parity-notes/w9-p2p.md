@@ -160,7 +160,7 @@ the running ones are waited for. `hub::shutdown` sets the hub's flag, then
 waits on `Serial::stop`, then closes the connections, in Go's order, so a
 running callback's frames still reach the connections. Like Go's, the wait
 has no bound of its own ("a callback that never returns cannot be
-canceled", `hub_presence_callbacks.go:277-278`); each callback is bounded
+canceled", `hub_presence_callbacks.go:277-279`); each callback is bounded
 by its own contexts and timeouts. The per-server keys of `HUB.serial`
 order this hub's own server broadcasts; Go has no dispatcher for them, and
 `stop` leaves them running.
@@ -263,9 +263,11 @@ Unit tests cover what a script cannot reach or cannot time:
   one past it refused, and the ordered dispatch (run, discarded once
   shutdown began, panic recovered with Go's record; the record's message
   and attributes are checked, not that it is written). Wave 13:
-  `a_deep_game_join_offer_is_decoded_before_it_is_queued` decodes a `d`
-  nested 9,998, 1,000 and 129 levels deep on the deep-frame thread (no
-  answer, as Go) and a valid offer. It shows the decode's result; the check
+  `a_deep_game_join_offer_decodes_to_no_answer_on_the_deep_frame_thread`
+  decodes a `d` nested 9,998, 1,000 and 129 levels deep on the deep-frame
+  thread (no answer, as Go) and a valid offer. It shows the decode's result,
+  not where the job runs: that only the decoded input is queued is
+  `hub_offer`'s signature. The check
   that fails without the fix is the `game.mjs` step, because the overflow
   ends the process and a unit test cannot catch that.
 - `hub::tests::stop_waits_for_the_running_callback_and_discards_the_queued`
@@ -375,6 +377,14 @@ The voice ops go to the voice module (`parity-notes/voice.md`). The P2P and game
 - P2P and game activity are not ported, and their ops are dropped. Voice is ported (`parity-notes/voice.md`); `voice_states_sync` carries the live states.
 ```
 
+`crates/server/parity-notes/w11-shutdown.md`, line 69, is not false but now
+incomplete: `hub::shutdown()` is awaited and stops and joins the ordered
+callbacks before it closes the connections (see `hub.rs` above).
+
+```
+| `hub.Shutdown()` and its "hub shut down" line | `hub::shutdown()`; the line carries `connections_closed` |
+```
+
 `crates/server/parity-notes/logging.md`, line 176, the words `p2p calls,` in
 the "Not routed" list:
 
@@ -402,9 +412,14 @@ shutdown join.
   `server/ws/hub.go:261-276`, `server/ws/hub_presence_callbacks.go:279-305`,
   `server/main.go:520`. Check: the unit test
   `stop_waits_for_the_running_callback_and_discards_the_queued`, which
-  fails with the wait removed. `shutdown.mjs` runs the whole stop sequence
-  on both servers; it has no callback in flight when the signal comes, so
-  it shows the sequence still ends as Go's, not the wait itself.
+  fails with the wait removed. That the wait ends before the pool closes is
+  read from `main.rs` (`hub::shutdown().await` comes before `close_pool`),
+  not tested. `shutdown.mjs` runs the whole stop sequence on both servers
+  and matches; it is not built to hold a hub callback at the signal, so it
+  shows the sequence still ends as Go's, not the wait itself. The wait
+  cannot hang on a client that stopped reading: a callback's frames go out
+  through `Client::send_event`, a `try_send` that never waits, as Go's
+  `sendEvent` does not.
 - **The note claimed coverage the tests did not give (minor).** Fixed:
   the two tests are renamed for what they check and the text above says
   so; the race of an accept with the deadline now has a test of its own.
