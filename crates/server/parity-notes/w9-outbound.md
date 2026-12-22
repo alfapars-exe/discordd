@@ -239,15 +239,24 @@ that difference is gone on Linux.
   `ProxyFromEnvironment`, `Accept-Encoding: gzip`), with lksdk's `User-Agent:
   livekit-server-sdk-go/2.19.0` (its failover transport sets it), the body with a declared
   `Content-Length` as `http.NewRequest` over a bytes buffer makes it (written as
-  `bufio.Writer.ReadFrom` and the connection's `io.Copy` write it, sent again on a 307/308
-  through `GetBody`, test `known_length_write_pattern`), redirects followed as `http.Client`
-  follows them, one attempt bounded by lksdk's 10 s budget for a self-hosted server, and
-  Twirp's error texts (`twirp error internal: failed to do request: Post "<url>": <cause>`,
-  `failed to read response body: ...`, an unfollowed 3xx as `errorFromResponse` words it).
-  Dropping the call cancels it. Unit test `room_calls_go_out_as_lksdk_sends_them` (one kept
-  connection for two calls, the headers, a Twirp error read from the body). `voice.mjs`,
-  `voice-gaps.mjs` and `voice-recheck-pool.mjs` give identical output for Go and Rust after the
-  move.
+  `bufio.Writer.ReadFrom` and the connection's `io.Copy` write it, test
+  `known_length_write_pattern`; `gohttp` would send it again on a 307/308 through `GetBody`
+  for a client that follows redirects), no redirect followed (Twirp's `withoutRedirects`
+  sets `CheckRedirect` to `http.ErrUseLastResponse`; `gohttp::use_last_response`), one
+  attempt bounded by lksdk's 10 s budget for a self-hosted server, and Twirp's error texts
+  (`twirp error internal: failed to do request: Post "<url>": <cause>`, `failed to read
+  response body: ...`, a 3xx as `unexpected HTTP status code 307 "Temporary Redirect"
+  received, Location="..."`). Dropping the call cancels it. Unit tests
+  `room_calls_go_out_as_lksdk_sends_them` (one kept connection for two calls, the headers, a
+  Twirp error read from the body) and `room_calls_do_not_follow_redirects` (one request seen).
+- The error body is decoded as `errorFromResponse` decodes `twerrJSON`: the first JSON value,
+  names matched without regard to case, `DisallowUnknownFields` (an unknown name or a value
+  of another type makes it an intermediary error), and a code outside `twirp.IsValidErrorCode`
+  is `internal: invalid type returned from server error response: <code>` (test
+  `twirp_error_bodies`). Before w12 unknown names were ignored and any code was taken.
+- `voice.mjs`, `voice-gaps.mjs` and `voice-recheck-pool.mjs` give identical output for Go and
+  Rust after the move (their fake LiveKit never redirects and answers Twirp errors in the
+  plain form, so the unit tests carry the redirect and decode cases).
 - The metrics scrape (`voice/metrics.rs`) and the Hetzner client still use the one-shot
   exchange; those files are outside this task.
 

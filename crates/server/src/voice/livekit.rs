@@ -368,6 +368,61 @@ impl TwirpError {
     }
 }
 
+/// twirp.IsValidErrorCode.
+const TWIRP_CODES: [&str; 18] = [
+    "canceled",
+    "unknown",
+    "invalid_argument",
+    "malformed",
+    "deadline_exceeded",
+    "not_found",
+    "bad_route",
+    "already_exists",
+    "permission_denied",
+    "unauthenticated",
+    "resource_exhausted",
+    "failed_precondition",
+    "aborted",
+    "out_of_range",
+    "unimplemented",
+    "internal",
+    "unavailable",
+    "data_loss",
+];
+
+/// errorFromResponse's decode of twerrJSON (`code`, `msg`, `meta`) with
+/// DisallowUnknownFields: the first JSON value of the body, names matched
+/// without regard to case as encoding/json does; an unknown name, a value of
+/// another type or an empty code is not a Twirp error (None).
+fn twirp_error_json(payload: &[u8]) -> Option<(String, String)> {
+    use crate::gojson::Value;
+    let Ok(Value::Object(fields)) = crate::gojson::first_value(payload) else {
+        return None;
+    };
+    let (mut code, mut msg) = (String::new(), String::new());
+    for (k, v) in fields {
+        let slot = if k.eq_ignore_ascii_case("code") {
+            Some(&mut code)
+        } else if k.eq_ignore_ascii_case("msg") {
+            Some(&mut msg)
+        } else if k.eq_ignore_ascii_case("meta") {
+            None
+        } else {
+            return None;
+        };
+        match (slot, v) {
+            (_, Value::Null) => {}
+            (Some(slot), Value::Str(s)) => *slot = s,
+            (None, Value::Object(meta))
+                if meta
+                    .iter()
+                    .all(|(_, m)| matches!(m, Value::Str(_) | Value::Null)) => {}
+            _ => return None,
+        }
+    }
+    (!code.is_empty()).then_some((code, msg))
+}
+
 /// twirp's codeFromIntermediary for a non-Twirp error response.
 fn intermediary_code(status: u16) -> &'static str {
     match status {
@@ -552,8 +607,9 @@ impl RoomClient {
         })?;
         // Twirp's request over lksdk's client: http.DefaultTransport behind
         // the failover transport (one attempt for a self-hosted server,
-        // bounded by its ten-second default budget), redirects followed as
-        // http.Client follows them. Dropping the call cancels it.
+        // bounded by its ten-second default budget). Twirp's
+        // withoutRedirects makes a redirect the answer. Dropping the call
+        // cancels it.
         let req = crate::gohttp::Request::with_body("POST", url, header, body);
         let ctx = crate::gohttp::Ctx {
             deadline: Some(Instant::now() + Duration::from_secs(10)),
@@ -563,7 +619,7 @@ impl RoomClient {
         let client = crate::gohttp::Client {
             transport: crate::email::resend::default_transport(),
             timeout: None,
-            check_redirect: None,
+            check_redirect: Some(crate::gohttp::use_last_response()),
             wrapped_transport: true,
         };
         let job = tokio::task::spawn_blocking(move || exchange(&client, req, &ctx));
@@ -589,21 +645,14 @@ impl RoomClient {
                 ),
             });
         }
-        if let Some(crate::gojson::Value::Object(m)) = crate::gojson::parse_document(&payload) {
-            let mut code = String::new();
-            let mut msg = String::new();
-            for (k, v) in m {
-                if let crate::gojson::Value::Str(s) = v {
-                    match k.as_str() {
-                        "code" => code = s,
-                        "msg" => msg = s,
-                        _ => {}
-                    }
-                }
+        if let Some((code, msg)) = twirp_error_json(&payload) {
+            if !TWIRP_CODES.contains(&code.as_str()) {
+                return Err(TwirpError {
+                    code: "internal".into(),
+                    msg: format!("invalid type returned from server error response: {code}"),
+                });
             }
-            if !code.is_empty() {
-                return Err(TwirpError { code, msg });
-            }
+            return Err(TwirpError { code, msg });
         }
         Err(TwirpError {
             code: intermediary_code(status).into(),
@@ -670,6 +719,84 @@ impl RoomClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Twirp's withoutRedirects: a 307 is the answer, not followed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn room_calls_do_not_follow_redirects() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        std::thread::spawn(move || {
+            for tcp in l.incoming().flatten() {
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(tcp.try_clone().expect("clone"));
+                    let mut w = tcp;
+                    loop {
+                        let mut len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if r.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if let Some(v) = line.strip_prefix("Content-Length: ") {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0u8; len];
+                        r.read_exact(&mut body).expect("body");
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        w.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n")
+                            .expect("reply");
+                    }
+                });
+            }
+        });
+        let client = RoomClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "key",
+            "secret-0123456789abcdef",
+        );
+        let err = client
+            .remove_participant("room", "who")
+            .await
+            .expect_err("redirect");
+        assert_eq!(
+            err.to_string(),
+            "twirp error internal: unexpected HTTP status code 307 \"Temporary Redirect\" received, Location=\"/elsewhere\""
+        );
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// errorFromResponse's twerrJSON decode.
+    #[test]
+    fn twirp_error_bodies() {
+        let d = |b: &str| twirp_error_json(b.as_bytes());
+        let some = |c: &str, m: &str| Some((c.to_string(), m.to_string()));
+        assert_eq!(
+            d(r#"{"code":"not_found","msg":"gone"}"#),
+            some("not_found", "gone")
+        );
+        assert_eq!(
+            d(r#"{"Code":"not_found","MSG":"gone","meta":{"a":"b"}}"#),
+            some("not_found", "gone")
+        );
+        assert_eq!(
+            d(r#"{"code":"x","msg":null,"meta":null} trailing"#),
+            some("x", "")
+        );
+        assert_eq!(d(r#"{"code":"not_found","extra":1}"#), None);
+        assert_eq!(d(r#"{"code":"not_found","meta":{"a":1}}"#), None);
+        assert_eq!(d(r#"{"code":5}"#), None);
+        assert_eq!(d(r#"{"msg":"no code"}"#), None);
+        assert_eq!(d("not json"), None);
+        assert!(TWIRP_CODES.contains(&"data_loss") && !TWIRP_CODES.contains(&"x"));
+    }
 
     /// The RoomService call as lksdk sends it over http.DefaultTransport:
     /// a declared Content-Length, lksdk's User-Agent, gzip offered, the

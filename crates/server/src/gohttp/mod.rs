@@ -264,6 +264,15 @@ impl Response {
     }
 }
 
+/// The tag of http.ErrUseLastResponse: a CheckRedirect that returns a
+/// Cause with it makes the redirect itself the answer, its body unread.
+pub const USE_LAST_RESPONSE: &str = "net/http: use last response";
+
+/// A CheckRedirect that never follows: Twirp's withoutRedirects.
+pub fn use_last_response() -> Arc<CheckRedirect> {
+    Arc::new(|_, _, _| Err(Cause::tagged(USE_LAST_RESPONSE, USE_LAST_RESPONSE)))
+}
+
 /// CheckRedirect: the upcoming request, how many requests were made, and
 /// the request's context (the caller's: Go's redirect carries ireq.ctx).
 pub type CheckRedirect = dyn Fn(&Request, usize, &Ctx) -> Result<(), Cause> + Send + Sync;
@@ -514,6 +523,13 @@ impl Client {
                 None if made.len() >= 10 => Err(Cause::new("stopped after 10 redirects")),
                 None => Ok(()),
             };
+            if let Err(Cause {
+                tag: Some(USE_LAST_RESPONSE),
+                ..
+            }) = &checked
+            {
+                return Ok(resp);
+            }
             // The previous body is read a little (2 KiB) so that its
             // connection can be used again, then closed.
             if resp.content_length == -1 || resp.content_length <= 2048 {
