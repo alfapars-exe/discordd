@@ -123,7 +123,9 @@ json.Decoder's second Decode reads on to io.EOF. A body whose read fails (the re
 | media_label.go:47 | media/media_label.rs |
 | server_event.go:59 | servers/handlers.rs event body |
 
-Check: http-wire `after` "stalled body after a whole value (second Decode)". It sends POST /api/users/me/disable with a whole JSON value, a Content-Length 10 bytes longer, and the end of the head one second late. Go answers 400 at 15 s. Without the check Rust decodes the value and answers the 409 for the wrong expected_user_id.
+Check: http-wire `after` "stalled body after a whole value (second Decode)". It sends POST /api/users/me/disable with a whole JSON value, a Content-Length 10 bytes longer, and the end of the head one second late. Go answers 400 at 15 s. Without the check Rust decodes the value and answers the 409 for the wrong expected_user_id (measured with a build that left
+out the check in `read_confirmation`). The other five sites have the same
+three-line check but no stall case of their own in the script.
 
 Not changed (see "Left as they are"): group_dm.go:61, preferences.go:62, server_ownership.go:38, spam_inbox.go:70, application_registry.go:20, application_removal.go:39, application_game_grants.go:40-41, and email_unsubscribe.go:110's ParseForm.
 
@@ -151,7 +153,9 @@ Checks:
 - `logx::tests::the_access_line_is_request_loggers`.
 - `http_stats::tests::an_answered_request_is_observed_once_where_it_was_answered` (a 300 ms discard lands in the 25 ms bucket).
 - `a_streamed_answer_is_observed_at_its_end`.
-- The JSON form was compared by hand with LOG_FORMAT=json against the Go binary.
+- The JSON form was compared by hand with LOG_FORMAT=json against the Go
+  binary (`/api/nope` with X-Forwarded-For, `/api/a%3Cb%3E`): same keys,
+  order, values, `<` unescaped, time with Go's trimmed nanoseconds.
 
 ## Left as they are
 
