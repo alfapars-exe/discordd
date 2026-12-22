@@ -30,8 +30,10 @@
 //! Vectors: the `neg` and `sdp` lines of tests/lk_engine_go_vectors.txt.
 
 use super::proto::CandidateInit;
+use super::unread::Unread;
 use super::xr::{OnRtt, RttFromXr};
 use futures_util::future::BoxFuture;
+use rtc::dtls::cipher_suite::CipherSuiteId;
 use rtc::dtls::config::SrtpProfileSelection;
 use rtc::interceptor::{Slot, TwccReceiverBuilder};
 use rtc::peer_connection::configuration::RTCOfferOptions;
@@ -212,6 +214,9 @@ fn media_and_interceptors(
     // received; webrtc-rs calls that the receiver. The one that numbers
     // outgoing packets is in neither stack's chain here.
     registry = registry.with(Slot::TwccReceiver, TwccReceiverBuilder::new().build());
+    // Nobody reads the bot's subscriptions; the counts of all of the above
+    // follow what is read.
+    registry = registry.with(Unread::slot(), Unread::default());
     registry = registry.with(RttFromXr::slot(), RttFromXr::new(on_rtt));
     if let Some(hook) = extra {
         registry = hook(registry);
@@ -247,6 +252,17 @@ fn setting_engine() -> SettingEngine {
             SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
         ])
         .with_srtp_profile_selection(SrtpProfileSelection::ServerPreference)
+        // pion's defaultCipherSuites in its order (dtls v3.1.15
+        // cipher_suite.go:214-225), as far as rtc-dtls has them: c02c and
+        // c030, its last two, are missing.
+        .with_dtls_cipher_suites(vec![
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
+            CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256,
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256,
+            CipherSuiteId::Tls_Ecdhe_Rsa_With_ChaCha20_Poly1305_Sha256,
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Cbc_Sha,
+            CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_256_Cbc_Sha,
+        ])
         .with_dtls_flight_interval(DTLS_RETRANSMISSION_INTERVAL)
         // rtc-dtls gives the handshake up after 7 repeats; pion's
         // handshaker repeats for as long as the transport lives.
@@ -445,6 +461,13 @@ fn to_rtc(c: &CandidateInit) -> RTCIceCandidateInit {
 impl PcTransport {
     /// NewPCTransport (transport.go:147-254).
     pub async fn new(params: PcParams) -> Result<Arc<PcTransport>, String> {
+        Self::with_engine(params, setting_engine()).await
+    }
+
+    async fn with_engine(
+        params: PcParams,
+        engine: SettingEngine,
+    ) -> Result<Arc<PcTransport>, String> {
         let (me, registry) =
             media_and_interceptors(params.on_rtt, params.extra_interceptors.as_ref())?;
         let shared = Arc::new(Shared {
@@ -458,7 +481,7 @@ impl PcTransport {
         let pc = PeerConnectionBuilder::new()
             .with_configuration(params.configuration)
             .with_media_engine(me)
-            .with_setting_engine(setting_engine())
+            .with_setting_engine(engine)
             .with_interceptor_registry(registry)
             .with_handler(Arc::new(Handler(shared.clone())))
             .with_udp_addrs(vec!["0.0.0.0:0", "[::]:0"])
@@ -679,7 +702,12 @@ impl PcTransport {
         &self,
         track: Arc<dyn TrackLocal>,
     ) -> Result<Arc<dyn RtpSender>, String> {
-        let e = |e: webrtc::error::Error| e.to_string();
+        // rtcerr.InvalidStateError in front of a closed connection's error
+        // (peerconnection.go:2482-2484).
+        let e = |e: webrtc::error::Error| match e {
+            webrtc::error::Error::ErrConnectionClosed => format!("InvalidStateError: {e}"),
+            e => e.to_string(),
+        };
         let sender = self.pc.add_track(track).await.map_err(e)?;
         for t in self.pc.get_transceivers().await {
             let Some(s) = t.sender().await.map_err(e)? else {
@@ -720,13 +748,22 @@ mod tests {
     //! U11 and the offers, against the SDK's own PCTransport.
 
     use super::*;
+    use rtc::interceptor::{Interceptor, Packet, StreamInfo, TaggedPacket};
     use rtc::media_stream::MediaStreamTrack;
+    use rtc::rtcp::extended_report::ExtendedReport;
+    use rtc::rtcp::receiver_report::ReceiverReport;
+    use rtc::rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
     use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodingParameters, RTCRtpEncodingParameters};
     use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+    use rtc::sansio::Protocol;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use webrtc::data_channel::RTCDataChannelInit;
     use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-    use webrtc::peer_connection::RTCConfigurationBuilder;
+    use webrtc::peer_connection::{
+        RTCConfigurationBuilder, RTCIceCandidate, RTCIceCandidateType, RTCStatsReportEntry,
+        StatsSelector,
+    };
 
     const VECTORS: &str = include_str!("../../../tests/lk_engine_go_vectors.txt");
 
@@ -749,26 +786,310 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Seen(StdMutex<Vec<CandidateInit>>);
+    struct Seen(
+        StdMutex<Vec<CandidateInit>>,
+        StdMutex<Vec<(Instant, RTCIceConnectionState)>>,
+        AtomicUsize,
+    );
 
     impl PcEvents for Seen {
         fn on_candidate(&self, init: CandidateInit) {
             lock(&self.0).push(init);
         }
-        fn on_ice_state(&self, _: RTCIceConnectionState) {}
+        fn on_ice_state(&self, state: RTCIceConnectionState) {
+            lock(&self.1).push((Instant::now(), state));
+        }
+        fn on_track(&self, _: Arc<dyn TrackRemote>) {
+            self.2.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     async fn transport() -> (Arc<PcTransport>, Arc<Seen>) {
+        transport_with(Arc::new(|_| {}), None, setting_engine()).await
+    }
+
+    async fn transport_with(
+        on_rtt: OnRtt,
+        extra_interceptors: Option<RegistryHook>,
+        engine: SettingEngine,
+    ) -> (Arc<PcTransport>, Arc<Seen>) {
         let seen = Arc::new(Seen::default());
-        let t = PcTransport::new(PcParams {
+        let params = PcParams {
             configuration: RTCConfigurationBuilder::new().build(),
-            on_rtt: Arc::new(|_| {}),
-            extra_interceptors: None,
+            on_rtt,
+            extra_interceptors,
             events: seen.clone(),
-        })
-        .await
-        .unwrap();
+        };
+        let t = PcTransport::with_engine(params, engine).await.unwrap();
         (t, seen)
+    }
+
+    /// Connects two transports of this process; `a` offers.
+    async fn connect(a: &Arc<PcTransport>, b: &Arc<PcTransport>) {
+        {
+            let mut i = a.inner.lock().await;
+            let offer = a.pc.create_offer(None).await.unwrap();
+            a.set_local(&mut i, offer).await.unwrap();
+        }
+        assert!(until(async || !a.is_gathering()).await);
+        let offer = a.pc.local_description().await.unwrap();
+        b.set_remote_description(offer).await.unwrap();
+        b.create_answer().await.unwrap();
+        assert!(until(async || !b.is_gathering()).await);
+        let answer = b.pc.local_description().await.unwrap();
+        a.set_remote_description(answer).await.unwrap();
+        assert!(until(async || a.is_connected() && b.is_connected()).await);
+    }
+
+    fn audio(ssrc: u32) -> Arc<TrackLocalStaticRTP> {
+        let opus = pion_audio_codecs().remove(0).rtp_codec;
+        Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            "ST_test".into(),
+            "TR_test".into(),
+            "TR_test".into(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec: opus,
+                ..Default::default()
+            }],
+        )))
+    }
+
+    /// The RTCP a connection receives, by kind, and the sequence number of
+    /// every receiver report.
+    #[derive(Default)]
+    struct Rtcp {
+        feedback: AtomicUsize,
+        rrtr: AtomicUsize,
+        highest: StdMutex<Vec<u32>>,
+    }
+
+    struct Watch(
+        Arc<Rtcp>,
+        std::collections::VecDeque<TaggedPacket>,
+        std::collections::VecDeque<TaggedPacket>,
+    );
+
+    impl Protocol<TaggedPacket, TaggedPacket, ()> for Watch {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Error = rtc::shared::error::Error;
+        type Time = Instant;
+
+        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+            if let Packet::Rtcp(packets) = &msg.message.packet {
+                for p in packets {
+                    let p = p.as_any();
+                    if p.is::<TransportLayerCc>() {
+                        self.0.feedback.fetch_add(1, Ordering::SeqCst);
+                    } else if let Some(r) = p.downcast_ref::<ReceiverReport>() {
+                        let seq = r.reports.iter().map(|r| r.last_sequence_number);
+                        lock(&self.0.highest).extend(seq);
+                    } else if p.is::<ExtendedReport>() {
+                        self.0.rrtr.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            self.1.push_back(msg);
+            Ok(())
+        }
+        fn poll_read(&mut self) -> Option<TaggedPacket> {
+            self.1.pop_front()
+        }
+        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+            self.2.push_back(msg);
+            Ok(())
+        }
+        fn poll_write(&mut self) -> Option<TaggedPacket> {
+            self.2.pop_front()
+        }
+    }
+
+    impl Interceptor for Watch {
+        fn bind_local_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _: &StreamInfo) {}
+        fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+    }
+
+    /// The chain of NewPCTransport as the other side sees it: transport-wide
+    /// feedback and an XR a second about a received track, the DLRR answer
+    /// that gives the subscriber its round trip, and receiver reports about
+    /// the one packet that pion reads of a track nobody else reads.
+    #[tokio::test]
+    async fn the_interceptors_answer_a_received_track() {
+        let rtcp = Arc::new(Rtcp::default());
+        let watched = rtcp.clone();
+        let hook: RegistryHook = Arc::new(move |r| {
+            let watch = Watch(watched.clone(), Default::default(), Default::default());
+            r.with(Slot::from(100), watch)
+        });
+        let rtts = Arc::new(AtomicUsize::new(0));
+        let counted = rtts.clone();
+        let on_rtt: OnRtt = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let (sender, _) = transport_with(Arc::new(|_| {}), Some(hook), setting_engine()).await;
+        let (receiver, seen) = transport_with(on_rtt, None, setting_engine()).await;
+        let track = audio(4242);
+        sender.add_audio_track(track.clone()).await.unwrap();
+        connect(&sender, &receiver).await;
+        let answer = receiver.pc.local_description().await.unwrap().sdp;
+        let id: u8 = answer
+            .lines()
+            .find(|l| l.starts_with("a=extmap:") && l.contains("transport-wide-cc"))
+            .and_then(|l| l["a=extmap:".len()..].split([' ', '/']).next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut n = 0u16;
+        let done = async || {
+            let mut p = rtc::rtp::Packet {
+                header: rtc::rtp::header::Header {
+                    version: 2,
+                    payload_type: 111,
+                    // Every other packet is lost.
+                    sequence_number: 1000 + n * 2,
+                    timestamp: u32::from(n) * 960,
+                    ssrc: 4242,
+                    ..Default::default()
+                },
+                payload: vec![0xf8, 0xff, 0xfe].into(),
+            };
+            let seq = n.to_be_bytes().to_vec();
+            p.header.set_extension(id, seq.into()).unwrap();
+            let _ = track.write_rtp(p).await;
+            n += 1;
+            rtcp.feedback.load(Ordering::SeqCst) > 0
+                && rtcp.rrtr.load(Ordering::SeqCst) > 0
+                && rtts.load(Ordering::SeqCst) > 0
+                && lock(&rtcp.highest).len() > 1
+        };
+        let all = until(done).await;
+        let highest = lock(&rtcp.highest).clone();
+        assert!(
+            all,
+            "feedback {:?} xr {:?} rtt {rtts:?} rr {highest:?}",
+            rtcp.feedback, rtcp.rrtr
+        );
+        assert!(n > 100);
+        assert!(highest.iter().all(|h| *h == highest[0]), "{highest:?}");
+        assert_eq!(seen.2.load(Ordering::SeqCst), 1, "OnTrack");
+        sender.close().await;
+        receiver.close().await;
+    }
+
+    async fn srtp_cipher(t: &PcTransport) -> String {
+        let r = t.pc.get_stats(Instant::now(), StatsSelector::None).await;
+        r.iter()
+            .find_map(|e| match e {
+                RTCStatsReportEntry::Transport(x) if !x.srtp_cipher.is_empty() => {
+                    Some(x.srtp_cipher.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// SettingEngine's SRTP profiles (transport.go:219-222): GCM is taken
+    /// from a client that offers the other profile first, since the server's
+    /// order counts (dtls findMatchingSRTPProfile), and a client without GCM
+    /// gets the second.
+    #[tokio::test]
+    async fn srtp_profiles_are_gos() {
+        use SrtpProtectionProfile::{
+            Srtp_Aead_Aes_128_Gcm as Gcm, Srtp_Aes128_Cm_Hmac_Sha1_80 as Cm,
+        };
+        for (offered, want) in [(vec![Cm, Gcm], "GCM"), (vec![Cm], "SHA1_80")] {
+            let client = SettingEngineBuilder::new()
+                .with_srtp_protection_profiles(offered)
+                .build();
+            // The answerer is the DTLS client.
+            let (server, _) = transport().await;
+            let (client, _) = transport_with(Arc::new(|_| {}), None, client).await;
+            let track = audio(4243);
+            server.add_audio_track(track).await.unwrap();
+            connect(&server, &client).await;
+            let mut got = String::new();
+            until(async || {
+                got = srtp_cipher(&server).await;
+                !got.is_empty()
+            })
+            .await;
+            assert!(got.to_uppercase().contains(want), "{got} for {want}");
+            server.close().await;
+            client.close().await;
+        }
+    }
+
+    /// SetICETimeouts(10 s, 5 s, 2 s) (transport.go:233): a silent peer is
+    /// Disconnected 10 s after its last packet, which is up to 2 s old, and
+    /// Failed after 15.
+    #[tokio::test]
+    async fn ice_gives_up_like_gos() {
+        let (a, seen) = transport().await;
+        let (b, _) = transport().await;
+        a.pc.create_data_channel("x", None).await.unwrap();
+        connect(&a, &b).await;
+        // Past the handshake, so that the last packet is a keep-alive's.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let gone = Instant::now();
+        b.close().await;
+        tokio::time::sleep(Duration::from_millis(17_500)).await;
+        let at = |state| {
+            let v = lock(&seen.1);
+            v.iter()
+                .find(|(t, s)| *t > gone && *s == state)
+                .map(|(t, _)| (*t - gone).as_millis())
+        };
+        let (d, f) = (
+            at(RTCIceConnectionState::Disconnected),
+            at(RTCIceConnectionState::Failed),
+        );
+        println!("disconnected after {d:?} ms, failed after {f:?} ms");
+        assert!(d.is_some_and(|d| (7_500..=11_000).contains(&d)), "{d:?}");
+        assert!(f.is_some_and(|f| (12_500..=17_000).contains(&f)), "{f:?}");
+        a.close().await;
+    }
+
+    /// A TCP candidate of our own does not leave (webrtc
+    /// networktype.go:12-19), a UDP one does.
+    #[tokio::test]
+    async fn tcp_candidates_are_not_sent() {
+        let (t, seen) = transport().await;
+        let h = Handler(t.shared.clone());
+        for (protocol, sent) in [(RTCIceProtocol::Tcp, 0), (RTCIceProtocol::Udp, 1)] {
+            let candidate = RTCIceCandidate {
+                protocol,
+                foundation: "1".into(),
+                address: "127.0.0.1".into(),
+                port: 9,
+                component: 1,
+                typ: RTCIceCandidateType::Host,
+                ..Default::default()
+            };
+            h.on_ice_candidate(RTCPeerConnectionIceEvent {
+                candidate,
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(lock(&seen.0).len(), sent);
+        }
+        t.close().await;
+    }
+
+    /// AddTrack on a closed connection (peerconnection.go:2482-2484).
+    #[tokio::test]
+    async fn a_closed_connection_takes_no_track() {
+        let (t, _) = transport().await;
+        t.close().await;
+        let e = t.add_audio_track(audio(1)).await.err();
+        assert_eq!(e.as_deref(), Some("InvalidStateError: connection closed"));
     }
 
     type Offers = Arc<StdMutex<Vec<(Instant, String)>>>;
@@ -1111,7 +1432,7 @@ mod tests {
     /// The gaps between the ClientHellos of a subscriber nobody answers:
     /// the peer is reached through a relay that passes STUN and drops DTLS
     /// (tools/lk-engine-vectors_lksdk.go ZZDtlsRetransmissions).
-    async fn hello_gaps(run: Duration) -> Vec<u128> {
+    async fn hello_gaps(run: Duration) -> (Vec<u128>, Vec<u8>) {
         let (peer, _) = transport().await;
         peer.pc().create_data_channel("x", None).await.unwrap();
         {
@@ -1147,6 +1468,7 @@ mod tests {
         t.add_ice_candidate(CandidateInit::local(&line, "0", 0))
             .await
             .unwrap();
+        let mut first = Vec::new();
         let mut hellos: Vec<Instant> = Vec::new();
         let mut bot = None;
         let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
@@ -1157,6 +1479,9 @@ mod tests {
                 _ = &mut end => break,
                 Ok((n, from)) = near.recv_from(&mut a) => {
                     if (20..=63).contains(&a[0]) {
+                        if first.is_empty() {
+                            first = a[..n].to_vec();
+                        }
                         hellos.push(Instant::now());
                         continue;
                     }
@@ -1172,9 +1497,21 @@ mod tests {
         }
         t.close().await;
         peer.close().await;
-        hellos
-            .windows(2)
-            .map(|w| (w[1] - w[0]).as_millis())
+        let gaps = hellos.windows(2).map(|w| (w[1] - w[0]).as_millis());
+        (gaps.collect(), first)
+    }
+
+    /// The cipher suites of a ClientHello: behind the record header (13),
+    /// the handshake header (12), the version, the random, the session id
+    /// and the cookie.
+    fn suites(hello: &[u8]) -> Vec<u16> {
+        let mut i = 13 + 12 + 2 + 32;
+        i += 1 + usize::from(hello[i]);
+        i += 1 + usize::from(hello[i]);
+        let n = usize::from(u16::from_be_bytes([hello[i], hello[i + 1]]));
+        hello[i + 2..i + 2 + n]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect()
     }
 
@@ -1198,15 +1535,17 @@ mod tests {
 
     #[tokio::test]
     async fn dtls_flights_repeat_like_gos() {
-        let got = hello_gaps(Duration::from_millis(2500)).await;
+        let (got, hello) = hello_gaps(Duration::from_millis(2500)).await;
         assert_gaps(&got, &go_gaps()[..3]);
+        // pion's (dtls cipher_suite.go:214-225) are these and c02c, c030.
+        let want = [0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc00a, 0xc014];
+        assert_eq!(suites(&hello)[..6], want);
     }
 
-    /// Past webrtc-rs' own limit of 7 repeats: run with --ignored (30 s).
+    /// Past webrtc-rs' own limit of 7 repeats, which takes 30 s.
     #[tokio::test]
-    #[ignore = "30 s"]
     async fn dtls_flights_do_not_end() {
-        let got = hello_gaps(Duration::from_secs(30)).await;
+        let (got, _) = hello_gaps(Duration::from_secs(30)).await;
         assert_gaps(&got, &go_gaps());
     }
 

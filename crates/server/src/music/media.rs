@@ -28,7 +28,6 @@ use super::lk::track::MusicTrack;
 use super::pipeline::TrackOut;
 use super::{BoxFut, ConnectErr, ConnectRequest, MediaRoom, MusicMedia};
 use std::sync::Arc;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 
 const LOG: &str = "service.musicbot";
 
@@ -61,17 +60,14 @@ impl EngineEvents for RoomEvents {
         (self.on_disconnected)();
     }
 
-    /// The bot subscribes to the room, as Go's does (AutoSubscribe stays
-    /// on), and plays nothing: the packets are read and dropped.
-    fn on_media_track(&self, track: Arc<dyn TrackRemote>) {
-        tokio::spawn(async move {
-            while let Some(e) = track.poll().await {
-                if matches!(e, TrackRemoteEvent::OnEnded) {
-                    break;
-                }
-            }
-        });
-    }
+    // OnMediaTrack: the bot subscribes to the room, as Go's does
+    // (AutoSubscribe stays on), and never reads what it gets. What the
+    // server is told about it is lk/unread.rs'.
+    //
+    // OnMessage: TrackUnpublished (room.go:1309, localparticipant.go
+    // unpublishes the track) and the mute resync of a ParticipantUpdate
+    // (localparticipant.go:748-761) are plan-v2 step 11; until then both are
+    // dropped here.
 }
 
 /// The joined room with its published track.

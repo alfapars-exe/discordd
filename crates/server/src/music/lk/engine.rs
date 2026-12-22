@@ -1289,6 +1289,7 @@ mod tests {
     //! against the SDK's connectionManager.
 
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     const VECTORS: &str = include_str!("../../../tests/lk_engine_go_vectors.txt");
     const URL: &str = "ws://127.0.0.1:7880";
@@ -1444,6 +1445,419 @@ mod tests {
         assert!(accepts(&more, "1"));
         assert!(!accepts(&more, "2"));
     }
+
+    // ------------------------------------------- a LiveKit of our own
+
+    /// What the fake server was asked for, in order, and what it holds.
+    #[derive(Default)]
+    struct Fake {
+        /// Answers to audio offers wait here while it is set.
+        hold: AtomicBool,
+        /// Audio sections are answered `inactive`.
+        refuse: AtomicBool,
+        /// Our Leave is answered.
+        answer_leave: AtomicBool,
+        requests: StdMutex<Vec<&'static str>>,
+        remote_tracks: Arc<AtomicUsize>,
+        gone: Notify,
+    }
+
+    /// One field of a protobuf message: varint or bytes.
+    fn field(mut b: &[u8], want: u64) -> Option<(u64, Vec<u8>)> {
+        fn varint(b: &mut &[u8]) -> u64 {
+            let (mut v, mut shift) = (0, 0);
+            loop {
+                let c = b[0];
+                *b = &b[1..];
+                v |= u64::from(c & 0x7f) << shift;
+                shift += 7;
+                if c < 0x80 {
+                    return v;
+                }
+            }
+        }
+        while !b.is_empty() {
+            let key = varint(&mut b);
+            let v = varint(&mut b);
+            let mut bytes = Vec::new();
+            if key & 7 == 2 {
+                bytes = b[..v as usize].to_vec();
+                b = &b[v as usize..];
+            }
+            if key >> 3 == want {
+                return Some((v, bytes));
+            }
+        }
+        None
+    }
+
+    fn string(b: &[u8], n: u64) -> String {
+        String::from_utf8(field(b, n).unwrap_or_default().1).unwrap()
+    }
+
+    /// The server's end of one connection: candidates go to the client.
+    struct ServerPc {
+        target: &'static str,
+        out: mpsc::UnboundedSender<String>,
+        tracks: Arc<AtomicUsize>,
+    }
+
+    impl PcEvents for ServerPc {
+        fn on_candidate(&self, init: CandidateInit) {
+            let init = crate::goresp::json_string(&init.to_json());
+            let _ = self.out.send(format!(
+                r#"{{"trickle":{{"candidateInit":{init},"target":"{}"}}}}"#,
+                self.target
+            ));
+        }
+        fn on_ice_state(&self, _: RTCIceConnectionState) {}
+        fn on_track(&self, _: Arc<dyn TrackRemote>) {
+            self.tracks.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn sdp_frame(kind: &str, sdp: &str) -> String {
+        let sdp = crate::goresp::json_string(sdp);
+        format!(r#"{{"{kind}":{{"type":"{kind}","sdp":{sdp}}}}}"#)
+    }
+
+    const JOIN: &str = r#"{"join":{"room":{"name":"r"},"participant":{"sid":"PA_x"},"subscriberPrimary":true,"fastPublish":true}}"#;
+
+    /// Serves one signal connection as LiveKit does: Join, the subscriber's
+    /// offer with a data channel (unless `silent`), answers, trickle.
+    async fn fake(silent: bool) -> (Arc<Fake>, String, mpsc::UnboundedSender<String>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", l.local_addr().unwrap());
+        let f = Arc::new(Fake::default());
+        let (out, mut frames) = mpsc::unbounded_channel::<String>();
+        let (fake, tx) = (f.clone(), out.clone());
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+            let (mut sink, mut source) = ws.split();
+            sink.send(Message::text(JOIN)).await.unwrap();
+            tokio::spawn(async move {
+                while let Some(m) = frames.recv().await {
+                    if sink.send(Message::text(m)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let pc = async |target| {
+                PcTransport::new(PcParams {
+                    configuration: RTCConfigurationBuilder::new().build(),
+                    on_rtt: Arc::new(|_| {}),
+                    extra_interceptors: None,
+                    events: Arc::new(ServerPc {
+                        target,
+                        out: tx.clone(),
+                        tracks: fake.remote_tracks.clone(),
+                    }),
+                })
+                .await
+                .unwrap()
+            };
+            let (publisher, subscriber) = (pc("PUBLISHER").await, pc("SUBSCRIBER").await);
+            if !silent {
+                let offers = tx.clone();
+                subscriber.on_offer(Box::new(move |sd| {
+                    let _ = offers.send(sdp_frame("offer", &sd.sdp));
+                    Box::pin(async {})
+                }));
+                let pc = subscriber.pc();
+                pc.create_data_channel("_reliable", None).await.unwrap();
+                subscriber.create_and_send_offer(false).await.unwrap();
+            }
+            let say = |name| lock(&fake.requests).push(name);
+            while let Some(Ok(m)) = source.next().await {
+                let Message::Binary(m) = m else { continue };
+                if let Some((_, sd)) = field(&m, 1) {
+                    let audio = string(&sd, 2).contains("m=audio");
+                    say(if audio { "audio-offer" } else { "offer" });
+                    let sd = RTCSessionDescription::offer(string(&sd, 2)).unwrap();
+                    if silent {
+                        continue;
+                    }
+                    publisher.set_remote_description(sd).await.unwrap();
+                    let mut sdp = publisher.create_answer().await.unwrap().sdp;
+                    if audio && fake.refuse.load(Ordering::SeqCst) {
+                        sdp = sdp.replace("a=recvonly", "a=inactive");
+                    }
+                    while audio && fake.hold.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let _ = tx.send(sdp_frame("answer", &sdp));
+                } else if let Some((_, sd)) = field(&m, 2) {
+                    say("answer");
+                    let sd = RTCSessionDescription::answer(string(&sd, 2)).unwrap();
+                    subscriber.set_remote_description(sd).await.unwrap();
+                } else if let Some((_, t)) = field(&m, 3) {
+                    let init = CandidateInit::parse(&string(&t, 1)).unwrap();
+                    let to = match field(&t, 2).map_or(0, |f| f.0) {
+                        proto::PUBLISHER => &publisher,
+                        _ => &subscriber,
+                    };
+                    let _ = to.add_ice_candidate(init).await;
+                } else if let Some((_, a)) = field(&m, 4) {
+                    say("add-track");
+                    let cid = string(&a, 1);
+                    let _ = tx.send(format!(
+                        r#"{{"trackPublished":{{"cid":"{cid}","track":{{"sid":"TR_srv"}}}}}}"#
+                    ));
+                } else if field(&m, 8).is_some() {
+                    say("leave");
+                    if fake.answer_leave.load(Ordering::SeqCst) {
+                        let _ = tx.send(r#"{"leave":{"action":"DISCONNECT"}}"#.into());
+                    }
+                }
+            }
+            fake.gone.notify_one();
+            publisher.close().await;
+            subscriber.close().await;
+        });
+        (f, url, out)
+    }
+
+    #[derive(Default)]
+    struct Room(AtomicUsize);
+
+    impl EngineEvents for Room {
+        fn on_disconnected(&self, _: i32) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn engine(url: &str, timeout: Duration) -> (Arc<Engine>, Arc<Room>) {
+        let room = Arc::new(Room::default());
+        let params = ConnectParams {
+            connect_timeout: timeout,
+            dialer: ws::Dialer {
+                proxies: ws::Proxies::None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (Engine::new(url, "tok", params, room.clone()), room)
+    }
+
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn gate(e: &Engine) -> (bool, bool, bool) {
+        let g = e.gate();
+        (
+            g.room_connected.load(Ordering::SeqCst),
+            g.publisher_connected.load(Ordering::SeqCst),
+            g.bound.load(Ordering::SeqCst),
+        )
+    }
+
+    struct Plain;
+    impl super::super::pump::FrameEncryptor for Plain {
+        fn encrypt_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(payload.to_vec())
+        }
+    }
+
+    const TEN: Duration = Duration::from_secs(10);
+
+    /// The gate's three conditions, each opened by what opens it in Go
+    /// (music_bot_pipeline.go:689-700): the join, the publisher's
+    /// connection, and the answer that takes the track; then the frames
+    /// arrive. PublishTrack sends the offer itself (localparticipant.go:
+    /// 59-222), and leaving shuts the gate again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publication_opens_the_gate_step_by_step() {
+        use super::super::pump::{FRAME, TrackSink};
+        let (f, url, _) = fake(false).await;
+        f.hold.store(true, Ordering::SeqCst);
+        let (e, room) = engine(&url, TEN);
+        assert_eq!(gate(&e), (false, false, false));
+        e.join(&CallerCtx::default()).await.unwrap();
+        assert!(gate(&e).0, "the room is joined");
+        until("the publisher connects", || gate(&e).1).await;
+        let track = MusicTrack::new(Box::new(Plain));
+        let info = e.publish_track(&track).await.unwrap();
+        assert_eq!(info.sid, "TR_srv");
+        until("the offer", || lock(&f.requests).contains(&"audio-offer")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(gate(&e), (true, true, false), "no answer yet");
+        assert!(!e.gate().ready());
+        f.hold.store(false, Ordering::SeqCst);
+        until("the binding", || gate(&e).2).await;
+        assert!(e.gate().ready());
+        let mut song = track.output();
+        let pump = tokio::task::spawn_blocking(move || {
+            for _ in 0..50 {
+                song.write_sample(&[0xf8, 0xff, 0xfe], FRAME).unwrap();
+                song.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        until("OnTrack at the server", || {
+            f.remote_tracks.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        pump.await.unwrap();
+        let mut asked = lock(&f.requests).clone();
+        asked.retain(|r| *r != "answer");
+        assert_eq!(asked, ["offer", "add-track", "audio-offer"]);
+        e.disconnect().await;
+        until("the gate shuts", || gate(&e) == (false, false, false)).await;
+        assert_eq!(room.0.load(Ordering::SeqCst), 0);
+        track.close();
+    }
+
+    /// An answer that refuses the track binds nothing (rtpsender.go:301-375
+    /// runs only for an accepted section).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_track_is_not_bound() {
+        let (f, url, _) = fake(false).await;
+        f.refuse.store(true, Ordering::SeqCst);
+        let (e, _) = engine(&url, TEN);
+        e.join(&CallerCtx::default()).await.unwrap();
+        let track = MusicTrack::new(Box::new(Plain));
+        e.publish_track(&track).await.unwrap();
+        let p = e.publisher().await.unwrap();
+        let end = Instant::now() + TEN;
+        while !p
+            .pc()
+            .current_remote_description()
+            .await
+            .is_some_and(|d| d.sdp.contains("m=audio"))
+        {
+            assert!(Instant::now() < end, "the answer is applied");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!gate(&e).2);
+        e.disconnect().await;
+        track.close();
+    }
+
+    /// OnRefreshToken (engine.go: the next connection uses the new token).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refreshed_token_is_kept() {
+        let (_f, url, out) = fake(false).await;
+        let (e, _) = engine(&url, TEN);
+        e.join(&CallerCtx::default()).await.unwrap();
+        out.send(r#"{"refreshToken":"tok2"}"#.into()).unwrap();
+        until("the token", || lock(&e.manager.0).token == "tok2").await;
+        e.disconnect().await;
+    }
+
+    /// The server's answer to our Leave is still read ([`LEAVE_ANSWER`]) and
+    /// reported; without one the socket closes all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_answer_to_our_leave_is_read() {
+        let mut reported = 0;
+        for i in 0..6 {
+            let answers = i < 5;
+            let (f, url, _) = fake(false).await;
+            f.answer_leave.store(answers, Ordering::SeqCst);
+            let (e, room) = engine(&url, TEN);
+            e.join(&CallerCtx::default()).await.unwrap();
+            e.disconnect().await;
+            tokio::time::timeout(Duration::from_secs(2), f.gone.notified())
+                .await
+                .expect("the socket closes");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(lock(&f.requests).contains(&"leave"));
+            let n = room.0.load(Ordering::SeqCst);
+            if answers {
+                reported += n;
+            } else {
+                assert_eq!(n, 0, "nothing answered");
+            }
+        }
+        // A race in Go as well: 22 of 24 there.
+        assert!(reported >= 3, "{reported} of 5");
+    }
+
+    /// The caller's context in a join: over before it (engine.go:263-268),
+    /// ended in the wait for the connection by its deadline and, which that
+    /// wait does not see, by a cancel (engine.go:1674-1696).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_reports_the_context_like_go() {
+        let (_f, url, _) = fake(true).await;
+        let (e, _) = engine(&url, TEN);
+        let over = CallerCtx::with_timeout(Duration::ZERO);
+        let err = e.join(&over).await.unwrap_err();
+        assert_eq!(
+            (err.text.as_str(), err.deadline),
+            ("context deadline exceeded", true)
+        );
+        let over = CallerCtx::default();
+        over.cancel.cancel();
+        let err = e.join(&over).await.unwrap_err();
+        assert_eq!(
+            (err.text.as_str(), err.canceled),
+            ("context canceled", true)
+        );
+
+        let t = Instant::now();
+        let ctx = CallerCtx::with_timeout(Duration::from_millis(600));
+        let err = e.join(&ctx).await.unwrap_err();
+        assert_eq!(
+            (err.text.as_str(), err.deadline),
+            (ERR_CONNECTION_TIMEOUT, false)
+        );
+        let ms = t.elapsed().as_millis();
+        assert!((550..1500).contains(&ms), "{ms}");
+
+        let (_f, url, _) = fake(true).await;
+        let (e, _) = engine(&url, Duration::from_millis(900));
+        let ctx = CallerCtx::default();
+        let cancel = ctx.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+        });
+        let t = Instant::now();
+        let err = e.join(&ctx).await.unwrap_err();
+        assert_eq!(
+            (err.text.as_str(), err.canceled),
+            (ERR_CONNECTION_TIMEOUT, false)
+        );
+        let ms = t.elapsed().as_millis();
+        assert!((850..1800).contains(&ms), "{ms}");
+    }
+
+    /// A context that ends in the dial: the error is what validate makes of
+    /// the server afterwards, not the context's (engine.go:283-309).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_that_the_context_ends_is_validates_error() {
+        // Accepts and never answers, neither the join nor validate.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        let (e, _) = engine(&url, TEN);
+        let t = Instant::now();
+        let ctx = CallerCtx::with_timeout(Duration::from_millis(300));
+        let err = e.join(&ctx).await.unwrap_err();
+        println!("{err:?} after {:?}", t.elapsed());
+        let os = if cfg!(windows) { "windows" } else { "linux" };
+        let want = SILENT_DIAL
+            .replace("os=windows", &format!("os={os}"))
+            .replace("HOST", &url[5..]);
+        assert_eq!(err.text, want);
+    }
+
+    /// The Go SDK's own error there (tools/lk-join-ref.go fail, with a
+    /// deadline of 300 ms).
+    const SILENT_DIAL: &str = r#"Get "http://HOST/rtc/validate?version=2.19.0&protocol=17&&auto_subscribe=1&sdk=go&os=windows": context deadline exceeded"#;
 
     #[test]
     fn force_relay_sets_the_policy() {

@@ -16,8 +16,7 @@ use super::Track;
 use super::lk::pump::{self, PumpError, TrackSink};
 use super::metadata::{self, Failure, Reason};
 use super::service::PlaybackCtl;
-use std::io::Read;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -91,21 +90,63 @@ impl Tail {
     }
 }
 
-/// Copies a child's stderr into its tail; the returned flag is set at EOF.
-fn tail_thread(mut src: impl Read + Send + 'static, tail: Tail) -> Arc<AtomicBool> {
+/// The copy of a child's stderr into its tail.
+struct TailCopy {
+    /// Set at the end of the pipe.
+    done: Arc<AtomicBool>,
+    #[cfg(unix)]
+    task: tokio::task::AbortHandle,
+}
+
+impl TailCopy {
+    fn done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    /// WaitDelay is over: exec.Cmd.Wait closes its end of the pipe, which
+    /// ends the copy (os/exec exec.go awaitGoroutines). On Windows a
+    /// blocked read cannot be taken back; its thread ends when whoever holds
+    /// the pipe does.
+    fn give_up(&self) {
+        #[cfg(unix)]
+        self.task.abort();
+    }
+}
+
+#[cfg(unix)]
+fn copy_tail(src: ChildStderr, tail: Tail) -> TailCopy {
+    use tokio::io::AsyncReadExt;
+    let src = tokio::net::unix::pipe::Receiver::from_owned_fd(src.into());
     let done = Arc::new(AtomicBool::new(false));
     let flag = done.clone();
-    std::thread::spawn(move || {
+    let task = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
-        loop {
-            match src.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => tail.write(&buf[..n]),
+        if let Ok(mut src) = src {
+            while let Ok(n @ 1..) = src.read(&mut buf).await {
+                tail.write(&buf[..n]);
             }
         }
         flag.store(true, Ordering::SeqCst);
     });
-    done
+    TailCopy {
+        done,
+        task: task.abort_handle(),
+    }
+}
+
+#[cfg(not(unix))]
+fn copy_tail(mut src: ChildStderr, tail: Tail) -> TailCopy {
+    use std::io::Read;
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = src.read(&mut buf) {
+            tail.write(&buf[..n]);
+        }
+        flag.store(true, Ordering::SeqCst);
+    });
+    TailCopy { done }
 }
 
 /// The two children. Killing is what exec.CommandContext does when the
@@ -167,11 +208,7 @@ fn exit_text(status: std::io::Result<ExitStatus>) -> Option<String> {
 /// yt.Wait(); ff.Wait() with the reaper's grace: with none the pair is
 /// killed first; otherwise it gets `grace` to exit by itself. A stderr
 /// pipe that stays open after its process exited is given WaitDelay.
-fn reap(
-    procs: &Procs,
-    grace: Duration,
-    tails_done: [Arc<AtomicBool>; 2],
-) -> (Option<String>, Option<String>) {
+fn reap(procs: &Procs, grace: Duration, tails: [TailCopy; 2]) -> (Option<String>, Option<String>) {
     if grace.is_zero() {
         procs.kill();
     }
@@ -197,12 +234,13 @@ fn reap(
     procs.reaped.store(true, Ordering::SeqCst);
     let exited = Instant::now();
     let mut texts = [yt, ff].map(|s| exit_text(s.expect("both exited")));
-    for (text, done) in texts.iter_mut().zip(tails_done) {
-        while !done.load(Ordering::SeqCst) && exited.elapsed() < WAIT_DELAY {
+    for (text, tail) in texts.iter_mut().zip(tails) {
+        while !tail.done() && exited.elapsed() < WAIT_DELAY {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if !done.load(Ordering::SeqCst) && text.is_none() {
-            *text = Some("exec: WaitDelay expired before I/O complete".to_string());
+        if !tail.done() {
+            tail.give_up();
+            text.get_or_insert_with(|| "exec: WaitDelay expired before I/O complete".to_string());
         }
     }
     let [yt, ff] = texts;
@@ -356,9 +394,9 @@ pub async fn play(
     );
 
     let ff_out = ff.stdout.take().expect("piped stdout");
-    let tails_done = [
-        tail_thread(yt.stderr.take().expect("piped stderr"), yt_tail.clone()),
-        tail_thread(ff.stderr.take().expect("piped stderr"), ff_tail.clone()),
+    let tails = [
+        copy_tail(yt.stderr.take().expect("piped stderr"), yt_tail.clone()),
+        copy_tail(ff.stderr.take().expect("piped stderr"), ff_tail.clone()),
     ];
     let procs = Arc::new(Procs {
         yt: Mutex::new(yt),
@@ -439,7 +477,7 @@ pub async fn play(
     };
     let reaper = {
         let procs = procs.clone();
-        tokio::task::spawn_blocking(move || reap(&procs, grace, tails_done))
+        tokio::task::spawn_blocking(move || reap(&procs, grace, tails))
     };
     let (yt_err, ff_err) = match reaper.await {
         Ok(r) => r,
@@ -516,6 +554,52 @@ fn go_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that is gone while its child keeps the stderr pipe: Wait
+    /// returns after WaitDelay with its error, and our end of the pipe is
+    /// closed by then (music_bot_pipeline.go:587-588).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_stderr_pipe_is_given_up() {
+        let sh = |script: &str| {
+            Command::new("sh")
+                .args(["-c", script])
+                .stderr(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        // The second write, after we have closed, ends its writer.
+        let mark = std::env::temp_dir().join(format!("hichat-tail-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let held = format!(
+            "echo said >&2; (trap '' PIPE; sleep 7; echo more >&2 || touch {}) &",
+            mark.display()
+        );
+        let (mut yt, mut ff) = (sh(&held), sh("true"));
+        let tail = Tail::new(100);
+        let tails = [
+            copy_tail(yt.stderr.take().unwrap(), tail.clone()),
+            copy_tail(ff.stderr.take().unwrap(), Tail::new(100)),
+        ];
+        let procs = Arc::new(Procs {
+            yt: Mutex::new(yt),
+            ff: Mutex::new(ff),
+            reaped: AtomicBool::new(false),
+        });
+        let started = Instant::now();
+        let r = tokio::task::spawn_blocking(move || reap(&procs, REAP_GRACE, tails))
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        let want = "exec: WaitDelay expired before I/O complete".to_string();
+        assert_eq!(r, (Some(want), None));
+        assert!(took >= WAIT_DELAY && took < WAIT_DELAY + Duration::from_secs(1));
+        assert_eq!(tail.text(), "said\n");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(mark.exists(), "the pipe is still open");
+        let _ = std::fs::remove_file(&mark);
+    }
 
     /// What Go prints for a child's end (os.ProcessState.String through
     /// `ops::backup::exit_text`): the code in decimal, a Windows NTSTATUS in
