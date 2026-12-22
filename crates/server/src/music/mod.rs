@@ -18,6 +18,9 @@
 //!   service by [`LiveVoice`] (GetUserVoiceState, GetChannelParticipants).
 
 pub mod handlers;
+// The LiveKit publisher (plan-v2); not wired into MusicMedia yet.
+#[allow(dead_code)]
+mod lk;
 pub mod metadata;
 pub mod repo;
 pub mod service;
