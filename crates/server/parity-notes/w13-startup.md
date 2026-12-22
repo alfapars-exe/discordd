@@ -1,0 +1,222 @@
+# w13: startup, process log, ownership lock, pool
+
+Branch `server/w13-startup`. The Go server decides. `server/` paths are Go
+sources, `src/` paths are this crate.
+
+## Process output (item 1, 2)
+
+`contract/parity/process-log.mjs <exe> <port> [scenarios]` starts the server
+alone and records every stdout/stderr line in order, per stream, with the
+time and ids masked (time= values, slog stamps, pids, run ids, ports).
+Scenarios: normal start and graceful stop (text and JSON), LOG_LEVEL=warn, a
+request (access log), wait-then-take, refused, lost lock, migration failure,
+and `config.*`, one per bad value (LOG_LEVEL, LOG_FORMAT, SERVER_PORT,
+JWT_SECRET, ENCRYPTION_KEY, POSTGRES_MAX_OPEN_CONNS,
+POSTGRES_CONN_MAX_IDLE_SECONDS, TRUSTED_PROXIES, a non-PostgreSQL
+DATABASE_URL, sslmode without TLS, HICHAT_BACKEND_OWNER_WAIT,
+BACKUP_DAILY_KEEP, ALLOW_LIVEKIT_*, a dead database port, UPLOAD_DIR over a
+file). Go and Rust are run one after the other and the two JSON outputs are
+compared scenario by scenario: every scenario is equal.
+
+How Go prints, and where Rust does the same (`src/logx.rs`):
+
+- Before `logx.Init` (server/main.go:42-62) slog's default handler goes
+  through the standard log package to stderr: `2006/01/02 15:04:05
+  file.go:N: LEVEL msg k=v`, Info and up, LOG_LEVEL not applied yet.
+  `Rec::at("main.go:42")` carries the file:line Go prints (Lshortfile).
+  `config.go:255/274/416` are getenv warnings printed this way.
+- After Init (pkg/logx/logx.go) records go to stdout. Text:
+  `time=<RFC3339 with exactly 3 fraction digits> level= msg= k=v`; JSON:
+  RFC3339Nano with trailing zeros trimmed. LOG_FORMAT defaults to text for
+  ENVIRONMENT development/dev/local, otherwise json (config.go).
+- Quoting is slog's `needsQuoting` + `strconv.Quote`, JSON escaping is
+  slog's `appendEscapedJSONString`, lists go through encoding/json with
+  HTML escaping off, durations print as `5m0s` in text and nanoseconds in
+  JSON. `tests/logx_slog_go_vectors.jsonl` holds 236 records Go's slog
+  printed (generator: `.deps/scratch-backup/startup/vec/main.go`, outside
+  the repository) and `records_match_go_slog_output` compares them byte for
+  byte.
+- pkg/logx/pipeline.go: message 1024 bytes, string attributes 4096,
+  secret keys `***`, the 6500-byte budget only from Warn up, the app sink
+  only from Warn up and never http_access / skip_app_log /
+  service.applog* / app_log.*.
+- `logx.Fatal` (pkg/logx/fatal.go:21) logs at Error and exits 1:
+  `logx::fatal` with `.at("fatal.go:21")` for the pre-Init case.
+- The access log (server/middleware/request_logger.go:212-226): one
+  `http request` record per request with event_kind, route, request_id,
+  method, path, status, bytes, duration_ms, ip. Debug for /api/client-log,
+  /api/version, /api/health, /api/ready and */music/state below 400, and
+  Info after 2 s whatever the path (accessLogLevel). `bytes` is the body's
+  exact size hint; a streamed body without one reports its lower bound,
+  where Go counts what it wrote.
+
+Boot lines fixed (reviews/w12-linux.json for_other_agents): `starting`
+(main.go:42), `config loaded` with a raw port (main.go:49),
+`structured logging initialised` (main.go:64), the database line, the
+ownership busy/reclaim/refused/lost records (singleton.go), the FK probe
+records (database/integrity.go), the i18n records (en 75, tr 75 keys,
+checked against server/pkg/i18n/locales), the music dependency records
+(music/bootstrap.go:28-47), email disabled, the audit and collector
+records, pprof/frontend/CORS after the services start, `server listening
+addr=host:port` before the bind (main.go:474), a bind failure as
+`server error err="listen tcp ...: bind: <os text>"` (main.go:476),
+`shutting down` (main.go:487), `hub shut down connections_closed=N` and
+`server stopped gracefully` (main.go:579).
+
+Library lines. In every scenario above Go's output holds no line from a
+library: pgx is opened through its stdlib driver without a tracer or
+logger; the LiveKit server SDK prints nothing (the scenarios run with
+LIVEKIT_URL empty, as the harness does); net/http's server has no ErrorLog,
+and the standard logger would carry only `http: panic serving` and TLS
+handshake errors, which these scenarios do not cause. Rust prints no
+library line either: sqlx, hyper and the other crates log through the
+`log`/`tracing` facades, and no logger or subscriber is installed. A LiveKit-enabled
+start and a handler panic were not compared.
+
+Not ported, documented:
+
+- HICHAT_MAINTENANCE's listener (main.go:53-57): not used by any deploy
+  here; Rust ignores the variable.
+- EnsureDataExportStorage at boot (main.go:158-161): the export storage is
+  checked when an export runs.
+- The pprof BOOT_NOTE line Rust prints on stderr when pprof is requested
+  (there is no pprof in Rust); Go prints nothing extra.
+- netip.ParseAddr's text for a bad single address in TRUSTED_PROXIES:
+  prefixes are ported (bad bits / prefix length out of range), the bare
+  address form is not.
+
+## Startup database work
+
+- `pingPostgresWithRetry` (database/postgres.go, postgres_connect_error.go):
+  three attempts, a retry only for network_timeout, network_connection and
+  server_unavailable, with the Warn `PostgreSQL startup connection retry
+  attempt=N category=C` and waits of 500 ms, 1 s. Rust dials the ping with
+  its own `PgConnection` (10 s): sqlx's pool would retry a refused connect
+  until its acquire timeout and report PoolTimedOut (network_timeout, then
+  a kill by the harness), where Go reports network_connection at once.
+  `ping_retries_only_transient_failures` and
+  `a_dead_port_reads_as_network_connection` fail without it.
+  Difference: Go's ping connection goes back into the pool and becomes the
+  owner's; Rust closes it, so Rust opens one more session at boot.
+- The FK probe (database/integrity.go) binds expires_at as
+  `$4::timestamptz`: sqlx sends the text parameter in binary with OID 0,
+  which PostgreSQL rejects for a timestamptz column (22P03).
+
+## Ownership lock (item 3)
+
+Go (database/singleton.go): `db.Conn(ctx)` checks a connection out of the
+pool for good; `SELECT pg_try_advisory_lock(7341982,30)` (:50),
+`set_config('idle_session_timeout','30000',false)` (:60), busy retry 5 s
+(:77), stale reclaim of an idle `hichat` holder after 60 s (:113-139), and
+`Watch`: `time.NewTicker(1s)` (:187) running
+`SELECT EXISTS(SELECT 1 FROM pg_locks ... pid=pg_backend_pid() ...)` (:196)
+with a 5 s timeout (:177).
+
+Rust (`src/owner.rs`) now does the same on a pool connection (`acquire`
+is `pool.acquire()` detached), with the same statements, the 1 s
+`interval_at(now+1s)` probe with `MissedTickBehavior::Skip` (a ticker
+drops ticks, it does not burst) and the same error texts.
+
+`lock-handover.mjs` measures, per binary, besides the chains, refusal,
+zero wait, lost lock and orphan reclaim, a `probe` scenario: the owner
+session sampled every 50 ms for 8 s.
+
+Run 2026-12-22 (`lock-handover.mjs <go> <rust> 9910 65`): `differences: []`
+over the four chains, refuse, zero, lost, orphan and probe.
+
+| | Go | Rust |
+| --- | --- | --- |
+| statements on the owner session while serving | `set_config('idle_session_timeout', $1, false)` once, then the pg_locks EXISTS probe | the same two |
+| probe intervals (ms) | 1012 990 999 1001 1000 1002 1000 998 (spread 22) | 1009 997 998 998 1011 1003 996 998 (spread 15) |
+| owner is the server's oldest session | yes | yes |
+| owner session killed while serving | exit 1 after 526 ms, `level=ERROR msg="backend ownership lost; stopping service" component=boot`, lock free | exit 1 after 509 ms, same line, lock free |
+
+No keep-alive statement besides the probe on either side: the 1 s probe
+keeps the session well inside its own 30 s idle_session_timeout.
+
+## Pool (item 4)
+
+| setting | Go database/sql | Rust sqlx 0.8 |
+| --- | --- | --- |
+| POSTGRES_MAX_OPEN_CONNS (8, 2..256) | SetMaxOpenConns: hard cap, owner included | max_connections, owner included |
+| POSTGRES_MAX_IDLE_CONNS (= open) | SetMaxIdleConns: putConnDBLocked closes a returned connection when the idle list is full; 0 keeps none | `after_release` returns false when `num_idle() >= max_idle`: the connection is closed instead of kept. Was ignored before this branch. |
+| lifetime 30 min | SetConnMaxLifetime: checked when a connection is handed out and by the cleaner; no jitter | max_lifetime: checked on release and by the reaper; no jitter |
+| POSTGRES_CONN_MAX_IDLE_SECONDS (300, 1..1800) | SetConnMaxIdleTime: the cleaner runs every min(lifetime, idle) and closes connections idle longer | idle_timeout: the reaper runs every min(lifetime, idle) and closes connections idle longer |
+
+Neither side has lifetime jitter, so a burst of connections opened
+together expires together on both. Both close an idle connection between
+idle-time and about twice idle-time after its release (the cleaner's and
+the reaper's period). sqlx hands out the longest-idle connection and
+database/sql the most recently returned one: under light load Go keeps
+reusing one connection and lets the others age out, Rust rotates through
+them and keeps them all warm (crates/server/tools/statement-log.mjs
+`backends`). This is sqlx's queue and is not changed here.
+
+`pool-conn.mjs` now runs with POOL_OPEN=3 for both servers (both keep the
+owner in the pool) and adds `idle`: open 8, idle 2, idle time 3 s, six
+requests parked on a table lock, then the server's sessions counted every
+500 ms for 7 s (owner included).
+
+Run 2026-12-22, `POOL_OPEN=3 node contract/parity/pool-conn.mjs <exe> <port>`:
+every step equal except `idle.series`.
+
+| | before | 6 parked (sessions) | after the lock goes, every 500 ms |
+| --- | --- | --- | --- |
+| Go | 3 | 8 | 3 3 3 3 2 2 2 2 2 2 3 3 3 3 2 |
+| Rust before the fix below | 3 | 8 | 8 5 5 4 3 3 3 3 3 3 3 3 3 3 3 |
+| Rust | 3 | 8 | 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 |
+
+The first `after_release` cap read the pool's idle count. sqlx pings a
+released connection after that hook and queues it only then, so six
+released together all read the count from before the burst and all stayed
+until the reaper closed them. `IdleCap` (`src/db.rs`) counts the
+connections let through until a checkout takes one or the reaper has
+closed them (`the_idle_cap_counts_connections_on_their_way_back`).
+
+What is left is the queue order: Go lets one of its two idle connections
+age out at about 2 s (it reuses the most recently returned one, so the
+other sits unused) and opens one again when the workers need it; sqlx
+hands out the longest-idle connection, so the workers' polling keeps both
+in use and Rust stays at 3. Not changed: sqlx has no option for it.
+
+## Paths (item 5)
+
+UPLOAD_DIR is read with `var_os(..).to_string_lossy()`
+(`src/uploads/mod.rs` `upload_dir_from`). Every value that is valid UTF-8
+(all values on Windows, where Go also decodes the UTF-16 environment)
+reaches the filesystem unchanged:
+`a_utf8_upload_dir_reaches_the_filesystem_unchanged` makes the directory
+from the kept String and reads the file back through the original OsString.
+On Unix a value with bytes that are not UTF-8 is replaced with U+FFFD
+(`a_non_utf8_upload_dir_is_not_kept`), so Rust would use another
+directory where Go uses the bytes as they are. The other path settings
+(DATA_EXPORT_DIR in `src/export/mod.rs`, HICHAT_FRONTEND_DIR in
+`src/frontend.rs`, SSL_CERT_FILE/SSL_CERT_DIR) are read with
+`std::env::var(..).ok()`: a non-UTF-8 value reads as unset there and the
+default is used. Carrying OsString/PathBuf through the upload, export,
+frontend and TLS code would touch every path join and is outside this
+branch's files; not done. Windows is not affected.
+
+## Test fixes from reviews/w12-linux.json (item 6)
+
+- `a_missing_program_reads_like_go` (src/ops/backup/tests.rs) runs
+  `run_command` on an absolute missing path. `run_command` now resolves the
+  program as exec.Command does (`command_path`): a bare name through
+  LookPath; on Windows an absolute path without an extension through
+  lookExtensions, giving `exec: "<path>": executable file not found in
+  %PATH%`, and `<path>.exe` as `fork/exec <path>.exe: <ERROR_FILE_NOT_FOUND
+  text>`; on Unix `fork/exec <path>: no such file or directory`.
+- `look_path_and_run_errors_follow_go` (src/music/metadata.rs) adds a FIFO
+  with x bits, which findExecutable accepts through Eaccess (a
+  regular-file check would refuse it), writes the script, fsyncs and closes
+  it before running it, retries on `text file busy` as Go's own exec tests
+  do, and removes its directory from a drop guard.
+- `a_refused_dial_reads_like_go` (src/msgextras/fetch.rs): the safe
+  dialer's dial, factored out, against a closed loopback port:
+  `dial tcp 127.0.0.1:N: connect: connection refused` (`connectex:` and
+  the system text on Windows).
+- `a_mime_types_file_with_stray_bytes_loads` (src/landing.rs): loadMimeFile
+  on a file with 0xE9/0xFF/0xFE bytes still loads its entries.
+
+The Unix-only cases (FIFO, ETXTBSY, `no such file or directory`) were not
+run here (Windows host); they compile under `cfg(unix)`.

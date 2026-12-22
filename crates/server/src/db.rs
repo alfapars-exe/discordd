@@ -93,6 +93,8 @@ fn pool_options(
     idle_timeout: Duration,
     this: Arc<OnceLock<PgPool>>,
 ) -> PgPoolOptions {
+    let cap = Arc::new(IdleCap::new(max_idle as usize, idle_timeout));
+    let taken = cap.clone();
     PgPoolOptions::new()
         .max_connections(max_open)
         .max_lifetime(Duration::from_secs(30 * 60))
@@ -103,7 +105,9 @@ fn pool_options(
         // sqlx's default pings on every checkout: one extra round trip per
         // acquire, which doubled the hot paths' database round trips.
         .test_before_acquire(false)
-        .before_acquire(|conn, meta| {
+        .before_acquire(move |conn, meta| {
+            // Only idle connections pass here: one leaves the idle list.
+            taken.acquired();
             Box::pin(async move {
                 if needs_ping(meta.idle_for) {
                     sqlx::Connection::ping(conn).await?;
@@ -114,11 +118,62 @@ fn pool_options(
         // SetMaxIdleConns: putConnDBLocked closes a returned connection when
         // the idle list is already full (sql.go). sqlx keeps every returned
         // connection; this closes the one coming back when as many are
-        // already idle.
+        // already idle or on their way there.
         .after_release(move |_conn, _meta| {
             let idle = this.get().map_or(0, |pool| pool.num_idle());
-            Box::pin(async move { Ok(idle < max_idle as usize) })
+            let keep = cap.released(idle, std::time::Instant::now());
+            Box::pin(async move { Ok(keep) })
         })
+}
+
+/// The idle list's length as database/sql sees it. sqlx pings a released
+/// connection after `after_release` and only then queues it, so six
+/// connections released together all see the idle count from before any
+/// of them arrived (and all stayed: pool-conn.mjs `idle` measured 8
+/// sessions right after the burst where Go has 3). This counts the
+/// connections let through, in release order (sqlx hands out the oldest
+/// first), drops one per checkout of an idle connection, and forgets ones
+/// the pool no longer holds once they are older than the idle time (the
+/// reaper closed them).
+struct IdleCap {
+    max_idle: usize,
+    idle_timeout: Duration,
+    kept: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
+}
+
+impl IdleCap {
+    fn new(max_idle: usize, idle_timeout: Duration) -> Self {
+        IdleCap {
+            max_idle,
+            idle_timeout,
+            kept: Default::default(),
+        }
+    }
+
+    /// A connection comes back while `idle` are queued: keep it or not.
+    fn released(&self, idle: usize, now: std::time::Instant) -> bool {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        while kept.len() > idle
+            && kept
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= self.idle_timeout)
+        {
+            kept.pop_front();
+        }
+        if kept.len().max(idle) >= self.max_idle {
+            return false;
+        }
+        kept.push_back(now);
+        true
+    }
+
+    /// An idle connection was handed out.
+    fn acquired(&self) {
+        self.kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+    }
 }
 
 /// A connection checked out of the pool.
@@ -328,6 +383,29 @@ pub async fn probe_foreign_keys(pool: &PgPool) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SetMaxIdleConns(2) with six connections coming back at once: two are
+    // kept, as putConnDBLocked keeps two, although the pool's idle count
+    // still reads 0 for all six. A checkout frees a place; a kept one the
+    // reaper closed stops counting once it is older than the idle time.
+    #[test]
+    fn the_idle_cap_counts_connections_on_their_way_back() {
+        let t0 = std::time::Instant::now();
+        let cap = IdleCap::new(2, Duration::from_secs(3));
+        let kept: Vec<bool> = (0..6).map(|_| cap.released(0, t0)).collect();
+        assert_eq!(kept, [true, true, false, false, false, false]);
+        cap.acquired();
+        assert!(cap.released(1, t0));
+        assert!(!cap.released(2, t0));
+        // Later both were reaped: the pool holds none.
+        let later = t0 + Duration::from_secs(7);
+        assert!(cap.released(0, later));
+        assert!(cap.released(1, later));
+        assert!(!cap.released(1, later));
+        // SetMaxIdleConns(0) keeps nothing.
+        let none = IdleCap::new(0, Duration::from_secs(3));
+        assert!(!none.released(0, t0));
+    }
 
     // postgresConnectFailureCode for what a dial returns, and
     // pingPostgresWithRetry's attempts: a refused dial is retried twice, an
