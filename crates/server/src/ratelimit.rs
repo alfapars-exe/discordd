@@ -242,22 +242,20 @@ pub fn parse_trusted_proxies(raw: &str) -> Result<Vec<Prefix>, String> {
         // netip.ParsePrefix splits at the last slash (netip.go:1358-1390).
         match item.rsplit_once('/') {
             None => {
-                let addr =
-                    parse_addr(item).ok_or_else(|| format!("invalid trusted proxy IP {q}"))?;
+                // A zone is accepted here and dropped (netip.PrefixFrom).
+                let (addr, _) = crate::netip::parse_addr(item)
+                    .map_err(|e| format!("invalid trusted proxy IP {q}: {e}"))?;
                 let bits = if addr.is_ipv6() { 128 } else { 32 };
                 parsed.push(Prefix { addr, bits });
             }
             Some((addr, bits)) => {
                 let bad = |msg: &str| {
-                    if msg.is_empty() {
-                        format!("invalid trusted proxy CIDR {q}")
-                    } else {
-                        format!("invalid trusted proxy CIDR {q}: netip.ParsePrefix({q}): {msg}")
-                    }
+                    format!("invalid trusted proxy CIDR {q}: netip.ParsePrefix({q}): {msg}")
                 };
-                // ParseAddr's own messages are not ported: the error stops
-                // at the value.
-                let addr = parse_addr(addr).ok_or_else(|| bad(""))?;
+                let (addr, zone) = crate::netip::parse_addr(addr).map_err(|e| bad(&e))?;
+                if zone {
+                    return Err(bad("IPv6 zones cannot be present in a prefix"));
+                }
                 let max = if addr.is_ipv6() { 128 } else { 32 };
                 let bad_bits = || {
                     bad(&format!(

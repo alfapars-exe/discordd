@@ -47,8 +47,17 @@ pub async fn run(pool: &PgPool, cfg: &Config) {
     repair_orphaned_cosmetics(pool, &cfg.upload_dir).await;
     reset_stale_presence(pool).await;
     purge_expired_notifications(pool, gotime::now_nanos()).await;
-    if let Err(e) = crate::export::purge_expired(pool).await {
-        log!("WARN", "expired data export cleanup failed err={e}");
+    // main.go:190-195, the boot logger's.
+    let (purged, restarted) = crate::export::purge_expired(pool).await;
+    if let Err(e) = purged {
+        crate::logx::Rec::warn("boot", "expired data export cleanup failed")
+            .err("err", &e)
+            .log();
+    }
+    if let Err(e) = restarted {
+        crate::logx::Rec::warn("boot", "data export archive recovery failed")
+            .err("err", &e)
+            .log();
     }
     seed_platform_livekit(pool, cfg).await;
     bootstrap_platform_admin(pool, &cfg.admin_username).await;

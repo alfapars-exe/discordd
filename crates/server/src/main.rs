@@ -45,9 +45,11 @@ mod hub;
 mod jwt;
 mod landing;
 mod linger;
+mod listen;
 mod localtime;
 mod logx;
 mod maintenance;
+mod maintenance_mode;
 mod media;
 mod messages;
 mod migrate;
@@ -55,6 +57,7 @@ mod msgextras;
 mod music;
 mod mux;
 mod nethttp;
+mod netip;
 mod notifications;
 mod ops;
 mod owner;
@@ -178,23 +181,6 @@ fn derive_key_error(hex_key: &str) -> String {
     )
 }
 
-/// os.MkdirAll(dir, 0o750)'s error as Go prints it: `mkdir <path>: <text>`.
-/// A path that exists as a file is refused with ENOTDIR before anything is
-/// created (path.go fast path).
-fn mkdir_all(dir: &str) -> Result<(), String> {
-    match std::fs::metadata(dir) {
-        Ok(m) if m.is_dir() => return Ok(()),
-        Ok(_) => {
-            // syscall.ENOTDIR: ERROR_PATH_NOT_FOUND on Windows.
-            let enotdir = std::io::Error::from_raw_os_error(if cfg!(windows) { 3 } else { 20 });
-            return Err(format!("mkdir {dir}: {}", ops::backup::os_text(&enotdir)));
-        }
-        Err(_) => {}
-    }
-    uploads::create_upload_dir(dir)
-        .map_err(|e| format!("mkdir {dir}: {}", ops::backup::os_text(&e)))
-}
-
 /// getBoolEnv (config.go:409-419): strconv.ParseBool of the trimmed value;
 /// unset or blank keeps the fallback, anything else unparsable warns.
 fn config_bool(key: &str, fallback: bool) -> bool {
@@ -220,17 +206,29 @@ fn config_bool(key: &str, fallback: bool) -> bool {
     }
 }
 
-/// net.JoinHostPort.
-fn join_host_port(host: &str, port: i64) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
+/// SIGINT and SIGTERM before signal.Notify. Go's runtime has a handler from
+/// the start; it ends the process by the signal's default action
+/// (runtime/signal_unix.go dieFromSignal). For PID 1 the kernel ignores
+/// that action, and dieFromSignal then exits with status 2. Without a
+/// handler the kernel would drop the signal itself for PID 1, and a
+/// container stop during the ownership wait would last until SIGKILL. Any
+/// other process has the default action already.
+#[cfg(unix)]
+fn die_from_signal_as_init() -> Option<tokio::task::JoinHandle<()>> {
+    if std::process::id() != 1 {
+        return None;
     }
+    let mut signals = shutdown::Signals::install().ok()?;
+    Some(tokio::spawn(async move {
+        signals.recv().await;
+        std::process::exit(2);
+    }))
 }
 
 #[tokio::main]
 async fn main() {
+    #[cfg(unix)]
+    let early_signals = die_from_signal_as_init();
     logx::Rec::info("boot", "HiChat server starting")
         .at("main.go:42")
         .log();
@@ -301,6 +299,11 @@ async fn main() {
             None,
         );
     }
+    let host = env("SERVER_HOST").unwrap_or_else(|| "0.0.0.0".into());
+    if env("HICHAT_MAINTENANCE").as_deref() == Some("1") {
+        let err = maintenance_mode::serve(&host, port).await;
+        fatal("maintenance listener failed", &err);
+    }
     // 1b. logx.Init: from here records go to stdout at the configured level.
     logx::init(&log_level, &log_format);
     logx::Rec::bare(logx::Sev::Info, "structured logging initialised")
@@ -313,7 +316,6 @@ async fn main() {
             .unwrap_or_else(|e| fatal("invalid TRUSTED_PROXIES", &e));
     // logMusicBotDeps.
     music::log_deps();
-    let host = env("SERVER_HOST").unwrap_or_else(|| "0.0.0.0".into());
     let livekit_url = env("LIVEKIT_URL").unwrap_or_else(|| "ws://localhost:7880".into());
     let livekit_configured = env("LIVEKIT_API_KEY").is_some_and(|v| !v.is_empty())
         && env("LIVEKIT_API_SECRET").is_some_and(|v| !v.is_empty());
@@ -402,8 +404,12 @@ async fn main() {
             .log();
     }
     // 4. os.MkdirAll(cfg.Upload.Dir, 0o750), fatal on failure.
-    mkdir_all(&uploads::upload_dir_from_env())
+    let upload_dir = uploads::upload_dir_from_env();
+    ops::backup::mkdir_all(std::path::Path::new(&upload_dir), 0o750)
         .unwrap_or_else(|e| fatal("failed to create upload directory", &e));
+    // repository.EnsureDataExportStorage.
+    export::archive::ensure_storage(&upload_dir, &export::archive_dir_from_env())
+        .unwrap_or_else(|e| fatal("invalid private data export storage", &e));
     // 6. crypto.DeriveKey.
     let encryption_key =
         derive_key(&encryption_hex).unwrap_or_else(|e| fatal("invalid ENCRYPTION_KEY", &e));
@@ -663,23 +669,19 @@ async fn main() {
     // listener. Kept to the end of main: see shutdown.rs.
     let mut signals = shutdown::Signals::install()
         .unwrap_or_else(|e| fatal("could not install the signal handlers", &e.to_string()));
+    #[cfg(unix)]
+    if let Some(early) = early_signals {
+        early.abort();
+    }
     // srv.ListenAndServe in its goroutine, after "server listening"
     // (main.go:474-476): a listen failure is logx.Fatal("server", …).
-    let addr = join_host_port(&host, port);
+    let addr = format!("{host}:{port}"); // cfg.Server.Addr()
     logx::Rec::info("boot", "server listening")
         .str("addr", &addr)
         .log();
-    let listen_fatal = |text: String| -> ! {
-        logx::fatal(
-            "server",
-            "server error",
-            Some(&format!("listen tcp {addr}: {text}")),
-        )
-    };
-    let port = u16::try_from(port).unwrap_or_else(|_| listen_fatal("address: invalid port".into()));
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+    let listener = listen::tcp(&addr)
         .await
-        .unwrap_or_else(|e| listen_fatal(format!("bind: {}", ops::backup::os_text(&e))));
+        .unwrap_or_else(|e| logx::fatal("server", "server error", Some(&e)));
     // Every request carries its connection's linger::Peer: the address and
     // the deadlines web::entry reports to. `http` is the http.Server's
     // Shutdown and Close; the listener keeps accepting until then, so the
@@ -876,28 +878,6 @@ mod tests {
         }
     }
 
-    // os.MkdirAll over an existing file: ENOTDIR before anything is made
-    // (Go 1.27.5 on Windows: "mkdir <path>: " + ERROR_PATH_NOT_FOUND's text).
-    #[test]
-    fn mkdir_all_over_a_file_reads_like_go() {
-        let dir = std::env::temp_dir().join(format!("w13-mkdir-{}", std::process::id()));
-        std::fs::write(&dir, b"x").unwrap();
-        let path = dir.to_str().unwrap().to_string();
-        let err = mkdir_all(&path).unwrap_err();
-        let _ = std::fs::remove_file(&dir);
-        let enotdir = if cfg!(windows) { 3 } else { 20 };
-        assert_eq!(
-            err,
-            format!(
-                "mkdir {path}: {}",
-                ops::backup::os_text(&std::io::Error::from_raw_os_error(enotdir))
-            )
-        );
-        if cfg!(unix) {
-            assert!(err.ends_with(": not a directory"), "{err}");
-        }
-    }
-
     #[test]
     fn log_format_defaults_by_environment() {
         assert_eq!(default_log_format("production"), "json");
@@ -905,8 +885,6 @@ mod tests {
         assert_eq!(default_log_format("dev"), "text");
         assert_eq!(default_log_format("local"), "text");
         assert_eq!(default_log_format("Dev"), "json");
-        assert_eq!(join_host_port("::1", 9), "[::1]:9");
-        assert_eq!(join_host_port("127.0.0.1", 9), "127.0.0.1:9");
     }
 
     #[test]

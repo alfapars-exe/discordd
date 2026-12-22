@@ -408,9 +408,9 @@ fn not_a_directory() -> String {
     }
 }
 
-/// os.MkdirAll(path, 0o750) with the *PathError text Go gives: the
+/// os.MkdirAll(path, mode) with the *PathError text Go gives: the
 /// directory that could not be made, then the system's reason.
-fn mkdir_all(path: &Path) -> Result<(), String> {
+pub(crate) fn mkdir_all(path: &Path, mode: u32) -> Result<(), String> {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_dir() => return Ok(()),
         Ok(_) => {
@@ -422,15 +422,17 @@ fn mkdir_all(path: &Path) -> Result<(), String> {
         && !parent.as_os_str().is_empty()
         && parent != path
     {
-        mkdir_all(parent)?;
+        mkdir_all(parent, mode)?;
     }
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o750);
+        builder.mode(mode);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     match builder.create(path) {
         Ok(()) => Ok(()),
         // Someone else made it meanwhile.
@@ -636,7 +638,7 @@ impl Backup {
         let meta = BTreeMap::from([("db_only".to_string(), "false".to_string())]);
         (self.inner.sink)(Event::Info("backup cycle started", meta));
 
-        if let Err(e) = mkdir_all(Path::new(&cfg.work_dir)) {
+        if let Err(e) = mkdir_all(Path::new(&cfg.work_dir), 0o750) {
             self.fail("workdir mkdir", &e);
             return;
         }

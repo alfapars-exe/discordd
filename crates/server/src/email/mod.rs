@@ -123,7 +123,9 @@ impl Sender {
             return None;
         }
         let base = env("RESEND_BASE_URL").unwrap_or_else(|| "https://api.resend.com/".into());
-        eprintln!("INFO email service enabled from={from}");
+        crate::logx::Rec::info("boot", "email service enabled")
+            .str("from", &from)
+            .log();
         Some(Sender {
             client: resend::Client::new(&key, &base),
             from_email: from,

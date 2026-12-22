@@ -730,7 +730,7 @@ static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
 pub fn init(token: &str) {
     let client = (!token.is_empty()).then(|| Client::new(token));
     if client.is_some() {
-        eprintln!("INFO service.metrics Hetzner Cloud API enabled");
+        crate::logx::Rec::info("service.metrics", "Hetzner Cloud API enabled").log();
     }
     let _ = CLIENT.set(client);
 }

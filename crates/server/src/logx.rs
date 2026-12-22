@@ -165,7 +165,7 @@ pub fn claim_request_error() -> bool {
 
 /// r.URL.Path: the request path with its %XX escapes decoded; invalid
 /// UTF-8 becomes U+FFFD as pkg.SafeLogString makes it.
-fn unescape_path(raw: &str) -> String {
+pub(crate) fn unescape_path(raw: &str) -> String {
     let b = raw.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

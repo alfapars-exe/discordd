@@ -624,17 +624,17 @@ fn the_runner_kills_the_child_on_cancel_and_at_the_limit() {
 fn directories_are_made_like_mkdirall() {
     let dir = scratch();
     let deep = dir.join("a").join("b").join("c");
-    assert_eq!(mkdir_all(&deep), Ok(()));
+    assert_eq!(mkdir_all(&deep, 0o750), Ok(()));
     assert!(deep.is_dir());
-    assert_eq!(mkdir_all(&deep), Ok(()));
+    assert_eq!(mkdir_all(&deep, 0o750), Ok(()));
     let file = dir.join("file");
     std::fs::write(&file, b"x").expect("file");
     assert_eq!(
-        mkdir_all(&file),
+        mkdir_all(&file, 0o750),
         Err(format!("mkdir {}: {}", file.display(), not_a_directory()))
     );
     assert_eq!(
-        mkdir_all(&file.join("x").join("y")),
+        mkdir_all(&file.join("x").join("y"), 0o750),
         Err(format!("mkdir {}: {}", file.display(), not_a_directory()))
     );
     // syscall.ENOTDIR: a fixed text on Unix, the system's message for

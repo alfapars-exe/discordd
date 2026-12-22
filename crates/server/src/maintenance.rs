@@ -101,9 +101,16 @@ async fn sweep(pool: &PgPool) {
             ),
         );
     }
-    if let Err(e) = crate::export::purge_expired(pool).await {
-        eprintln!("ERROR maintenance expired data export cleanup failed: {e}");
-        maintenance_error("expired data export cleanup failed", &e);
+    let (purged, restarted) = crate::export::purge_expired(pool).await;
+    if let Err(e) = purged {
+        crate::logx::Rec::error("maintenance", "expired data export cleanup failed")
+            .err("err", &e)
+            .log();
+    }
+    if let Err(e) = restarted {
+        crate::logx::Rec::error("maintenance", "data export archive worker recovery failed")
+            .err("err", &e)
+            .log();
     }
     match sqlx::query("DELETE FROM link_previews WHERE fetched_at < $1::timestamptz")
         .bind(link_preview_cutoff(gotime::now_nanos()))

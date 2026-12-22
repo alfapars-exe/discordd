@@ -28,14 +28,6 @@ pub struct Uploads {
     pub cleanup: std::sync::Arc<cleanup::Cleanup>,
 }
 
-/// os.MkdirAll(dir, 0o750): an empty path is an error.
-pub fn create_upload_dir(dir: &str) -> std::io::Result<()> {
-    if dir.is_empty() {
-        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-    }
-    std::fs::create_dir_all(dir)
-}
-
 impl Uploads {
     pub fn new(upload_dir: String) -> Self {
         Uploads {
@@ -212,7 +204,7 @@ mod tests {
             .into_os_string();
         let kept = upload_dir_from(Some(raw.clone()));
         assert_eq!(std::ffi::OsStr::new(&kept), raw.as_os_str());
-        create_upload_dir(&kept).unwrap();
+        crate::ops::backup::mkdir_all(std::path::Path::new(&kept), 0o750).unwrap();
         std::fs::write(std::path::Path::new(&kept).join("f"), b"x").unwrap();
         let found = std::fs::read(std::path::Path::new(&raw).join("f"));
         let _ = std::fs::remove_dir_all(&base);

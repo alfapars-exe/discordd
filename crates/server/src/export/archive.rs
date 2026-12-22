@@ -109,11 +109,24 @@ pub fn ensure_storage(upload_dir: &str, archive_dir: &str) -> R<()> {
     if upload_dir.trim().is_empty() || archive_dir.trim().is_empty() {
         return Err("upload and export directories are required".into());
     }
-    std::fs::create_dir_all(archive_dir).map_err(|e| format!("create export directory: {e}"))?;
+    crate::ops::backup::mkdir_all(std::path::Path::new(archive_dir), 0o700)
+        .map_err(|e| format!("create export directory: {e}"))?;
     let info = std::fs::symlink_metadata(archive_dir)
         .map_err(|e| format!("stat export directory: {e}"))?;
     if !info.is_dir() || info.file_type().is_symlink() {
         return Err("export directory must be a real directory".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(archive_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| {
+                format!(
+                    "restrict export directory permissions: chmod {archive_dir}: {}",
+                    crate::ops::backup::os_text(&e)
+                )
+            },
+        )?;
     }
     let abs = |p: &str| -> PathBuf {
         let p = std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));

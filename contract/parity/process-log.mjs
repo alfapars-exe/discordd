@@ -21,6 +21,12 @@
 //                migration is removed, so it runs again on existing tables
 //   portBusy     another listener holds SERVER_PORT: the bind fails after
 //                the boot (main.go:476 `server error`)
+//   providers    RESEND_* and HETZNER_API_TOKEN set (to values never used):
+//                the two "enabled" records
+//   families     SERVER_HOST=0.0.0.0: which loopback addresses answer, and
+//                the client address the access log names for each
+//   maintenance  HICHAT_MAINTENANCE=1: the maintenance listener's answers,
+//                raw, its families, and its listen failures
 // Only the time, process ids, the port and the run directory are masked.
 // Usage: node contract/parity/process-log.mjs <server-exe> <port> [scenarios,comma,separated]
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and
@@ -28,12 +34,13 @@
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { join, resolve } from "node:path";
 import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
 
 const [exe, port, onlyArg] = process.argv.slice(2);
-const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration", "portBusy"];
+const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration", "portBusy", "providers", "families", "maintenance"];
 const only = new Set((onlyArg ?? all.join(",")).split(","));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const container = process.env.HICHAT_E2E_PG_CONTAINER;
@@ -185,9 +192,85 @@ try {
       // category-only failure.
       deadDb: { DATABASE_URL: url.replace(/@([^/:]+):\d+\//, "@$1:1/") },
       uploadDirIsFile: { UPLOAD_DIR: "server.log" },
+      uploadDirUnderFile: { UPLOAD_DIR: "server.log/a/b" },
+      uploadDirEmpty: { UPLOAD_DIR: "" },
+      exportDirIsFile: { DATA_EXPORT_DIR: "server.log" },
+      exportDirEmpty: { DATA_EXPORT_DIR: "" },
+      exportDirInUploads: { UPLOAD_DIR: "data/uploads", DATA_EXPORT_DIR: "data/uploads/exports" },
+      proxyName: { TRUSTED_PROXIES: "localhost" },
+      proxyShort: { TRUSTED_PROXIES: "10.0.0.1, 1.2.3" },
+      proxyV6: { TRUSTED_PROXIES: "1::2::3/64" },
+      proxyZone: { TRUSTED_PROXIES: "fe80::1%eth0/64" },
+      portTooBig: { SERVER_PORT: "70000" },
+      portNegative: { SERVER_PORT: "-1" },
+      hostV6Bare: { SERVER_HOST: "::1" },
+      // TEST-NET-3: no local interface has it.
+      hostNotLocal: { SERVER_HOST: "203.0.113.9" },
     };
     out.config = {};
     for (const [name, env] of Object.entries(bad)) out.config[name] = await run(env, { timeoutMs: 30000 });
+  }
+  if (only.has("providers")) {
+    out.providers = await run({ RESEND_API_KEY: "re_parity", RESEND_FROM: "no-reply@parity.test",
+      RESEND_BASE_URL: "http://127.0.0.1:1/", HETZNER_API_TOKEN: "parity-token" });
+  }
+  const families = async (path) => {
+    const got = {};
+    for (const host of ["127.0.0.1", "[::1]"]) {
+      got[host] = await fetch(`http://${host}:${port}${path}`).then((r) => r.status, (e) => e.cause?.code ?? e.message);
+    }
+    return got;
+  };
+  if (only.has("families")) {
+    out.families = {};
+    for (const host of ["0.0.0.0", "", "localhost"]) {
+      let answers;
+      const r = await run({ SERVER_HOST: host }, {
+        during: async (_p, _text, healthy) => {
+          for (let i = 0; i < 600 && !healthy(); i++) await sleep(100);
+          answers = await families("/api/version?x=1");
+          answers.refused = await families("/api/users/me");
+        },
+      });
+      out.families[host || "empty"] = { answers, ...r };
+    }
+  }
+  if (only.has("maintenance")) {
+    // Raw exchanges: what the client sees byte for byte, Date masked.
+    const raw = (text) => new Promise((done) => {
+      const s = connect(Number(port), "127.0.0.1");
+      let got = "";
+      s.on("data", (d) => { got += d; });
+      s.on("error", (e) => done(`error ${e.code}`));
+      s.on("close", () => done(got.replace(/Date: [^\r]+/gi, "Date: <T>").replace(/^[A-Za-z-]+(?=: )/gm, (n) => n.toLowerCase())
+        .split("\r\n\r\n").map((part, i) => (i ? part : part.split("\r\n").sort().join("\n"))).join("\n\n")));
+      s.write(text);
+    });
+    const ask = (line, rest = "") => raw(`${line} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n${rest || "\r\n"}`);
+    let answers;
+    const r = await run({ HICHAT_MAINTENANCE: "1", SERVER_HOST: "0.0.0.0", LOG_FORMAT: "json" }, {
+      stopAfterHealthy: false,
+      during: async (proc, _text, healthy) => {
+        for (let i = 0; i < 600 && !healthy(); i++) await sleep(100);
+        const began = Date.now();
+        const slowHead = await raw("GET /api/health HTTP/1.1\r\nHost: x\r\n");
+        const slowMs = Date.now() - began;
+        answers = {
+          families: await families("/api/health"),
+          health: await ask("GET /api/health"), escaped: await ask("GET /api/he%61lth?x=1"), head: await ask("HEAD /api/health"),
+          post: await ask("POST /api/health", "Content-Length: 2\r\n\r\nhi"), root: await ask("GET /"),
+          ready: await ask("GET /api/ready"), options: await ask("OPTIONS /api/health", "Origin: http://a\r\n\r\n"),
+          badEscape: (await ask("GET /%zz")).split("\n")[0].slice(0, 40),
+          slowHead, slowHeadClosed: slowMs > 4500 && slowMs < 7000 ? "after 5 s" : `${slowMs} ms`,
+        };
+        proc.stdin.write("kill\n");
+      },
+    });
+    delete r.exit; // killed by the script
+    out.maintenance = { answers, ...r };
+    out.maintenance.zero = await run({ HICHAT_MAINTENANCE: "true", DATABASE_URL: "x" }, { timeoutMs: 30000 });
+    out.maintenance.badPort = await run({ HICHAT_MAINTENANCE: "1", SERVER_PORT: "70000" }, { timeoutMs: 30000 });
+    out.maintenance.notLocal = await run({ HICHAT_MAINTENANCE: "1", SERVER_HOST: "203.0.113.9" }, { timeoutMs: 30000 });
   }
   if (only.has("migration")) {
     const first = q(`SELECT filename FROM postgres_schema_migrations ORDER BY filename LIMIT 1`);
