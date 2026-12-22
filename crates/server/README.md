@@ -17,25 +17,55 @@ sqlx 0.9.0 (postgres, rustls-ring). `livekit-api` 0.10.0 is cached for later.
 ### libwebrtc (the music bot's audio, 2026-12-22)
 
 The music bot publishes its audio with the `livekit` crate (0.10.0), which
-links a prebuilt libwebrtc (tag `webrtc-a545de4`). Its licences are in
-`LICENSE-MUSIC-AUDIO`.
+links a prebuilt libwebrtc (tag `webrtc-a545de4`). What the archive contains
+and under which licences is in `LICENSE-MUSIC-AUDIO`.
 
-- The build script of `webrtc-sys-build` downloads the archive for the target
-  (`webrtc-<os>-<arch>-release.zip` from the releases of
-  github.com/livekit/rust-sdks) unless `LK_CUSTOM_WEBRTC` names a directory
-  that already holds it. An offline build needs `LK_CUSTOM_WEBRTC`.
+- **Fetch it first, and always build with `LK_CUSTOM_WEBRTC`:**
+
+  ```sh
+  export LK_CUSTOM_WEBRTC="$(node tools/fetch-libwebrtc.mjs)"
+  cargo build --release
+  ```
+
+  `tools/fetch-libwebrtc.mjs` downloads the archive of this machine
+  (`webrtc-win-x64-release.zip` or `webrtc-linux-x64-release.zip`, from the
+  releases of github.com/livekit/rust-sdks), checks it against the SHA-256
+  in `libwebrtc.sha256`, unpacks it into `.libwebrtc/` and prints the
+  directory. `--dest` chooses another place, `--zip` takes an archive that
+  is already on disk; a second run finds the unpacked directory and
+  downloads nothing.
+- **Without `LK_CUSTOM_WEBRTC` the build reaches the network.** The build
+  script of `webrtc-sys-build` downloads the archive by itself, without any
+  integrity check, whenever `LK_CUSTOM_WEBRTC` is unset *or names a
+  directory that does not exist*; `cargo --offline` does not stop it.
+  `contract/with-rust-server.mjs` therefore refuses to build without it.
+- When `Cargo.lock` moves to another `webrtc-sys-build`, the tag changes:
+  renew the tag and the hashes in `libwebrtc.sha256` (the script stops until
+  they match the lock file).
 - **Windows:** the archive uses the static MSVC runtime, so
   `.cargo/config.toml` sets `+crt-static` (without it the link fails with
   LNK2038). Only release builds were made (`cargo build --release`); a debug
   build was not tried.
 - **Linux (untested):** clang++ 21 or later (`CXX`), pkg-config and the glib
   headers (`libglib2.0-dev`); see `.github/workflows/rust-server.yml`.
-- The test tools (`cargo build --release --examples`, sources in
-  `tools/music-audio/`) need cmake for libopus. In a deep checkout on Windows
-  the Visual Studio generator runs into the 260-character path limit; set
-  `CMAKE_GENERATOR=Ninja` with ninja on PATH.
+- **The test tools are a crate of their own**, `tools/music-audio/` (stand-ins
+  for yt-dlp and ffmpeg, and a LiveKit listener), with its own `Cargo.lock`.
+  Building, testing and linting the server needs neither cmake nor libopus;
+  the tools do (`cmake`, for libopus):
+
+  ```sh
+  cd tools/music-audio && cargo build --release   # same LK_CUSTOM_WEBRTC
+  ```
+
+  In a deep checkout on Windows cmake runs into the 260-character path
+  limit (the compiler check fails with C1083). Use a short target directory
+  (`CARGO_TARGET_DIR=C:/t/music-tools`, then `MUSIC_AUDIO_TOOLS` for the
+  scripts) and, with the Visual Studio generator, `CMAKE_GENERATOR=Ninja`
+  with ninja on PATH.
 - `contract/parity/music-audio.mjs` runs the bot against a LiveKit server of
-  your own; `parity-notes/music.md` says what it covers.
+  your own and `contract/parity/music-join.mjs` its join when the media
+  cannot connect; `parity-notes/music.md` says what they cover and how the
+  LiveKit container is started.
 
 ## Kept identical to Go
 

@@ -11,7 +11,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -23,6 +23,13 @@ if (!process.env.HICHAT_E2E_POSTGRES_DSN) throw new Error("set HICHAT_E2E_POSTGR
 // Release build: bcrypt at cost 12 is several times slower unoptimised, which
 // shifts the rate-limit windows the auth suite measures (Retry-After).
 const crate = join(root, "crates", "server");
+// The build script of webrtc-sys downloads a prebuilt libwebrtc by itself,
+// unverified, when LK_CUSTOM_WEBRTC is unset or names a missing directory,
+// also under --offline. crates/server/tools/fetch-libwebrtc.mjs fetches and
+// verifies it and prints the directory.
+if (!process.env.LK_CUSTOM_WEBRTC || !existsSync(process.env.LK_CUSTOM_WEBRTC)) {
+  throw new Error("set LK_CUSTOM_WEBRTC to the directory crates/server/tools/fetch-libwebrtc.mjs prints (crates/server/README.md)");
+}
 const built = spawnSync("cargo", ["build", "--offline", "--quiet", "--release"], { cwd: crate, stdio: "inherit" });
 if (built.status !== 0) throw new Error("cargo build failed");
 const exe = join(crate, "target", "release", process.platform === "win32" ? "hichat-server.exe" : "hichat-server");

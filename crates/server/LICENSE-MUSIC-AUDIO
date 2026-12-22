@@ -3,34 +3,130 @@ Third-party software of the music bot's audio (crates/server/src/music/)
 The music bot publishes its audio with the LiveKit Rust SDK, which links a
 prebuilt libwebrtc. Nothing of these projects is copied into this
 repository: the crates come from crates.io through Cargo.lock, and the
-libwebrtc archive is fetched by the build script of the webrtc-sys-build
-crate (or taken from LK_CUSTOM_WEBRTC). Their code is linked into the
-server binary, so a distributed binary carries their notices.
+libwebrtc archive is fetched by tools/fetch-libwebrtc.mjs, which checks it
+against the SHA-256 in libwebrtc.sha256. Their code is linked statically
+into the server binary, so a distributed binary carries their notices.
+
+The Go server has none of this in its binary: its media stack is pion
+(MIT), and it runs ffmpeg as a separate program. The port brings the code
+listed in section 1 into the server binary itself.
 
 1. libwebrtc (prebuilt, tag webrtc-a545de4, from the releases of
    github.com/livekit/rust-sdks)
 
-   WebRTC itself is under a 3-clause BSD licence ("Copyright (c) 2011, The
-   WebRTC project authors") with an additional patent grant. The archive's
-   LICENSE.md (about 200 KB) holds that text and the licences of what is
-   built into it: abseil-cpp, boringssl, compiler-rt, dav1d, ffmpeg, fft,
-   fiat, g711, g722, libaom, libc++, libjpeg_turbo, libsrtp, libvpx,
-   libyuv, nasm, ooura, openh264, opus, perfetto, pffft, protobuf, rnnoise,
-   spl_sqrt_floor and zlib. All are permissive except ffmpeg: its section
-   reproduces the GPL (2, 3) and LGPL (2.1, 3) texts, and FFmpeg is LGPL
-   2.1 or later unless it is configured with GPL parts. Which parts this
-   archive was configured with has not been checked here (its args.gn says
-   rtc_use_h264 = true and ffmpeg_branding = "Chrome"). That file must
-   accompany a binary distribution of the server.
+   What follows was read from the two archives this project uses, on
+   2026-12-22: webrtc-win-x64-release.zip and webrtc-linux-x64-release.zip
+   (hashes in libwebrtc.sha256). "Present" and "absent" mean that the
+   symbol or string is or is not in the static library (lib/webrtc.lib,
+   89,350,204 bytes; lib/libwebrtc.a, 85,545,546 bytes). The two archives
+   gave the same answers except where a difference is named. This is a
+   description of the files, not legal advice.
+
+   a. The archive's own notice file
+
+   LICENSE.md (about 200 KB) holds the licence of WebRTC itself, a
+   3-clause BSD licence ("Copyright (c) 2011, The WebRTC project authors")
+   with an additional patent grant, and one section for each component
+   built into the library: abseil-cpp, boringssl, compiler-rt (Windows
+   archive only), dav1d, ffmpeg, fft, fiat, g711, g722, libaom, libc++,
+   libc++abi, libjpeg_turbo, libsrtp, libvpx, libyuv, llvm-libc, nasm,
+   ooura, openh264, opus, perfetto, pffft, protobuf, rnnoise,
+   spl_sqrt_floor and zlib. SHA-256 of LICENSE.md:
+     Windows  118329b312ed24efd1ae1a7b16c1ce51f7890d30ddc7e7075a04a9cd30c096c2
+     Linux    d9bec96179757b639f1db9bf8b607b66ab27756b3827e03eaec87c6dc5958723
+   All sections are permissive licences except ffmpeg's, which reproduces
+   the GPL (2, 3) and LGPL (2.1, 3) texts without saying which applies to
+   this build.
+
+   b. FFmpeg, as it is built into the library
+
+   - The library carries FFmpeg's own licence strings: "libavcodec license:
+     LGPL version 2.1 or later", and the same for libavformat and
+     libavutil. FFmpeg prints "GPL version 2 or later" there when it is
+     configured with --enable-gpl, and "nonfree and unredistributable"
+     with --enable-nonfree.
+   - Absent: the configure switches --enable-gpl, --enable-nonfree and
+     --enable-version3, and the GPL or non-free libraries FFmpeg can wrap
+     (x264, x265, fdk-aac, lame).
+   - Present FFmpeg decoders: H.264, AAC, MP3, Vorbis, FLAC, PCM (s16le)
+     and the libopus wrapper. Absent: HEVC, VP8, VP9, Theora, MPEG-4 and
+     H.263 decoders, and an AAC encoder.
+   - FFmpeg revision string: git-2026-05-18-f9a9429269.
+   - args.gn (both archives): rtc_use_h264 = true,
+     ffmpeg_branding = "Chrome". Chromium's "Chrome" branding is what adds
+     the H.264 and AAC decoders to its FFmpeg build. The Linux archive
+     also sets rtc_use_h265 = true (no HEVC decoder is in its FFmpeg).
+
+   So the FFmpeg in these archives is an LGPL 2.1-or-later build, not a
+   GPL one, and it is linked statically.
+
+   c. OpenH264
+
+   The OpenH264 encoder is present (WelsCreateSVCEncoder); its decoder is
+   not (WelsCreateDecoder is absent; H.264 is decoded by FFmpeg). The
+   source is under a 2-clause BSD licence (Cisco). Cisco's statement that
+   it pays the H.264 patent royalties applies to the binaries Cisco
+   itself distributes, not to a copy compiled from source into another
+   product, which is what this library contains.
+
+   d. What reaches the server binary
+
+   The Windows hichat-server.exe built from this crate (release, 50 MB)
+   contains FFmpeg code (the strings "avcodec_open2 error: " and
+   "H.264 decoder not found." among others), OpenH264 encoder strings and
+   libaom strings: the linker keeps these parts although the server never
+   handles video. The music bot uses only the Opus encoder, SRTP, ICE/DTLS
+   and the frame encryption; it decodes nothing.
+
+   e. What follows from these facts, and the open decision
+
+   - LICENSE.md of the archive must accompany a binary distribution of
+     the server (BSD and the other permissive licences ask for their
+     notices; the LGPL asks for its text and a notice that the library is
+     used).
+   - The LGPL (2.1, section 6) lets a program that links the library
+     statically be distributed under other terms only if the recipient
+     can modify the library and relink: the program's source or object
+     files must be available for that, the terms must allow modification
+     for the recipient's own use and reverse engineering to debug such
+     modifications, and the library's source must be offered. A
+     distribution under the AGPL-3.0 with complete source meets the
+     relinking condition by itself. A closed distribution under the
+     project's commercial licence does not meet it by itself.
+   - H.264 and AAC are covered by patent pools. The server never encodes
+     or decodes either, but the code is in the binary.
+
+   Options, none of them taken here:
+   1. Keep the prebuilt archive; ship LICENSE.md with every binary; decide
+      what the commercial licence says about the LGPL part (for example
+      that third-party components keep their own licences, and how a
+      licensee gets a relinkable form of the server).
+   2. Build libwebrtc from source without the proprietary codecs
+      (rtc_use_h264 = false and Chromium's free-codec FFmpeg branding, or
+      no FFmpeg at all) and point LK_CUSTOM_WEBRTC at that build. This
+      removes the H.264/AAC code and can remove FFmpeg; it needs a
+      Chromium build chain, hashes of its own, and a check that the
+      webrtc-sys crate still links against such a build. Not tried.
+   3. Keep the media stack out of the server binary (a separate helper
+      program for the bot's audio), so that the server itself links none
+      of it. This is a design change and was not looked at further.
+
+   COMMERCIAL-LICENSE.md and LICENSE are unchanged. Which option to take,
+   and whether the commercial licence needs a clause for third-party
+   components, is the project owner's decision.
 
 2. Crates added to Cargo.lock for it
 
    The licence is the one each crate declares in its manifest; the texts
-   are in the crate sources. "tests" marks crates that only the test
-   tools use (crates/server/tools/music-audio: the stand-in ffmpeg
-   encodes Ogg/Opus with libopus); they are not part of the server
-   binary. libopus_sys builds libopus (BSD 3-clause, Xiph.Org and
-   others) from the sources inside the crate.
+   are in the crate sources. These are the crates in the server's
+   Cargo.lock.
+
+   The test tools (crates/server/tools/music-audio, a crate of its own
+   with its own Cargo.lock) are not part of the server binary. Beyond
+   crates listed here they use cmake 0.1.58 (MIT OR Apache-2.0),
+   libopus_sys 0.3.3 (MIT) and opus2 0.4.0 (MIT OR Apache-2.0);
+   libopus_sys builds libopus (BSD 3-clause, Xiph.Org and others) from
+   the sources inside the crate.
 
    android_system_properties 0.1.6     MIT OR Apache-2.0
    anstyle 1.0.14                      MIT OR Apache-2.0
@@ -46,7 +142,6 @@ server binary, so a distributed binary carries their notices.
    clap 4.6.7                          MIT OR Apache-2.0
    clap_builder 4.6.7                  MIT OR Apache-2.0
    clap_lex 1.1.1                      MIT OR Apache-2.0
-   cmake 0.1.58                        MIT OR Apache-2.0  (tests)
    codespan-reporting 0.13.1           Apache-2.0
    combine 4.6.9                       MIT
    compression-codecs 0.4.47           MIT OR Apache-2.0
@@ -85,7 +180,6 @@ server binary, so a distributed binary carries their notices.
    jobserver 0.1.35                    MIT OR Apache-2.0
    lazy_static 1.5.1                   MIT OR Apache-2.0
    libloading 0.8.9                    ISC
-   libopus_sys 0.3.3                   MIT  (tests)
    libwebrtc 0.3.55                    Apache-2.0
    link-cplusplus 1.0.12               MIT OR Apache-2.0
    linux-raw-sys 0.12.1                Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
@@ -116,7 +210,6 @@ server binary, so a distributed binary carries their notices.
    objc2-ui-kit 0.3.2                  Zlib OR Apache-2.0 OR MIT
    objc2-user-notifications 0.3.2      Zlib OR Apache-2.0 OR MIT
    openssl-probe 0.2.2                 MIT OR Apache-2.0
-   opus2 0.4.0                         MIT OR Apache-2.0  (tests)
    os_info 3.15.0                      MIT
    pbjson 0.9.0                        MIT
    pbjson-build 0.9.0                  MIT
