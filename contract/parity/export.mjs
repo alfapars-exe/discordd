@@ -109,6 +109,8 @@ try {
   await sleep(3000);
   const okId = ok.json?.data?.id;
   out.archiveReady = job(await call("GET", `/api/users/me/data-exports/${okId}`, undefined, as("alice")));
+  // io.Copy to a HEAD request: only the access log (below) shows the bytes.
+  await fetch(`http://127.0.0.1:${port}/api/users/me/data-exports/${okId}/attachments`, { method: "HEAD", headers: as("alice") });
   const zr = await fetch(`http://127.0.0.1:${port}/api/users/me/data-exports/${okId}/attachments`, { headers: as("alice") });
   const zip = Buffer.from(await zr.arrayBuffer());
   out.archiveHead = [zr.status, zr.headers.get("content-type"), mask(zr.headers.get("content-disposition") ?? "").replace(okId.slice(0, 12), "ID12"), zr.headers.get("cache-control"), zr.headers.get("content-length") === String(zip.length)];
@@ -191,4 +193,6 @@ try {
 } catch (e) {
   out.crash = String(e.stack);
 }
+await new Promise((r) => setTimeout(r, 300));
+out.accessLog = h.accessLog(/data-exports\/[^/]+\//);
 h.done(out);

@@ -382,7 +382,7 @@ pub(crate) fn go_writes(
     let (mut chunks, buf) = buffer_writes(writes);
     let head = method == "HEAD";
     if head {
-        crate::logx::wrote_to_head(writes.iter().map(|w| w.len()).sum());
+        crate::logx::handler_wrote(writes.iter().map(|w| w.len()).sum());
     }
     let body = if chunks.is_empty() {
         if !head || !buf.is_empty() {
@@ -401,6 +401,9 @@ pub(crate) fn go_writes(
     } else if head {
         no_body(method)
     } else {
+        if method == "CONNECT" {
+            crate::logx::handler_wrote(writes.iter().map(|w| w.len()).sum());
+        }
         if !buf.is_empty() {
             chunks.push(Bytes::from(buf));
         }
@@ -871,7 +874,10 @@ fn connect_answer(request: &mut Request, mut res: Response<Body>) -> Response<Bo
         return res;
     }
     let (mut parts, body) = res.into_parts();
-    parts.headers.remove(header::CONTENT_LENGTH);
+    // A body of unknown length (go_writes) was counted where it was made.
+    let length = parts.headers.remove(header::CONTENT_LENGTH);
+    let length = length.and_then(|v| v.to_str().ok()?.parse().ok());
+    crate::logx::handler_wrote(length.unwrap_or(0));
     parts.headers.remove(header::TRANSFER_ENCODING);
     if let Some(upgrade) = request
         .extensions_mut()
@@ -1726,6 +1732,32 @@ mod tests {
         // The index as built, not the rewritten one.
         assert_eq!(body(empty).await, b"<a href=\"./x\">x</a>");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // statusRecorder.bytes for what the answer itself does not carry.
+    #[tokio::test]
+    async fn the_access_log_counts_what_a_handler_wrote() {
+        let over = vec![b'x'; 2049];
+        for (method, writes, want) in [
+            ("HEAD", vec![&b"ab"[..], b"cd"], 4),
+            ("HEAD", vec![&over[..]], 2049),
+            ("GET", vec![b"ab"], 2),
+            ("GET", vec![&over[..]], 2049),
+            ("CONNECT", vec![b"ab"], 2),
+            ("CONNECT", vec![&over[..]], 2049),
+        ] {
+            let request = crate::logx::Request::new("rid".into(), method, "/");
+            let res = crate::logx::scope(request.clone(), async {
+                let mut res = go_writes(method, StatusCode::OK, HeaderMap::new(), &writes);
+                if method == "CONNECT" {
+                    res = connect_answer(&mut Request::new(Body::empty()), res);
+                }
+                crate::logx::count_body(res)
+            })
+            .await;
+            body(res).await;
+            assert_eq!(request.bytes(), want, "{method} {}", writes.len());
+        }
     }
 
     /// net/http's framing of an answer to CONNECT.

@@ -539,4 +539,6 @@ try {
 } catch (e) {
   out.error = String(e?.stack ?? e);
 }
+await new Promise((r) => setTimeout(r, 300));
+out.accessLog = h.accessLog(/^\S+ "?\/(?!api\/)/);
 h.done(out);

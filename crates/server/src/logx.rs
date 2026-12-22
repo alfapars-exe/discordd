@@ -83,6 +83,10 @@ impl Request {
     pub fn add_bytes(&self, n: u64) {
         self.bytes.fetch_add(n, Ordering::SeqCst);
     }
+    /// statusRecorder.bytes.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::SeqCst)
+    }
     /// pkg.RequestElapsedMillis.
     pub fn elapsed_ms(&self) -> u128 {
         self.started.elapsed().as_millis()
@@ -141,7 +145,7 @@ pub fn access_log(request: &Request, status: u16) {
         .str("method", &request.method)
         .str("path", &request.path)
         .raw("status", status)
-        .raw("bytes", request.bytes.load(Ordering::SeqCst))
+        .raw("bytes", request.bytes())
         .raw("duration_ms", elapsed.as_millis())
         .str("ip", request.ip.get().map(String::as_str).unwrap_or(""))
         .log();
@@ -154,10 +158,10 @@ pub fn set_route(method: &str, pattern: &str) {
     }
 }
 
-/// Body bytes Go's handler writes to a HEAD request, which net/http counts
-/// for it and drops (chunkWriter.Write), where this server builds an empty
-/// body instead.
-pub fn wrote_to_head(n: usize) {
+/// Body bytes Go's handler writes that are not in this server's answer: a
+/// HEAD's, which net/http takes and drops (chunkWriter.Write), and those
+/// that follow the answer to a CONNECT on the bare connection.
+pub fn handler_wrote(n: usize) {
     if let Some(r) = current() {
         r.add_bytes(n as u64);
     }
@@ -1284,7 +1288,7 @@ mod tests {
             })
             .await;
             to_bytes(res.into_body(), 100).await.unwrap();
-            assert_eq!(req.bytes.load(Ordering::SeqCst), want);
+            assert_eq!(req.bytes(), want);
         }
     }
 

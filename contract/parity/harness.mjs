@@ -77,6 +77,10 @@ export async function open(exe, port, opts = {}) {
     let json = null; try { json = JSON.parse(text); } catch {}
     return { status: r.status, json, text, retry: r.headers.get("retry-after"), type: r.headers.get("content-type"), cache: r.headers.get("cache-control") };
   };
+  // RequestLogger's records whose "METHOD path" matches, as "METHOD path
+  // status bytes", sorted: the byte count is what the handler wrote, for a HEAD too.
+  const accessLog = (re) => [...log().matchAll(/ msg="http request" .*? method=(\S+) path=("(?:[^"\\]|\\.)*"|\S+) status=(\d+) bytes=(\d+) /g)]
+    .filter((m) => re.test(`${m[1]} ${m[2]}`)).map((m) => anon(m.slice(1, 5).join(" "))).sort();
   const users = {};
   let n = 0;
   const register = async (names) => {
@@ -93,5 +97,5 @@ export async function open(exe, port, opts = {}) {
   const tables = () => q(`SELECT string_agg(t.tablename || '=' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', t.schemaname, t.tablename), false, true, '')))[1]::text, ',' ORDER BY t.tablename) FROM pg_tables t WHERE t.schemaname='public' AND t.tablename <> 'app_logs'`);
   // The child server keeps the event loop alive: end the run explicitly.
   const done = (out) => { if (out !== undefined) console.log(JSON.stringify(out, null, 1)); process.exit(0); };
-  return { q, call, label, anon, users, register, as, tables, done, restart, log, runDir, base, proc: () => server };
+  return { q, call, label, anon, users, register, as, tables, done, restart, log, accessLog, runDir, base, proc: () => server };
 }
