@@ -637,3 +637,75 @@ fn directories_are_made_like_mkdirall() {
     assert_eq!(reason, "not a directory");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// syscall.Signal.String() on the platform's table (zerrors_*.go).
+#[test]
+fn signals_have_go_names() {
+    // The numbers every Unix shares.
+    for (n, name) in [
+        (1, "hangup"),
+        (2, "interrupt"),
+        (3, "quit"),
+        (4, "illegal instruction"),
+        (8, "floating point exception"),
+        (9, "killed"),
+        (11, "segmentation fault"),
+        (13, "broken pipe"),
+        (14, "alarm clock"),
+        (15, "terminated"),
+    ] {
+        assert_eq!(signal_name(n), name, "{n}");
+    }
+    #[cfg(target_os = "linux")]
+    for (n, name) in [
+        (5, "trace/breakpoint trap"),
+        (6, "aborted"),
+        (7, "bus error"),
+        (10, "user defined signal 1"),
+        (12, "user defined signal 2"),
+        (16, "stack fault"),
+        (17, "child exited"),
+        (24, "CPU time limit exceeded"),
+        (25, "file size limit exceeded"),
+        (31, "bad system call"),
+    ] {
+        assert_eq!(signal_name(n), name, "{n}");
+    }
+    #[cfg(target_os = "macos")]
+    for (n, name) in [
+        (6, "abort trap"),
+        (10, "bus error"),
+        (12, "bad system call"),
+        (30, "user defined signal 1"),
+        (31, "user defined signal 2"),
+    ] {
+        assert_eq!(signal_name(n), name, "{n}");
+    }
+    // Outside the table: "signal N".
+    for n in [0, 32, 64, -1] {
+        assert_eq!(signal_name(n), format!("signal {n}"));
+    }
+}
+
+/// A killed `hf` (exec.CommandContext's cancel) reads "signal: killed".
+/// Unix only: not run on Windows, where a process has no signals.
+#[cfg(unix)]
+#[test]
+fn a_killed_child_reads_as_its_signal() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("sleep");
+    child.kill().expect("kill");
+    assert_eq!(exit_text(child.wait().expect("wait")), "signal: killed");
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("sleep");
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("kill");
+    assert!(status.success());
+    assert_eq!(exit_text(child.wait().expect("wait")), "signal: terminated");
+}

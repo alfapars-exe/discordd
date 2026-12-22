@@ -57,7 +57,7 @@ pub struct Config {
 }
 
 /// strconv.Atoi with its error text.
-fn atoi(s: &str) -> Result<i64, String> {
+pub(crate) fn atoi(s: &str) -> Result<i64, String> {
     crate::media::limits::parse_int64(s)
         .map_err(|e| e.replacen("strconv.ParseInt", "strconv.Atoi", 1))
 }
@@ -149,17 +149,7 @@ fn exit_text(status: std::process::ExitStatus) -> String {
     {
         use std::os::unix::process::ExitStatusExt;
         if let Some(signal) = status.signal() {
-            let name = match signal {
-                1 => "hangup".to_string(),
-                2 => "interrupt".to_string(),
-                3 => "quit".to_string(),
-                6 => "aborted".to_string(),
-                9 => "killed".to_string(),
-                11 => "segmentation fault".to_string(),
-                13 => "broken pipe".to_string(),
-                15 => "terminated".to_string(),
-                n => format!("signal {n}"),
-            };
+            let name = signal_name(signal);
             let core = if status.core_dumped() {
                 " (core dumped)"
             } else {
@@ -175,6 +165,107 @@ fn exit_text(status: std::process::ExitStatus) -> String {
         }
         Some(code) => format!("exit status {code}"),
         None => "exit status -1".into(),
+    }
+}
+
+/// syscall.Signal.String(): the name from the platform's signal table
+/// (zerrors_linux_*.go, the same on amd64 and arm64; zerrors_darwin_*.go),
+/// "signal N" for a number the table does not name.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn signal_name(signal: i32) -> String {
+    #[cfg(target_os = "linux")]
+    const SIGNALS: [&str; 32] = [
+        "",
+        "hangup",
+        "interrupt",
+        "quit",
+        "illegal instruction",
+        "trace/breakpoint trap",
+        "aborted",
+        "bus error",
+        "floating point exception",
+        "killed",
+        "user defined signal 1",
+        "segmentation fault",
+        "user defined signal 2",
+        "broken pipe",
+        "alarm clock",
+        "terminated",
+        "stack fault",
+        "child exited",
+        "continued",
+        "stopped (signal)",
+        "stopped",
+        "stopped (tty input)",
+        "stopped (tty output)",
+        "urgent I/O condition",
+        "CPU time limit exceeded",
+        "file size limit exceeded",
+        "virtual timer expired",
+        "profiling timer expired",
+        "window changed",
+        "I/O possible",
+        "power failure",
+        "bad system call",
+    ];
+    #[cfg(target_os = "macos")]
+    const SIGNALS: [&str; 32] = [
+        "",
+        "hangup",
+        "interrupt",
+        "quit",
+        "illegal instruction",
+        "trace/BPT trap",
+        "abort trap",
+        "EMT trap",
+        "floating point exception",
+        "killed",
+        "bus error",
+        "segmentation fault",
+        "bad system call",
+        "broken pipe",
+        "alarm clock",
+        "terminated",
+        "urgent I/O condition",
+        "suspended (signal)",
+        "suspended",
+        "continued",
+        "child exited",
+        "stopped (tty input)",
+        "stopped (tty output)",
+        "I/O possible",
+        "cputime limit exceeded",
+        "filesize limit exceeded",
+        "virtual timer expired",
+        "profiling timer expired",
+        "window size changes",
+        "information request",
+        "user defined signal 1",
+        "user defined signal 2",
+    ];
+    // Any other system: the numbers every Unix shares.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const SIGNALS: [&str; 16] = [
+        "",
+        "hangup",
+        "interrupt",
+        "quit",
+        "illegal instruction",
+        "",
+        "",
+        "",
+        "floating point exception",
+        "killed",
+        "",
+        "segmentation fault",
+        "",
+        "broken pipe",
+        "alarm clock",
+        "terminated",
+    ];
+    match usize::try_from(signal).ok().and_then(|n| SIGNALS.get(n)) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => format!("signal {signal}"),
     }
 }
 
