@@ -72,14 +72,51 @@ pub fn init(voice: Voice) -> Arc<Voice> {
     if VOICE.set(v.clone()).is_ok() {
         fanout::start(v.pool.clone());
         ops::start_activity_writer(v.clone());
-        lifecycle::start_orphan_sweep(v.clone());
-        lifecycle::start_afk_checker(v.clone());
+        let sweeps = vec![
+            lifecycle::start_orphan_sweep(v.clone()),
+            lifecycle::start_afk_checker(v.clone()),
+        ];
+        *MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner()) = sweeps;
     }
     v
 }
 
-/// ShutdownVoiceSessions, on a graceful stop.
+/// The orphan sweep and the AFK checker.
+static MAINTENANCE: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// StopMaintenance: both sweeps are cancelled, then both are waited for.
+/// Sessions in rooms are untouched.
+pub async fn stop_maintenance() {
+    let sweeps = std::mem::take(&mut *MAINTENANCE.lock().unwrap_or_else(|e| e.into_inner()));
+    for sweep in &sweeps {
+        sweep.abort();
+    }
+    for sweep in sweeps {
+        let _ = sweep.await;
+    }
+}
+
+/// registerVoiceCallbacks' stop function: the voice activity writer drains.
+pub async fn stop_activity_writer() {
+    ops::stop_activity_writer().await;
+}
+
+/// ShutdownVoiceStateFanout.
+pub async fn shutdown_fanout() {
+    fanout::shutdown().await;
+}
+
+/// ShutdownUsageProducers.
+pub async fn shutdown_usage_producers() {
+    lifecycle::usage_producers_wait().await;
+}
+
+/// ShutdownVoiceSessions, on a graceful stop: StopMaintenance and
+/// ShutdownUsageProducers again (both are no-ops by then), then every
+/// remaining session is credited and evicted.
 pub async fn shutdown() {
+    stop_maintenance().await;
+    shutdown_usage_producers().await;
     if let Some(v) = get() {
         v.shutdown().await;
     }

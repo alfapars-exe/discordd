@@ -419,6 +419,7 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     };
     let csp = app.csp.clone();
     let rid = request_id.clone();
+    let stats_turn = &turn;
     let mut response = if socket {
         match AssertUnwindSafe(dispatch(app, request, request_id))
             .catch_unwind()
@@ -456,8 +457,9 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
                     )
                 }
             };
-            // RequestLogger's HTTPStatsSink: every request it logs.
-            crate::ops::http_stats::observe(res.status().as_u16());
+            // RequestLogger's HTTPStatsSink: every request it logs, timed
+            // to the end of its response.
+            crate::ops::http_stats::observe(stats_turn, res.status().as_u16());
             if res.status().is_server_error() {
                 crate::logx::unreported(res.status().as_u16());
             }
@@ -673,10 +675,18 @@ fn hands_on(route: &Route, refused: bool, ported: bool) -> bool {
 /// here, so `entry`'s catch_unwind answers 500 and records it as before.
 async fn detached(work: HandlerFuture) -> Response<Body> {
     let task = match crate::logx::current() {
-        Some(req) => tokio::spawn(crate::logx::scope(req, work)),
+        Some(req) => tokio::spawn(crate::logx::scope(
+            req,
+            crate::ops::http_stats::handler(work),
+        )),
         None => tokio::spawn(work),
     };
-    match task.await {
+    // Dropped while waiting: the client went away, and the handler's end
+    // makes the request's HTTP-window observation.
+    let waiting = crate::ops::http_stats::Waiting::new();
+    let joined = task.await;
+    waiting.done();
+    match joined {
         Ok(res) => res,
         Err(e) => match e.try_into_panic() {
             Ok(payload) => std::panic::resume_unwind(payload),

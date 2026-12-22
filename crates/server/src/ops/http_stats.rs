@@ -12,6 +12,7 @@
 use crate::goresp::json_string;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
 
 /// latencyBounds, in milliseconds; a twelfth bucket holds what is slower.
@@ -167,15 +168,86 @@ fn with<R>(f: impl FnOnce(&mut Aggregator) -> R) -> R {
     f(guard.get_or_insert_with(Aggregator::default))
 }
 
-/// RequestLogger's sink call for the request in scope: its matched route
-/// pattern ("unmatched" without one), the answer's status and the time
-/// since the request started.
-pub fn observe(status: u16) {
+/// What a request carries for its one observation (a field of
+/// `logx::Request`, which the handler's own task shares).
+#[derive(Default)]
+pub struct Slot {
+    /// The handler's answer, once it has one (0 before).
+    status: AtomicU16,
+    /// Nobody waits for the handler any more: the client went away.
+    abandoned: AtomicBool,
+    observed: AtomicBool,
+}
+
+/// RequestLogger's sink call, once per request: its matched route pattern
+/// ("unmatched" without one), the answer's status and the time since the
+/// request started.
+fn record(request: &crate::logx::Request, status: u16) {
+    if request.stats.observed.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let elapsed = request.elapsed();
+    with(|a| a.observe_request(request.route(), status, elapsed));
+}
+
+/// The observation of the request in scope, made where RequestLogger makes
+/// it: when `next.ServeHTTP` has returned, which in Go is after the handler
+/// wrote its whole body. Here that is the moment the response's last byte
+/// is on the socket (`turn`'s end), or the moment the connection is lost
+/// while it is being written.
+pub fn observe(turn: &crate::linger::Turn, status: u16) {
     let Some(request) = crate::logx::current() else {
         return;
     };
-    let elapsed = request.elapsed();
-    with(|a| a.observe_request(request.route(), status, elapsed));
+    turn.at_end(Box::new(move || record(&request, status)));
+}
+
+/// Wraps a handler that runs in its own task (`web::detached`): when it
+/// ends after its request was abandoned, the observation is made here, as
+/// Go's middleware makes it when a handler returns to a client that is gone.
+pub async fn handler<F>(work: F) -> axum::http::Response<axum::body::Body>
+where
+    F: std::future::Future<Output = axum::http::Response<axum::body::Body>>,
+{
+    let response = work.await;
+    if let Some(request) = crate::logx::current() {
+        let status = response.status().as_u16();
+        request.stats.status.store(status, Ordering::SeqCst);
+        if request.stats.abandoned.load(Ordering::SeqCst) {
+            record(&request, status);
+        }
+    }
+    response
+}
+
+/// Held by the request while it waits for its handler's task. Dropped
+/// before `done`, the request was abandoned (hyper dropped it with the
+/// connection) and the handler's end makes the observation.
+pub struct Waiting(Option<std::sync::Arc<crate::logx::Request>>);
+
+impl Waiting {
+    pub fn new() -> Waiting {
+        Waiting(crate::logx::current())
+    }
+
+    /// The handler's answer arrived; the request goes on to its response.
+    pub fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let Some(request) = self.0.take() else {
+            return;
+        };
+        request.stats.abandoned.store(true, Ordering::SeqCst);
+        // The handler ended in the same instant: its answer is known.
+        let status = request.stats.status.load(Ordering::SeqCst);
+        if status != 0 {
+            record(&request, status);
+        }
+    }
 }
 
 /// The process-wide window, reset.
@@ -188,6 +260,101 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    /// (requests, 5xx) the process-wide window holds for one route.
+    fn seen(route: &str) -> (i64, i64) {
+        with(|a| {
+            a.routes
+                .get(route)
+                .map_or((0, 0), |r| (r.requests, r.errors))
+        })
+    }
+
+    fn request(pattern: &str) -> std::sync::Arc<crate::logx::Request> {
+        crate::logx::Request::new("rid".into(), "TEST", pattern)
+    }
+
+    type Answer = axum::http::Response<axum::body::Body>;
+
+    fn answer(status: u16) -> Answer {
+        let mut response = Answer::new(axum::body::Body::empty());
+        *response.status_mut() = axum::http::StatusCode::from_u16(status).unwrap();
+        response
+    }
+
+    /// RequestLogger observes a request the client abandoned when its
+    /// handler returns: once, with the handler's status.
+    #[tokio::test]
+    async fn an_abandoned_request_is_observed_when_its_handler_ends() {
+        let pattern = "/stats-abandoned";
+        let route = format!("TEST {pattern}");
+        let req = request(pattern);
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let waiting = crate::logx::scope(req.clone(), async {
+            crate::logx::set_route("TEST", pattern);
+            Waiting::new()
+        })
+        .await;
+        // The handler's own task, sharing the request (web::detached).
+        let task = tokio::spawn(crate::logx::scope(
+            req.clone(),
+            handler(async move {
+                let _ = gate.await;
+                answer(503)
+            }),
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // hyper drops the request: the client is gone.
+        drop(waiting);
+        assert_eq!(seen(&route), (0, 0), "not before the handler returns");
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap().status().as_u16(), 503);
+        assert_eq!(seen(&route), (1, 1));
+        // Nothing observes it a second time.
+        record(&req, 200);
+        assert_eq!(seen(&route), (1, 1));
+    }
+
+    /// The handler ended just before the request was dropped (its answer
+    /// was never taken): still one observation.
+    #[tokio::test]
+    async fn a_request_dropped_after_its_handler_ended_is_observed_once() {
+        let pattern = "/stats-late-drop";
+        let route = format!("TEST {pattern}");
+        let req = request(pattern);
+        let waiting = crate::logx::scope(req.clone(), async {
+            crate::logx::set_route("TEST", pattern);
+            Waiting::new()
+        })
+        .await;
+        let done = crate::logx::scope(req.clone(), handler(async { answer(200) })).await;
+        assert_eq!(done.status().as_u16(), 200);
+        assert_eq!(seen(&route), (0, 0));
+        drop(waiting);
+        assert_eq!(seen(&route), (1, 0));
+    }
+
+    /// A request that is answered is observed at the end of its response
+    /// (here: no connection, so at once), not when its handler returns, and
+    /// its handler's end adds nothing.
+    #[tokio::test]
+    async fn an_answered_request_is_observed_once_at_its_end() {
+        let pattern = "/stats-answered";
+        let route = format!("TEST {pattern}");
+        let req = request(pattern);
+        crate::logx::scope(req.clone(), async {
+            crate::logx::set_route("TEST", pattern);
+            let waiting = Waiting::new();
+            let response = handler(async { answer(500) }).await;
+            assert_eq!(seen(&route), (0, 0), "the handler's return is not the end");
+            waiting.done();
+            let mut bare = axum::extract::Request::new(axum::body::Body::empty());
+            let turn = crate::linger::Turn::begin(&mut bare);
+            observe(&turn, response.status().as_u16());
+        })
+        .await;
+        assert_eq!(seen(&route), (1, 1));
+    }
 
     #[test]
     fn window_numbers_follow_go() {

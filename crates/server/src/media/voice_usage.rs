@@ -12,7 +12,7 @@ const TICK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// StartVoiceUsageDelivery: a ticker every second; each tick applies up to
 /// 32 credits, stopping at the first error or when none is left.
-pub fn start(pool: PgPool) {
+pub fn start(pool: PgPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
         loop {
@@ -36,7 +36,7 @@ pub fn start(pool: PgPool) {
             })
             .await;
         }
-    });
+    })
 }
 
 /// ApplyNextVoiceUsageCredit: one pending credit added to its month and

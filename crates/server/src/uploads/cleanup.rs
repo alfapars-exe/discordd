@@ -4,9 +4,10 @@
 //! every minute, each pass bounded to 30 s; /api/health reports its status
 //! as `checks.account_asset_cleanup`.
 
+use crate::export::pgcancel::Session;
 use crate::gotime;
 use crate::web::App;
-use sqlx::{PgPool, Row};
+use sqlx::{Connection, Row};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -83,8 +84,16 @@ impl Cleanup {
     }
 }
 
+impl Cleanup {
+    /// The worker ended (the stop function `Start` returned was called):
+    /// `status.Running = false`, which /api/health reports.
+    pub fn stopped(&self) {
+        self.update(|s| s.running = false);
+    }
+}
+
 /// AccountAssetCleanup.Start: the first pass now, then once a minute.
-pub fn start(app: Arc<App>) {
+pub fn start(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     let cleanup = app.uploads.cleanup.clone();
     cleanup.update(|s| {
         s.running = true;
@@ -100,11 +109,19 @@ pub fn start(app: Arc<App>) {
             let unix = (now / 1_000_000_000) as i64;
             // The pass counts into `result` as it goes. When the bound
             // expires Go's RunOnce returns what it had counted so far with
-            // the context's error: the step in flight is abandoned (its
-            // transaction rolls back) and is not counted.
+            // the context's error, and the step in flight is not counted.
+            // Its statement does not stay behind on the server: pgx cancels
+            // it and closes the connection, so the transaction rolls back
+            // and its locks (the advisory lock every pass takes first) are
+            // free for the next pass. `Session::abort` does the same.
             let mut result = CleanupResult::default();
+            let mut db = Session::new(&pool);
             let outcome =
-                tokio::time::timeout(PASS_BOUND, run_once(&pool, &dir, unix, &mut result)).await;
+                tokio::time::timeout(PASS_BOUND, run_once(&mut db, &dir, unix, &mut result)).await;
+            match outcome {
+                Err(_) => db.abort(),
+                Ok(_) => drop(db),
+            }
             let failed = !matches!(outcome, Ok(None));
             let checked = gotime::now_nanos();
             cleanup.update(|s| {
@@ -131,14 +148,15 @@ pub fn start(app: Arc<App>) {
                 .forward();
             }
         }
-    });
+    })
 }
 
 /// RunOnce: counts each finished URL into `result` and returns the error
 /// that stopped the pass, if any. The caller bounds the pass; when it drops
-/// this future, `result` holds the URLs finished until then.
+/// this future, `result` holds the URLs finished until then and `db` the
+/// connection the pass was using.
 async fn run_once(
-    pool: &PgPool,
+    db: &mut Session,
     dir: &str,
     now: i64,
     result: &mut CleanupResult,
@@ -153,12 +171,12 @@ async fn run_once(
         }
         Ok(_) => {}
     }
-    let urls = match due(pool, now).await {
+    let urls = match due(db, now).await {
         Ok(u) => u,
         Err(e) => return Some(e.to_string()),
     };
     for url in urls {
-        match process(pool, dir, &url, now).await {
+        match process(db, dir, &url, now).await {
             Ok(Outcome::Removed) => result.removed += 1,
             Ok(Outcome::Referenced) => result.referenced += 1,
             Ok(Outcome::Retry) => result.retry += 1,
@@ -170,13 +188,13 @@ async fn run_once(
 }
 
 /// Due: at most 25 queued URLs whose next attempt is due.
-async fn due(pool: &PgPool, now: i64) -> Result<Vec<String>, sqlx::Error> {
+async fn due(db: &mut Session, now: i64) -> Result<Vec<String>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT file_url FROM account_asset_cleanup WHERE completed_at IS NULL AND next_attempt_at<=$1 ORDER BY requested_at,file_url LIMIT $2",
     )
     .bind(now)
     .bind(25i64)
-    .fetch_all(pool)
+    .fetch_all(db.conn().await?)
     .await?;
     rows.iter().map(|r| r.try_get::<String, _>(0)).collect()
 }
@@ -205,9 +223,9 @@ const REFERENCES: &str = "SELECT EXISTS(SELECT 1 FROM users WHERE hichat_ascii_l
 
 /// Process: claim the URL under the advisory lock, keep it while anything
 /// references it, else retire it, remove the file and mark it complete.
-async fn process(pool: &PgPool, dir: &str, url: &str, now: i64) -> Result<Outcome, String> {
+async fn process(db: &mut Session, dir: &str, url: &str, now: i64) -> Result<Outcome, String> {
     let s = |e: sqlx::Error| e.to_string();
-    let mut tx = pool.begin().await.map_err(s)?;
+    let mut tx = db.conn().await.map_err(s)?.begin().await.map_err(s)?;
     sqlx::query("SELECT pg_advisory_xact_lock(7341982002)")
         .execute(&mut *tx)
         .await
@@ -255,7 +273,7 @@ async fn process(pool: &PgPool, dir: &str, url: &str, now: i64) -> Result<Outcom
     )
     .bind(now)
     .bind(url)
-    .execute(pool)
+    .execute(db.conn().await.map_err(s)?)
     .await
     {
         Ok(_) => Ok(Outcome::Removed),

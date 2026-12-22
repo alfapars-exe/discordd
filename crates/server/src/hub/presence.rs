@@ -28,6 +28,8 @@ pub(super) struct Debouncer {
 struct DebounceState {
     timers: HashMap<String, tokio::task::AbortHandle>,
     gens: HashMap<String, u64>,
+    /// stopAll ran: nothing is scheduled or cancelled any more.
+    stopped: bool,
 }
 
 impl Debouncer {
@@ -38,6 +40,9 @@ impl Debouncer {
     /// schedule: replaces a pending timer for the user.
     fn schedule(&'static self, user: &str) {
         let mut st = self.lock();
+        if st.stopped {
+            return;
+        }
         if let Some(t) = st.timers.remove(user) {
             t.abort();
         }
@@ -51,7 +56,7 @@ impl Debouncer {
             tokio::time::sleep(OFFLINE_GRACE).await;
             {
                 let mut st = self.lock();
-                if st.gens.get(&owned).copied() != Some(gen_) {
+                if st.stopped || st.gens.get(&owned).copied() != Some(gen_) {
                     return;
                 }
                 st.timers.remove(&owned);
@@ -62,12 +67,27 @@ impl Debouncer {
     }
 
     fn current(&self, user: &str, gen_: u64) -> bool {
-        self.lock().gens.get(user).copied() == Some(gen_)
+        let st = self.lock();
+        !st.stopped && st.gens.get(user).copied() == Some(gen_)
+    }
+
+    /// stopAll: closes the debouncer for good and cancels every pending
+    /// offline transition. A transition already under way stops at its next
+    /// `current` check.
+    pub(super) fn stop_all(&self) {
+        let mut st = self.lock();
+        st.stopped = true;
+        for (_, timer) in st.timers.drain() {
+            timer.abort();
+        }
     }
 
     /// cancel: whether a timer was pending.
     fn cancel(&self, user: &str) -> bool {
         let mut st = self.lock();
+        if st.stopped {
+            return false;
+        }
         *st.gens.entry(user.to_string()).or_default() += 1;
         match st.timers.remove(user) {
             Some(t) => {
@@ -309,5 +329,43 @@ pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
         } else if visibly_online(&user) {
             online_friends::notify_online_presence(&pool, &user, visibly_online).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// presenceOfflineDebouncer.stopAll: pending transitions are dropped,
+    /// and schedule, cancel and current are dead afterwards.
+    #[tokio::test]
+    async fn stop_all_drops_pending_transitions_for_good() {
+        let d: &'static Debouncer = Box::leak(Box::new(Debouncer::default()));
+        d.schedule("u1");
+        d.schedule("u2");
+        assert_eq!(d.lock().timers.len(), 2);
+        assert!(d.current("u1", 1));
+        // A reconnect cancels one of them.
+        assert!(d.cancel("u2"));
+        assert!(!d.cancel("u2"));
+        let pending = d.lock().timers["u1"].clone();
+        d.stop_all();
+        assert!(d.lock().timers.is_empty());
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            pending.is_finished(),
+            "the pending transition was cancelled"
+        );
+        // Stopped for good.
+        assert!(!d.current("u1", 1));
+        d.schedule("u3");
+        assert!(d.lock().timers.is_empty());
+        assert!(!d.cancel("u1"));
+        assert_eq!(
+            d.lock().gens.get("u1"),
+            Some(&1),
+            "cancel after the stop changes nothing"
+        );
     }
 }

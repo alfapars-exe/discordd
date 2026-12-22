@@ -1794,7 +1794,7 @@ fn is_408(buf: &[u8]) -> bool {
 }
 
 /// fmt's %q of a byte slice: strconv.Quote, a byte that is not UTF-8 as \xNN.
-fn go_quote_bytes(bytes: &[u8]) -> String {
+pub(crate) fn go_quote_bytes(bytes: &[u8]) -> String {
     let mut out = String::from("\"");
     for chunk in bytes.utf8_chunks() {
         let quoted = crate::social::go_quote(chunk.valid());

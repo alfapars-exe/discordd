@@ -51,13 +51,17 @@ pub struct Config {
     pub enabled: bool,
     pub hf_token: String,
     pub hf_bucket: String,
-    pub interval: Duration,
+    /// cfg.Backup.Interval: a time.Duration, in nanoseconds. Go computes it
+    /// as `time.Duration(n) * time.Hour` (or `* time.Minute`), which wraps
+    /// for a value of 2562048 hours or more, so it can come out small,
+    /// zero or negative; this keeps Go's number.
+    pub interval: i64,
     pub upload_dir: String,
     pub work_dir: String,
 }
 
 /// strconv.Atoi with its error text.
-fn atoi(s: &str) -> Result<i64, String> {
+pub(crate) fn atoi(s: &str) -> Result<i64, String> {
     crate::media::limits::parse_int64(s)
         .map_err(|e| e.replacen("strconv.ParseInt", "strconv.Atoi", 1))
 }
@@ -72,12 +76,14 @@ impl Config {
         let hours = atoi(&or("BACKUP_INTERVAL_HOURS", "1"))
             .map_err(|e| format!("invalid BACKUP_INTERVAL_HOURS: {e}"))?
             .max(1);
-        let mut interval = Duration::from_secs((hours as u64).saturating_mul(3600));
+        const HOUR: i64 = 3_600_000_000_000;
+        const MINUTE: i64 = 60_000_000_000;
+        let mut interval = hours.wrapping_mul(HOUR);
         let minutes = or("BACKUP_INTERVAL_MINUTES", "");
         if !minutes.is_empty() {
             let m = atoi(&minutes).map_err(|e| format!("invalid BACKUP_INTERVAL_MINUTES: {e}"))?;
             if m >= 15 {
-                interval = Duration::from_secs((m as u64).saturating_mul(60));
+                interval = m.wrapping_mul(MINUTE);
             }
         }
         let keep = or("BACKUP_DAILY_KEEP", "");
@@ -143,23 +149,14 @@ pub struct Invocation {
 /// cmd.CombinedOutput(): the output, and the error text if it failed.
 type Runner = Arc<dyn Fn(Invocation) -> (Vec<u8>, Option<String>) + Send + Sync>;
 
-/// (*os.ProcessState).String() for a failed exit.
-fn exit_text(status: std::process::ExitStatus) -> String {
+/// (*os.ProcessState).String() for a failed exit, which is also the text
+/// of the *exec.ExitError cmd.Run returns.
+pub(crate) fn exit_text(status: std::process::ExitStatus) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
         if let Some(signal) = status.signal() {
-            let name = match signal {
-                1 => "hangup".to_string(),
-                2 => "interrupt".to_string(),
-                3 => "quit".to_string(),
-                6 => "aborted".to_string(),
-                9 => "killed".to_string(),
-                11 => "segmentation fault".to_string(),
-                13 => "broken pipe".to_string(),
-                15 => "terminated".to_string(),
-                n => format!("signal {n}"),
-            };
+            let name = signal_name(signal);
             let core = if status.core_dumped() {
                 " (core dumped)"
             } else {
@@ -175,6 +172,107 @@ fn exit_text(status: std::process::ExitStatus) -> String {
         }
         Some(code) => format!("exit status {code}"),
         None => "exit status -1".into(),
+    }
+}
+
+/// syscall.Signal.String(): the name from the platform's signal table
+/// (zerrors_linux_*.go, the same on amd64 and arm64; zerrors_darwin_*.go),
+/// "signal N" for a number the table does not name.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn signal_name(signal: i32) -> String {
+    #[cfg(target_os = "linux")]
+    const SIGNALS: [&str; 32] = [
+        "",
+        "hangup",
+        "interrupt",
+        "quit",
+        "illegal instruction",
+        "trace/breakpoint trap",
+        "aborted",
+        "bus error",
+        "floating point exception",
+        "killed",
+        "user defined signal 1",
+        "segmentation fault",
+        "user defined signal 2",
+        "broken pipe",
+        "alarm clock",
+        "terminated",
+        "stack fault",
+        "child exited",
+        "continued",
+        "stopped (signal)",
+        "stopped",
+        "stopped (tty input)",
+        "stopped (tty output)",
+        "urgent I/O condition",
+        "CPU time limit exceeded",
+        "file size limit exceeded",
+        "virtual timer expired",
+        "profiling timer expired",
+        "window changed",
+        "I/O possible",
+        "power failure",
+        "bad system call",
+    ];
+    #[cfg(target_os = "macos")]
+    const SIGNALS: [&str; 32] = [
+        "",
+        "hangup",
+        "interrupt",
+        "quit",
+        "illegal instruction",
+        "trace/BPT trap",
+        "abort trap",
+        "EMT trap",
+        "floating point exception",
+        "killed",
+        "bus error",
+        "segmentation fault",
+        "bad system call",
+        "broken pipe",
+        "alarm clock",
+        "terminated",
+        "urgent I/O condition",
+        "suspended (signal)",
+        "suspended",
+        "continued",
+        "child exited",
+        "stopped (tty input)",
+        "stopped (tty output)",
+        "I/O possible",
+        "cputime limit exceeded",
+        "filesize limit exceeded",
+        "virtual timer expired",
+        "profiling timer expired",
+        "window size changes",
+        "information request",
+        "user defined signal 1",
+        "user defined signal 2",
+    ];
+    // Any other system: the numbers every Unix shares.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const SIGNALS: [&str; 16] = [
+        "",
+        "hangup",
+        "interrupt",
+        "quit",
+        "illegal instruction",
+        "",
+        "",
+        "",
+        "floating point exception",
+        "killed",
+        "",
+        "segmentation fault",
+        "",
+        "broken pipe",
+        "alarm clock",
+        "terminated",
+    ];
+    match usize::try_from(signal).ok().and_then(|n| SIGNALS.get(n)) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => format!("signal {signal}"),
     }
 }
 
@@ -250,7 +348,7 @@ fn run_command(inv: Invocation) -> (Vec<u8>, Option<String>) {
 }
 
 /// A system error's own text, as Go prints an errno.
-fn os_text(e: &std::io::Error) -> String {
+pub(crate) fn os_text(e: &std::io::Error) -> String {
     let text = e.to_string();
     let text = match text.rfind(" (os error ") {
         Some(i) => text[..i].to_string(),
@@ -408,7 +506,7 @@ impl Backup {
         self.line(format!(
             "enabled bucket={} interval={}",
             cfg.hf_bucket,
-            crate::duration::format_go(cfg.interval)
+            crate::duration::format_go_nanos(cfg.interval)
         ));
         let this = self.clone();
         let handle = tokio::spawn(async move {
@@ -418,7 +516,17 @@ impl Backup {
                 _ = stopped(&mut stop) => return,
             }
             this.run_cycle().await;
-            let period = this.inner.cfg.interval;
+            // time.NewTicker panics on an interval that is not positive;
+            // logx.Go recovers it with an error record and the periodic
+            // goroutine ends after its first cycle. (Go's record carries the
+            // goroutine's stack, which has no Rust equivalent.)
+            let Ok(period) = u64::try_from(this.inner.cfg.interval) else {
+                return this.ticker_panic();
+            };
+            if period == 0 {
+                return this.ticker_panic();
+            }
+            let period = Duration::from_nanos(period);
             let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             // time.Ticker keeps one missed tick and stays on its schedule.
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -433,6 +541,15 @@ impl Backup {
         if let Ok(mut task) = self.inner.task.try_lock() {
             *task = Some(handle);
         }
+    }
+
+    /// logx.Run's record for the recovered `non-positive interval for
+    /// NewTicker` panic.
+    fn ticker_panic(&self) {
+        crate::logx::Rec::error("backup.periodic", "goroutine panic recovered")
+            .str("panic_type", "*errors.errorString")
+            .str("stack", "")
+            .log();
     }
 
     /// Stop: no further cycles, a running `hf` is killed, and the cycle in
@@ -527,7 +644,7 @@ impl Backup {
         if self.cancelled() {
             return Err("context canceled".into());
         }
-        if std::fs::metadata(src).is_err() {
+        if tokio::fs::metadata(src).await.is_err() {
             self.line(format!("source dir missing, skipping src_dir={src}"));
             return Ok(());
         }

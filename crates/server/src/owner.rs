@@ -197,12 +197,12 @@ pub async fn still_owned(conn: &mut PgConnection) -> bool {
 }
 
 /// Probes every second; returns when ownership is lost. The caller stops the process.
-pub async fn watch(mut conn: PgConnection) {
+pub async fn watch(conn: &mut PgConnection) {
     let mut ticker = tokio::time::interval(PROBE_INTERVAL);
     ticker.tick().await;
     loop {
         ticker.tick().await;
-        if !still_owned(&mut conn).await {
+        if !still_owned(conn).await {
             return;
         }
     }

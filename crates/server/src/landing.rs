@@ -668,7 +668,10 @@ fn load_os_types(t: &mut MimeTable) {
 #[cfg(not(windows))]
 fn load_os_types(t: &mut MimeTable) {
     for globs in ["/usr/local/share/mime/globs2", "/usr/share/mime/globs2"] {
-        if let Ok(text) = std::fs::read_to_string(globs) {
+        // A file that opens ends the search, as in initMimeUnix, whatever
+        // its bytes are.
+        if let Ok(bytes) = std::fs::read(globs) {
+            let text = String::from_utf8_lossy(&bytes);
             for line in text.lines() {
                 let fields: Vec<&str> = line.split(':').collect();
                 if fields.len() < 3 || fields[0].is_empty() || fields[2].len() < 3 {
@@ -693,9 +696,10 @@ fn load_os_types(t: &mut MimeTable) {
         "/etc/apache/mime.types",
         "/etc/httpd/conf/mime.types",
     ] {
-        let Ok(text) = std::fs::read_to_string(file) else {
+        let Ok(bytes) = std::fs::read(file) else {
             continue;
         };
+        let text = String::from_utf8_lossy(&bytes);
         for line in text.lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
             if fields.len() <= 1 || fields[0].starts_with('#') {
