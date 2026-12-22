@@ -286,18 +286,26 @@ pub async fn run(user: String, info: crate::hub::UserInfo, op: Op) {
 static ACTIVITY: OnceLock<mpsc::Sender<(String, String)>> = OnceLock::new();
 
 /// voiceActivityWriter's lifecycle: `stopped` closes admission, `drain`
-/// tells the worker to finish what is queued and end.
+/// tells the worker to finish what is queued and end, `dropped` counts the
+/// updates that were never written.
 struct ActivityControl {
     stopped: std::sync::atomic::AtomicBool,
     drain: tokio::sync::Notify,
+    dropped: std::sync::atomic::AtomicU64,
     worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 static ACTIVITY_CONTROL: ActivityControl = ActivityControl {
     stopped: std::sync::atomic::AtomicBool::new(false),
     drain: tokio::sync::Notify::const_new(),
+    dropped: std::sync::atomic::AtomicU64::new(0),
     worker: std::sync::Mutex::new(None),
 };
+
+/// The writer's context (`context.WithCancel` in newVoiceActivityWriter):
+/// the stop cancels it once its budget is spent.
+static ACTIVITY_CANCEL: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
 
 /// voiceActivityBudget.
 const ACTIVITY_BUDGET: Duration = Duration::from_secs(5);
@@ -309,14 +317,41 @@ fn enqueue_activity(user: &str, channel: &str) {
     {
         return;
     }
-    if let Some(tx) = ACTIVITY.get() {
-        let _ = tx.try_send((user.to_string(), channel.to_string()));
+    if let Some(tx) = ACTIVITY.get()
+        && tx
+            .try_send((user.to_string(), channel.to_string()))
+            .is_err()
+    {
+        add_dropped(1);
+    }
+}
+
+fn add_dropped(n: usize) {
+    let n = u64::try_from(n).unwrap_or(u64::MAX);
+    let _ = ACTIVITY_CONTROL.dropped.try_update(
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+        |c| Some(c.saturating_add(n)),
+    );
+}
+
+/// reportDropped: the count since the last report, if any.
+fn report_dropped() {
+    let count = ACTIVITY_CONTROL
+        .dropped
+        .swap(0, std::sync::atomic::Ordering::SeqCst);
+    if count > 0 {
+        crate::logx::Rec::warn("server", "voice activity updates dropped")
+            .str("area", "voice")
+            .raw("count", count)
+            .log();
     }
 }
 
 /// voiceActivityWriter.stop: admission closes and the queued updates are
-/// written within one budget of five seconds; past it the write in flight
-/// is cancelled and the rest is discarded. Returns when the worker is gone.
+/// written within one budget of five seconds; past it the writer's context
+/// is cancelled, so the write in flight fails (and logs, as Go's does) and
+/// the rest is discarded. Returns when the worker is gone.
 pub async fn stop_activity_writer() {
     let control = &ACTIVITY_CONTROL;
     control
@@ -333,23 +368,199 @@ pub async fn stop_activity_writer() {
         .await
         .is_err()
     {
-        worker.abort();
+        ACTIVITY_CANCEL.send_replace(true);
         let _ = worker.await;
+    }
+    ACTIVITY_CANCEL.send_replace(true);
+}
+
+/// The three statements of one activity write.
+enum Stmt<'a> {
+    User(&'a str),
+    Channel(&'a str),
+    Server(&'a str),
+}
+
+/// What a statement returned: the channel's server for the lookup.
+enum Done {
+    Exec,
+    Channel(Option<String>),
+}
+
+async fn run_stmt(conn: &mut sqlx::PgConnection, stmt: &Stmt<'_>) -> Result<Done, sqlx::Error> {
+    match stmt {
+        Stmt::User(user) => {
+            sqlx::query("UPDATE users SET last_voice_activity = CURRENT_TIMESTAMP WHERE id = $1")
+                .bind(*user)
+                .execute(&mut *conn)
+                .await?;
+            Ok(Done::Exec)
+        }
+        Stmt::Channel(channel) => {
+            let row: Option<(String, String, String)> =
+                sqlx::query_as("SELECT server_id, type, name FROM channels WHERE id = $1")
+                    .bind(*channel)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            Ok(Done::Channel(row.map(|(server, _, _)| server)))
+        }
+        Stmt::Server(server) => {
+            sqlx::query("UPDATE servers SET last_voice_activity = CURRENT_TIMESTAMP WHERE id = $1")
+                .bind(*server)
+                .execute(&mut *conn)
+                .await?;
+            Ok(Done::Exec)
+        }
     }
 }
 
-/// newVoiceActivityWriter: queue of 256, each write within 5 s.
+/// One repository call under the write's context (workCtx: the writer's
+/// context with a five second deadline). database/sql refuses a context
+/// that has already ended, and gives up taking a connection when it ends,
+/// with the context's own text. One that ends during the statement makes
+/// pgx send PostgreSQL a cancel request for it and drop the connection;
+/// the error reads "context canceled" or "timeout: context deadline
+/// exceeded". Here the cancel request is pg_cancel_backend on another
+/// connection, and the connection is closed rather than reused.
+async fn under(
+    pool: &sqlx::PgPool,
+    cancel: &mut crate::shutdown::Cancel,
+    deadline: tokio::time::Instant,
+    stmt: Stmt<'_>,
+) -> Result<Done, String> {
+    const CANCELED: &str = "context canceled";
+    const EXPIRED: &str = "context deadline exceeded";
+    if cancel.is_cancelled() {
+        return Err(CANCELED.to_string());
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err(EXPIRED.to_string());
+    }
+    let acquired = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CANCELED.to_string()),
+        _ = tokio::time::sleep_until(deadline) => return Err(EXPIRED.to_string()),
+        acquired = pool.acquire() => acquired,
+    };
+    let mut conn = acquired.map_err(|e| crate::logx::db_err_text(&e))?;
+    let pid = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        _ = tokio::time::sleep_until(deadline) => None,
+        pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut *conn) => {
+            Some(pid.map_err(|e| crate::logx::db_err_text(&e))?)
+        }
+    };
+    let failed = match pid {
+        None => {
+            // Not yet in the statement: the context's own text.
+            conn.close_on_drop();
+            return Err(if cancel.is_cancelled() {
+                CANCELED
+            } else {
+                EXPIRED
+            }
+            .to_string());
+        }
+        Some(pid) => {
+            let failed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => CANCELED.to_string(),
+                _ = tokio::time::sleep_until(deadline) => format!("timeout: {EXPIRED}"),
+                done = run_stmt(&mut conn, &stmt) => {
+                    return done.map_err(|e| crate::logx::db_err_text(&e));
+                }
+            };
+            let _ = sqlx::query("SELECT pg_cancel_backend($1)")
+                .bind(pid)
+                .execute(pool)
+                .await;
+            failed
+        }
+    };
+    conn.close_on_drop();
+    drop(conn);
+    Err(failed)
+}
+
+/// voiceActivityWrite: the user's timestamp, the channel's server, the
+/// server's timestamp; each failure is logged with the repository's text,
+/// and a context that has ended stops the rest.
+async fn activity_write(
+    pool: &sqlx::PgPool,
+    user: &str,
+    channel: &str,
+    mut cancel: crate::shutdown::Cancel,
+) {
+    let deadline = tokio::time::Instant::now() + ACTIVITY_BUDGET;
+    let ended =
+        |c: &crate::shutdown::Cancel| c.is_cancelled() || tokio::time::Instant::now() >= deadline;
+    if let Err(e) = under(pool, &mut cancel, deadline, Stmt::User(user)).await {
+        let err = format!("failed to update user voice activity: {e}");
+        crate::logx::Rec::error("server", "failed to update user voice activity")
+            .str("area", "voice")
+            .str("user_id", user)
+            .err("err", &err)
+            .log();
+    }
+    if ended(&cancel) {
+        return;
+    }
+    let server = match under(pool, &mut cancel, deadline, Stmt::Channel(channel)).await {
+        Ok(Done::Channel(Some(server))) => server,
+        other => {
+            // GetByID: pkg.ErrNotFound as it is, anything else wrapped.
+            let err = match other {
+                Err(e) => format!("failed to get channel by id: {e}"),
+                Ok(_) => "not found".to_string(),
+            };
+            crate::logx::Rec::error("server", "channel lookup for activity tracking failed")
+                .str("area", "voice")
+                .str("channel_id", channel)
+                .err("err", &err)
+                .log();
+            return;
+        }
+    };
+    if ended(&cancel) {
+        return;
+    }
+    if let Err(e) = under(pool, &mut cancel, deadline, Stmt::Server(&server)).await {
+        let err = format!("failed to update last voice activity: {e}");
+        crate::logx::Rec::error("server", "failed to update server voice activity")
+            .str("area", "voice")
+            .str("server_id", &server)
+            .err("err", &err)
+            .log();
+    }
+}
+
+/// newVoiceActivityWriter: a queue of 256, each write within 5 s, the
+/// dropped count reported every minute and when the worker ends.
 pub fn start_activity_writer(v: Arc<Voice>) {
     let (tx, mut rx) = mpsc::channel::<(String, String)>(256);
     if ACTIVITY.set(tx).is_err() {
         return;
     }
     let worker = tokio::spawn(async move {
+        let mut cancel = crate::shutdown::Cancel::new(ACTIVITY_CANCEL.subscribe());
+        let mut report = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
         loop {
             // Queued updates first; once told to drain, the queue is closed
             // and what it still holds is written before the loop ends.
             let next = tokio::select! {
                 biased;
+                _ = cancel.cancelled() => {
+                    add_dropped(rx.len());
+                    break;
+                }
+                _ = report.tick() => {
+                    report_dropped();
+                    continue;
+                }
                 next = rx.recv() => next,
                 _ = ACTIVITY_CONTROL.drain.notified() => {
                     rx.close();
@@ -357,57 +568,13 @@ pub fn start_activity_writer(v: Arc<Voice>) {
                 }
             };
             let Some((user, channel)) = next else { break };
-            let pool = v.pool.clone();
-            let _ = tokio::time::timeout(Duration::from_secs(5), async move {
-                if let Err(e) =
-                    sqlx::query("UPDATE users SET last_voice_activity = CURRENT_TIMESTAMP WHERE id = $1")
-                        .bind(&user)
-                        .execute(&pool)
-                        .await
-                {
-                    eprintln!("ERROR ws.hub failed to update user voice activity area=voice user_id={user} err={e}");
-                    crate::logx::Rec::error("server", "failed to update user voice activity")
-                        .str("area", "voice")
-                        .str("user_id", &user)
-                        .err("err", &crate::logx::db_err_text(&e))
-                        .forward();
-                }
-                let server = match super::repo::channel(&pool, &channel).await {
-                    Ok(Some((server, _, _))) => server,
-                    other => {
-                        let err = match &other {
-                            Err(e) => crate::logx::db_err_text(e),
-                            _ => "not found".to_string(),
-                        };
-                        eprintln!(
-                            "ERROR ws.hub channel lookup for activity tracking failed area=voice channel_id={channel} err={:?}",
-                            other.err().map(|e| e.to_string()).unwrap_or_else(|| "not found".into())
-                        );
-                        crate::logx::Rec::error("server", "channel lookup for activity tracking failed")
-                            .str("area", "voice")
-                            .str("channel_id", &channel)
-                            .err("err", &err)
-                            .forward();
-                        return;
-                    }
-                };
-                if let Err(e) = sqlx::query(
-                    "UPDATE servers SET last_voice_activity = CURRENT_TIMESTAMP WHERE id = $1",
-                )
-                .bind(&server)
-                .execute(&pool)
-                .await
-                {
-                    eprintln!("ERROR ws.hub failed to update server voice activity area=voice server_id={server} err={e}");
-                    crate::logx::Rec::error("server", "failed to update server voice activity")
-                        .str("area", "voice")
-                        .str("server_id", &server)
-                        .err("err", &crate::logx::db_err_text(&e))
-                        .forward();
-                }
-            })
-            .await;
+            if cancel.is_cancelled() {
+                add_dropped(rx.len().saturating_add(1));
+                break;
+            }
+            activity_write(&v.pool, &user, &channel, cancel.clone()).await;
         }
+        report_dropped();
     });
     *ACTIVITY_CONTROL
         .worker

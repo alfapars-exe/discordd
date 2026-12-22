@@ -21,6 +21,11 @@
 //               /api/health answers as usual; once the row is released the
 //               stop goes on. A server that stops accepting at the signal
 //               refuses both.
+//   windowTimeout the same held write, held past the write's own five
+//               seconds: the error record the write logs (with the
+//               driver's text) and its app_logs row, the stop's length, and
+//               whether the abandoned UPDATE still lands once the row is
+//               released (pgx cancels the statement on the server)
 //   drain       a request whose body is still arriving: more events during
 //               the drain (ignored), the listener closed, an idle
 //               keep-alive connection closed at once, the answer once the
@@ -269,6 +274,40 @@ try {
     await lockerClosed;
     out.window = { writeHeld: held, exit: r.exit, records: r.records, during: r.during, exitedAfterRelease: r.end.ms >= r.releasedAt,
       quickAfterRelease: r.end.ms - r.releasedAt < 3000, lastVoiceActivitySet: q(`SELECT last_voice_activity IS NOT NULL FROM servers WHERE id='s1'`) };
+  }
+
+  // ================= a held write past its own deadline =================
+  await h.restart({ LIVEKIT_URL: LK, LIVEKIT_API_KEY: "devkey", LIVEKIT_API_SECRET: "devsecret-0123456789abcdef0123456789", ALLOW_LIVEKIT_INSTANCE_CREATION: "true" });
+  {
+    q(`UPDATE servers SET last_voice_activity = NULL WHERE id = 's1'`);
+    const ws = wsClients(h, port);
+    const alice = await ws.open("alice");
+    await sleep(500);
+    const locker = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q(`SELECT current_database()`), "-At"],
+      { stdio: ["pipe", "pipe", "ignore"] });
+    const lockerClosed = new Promise((res) => locker.on("close", res));
+    let lockOut = "";
+    locker.stdout.on("data", (d) => { lockOut += d; });
+    locker.stdin.write("BEGIN;\nSELECT id FROM servers WHERE id = 's1' FOR UPDATE;\nSELECT 'locked';\n");
+    for (let i = 0; i < 100 && !lockOut.includes("locked"); i++) await sleep(100);
+    alice.send({ op: "voice_join", d: { channel_id: "v1", is_muted: false, is_deafened: false } });
+    await sleep(1000);
+    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
+    alice.take();
+    const r = await stopWith("break", async (t0) => {
+      // The write started about a second before the event; its five
+      // seconds end about four seconds into the stop.
+      await sleep(8000);
+      const waitingAt8s = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
+      return { waitingAt8s, releasedAt: Date.now() - t0 };
+    });
+    locker.stdin.end("ROLLBACK;\n\\q\n");
+    await lockerClosed;
+    await sleep(1500);
+    const rows = JSON.parse(q(`SELECT coalesce(json_agg(t), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE message LIKE '%voice activity%' ORDER BY message) t`) || "[]");
+    out.windowTimeout = { writeHeld: held, exit: r.exit, records: r.records, stopWithin: between(r.end.ms, 3000, 7500),
+      waitingAt8s: r.waitingAt8s, appLogs: rows.map((x) => ({ ...x, metadata: typeof x.metadata === "string" ? JSON.parse(x.metadata) : x.metadata })),
+      lastVoiceActivitySet: q(`SELECT last_voice_activity IS NOT NULL FROM servers WHERE id='s1'`) };
   }
 
   // ================= the drain: a request in flight that completes =================
