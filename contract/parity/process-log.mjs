@@ -13,6 +13,8 @@
 //                the session lets go, the server takes the lock and serves
 //   refused      the lock stays held past HICHAT_BACKEND_OWNER_WAIT=6s
 //   lost         the owner session is terminated while serving
+//   appLogs      the app_logs rows of a boot that finds an orphaned row, at
+//                LOG_LEVEL=warn and LOG_LEVEL=error
 //   reclaim      an idle `hichat` session holds the lock for over 60 s and is
 //                terminated by the booting server (only with "reclaim")
 //   config.*     one bad configuration value each (config.Load, the pool
@@ -35,15 +37,15 @@
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and
 // rustc for the launcher (tools/ctrlrun.rs).
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { connect } from "node:net";
-import { join, resolve } from "node:path";
+import { connect, createServer as createTcp } from "node:net";
+import { dirname, join, resolve } from "node:path";
 import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
 
 const [exe, port, onlyArg] = process.argv.slice(2);
-const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration", "portBusy", "providers", "livekit", "families", "maintenance", "minute", "sweep"];
+const all = ["normal", "json", "warnLevel", "request", "waitTake", "refused", "lost", "config", "migration", "portBusy", "providers", "livekit", "families", "maintenance", "minute", "sweep", "appLogs"];
 const only = new Set((onlyArg ?? all.join(",")).split(","));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const container = process.env.HICHAT_E2E_PG_CONTAINER;
@@ -144,6 +146,20 @@ try {
         await fetch(`${base}/api/users/me`, { headers: { "X-Request-Id": "req-users-me" } });
         await fetch(`${base}/api/version`);
         await fetch(`${base}/api/invites/abc%20def`, { headers: { "X-Forwarded-For": "203.0.113.9" } });
+        // statusRecorder.bytes for files: whole, a range, several ranges, a
+        // HEAD (http.ServeContent writes nothing), and a HEAD of a handler
+        // that writes its body all the same.
+        const dir = join(h.runDir, "data", "uploads", "badges");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "b.png"), Buffer.alloc(100000, 7));
+        const file = async (init) => (await fetch(`${base}/api/uploads/badges/b.png`, init)).arrayBuffer();
+        await file();
+        await file({ headers: { Range: "bytes=0-99" } });
+        await file({ headers: { Range: "bytes=0-9,50-79" } });
+        await file({ method: "HEAD" });
+        await fetch(`${base}/api/version`, { method: "HEAD" });
+        await fetch(`${base}/api/users/me`, { method: "HEAD" });
+        await (await fetch(`${base}/api/uploads/badges/none.png`)).arrayBuffer();
       },
     });
   }
@@ -178,6 +194,15 @@ try {
     await lock.release().catch(() => {});
   }
   if (only.has("config")) {
+    const param = (name) => decodeURIComponent(url.match(new RegExp(`[?&]${name}=([^&]*)`))[1]);
+    const withParam = (...pairs) => {
+      let u = url;
+      for (let i = 0; i < pairs.length; i += 2) u = u.replace(new RegExp(`([?&]${pairs[i]}=)[^&]*`), (_, k) => k + encodeURIComponent(pairs[i + 1]));
+      return u;
+    };
+    const tcp = async (serve) => { const s = createTcp((c) => { c.on("error", () => {}); serve(c); }); await new Promise((r) => s.listen(0, "127.0.0.1", r)); return s; };
+    const refuser = await tcp((c) => c.on("data", () => c.write("N")));
+    const hangUp = await tcp((c) => c.once("data", () => c.end()));
     const bad = {
       logLevel: { LOG_LEVEL: "infos" },
       logFormat: { LOG_FORMAT: "xml" },
@@ -195,6 +220,17 @@ try {
       // Nothing listens on port 1: the startup ping's two retries, then the
       // category-only failure.
       deadDb: { DATABASE_URL: url.replace(/@([^/:]+):\d+\//, "@$1:1/") },
+      // The server's certificate: from an authority that is not in
+      // sslrootcert, and (it names 127.0.0.1 only) for another host.
+      wrongCa: { DATABASE_URL: withParam("sslrootcert", param("sslcert")) },
+      wrongHost: { DATABASE_URL: url.replace("@127.0.0.1:", "@localhost:") },
+      // The server refuses the client's certificate (a serverAuth one).
+      wrongClient: { DATABASE_URL: withParam("sslcert", join(dirname(param("sslcert")), "server.crt").replaceAll("\\", "/"), "sslkey", join(dirname(param("sslkey")), "server.key").replaceAll("\\", "/")) },
+      // Servers that answer the SSLRequest with "N", or hang up.
+      noTlsServer: { DATABASE_URL: url.replace(/@([^/:]+):\d+\//, `@$1:${refuser.address().port}/`) },
+      hangUp: { DATABASE_URL: url.replace(/@([^/:]+):\d+\//, `@$1:${hangUp.address().port}/`) },
+      // No host name (a label over 63 bytes), so no query leaves the machine.
+      noSuchHost: { DATABASE_URL: url.replace("@127.0.0.1:", `@${"x".repeat(70)}:`) },
       uploadDirIsFile: { UPLOAD_DIR: "server.log" },
       uploadDirUnderFile: { UPLOAD_DIR: "server.log/a/b" },
       uploadDirEmpty: { UPLOAD_DIR: "" },
@@ -213,6 +249,8 @@ try {
     };
     out.config = {};
     for (const [name, env] of Object.entries(bad)) out.config[name] = await run(env, { timeoutMs: 30000 });
+    refuser.close();
+    hangUp.close();
   }
   if (only.has("providers")) {
     out.providers = await run({ RESEND_API_KEY: "re_parity", RESEND_FROM: "no-reply@parity.test",
@@ -276,6 +314,19 @@ INSERT INTO attachments(id, message_id, filename, file_url) VALUES ('orphan-at',
     const r = await run({});
     out.sweep = [...r.stdout, ...r.stderr].filter((l) => l.includes("component=maintenance"));
     q(`DELETE FROM attachments WHERE id='orphan-at'; DELETE FROM user_roles WHERE user_id='gone'`);
+  }
+  if (only.has("appLogs")) {
+    // pipelineHandler.Enabled: a warning below LOG_LEVEL is copied to
+    // app_logs as little as it is printed.
+    q(`SET session_replication_role = replica;
+INSERT INTO attachments(id, message_id, filename, file_url) VALUES ('orphan-al', 'gone', 'x', '/api/uploads/x')`);
+    out.appLogs = {};
+    for (const level of ["warn", "error"]) {
+      q(`DELETE FROM app_logs`);
+      const r = await run({ LOG_LEVEL: level });
+      out.appLogs[level] = { exit: r.exit, rows: q(`SELECT level || '|' || message FROM app_logs ORDER BY created_at, id`).split("\n") };
+    }
+    q(`DELETE FROM attachments WHERE id='orphan-al'`);
   }
   if (only.has("maintenance")) {
     // Raw exchanges: what the client sees byte for byte, Date masked.
