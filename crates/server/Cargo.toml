@@ -10,6 +10,17 @@ description = "HiChat server, Rust port (Phase 2). Not yet a replacement for ser
 name = "hichat-server"
 path = "src/main.rs"
 
+# The music publisher against a real LiveKit, for the comparisons with the
+# Go bot in parity-notes/music.md. Dev only: it is built with
+# `--features dev-examples` and by nothing else.
+[[example]]
+name = "lk-join"
+path = "examples/lk-join.rs"
+required-features = ["dev-examples"]
+
+[features]
+dev-examples = []
+
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs", "io-util"] }

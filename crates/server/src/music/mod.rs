@@ -18,7 +18,7 @@
 //!   service by [`LiveVoice`] (GetUserVoiceState, GetChannelParticipants).
 
 pub mod handlers;
-mod lk;
+pub(crate) mod lk;
 mod media;
 pub mod metadata;
 mod pipeline;
