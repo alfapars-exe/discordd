@@ -995,7 +995,8 @@ impl Messages {
         tx.commit()
             .await
             .map_err(|e| internal("failed to commit transaction", e))?;
-        message.edited_at = Some(format!("\"{}\"", gotime::rfc3339_nanos(now)));
+        // The in-memory time.Now(): Go prints it in the process's zone.
+        message.edited_at = Some(format!("\"{}\"", crate::localtime::rfc3339_nano(now)));
         message.mentions = Some(mentions);
         self.wake_delivery();
         message.role_mentions = roles;

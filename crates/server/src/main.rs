@@ -43,6 +43,7 @@ mod hub;
 mod jwt;
 mod landing;
 mod linger;
+mod localtime;
 mod logx;
 mod maintenance;
 mod media;
