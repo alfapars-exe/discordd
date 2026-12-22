@@ -21,9 +21,6 @@ pub enum Decision {
 pub enum Failure {
     /// A lookup failed: 500 "media access lookup failed".
     Db(String),
-    /// An hb_ bot credential in the Authorization header: bot tokens are not
-    /// ported yet.
-    BotToken,
 }
 
 const MEDIA_COOKIE: &str = "hichat_media";
@@ -87,7 +84,16 @@ fn cookie(creds: &Creds, name: &str) -> Option<String> {
 
 /// authUserID: the Bearer header wins over the media cookie; only an
 /// unscoped or media-scoped token of a live session counts.
-async fn resolve_user(app: &App, creds: &Creds) -> Result<Option<String>, Failure> {
+///
+/// An `hb_` credential is a bot token. It counts only in the Authorization
+/// header (never in the cookie), resolves to the bot's own user id through
+/// BotService.ValidateBotToken, and a refused one does not fall back to the
+/// cookie. The bot then passes the same access rules as any other caller.
+async fn resolve_user(
+    app: &App,
+    conn: &mut sqlx::PgConnection,
+    creds: &Creds,
+) -> Result<Option<String>, Failure> {
     let (token, from_bearer) = match creds.authorization.strip_prefix("Bearer ") {
         Some(t) => (t.to_string(), true),
         None => (cookie(creds, MEDIA_COOKIE).unwrap_or_default(), false),
@@ -95,12 +101,15 @@ async fn resolve_user(app: &App, creds: &Creds) -> Result<Option<String>, Failur
     if token.is_empty() {
         return Ok(None);
     }
-    if token.starts_with("hb_") {
-        return if from_bearer {
-            Err(Failure::BotToken)
-        } else {
-            Ok(None)
-        };
+    if token.starts_with(crate::admin::bots::BOT_TOKEN_PREFIX) {
+        if !from_bearer {
+            return Ok(None);
+        }
+        // A failed lookup is "no caller", as Go drops ValidateBotToken's
+        // error. An empty id cannot come back from the join.
+        return Ok(crate::admin::bots::validate_bot_token_on(conn, &token)
+            .await
+            .filter(|id| !id.is_empty()));
     }
     let Some(claims) = app.auth.parse_access_token(&token) else {
         return Ok(None);
@@ -162,7 +171,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
     )
     .await?
     {
-        let Some(user) = resolve_user(app, creds).await? else {
+        let Some(user) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let channel = first(
@@ -195,7 +204,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
     )
     .await?
     {
-        let Some(user) = resolve_user(app, creds).await? else {
+        let Some(user) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let group = first(
@@ -233,7 +242,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
     )
     .await?
     {
-        let Some(user) = resolve_user(app, creds).await? else {
+        let Some(user) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let channel = first(
@@ -274,7 +283,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
     )
     .await?
     {
-        let Some(user) = resolve_user(app, creds).await? else {
+        let Some(user) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let Some(reporter) = first(
@@ -304,7 +313,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
     )
     .await?
     {
-        let Some(user) = resolve_user(app, creds).await? else {
+        let Some(user) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let owner = first(
