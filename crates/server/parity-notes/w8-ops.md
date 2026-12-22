@@ -293,9 +293,12 @@ scripts cannot reach:
   table (`zerrors_linux_*.go`; macOS has its own), for example "bus error"
   or "illegal instruction". Before, eight signals had names and the rest
   read "signal N".
-- Seen while here, not changed (outside this task): the collector's own
-  failures ("failed to list instances", "purge failed", "insert failed") are
-  printed by Rust but, unlike Go's `Error` records, not copied to app_logs.
+- (Fixed in wave 11.) **The collector's own failures** ("failed to list
+  instances", "purge failed", "insert failed", "insert unavailable snapshot
+  failed") are error records, as Go's `metricsLogger.Error` calls are. They
+  now reach app_logs with the repository's wrapped text. Before, they were
+  printed only. No script triggers them; the change follows the existing
+  "hetzner API error" record.
 
 ## Changes to shared files
 

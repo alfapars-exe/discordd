@@ -62,7 +62,7 @@ drives `linger::Handle`, which is `http.Server.Shutdown` / `Close`. The
 | `stopAuthMaintenance()` | nothing to stop. Go's refresh-token sweep runs only without the session store, which Rust always has. |
 | `stopAccountAssetCleanup()` | the cleanup task, then `status.Running = false` for `/api/health` |
 | `stopMessageReminders`, `stopChannelMessageNotifications`, `stopServerEvents`, `stopFriendAnniversaries`, `stopEmailDelivery`, `stopReadiness` | each worker's task, cancelled and joined in this order (`shutdown::Worker`) |
-| `stopHubCallbacks()`: `presenceDebouncer.stopAll()`, game activity, voice activity | `hub::stop_callbacks()` (pending offline transitions are dropped), `game::stop()`, `voice::stop_activity_writer()`. The writer closes admission and drains within one 5 s budget; past it, the write in flight is cancelled. |
+| `stopHubCallbacks()`: `presenceDebouncer.stopAll()`, game activity, voice activity | `hub::stop_callbacks()` (pending offline transitions are dropped), `game::stop()`, `voice::stop_activity_writer()`. The writer closes admission and drains within one 5 s budget. Past it, the writer's context is cancelled. Each write also has its own 5 s context. A statement whose context ends fails with Go's text (`context canceled`, or `timeout: context deadline exceeded` from pgx) and is logged with the repository's prefix. It is cancelled in PostgreSQL with `pg_cancel_backend`, as pgx sends a cancel request, and its connection is closed. Dropped updates are counted and reported as "voice activity updates dropped". |
 | `stopVoiceMaintenance()` | `voice::stop_maintenance()`: the orphan sweep and the AFK checker |
 | `metricsCollector.Stop()` | `collector.stop()`: its lifecycle is cancelled, a Hetzner request in flight ends at once, and "stopped" is printed where Go prints it (below) |
 | `ShutdownVoiceStateFanout()` | `voice::shutdown_fanout()` |
@@ -74,7 +74,7 @@ drives `linger::Handle`, which is `http.Server.Shutdown` / `Close`. The
 | `stopVoiceSessions()` | `voice::shutdown()`: every remaining session is credited and evicted (LiveKit `RemoveParticipant`, one "removeParticipant: …" line each) |
 | `stopVoiceUsageDelivery()` | its task |
 | `svcs.Backup.Stop()` | `backup.stop()` |
-| `h.Diagnostics.Stop()` | `diagnostics.stop()`: no new mail is queued. A send in flight is cancelled and records `diagnostics_email_failed` with `failed to send diagnostics report: Post "<url>": context canceled`. The call returns when every worker has ended. |
+| `h.Diagnostics.Stop()` | `diagnostics.stop()`: no new mail is queued. A send in flight is cancelled: the wait ends, and a guard in `email/resend.rs` `send_until` cancels the exchange's gohttp context, which shuts its socket. It records `diagnostics_email_failed` with `failed to send diagnostics report: Post "<url>": context canceled`. The call returns when every worker has ended. |
 | `logx.SetAppSink(nil)` | `logx::clear_app_sink()`: from here records are printed only |
 | `svcs.AppLog.Stop()`, `svcs.AuditLog.Stop()` | `app_log.stop()`, `audit.stop()` |
 | `svcs.Backup.Shutdown(3 min)` | `backup.shutdown()` |
@@ -159,6 +159,7 @@ order.
 | `idle` (CTRL_BREAK and CTRL_C) | exit code 0, the stop's records, every table's row count unchanged, the paused music queue untouched, nothing answering afterwards |
 | `ws` | four WebSocket clients, two in a voice channel on a fake LiveKit, one whose offline transition is still pending: each socket's end (no close frame, the connection drops), the frames before it, the LiveKit calls of the stop (`RemoveParticipant` for each identity), the presence rows left, the table counts |
 | `window` | a voice activity write held on a row lock of `servers`, so the stop waits in `stopHubCallbacks` with the listener still open. A new connection's link preview answers 503 `PREVIEW_STOPPING` and `/api/health` answers 200. Once the row is released the stop goes on, and the write lands. A server that stopped accepting at the signal would refuse both probes. |
+| `windowTimeout` | the same held write kept past its own five seconds. Compared: the error record "failed to update server voice activity" with `failed to update last voice activity: timeout: context deadline exceeded`, its app_logs row, the stop ending within 3 to 7.5 s, no UPDATE still waiting at 8 s, and `last_voice_activity` still NULL after the release. The build before commit a751f558 differed on all of these: no record, no row, a 13.8 s stop, and the UPDATE landed. |
 | `drain` | a login whose body is still arriving, with two more events sent during the drain (ignored). Checks: new connections refused, an idle keep-alive connection closed at once, the server still running after 2 s, then the answer once the body completes (`Connection: close`) and the exit right after it |
 | `deadline` | a request that never completes: the 5 s bound, the warning record and its app_logs row (flushed by the stop), the connection dropped without an answer |
 | `newConn` | a connection that never sent a byte, kept until it is over five seconds old and then closed, without the warning |
@@ -174,25 +175,16 @@ catches that defect.
 
 ### Scripts rerun
 
-All runs used the merged release build, before the last commit (the
-`BACKUP_INTERVAL_*` wrap, which only changes values of 2562048 hours and
-more and is covered by unit tests).
+All runs below are Go `hichat-go.exe` (rebuilt by the environment at 10:24
+from the same source) against this branch's release build, each script
+run on its own.
 
 | Script | Result |
 | --- | --- |
-| `shutdown` | identical |
-| `config-strict` (with this branch's new cases) | identical |
-| `notifier`, `messages-extras`, `diagnostics`, `startup`, `lifecycle`, `ws` | identical |
-| `outbound` (now on ctrlrun) | The PREVIEW_STOPPING phase is identical: 3 x 503, exit 0, nothing cached. There are two differences. (1) The ALPN list (`h2`), which `w9-outbound.md` already lists. (2) The 60 s diagnostics timeout row: Go recorded `context deadline exceeded`; Rust recorded `<deadline exceeded or request canceled> (Client.Timeout exceeded while awaiting headers)`. That row is a race between the context's deadline and the client's own minute, which start microseconds apart in both servers (`gohttp/mod.rs` `did_timeout`). The run shared a busy machine. The merge left that code path as the main line had it: the deadline is computed before the send, as before. It could not be rerun alone, see below. |
-| `ops main` | not run: the test database fixture refused the connection twice (see below) |
-
-During the reruns, the shared scratchpad was emptied again (the Go binary
-and the test database's control URL and certificates). Following the
-brief, no further runs were attempted and nothing was regenerated. The
-`ops main` run of that moment left its database behind
-(`hichat_e2e_run_1797924900_186096_ca0d50ff0df2647f`). Its run directory
-is kept under `e2e/.tmp/` so that `fx.exe drop` can remove it once the
-control URL is back.
+| `shutdown` (with `windowTimeout`) | identical, final build |
+| `lifecycle`, `ws`, `ops main`, `diagnostics` | identical, final build |
+| `config-strict` (with this branch's new cases), `notifier`, `messages-extras`, `startup` | identical (merged build, before the voice activity and collector logging changes, which these scripts do not reach) |
+| `outbound` (now on ctrlrun) | identical apart from the ALPN list (`h2`), the difference `w9-outbound.md` already lists. The PREVIEW_STOPPING phase matches: 3 x 503, exit 0, nothing cached. One earlier run, in parallel with other scripts, also differed on the 60 s diagnostics timeout row. Go wrote `context deadline exceeded`; Rust wrote `<deadline exceeded or request canceled> (Client.Timeout exceeded while awaiting headers)`. Run alone, it matched. Go cannot give the second text: its client timer starts after the context's deadline. Rust's `gohttp` decides by the clock (`did_timeout`), so a busy machine can tip it. This belongs to the outbound area; see the report. |
 
 ## Unit tests added
 
@@ -212,6 +204,7 @@ control URL is back.
   a token with trailing blanks.
 - `ops::runtime_stats`: the purge cutoff wraps like Go's Duration, with
   vectors computed by Go.
+- `email::resend`: an abandoned send closes its connection within 2 s.
 - `ops::backup`: the signal-name table; `BACKUP_INTERVAL_*` wrapping like
   Go's Duration (vectors from Go); a non-positive interval ending the
   schedule after one cycle.
@@ -235,6 +228,9 @@ CI runs the tests in debug mode, where overflow panics. The new arithmetic:
   decrement, so it cannot go below zero.
 - `ops/backup.rs` signal names: `usize::try_from` plus `get`, with no
   indexing.
+- `voice/ops.rs` dropped updates: `usize` to `u64` with `try_from`,
+  `saturating_add` inside `AtomicU64::try_update`, and `rx.len() + 1` as
+  `saturating_add`.
 - `ops/backup.rs` interval: `wrapping_mul` on i64, as Go wraps;
   `u64::try_from` before it becomes a period; `duration::format_go_nanos`
   uses `unsigned_abs`, so `i64::MIN` is safe.
@@ -243,14 +239,6 @@ CI runs the tests in debug mode, where overflow panics. The new arithmetic:
 
 - **The unix signal path has not run on Linux.** It has a unit test (above)
   and no end-to-end run.
-- **The voice activity write's own 5 s budget.** When one write runs past
-  5 s, Go's `workCtx` makes the statement fail and logs "failed to update
-  … voice activity" with the context error. Rust drops the write silently
-  (`voice/ops.rs`, the `timeout` around the write; Go
-  `voice_activity_writer.go:61` and `voiceActivityWrite`). The same holds
-  when the stop's budget cancels a write in flight. This predates this
-  branch and is not changed here. The `window` scenario releases its lock
-  well within the budget.
 - **A cancelled Hetzner exchange keeps its socket** until the process ends
   or its deadline passes. The exchange runs on a blocking thread
   (`email/resend.rs`'s one-shot client), which cannot be interrupted. The
@@ -260,3 +248,14 @@ CI runs the tests in debug mode, where overflow panics. The new arithmetic:
   support in `email/resend.rs` is another agent's area.
 - **musicBridge.Close and Sentry's flush:** these components are not
   ported.
+- **A Hetzner body that fails partway** reads `Get "<url>": <cause>` in
+  Rust (`ops/hetzner.rs` `once`, the `net` wrapper around
+  `resend::exchange`). Go returns the bare read error (hcloud-go
+  `client_handler_http.go:22-25`, `populateBody`). `resend::exchange`
+  returns one error for the head and the body, so telling them apart
+  needs a change in `email/resend.rs`, another agent's file.
+- **A Hetzner 3xx** is followed by Go's http.Client (hcloud's default
+  client). Rust decodes the redirect's own body (`ops/hetzner.rs` `once`,
+  where only 400..=599 counts as an error). The Hetzner API does not
+  redirect. Following one is left with the move of this client to
+  `gohttp`, which has net/http's redirect rules.
