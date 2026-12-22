@@ -108,7 +108,7 @@ fn blocked(what: &str) -> Cause {
 /// net.DefaultResolver.LookupIPAddr: an IP literal is itself; any other
 /// name goes through `gohttp::lookup_host`, whose error is Go's DNSError
 /// text (`lookup HOST: no such host`, on Linux with the resolver's server
-/// when one was asked).
+/// when one was asked, and `server misbehaving` when it failed).
 fn lookup(host: &str) -> Result<Vec<IpAddr>, Cause> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![ip]);

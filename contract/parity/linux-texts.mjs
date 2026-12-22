@@ -4,7 +4,10 @@
 //           for: a resolver that does not answer, a refused connection, no
 //           route to the host, a connection reset by the peer, and a name the
 //           resolver says does not exist (NXDOMAIN, with the resolv.conf
-//           server in Go's text), and names Go's resolver refuses before
+//           server in Go's text), a resolver that answers SERVFAIL,
+//           REFUSED, NOTIMP, FORMERR or no address, also with two servers
+//           in resolv.conf (Go names the first for a missing name, the last
+//           for a failed lookup), and names Go's resolver refuses before
 //           asking any server (isDomainName: no server in the text; glibc
 //           would read the numeric one as 127.0.0.1); then the link
 //           preview of such names
@@ -24,7 +27,8 @@
 //   <port>+1 is the resetting fake, inside the namespace (not published).
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { dirname } from "node:path";
+import { writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { open, PG } from "./linux-docker.mjs";
 import { multipart, PNG_1x1 } from "./wsclient.mjs";
 import { png } from "./uploads-images.mjs";
@@ -73,18 +77,26 @@ try {
       return { status: r.status, rows: mask(rows) };
     };
     out.errno = {};
+    // Mounted over the container's own file, not written into it: that one
+    // is shared with the PostgreSQL container.
+    const resolv = join(h.runDir, "resolv.conf");
+    writeFileSync(resolv, "nameserver 127.0.0.1\nnameserver 127.0.0.2\n");
+    const TWO = { dockerArgs: ["-v", `${resolv}:/etc/resolv.conf:ro`] };
     const cases = [
       ["resolver not answering", "http://nosuch.hichat.test/", false],
       ["refused", `http://127.0.0.1:${port + 2}/`, true],
       ["no route to host", "http://172.17.255.250/", true],
       ["reset by peer", `http://127.0.0.1:${port + 1}/`, true],
       ["no such host", "http://nosuch.hichat.test/", true],
+      ...["servfail", "refused", "notimp", "formerr", "nodata"].map((c) => [`resolver answers ${c}`, `http://${c}.hichat.test/`, true]),
+      ["two resolvers, servfail", "http://servfail.hichat.test/", true, TWO],
+      ["two resolvers, no such host", "http://nosuch.hichat.test/", true, TWO],
       ["not a domain name", "http://a..b/", true],
       ["not a domain name, numeric", "http://2130706433/", true],
     ];
-    for (const [name, base, fakes] of cases) {
+    for (const [name, base, fakes, extra] of cases) {
       if (fakes) await startFakes(); else stopFakes();
-      await h.restart({ RESEND_BASE_URL: base });
+      await h.restart({ RESEND_BASE_URL: base }, extra);
       out.errno[name] = await diag();
     }
     // The link preview's own lookup (net.DefaultResolver.LookupIPAddr in
@@ -93,6 +105,7 @@ try {
     // record if one is written.
     const previews = [
       ["link preview, no such host", "https://nosuch-preview.hichat.test/x", "nosuch-preview"],
+      ["link preview, servfail", "https://servfail.preview.hichat.test/x", "servfail.preview"],
       ["link preview, a..b", "https://a..b/x", "a..b"],
       ["link preview, foo-.example", "https://foo-.example/x", "foo-.example"],
       ["link preview, 2130706433", "http://2130706433/x", "2130706433"],

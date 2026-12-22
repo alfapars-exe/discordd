@@ -170,14 +170,23 @@ pub(crate) fn lookup_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, Stri
     if host.is_empty() || (cfg!(unix) && refused_before_dns(host)) {
         return Err(format!("lookup {host}: no such host"));
     }
-    let addrs: Vec<SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map(Iterator::collect)
-        .unwrap_or_default();
-    if addrs.is_empty() {
-        return Err(no_such_host(host));
+    match (host, port).to_socket_addrs().map(Iterator::collect) {
+        Ok(addrs) if !Vec::is_empty(&addrs) => Ok(addrs),
+        Err(e) if cfg!(unix) && lookup_failed(&e) => Err(server_misbehaving(host)),
+        _ => Err(no_such_host(host)),
     }
-    Ok(addrs)
+}
+
+/// Whether getaddrinfo says that the lookup failed, not that the name does
+/// not exist: EAI_AGAIN (a server answered SERVFAIL, NOTIMP or REFUSED, or
+/// none answered) or EAI_FAIL (FORMERR and the other codes). std keeps only
+/// gai_strerror's text; the server never calls setlocale, so glibc's is the
+/// English one. EAI_NONAME (NXDOMAIN) and EAI_NODATA (no address) are
+/// "no such host" to Go too.
+fn lookup_failed(e: &io::Error) -> bool {
+    let text = e.to_string();
+    text.ends_with("Temporary failure in name resolution")
+        || text.ends_with("Non-recoverable failure in name resolution")
 }
 
 /// Whether Go's Unix resolver refuses `host` without asking a server: not a
@@ -253,21 +262,45 @@ fn is_domain_name(s: &[u8]) -> bool {
 ///
 /// Only for a name Go sends to a server: `lookup_host` answers the others.
 fn no_such_host(host: &str) -> String {
-    if cfg!(unix) {
-        let server = std::fs::read("/etc/resolv.conf")
-            .ok()
-            .and_then(|text| first_nameserver(&text))
-            .unwrap_or_else(|| "127.0.0.1:53".to_string());
+    if cfg!(unix)
+        && let Some(server) = system_nameservers().first()
+    {
         return format!("lookup {host} on {server}: no such host");
     }
     format!("lookup {host}: no such host")
 }
 
-/// dnsReadConfig's servers[0]: the first `nameserver` line whose address
+/// The text of Go's net.DNSError when every server answered with a code
+/// that is neither success nor NXDOMAIN (checkHeader, dnsclient_unix.go:
+/// 222-252). tryOneName (:297-352) goes on to the next server after such an
+/// answer and keeps the last error, so the server named is the last one,
+/// where an NXDOMAIN ends the lookup at the server that sent it.
+///
+/// A resolver that does not answer at all ends here too: getaddrinfo gives
+/// the same EAI_AGAIN for it, while Go prints the socket's error.
+fn server_misbehaving(host: &str) -> String {
+    let servers = system_nameservers();
+    let server = servers.last().map_or("", String::as_str);
+    format!("lookup {host} on {server}: server misbehaving")
+}
+
+/// The servers Go's resolver asks, in order: those of /etc/resolv.conf, or
+/// defaultNS without a usable one (dnsconfig_unix.go:138-140,
+/// dnsconfig.go). Never empty.
+fn system_nameservers() -> Vec<String> {
+    let servers = nameservers(&std::fs::read("/etc/resolv.conf").unwrap_or_default());
+    if servers.is_empty() {
+        return vec!["127.0.0.1:53".to_string(), "[::1]:53".to_string()];
+    }
+    servers
+}
+
+/// dnsReadConfig's servers: the first three `nameserver` lines whose address
 /// netip.ParseAddr takes, joined with port 53 (JoinHostPort brackets an
 /// IPv6 address). Lines starting with ';' or '#' are comments; fields are
 /// split on space, tab, CR and LF (getFields).
-fn first_nameserver(text: &[u8]) -> Option<String> {
+fn nameservers(text: &[u8]) -> Vec<String> {
+    let mut servers = Vec::new();
     for line in text.split(|b| *b == b'\n') {
         if matches!(line.first(), Some(b';' | b'#')) {
             continue;
@@ -287,15 +320,15 @@ fn first_nameserver(text: &[u8]) -> Option<String> {
             Some((ip, zone)) => !zone.is_empty() && ip.parse::<std::net::Ipv6Addr>().is_ok(),
             None => addr.parse::<IpAddr>().is_ok(),
         };
-        if valid {
-            return Some(if addr.contains(':') {
+        if valid && servers.len() < 3 {
+            servers.push(if addr.contains(':') {
                 format!("[{addr}]:53")
             } else {
                 format!("{addr}:53")
             });
         }
     }
-    None
+    servers
 }
 
 fn is_timeout(e: &io::Error) -> bool {
@@ -2070,35 +2103,52 @@ mod tests {
     /// without a server Go tries defaultNS, 127.0.0.1:53 then [::1]:53;
     /// an NXDOMAIN from the first names 127.0.0.1:53, the fallback here.
     #[test]
-    fn first_nameserver_follows_dns_read_config() {
-        let cases: &[(&str, Option<&str>)] = &[
+    fn nameservers_follow_dns_read_config() {
+        let cases: &[(&str, &[&str])] = &[
             (
                 "nameserver 127.0.0.11\noptions ndots:0\n",
-                Some("127.0.0.11:53"),
+                &["127.0.0.11:53"],
             ),
             (
                 "# nameserver 1.1.1.1\n; nameserver 2.2.2.2\nnameserver 10.0.0.2\n",
-                Some("10.0.0.2:53"),
+                &["10.0.0.2:53"],
             ),
             (
                 "nameserver not-an-ip\nnameserver 01.2.3.4\nnameserver 192.168.65.7 # dns\r\n",
-                Some("192.168.65.7:53"),
+                &["192.168.65.7:53"],
+            ),
+            ("search x.test\n\tnameserver\tfd00::1\n", &["[fd00::1]:53"]),
+            ("nameserver fe80::1%eth0\n", &["[fe80::1%eth0]:53"]),
+            ("nameserver 10.0.0.1%eth0\nnameserver fe80::1%\n", &[]),
+            ("nameserver\ndomain x.test\n", &[]),
+            ("", &[]),
+            // All that are usable, three at most.
+            (
+                "nameserver 10.0.0.1\nnameserver bad\nnameserver fd00::1\n",
+                &["10.0.0.1:53", "[fd00::1]:53"],
             ),
             (
-                "search x.test\n\tnameserver\tfd00::1\n",
-                Some("[fd00::1]:53"),
+                "nameserver 10.0.0.1\nnameserver 10.0.0.2\nnameserver 10.0.0.3\nnameserver 10.0.0.4\n",
+                &["10.0.0.1:53", "10.0.0.2:53", "10.0.0.3:53"],
             ),
-            ("nameserver fe80::1%eth0\n", Some("[fe80::1%eth0]:53")),
-            ("nameserver 10.0.0.1%eth0\nnameserver fe80::1%\n", None),
-            ("nameserver\ndomain x.test\n", None),
-            ("", None),
         ];
         for (text, want) in cases {
-            assert_eq!(
-                first_nameserver(text.as_bytes()).as_deref(),
-                *want,
-                "{text:?}"
-            );
+            assert_eq!(nameservers(text.as_bytes()), *want, "{text:?}");
+        }
+    }
+
+    /// std's error for each getaddrinfo code, with glibc's gai_strerror
+    /// texts: a failed lookup is not a missing name.
+    #[test]
+    fn a_failed_lookup_is_not_a_missing_name() {
+        for (detail, want) in [
+            ("Temporary failure in name resolution", true),
+            ("Non-recoverable failure in name resolution", true),
+            ("Name or service not known", false),
+            ("No address associated with hostname", false),
+        ] {
+            let e = io::Error::other(format!("failed to lookup address information: {detail}"));
+            assert_eq!(lookup_failed(&e), want, "{detail}");
         }
     }
 
