@@ -247,17 +247,16 @@ Seen by the script (`knownDifferences` in `forms.mjs`):
 
 Not seen by the script:
 
-- **`failed to finalize file` is an fsync.** Go reports what `Close`
-  returns. Rust's std reports nothing from a close, and the crate has no
-  `unsafe` to call the system's close itself, so `Dest::finalize` calls
-  `File::sync_data` before the file is dropped: that is where the system
-  reports a write that did not reach the disk. The text is Go's
-  (`failed to finalize file: close {path}: {system text}`) and the file is
-  removed, as in Go. Two consequences: every stored feedback or report
-  image costs one flush to the device, and a flush can fail where Go's
-  close would have succeeded (the error would then show up later, or
-  never, in Go). The form's temp file is not flushed that way; tokio's
-  `flush` on it reports a failed write, which refuses the form as Go's
+- **`failed to finalize file` is the close.** Go reports what `Close`
+  returns. Since `server/w12-misc`, `Dest::finalize` takes the handle out
+  of the std File and closes it itself (`close(2)`, or `CloseHandle` on
+  Windows, as os.File.Close does) and returns that result; there is no
+  flush to the device any more. The text is Go's (`failed to finalize
+  file: close {path}: {system text}`) and the file is removed, as in Go.
+  No script makes a close fail; `finalize_is_the_close` shows that a
+  handle a flush would fail on closes fine and that the file is gone from
+  the handle at once. The form's temp file is closed by tokio; its
+  `flush` reports a failed write, which refuses the form as Go's
   `file.Close()` error does.
 - **Database error text in a log row.** If the attachment row cannot be
   written, the logged message ends with the driver's error text, which is
@@ -279,9 +278,23 @@ Not seen by the script:
 - **Quoted-printable corners that depend on Go's buffer state.** A final
   line of exactly 4096 bytes with no line end is accepted or refused in Go
   depending on where its bufio buffer happens to be filled; Rust refuses
-  it. A part without a name is passed over undecoded in both, but Go's
-  `Part.Close` still runs the decoder over it and stops quietly at the
-  first error; nothing of that is visible.
+  it. A part without a name: the next part closes it with `Part.Close`,
+  which runs the decoder over it and stops quietly at the first error.
+  What the decoder's 4096-byte bufio.Reader had not taken stays in the
+  stream, and the next `nextPart` refuses it ("unexpected line"). The
+  decoder has always taken the failing line whole and at most 4096 bytes
+  from its start, so Rust (`QuotedSkip`) refuses the form when the part
+  goes on past the failing line's start plus 4096 bytes and keeps it when
+  the failing line ends the part (also for a line that fills the 4096
+  bytes exactly with no line end: the reader has then taken all of it).
+  Between those two, how much Go's reader had taken depends on the reads
+  that fed it, so on how the body arrived and where the part sits in it
+  (with the whole body in memory, a part of 4096 bytes whose 4-byte first
+  line fails is refused, because the first read handed the decoder less
+  than the part); Rust keeps the form there. Go-produced vectors for both
+  clear sides (`qp_no_name_*` in `uploads/multipart.rs`) and `forms.mjs`
+  `ticketQuoted.noNameLong` / `noNameLongLastLine` (a part over 8 KiB
+  whose first or last line fails) check it.
 - **A handler that is no longer waited for.** Every handler runs in its own
   task now (`web::detached`, `parity-notes/w6-conn.md`), so a client that
   goes away no longer drops a handler between the file and its row. In Go

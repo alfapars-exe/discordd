@@ -71,10 +71,18 @@ const send = async (method, path, body, headers = {}) => {
 // One request on a keep-alive connection of its own, the body written in
 // `pieces` with `between(i)` awaited before piece i. Besides the answer:
 // its Connection header, and whether the server closed the connection
-// within a second and a half of answering.
+// within a second and a half of answering. Once the whole answer is in, a
+// socket error (a reset while the rest of the body is still being
+// written, or the close itself) is part of how the connection ended, not
+// a missing answer.
 const wire = (method, path, headers, pieces, between) => new Promise((resolve, reject) => {
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
-  const fail = (e) => { agent.destroy(); reject(new Error(`${method} ${path}: no answer: ${e.code ?? e.message}`)); };
+  let answered = false;
+  const fail = (e) => {
+    if (answered) return;
+    agent.destroy();
+    reject(new Error(`${method} ${path}: no answer: ${e.code ?? e.message}`));
+  };
   const length = pieces.reduce((n, p) => n + p.length, 0);
   const req = http.request({ host: "127.0.0.1", port, method, path, agent, headers: { ...headers, "Content-Length": length } });
   let closed = false;
@@ -85,6 +93,7 @@ const wire = (method, path, headers, pieces, between) => new Promise((resolve, r
     res.on("error", fail);
     res.on("data", (c) => chunks.push(c));
     res.on("end", async () => {
+      answered = true;
       const text = Buffer.concat(chunks).toString();
       let json = null; try { json = JSON.parse(text); } catch {}
       for (let i = 0; i < 15 && !closed; i++) await sleep(100);
@@ -292,10 +301,19 @@ try {
     // The decoder's line buffer is 4096 bytes.
     line4095: await qp("abc", qpPart("content", `${"a".repeat(4095)}\nfits`)),
     line4097: await qp("abc", qpPart("content", `${"a".repeat(4097)}\nover`)),
-    // A file part is decoded too; a part without a name is passed over
-    // undecoded, whatever it holds.
+    // A file part is decoded too. A part without a name is closed by the
+    // next part, which runs the decoder over it: a decode error stops the
+    // decoder quietly, and the form is kept when the decoder had taken the
+    // whole part (here it is one short line) ...
     file: await fb(form(...fields({ ...good, subject: "quoted file" }), qpPart("files", "GIF89a=00=01=FFquoted=\r\n gif", `; filename="quoted.gif"`))),
     noName: await fb(form(buf(`--${B}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n==\u0001\r\n`), ...fields({ ...good, subject: "quoted no name" }))),
+    // ... and refused when more than the decoder's 4096-byte buffer follows
+    // the line it failed on: those bytes are an unexpected line for the
+    // next part. Over 8 KiB, invalid first line.
+    noNameLong: await fb(form(buf(`--${B}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n==\u0001\r\n${`${"a".repeat(78)}\r\n`.repeat(110)}`), buf("\r\n"), ...fields({ ...good, subject: "quoted no name long" }))),
+    // A failure on the last line leaves nothing behind, however long the
+    // part.
+    noNameLongLastLine: await fb(form(buf(`--${B}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${`${"a".repeat(78)}\r\n`.repeat(110)}==`), buf("\r\n"), ...fields({ ...good, subject: "quoted no name last" }))),
   };
   out.ticketNames = {
     names: await fb(form(...fields({ ...good, subject: "names" }),

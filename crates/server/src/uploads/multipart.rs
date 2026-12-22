@@ -1067,6 +1067,79 @@ impl Sink for Skip {
     }
 }
 
+/// A quoted-printable part without a form name. The next nextPart closes it
+/// with io.Copy(io.Discard, part), which reads through the decoder: on a
+/// decode error the copy stops, and whatever of the part the decoder's
+/// bufio.Reader had not taken is left for nextPart, which refuses it as an
+/// unexpected line. That reader holds at most 4096 bytes from the start of
+/// the line it failed on, and has always taken that line whole, so a part
+/// that goes on past that line's start plus 4096 is refused, and one that
+/// ends with the failing line is not. In between, what Go's reader had
+/// taken depends on how the body arrived (`w8-forms.md`); there the form
+/// is kept.
+#[derive(Default)]
+struct QuotedSkip {
+    line: Vec<u8>,
+    decoded: Vec<u8>,
+    /// Bytes of the part seen so far, and where the current line starts.
+    seen: usize,
+    line_start: usize,
+    /// The start of the line the decoder failed on.
+    failed_at: Option<usize>,
+}
+
+impl Sink for QuotedSkip {
+    async fn write(&mut self, mut data: &[u8]) -> Option<()> {
+        while !data.is_empty() {
+            if self.failed_at.is_some() {
+                self.seen = self.seen.saturating_add(data.len());
+                break;
+            }
+            let take = data.len().min(Quoted::BUFFER - self.line.len());
+            match data[..take].iter().position(|&c| c == b'\n') {
+                Some(i) => {
+                    self.line.extend_from_slice(&data[..=i]);
+                    data = &data[i + 1..];
+                    self.seen = self.seen.saturating_add(i + 1);
+                    self.decoded.clear();
+                    if quoted_line(&self.line, false, &mut self.decoded).is_none() {
+                        self.failed_at = Some(self.line_start);
+                    }
+                    self.line_start = self.seen;
+                    self.line.clear();
+                }
+                None => {
+                    self.line.extend_from_slice(&data[..take]);
+                    data = &data[take..];
+                    self.seen = self.seen.saturating_add(take);
+                    // bufio.ErrBufferFull.
+                    if self.line.len() == Quoted::BUFFER {
+                        self.failed_at = Some(self.line_start);
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+impl QuotedSkip {
+    /// After the part's end: None when nextPart would find bytes the
+    /// decoder never took.
+    fn verdict(mut self) -> Option<()> {
+        let failed = self.failed_at.or_else(|| {
+            self.decoded.clear();
+            quoted_line(&self.line, true, &mut self.decoded)
+                .is_none()
+                .then_some(self.line_start)
+        });
+        match failed {
+            Some(at) if self.seen > at.saturating_add(Quoted::BUFFER) => None,
+            _ => Some(()),
+        }
+    }
+}
+
 /// A value: io.CopyN(&b, p, maxMemoryBytes+1), where one byte past the
 /// budget refuses the form.
 struct Value {
@@ -1405,9 +1478,17 @@ where
         let mut nl_dash = nl.to_vec();
         nl_dash.extend_from_slice(&dash);
         if name.is_empty() {
-            // The next nextPart closes the part: its data is passed over
-            // undecoded, and a body that ends inside it fails there.
-            part_body(inp, &dash, &nl_dash, None, &mut Skip).await?;
+            // The next nextPart closes the part, and a body that ends
+            // inside it fails there. Plain data is passed over; quoted data
+            // goes through the decoder, whose failure can leave bytes
+            // behind (QuotedSkip).
+            if quoted {
+                let mut skip = QuotedSkip::default();
+                part_body(inp, &dash, &nl_dash, None, &mut skip).await?;
+                skip.verdict()?;
+            } else {
+                part_body(inp, &dash, &nl_dash, None, &mut Skip).await?;
+            }
             continue;
         }
         max_memory_bytes -= name.len() as i64 + MAP_ENTRY_OVERHEAD;
@@ -2232,7 +2313,59 @@ mod tests {
             [b"--XB\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n==\r\n".as_slice(), b"--XB\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n".as_slice(), b"--XB--\r\n".as_slice()].concat(),
             "OK V a=v",
         ),
+        // A nameless quoted part the decoder fails on: Go's Close stops
+        // there, and nextPart refuses what the decoder had not taken.
+        (
+            "qp_no_name_invalid_then_9600",
+            1048576,
+            false,
+            no_name_qp([b"==\r\n".as_slice(), &long_qp_lines()].concat()),
+            "ERR",
+        ),
+        (
+            "qp_no_name_invalid_last_line",
+            1048576,
+            false,
+            no_name_qp([long_qp_lines().as_slice(), b"=="].concat()),
+            "OK V a=v",
+        ),
+        (
+            "qp_no_name_line_4500",
+            1048576,
+            false,
+            no_name_qp(vec![b'a'; 4500]),
+            "ERR",
+        ),
+        (
+            "qp_no_name_line_4096",
+            1048576,
+            false,
+            no_name_qp(vec![b'a'; 4096]),
+            "OK V a=v",
+        ),
+        (
+            "qp_no_name_valid_9600",
+            1048576,
+            false,
+            no_name_qp(long_qp_lines()),
+            "OK V a=v",
+        ),
         ]
+    }
+
+    /// A nameless quoted-printable part, then a value a=v.
+    fn no_name_qp(part: Vec<u8>) -> Vec<u8> {
+        [
+            b"--XB\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n".as_slice(),
+            &part,
+            b"\r\n--XB\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--XB--\r\n",
+        ]
+        .concat()
+    }
+
+    /// 120 lines of 78 "a" and CRLF: 9600 valid bytes.
+    fn long_qp_lines() -> Vec<u8> {
+        [[b'a'; 78].as_slice(), b"\r\n"].concat().repeat(120)
     }
 
     #[test]

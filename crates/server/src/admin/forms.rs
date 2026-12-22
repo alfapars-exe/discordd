@@ -133,12 +133,44 @@ trait Dest: Write {
 }
 
 impl Dest for std::fs::File {
-    /// Closing a std File reports nothing, so the data is flushed to the
-    /// device first: that is where the system reports such an error. It
-    /// costs one flush per stored image and can report a failure that a
-    /// plain close would not have seen.
+    /// Dropping a std File throws the close's result away, so the handle is
+    /// taken out of it and closed here, as os.File.Close does: close(2), or
+    /// CloseHandle on Windows. No flush to the device.
     fn finalize(self) -> io::Result<()> {
-        self.sync_data()
+        close_file(self)
+    }
+}
+
+#[cfg(unix)]
+fn close_file(file: std::fs::File) -> io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    unsafe extern "C" {
+        fn close(fd: i32) -> i32;
+    }
+    let fd = file.into_raw_fd();
+    // SAFETY: into_raw_fd gave up the File's ownership of fd, so it is
+    // closed exactly once, here.
+    if unsafe { close(fd) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn close_file(file: std::fs::File) -> io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    let handle = file.into_raw_handle();
+    // SAFETY: into_raw_handle gave up the File's ownership of the handle,
+    // so it is closed exactly once, here.
+    if unsafe { CloseHandle(handle) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -607,7 +639,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The real file's finalize is a flush that succeeds on a healthy disk.
+    /// The real file's finalize is the close and nothing else: a handle
+    /// that cannot write closes fine, where a flush to the device would
+    /// fail on Windows (FlushFileBuffers needs write access), and the file
+    /// can go at once (a handle still open would keep it on Windows).
+    #[test]
+    fn finalize_is_the_close() {
+        let (dir, _) = temp_dir("close");
+        let path = dir.join("x.png");
+        std::fs::write(&path, PNG).unwrap();
+        let read_only = std::fs::File::open(&path).unwrap();
+        read_only.finalize().unwrap();
+        let written = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        written.finalize().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stored file is whole after its close.
     #[test]
     fn a_stored_file_is_flushed() {
         let (dir, _) = temp_dir("flush");
