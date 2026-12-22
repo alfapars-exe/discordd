@@ -783,7 +783,19 @@ fn the_decoder_asks_as_go_asks() {
     document.want();
     document.bytes.resize(10, b' ');
     assert_eq!(document.want(), 1526);
-    document.bytes.resize(BODY_LIMIT - 3, b' ');
+    // The 1 MiB LimitReader caps the last reads. The buffer is filled the
+    // way reads fill it (never past what was asked), so its length stays
+    // within the capacity, as in Go.
+    let mut document = Document::new();
+    loop {
+        let want = document.want();
+        if document.bytes.len() + want >= BODY_LIMIT {
+            assert_eq!(want, BODY_LIMIT - document.bytes.len());
+            document.bytes.resize(BODY_LIMIT - 3, b' ');
+            break;
+        }
+        document.bytes.resize(document.bytes.len() + want, b' ');
+    }
     assert_eq!(document.want(), 3);
     document.bytes.resize(BODY_LIMIT, b' ');
     assert_eq!(document.want(), 0);
