@@ -177,6 +177,7 @@ try {
   out.targets = {};
   for (const [name, raw] of [
     ["GET *", `GET * HTTP/1.1\r\n${H}\r\n`],
+    ["HEAD *", `HEAD * HTTP/1.1\r\n${H}\r\n`],
     ["POST * with a body", `POST * HTTP/1.1\r\n${H}Content-Length: 5\r\n\r\nhello`],
     ["OPTIONS *", `OPTIONS * HTTP/1.1\r\n${H}\r\n`],
     ["OPTIONS *?x=1", `OPTIONS *?x=1 HTTP/1.1\r\n${H}\r\n`],

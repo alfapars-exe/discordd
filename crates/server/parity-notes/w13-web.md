@@ -1,0 +1,170 @@
+# w13-web: the HTTP connection layer on the wire
+
+Go 1.27.5's net/http server against hyper 1.13 (through axum::serve). The
+Go references are to `C:/Program Files/Go/src` and to `server/`.
+
+Checks: `contract/parity/http-wire.mjs` (raw sockets, one connection per
+case), `contract/parity/frontend.mjs` (big and none), and the unit tests named
+below. Each was run against Go and Rust one after the other, never at the same
+time.
+
+## The head gate (src/conn_head.rs, linger.rs `HeadGate`)
+
+hyper parses request heads by its own rules. It answers some heads Go refuses
+and refuses some Go answers. It also writes its own refusals as an empty body
+with Content-Length and Date, where Go writes text raw to the socket and then
+closes.
+
+`LingerStream` therefore holds each head back from hyper until the head is
+complete, and judges it first by Go's rules:
+
+- `net/http/request.go:1101` readRequestLimit, which covers:
+  - parseRequestLine (`:1040`);
+  - validMethod (`:857`);
+  - ParseHTTPVersion (`:830`);
+  - url.ParseRequestURI (`net/url/url.go:420`, `:432`): control bytes, empty target, `*`, scheme, `invalid URI for request` (`:471`), parseAuthority and parseHost (`:512`, `:549`), and path unescape;
+  - "too many Host headers" (`:1165`);
+- `net/textproto/reader.go:523` readMIMEHeader:
+  - the folded first line (`:549`);
+  - canonicalMIMEHeaderKey (`:757`), where a key with a space is kept, and refused later;
+  - value bytes and continuation lines;
+  - the 500-value cap, which is errTooLarge;
+- `net/http/transfer.go`:
+  - readTransfer (`:499`): Transfer-Encoding is ignored on HTTP/1.0;
+  - parseTransferEncoding (`:639`): anything but a single `chunked` is unsupportedTEError;
+  - parseContentLength (`:1093`): differing values are a 400, and equal duplicates are kept once;
+  - fixTrailer (`:775`, "bad trailer key" `:806`);
+- `net/http/server.go:1028` conn.readRequest:
+  - leading CR/LF is skipped only after a POST (`:1048`);
+  - hitReadLimit gives 431 (`:1052`, limit 1 MiB + 4096);
+  - an unsupported version gives 505 (`:1059`, `:1125`);
+  - isH2Upgrade (`:1066`);
+  - "missing required Host header" (`:1068`);
+  - "malformed Host header" (`:1071`);
+  - "invalid header name" (`:1075`).
+
+The verdict is one of three:
+
+- **Refuse.** conn.serve's answer (`server.go:2091-2125`) is written raw:
+  - `HTTP/1.1 400 Bad Request` with `Content-Type: text/plain; charset=utf-8`, `Connection: close` and the body `400 Bad Request`;
+  - `HTTP/1.1 400 Bad Request: <text>` or `505 HTTP Version Not Supported: <text>` for a statusError;
+  - `501 Not Implemented` with "Unsupported transfer encoding" (`:2111`);
+  - `431`, followed by closeWriteAndWait.
+
+  None of them carries a Date or a Content-Length. The connection then closes. A partial head followed by EOF is a 400 (measured on the Go binary); EOF with nothing read, and a read timeout, close silently (isCommonNetReadError `:2114`). Go reads the next request only after the previous answer is out, so a refusal of a pipelined head waits until that answer is flushed.
+- **Accept.** The head goes on to hyper, rewritten only where hyper would read it differently:
+  - a folded line is joined with one space;
+  - `HTTP/1.x` with x > 1 becomes HTTP/1.1 (Go: ProtoAtLeast(1,1));
+  - `PRI * HTTP/2.0` without headers becomes HTTP/1.1, and the mux then answers 400;
+  - Transfer-Encoding is dropped on HTTP/1.0;
+  - Content-Length is dropped next to `chunked`, as readTransfer deletes it. Before this, hyper closed the connection after such a request.
+
+  After the head comes the body: a Content-Length body passes byte for byte, and a chunked body passes as far as its framing is followed (chunk sizes, extensions, data, the last chunk and its trailer). The next head is judged from its own first byte.
+- **More.** The head is not complete yet. It stays under the read deadlines, as before.
+
+The gate also tells `Turn::begin` when an absolute-form target had no path (`GET http://host HTTP/1.1`). Go's r.URL.Path is "" there, and the mux redirects to `/` (or `/?x=1`). The http crate reads that path as `/`, so `web::route` gives the mux "" ([`linger::EmptyPath`]).
+
+Tests:
+- `conn_head::tests`, with vectors as the Go binary answered them on the wire;
+- `linger::tests::the_head_gate_answers_and_rewrites_as_go_reads`;
+- `the_chunked_framing_is_followed_to_its_end`;
+- `a_head_after_a_chunked_body_is_judged_from_its_start`;
+- http-wire.mjs sections `requestLine`, `headers`, `framing`, `cut`, and `after` (two-fault ordering, pipelining).
+
+## Targets the mux and the server decide (web.rs, linger.rs)
+
+- **Decoded socket paths.** RequestLogger (`server/middleware/request_logger.go:152`) and finalHandler (`server/main.go:412`) compare r.URL.Path, which is the decoded path. So `/%77s` is `/ws`, and `/api/internal/music-worker/%6Aob` is the job socket: no request id, no CORS. Checked by http-wire `targets` and frontend `muxTargets`.
+- **`*` with any method but OPTIONS.** ServeMux.ServeHTTP (`server.go:2913`) answers 400 with `Connection: close` (HTTP/1.1), after the middleware ran. Checked by frontend none `muxTargets`, and by http-wire `GET *` and `POST * with a body`.
+- **CONNECT.** chunkWriter.writeHeader (`server.go:1434`) does not reuse a connection after a CONNECT. A refused CONNECT says `Connection: close` (`:1570-1581`). A 2xx CONNECT closes without the header, and no unread body is discarded (`Turn::respond`). The gate stands aside after a CONNECT head. Checked by http-wire `targets` (CONNECT cases) and frontend `muxTargets`. No route of this server answers a CONNECT with a 2xx, so the 2xx branch has no check.
+- **Expect.** conn.serve (`server.go:2130-2139`):
+  - a value other than 100-continue gets sendExpectationFailed (`:2284`): 417, `Connection: close`, before any middleware;
+  - `100-continue` is hasToken (`request.go` expectsContinue);
+  - with no body it changes nothing. It used to close the connection here (`finish_unread`).
+
+  Checked by http-wire `Expect other` and `Expect 100-continue no body`, and by `conn_head::tests::has_token_is_net_https`.
+- **`OPTIONS *` with a chunked body.** globalOptionsHandler (`server.go:4191`) reads the body through a 4 KiB MaxBytesReader on the server's own writer. Past the limit, requestTooLarge (`server.go:566`) closes the connection. Checked by frontend `notMatched` "OPTIONS * chunked body 5000".
+
+## requestTooLarge behind RequestLogger: already equal
+
+The review asked for `Connection: close` on an over-limit body. Go does not send it on this server's routes:
+
+- maxBytesReader.Read (`request.go:1269-1272`) calls requestTooLarge only when its writer has that unexported method.
+- Every handler writes through RequestLogger's statusRecorder (`server/middleware/request_logger.go:84`). Its embedded http.ResponseWriter interface does not carry the method.
+- So Go keeps the connection open after client-log's 16 KiB 400, and answers the next request on it.
+- Past the 8 MiB BodyLimit, the unread rest is over 256 KiB and closes the connection by the ordinary rule.
+
+Both are in http-wire `after`, and Rust gives the same answers. Only globalOptionsHandler (above) hits requestTooLarge.
+
+## TCP keep-alive (linger.rs `set_keep_alive`)
+
+newTCPConn (`net/tcpsock.go:289`) with ListenConfig.KeepAlive 0 sets these on every accepted socket (`net/dial.go:18-27`; Windows sets all three, tcpsockopt_windows.go):
+- idle 15 s;
+- interval 15 s;
+- count 9.
+
+Test: `linger::tests::accepted_sockets_have_go_keep_alive` reads back SO_KEEPALIVE and the count. Windows has no getter for the idle time or the interval.
+
+## Timeouts
+
+http.Server (`server/main.go:464-466`) sets ReadTimeout 15 s, WriteTimeout 15 s and IdleTimeout 60 s. It sets no ReadHeaderTimeout, so the head has the read timeout. These were already ported (linger.rs `Deadlines`, w6-conn).
+
+A head the gate holds back is read under the same deadlines. The linger tests that modelled hyper reading half a head now expect the gate to hold it until the deadline. timeouts.mjs is in the sweep.
+
+## Handlers whose second Decode fails on a failed read
+
+json.Decoder's second Decode reads on to io.EOF. A body whose read fails (the read deadline, a broken chunk) fails it, even when a whole value came first. `read_body` hands over what arrived before the failure, so these handlers now also ask `linger::body_failed`:
+
+| Go | Rust |
+| --- | --- |
+| account_lifecycle.go:29, account_anonymization.go:35 | auth/handlers.rs `read_confirmation` |
+| email_verification.go:120 | auth/handlers.rs `verification_body` |
+| bot.go:81,148,188 | bots/mod.rs `strict_body` |
+| email_campaign.go:53 | campaign/mod.rs |
+| media_label.go:47 | media/media_label.rs |
+| server_event.go:59 | servers/handlers.rs event body |
+
+Check: http-wire `after` "stalled body after a whole value (second Decode)". It sends POST /api/users/me/disable with a whole JSON value, a Content-Length 10 bytes longer, and the end of the head one second late. Go answers 400 at 15 s. Without the check Rust decodes the value and answers the 409 for the wrong expected_user_id.
+
+Not changed (see "Left as they are"): group_dm.go:61, preferences.go:62, server_ownership.go:38, spam_inbox.go:70, application_registry.go:20, application_removal.go:39, application_game_grants.go:40-41, and email_unsubscribe.go:110's ParseForm.
+
+## RequestLogger's access line and duration (logx.rs `access`, ops/http_stats.rs)
+
+`server/middleware/request_logger.go:189-229`: one record per request that reaches the middleware. WebSocket paths, refused heads, `OPTIONS *` and the 417 never reach it.
+
+- The message is `http request`, and the attributes come in this order: event_kind=http_access, route, request_id, method, path (diagnosticPath), status, bytes, duration_ms, ip (ratelimit.ExtractIP).
+- Level: Debug for a status below 400 on /api/client-log, /api/version, /api/health, /api/ready and `*/music/state`; Info for everything else, and Info for any request over 2 s.
+- LOG_LEVEL applies.
+- The line goes to stdout in slog's form. That is text when LOG_FORMAT=text, or when it is unset and ENVIRONMENT is development, dev or local (config.defaultLogFormat). Otherwise it is JSON, with time as RFC3339Nano and strings without HTML escaping.
+- Records of kind http_access are not copied to app_logs (pipelineHandler).
+
+**The duration** is the one the HTTP-window rollup also gets:
+- It ends where `next.ServeHTTP` returns: when the handler (with the middleware) has its answer.
+- For a streamed body, it ends when the last frame has been handed on.
+- What the server does after that is not counted: the discard of an unread body (finishRequest, `finish_unread`, `Turn::respond`) and the flush. Before this change it was counted, up to the last byte on the socket.
+
+**Bytes** is the body length the handler produced: 0 for 1xx, 204 and 304; the full length for HEAD, as statusRecorder counts it.
+
+**Abandoned requests** are observed once, when their handler ends (a detached handler), or when the connection is lost during the discard after an answer (`http_stats::Pending`).
+
+Checks:
+- http-wire `access`: field order, values, level, and whether the duration stays under a second. The trickled 200 KB body to a 404 and to the 401 of `POST /api/servers` is read after the answer.
+- `logx::tests::the_access_line_is_request_loggers`.
+- `http_stats::tests::an_answered_request_is_observed_once_where_it_was_answered` (a 300 ms discard lands in the 25 ms bucket).
+- `a_streamed_answer_is_observed_at_its_end`.
+- The JSON form was compared by hand with LOG_FORMAT=json against the Go binary.
+
+## Left as they are
+
+- **hyper's own limits.** axum::serve exposes no hyper builder, and main.rs is out of this branch's scope.
+  - A target over 65534 bytes: the http crate's `MAX_URI_LEN`, hyper answers 414. Go serves it (404).
+  - A head over hyper's read buffer (about 400 KB, `max_buf_size` default): hyper answers 431. Go reads up to 1 MiB + 4096.
+
+  Both show in http-wire (`long target 70000`, `header of 500000 bytes`).
+- **Bytes hyper already read.** A head the gate passed on can be followed in the same packet by the next one. hyper may read both before its service runs. The gate still judges the second from its first byte, because it hands hyper only one body at a time. The exception is a chunked body whose framing the gate could not follow (Bad): the rest passes unjudged until the answer is flushed.
+- **Large answers of known length.** For these, the duration ends when the handler returns. Go's handler blocks in Write once its 4 KiB buffer and the socket are full, so a client that reads slowly makes Go's duration longer. hyper takes the whole body at once. Answers this server builds in memory are small JSON and text. Files and other large bodies are streamed, and their span ends with the last frame.
+- **A client that leaves during the gates**, before a handler or an answer exists: hyper drops the request future. Go's middleware still logs the request with the handler's status. Rust makes no observation then.
+- **The rest of the second-Decode handlers** listed above. Each needs its own edit in a handler file outside this branch's scope.
+- **Debug routes, by design** (frontend `pprofAdmin`). pprof is not ported. With HICHAT_PPROF=1 and a platform admin:
+  - Go answers 200 with runtime data; Rust answers 501 with a JSON error. Routes: `GET /debug/pprof/` (index), `GET /debug/pprof/profile`, `GET|POST /debug/pprof/symbol`, `GET /debug/pprof/trace`, `GET|HEAD /debug/pprof/heap`, `GET /debug/pprof/goroutine` (also `?debug=2`), `GET /debug/pprof/allocs`, `GET /debug/pprof/block`, `GET /debug/pprof/mutex`, `GET /debug/pprof/threadcreate`.
+  - `GET /debug/pprof/cmdline` answers in both.
+  - An unknown profile name is a 404 in both.

@@ -681,7 +681,8 @@ async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Respo
     // ServeMux.ServeHTTP: a request for `*` (any method but OPTIONS, which
     // never gets here) is a 400 that closes an HTTP/1.1 connection.
     if request.uri().path() == "*" {
-        let mut res = Response::new(Body::empty());
+        // WriteHeader alone: a HEAD answer has no Content-Length.
+        let mut res = Response::new(crate::servecontent::no_body(&method));
         *res.status_mut() = StatusCode::BAD_REQUEST;
         if request.version() >= axum::http::Version::HTTP_11 {
             res.headers_mut()
