@@ -15,12 +15,22 @@
 //! - codes `conflict`, `rate_limit_exceeded`, `bad_gateway`, `timeout` and
 //!   plain 502 / 504 answers are retried up to five times, waiting
 //!   1 s, then 1 + rand·(2ⁿ − 1) s capped at 60 s;
-//! - HTTPS_PROXY / NO_PROXY are honoured, as Go's default transport does.
+//! - a network error that reports a timeout (the transport's dial and TLS
+//!   handshake limits) is retried as well, while the context is live.
+//!
+//! hcloud-go's `&http.Client{}` is http.DefaultClient's setup: Go's
+//! DefaultTransport (here `resend::default_transport()`, shared with the
+//! e-mail client: ProxyFromEnvironment in all its forms, keep-alive, gzip),
+//! no client timeout, and net/http's redirect rules. A body that fails
+//! while it is read is returned bare (populateBody), without the
+//! `Get "<url>":` of a failed exchange. Cancelling the call shuts its
+//! socket at once.
 //!
 //! The endpoint is hcloud-go's constant; like Go there is no setting to
 //! point it elsewhere.
 
 use crate::email::resend;
+use crate::gohttp;
 use crate::gojson::{self, Scan, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -44,8 +54,10 @@ enum Failure {
     },
     /// ErrStatusCode: a 400..599 answer without a usable error object.
     Status(u16),
-    /// The request did not complete (url.Error around the cause).
-    Net(String),
+    /// The request did not complete (url.Error around the cause), or its
+    /// body failed (the bare read error); the flag is net.Error's
+    /// Timeout().
+    Net(String, bool),
     /// Anything else (request preparation, decoding).
     Other(String),
 }
@@ -66,13 +78,14 @@ impl Failure {
             Failure::Status(status) => {
                 format!("hcloud: server responded with status code {status}")
             }
-            Failure::Net(text) | Failure::Other(text) => text.clone(),
+            Failure::Net(text, _) | Failure::Other(text) => text.clone(),
         }
     }
 
-    /// retryPolicy. Go also retries a network error that reports a timeout
-    /// (its dialer's and TLS handshake's own limits); this client has only
-    /// the caller's deadline, after which nothing is retried.
+    /// retryPolicy (client_handler_retry.go:58-88): the API's transient
+    /// codes, a 502 or 504 without one, and a network error that reports a
+    /// timeout (DefaultTransport's dial and TLS handshake limits; one at
+    /// the caller's deadline is not retried, the context being done).
     fn retryable(&self) -> bool {
         match self {
             Failure::Api { code, .. } => matches!(
@@ -80,7 +93,8 @@ impl Failure {
                 "conflict" | "rate_limit_exceeded" | "bad_gateway" | "timeout"
             ),
             Failure::Status(status) => matches!(status, 502 | 504),
-            Failure::Net(_) | Failure::Other(_) => false,
+            Failure::Net(_, timeout) => *timeout,
+            Failure::Other(_) => false,
         }
     }
 }
@@ -138,32 +152,45 @@ impl Client {
         }
     }
 
-    /// One request, no retry. `proxy` is the caller's choice so the tunnel
-    /// can be tested without the process environment.
+    /// One request, no retry, over `http` (hcloud's &http.Client{}; tests
+    /// give it a proxy of their own) under `ctx`.
     fn once(
         &self,
+        http: &gohttp::Client,
         path: &str,
-        proxy: Result<Option<(String, u16)>, String>,
-        target: resend::Target,
-        deadline: Instant,
+        ctx: &gohttp::Ctx,
     ) -> Result<Answer, Failure> {
         let url = format!("{}{path}", self.endpoint);
-        let net = |cause: String| Failure::Net(format!("Get {}: {cause}", go_quote(&url)));
-        // Header.write: textproto.TrimString on every value, so blanks at
-        // the end of the token do not reach the wire ("Bearer" alone for a
-        // token of blanks).
+        let Some(parsed) = crate::msgextras::gourl::parse(url.as_bytes()) else {
+            return Err(Failure::Other(format!(
+                "parse {}: invalid URL",
+                go_quote(&url)
+            )));
+        };
+        // Client.NewRequest's headers; Request.write trims the values
+        // (textproto.TrimString), so blanks at the end of the token do not
+        // reach the wire ("Bearer" alone for a token of blanks).
         let authorization = format!("Bearer {}", self.token);
-        let authorization = authorization.trim_matches([' ', '\t', '\r', '\n']);
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: application/json\r\nAuthorization: {authorization}\r\nAccept-Encoding: gzip\r\n\r\n",
-            target.path, target.authority
+        let req = gohttp::Request::get(
+            parsed,
+            &[
+                ("User-Agent", USER_AGENT.as_bytes()),
+                ("Accept", b"application/json"),
+                ("Authorization", authorization.as_bytes()),
+            ],
         );
-        let proxy = proxy.map_err(net)?;
-        let (status, head, body) =
-            resend::exchange(&target, proxy.as_ref(), request.as_bytes(), deadline).map_err(net)?;
-        let json = !body.is_empty()
-            && resend::head_field(&head, "content-type").starts_with("application/json");
-        if !(400..=599).contains(&status) {
+        let mut resp = http
+            .do_(req, ctx)
+            .map_err(|e| Failure::Net(e.text(), e.cause.timeout))?;
+        // populateBody: the whole body first, whatever the status; its
+        // error is returned as it is.
+        let mut body = Vec::new();
+        if let Err(e) = std::io::Read::read_to_end(&mut resp.body, &mut body) {
+            let timeout = e.kind() == std::io::ErrorKind::TimedOut;
+            return Err(Failure::Net(e.to_string(), timeout));
+        }
+        let json = !body.is_empty() && resp.get("Content-Type").starts_with(b"application/json");
+        if !(400..=599).contains(&resp.status) {
             return Ok(Answer { json, body });
         }
         // errorFromBody: only a JSON body that decodes and names a code or
@@ -172,15 +199,15 @@ impl Client {
             return Err(Failure::Api {
                 code,
                 message,
-                correlation: resend::head_field(&head, "x-correlation-id"),
+                correlation: String::from_utf8_lossy(&resp.get("X-Correlation-Id")).into_owned(),
             });
         }
-        Err(Failure::Status(status))
+        Err(Failure::Status(resp.status))
     }
 
-    /// The retry handler around one GET. Nothing is retried once `deadline`
-    /// (Go's context) has passed, and a wait that would cross it ends there
-    /// with the last error.
+    /// The retry handler around one GET. Nothing is retried once the
+    /// context (`deadline`, the cancel) is done, and a wait it ends returns
+    /// the last error (client_handler_retry.go:21-52).
     async fn get(&self, path: String, deadline: Instant) -> Result<Answer, Failure> {
         // Client.NewRequest refuses a token that cannot be a header value.
         if !valid_header_value(&self.token) {
@@ -188,54 +215,67 @@ impl Client {
                 "authorization token contains invalid characters".into(),
             ));
         }
-        let target =
-            crate::voice::livekit::target(&self.endpoint, &path).map_err(Failure::Other)?;
+        self.get_over(&http_client(), path, deadline).await
+    }
+
+    async fn get_over(
+        &self,
+        http: &gohttp::Client,
+        path: String,
+        deadline: Instant,
+    ) -> Result<Answer, Failure> {
         let mut retries = 0;
-        // http.Client.Do under a cancelled context. The exchange itself runs
-        // on a blocking thread and cannot be interrupted (email/resend.rs
-        // owns the socket): its answer is dropped, and its connection ends
-        // at its deadline or with the process.
         let mut cancel = self.cancel.clone();
-        let canceled = || {
-            Failure::Net(format!(
-                "Get {}: context canceled",
-                go_quote(&format!("{}{path}", self.endpoint))
-            ))
+        // The request's context: the caller's deadline, and a cancel that
+        // the caller's stop (or the caller giving up: the future dropped)
+        // fires, which shuts the request's socket at once.
+        let ctx = gohttp::Ctx {
+            deadline: Some(deadline),
+            cancel: gohttp::Cancel::new(),
         };
+        let _abort = gohttp::CancelOnDrop(ctx.cancel.clone());
         loop {
+            // A context already done: Do fails before it dials.
             if cancel.is_cancelled() {
-                return Err(canceled());
+                ctx.cancel.cancel();
             }
-            let (client, path, target) = (self.clone(), path.clone(), clone_target(&target));
-            let job = tokio::task::spawn_blocking(move || {
-                let proxy = resend::proxy_for(&target);
-                client.once(&path, proxy, target, deadline)
-            });
-            let Some(joined) = cancel.alive(job).await else {
-                return Err(canceled());
+            let (client, http, path_now, job_ctx) =
+                (self.clone(), http.clone(), path.clone(), ctx.clone());
+            let mut job =
+                tokio::task::spawn_blocking(move || client.once(&http, &path_now, &job_ctx));
+            let joined = tokio::select! {
+                biased;
+                joined = &mut job => joined,
+                _ = cancel.cancelled() => {
+                    // The lifecycle context is cancelled under the request:
+                    // the exchange fails at once with net/http's error.
+                    ctx.cancel.cancel();
+                    job.await
+                }
             };
             let failure = match joined {
                 Ok(Ok(answer)) => return Ok(answer),
                 Ok(Err(failure)) => failure,
                 Err(e) => return Err(Failure::Other(e.to_string())),
             };
+            // ctx.Err() != nil: no retry.
             let now = Instant::now();
-            if now >= deadline || retries >= MAX_RETRIES || !failure.retryable() {
+            if cancel.is_cancelled()
+                || now >= deadline
+                || retries >= MAX_RETRIES
+                || !failure.retryable()
+            {
                 return Err(failure);
             }
             let wait = (self.backoff)(retries);
-            if now + wait >= deadline {
-                if cancel
-                    .alive(tokio::time::sleep_until(deadline.into()))
-                    .await
-                    .is_none()
-                {
-                    return Err(canceled());
-                }
+            let until = (now + wait).min(deadline);
+            if cancel
+                .alive(tokio::time::sleep_until(until.into()))
+                .await
+                .is_none()
+                || until >= deadline
+            {
                 return Err(failure);
-            }
-            if cancel.alive(tokio::time::sleep(wait)).await.is_none() {
-                return Err(canceled());
             }
             retries += 1;
         }
@@ -274,13 +314,14 @@ impl Client {
     }
 }
 
-fn clone_target(t: &resend::Target) -> resend::Target {
-    resend::Target {
-        tls: t.tls,
-        host: t.host.clone(),
-        port: t.port,
-        authority: t.authority.clone(),
-        path: t.path.clone(),
+/// hcloud-go's `&http.Client{}`: DefaultTransport, no timeout, the
+/// default redirect rules.
+fn http_client() -> gohttp::Client {
+    gohttp::Client {
+        transport: resend::default_transport(),
+        timeout: None,
+        check_redirect: None,
+        wrapped_transport: false,
     }
 }
 

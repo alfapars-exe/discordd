@@ -3425,8 +3425,8 @@ mod tests {
         let service = Service::build(
             pool,
             Arc::new(super::super::LiveVoice),
-            Arc::new(super::super::NoMedia),
-            IDLE_LEAVE_AFTER,
+            Arc::new(WaitingMedia),
+            Timing::default(),
         )
         .await;
         for (channel, queued, last) in bots {
@@ -3671,7 +3671,15 @@ mod tests {
         ) -> super::super::BoxFut<'a, Result<(), super::super::metadata::Failure>> {
             Box::pin(std::future::pending())
         }
-        fn disconnect(&self) {}
+        fn output(&self) -> super::super::pipeline::TrackOut {
+            unreachable!("play is overridden")
+        }
+        fn disconnect(&self) -> super::super::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+        fn pub_sid(&self) -> String {
+            "TR_joined".into()
+        }
     }
 
     /// The voice channel's participants as the music service reads them.
@@ -3788,8 +3796,8 @@ mod tests {
         let service = Service::build(
             pool,
             Arc::new(Seated(vec![listener])),
-            Arc::new(super::super::NoMedia),
-            IDLE_LEAVE_AFTER,
+            Arc::new(WaitingMedia),
+            Timing::default(),
         )
         .await;
         let bot = Arc::new(Bot::new("stage", "srv"));

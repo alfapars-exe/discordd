@@ -19,14 +19,18 @@
 //	proxy <http_proxy> <https_proxy> <no_proxy> <cgi 0|1> <url> <proxy URL | - | !error>
 //	idna <hex host> <Host header | !> <dialled host | !>
 //	decode <hex 2xx body> <hex id> <hex error text, empty for none>
+//	ctxend <case> <hex error text> <timeout true|false>   (a case Go races may have several lines)
 //	scenario <name> <client preview|email> <url> <http_proxy> <https_proxy> <no_proxy> <sends> <timeout_ms> <listeners>
 //	conn <listener> <kind http|socks>
-//	step <mode http|tls> <delay_ms> <close 0|1> <hex reply>
+//	step <mode http|tls> <delay_ms> <close 0|1|2> <hex reply>   (2: reset 300 ms after the reply)
 //	expect <listener> <connection> <hex bytes received>
 //	result <send> <hex text>
 //	end
 //
-// In a scenario `PORTn` stands for the port of listener n.
+// In a scenario `PORTn` stands for the port of listener n. In results the
+// client's own port of a loopback connection is `LOCAL`, and a connection
+// reset reads `RECV: RESET` (Windows' "wsarecv: " and the system's words,
+// in its language; Linux's "read: connection reset by peer").
 package main
 
 import (
@@ -45,6 +49,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +68,9 @@ type step struct {
 	mode  string // "http" or "tls"
 	delay int
 	close bool
+	// reset: 300 ms after the reply the connection is closed with a RST
+	// (SO_LINGER 0).
+	reset bool
 	reply string
 }
 
@@ -269,6 +277,12 @@ func serve(l net.Listener, idx int, scripts []connScript, ports []int, cap *capt
 					reply = strings.ReplaceAll(reply, "PORT"+strconv.Itoa(i), strconv.Itoa(p))
 				}
 				c.Write([]byte(reply))
+				if st.reset {
+					time.Sleep(300 * time.Millisecond)
+					c.(*net.TCPConn).SetLinger(0)
+					c.Close()
+					return
+				}
 				if st.close {
 					return
 				}
@@ -279,10 +293,18 @@ func serve(l net.Listener, idx int, scripts []connScript, ports []int, cap *capt
 	}
 }
 
+var localPort = regexp.MustCompile(`127\.0\.0\.1:[0-9]+->`)
+
+// Windows words a reset in the system's language.
+var wsarecv = regexp.MustCompile(`wsarecv: [^\n]*`)
+
 func normalize(s string, ports []int) string {
+	s = localPort.ReplaceAllString(s, "127.0.0.1:LOCAL->")
 	for i, p := range ports {
 		s = strings.ReplaceAll(s, ":"+strconv.Itoa(p), ":PORT"+strconv.Itoa(i))
 	}
+	s = wsarecv.ReplaceAllString(s, "RECV: RESET")
+	s = strings.ReplaceAll(s, "read: connection reset by peer", "RECV: RESET")
 	return s
 }
 
@@ -475,6 +497,9 @@ func run(sc scenario) {
 			cl := 0
 			if st.close {
 				cl = 1
+			}
+			if st.reset {
+				cl = 2
 			}
 			fmt.Printf("step\t%s\t%d\t%d\t%s\n", st.mode, st.delay, cl, hx([]byte(st.reply)))
 		}
@@ -680,7 +705,141 @@ func decodeVectors() {
 	}
 }
 
+// wrapped is a RoundTripper that is not an *http.Transport, as the e-mail
+// client's idempotencyTransport and lksdk's failover transport are: Client
+// then arms its own timer (setRequestCancel) instead of relying on the
+// request's context.
+type wrapped struct{ base http.RoundTripper }
+
+func (w wrapped) RoundTrip(r *http.Request) (*http.Response, error) { return w.base.RoundTrip(r) }
+
+// ctxVectors: what a request answers when its context ends while the
+// connection is being made (a lookup that stalls) or while the body is
+// read, for the transport used directly (the preview client) and behind a
+// wrapper (the e-mail client), with the context's deadline just before the
+// client's own (the diagnostics e-mail: a minute each, the context first).
+// The opposite order behind a wrapper is left out: there Go races the
+// request's deadline against Request.Cancel, and both its text ("context
+// deadline exceeded" or "net/http: request canceled ...") and its suffix
+// vary from run to run.
+func ctxVectors() {
+	stall := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		// The dial runs on context.WithoutCancel(ctx): it never sees the
+		// request's end, and fails later with the resolver's own text.
+		time.Sleep(400 * time.Millisecond)
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "i/o timeout", Name: "stall.test", IsTimeout: true}}
+	}
+	answer := func(name string, rt http.RoundTripper, clientTimeout, ctxTimeout, cancelAfter time.Duration, method, url string) string {
+		ctx := context.Background()
+		var cancel context.CancelFunc = func() {}
+		if ctxTimeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, ctxTimeout)
+		}
+		if cancelAfter > 0 {
+			ctx, cancel = context.WithCancel(ctx)
+			time.AfterFunc(cancelAfter, cancel)
+		}
+		defer cancel()
+		client := &http.Client{Transport: rt, Timeout: clientTimeout}
+		req, _ := http.NewRequestWithContext(ctx, method, url, nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			_, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		text := ""
+		if err != nil {
+			text = err.Error()
+		}
+		if i := strings.Index(url, "127.0.0.1:"); i >= 0 {
+			text = strings.ReplaceAll(text, url[i:i+len("127.0.0.1:")+strings.IndexByte(url[i+len("127.0.0.1:"):], '/')], "127.0.0.1:PORT")
+		}
+		return fmt.Sprintf("ctxend\t%s\t%s\t%v\n", name, hx([]byte(text)), err != nil && isTimeout(err))
+	}
+	run := func(name string, rt http.RoundTripper, clientTimeout, ctxTimeout, cancelAfter time.Duration, method, url string) {
+		fmt.Print(answer(name, rt, clientTimeout, ctxTimeout, cancelAfter, method, url))
+	}
+	direct := func() http.RoundTripper {
+		return &http.Transport{DialContext: stall, DisableKeepAlives: true}
+	}
+	run("lookup outlives the client timeout", direct(), 150*time.Millisecond, 0, 0, "GET", "http://stall.test/")
+	run("lookup outlives a cancel", direct(), 5*time.Second, 0, 100*time.Millisecond, "GET", "http://stall.test/")
+	run("lookup outlives the context, wrapped", wrapped{direct()}, 5*time.Second, 150*time.Millisecond, 0, "POST", "http://stall.test/emails")
+	run("lookup outlives the context just before the client, wrapped", wrapped{direct()}, 151*time.Millisecond, 150*time.Millisecond, 0, "POST", "http://stall.test/emails")
+	// A body that stalls after its head.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				readRequest(bufio.NewReader(c))
+				c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"id\""))
+				time.Sleep(time.Second)
+				c.Close()
+			}(c)
+		}
+	}()
+	body := "http://" + l.Addr().String() + "/emails"
+	plain := func() http.RoundTripper { return &http.Transport{DisableKeepAlives: true} }
+	run("body outlives the context just before the client, wrapped", wrapped{plain()}, 301*time.Millisecond, 300*time.Millisecond, 0, "POST", body)
+	// The diagnostics e-mail: a minute of context, then a minute of client
+	// timer armed by Do a moment later, and a provider that takes the
+	// request but never answers. The context ends the exchange on its
+	// connection; the client's timer has nearly always fired by the time Do
+	// looks (client.go:405-421).
+	h, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer h.Close()
+	go func() {
+		for {
+			c, err := h.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				readRequest(bufio.NewReader(c))
+				time.Sleep(time.Second)
+				c.Close()
+			}(c)
+		}
+	}()
+	// Go races its own timer's Request.Cancel against the context here, so
+	// the text before the suffix varies: both suffixed answers are printed
+	// (sorted) and the Rust port must give one of them. In about 2 runs of
+	// 100 (more on a busy machine) the timer loses altogether and the bare
+	// "context deadline exceeded" comes back. That answer is left out on
+	// purpose: it is also what a client deadline armed too late gives every
+	// time, so a check that took it would check nothing.
+	seen := map[string]bool{}
+	for range 40 {
+		l := answer("head outlives the context, the client a moment later, wrapped", wrapped{plain()}, 300*time.Millisecond, 300*time.Millisecond, 0, "POST", "http://"+h.Addr().String()+"/emails")
+		text, _ := hex.DecodeString(strings.Split(l, "\t")[2])
+		if strings.HasSuffix(string(text), " (Client.Timeout exceeded while awaiting headers)") {
+			seen[l] = true
+		}
+	}
+	lines := make([]string, 0, len(seen))
+	for l := range seen {
+		lines = append(lines, l)
+	}
+	sort.Strings(lines)
+	fmt.Print(strings.Join(lines, ""))
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "ctx" {
+		ctxVectors()
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "child" {
 		sends, _ := strconv.Atoi(os.Args[2])
 		timeout, _ := strconv.Atoi(os.Args[3])
@@ -690,6 +849,7 @@ func main() {
 	proxyVectors()
 	idnaVectors()
 	decodeVectors()
+	ctxVectors()
 
 	page := "<html><head><title>T</title></head><body></body></html>"
 	html := []string{"Content-Type: text/html; charset=utf-8"}
@@ -818,6 +978,18 @@ func main() {
 			step{reply: reply("503 Service Unavailable", jsonh, `not json`)})},
 		{name: "email slow answer", url: base, sends: 1, timeoutMs: 500, listeners: 1, conns: one(step{delay: 1500, reply: okID("late")})},
 		{name: "email closes without answer", url: base, sends: 1, listeners: 1, conns: one(step{close: true, reply: ""})},
+		// A 2xx whose body stops coming: the decoder's read ends with the
+		// context's deadline; with a syntax error already read, that error
+		// comes first and nothing is waited for.
+		{name: "email 2xx body stalls", url: base, sends: 1, timeoutMs: 600, listeners: 1, conns: one(step{reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id":"a`})},
+		{name: "email 2xx number stalls", url: base, sends: 1, timeoutMs: 600, listeners: 1, conns: one(step{reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n12"})},
+		{name: "email 2xx syntax error then stall", url: base, sends: 1, timeoutMs: 5000, listeners: 1, conns: one(step{reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id":x`})},
+		{name: "email 2xx chunked body stalls", url: base, sends: 1, timeoutMs: 600, listeners: 1, conns: one(step{reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"id\r\n"})},
+		// A 2xx whose connection is reset inside the body: the read's error.
+		{name: "email 2xx body reset", url: base, sends: 1, listeners: 1, conns: one(step{reset: true, reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id":"a`})},
+		{name: "email 2xx syntax error then reset", url: base, sends: 1, listeners: 1, conns: one(step{reset: true, reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id" 1`})},
+		{name: "email 2xx body cut short", url: base, sends: 1, listeners: 1, conns: one(step{close: true, reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id":"a`})},
+		{name: "email 500 body reset", url: base, sends: 1, listeners: 1, conns: one(step{reset: true, reply: "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"message":"bo`})},
 		{name: "email kept connection closed without answer", url: base, sends: 3, listeners: 1, conns: []connScript{
 			{0, "http", []step{{reply: okID("a")}, {close: true, reply: ""}}},
 			{0, "http", []step{{reply: okID("c")}}},

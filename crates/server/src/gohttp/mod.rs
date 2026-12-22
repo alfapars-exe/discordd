@@ -16,7 +16,9 @@
 //! HTTP/1.1 only: there is no HTTP/2 here (parity-notes/w9-outbound.md).
 //! Everything is blocking; callers run it inside `spawn_blocking`.
 
+pub mod errno;
 pub mod idna;
+pub mod net;
 pub mod proxy;
 pub mod roots;
 #[cfg(test)]
@@ -25,7 +27,6 @@ mod transport;
 
 #[cfg(windows)]
 pub use transport::fail_fast_on_loopback;
-pub(crate) use transport::os_text;
 pub use transport::{Body, DialFn, ProxySource, Transport, default_dial};
 
 use crate::msgextras::gourl::Url;
@@ -80,6 +81,17 @@ impl Cancel {
     }
 }
 
+/// Cancels a request when the future that waits for it is dropped: the
+/// caller that gave up is a cancelled context, and the blocking exchange
+/// ends at once.
+pub struct CancelOnDrop(pub Cancel);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// A request's context: its deadline and its cancellation.
 #[derive(Clone, Default)]
 pub struct Ctx {
@@ -119,6 +131,10 @@ pub struct Cause {
     pub canceled: bool,
     /// A caller's sentinel in the chain (the dial or redirect hook's).
     pub tag: Option<&'static str>,
+    /// The request's context ended while it waited for a connection:
+    /// getConn returns the context's error the moment it is done
+    /// (transport.go:1634-1655), however long the dial itself goes on.
+    pub(crate) at_ctx_end: bool,
 }
 
 impl Cause {
@@ -128,6 +144,7 @@ impl Cause {
             timeout: false,
             canceled: false,
             tag: None,
+            at_ctx_end: false,
         }
     }
 
@@ -192,16 +209,20 @@ fn header_get<'a>(h: &'a Header, name: &str) -> Option<&'a [u8]> {
         .map(|(_, v)| v.as_slice())
 }
 
-/// An outgoing request. `body` is a body of undeclared length that cannot
-/// be replayed (resend-go sets `req.Body` after `http.NewRequest`, so
-/// ContentLength stays 0 and GetBody nil): it goes out chunked and is not
-/// sent again on a 307/308 or after a failed write.
+/// An outgoing request. Without `known_length`, `body` is a body of
+/// undeclared length that cannot be replayed (resend-go sets `req.Body`
+/// after `http.NewRequest`, so ContentLength stays 0 and GetBody nil): it
+/// goes out chunked and is not sent again on a 307/308 or after a failed
+/// write. With it, the body is what http.NewRequest makes of a bytes
+/// buffer: a declared Content-Length and a GetBody, so a 307/308 sends it
+/// again.
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: &'static str,
     pub url: Url,
     pub header: Header,
     pub body: Option<Vec<u8>>,
+    pub known_length: bool,
 }
 
 impl Request {
@@ -214,6 +235,18 @@ impl Request {
                 .map(|(k, v)| (k.to_string(), v.to_vec()))
                 .collect(),
             body: None,
+            known_length: false,
+        }
+    }
+
+    /// http.NewRequest(method, url, bytes.NewReader(body)).
+    pub fn with_body(method: &'static str, url: Url, header: Header, body: Vec<u8>) -> Request {
+        Request {
+            method,
+            url,
+            header,
+            body: Some(body),
+            known_length: true,
         }
     }
 }
@@ -239,8 +272,18 @@ impl Response {
     }
 }
 
-/// CheckRedirect: the upcoming request and how many requests were made.
-pub type CheckRedirect = dyn Fn(&Request, usize) -> Result<(), Cause> + Send + Sync;
+/// The tag of http.ErrUseLastResponse: a CheckRedirect that returns a
+/// Cause with it makes the redirect itself the answer, its body unread.
+pub const USE_LAST_RESPONSE: &str = "net/http: use last response";
+
+/// A CheckRedirect that never follows: Twirp's withoutRedirects.
+pub fn use_last_response() -> Arc<CheckRedirect> {
+    Arc::new(|_, _, _| Err(Cause::tagged(USE_LAST_RESPONSE, USE_LAST_RESPONSE)))
+}
+
+/// CheckRedirect: the upcoming request, how many requests were made, and
+/// the request's context (the caller's: Go's redirect carries ireq.ctx).
+pub type CheckRedirect = dyn Fn(&Request, usize, &Ctx) -> Result<(), Cause> + Send + Sync;
 
 /// http.Client.
 #[derive(Clone)]
@@ -330,7 +373,19 @@ fn referer_for_url(last: &Url, new: &Url) -> Option<Vec<u8>> {
 impl Client {
     /// Client.Do.
     pub fn do_(&self, req: Request, ctx: &Ctx) -> Result<Response, Error> {
-        let client_deadline = self.timeout.map(|t| Instant::now() + t);
+        self.do_at(req, ctx, Instant::now())
+    }
+
+    /// Client.Do called at `start`: the moment its caller made the call,
+    /// which may come before this thread runs it (a `spawn_blocking` hop).
+    /// Go arms the client's deadline (c.deadline(), client.go:623) in the
+    /// caller's own goroutine, microseconds after the caller made its
+    /// context, and whether that timer has fired when a request on its
+    /// connection fails is what decides the Client.Timeout suffix
+    /// (client.go:405-421): the deadline is counted from `start`, not from
+    /// when the blocking pool got to it.
+    pub fn do_at(&self, req: Request, ctx: &Ctx, start: Instant) -> Result<Response, Error> {
+        let client_deadline = self.timeout.map(|t| start + t);
         // setRequestCancel: the client's deadline replaces the context's
         // only when it comes first.
         let deadline = match (ctx.deadline, client_deadline) {
@@ -347,7 +402,29 @@ impl Client {
             (Some(c), Some(d)) if c <= d && !self.wrapped_transport => None,
             (_, d) => d,
         };
-        let did_timeout = || client_deadline.is_some_and(|d| Instant::now() >= d);
+        // didTimeout. With the transport itself as RoundTripper it is
+        // time.Now().After(deadline) when asked (client.go:374). Around a
+        // wrapper it is the timer goroutine's flag (client.go:405-421),
+        // set when the client's own deadline arrives. A request that was
+        // still waiting for its connection fails the moment its context is
+        // done (getConn), so it is asked at the context's deadline: a
+        // client timer due later has not fired. Once the request is on a
+        // connection Go waits for the connection's reader to stop before
+        // it answers, and a client deadline a moment after the context's
+        // has nearly always fired by then (Go races itself: about one
+        // answer in fifty had no suffix, parity-notes/w9-outbound.md):
+        // that is asked when the failure comes back.
+        let did_timeout = |cause: &Cause| {
+            let Some(d) = client_deadline else {
+                return false;
+            };
+            let now = Instant::now();
+            let ended_at = match deadline {
+                Some(t) if cause.at_ctx_end && cause.timeout && now >= t => t,
+                _ => now,
+            };
+            ended_at >= d
+        };
         let first = req.clone();
         let op = url_error_op(first.method);
         let uerr = |url: Vec<u8>, cause: Cause| Error {
@@ -385,7 +462,7 @@ impl Client {
             let mut resp = match self.transport.round_trip(&sent, &tctx) {
                 Ok(r) => r,
                 Err(mut cause) => {
-                    if did_timeout() {
+                    if did_timeout(&cause) {
                         cause
                             .text
                             .push_str(" (Client.Timeout exceeded while awaiting headers)");
@@ -394,7 +471,11 @@ impl Client {
                     return Err(uerr(strip_password(&req.url), cause));
                 }
             };
-            resp.body.client_deadline = client_deadline;
+            // cancelTimerBody's suffix: a body read that a deadline ends
+            // ends at the earlier one, and the client's timer has fired by
+            // then only if its deadline is that one.
+            resp.body.client_deadline =
+                client_deadline.filter(|d| deadline.is_some_and(|t| t >= *d));
             // redirectBehavior.
             let (redirect_method, should_redirect, include_body_on_hop) = match resp.status {
                 301..=303 => {
@@ -407,7 +488,7 @@ impl Client {
                 }
                 // Without GetBody a request that had a body is not sent
                 // again: the 307/308 itself is the answer.
-                307 | 308 => (req.method, first.body.is_none(), true),
+                307 | 308 => (req.method, first.body.is_none() || first.known_length, true),
                 _ => (req.method, false, false),
             };
             if !should_redirect {
@@ -470,17 +551,31 @@ impl Client {
             {
                 header.push(("Referer".to_string(), r));
             }
+            // A 307/308 sends the body again through GetBody.
+            let body = if include_body && first.known_length {
+                first.body.clone()
+            } else {
+                None
+            };
             let next = Request {
                 method: redirect_method,
                 url: u,
                 header,
-                body: None,
+                known_length: body.is_some(),
+                body,
             };
             let checked = match &self.check_redirect {
-                Some(f) => f(&next, made.len()),
+                Some(f) => f(&next, made.len(), ctx),
                 None if made.len() >= 10 => Err(Cause::new("stopped after 10 redirects")),
                 None => Ok(()),
             };
+            if let Err(Cause {
+                tag: Some(USE_LAST_RESPONSE),
+                ..
+            }) = &checked
+            {
+                return Ok(resp);
+            }
             // The previous body is read a little (2 KiB) so that its
             // connection can be used again, then closed.
             if resp.content_length == -1 || resp.content_length <= 2048 {
