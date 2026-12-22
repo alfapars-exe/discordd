@@ -23,6 +23,9 @@ sslkey`. The build preflight does not catch it, because that is the Go probe.
 - `deploy/rust-image/start.sh` (in the image: `/usr/local/bin/hichat-start`,
   owned by root) is the `CMD`. It checks the data directories, then `exec`s
   the server, which stays PID 1.
+- `hichat-server` and `hichat-pgprobe` are in `/usr/local/bin`, owned by root;
+  `/app` is empty, owned by uid 1000 (Dev Mode) and only the working
+  directory. See "What root runs".
 - `Dockerfile.rust.dockerignore` lets that one directory through; it excluded
   all of `deploy`.
 - `/data/{uploads,exports,landing}` exist in the image, owned by uid 1000, so
@@ -51,6 +54,18 @@ server writes nothing else there. The walk stops after 30 s per directory and
 says so; 100,000 files took 0.5 s on a local ext4 volume (not measured on a
 bucket). Root, as the last resort, is only asked to create and delete.
 
+The two directories may be symlinks: the walk starts at the target (`find
+-H`). Links further down are not followed, so one that leads to a place the
+server cannot write is not found at start. The server itself wants real
+directories: with a symlinked `DATA_EXPORT_DIR` it runs but refuses every
+export and logs `export directory must be a real directory`, and its upload
+cleanup refuses a symlinked `UPLOAD_DIR` (`src/uploads/cleanup.rs`). Both are
+its own rules; the start script does not repeat them.
+
+The `FATAL` line gives the advice that fits its reason: for a read-only file
+system, to mount it read-write; for a refused permission, the chown or
+`HICHAT_RUN_UID=0`.
+
 Why not plain A (USER 1000, root by build argument, no script)? A data mount
 that is not writable would be found only in part, and the root build would
 never give root up.
@@ -62,6 +77,26 @@ Why not plain B (start as root, chown the mount, drop)?
   whole bucket at every boot, and entries loaded later would have the mount's
   owner again. Whether chown works at all on the Space's idmapped mount could
   not be confirmed. So the script never changes ownership.
+
+### What root runs
+
+In a `HICHAT_RUN_UID=0` image one start can drop to uid 1000 and the next,
+after a restart that keeps the container, can stay root, because uid 1000
+decides whether its data directory is writable. So root must not run a file
+that uid 1000 can write. With the server in `/app` it did: a uid 1000 process
+replaced `/app/hichat-server`, made `/data/uploads` read-only for itself, and
+`docker start` ran the replacement as uid 0. In `/usr/local/bin` the same
+steps end with `Permission denied`, and root runs the original.
+
+Outside `/data`, `/tmp`, `/var/tmp`, `/run/lock` and its home, uid 1000 can
+write only `/app`. Root's server still has `/app` as its working directory,
+where yt-dlp would read a `yt-dlp.conf`; all three yt-dlp command lines in
+`src/music/metadata.rs` pass `--ignore-config`, which was checked to ignore
+one there. **New yt-dlp calls (the music branch) need that flag too.**
+
+Limit: a root server still works on data that uid 1000 controlled before
+(links in the data directory or `/tmp`). That was not examined. It is no worse
+than the Go image, which is always root.
 
 What each design does to the findings: S6505 and S6506 do not depend on it.
 For S6471, by the rule's public source (below):
@@ -95,20 +130,38 @@ Not confirmed:
 - that HF honours the image's `USER`. The docs say 1000; the Go image has no
   `USER` and, by commit 5802c321, runs as root;
 - whether changing a Variable alone rebuilds the image;
-- which version of the rule SonarCloud runs. S6471 was read in
-  https://github.com/SonarSource/sonar-iac (`PrivilegedUserCheck.java`, at
-  56b90847). The checks for S6505 and S6506 were not found in that tree.
+- which version of the rules SonarCloud runs.
+
+The rules were read in https://github.com/SonarSource/sonar-iac, under
+`iac-extensions/docker/src/main/java/org/sonar/iac/docker/checks`; no scan was
+run. S6471 is `PrivilegedUserCheck.java`, at 56b90847. S6505
+(`PackageInstallationScriptExecutionCheck.java`) and S6506
+(`ClearTextProtocolDowngradeCheck.java`) are no longer in that tree, but are
+in every release tag from 1.27.0.9518 to 1.42.0.14460, the newest one:
+- **S6505:** reports `npm ci` unless it has `--ignore-scripts`. Expected to
+  clear.
+- **S6506:** 1.42.0.14460 reports a curl that follows redirects without
+  `--proto '=https'`, and the rule's own compliant example is `curl --proto
+  "=https" --tlsv1.2 -sSf -L`. Expected to clear. But by this source the old
+  lines would not have been reported either: it needs an argument that starts
+  with `https`, and theirs starts with the shell variable `${BASE}`. (1.29.0
+  also knows only a separate `-L`, not `-fsSL`.) So SonarCloud runs something
+  newer than the public source, and only its next scan settles this one.
 
 ## How each claim was checked
 
 Docker Desktop on Windows, linux/amd64, own PostgreSQL 18.6 container with
-verify-full mutual TLS. The user is read from `/proc/1/status`. Health checks
+verify-full mutual TLS. Everything below was run again on a4a12c16, which
+moved the server out of `/app`, from an LF `git archive` of that commit. The user is read from `/proc/1/status`. Health checks
 ran with `--health-start-interval 3s` to shorten the wait.
 
 - **npm:** the `frontend` stage built with and without the flag. All 241 files
   of `client/dist` have the same sha256.
 - **yt-dlp:** the build log has both curl calls with the new flags, then
   `/usr/local/bin/yt-dlp: OK` from the checksum check.
+- **Replacing the server:** the steps under "What root runs", on the root
+  image before and after the move. After it: `mv: cannot move ... Permission
+  denied` for the server and the start script, then uid 0 with the same sha256.
 - **Default image, fresh named volume:** PID 1 is `hichat-server`, uid and gid
   1000, no effective capabilities; healthy; `/api/health` answers `status ok`,
   `database true`; `/` serves the client; an avatar upload answers 200 and its
@@ -132,6 +185,9 @@ ran with `--health-start-interval 3s` to shorten the wait.
 | one root-owned subdirectory | exit 1, names it | healthy, uid 0, warning |
 | one root file, mode 0600 | exit 1, names it | healthy, uid 0, warning |
 | root-owned `lost+found` beside the data | healthy | healthy, dropped to 1000 |
+| `uploads` a symlink to a clean directory | healthy | healthy, dropped to 1000 |
+| `uploads` or `exports` a symlink, one root-owned subdirectory in the target | exit 1, names it | healthy, uid 0, warning |
+| read-only mount below `uploads` | exit 1, names it, `(Read-only file system)` | healthy, uid 0, warning |
 
   In the case expected on the Space (root build, root-owned tree with a file
   from before), the server as uid 0 also took avatar uploads, served the old
@@ -142,6 +198,11 @@ ran with `--health-start-interval 3s` to shorten the wait.
 
 Not run: a real bucket mount or any FUSE mount, Dev Mode, linux/arm64, real
 music playback, a real backup upload, shellcheck, a SonarCloud scan.
+
+At the merge with `server/w13-linux-run-settle`:
+`crates/server/tools/linux-run/setup.sh:39` copies `/app/hichat-server` out of
+both images. For the Rust image the path is now
+`/usr/local/bin/hichat-server`.
 
 ## Cutover checks on the real Space (the owner's)
 
