@@ -78,13 +78,13 @@ Built and compared with Go, called by nothing yet (step 8 calls it). SDK paths a
 | Codec preferences of the audio track | localparticipant.go:100-126 |
 | Leave, Disconnect, Close | engine.go:355-389, 1626-1648, room.go:522-532 |
 
-There is **no ping timer**: the SDK sends no ping and reads neither the ping interval nor the timeout. There is **no ICE-TCP**: pion's default network types are UDP4 and UDP6 (webrtc networktype.go:12-19) and it dials a passive TCP candidate only when a TCP type is set (ice agent.go:1314-1322). No bot trickles a TCP candidate, on either side.
+There is **no ping timer**: the SDK sends no ping and reads neither the ping interval nor the timeout. There is **no ICE-TCP**: pion's default network types are UDP4 and UDP6 (webrtc networktype.go:12-19) and it dials a passive TCP candidate only when a TCP type is set (ice agent.go:1314-1322). Checked with a listener on a routable address of the machine: the SDK's transport does not dial it, pion told to use TCP does (`tcp-passive` vectors), and ours does not.
 
 Settings that differ from webrtc-rs' defaults on purpose: SRTP profiles AEAD_AES_128_GCM then AES128_CM_SHA1_80 with the server's preference; pion's own codec table (webrtc-rs' video payload types are others); DTLS flights repeat without a limit; every candidate line carries the bundle section's mid and ends with `ufrag <u> generation <n>` (webrtc peerconnection.go:1212-1215, ice agent.go:1468-1484).
 
 **Dialing.** Go turns SYN retries off for loopback destinations on Windows (net/fd_windows.go:131-165); a refused port then fails at once, where a plain connect takes about 2 s. gohttp and lk/ws.rs do the same. Of several addresses the first one's error is reported (net/dial.go dialSerial, dialParallel); gohttp used to report the last.
 
-**Leave.** LiveKit answers our Leave with its own. Go has no wait for it, but its connections take 2.5-4 ms to close before the socket does, the answer comes in about 2 ms, and the room then reports OnDisconnected ("bot disconnected"). Our connections close faster, so the engine keeps the socket for the answer, 20 ms at most.
+**Leave.** LiveKit answers our Leave with its own. Go has no wait for it, but its connections take 2.5-4 ms to close before the socket does, the answer comes in about 2 ms, and the room then reports OnDisconnected ("bot disconnected"). Our connections close faster, so the engine keeps the socket for the answer until 4 ms after Close. Live, both versions together: reported 24 of 24 times in Rust, 22 of 24 in Go.
 
 ### Checks
 
@@ -97,20 +97,22 @@ Live, on livekit-server v1.9.12 and v1.13.11, `examples/lk-join.rs` (feature `de
 - LiveKit's own record of the join (client info: sdk, version, protocol, os; options; grants) and ListParticipants, alone (27 fields) and with the track (57 fields): equal but for ids and times. The same signal requests in the same numbers; the same candidates.
 - SRTP_AEAD_AES_128_GCM selected on both connections, from the DTLS handshake on the wire and from get_stats.
 - RTCP on the wire: SR and RR 1 s apart, XR both ways 1 s apart, each with Go's sizes and counts.
-- ClientHellos nobody answers: 100, 200, 400 ... 12800 ms apart in Go, within 14 ms of that in Rust (in-process, through a relay that drops DTLS).
+- ClientHellos nobody answers: 100, 200, 400 ... 12800 ms apart in Go, within 35 ms of that in Rust (in-process, through a relay that drops DTLS).
+- Signalling but no media path (all UDP of the LiveKit container dropped): `could not connect after timeout` after 10.0 s in both, after 2.0 s when the caller's context ends first; the same requests, and a Leave with UNKNOWN_REASON. Neither bot sent a TCP SYN to LiveKit's passive port.
 - Failed joins, texts equal: refused port, `localhost`, reset, bad URL, no host, 500 / 404 / 503 with validate's answer, a server silent before the 101 (13.0 s in both), silent during validate (3.0 s), wrong secret, unknown key and garbage token (401). A server silent after the 101 leaves both waiting. A refused port takes 6-8 ms in Go and 7-27 ms in Rust.
 
 Not run: a TURN or TURN/TLS relay (the settings are built, no relay was at hand), several LiveKit regions, Linux.
 
 ### Differences for plan section 20
 
-- `a=max-message-size` is 262144, pion's 1073741823. webrtc-rs has no setting. The bot sends nothing on the data channels.
+- `a=max-message-size` is 262144, pion's 1073741823. webrtc-rs clamps its setting to 262144 (rtc setting_engine.rs:319-325). The bot sends nothing on the data channels.
 - `a=msid-semantic:WMS *` is missing while no track is there, and `a=cryptex` is missing from audio offers.
 - The order of `a=extmap` and `a=msid` lines. pion's extmap order is a Go map's and changes from run to run.
 - The session version in `o=` is random; pion's is the Unix time.
 - The SR, RR and XR timers start with the first packet; pion's start with the connection. The interval is the same, the phase is not: up to one report fewer in ten seconds.
 - No RTT input for the NACK generator, and no RTT interceptor (webrtc-rs has neither). The bot's subscriber side only.
-- The 20 ms wait for the Leave answer: over a link slower than about 4 ms Go closes first and does not log "bot disconnected"; Rust does up to 20 ms.
+- The wait for the Leave answer is a fixed 4 ms where Go's window is however long its connections take to close (2.5-4 ms measured). It matters where `stopping` is not set before Disconnect (a failed join or track, music_bot_pipeline.go:60-81): there OnDisconnected starts StopAllForChannel and recoverDisconnectedBot. Both servers race the answer; the odds are close, not equal.
+- A join takes 43-72 ms in Rust and 420-510 ms in Go, on this machine; more than half of Go's lies between the server's offer and its own answer.
 
 ### Left for later steps
 
