@@ -182,6 +182,39 @@ From the review of this wave (`review-notifier.json`), all matched to Go:
   by `db_err_text` (`sql: no rows in result set`), not sqlx's text
   (`voice/stream.rs`).
 
+## Wave 13 (`server/w12-misc` on 8bd70514)
+
+- **A statement the deadline cuts is cancelled on the server.** pgx closes
+  a connection whose context ends during a read in the background
+  (`asyncClose`, pgconn/pgconn.go:830-866 of pgx v5.12.0): a cancel request
+  for that backend, then Terminate. PostgreSQL ends the statement with
+  "canceling statement due to user request" and rolls its transaction
+  back, so the guarded write's `SHARE` locks on `account_lifecycle`,
+  `friendships` and `user_preferences` go at the deadline. Rust kept them
+  until the lock its insert waited behind was released. Every step of the
+  run (`online_friends.rs`: the actor, his preferences, the candidates,
+  each guarded write) now takes its connection as a
+  `crate::export::pgcancel::Session` (`session`), and a step whose
+  statement the deadline cut in flight (`timeout: context deadline
+  exceeded`) aborts it (`settle`): `pg_cancel_backend` on another pooled
+  connection, then the connection is closed, as the export and upload
+  cleanup code do. The texts, prefixes and the warn/timeout record are
+  unchanged. Check: `notifier.mjs` deadline case, keys
+  `deadlineGuardLocksTaken` / `deadlineGuardLocksGoneBeforeHolderEnds`:
+  it polls `pg_locks` for those `ShareLock`s and for an ungranted lock on
+  `notifications` while the `ACCESS EXCLUSIVE` holder still runs. Go:
+  true/true. Rust before the change: true/false (the only key of that
+  case that differed); after it: true/true.
+- **`notifier.mjs` log rows.** The rows were ordered by the database on
+  their raw metadata, whose first differing field is `duration_ms` and
+  whose ids differ per run, so two equal sets could come out in different
+  orders (seen on the pre-change run). They are now sorted after masking.
+  The two lock holders now hold for 6 s (`friendships`, was 4 s) and 10 s
+  (`notifications`, was 8 s): on a busy machine the script's own guards
+  ("the lock ended before …") fired once each with the shorter times,
+  for Go as well as for Rust. The compared output does not depend on how
+  long they hold.
+
 ## How it was verified
 
 `contract/parity/notifier.mjs` (new), Go on 9940 and Rust on 9941:
@@ -205,7 +238,7 @@ identical. It covers:
   after it (the script throws otherwise), and three more cases run on a
   fourth user with two opted-in friends: a NULL `updated_at` on his
   preferences row, a run whose insert waits behind an `ACCESS EXCLUSIVE`
-  lock on `notifications` for 8 s (one recipient fails with `timeout:
+  lock on `notifications` for 10 s (8 s before wave 13; one recipient fails with `timeout:
   context deadline exceeded`, the next meets the deadline, joined under it,
   warn/timeout, processed=1 failed=1), and an inbox insert a trigger
   refuses for a friend request and a profile update (the two records carry
@@ -234,18 +267,18 @@ encoding/json's rules and error texts, the epoch gate, its TTL and cap,
 
 ## What still differs, and why
 
-- **A statement the deadline cuts keeps running on the server.** pgx sends
-  PostgreSQL a cancel request when the context ends, so Go's blocked insert
-  stops at once and its transaction's `SHARE` locks go. sqlx has no cancel:
-  Rust reports the same text at the same moment, but the backend goes on
-  waiting until whatever blocks it lets go, and only then rolls back; until
-  then its locks on `account_lifecycle`, `friendships` and
-  `user_preferences` stay held. This was so before w12 as well (the run was
-  dropped at the bound). A fix needs a cancel request on a second
-  connection or a `statement_timeout` statement Go does not send.
+- **How a cut statement is cancelled.** Since wave 13 a statement the
+  deadline cuts is cancelled on the server as Go's is (see "Wave 13"
+  below), but by `SELECT pg_cancel_backend(pid)` on another pooled
+  connection, not by a CancelRequest packet: sqlx keeps the backend's
+  cancel key to itself. Each step also sends one `SELECT pg_backend_pid()`
+  when it takes its connection, which Go does not send. Neither shows in
+  rows, answers or logs.
 - **Shutdown.** Go cancels the notifier's context; Rust drops the run at
   its next await. Neither logs it, and a write in flight is rolled back in
-  both.
+  both. A statement in flight at that moment is not cancelled on the
+  server (the dropped step's session returns its connection to the pool,
+  which waits for the statement), where pgx's would be.
 - **Anniversary and stream-start actor time.** Go parses
   `CAST(users.created_at AS TEXT)` and keeps the zero time when it does not
   parse; Rust reads the column as microseconds. PostgreSQL's cast of a

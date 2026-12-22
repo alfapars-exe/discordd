@@ -197,7 +197,8 @@ Unit tests (`cargo test --release --offline`, 331 passed):
   `the_row_keeps_or_removes_the_file` (kept once the insert returned,
   whatever happens after; removed when the insert fails or is abandoned),
   `write_failures_have_gos_texts_and_remove_the_file` (create, write, short
-  write, read and close failures), `a_stored_file_is_flushed`,
+  write, read and close failures), `a_stored_file_is_whole_after_its_close`
+  (was `a_stored_file_is_flushed`), `finalize_is_the_close_on_a_pipe` (Unix),
   `names_and_create_failures`, `path_error_text`, `field_forms`.
 - `admin::feedback`: `a_left_out_file_has_gos_log_text` (the four log
   texts).
@@ -212,6 +213,19 @@ or the handlers changed: `admin-feedback`, `admin`, `multipart-sends`,
 `uploads-cleanup`, `applog-http`, `timeouts`: identical. `path-ids`:
 identical apart from the known 30-against-31-second cooldown text (two
 lines).
+
+## Wave 13 runs (`server/w12-misc` on 8bd70514)
+
+Go on 9780 and Rust on 9800, each server alone, one after the other, on
+the final build: `forms` identical except its `knownDifferences` (the same
+10 lines as before: `Connection: close` and the temp files left by an
+over-cap body); `uploads-avatar`, `uploads-serve`, `uploads-expressions`,
+`uploads-cleanup`, `uploads-cleanup-bound`, `media-uploads`,
+`multipart-sends`, `groups`, `dms`, `admin-feedback`: identical. All of
+them but `forms` and `admin-feedback` were also run on the plain merge of
+8bd70514 before any change: identical as well, except one `dms` run whose
+rate-limit wait read 5 s in Go and 4 s in Rust; run again alone it was
+identical.
 
 ## What still differs, and why
 
@@ -255,7 +269,12 @@ Not seen by the script:
   file: close {path}: {system text}`) and the file is removed, as in Go.
   No script makes a close fail; `finalize_is_the_close` shows that a
   handle a flush would fail on closes fine and that the file is gone from
-  the handle at once. The form's temp file is closed by tokio; its
+  the handle at once. That test only bites on Windows (fdatasync on a
+  read-only file succeeds on Linux), so wave 13 adds
+  `finalize_is_the_close_on_a_pipe` (`#[cfg(unix)]`): the write end of a
+  pipe closes fine, and fdatasync on it fails with EINVAL, so a finalize
+  that flushed fails there. It has not been compiled or run here (no
+  Linux target on this machine). The form's temp file is closed by tokio; its
   `flush` reports a failed write, which refuses the form as Go's
   `file.Close()` error does.
 - **Database error text in a log row.** If the attachment row cannot be

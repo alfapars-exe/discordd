@@ -224,7 +224,7 @@ try {
   const container = process.env.HICHAT_E2E_PG_CONTAINER;
   const dbName = q("SELECT current_database()");
   const holder = spawn("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-c",
-    "BEGIN; LOCK TABLE friendships IN ROW EXCLUSIVE MODE; SELECT pg_sleep(4); COMMIT;"], { stdio: "ignore" });
+    "BEGIN; LOCK TABLE friendships IN ROW EXCLUSIVE MODE; SELECT pg_sleep(6); COMMIT;"], { stdio: "ignore" });
   const released = new Promise((r) => holder.on("exit", r));
   const held = (table, mode) => q(`SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='${table}' AND l.mode='${mode}' AND l.granted`) !== "0";
   const waitHeld = async (table, mode) => {
@@ -264,7 +264,7 @@ try {
   // text, and the next one meets the passed deadline, which is joined
   // under it.
   const holder2 = spawn("docker", ["exec", "-i", container, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-c",
-    "BEGIN; LOCK TABLE notifications IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(8); COMMIT;"], { stdio: "ignore" });
+    "BEGIN; LOCK TABLE notifications IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(10); COMMIT;"], { stdio: "ignore" });
   const released2 = new Promise((r) => holder2.on("exit", r));
   n.deadlineLockSeen = await waitHeld("notifications", "AccessExclusiveLock");
   say(iv, "offline");
