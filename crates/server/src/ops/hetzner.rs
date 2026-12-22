@@ -162,7 +162,7 @@ impl Client {
         let (status, head, body) =
             resend::exchange(&target, proxy.as_ref(), request.as_bytes(), deadline).map_err(net)?;
         let json = !body.is_empty()
-            && resend::header(&head, "content-type").starts_with("application/json");
+            && resend::head_field(&head, "content-type").starts_with("application/json");
         if !(400..=599).contains(&status) {
             return Ok(Answer { json, body });
         }
@@ -172,7 +172,7 @@ impl Client {
             return Err(Failure::Api {
                 code,
                 message,
-                correlation: resend::header(&head, "x-correlation-id"),
+                correlation: resend::head_field(&head, "x-correlation-id"),
             });
         }
         Err(Failure::Status(status))

@@ -34,11 +34,9 @@
 // and rustc to build the launcher (tools/ctrlrun.rs) on first use.
 import http from "node:http";
 import net from "node:net";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
 import { wsClients } from "./wsclient.mjs";
 
@@ -47,14 +45,7 @@ const P = Number(port);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- the launcher
-const source = fileURLToPath(new URL("./tools/ctrlrun.rs", import.meta.url));
-const toolDir = join(tmpdir(), "hichat-parity-ctrlrun");
-const launcher = join(toolDir, "ctrlrun.exe");
-if (!existsSync(launcher) || statSync(launcher).mtimeMs < statSync(source).mtimeMs) {
-  mkdirSync(toolDir, { recursive: true });
-  const b = spawnSync("rustc", ["-O", "--edition", "2024", source, "-o", launcher], { cwd: toolDir, encoding: "utf8" });
-  if (b.status !== 0) throw new Error(`ctrlrun build: ${b.stderr}`);
-}
+const launcher = ctrlrun();
 
 // ---- the fake LiveKit: every Twirp call is recorded and answered empty.
 const livekitCalls = [];

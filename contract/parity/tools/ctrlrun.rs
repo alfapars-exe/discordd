@@ -15,7 +15,9 @@
 //   kill   TerminateProcess, exit code 137
 // A line "sent <command> <ok|error N>" is written to stdout's sibling, the
 // file named by CTRLRUN_ACK when set. The helper exits with the child's exit
-// code when the child exits (stdin closing does not end it).
+// code when the child exits (stdin closing does not end it). The child is
+// put in a job that ends with the helper, so killing the helper alone never
+// leaves the server behind.
 //
 // Build: rustc -O --edition 2024 ctrlrun.rs   (no crates; Windows only)
 #![cfg(windows)]
@@ -37,6 +39,53 @@ unsafe extern "system" {
     fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
     fn TerminateProcess(process: *mut core::ffi::c_void, code: u32) -> i32;
     fn GetLastError() -> u32;
+    fn CreateJobObjectW(attributes: *const core::ffi::c_void, name: *const u16) -> *mut core::ffi::c_void;
+    fn SetInformationJobObject(job: *mut core::ffi::c_void, class: u32, info: *const core::ffi::c_void, len: u32) -> i32;
+    fn AssignProcessToJobObject(job: *mut core::ffi::c_void, process: *mut core::ffi::c_void) -> i32;
+}
+
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+#[repr(C)]
+#[derive(Default)]
+struct JobLimits {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+    io_info: [u64; 6],
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+/// Puts the process in a job whose only handle is this helper's: the
+/// system ends the job's processes when the helper goes, however it goes.
+fn kill_with_helper(process: *mut core::ffi::c_void) {
+    const EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            eprintln!("ctrlrun: CreateJobObject: {}", GetLastError());
+            return;
+        }
+        let limits = JobLimits { limit_flags: KILL_ON_JOB_CLOSE, ..JobLimits::default() };
+        let info = &limits as *const JobLimits as *const core::ffi::c_void;
+        if SetInformationJobObject(job, EXTENDED_LIMIT_INFORMATION, info, std::mem::size_of::<JobLimits>() as u32) == 0 {
+            eprintln!("ctrlrun: SetInformationJobObject: {}", GetLastError());
+            return;
+        }
+        if AssignProcessToJobObject(job, process) == 0 {
+            eprintln!("ctrlrun: AssignProcessToJobObject: {}", GetLastError());
+        }
+        // The job handle stays open for the helper's life.
+    }
 }
 
 /// The helper is attached to the child's console while it raises an event,
@@ -108,6 +157,7 @@ fn main() {
     };
     let pid = child.id();
     ack(&format!("started {pid}"));
+    kill_with_helper(child.as_raw_handle() as *mut core::ffi::c_void);
     let handle = child.as_raw_handle() as usize;
     std::thread::spawn(move || {
         let stdin = std::io::stdin();

@@ -270,7 +270,33 @@ impl Servers {
     /// inviteService.GetPreview: any lookup failure is the 404, expired and
     /// used-up invites still preview.
     pub async fn invite_preview(&self, code: &str) -> ServersResult<String> {
-        let mut conn = self.pool.acquire().await.map_err(internal)?;
+        self.preview(code, true).await
+    }
+
+    /// GetPreview as serveInviteOG (invite_og.go:43) uses it: the error is
+    /// dropped there, so a lookup the database fails leaves no line
+    /// anywhere. None is any failure.
+    pub async fn invite_preview_unlogged(&self, code: &str) -> Option<String> {
+        self.preview(code, false).await.ok()
+    }
+
+    /// `report` is whether a database failure prints its line (the handler
+    /// of the public route reports it; the crawler page does not).
+    async fn preview(&self, code: &str, report: bool) -> ServersResult<String> {
+        let failed = |text: String| {
+            if report {
+                fail(text)
+            } else {
+                GoError::bare(Sentinel::Internal)
+            }
+        };
+        let mut conn = self.pool.acquire().await.map_err(|e| {
+            if report {
+                internal(e)
+            } else {
+                GoError::bare(Sentinel::Internal)
+            }
+        })?;
         let invite = match invite_by_code(&mut conn, code).await {
             Ok(Some(i)) => i,
             _ => return Err(GoError::new(Sentinel::NotFound, "invalid invite code")),
@@ -284,7 +310,7 @@ impl Servers {
                 ));
             }
             Err(e) => {
-                return Err(fail(format!(
+                return Err(failed(format!(
                     "failed to get server for invite preview: {e}"
                 )));
             }
@@ -295,7 +321,7 @@ impl Servers {
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| {
-                    fail(format!(
+                    failed(format!(
                         "failed to get member count for invite preview: {e}"
                     ))
                 })?;

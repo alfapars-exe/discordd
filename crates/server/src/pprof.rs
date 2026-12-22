@@ -11,7 +11,8 @@
 //! user who is not a platform admin, the mux's 405 and redirects), the
 //! `cmdline` answer (the process arguments, NUL-separated), and Go's 404
 //! for a profile name it does not know. A platform admin asking for a Go
-//! profile gets 501 with a message that says why.
+//! profile gets 501 with `{"success":false,"error":"..."}` saying why, and
+//! no error record (Go's 200 writes none).
 
 use crate::frontend::go_writes;
 use crate::goresp;
@@ -88,7 +89,14 @@ fn profile_name(ctx: &Ctx) -> String {
         .to_string()
 }
 
+/// The 501 for a Go runtime profile. Go answers these routes 200, so its
+/// RequestLogger never writes the "server error" record it keeps for a 5xx
+/// nobody reported (HTTP_UNREPORTED, request_logger.go:212). The request is
+/// marked as reported here so that `web::entry`'s port of that fallback
+/// stays quiet too: an admin reading a profile route adds no `app_logs`
+/// row on either server.
 fn unavailable(what: &str) -> axum::http::Response<axum::body::Body> {
+    crate::logx::claim_request_error();
     goresp::error_message(
         StatusCode::NOT_IMPLEMENTED,
         &format!(
@@ -218,5 +226,24 @@ mod tests {
         let mut map = HashMap::new();
         register(&mut map);
         assert!(ROUTES.iter().all(|r| map.contains_key(r.handler)));
+    }
+
+    /// Go's 200 for a profile leaves no error record; the 501 that stands
+    /// in for it must not start one (web::entry logs every 5xx that nobody
+    /// claimed as HTTP_UNREPORTED).
+    #[tokio::test]
+    async fn a_profile_501_claims_its_request_error() {
+        let req = crate::logx::Request::new("rid".into(), "GET", "/debug/pprof/heap");
+        let res = crate::logx::scope(req.clone(), async { unavailable("the heap profile") }).await;
+        assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(req.error_reported());
+        assert_eq!(res.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            &body[..],
+            &b"{\"success\":false,\"error\":\"not available in the Rust server: the heap profile is Go runtime tooling (net/http/pprof) and this process has no Go runtime to profile\"}\n"[..]
+        );
     }
 }

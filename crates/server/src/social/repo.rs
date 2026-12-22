@@ -350,13 +350,14 @@ pub async fn create_block(
     Ok(BlockOutcome::Blocked(removed))
 }
 
-/// NotificationRepository.Create for a friend_request row; its id.
+/// NotificationRepository.Create for a friend_request row; its id and
+/// payload.
 pub async fn create_friend_request_notification(
     db: &mut PgConnection,
     target: &str,
     actor: &str,
     friendship_id: &str,
-) -> DbResult<String> {
+) -> DbResult<(String, String)> {
     // fmt.Sprintf(`{"friendship_id":%q}`, id) over a uuid.
     let payload = format!("{{\"friendship_id\":\"{friendship_id}\"}}");
     let id = random_hex(8);
@@ -367,10 +368,10 @@ pub async fn create_friend_request_notification(
     .bind(&id)
     .bind(target)
     .bind(actor)
-    .bind(payload)
+    .bind(&payload)
     .execute(db)
     .await?;
-    Ok(id)
+    Ok((id, payload))
 }
 
 /// markUnreadByRef for one kind and reference column; the ids it settled.

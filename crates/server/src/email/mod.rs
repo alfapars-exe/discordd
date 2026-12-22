@@ -10,6 +10,7 @@
 
 pub mod anniversary;
 pub mod delivery;
+mod godecode;
 pub mod recovery;
 pub mod resend;
 #[rustfmt::skip] // generated from pkg/email (Go's raw string templates)
@@ -269,6 +270,15 @@ impl Sender {
     /// SendDiagnosticsReport (for the diagnostics domain): a text body and
     /// the bundle as resend-go writes an attachment (a JSON array of bytes).
     #[allow(dead_code)]
+    /// SendDiagnosticsReport's error when the caller's context was
+    /// cancelled under the send (DiagnosticsHandler.Stop).
+    pub fn diagnostics_canceled_text(&self) -> String {
+        format!(
+            "failed to send diagnostics report: {}",
+            self.client.canceled_text()
+        )
+    }
+
     pub async fn send_diagnostics(
         &self,
         to: &str,
@@ -276,6 +286,7 @@ impl Sender {
         description: &str,
         filename: &str,
         attachment: &[u8],
+        deadline: std::time::Instant,
     ) -> Result<(), SendError> {
         let text = format!(
             "Yeni tanılama raporu.\n\nBildiren: {reporter}\n\nAçıklama:\n{description}\n\n(Log paketi ektedir.)\n"
@@ -303,7 +314,7 @@ impl Sender {
         att.push('}');
         req.push_str(&format!(",\"attachments\":[{att}]}}\n"));
         self.client
-            .send(req, None, resend::CLIENT_TIMEOUT)
+            .send_until(req, None, Some(deadline))
             .await
             .map(|_| ())
             .map_err(|e| match e {

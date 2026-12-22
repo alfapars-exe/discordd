@@ -1,10 +1,11 @@
 //! init_callbacks.go's presence callbacks and presence_debounce.go.
 //!
-//! Not ported: the online-friend inbox notification (onlineFriendNotifier,
-//! the notifications domain) that Go sends after a visible online
-//! transition.
+//! The online-friend inbox notification that follows a visible online
+//! transition is `notifications::online_friends`; these callbacks only tell
+//! it when (after the status is persisted and broadcast).
 
 use super::{Frame, HUB, pool, presence_json, publish};
+use crate::notifications::online_friends;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -113,6 +114,11 @@ async fn user_statuses(pool: &PgPool, user: &str) -> Result<Option<String>, sqlx
         .map(|u| u.pref_status))
 }
 
+/// containsPresenceUser(hub.GetVisibleOnlineUserIDs(), user).
+fn visibly_online(user: &str) -> bool {
+    publish::visible_online_user_ids().iter().any(|u| u == user)
+}
+
 /// userRepo.UpdateStatus: Ok(false) is pkg.ErrNotFound (no row changed).
 async fn update_status(pool: &PgPool, user: &str, status: &str) -> Result<bool, sqlx::Error> {
     let sql = if status == "offline" {
@@ -152,8 +158,11 @@ async fn update_manual_presence(
 
 /// userFirstConnectCallback.
 pub(super) async fn first_connect(user: String, _status: String) {
-    HUB.debouncer.cancel(&user);
+    // A first connection inside the offline grace is a reconnect: the
+    // pending offline transition is dropped and friends are not told again.
+    let was_reconnect = HUB.debouncer.cancel(&user);
     let Some(pool) = pool() else { return };
+    // true once a visible status was persisted and broadcast.
     let run = async {
         let pref = match user_statuses(&pool, &user).await {
             Ok(Some(p)) => p,
@@ -170,7 +179,7 @@ pub(super) async fn first_connect(user: String, _status: String) {
                     .str("user_id", &user)
                     .err("err", &err)
                     .forward();
-                return;
+                return false;
             }
         };
         let target = if pref.is_empty() {
@@ -180,7 +189,7 @@ pub(super) async fn first_connect(user: String, _status: String) {
         };
         if target == "offline" {
             broadcast_presence(&user, "offline", false);
-            return;
+            return false;
         }
         match update_status(&pool, &user, &target).await {
             Ok(true) => {}
@@ -197,12 +206,18 @@ pub(super) async fn first_connect(user: String, _status: String) {
                     .str("user_id", &user)
                     .err("err", &err)
                     .forward();
-                return;
+                return false;
             }
         }
         broadcast_presence(&user, &target, false);
+        true
     };
-    let _ = tokio::time::timeout(BROADCAST_TIMEOUT, run).await;
+    let announced = tokio::time::timeout(BROADCAST_TIMEOUT, run)
+        .await
+        .unwrap_or(false);
+    if announced && !was_reconnect && visibly_online(&user) {
+        online_friends::notify_online_presence(&pool, &user).await;
+    }
 }
 
 /// userFullyDisconnectedCallback: the debounced offline transition, a
@@ -237,10 +252,18 @@ async fn offline_transition(user: &str, gen_: u64) {
         return;
     }
     let Some(pool) = pool() else { return };
-    let _ = tokio::time::timeout(BROADCAST_TIMEOUT, update_status(&pool, user, "offline")).await;
+    let persisted = matches!(
+        tokio::time::timeout(BROADCAST_TIMEOUT, update_status(&pool, user, "offline")).await,
+        Ok(Ok(true))
+    );
     if !HUB.debouncer.current(user, gen_) {
         let _ = tokio::time::timeout(BROADCAST_TIMEOUT, update_status(&pool, user, "online")).await;
         return;
+    }
+    // A persisted offline status ends the online-friend epoch: the next
+    // visible connection notifies friends again.
+    if persisted {
+        online_friends::observe_offline(user).await;
     }
     broadcast_presence(user, "offline", false);
 }
@@ -291,6 +314,16 @@ pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
         return;
     }
     broadcast_presence(&user, &status, is_auto);
+    // notifyManualPresenceUpdate: only manual changes, after the commit and
+    // the broadcast. Going invisible ends the epoch; any visible status
+    // (online, idle or dnd) notifies friends not yet told in this epoch.
+    if !is_auto {
+        if status == "offline" {
+            online_friends::observe_offline(&user).await;
+        } else if visibly_online(&user) {
+            online_friends::notify_online_presence(&pool, &user).await;
+        }
+    }
 }
 
 #[cfg(test)]

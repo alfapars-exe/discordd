@@ -20,10 +20,6 @@ const MAX_DESCRIPTION: usize = 4000;
 const MAX_CONCURRENT: usize = 4;
 /// diagnosticsEmailTimeout.
 const EMAIL_TIMEOUT: Duration = Duration::from_secs(60);
-/// A send the stop cancelled: `failed to send diagnostics report: %w` over
-/// net/http's error for a cancelled context.
-const CANCELLED: &str =
-    "failed to send diagnostics report: Post \"https://api.resend.com/emails\": context canceled";
 /// The attachment's fixed name.
 const FILENAME: &str = "hichat-diagnostics.json.gz";
 
@@ -151,13 +147,15 @@ fn queue_email(
     tokio::spawn(async move {
         let _permit = permit;
         let to = app.diagnostics.report_to.clone();
+        // context.WithTimeout(h.lifecycle, diagnosticsEmailTimeout): the
+        // context's deadline comes before the client's own minute, so a
+        // timeout reads `Post "<url>": context deadline exceeded`; Stop
+        // cancels the lifecycle under it.
+        let deadline = std::time::Instant::now() + EMAIL_TIMEOUT;
         let sent = tokio::select! {
             biased;
             _ = cancelled.wait_for(|c| *c) => None,
-            sent = tokio::time::timeout(
-                EMAIL_TIMEOUT,
-                sender.send_diagnostics(&to, &reporter, &description, FILENAME, &data),
-            ) => Some(sent),
+            sent = sender.send_diagnostics(&to, &reporter, &description, FILENAME, &data, deadline) => Some(sent),
         };
         let log = &app.admin.app_log;
         let Some(sent) = sent else {
@@ -169,13 +167,13 @@ fn queue_email(
                 Some(&uid),
                 None,
                 "diagnostics_email_failed",
-                &meta(&[("error", CANCELLED.to_string())]),
+                &meta(&[("error", sender.diagnostics_canceled_text())]),
                 "",
             );
             return;
         };
         match sent {
-            Ok(Ok(())) => log.log(
+            Ok(()) => log.log(
                 Level::Info,
                 "general",
                 Some(&uid),
@@ -184,22 +182,13 @@ fn queue_email(
                 &meta(&[("to", to.clone()), ("bytes", data.len().to_string())]),
                 "",
             ),
-            Ok(Err(e)) => log.log(
+            Err(e) => log.log(
                 Level::Error,
                 "general",
                 Some(&uid),
                 None,
                 "diagnostics_email_failed",
                 &meta(&[("error", send_error_text(&e))]),
-                "",
-            ),
-            Err(_) => log.log(
-                Level::Error,
-                "general",
-                Some(&uid),
-                None,
-                "diagnostics_email_failed",
-                &meta(&[("error", "context deadline exceeded".to_string())]),
                 "",
             ),
         }
@@ -209,6 +198,31 @@ fn queue_email(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The record of a send Stop cancelled: SendDiagnosticsReport's wrap
+    /// over net/http's `Post "<url>": context canceled`, with the URL the
+    /// client posts to.
+    #[test]
+    fn a_cancelled_send_reads_like_go() {
+        let sender = |base: &str| {
+            crate::email::Sender::from_env(|k| match k {
+                "RESEND_API_KEY" => Some("re_x".into()),
+                "RESEND_FROM" => Some("noreply@hichat.test".into()),
+                "APP_URL" => Some("http://localhost/".into()),
+                "RESEND_BASE_URL" => Some(base.into()),
+                _ => None,
+            })
+            .expect("configured")
+        };
+        assert_eq!(
+            sender("https://api.resend.com/").diagnostics_canceled_text(),
+            "failed to send diagnostics report: Post \"https://api.resend.com/emails\": context canceled"
+        );
+        assert_eq!(
+            sender("http://127.0.0.1:9501/v1/x?q=1").diagnostics_canceled_text(),
+            "failed to send diagnostics report: Post \"http://127.0.0.1:9501/v1/emails\": context canceled"
+        );
+    }
 
     /// DiagnosticsHandler.Stop: the lifecycle is cancelled under the mails
     /// in flight, and Stop returns only when their workers have ended.

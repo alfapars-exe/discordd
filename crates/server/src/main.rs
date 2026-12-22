@@ -35,6 +35,7 @@ mod export;
 mod frontend;
 mod game;
 mod gocrypto;
+mod gohttp;
 mod gojson;
 mod goresp;
 mod gotime;
@@ -410,6 +411,7 @@ async fn main() {
         frontend,
         files: frontend_files,
         refused: frontend_refused,
+        source: frontend_source,
     } = frontend::Frontend::from_env(env)
         .unwrap_or_else(|e| fatal(&format!("failed to access embedded frontend: {e}")));
     if frontend.pprof {
@@ -418,8 +420,7 @@ async fn main() {
     }
     if frontend.has_client() {
         eprintln!(
-            "INFO boot embedded frontend detected, SPA serving enabled dir={} files={frontend_files}",
-            env("HICHAT_FRONTEND_DIR").unwrap_or_default()
+            "INFO boot embedded frontend detected, SPA serving enabled {frontend_source} files={frontend_files}"
         );
     } else {
         eprintln!(
@@ -544,9 +545,11 @@ async fn main() {
     // until the process ends, and nobody reads it again.
     signals.recv().await;
     let app = stopping;
-    // svcs.LinkPreview.Stop. (svcs.OnlineFriendNotifier is not ported: see
-    // parity-notes/w11-shutdown.md.)
-    link_previews.stop();
+    // svcs.LinkPreview.Stop: admission closes, the flights in the air are
+    // cancelled and joined, while HTTP is still served.
+    link_previews.stop().await;
+    // svcs.OnlineFriendNotifier.Stop.
+    notifications::online_friends::stop();
     owner::log_line("INFO", "shutting down", &[]);
 
     // Music bots first: the grace period of a container stop is short.

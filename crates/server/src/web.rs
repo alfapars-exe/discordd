@@ -33,6 +33,12 @@ pub struct Ctx {
     pub session_id: String,
     /// The `{serverId}` the membership gate checked (ServerIDContextKey).
     pub server_id: String,
+    /// The pooled connection the gates read on: session, user, membership
+    /// and role reads share one checkout. A handler finds it here only when
+    /// its route is listed in `routes::GATE_CONN`; `gate` returns it to the
+    /// pool before every other handler and before any refusal is answered.
+    /// It is `None` for a public route and for a bot token.
+    pub conn: Option<crate::db::Conn>,
 }
 
 impl Ctx {
@@ -623,6 +629,7 @@ async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Respo
                 user: None,
                 session_id: String::new(),
                 server_id: String::new(),
+                conn: None,
             };
             gate(app, ctx).await
         }
@@ -632,13 +639,28 @@ async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Respo
 // ---------------------------------------------------------------- gates
 
 async fn gate(app: Arc<App>, mut ctx: Ctx) -> Response<Body> {
-    if let Some(refusal) = refuse(&app, &mut ctx).await {
+    let refusal = refuse(&app, &mut ctx).await;
+    let handler = app.handlers.get(ctx.route.handler).copied();
+    // The connection the gates read on goes back to the pool here unless
+    // the route hands it on (routes::GATE_CONN). So it is never held while
+    // a refusal waits for the rest of the client's body, nor by a handler
+    // that reads a body, serves a file, calls out or upgrades to a
+    // WebSocket, nor by one that would check out a second connection.
+    if !hands_on(ctx.route, refusal.is_some(), handler.is_some()) {
+        ctx.conn = None;
+    }
+    if let Some(refusal) = refusal {
         return finish_unread(&mut ctx.request, refusal).await;
     }
-    match app.handlers.get(ctx.route.handler).copied() {
+    match handler {
         Some(handler) => detached(handler(app, ctx)).await,
         None => not_ported(&ctx, ctx.route.handler),
     }
+}
+
+/// Whether the gates' connection goes on to the handler.
+fn hands_on(route: &Route, refused: bool, ported: bool) -> bool {
+    !refused && ported && route.gate_conn()
 }
 
 /// Runs a handler the way net/http runs one: in its own task, to its end,
@@ -763,7 +785,10 @@ async fn refuse(app: &Arc<App>, ctx: &mut Ctx) -> Option<Response<Body>> {
                     Ok(v) => v,
                     Err(res) => return Some(res),
                 };
-                if let Err(res) = check_permission(app, user_id, server_id, request_id, bit).await {
+                let conn = ctx.conn.as_deref_mut();
+                if let Err(res) =
+                    check_permission(app, conn, user_id, server_id, request_id, bit).await
+                {
                     return Some(res);
                 }
             }
@@ -806,7 +831,12 @@ async fn require_member(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> 
             "serverId is required",
         ));
     }
-    match app.servers.is_member(&server_id, &user_id).await {
+    // On the connection the auth gate left; a bot token left none.
+    let member = match ctx.conn.as_deref_mut() {
+        Some(conn) => crate::servers::repo::is_member(conn, &server_id, &user_id).await,
+        None => app.servers.is_member(&server_id, &user_id).await,
+    };
+    match member {
         Ok(true) => {
             ctx.server_id = server_id;
             Ok(())
@@ -842,15 +872,25 @@ fn permission_check(
 }
 
 /// PermissionMiddleware.Require(perm): the member's role bits from the
-/// five-second permission cache (`permcache::SERVER_PERMS`).
+/// five-second permission cache (`permcache::SERVER_PERMS`). A miss reads
+/// on `conn`, the gates' connection. Checking another one out while that
+/// one is held would be a nested acquire: with every pooled connection
+/// parked in such a request, none of them could go on before the acquire
+/// timeout. Only a request without a gate connection (a bot token) checks
+/// out here.
 async fn check_permission(
     app: &App,
+    conn: Option<&mut sqlx::PgConnection>,
     user_id: String,
     server_id: String,
     request_id: String,
     bit: i64,
 ) -> Result<(), Response<Body>> {
-    match crate::permcache::server_permissions(&app.auth.pool, &user_id, &server_id).await {
+    let permissions = match conn {
+        Some(conn) => crate::permcache::server_permissions_on(conn, &user_id, &server_id).await,
+        None => crate::permcache::server_permissions(&app.auth.pool, &user_id, &server_id).await,
+    };
+    match permissions {
         Ok(p) if crate::servers::perm::has(p, bit) => Ok(()),
         Ok(_) => Err(goresp::error_message(
             StatusCode::FORBIDDEN,
@@ -894,6 +934,12 @@ pub(crate) fn error_ctx_500_text(
 /// middleware.AuthMiddleware.Require: the user row comes from the 30-second
 /// identity cache (`permcache::AUTH_USERS`) when present; the token version
 /// and suspension checks run against that row, as in Go.
+///
+/// The session read checks a connection out, the user read on a cache miss
+/// runs on the same one, and it is left in `ctx.conn` for the membership
+/// and permission gates. Go checks out per statement and pays nothing on
+/// release; sqlx pings on every release, so each checkout saved is a round
+/// trip saved. The statements and their order are Go's.
 async fn require_auth(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> {
     let auth = header_str(ctx.request.headers(), "authorization").to_string();
     if auth.is_empty() {
@@ -923,23 +969,23 @@ async fn require_auth(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> {
             "token scope not valid for this endpoint",
         ));
     }
-    if let Err(e) = app
+    let mut conn = match app
         .auth
-        .validate_session(&claims.user_id, &claims.session_id)
+        .validate_session_conn(&claims.user_id, &claims.session_id)
         .await
     {
-        return Err(match e {
-            crate::auth::AuthError::Go(e) => goresp::error(&e, &ctx.request_id),
-            _ => goresp::error(&GoError::bare(Sentinel::Internal), &ctx.request_id),
-        });
-    }
+        Ok(conn) => conn,
+        Err(e) => {
+            return Err(match e {
+                crate::auth::AuthError::Go(e) => goresp::error(&e, &ctx.request_id),
+                _ => goresp::error(&GoError::bare(Sentinel::Internal), &ctx.request_id),
+            });
+        }
+    };
     let user = match crate::permcache::AUTH_USERS.get(&claims.user_id) {
         Some(user) => user,
         None => {
-            let loaded = match app.auth.pool.acquire().await {
-                Ok(mut conn) => crate::auth::repo::user_by_id(&mut conn, &claims.user_id).await,
-                Err(e) => Err(e),
-            };
+            let loaded = crate::auth::repo::user_by_id(&mut conn, &claims.user_id).await;
             let Ok(Some(mut user)) = loaded else {
                 return Err(goresp::error_message(
                     StatusCode::UNAUTHORIZED,
@@ -965,11 +1011,14 @@ async fn require_auth(app: &App, ctx: &mut Ctx) -> Result<(), Response<Body>> {
     }
     ctx.user = Some(user);
     ctx.session_id = claims.session_id;
+    ctx.conn = Some(conn);
     Ok(())
 }
 
 /// The bot path of AuthMiddleware.Require: no JWT, no token version and no
-/// auth session; revocation lives on the bot_tokens row.
+/// auth session; revocation lives on the bot_tokens row. It keeps its own
+/// checkouts and leaves `ctx.conn` empty, so the gates and the handler
+/// behind a bot token check out for themselves.
 async fn require_bot(app: &App, ctx: &mut Ctx, token: &str) -> Result<(), Response<Body>> {
     let Some(bot_id) = crate::admin::bots::validate_bot_token(&app.auth.pool, token).await else {
         return Err(goresp::error_message(
@@ -1056,6 +1105,31 @@ mod tests {
         assert!(safe_request_id("contract-req.1:a_b"));
         assert!(!safe_request_id("bad id!"));
         assert!(!safe_request_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn the_gate_connection_is_handed_on_only_to_a_flagged_ported_handler() {
+        let route = |method: &str, pattern: &str| {
+            ROUTES
+                .iter()
+                .find(|r| r.method == method && r.pattern == pattern)
+                .unwrap()
+        };
+        let list = route("GET", "/api/servers");
+        assert!(hands_on(list, false, true));
+        // A refusal answers after reading what is left of the body.
+        assert!(!hands_on(list, true, true));
+        assert!(!hands_on(list, false, false));
+        // Body readers, the upgrade and every other route: never.
+        let kept = ROUTES.iter().filter(|r| hands_on(r, false, true)).count();
+        assert_eq!(kept, crate::routes::GATE_CONN.len());
+        for (method, pattern) in [
+            ("POST", "/api/servers/{serverId}/channels/{id}/messages"),
+            ("GET", "/ws"),
+            ("GET", "/api/users/me"),
+        ] {
+            assert!(!hands_on(route(method, pattern), false, true), "{pattern}");
+        }
     }
 
     #[tokio::test]

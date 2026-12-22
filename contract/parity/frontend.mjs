@@ -4,7 +4,7 @@
 // the invite page for crawlers (serveInviteOG), and the /debug/ pprof routes
 // with HICHAT_PPROF unset and set.
 //
-// Usage: node contract/parity/frontend.mjs <server-exe> <port> [big|small|none]
+// Usage: node contract/parity/frontend.mjs <server-exe> <port> [big|small|none] [embedded]
 //
 //   big, small  the server has the client build of frontend-fixture.mjs.
 //               Go embeds its client at compile time, so the Go binary must
@@ -16,15 +16,22 @@
 //   none        no client build: the plain Go binary, and the Rust server
 //               without HICHAT_FRONTEND_DIR. Every request below then goes
 //               to the API mux.
+//   embedded    (after big or small) HICHAT_FRONTEND_DIR is not set: the
+//               server has to carry the fixture in its binary. For a Rust
+//               server built with HICHAT_EMBED_FRONTEND_DIR naming the
+//               fixture directory; its output must equal the directory run.
 //
 // Requests go out over a raw socket, so the request line is sent exactly as
 // written and the answer's framing shows: Content-Length against the bytes
 // received, Transfer-Encoding with each chunk's size, and a HEAD's headers.
 // Header names are compared in lower case (Go sends canonical case, hyper
-// lower case) and Date is left out. Two things differ by design, both in
-// crates/server/parity-notes/w8-frontend.md: the `pprofAdmin` section (Go
-// runtime profiles), and the framing of the 400 for a malformed path escape
-// (Go writes it raw, to the close; hyper adds a Content-Length).
+// lower case) and Date is left out. What differs, all of it in
+// crates/server/parity-notes/w8-frontend.md:
+//   - `pprofAdmin`: Go runtime profiles (by design);
+//   - the 400 for a malformed path escape, in `paths`: Go writes it raw, to
+//     the close; hyper adds a Content-Length;
+//   - `notMatched`: two answers hyper gives itself;
+//   - `muxTargets`: request targets that web.rs decides (not this area).
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import net from "node:net";
 import { createHash } from "node:crypto";
@@ -34,14 +41,25 @@ import { join } from "node:path";
 import { open } from "./harness.mjs";
 import { write as writeFixture } from "./frontend-fixture.mjs";
 
-const [exe, port, mode = "big"] = process.argv.slice(2);
+const [exe, port, mode = "big", source = "directory"] = process.argv.slice(2);
 if (!["big", "small", "none"].includes(mode)) throw new Error("mode: big | small | none");
+if (!["directory", "embedded"].includes(source) || (source === "embedded" && mode === "none")) throw new Error("source: embedded, after big or small");
 const h = await open(exe, port);
 const { q, users } = h;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// The app_logs writer batches for up to a second: rows of the requests so
+// far are in the table once this has passed.
+const logsWritten = () => sleep(2500);
+const now = () => q("SELECT now()");
+const logRows = (since) => q(`SELECT level, category, message, COALESCE(substring(metadata from '"event_code":"([^"]*)"'), '-'),
+  COALESCE(substring(metadata from '"status":"?([0-9]*)'), '-'), COALESCE(substring(metadata from '"path":"([^"]*)"'), '-')
+  FROM app_logs WHERE created_at > '${since}'::timestamptz ORDER BY created_at, message`);
 
 let fixtureDir = null;
-const frontendEnv = {};
-if (mode !== "none") {
+// An empty value is "not set" for the Rust server; the script's own
+// environment must not name a directory for the embedded run.
+const frontendEnv = { HICHAT_FRONTEND_DIR: "" };
+if (mode !== "none" && source === "directory") {
   fixtureDir = mkdtempSync(join(tmpdir(), "hichat-frontend-"));
   writeFixture(fixtureDir, mode);
   frontendEnv.HICHAT_FRONTEND_DIR = fixtureDir;
@@ -52,7 +70,8 @@ if (mode !== "none") {
 // it: to the Content-Length, to the last chunk, or to the close. The
 // connection is kept alive from this side, so a `Connection: close` in the
 // answer is the server's own decision.
-const send = (method, target, headers = {}, body) => new Promise((resolve) => {
+// `raw` is written after the head as it is (a chunked body).
+const send = (method, target, headers = {}, body, raw) => new Promise((resolve) => {
   const sock = net.connect(Number(port), "127.0.0.1");
   let buf = Buffer.alloc(0);
   let done = false;
@@ -73,7 +92,7 @@ const send = (method, target, headers = {}, body) => new Promise((resolve) => {
   for (const [k, v] of Object.entries(headers)) for (const x of [].concat(v)) head += `${k}: ${x}\r\n`;
   const payload = body === undefined ? Buffer.alloc(0) : Buffer.from(body);
   if (body !== undefined) head += `Content-Length: ${payload.length}\r\n`;
-  sock.write(Buffer.concat([Buffer.from(`${head}\r\n`, "latin1"), payload]));
+  sock.write(Buffer.concat([Buffer.from(`${head}\r\n`, "latin1"), payload, Buffer.from(raw ?? "", "latin1")]));
 });
 
 // The answer in `buf`, or null while it is incomplete and the connection
@@ -157,6 +176,7 @@ const get = async (target, headers = {}, method = "GET", body) => show(await sen
 const getFull = async (target, headers = {}, method = "GET") => show(await send(method, target, headers), true);
 
 const BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+// `source` is not printed: the embedded run has to equal the directory run.
 const out = { mode };
 try {
   await h.register(["owner", "root", "plain"]);
@@ -269,6 +289,64 @@ try {
     missingAsset: await get("/assets/missing.js", { "X-Request-Id": "trace-2" }),
   };
 
+  // ---- request targets that are not a path
+  // `OPTIONS *` is answered by net/http itself (globalOptionsHandler):
+  // no middleware, so no security headers and no request id, with or
+  // without a client. It reads up to 4 KiB of a body and closes on more.
+  const P = `127.0.0.1:${port}`;
+  const name = (m, t, hd, note) => `${m} ${t.replace(P, "HOST")}${Object.keys(hd).length ? ` ${JSON.stringify(Object.keys(hd))}` : ""}${note ? ` ${note}` : ""}`;
+  const chunkedBody = (n) => `${n.toString(16)}\r\n${"x".repeat(n)}\r\n0\r\n\r\n`;
+  out.targets = {};
+  for (const [hd, body, raw, note] of [[{}], [{ Origin: "http://localhost", "Access-Control-Request-Method": "POST" }], [{ "X-Request-Id": "trace-9" }],
+    [{ "User-Agent": "Googlebot" }], [{ Connection: "close" }], [{}, "hello", undefined, "body 5"], [{}, "x".repeat(4096), undefined, "body 4096"],
+    [{}, "x".repeat(4097), undefined, "body 4097"], [{}, "x".repeat(300000), undefined, "body 300000"],
+    [{ "Transfer-Encoding": "chunked" }, undefined, chunkedBody(5), "chunked body 5"], [{ "Transfer-Encoding": "chunked" }, undefined, chunkedBody(4096), "chunked body 4096"]]) {
+    out.targets[name("OPTIONS", "*", hd, note)] = show(await send("OPTIONS", "*", hd, body, raw));
+  }
+  // Not that handler: another method, or a path that only looks like it.
+  for (const [m, t] of [["OPTIONS", "/*"], ["OPTIONS", "/"], ["OPTIONS", "/%2A"]]) out.targets[name(m, t, {})] = await get(t, {}, m);
+  if (mode !== "none") {
+    // With a client `*` is client navigation for the other methods, and an
+    // absolute-form target is its path (none at all is the root).
+    for (const [m, t, hd] of [["GET", "*", {}], ["HEAD", "*", {}], ["POST", "*", {}], ["DELETE", "*", {}],
+      ["GET", `http://${P}`, {}], ["HEAD", `http://${P}`, {}], ["GET", `http://${P}?x=1`, {}], ["GET", `http://${P}/`, {}], ["GET", `http://${P}/robots.txt`, {}],
+      ["GET", `http://${P}/sub`, {}], ["GET", `http://${P}/login`, {}], ["GET", `http://other.example.invalid/robots.txt`, {}]]) {
+      out.targets[name(m, t, hd)] = await get(t, hd, m);
+    }
+    // CONNECT: serveFrontend does not look at the method. An
+    // authority-form target has an empty path, which is index.html. net/http
+    // then frames the answer its own way: a 2xx is a tunnel (no length, the
+    // bytes after the head, then the close), anything else closes the
+    // connection and says so.
+    for (const [t, hd] of [[P, {}], ["example.invalid:443", {}], [P, { Origin: "http://localhost" }], [P, { Range: "bytes=0-9" }], [P, { "If-None-Match": "*" }],
+      ["/", {}], ["/robots.txt", {}], ["/empty.txt", {}], ["/assets/index-abc123.js", {}], ["/assets/index-abc123.js", { Range: "bytes=100-199" }],
+      ["/assets/index-abc123.js", { Range: "bytes=999999-" }], ["/login", {}], ["/names/", {}], ["/sub", {}], ["/index.html", {}], ["/assets/missing.js", {}],
+      ["/../private", {}], ["/invite/00000000000000a1", { "User-Agent": "Discordbot/2.0" }], ["/invite/00000000000000bb", { "User-Agent": "Discordbot/2.0" }]]) {
+      out.targets[name("CONNECT", t, hd)] = await get(t, hd, "CONNECT");
+    }
+  }
+
+  // Answers hyper gives before the server sees the request; see the note.
+  out.notMatched = {
+    // net/http's 400 has the text "400 Bad Request"; hyper's has no body.
+    "OPTIONS *?x=1": await get("*?x=1", {}, "OPTIONS"),
+    // Above 4 KiB Go stops reading and closes. With a declared length the
+    // Rust server does too (above); a chunked body's length is not known
+    // before it is read, so it is read and the connection kept.
+    "OPTIONS * chunked body 5000": show(await send("OPTIONS", "*", { "Transfer-Encoding": "chunked" }, undefined, chunkedBody(5000))),
+  };
+
+  // Targets the API mux and the layers in front of it decide (web.rs, not
+  // this area). The lines that differ are listed in the note under "For
+  // web.rs"; they are here so that the change there can be checked.
+  out.muxTargets = {};
+  for (const [m, t, hd] of [["GET", "/%77s", {}], ["GET", "/%77s", { Origin: "http://localhost" }], ["GET", "/ws", { Origin: "http://localhost" }],
+    ["GET", "/api/internal/music-worker/control", {}], ["GET", "/api/internal/music-worker/%6Aob", { Origin: "http://localhost" }],
+    ["CONNECT", "/api/health", {}], ["CONNECT", "/api/nope", {}], ["GET", `http://${P}/api/nope`, {}],
+    ...(mode === "none" ? [["GET", "*", {}], ["HEAD", "*", {}], ["CONNECT", P, {}], ["CONNECT", "/", {}], ["GET", `http://${P}`, {}], ["GET", `http://${P}?x=1`, {}]] : [])]) {
+    out.muxTargets[name(m, t, hd)] = await get(t, hd, m);
+  }
+
   // ---- conditional and range requests (embedded files have no modification time)
   const LM = "Sun, 21 Dec 2025 10:00:00 GMT";
   const cases = (size) => ({
@@ -352,10 +430,40 @@ try {
     res.methods["GET with If-None-Match and Range"] = await getFull("/invite/00000000000000a2", { "User-Agent": "Twitterbot/1.0", "If-None-Match": "*", Range: "bytes=0-9" });
     return res;
   };
+  const inviteStart = now();
   out.invite = await inviteRun();
-  // No row is written and nothing is logged for a crawler's lookup.
+  // No row is written and nothing is logged for a crawler's lookup: every
+  // app_logs row of this stretch, once the writer has flushed.
   out.inviteRows = q(`SELECT code, uses FROM invites ORDER BY code`);
-  out.inviteLogs = q(`SELECT count(*) FROM app_logs WHERE message ILIKE '%invite%'`);
+  await logsWritten();
+  out.inviteLogs = logRows(inviteStart);
+
+  // A lookup that fails on the database: serveInviteOG drops GetPreview's
+  // error, so the crawler gets the fixed page, nothing is printed and
+  // nothing is recorded. The public preview route reports the same failure
+  // (500 and a "server error" row), which shows the database did fail.
+  {
+    const res = {};
+    const logged = h.log().length;
+    const start = now();
+    q(`ALTER TABLE server_members RENAME TO server_members_away`);
+    try {
+      for (const m of ["GET", "HEAD", "POST"]) res[`${m} crawler`] = await getFull("/invite/00000000000000a1", { "User-Agent": "Discordbot/2.0" }, m);
+      res["GET browser"] = (await send("GET", "/invite/00000000000000a1", { "User-Agent": BROWSER })).status;
+      await logsWritten();
+      // Lines of any level above INFO, in either server's format.
+      res.errorLines = h.log().slice(logged).split("\n").filter((l) => /ERROR|WARN/.test(l)).length;
+      res.logRows = logRows(start);
+      const api = now();
+      res["GET /api/invites/{code}/preview"] = (await send("GET", "/api/invites/00000000000000a1/preview")).status;
+      await logsWritten();
+      res.apiLogRows = logRows(api);
+    } finally {
+      q(`ALTER TABLE server_members_away RENAME TO server_members`);
+    }
+    res["GET crawler, table back"] = (await getFull("/invite/00000000000000a1", { "User-Agent": "Discordbot/2.0" }))[2].includes("3 members");
+    out.inviteLookupFails = res;
+  }
 
   await h.restart({ ...frontendEnv, APP_URL: "" });
   out.inviteNoAppUrl = await inviteRun();
@@ -392,18 +500,31 @@ try {
     .map((l) => [/level=WARN|"level":"WARN"|^WARN/.test(l) ? "WARN" : "other level", /boot/.test(l) ? "boot" : "no component",
       l.replace(/^.*?(pprof debug endpoints enabled[^"]*).*$/, "$1")].join(" | "));
   const bootRows = () => q(`SELECT level, category, message, COALESCE(user_id::text, 'no user'), metadata::text FROM app_logs WHERE message ILIKE '%pprof%' ORDER BY created_at, message`);
-  for (let i = 0; i < 50 && !bootRows(); i++) await new Promise((r) => setTimeout(r, 100));
+  for (let i = 0; i < 50 && !bootRows(); i++) await sleep(100);
   out.pprofOn.bootRows = bootRows();
+  await logsWritten();
 
   // A platform admin gets Go's runtime profiles from Go. The Rust server has
-  // no Go runtime to profile; what it answers instead is in the note. Only
-  // the status and type are printed: this section differs by design.
+  // no Go runtime to profile; what it answers instead is in the note. This
+  // section differs by design: the status, three headers, and the body when
+  // it is not profile data (the 501's JSON, the 404's text).
+  const adminStart = now();
   out.pprofAdmin = {};
   for (const p of pprofRoutes) {
     if (p.endsWith("/profile") || p.endsWith("/trace")) continue; // 30 s and 1 s of sampling in Go
     const r = await send("GET", p, root);
-    out.pprofAdmin[`GET ${p}`] = [r.status, r.headers["content-type"] ?? null, r.headers["x-go-pprof"] ?? null, r.headers["x-content-type-options"] ?? null];
+    out.pprofAdmin[`GET ${p}`] = [r.status, r.headers["content-type"] ?? null, r.headers["x-go-pprof"] ?? null, r.headers["x-content-type-options"] ?? null,
+      /^HTTP\/1\.1 200 /.test(r.status) ? "(200: Go runtime data, or the arguments)" : r.body.toString("utf8")];
   }
+  for (const [m, p] of [["HEAD", "/debug/pprof/heap"], ["POST", "/debug/pprof/symbol"], ["GET", "/debug/pprof/goroutine?debug=2"]]) {
+    const r = await send(m, p, root, m === "POST" ? "" : undefined);
+    out.pprofAdmin[`${m} ${p}`] = [r.status, r.headers["content-type"] ?? null];
+  }
+  // Go answers these 200 and records nothing. The answers above must not
+  // leave an error row either (a 5xx nobody reported would: "server
+  // error", HTTP_UNREPORTED).
+  await logsWritten();
+  out.pprofAdminLogRows = logRows(adminStart);
   {
     const r = await send("GET", "/debug/pprof/cmdline", root);
     out.pprofAdminCmdlineArgs = r.body.toString("utf8").split("\0").length;
