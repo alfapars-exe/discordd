@@ -5,6 +5,7 @@
 //! work) and recorded. Go and Rust read and write the same ledger, so either
 //! server can start on a database the other migrated.
 
+use crate::logx::db_err_text;
 use sqlx::PgPool;
 
 include!(concat!(env!("OUT_DIR"), "/postgres_migrations.rs"));
@@ -18,8 +19,10 @@ pub enum MigrateError {
 impl std::fmt::Display for MigrateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MigrateError::Db(e) => write!(f, "{e}"),
-            MigrateError::Script(name, e) => write!(f, "PostgreSQL migration {name}: {e}"),
+            MigrateError::Db(e) => f.write_str(&db_err_text(e)),
+            MigrateError::Script(name, e) => {
+                write!(f, "PostgreSQL migration {name}: {}", db_err_text(e))
+            }
         }
     }
 }

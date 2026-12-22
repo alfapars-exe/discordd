@@ -76,6 +76,7 @@ impl QueueWaker {
     async fn listen(&self, options: &PgConnectOptions) -> Result<(), sqlx::Error> {
         let pool = PgPoolOptions::new()
             .max_connections(1)
+            .acquire_timeout(crate::db::CONNECT_TIMEOUT)
             .connect_lazy_with(options.clone());
         let mut listener = PgListener::connect_with(&pool).await?;
         listener.listen(CHANNEL).await?;

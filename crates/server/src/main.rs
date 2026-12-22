@@ -8,7 +8,8 @@
 //! server can start on a database the other prepared; that cross-start is not
 //! yet tested (PARITY.md).
 //!
-//! Environment (same names as server/config): DATABASE_URL, SERVER_HOST
+//! Environment (same names as server/config): DATABASE_URL, HICHAT_PG_CA_PEM /
+//! HICHAT_PG_CERT_PEM / HICHAT_PG_KEY_PEM (pgconfig.rs), SERVER_HOST
 //! (default 0.0.0.0), SERVER_PORT (default 9090), JWT_SECRET (>= 32 chars),
 //! LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET, CORS settings,
 //! ENCRYPTION_KEY (64 hex chars), TRUSTED_PROXIES, JWT_ACCESS_EXPIRY_MINUTES
@@ -61,6 +62,7 @@ mod owner;
 mod ownership;
 mod p2p;
 mod permcache;
+mod pgconfig;
 mod pprof;
 mod ratelimit;
 mod redact;
@@ -117,6 +119,12 @@ fn fatal(message: &str) -> ! {
 /// getEnv: an empty value counts as set, as in Go's os.LookupEnv.
 fn env(key: &str) -> Option<String> {
     std::env::var(key).ok()
+}
+
+/// logx.Fatal("boot", "failed to initialize database", err): the error of
+/// database.New (openPostgres and the migrations).
+fn database_fatal(err: impl std::fmt::Display) -> ! {
+    fatal(&format!("failed to initialize database: {err}"));
 }
 
 /// logx.Fatal("boot", "failed to load config", err): config.Load's error.
@@ -200,27 +208,35 @@ async fn run() {
     let livekit_configured = env("LIVEKIT_API_KEY").is_some_and(|v| !v.is_empty())
         && env("LIVEKIT_API_SECRET").is_some_and(|v| !v.is_empty());
 
-    let options = db::connect_options(&dsn).unwrap_or_else(|e| fatal(&e.to_string()));
+    // database.New: openPostgres, then the migrations, 90 seconds for both.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    // A secret may carry a comment in some other encoding: only its PEM counts.
+    let secret = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+    let target = pgconfig::connect_options(&dsn, secret).unwrap_or_else(|e| database_fatal(e));
     // max-idle is validated like Go but not applied: sqlx has no idle-count cap
     // (idle connections close after idle_timeout instead).
-    let (max_open, _max_idle) = db::pool_limits(env).unwrap_or_else(|e| fatal(&e));
-    let idle_timeout = db::max_idle_time(env).unwrap_or_else(|e| fatal(&e));
-    let pool = db::pool(options.clone(), max_open, idle_timeout)
+    let (max_open, _max_idle) = db::pool_limits(env).unwrap_or_else(|e| database_fatal(e));
+    let idle_timeout = db::max_idle_time(env).unwrap_or_else(|e| database_fatal(e));
+    let options = db::ping_with_retry(target)
         .await
-        .unwrap_or_else(|_| {
-            fatal("PostgreSQL connection failed; check TLS, credentials and reachability")
-        });
-    db::check_version(&pool).await.unwrap_or_else(|e| fatal(&e));
+        .unwrap_or_else(|e| database_fatal(e));
+    let pool = db::pool(options.clone(), max_open, idle_timeout);
+    db::check_version(&pool)
+        .await
+        .unwrap_or_else(|e| database_fatal(e));
     // main.go derives the key after connecting, before the services start.
     let encryption_key = gocrypto::derive_key(&encryption_hex)
         .unwrap_or_else(|e| fatal(&format!("invalid ENCRYPTION_KEY: {}", e.0)));
     // database.New migrates before the ownership lock; the migration takes its
     // own transaction lock, so two starting servers never run it twice.
-    match migrate::migrate_postgres(&pool).await {
+    match tokio::time::timeout_at(deadline, migrate::migrate_postgres(&pool))
+        .await
+        .unwrap_or_else(|_| database_fatal("timeout: context deadline exceeded"))
+    {
         Ok(ran) => {
             eprintln!("INFO using PostgreSQL 18 backend; native migrations applied ({ran} new)")
         }
-        Err(e) => fatal(&e.to_string()),
+        Err(e) => database_fatal(e),
     }
 
     // The boot logger's ownership records, with Go's message and attribute
