@@ -11,6 +11,10 @@ use cfg_if::cfg_if;
 #[doc(hidden)]
 pub use crate::net::tls::{root_store, CLIENT_AUTH};
 
+#[cfg(feature = "_rt-tokio")]
+#[doc(hidden)]
+pub use crate::net::DIAL;
+
 #[cfg(feature = "_rt-async-io")]
 pub mod rt_async_io;
 

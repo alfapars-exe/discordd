@@ -4,12 +4,103 @@
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
-use std::sync::Arc;
+use sqlx::postgres::PgConnectOptions;
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+use tokio::net::{TcpSocket, TcpStream};
 
-/// Before the first connection; `pgconfig::connect_options` does it, and
-/// every connection has its options from there.
-pub fn install() {
+/// What the DSN says and `PgConnectOptions` has no field for.
+#[derive(Clone, Copy, Default)]
+pub struct Settings {
+    /// connect_timeout: the limit of a dial to one address. None is none:
+    /// only `db::CONNECT_TIMEOUT` ends it then.
+    pub dial_timeout: Option<Duration>,
+}
+
+/// By the server's host and port, all that sqlx tells `dial`.
+static SETTINGS: LazyLock<Mutex<HashMap<(String, u16), Settings>>> = LazyLock::new(Mutex::default);
+
+/// Before the first connection with these options. (`pgconfig` makes them
+/// all.)
+pub fn install(options: &PgConnectOptions, settings: Settings) {
     let _ = sqlx::__rt::CLIENT_AUTH.set(client_auth);
+    let _ = sqlx::__rt::DIAL.set(dial);
+    let server = (options.get_host().to_string(), options.get_port());
+    let mut all = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    all.insert(server, settings);
+}
+
+fn settings(host: &str, port: u16) -> Settings {
+    let all = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(&(host.to_string(), port))
+        .copied()
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------- dial
+
+/// parseConnectTimeoutSetting's Duration: seconds as int64 nanoseconds, which
+/// wrap; a negative one is a deadline already past (net/dial.go:254), zero is
+/// none.
+pub fn dial_timeout(seconds: i64) -> Option<Duration> {
+    match seconds.wrapping_mul(1_000_000_000) {
+        0 => None,
+        nanos => Some(Duration::from_nanos(nanos.max(0) as u64)),
+    }
+}
+
+/// pgconn's DialFunc for each address of the host in turn, a net.Dialer with
+/// the DSN's connect_timeout and nothing else.
+fn dial<'a>(
+    host: &'a str,
+    port: u16,
+) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + 'a>> {
+    let limit = settings(host, port).dial_timeout;
+    Box::pin(async move {
+        let mut failure = None;
+        for addr in tokio::net::lookup_host((host, port)).await? {
+            let result = match limit {
+                None => dial_one(addr).await,
+                Some(limit) => tokio::time::timeout(limit, dial_one(addr))
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+            };
+            match result {
+                Ok(stream) => return Ok(stream),
+                // Go keeps them all, and looks for a timeout first.
+                Err(e) if failure.is_none() || e.kind() == io::ErrorKind::TimedOut => {
+                    failure = Some(e);
+                }
+                Err(_) => {}
+            }
+        }
+        Err(failure.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()))
+    })
+}
+
+async fn dial_one(addr: SocketAddr) -> io::Result<TcpStream> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    #[cfg(windows)]
+    crate::gohttp::fail_fast_on_loopback(&socket, &addr);
+    let stream = socket.connect(addr).await?;
+    // newTCPConn (Go 1.27.5, net/tcpsock.go:289): TCP_NODELAY, and the
+    // keep-alive of a zero net.Dialer: 15 s idle, then 9 probes 15 s apart
+    // (net/dial.go:18-27; 1.26 has the same).
+    let _ = stream.set_nodelay(true);
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(15))
+        .with_retries(9);
+    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&probes);
+    Ok(stream)
 }
 
 // -------------------------------------------------------- client certificate
@@ -88,6 +179,42 @@ fn der_element(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connect_timeout_is_gos_duration() {
+        assert_eq!(dial_timeout(0), None);
+        assert_eq!(dial_timeout(2), Some(Duration::from_secs(2)));
+        // 2^63 nanoseconds are a little over 9223372036 seconds.
+        assert_eq!(dial_timeout(9_223_372_037), Some(Duration::ZERO));
+    }
+
+    /// The hook sqlx calls: the DSN's limit and Go's socket options.
+    #[tokio::test]
+    async fn the_socket_is_dialled_as_gos() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(port);
+        let limit = |dial_timeout| Settings { dial_timeout };
+        install(&options, limit(Some(Duration::ZERO)));
+        let dial = sqlx::__rt::DIAL.get().unwrap();
+        let late = dial("127.0.0.1", port).await.unwrap_err();
+        assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+        install(&options, limit(None));
+        let stream = dial("127.0.0.1", port).await.unwrap();
+        assert!(stream.nodelay().unwrap());
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 9);
+        // socket2 reads these two back on unix only.
+        #[cfg(unix)]
+        {
+            let want = Duration::from_secs(15);
+            assert_eq!(socket.tcp_keepalive_time().unwrap(), want);
+            assert_eq!(socket.tcp_keepalive_interval().unwrap(), want);
+        }
+    }
 
     #[test]
     fn the_issuer_of_a_certificate() {

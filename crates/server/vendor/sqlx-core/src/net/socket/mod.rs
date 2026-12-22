@@ -181,6 +181,18 @@ impl<S: Socket + ?Sized> Socket for Box<S> {
     }
 }
 
+// HiChat: opens the connection in place of TcpStream::connect, with the
+// limits and socket options sqlx has no setting for.
+#[cfg(feature = "_rt-tokio")]
+pub static DIAL: std::sync::OnceLock<Dial> = std::sync::OnceLock::new();
+#[cfg(feature = "_rt-tokio")]
+pub type Dial = for<'a> fn(
+    &'a str,
+    u16,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = io::Result<tokio::net::TcpStream>> + Send + 'a>,
+>;
+
 pub async fn connect_tcp<Ws: WithSocket>(
     host: &str,
     port: u16,
@@ -188,6 +200,10 @@ pub async fn connect_tcp<Ws: WithSocket>(
 ) -> crate::Result<Ws::Output> {
     #[cfg(feature = "_rt-tokio")]
     if crate::rt::rt_tokio::available() {
+        // HiChat: see DIAL.
+        if let Some(dial) = DIAL.get() {
+            return Ok(with_socket.with_socket(dial(host, port).await?).await);
+        }
         return Ok(with_socket
             .with_socket(tokio::net::TcpStream::connect((host, port)).await?)
             .await);

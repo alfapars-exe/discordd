@@ -172,7 +172,10 @@ pub fn connect_options(
     options = options
         .ssl_client_cert_from_pem(client.chain)
         .ssl_client_key_from_pem(client.key);
-    crate::pgconn::install();
+    let settings_besides = crate::pgconn::Settings {
+        dial_timeout: config.dial_timeout,
+    };
+    crate::pgconn::install(&options, settings_besides);
     Ok(Target {
         options,
         no_statements,
@@ -394,6 +397,7 @@ struct Config {
     /// None when the last sslmode is one without full verification.
     tls: Option<Material>,
     statement_cache: Option<i32>,
+    dial_timeout: Option<std::time::Duration>,
     runtime: Vec<(String, String)>,
 }
 
@@ -453,8 +457,10 @@ fn parse_config(settings: &Settings, secrets: Option<(String, [Vec<u8>; 3])>) ->
     {
         return None;
     }
+    let mut dial_timeout = None;
     if let Some(timeout) = settings.get("connect_timeout") {
-        timeout.parse::<i64>().ok().filter(|t| *t >= 0)?;
+        let seconds = timeout.parse().ok().filter(|t| *t >= 0)?;
+        dial_timeout = crate::pgconn::dial_timeout(seconds);
     }
     let hosts: Vec<String> = get("host")
         .split(',')
@@ -516,6 +522,7 @@ fn parse_config(settings: &Settings, secrets: Option<(String, [Vec<u8>; 3])>) ->
     Some(Config {
         hosts,
         tls,
+        dial_timeout,
         statement_cache: int32("statement_cache_capacity")?,
         runtime: settings
             .iter()
