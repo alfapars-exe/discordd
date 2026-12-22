@@ -24,7 +24,10 @@ localhost), `maintenance` (HICHAT_MAINTENANCE=1), `minute` (the `runtime
 stats` record after one minute), `sweep` (the boot sweep with an old link
 preview and an orphaned attachment) and 13 more `config.*` cases (paths,
 export storage, TRUSTED_PROXIES forms, port and host values). Go and Rust are run one after the other and the two JSON
-outputs are compared scenario by scenario: every scenario is equal. The
+outputs are compared scenario by scenario: every scenario is equal (this was
+first claimed without a file answer, a certificate failure or an app_logs row
+at LOG_LEVEL=error in any of them; `request`, `config` and `appLogs` have them
+now, and the build before differs there in 14 of 405 values). The
 build before this branch printed `FATAL could not bind SERVER_HOST:SERVER_PORT`
 on stderr where Go prints `server listening` and then
 `level=ERROR msg="server error" component=server err="listen tcp
@@ -423,3 +426,39 @@ contract/parity was run; no differing line except:
 Negative control: the build before the last conversion differs in `minute`
 and `sweep`.
 
+## Parity runs after the settled findings
+
+2026-12-22 and 23, Go then Rust, one script at a time; other runs used the
+same PostgreSQL cluster. No differing line in process-log, pool-conn (two
+runs), startup, config-strict, applog-copy, applog-http, landing, export,
+ranges, uploads-serve, uploads-cleanup, timeouts, gate-body, ops, server-core
+and messages; `lock-handover` 65 s refuse, zero, lost, probe: no difference
+(chains and orphan not run again). Otherwise:
+
+- `frontend` (big) 143 lines: the 112 known ones and 31 of the new
+  `accessLog` (see "Bytes in the access log").
+- `export-bound`: one pair of reservations in another order, three times. The
+  script sorts them by their random job id.
+- `shutdown`: `writeHeld` 1 and 2 in one run (the query counts waiting
+  statements of the whole cluster, not of this database), and in a rerun one
+  more Go record of a maintenance sweep cut by the stop, as
+  above. A third run: no difference.
+
+## Merging
+
+Against server/phase2-contracts at 871a3ae0 there are two conflicts, both in
+main.rs:
+
+- the start of `main`: keep that branch's `fn main` with its runtime builder
+  and `async fn run()`, and begin `run` with this branch's `early_signals` and
+  `HiChat server starting` record in place of the eprintln;
+- the hub's shutdown: keep that branch's `let closed = hub::shutdown().await;`
+  and this branch's `hub shut down` record.
+
+A trial tree resolved like that passes clippy and the unit tests (648).
+server/w13-pg-pem (db.rs, main.rs, migrate.rs, owner.rs), server/w13-web
+(linger.rs, logx.rs, ops/http_stats.rs, web.rs) and
+server/w13-linux-run-settle (export/archive.rs, uploads/mod.rs) conflict with
+this branch as well; w13-web makes an access line of its own, w13-pg-pem maps
+the same TLS categories and also the unreadable certificate files this branch
+leaves alone.
