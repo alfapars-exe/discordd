@@ -43,9 +43,24 @@ fn env_int(raw: Option<OsString>, fallback: i64) -> Result<i64, String> {
             Ok(s) => parse_int64(&s),
             Err(v) => Err(format!(
                 "strconv.ParseInt: parsing {}: invalid syntax",
-                crate::social::go_quote(&v.to_string_lossy())
+                quote_os(&v)
             )),
         },
+    }
+}
+
+/// strconv.Quote of the value os.Getenv returns: on Unix the variable's
+/// own bytes, a byte that is not UTF-8 as \xNN; on Windows Go decodes
+/// UTF-16 with U+FFFD for an unpaired surrogate.
+fn quote_os(v: &std::ffi::OsStr) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        crate::uploads::klipy::go_quote_bytes(v.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        crate::social::go_quote(&v.to_string_lossy())
     }
 }
 
@@ -156,6 +171,20 @@ mod tests {
             ])
             .unwrap_err()
             .starts_with("invalid UPLOAD_MAX_SIZE")
+        );
+    }
+
+    /// A value that is not UTF-8: Go quotes the variable's own bytes.
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_quoted_byte_for_byte() {
+        use std::os::unix::ffi::OsStringExt;
+        let err =
+            parse(|k| (k == "UPLOAD_MAX_SIZE").then(|| OsString::from_vec(b"1\xff\xfe2".to_vec())))
+                .unwrap_err();
+        assert_eq!(
+            err,
+            "invalid UPLOAD_MAX_SIZE: strconv.ParseInt: parsing \"1\\xff\\xfe2\": invalid syntax"
         );
     }
 }
