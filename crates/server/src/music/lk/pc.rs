@@ -282,6 +282,9 @@ struct Shared {
     /// section of the last local description
     /// (webrtc peerconnection.go:1212-1215).
     section: StdMutex<(String, u16)>,
+    /// The local ufrag and how many ICE restarts preceded it: pion ends
+    /// every candidate line with both (ice agent.go:1468-1484).
+    generation: StdMutex<(String, u64)>,
     transport: OnceLock<Weak<PcTransport>>,
 }
 
@@ -306,9 +309,11 @@ impl PeerConnectionEventHandler for Handler {
             .candidate
             .strip_prefix("candidate:")
             .unwrap_or(&init.candidate);
+        let (ufrag, generation) = lock(&self.0.generation).clone();
+        let line = format!("{line} ufrag {ufrag} generation {generation}");
         self.0
             .events
-            .on_candidate(CandidateInit::local(line, &mid, index));
+            .on_candidate(CandidateInit::local(&line, &mid, index));
     }
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
@@ -447,6 +452,7 @@ impl PcTransport {
             ice: StdMutex::new(RTCIceConnectionState::New),
             gathering: StdMutex::new(false),
             section: StdMutex::new((String::new(), 0)),
+            generation: StdMutex::new((String::new(), 0)),
             transport: OnceLock::new(),
         });
         let pc = PeerConnectionBuilder::new()
@@ -512,6 +518,9 @@ impl PcTransport {
         let gathers = ufrag != inner.local_ufrag;
         if gathers {
             *lock(&self.shared.gathering) = true;
+            let mut g = lock(&self.shared.generation);
+            let n = if g.0.is_empty() { 0 } else { g.1 + 1 };
+            *g = (ufrag.clone(), n);
         }
         if let Err(e) = self.pc.set_local_description(sd).await {
             if gathers {
@@ -858,7 +867,7 @@ mod tests {
     /// is out, and the offer of a closed transport.
     #[tokio::test]
     async fn u11_offer_rules_match_go() {
-        let (t, _, offers) = publisher().await;
+        let (t, seen, offers) = publisher().await;
         let (remote, _) = transport().await;
         let check = async |name: &str, extra: String| {
             assert_eq!(
@@ -900,6 +909,14 @@ mod tests {
         t.create_and_send_offer(true).await.unwrap();
         assert_eq!(count(&offers), n);
         assert!(until(async || count(&offers) == n + 1).await, "restarted");
+        assert!(until(async || !t.is_gathering()).await);
+        let ufrag = attribute(&last(&offers), "ice-ufrag").unwrap().to_string();
+        let end = format!(" ufrag {ufrag} generation 2");
+        assert!(
+            lock(&seen.0).iter().any(|c| c.candidate.ends_with(&end)),
+            "{:?}",
+            lock(&seen.0)
+        );
 
         t.close().await;
         let err = t.create_and_send_offer(false).await.unwrap_err();
@@ -927,6 +944,9 @@ mod tests {
             assert_eq!(c.username_fragment, None);
             assert!(c.candidate.starts_with("candidate:"), "{c:?}");
             assert!(c.candidate.contains(" udp "), "{c:?}");
+            let ufrag = attribute(&last(&offers), "ice-ufrag").unwrap().to_string();
+            let end = format!(" typ host ufrag {ufrag} generation 0");
+            assert!(c.candidate.ends_with(&end), "{c:?}");
         }
         let (remote, _) = transport().await;
         t.add_ice_candidate(c[0].clone()).await.unwrap();

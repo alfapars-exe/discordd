@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use webrtc::data_channel::{DataChannel, RTCDataChannelInit};
 use webrtc::media_stream::track_remote::TrackRemote;
@@ -48,6 +48,11 @@ const LOG: &str = "service.musicbot";
 
 /// ErrConnectionTimeout (errors.go).
 pub const ERR_CONNECTION_TIMEOUT: &str = "could not connect after timeout";
+/// How long the socket stays open for the server's answer to our Leave. In
+/// Go nothing waits for it, but closing the two pion connections first takes
+/// 2.5-4 ms, in which a near server's Leave (2 ms) is read, and the room
+/// reports OnDisconnected; ours close in less.
+const LEAVE_ANSWER: Duration = Duration::from_millis(20);
 /// cOriginalRegion.
 pub const ORIGINAL_REGION: &str = "__original__";
 /// livekit.DisconnectReason SIGNAL_CLOSE: what the engine reports when it
@@ -452,6 +457,9 @@ pub struct Engine {
     /// Set when the publisher sends its first offer (engine.go:510-519),
     /// not when a track is published.
     has_publish: AtomicBool,
+    /// Our Leave went out; the server's was read.
+    leave_sent: AtomicBool,
+    leave_read: Notify,
     closed: AtomicBool,
 }
 
@@ -470,6 +478,8 @@ impl Engine {
             pcs: Mutex::new(Pcs::default()),
             channels: StdMutex::new(Vec::new()),
             track_published: StdMutex::new(HashMap::new()),
+            leave_sent: AtomicBool::new(false),
+            leave_read: Notify::new(),
             has_publish: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         })
@@ -886,6 +896,7 @@ impl Engine {
 
     /// OnLeave (engine.go:1626-1648).
     fn on_leave(self: &Arc<Self>, l: LeaveRequest) {
+        self.leave_read.notify_one();
         match l.action as u64 {
             proto::DISCONNECT => {
                 self.close();
@@ -952,7 +963,8 @@ impl Engine {
     /// Room.Disconnect (room.go:522-532): Leave CLIENT_INITIATED, then
     /// Close.
     pub async fn disconnect(self: &Arc<Self>) {
-        let _ = self.send_leave(proto::CLIENT_INITIATED).await;
+        let sent = self.send_leave(proto::CLIENT_INITIATED).await.is_ok();
+        self.leave_sent.store(sent, Ordering::SeqCst);
         self.close();
     }
 
@@ -975,6 +987,9 @@ impl Engine {
             }
             if let Some(s) = e.subscriber().await {
                 s.close().await;
+            }
+            if e.leave_sent.load(Ordering::SeqCst) && e.signal.is_started() {
+                let _ = tokio::time::timeout(LEAVE_ANSWER, e.leave_read.notified()).await;
             }
             e.signal.close().await;
         });
