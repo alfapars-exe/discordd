@@ -4,7 +4,7 @@
 //           for: a resolver that does not answer, a refused connection, no
 //           route to the host, a connection reset by the peer, and a name the
 //           resolver says does not exist (NXDOMAIN, with the resolv.conf
-//           server in Go's text)
+//           server in Go's text); then the link preview of such a name
 //   mime    Content-Type of /static/landing/f<ext> for every extension of the
 //           image's /usr/share/mime/globs2 and /etc/mime.types (and an upper
 //           case variant), first with globs2, then with /usr/share/mime
@@ -77,6 +77,15 @@ try {
       await h.restart({ RESEND_BASE_URL: base });
       out.errno[name] = await diag();
     }
+    // The link preview's own lookup (net.DefaultResolver.LookupIPAddr in
+    // Go): a name the fake resolver says does not exist. The answer, and
+    // the request's diagnostic record if one is written.
+    const preview = await fetch(`${h.base}/api/link-preview?url=${encodeURIComponent("https://nosuch-preview.hichat.test/x")}`, { headers: as("u00") });
+    const previewBody = await preview.text();
+    await sleep(2500);
+    out.errno["link preview, no such host"] = { status: preview.status, body: h.anon(previewBody),
+      rows: h.anon(mask(q(`SELECT level, message, metadata FROM app_logs WHERE metadata::text LIKE '%nosuch-preview%' ORDER BY message`)))
+        .replace(/"duration_ms":"\d+"/g, '"duration_ms":"N"') };
     stopFakes();
   }
 

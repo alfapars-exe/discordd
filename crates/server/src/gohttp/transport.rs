@@ -148,13 +148,16 @@ pub(crate) fn os_text(e: &io::Error) -> String {
 }
 
 /// The text of Go's net.DNSError for a name the resolver says does not
-/// exist: `lookup HOST: no such host`. On Linux Go's own resolver (the
-/// server is built without cgo) also names the server that said so
-/// (DNSError.Error, net.go): the first nameserver of /etc/resolv.conf, as
-/// host:53. Without a usable one it is defaultNS's first, 127.0.0.1:53
-/// (dnsconfig_unix.go dnsReadConfig, dnsconfig.go defaultNS). With
+/// exist: `lookup HOST: no such host`. On Linux Go's own resolver also
+/// names the server that said so (DNSError.Error, net.go): the first
+/// nameserver of /etc/resolv.conf, as host:53. Without a usable one it is
+/// defaultNS's first, 127.0.0.1:53 (dnsconfig_unix.go dnsReadConfig,
+/// dnsconfig.go defaultNS). With
 /// `options rotate` Go moves through the servers from query to query; that
-/// is not followed.
+/// is not followed. Go uses its own resolver there with or without cgo for
+/// the usual `hosts: files dns` and resolv.conf (net/conf.go
+/// hostLookupOrder); the image's cgo build prints the same text
+/// (parity-notes/w13-linux-run.md).
 pub(crate) fn no_such_host(host: &str) -> String {
     if cfg!(unix) {
         let server = std::fs::read("/etc/resolv.conf")

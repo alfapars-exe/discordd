@@ -15,7 +15,10 @@ Setup:
 - The source was a `git -c core.autocrlf=false archive` of HEAD, so it had
   LF endings as on CI (the Windows working tree has CRLF). It covered
   `crates/server`, `server`, `contract` and `testdata`.
-- Script: `$SP/w13-linux-run/build.sh`.
+- Script: `crates/server/tools/linux-run/build.sh`. The other scripts are
+  next to it: `debugtest.sh`, `negctl.sh`, `stage3.sh`, and `setup.sh`,
+  which holds the PostgreSQL, certificate-volume, Go-build and
+  build-container commands.
 
 | Command (crates/server, `--locked --offline`) | 8bd70514 | this branch |
 |---|---|---|
@@ -122,7 +125,7 @@ run, the tag `hichat-w13-linux:test` does not exist, and no image size was
 measured.
 
 What was run instead, offline. **These are substitutes, not the image.**
-- **Stage 3, step by step** (`$SP/w13-linux-run/stage3.sh`), in
+- **Stage 3, step by step** (`crates/server/tools/linux-run/stage3.sh`), in
   `9181b56c2a21`:
   - the `/app/crates/server` layout;
   - `Cargo.toml` and `Cargo.lock` with the stub `main.rs`, then `cargo
@@ -224,8 +227,8 @@ Result:
 
   Each includes the 1 s (or 2 s) the script waits before completing the
   body.
-- **The complete stream differs**, as on Windows. This is the process log
-  format, not anything Linux-specific, and outside this task's files:
+- **The complete stream differs.** It is not a Linux difference, and it is
+  outside this task's files:
   - Go prints slog text records: its two `log` lines at start, `structured
     logging initialised`, `yt-dlp/ffmpeg version detected`, `foreign key
     enforcement enabled`, the i18n lines, `CORS allowed origins
@@ -233,9 +236,13 @@ Result:
     record per request, `ws.hub client connected`, `user connected with
     status from pref_status`, `voice user joined voice channel` and `ws.hub
     user fully disconnected`;
-  - Rust prints `LEVEL component message` lines and has none of these. It
-    prints `music bot dependency found` and `listening on http://…`
-    instead;
+  - Rust prints `LEVEL component message` lines, and it has none of the
+    records above, on any platform. `git grep` finds no `"http request"`,
+    `client connected` or `user joined voice channel` in `crates/server/src`.
+    These are missing records, not only a different layout. `shutdown.mjs`
+    drops access lines from its comparison, so the Windows parity never
+    showed it. Rust prints `music bot dependency found` and `listening on
+    http://…` instead;
   - each server's stream is in its JSON output (`stream`).
 
 ## 4. Linux-only texts: `contract/parity/linux-texts.mjs`
@@ -249,6 +256,13 @@ Result:
 | reset by peer (a fake that reads, then sends RST) | `read tcp 127.0.0.1:E->127.0.0.1:P: read: connection reset by peer` | `read: connection reset by peer` | **same as Go** |
 | NXDOMAIN (a fake resolver at 127.0.0.1:53) | `dial tcp: lookup nosuch.hichat.test on 127.0.0.1:53: no such host` | `dial tcp: lookup nosuch.hichat.test: no such host` | **same as Go** |
 | no resolver listening | `dial tcp: lookup nosuch.hichat.test on 127.0.0.1:53: read udp 127.0.0.1:E->127.0.0.1:53: read: connection refused` | `dial tcp: lookup nosuch.hichat.test: no such host` | `dial tcp: lookup nosuch.hichat.test on 127.0.0.1:53: no such host` (**differs**) |
+
+Also, the link preview of `https://nosuch-preview.hichat.test/x`: both
+answer 502 `PREVIEW_UPSTREAM`, and both write the `server error` app_logs
+row with `err: "PREVIEW_UPSTREAM: DNS lookup failed: lookup
+nosuch-preview.hichat.test on 127.0.0.1:53: no such host"`. The base build
+wrote it without ` on 127.0.0.1:53`. That base build differs from Go in 4
+places; this build differs in 1, the unanswered resolver.
 
 E is the kernel's ephemeral port, masked. The fakes
 (`contract/parity/tools/linux-netfakes.mjs`) run in a `node:22-bookworm-slim`
@@ -287,8 +301,19 @@ link-preview lookup in `src/msgextras/fetch.rs` uses it too).
   - unit test `first_nameserver_follows_dns_read_config`, with cases from
     `dnsReadConfig`'s rules: comments, a refused address, a leading zero,
     IPv6 with and without a zone, no server;
-  - the `no such host` case of `linux-texts.mjs errno` (the base build
-    differs, this build matches).
+  - the `no such host` case of `linux-texts.mjs errno`, for `default_dial`
+    (the base build differs, this build matches);
+  - the `link preview, no such host` case, for `fetch.rs` `lookup` (the
+    base build differs, this build matches).
+- cgo: the Linux Go build here is `CGO_ENABLED=0`, but production's
+  `./Dockerfile:81` builds the server with `CGO_ENABLED=1`. Go still picks
+  its own resolver for `hosts: files dns` and a resolv.conf it understands
+  (`net/conf.go:232` hostLookupOrder). To check, the cgo binary was copied
+  out of `hichat-primary-qa:20261024-fatal-logging` (go1.27.2,
+  `CGO_ENABLED=1`) and run through `linux-texts.mjs errno`. Its five
+  diagnostics texts matched the 1.27.4 build. Only the link preview case
+  differed, because that older build predates the preview's correlation
+  id and record.
 
 Not fixed:
 - **A resolver that does not answer.** Go's own DNS client reports the UDP
@@ -304,6 +329,18 @@ Not fixed:
   are not cfg(unix) code; see w12-linux.md and w11-shutdown.md.
 
 ### MIME types: `/static/landing/f<ext>`
+
+Upload serving (`/api/uploads/...`) never consults the system table. Go
+sets Content-Type from `http.DetectContentType` refined by
+`pkg.RefineMIME` (its own table, `server/pkg/sniff.go:110`), then calls
+`ServeContent` with an empty name (`server/handlers/upload_download.go:398-431`).
+The table from globs2 or mime.types is read where `http.FileServer` serves
+by extension:
+- `/static/landing/` (`server/routes_static.go:33-41`, Rust
+  `landing.rs`);
+- the client (Rust `frontend.rs`).
+
+So landing is where it shows.
 
 The extension list was every extension of the image's `globs2` and
 `/etc/mime.types`, plus an upper-case variant of each: 4114 names.
@@ -345,7 +382,7 @@ does not touch that code.
 | Script | Where | Result |
 |---|---|---|
 | `shutdown-linux.mjs` (new) | Linux, 9940 | identical except `stream` (the log format, above) |
-| `linux-texts.mjs errno` (new) | Linux, 9940 | 1 difference: the resolver that does not answer (above); the base build had 3 |
+| `linux-texts.mjs errno` (new) | Linux, 9940 | 1 difference: the resolver that does not answer (above); the base build had 4 |
 | `linux-texts.mjs mime tz` (new) | Linux, 9940 | identical |
 | `linux-texts.mjs signal` (new) | Linux, 9945/9955 | identical |
 | `messages-extras` | Windows, Go 9960 / Rust 9970 | identical |
