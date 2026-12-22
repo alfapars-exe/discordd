@@ -113,6 +113,9 @@ pub struct Client {
     token: String,
     endpoint: String,
     backoff: fn(u32) -> Duration,
+    /// The caller's context: the collector's lifecycle, cancelled by its
+    /// Stop. The admin route's requests are not cancelled.
+    cancel: crate::shutdown::Cancel,
 }
 
 impl Client {
@@ -122,6 +125,16 @@ impl Client {
             token: token.to_string(),
             endpoint: ENDPOINT.to_string(),
             backoff: default_backoff,
+            cancel: crate::shutdown::Cancel::never(),
+        }
+    }
+
+    /// The same client under a context that `cancel` ends: a request in
+    /// flight then fails at once with net/http's "context canceled".
+    pub fn with_cancel(&self, cancel: crate::shutdown::Cancel) -> Client {
+        Client {
+            cancel,
+            ..self.clone()
         }
     }
 
@@ -136,9 +149,14 @@ impl Client {
     ) -> Result<Answer, Failure> {
         let url = format!("{}{path}", self.endpoint);
         let net = |cause: String| Failure::Net(format!("Get {}: {cause}", go_quote(&url)));
+        // Header.write: textproto.TrimString on every value, so blanks at
+        // the end of the token do not reach the wire ("Bearer" alone for a
+        // token of blanks).
+        let authorization = format!("Bearer {}", self.token);
+        let authorization = authorization.trim_matches([' ', '\t', '\r', '\n']);
         let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: application/json\r\nAuthorization: Bearer {}\r\nAccept-Encoding: gzip\r\n\r\n",
-            target.path, target.authority, self.token
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: application/json\r\nAuthorization: {authorization}\r\nAccept-Encoding: gzip\r\n\r\n",
+            target.path, target.authority
         );
         let proxy = proxy.map_err(net)?;
         let (status, head, body) =
@@ -173,13 +191,30 @@ impl Client {
         let target =
             crate::voice::livekit::target(&self.endpoint, &path).map_err(Failure::Other)?;
         let mut retries = 0;
+        // http.Client.Do under a cancelled context. The exchange itself runs
+        // on a blocking thread and cannot be interrupted (email/resend.rs
+        // owns the socket): its answer is dropped, and its connection ends
+        // at its deadline or with the process.
+        let mut cancel = self.cancel.clone();
+        let canceled = || {
+            Failure::Net(format!(
+                "Get {}: context canceled",
+                go_quote(&format!("{}{path}", self.endpoint))
+            ))
+        };
         loop {
+            if cancel.is_cancelled() {
+                return Err(canceled());
+            }
             let (client, path, target) = (self.clone(), path.clone(), clone_target(&target));
             let job = tokio::task::spawn_blocking(move || {
                 let proxy = resend::proxy_for(&target);
                 client.once(&path, proxy, target, deadline)
             });
-            let failure = match job.await {
+            let Some(joined) = cancel.alive(job).await else {
+                return Err(canceled());
+            };
+            let failure = match joined {
                 Ok(Ok(answer)) => return Ok(answer),
                 Ok(Err(failure)) => failure,
                 Err(e) => return Err(Failure::Other(e.to_string())),
@@ -190,10 +225,18 @@ impl Client {
             }
             let wait = (self.backoff)(retries);
             if now + wait >= deadline {
-                tokio::time::sleep_until(deadline.into()).await;
+                if cancel
+                    .alive(tokio::time::sleep_until(deadline.into()))
+                    .await
+                    .is_none()
+                {
+                    return Err(canceled());
+                }
                 return Err(failure);
             }
-            tokio::time::sleep(wait).await;
+            if cancel.alive(tokio::time::sleep(wait)).await.is_none() {
+                return Err(canceled());
+            }
             retries += 1;
         }
     }
@@ -767,4 +810,4 @@ pub async fn realtime_fetch(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

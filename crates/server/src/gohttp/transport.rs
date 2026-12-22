@@ -133,7 +133,7 @@ fn bufio_writes(parts: &[&[u8]]) -> Vec<Vec<u8>> {
 
 /// Strips " (os error N)"; on Unix the first letter is lower-cased, since Go
 /// prints an errno as its lower-case description.
-fn os_text(e: &io::Error) -> String {
+pub(crate) fn os_text(e: &io::Error) -> String {
     let mut text = e.to_string();
     if let Some(i) = text.rfind(" (os error ") {
         text.truncate(i);
@@ -1790,5 +1790,26 @@ mod tests {
         assert_eq!(lens(&[&[b'a'; 4096], b"b"]), [4096, 1]);
         assert_eq!(lens(&[&[b'a'; 4097]]), [4097]);
         assert_eq!(lens(&[]), Vec::<usize>::new());
+    }
+
+    /// The errno text Go prints: on Linux the C library's description with
+    /// its first letter lower-cased (Go's table), never Rust's
+    /// " (os error N)" tail.
+    #[test]
+    fn os_text_is_gos_errno_text() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        let err = std::net::TcpStream::connect(addr).expect_err("refused");
+        let text = os_text(&err);
+        assert!(!text.contains("os error"), "{text}");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(text, "connection refused");
+            assert_eq!(
+                os_text(&io::Error::from_raw_os_error(113)),
+                "no route to host"
+            );
+        }
     }
 }

@@ -461,7 +461,7 @@ async fn deliver_due(pool: &PgPool, now: i128, limit: i64) -> Result<usize, sqlx
 
 /// MessageReminderWorker.Start: a run at once, then every 15 seconds, each
 /// bounded to 10 seconds and 50 reminders.
-pub fn start_worker(pool: PgPool) {
+pub fn start_worker(pool: PgPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
         // time.Ticker drops the ticks a slow run misses.
@@ -487,7 +487,7 @@ pub fn start_worker(pool: PgPool) {
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

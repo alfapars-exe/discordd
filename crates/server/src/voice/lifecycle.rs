@@ -36,6 +36,13 @@ fn voice_error(msg: &str, attrs: &[(&str, &str)], err: &str) {
         .forward();
 }
 
+/// voiceLogger.Info(msg, "user_id", identity, "room", room): the process
+/// log only (an info record never reaches app_logs). These are the lines a
+/// stop prints for each voice session it evicts.
+fn voice_info(msg: &str, identity: &str, room: &str) {
+    eprintln!("INFO voice {msg} user_id={identity} room={room}");
+}
+
 /// voiceLogger.Error("credit usage failed", …).
 fn credit_failed(instance: &str, seconds: i64, err: &str) {
     crate::logx::Rec::error("voice", "credit usage failed")
@@ -158,7 +165,47 @@ pub fn dispatch_credit(
         return;
     }
     let (v, s, i) = (v.clone(), session.to_string(), instance.to_string());
-    tokio::spawn(async move { credit(&v, &s, &i, cloud, joined, ended).await });
+    let running = Producer::begin();
+    tokio::spawn(async move {
+        let _running = running;
+        credit(&v, &s, &i, cloud, joined, ended).await
+    });
+}
+
+/// voiceOperations: the usage credits still being written in the
+/// background. ShutdownUsageProducers waits for them.
+static PRODUCERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PRODUCERS_IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+struct Producer;
+
+impl Producer {
+    fn begin() -> Producer {
+        PRODUCERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Producer
+    }
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        if PRODUCERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            PRODUCERS_IDLE.notify_waiters();
+        }
+    }
+}
+
+/// ShutdownUsageProducers (voiceOperations.closeAndWait): returns when no
+/// background credit is in flight.
+pub async fn usage_producers_wait() {
+    loop {
+        let idle = PRODUCERS_IDLE.notified();
+        tokio::pin!(idle);
+        idle.as_mut().enable();
+        if PRODUCERS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return;
+        }
+        idle.await;
+    }
 }
 
 // ---------------------------------------------------------------- LiveKit
@@ -234,14 +281,24 @@ pub async fn remove_in_server(
     let Some(client) = client_for(v, server, channel, identity, "removeParticipant").await else {
         return;
     };
+    let room = format!("{server}:{channel}");
     if returned.is_some_and(|f| f()) {
+        voice_info(
+            "removeParticipant: user is back in the channel, departure eviction skipped",
+            identity,
+            &room,
+        );
         return;
     }
-    let room = format!("{server}:{channel}");
     if let Err(e) = client.remove_participant(&room, identity).await {
         let text = e.to_string();
         let m = meta(&[("room", &room), ("channel_id", channel), ("error", &text)]);
         if not_found(&e) {
+            voice_info(
+                "removeParticipant: participant already gone (not found)",
+                identity,
+                &room,
+            );
             log(
                 v,
                 Level::Info,
@@ -263,7 +320,13 @@ pub async fn remove_in_server(
                 &m,
             );
         }
+        return;
     }
+    voice_info(
+        "removeParticipant: successfully removed participant",
+        identity,
+        &room,
+    );
 }
 
 /// removeParticipantFromLiveKit: the channel's server from the database.
@@ -605,7 +668,7 @@ pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: 
 
 /// StartOrphanCleanup: every 5 s, sessions whose user has been offline for
 /// 35 s are removed.
-pub fn start_orphan_sweep(v: Arc<Voice>) {
+pub fn start_orphan_sweep(v: Arc<Voice>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + ORPHAN_INTERVAL,
@@ -615,7 +678,7 @@ pub fn start_orphan_sweep(v: Arc<Voice>) {
             ticker.tick().await;
             sweep_orphans(&v).await;
         }
-    });
+    })
 }
 
 async fn sweep_orphans(v: &Arc<Voice>) {
@@ -655,7 +718,7 @@ async fn sweep_orphans(v: &Arc<Voice>) {
 
 /// StartAFKChecker: every 30 s, idle non-streaming users past their
 /// server's AFK timeout are told why and removed.
-pub fn start_afk_checker(v: Arc<Voice>) {
+pub fn start_afk_checker(v: Arc<Voice>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker =
             tokio::time::interval_at(tokio::time::Instant::now() + AFK_INTERVAL, AFK_INTERVAL);
@@ -663,7 +726,7 @@ pub fn start_afk_checker(v: Arc<Voice>) {
             ticker.tick().await;
             let _ = tokio::time::timeout(Duration::from_secs(10), sweep_afk(&v)).await;
         }
-    });
+    })
 }
 
 async fn sweep_afk(v: &Arc<Voice>) {

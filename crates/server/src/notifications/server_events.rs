@@ -372,7 +372,7 @@ async fn drain(pool: &PgPool, c: &mut Cursors) -> Result<(), String> {
 }
 
 /// ServerEventWorker.Start: a drain now, then every 15 seconds.
-pub fn start(pool: PgPool) {
+pub fn start(pool: PgPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut cursors = Cursors::default();
         let mut ticker = tokio::time::interval(INTERVAL);
@@ -404,7 +404,7 @@ pub fn start(pool: PgPool) {
                 Ok(Ok(())) => {}
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

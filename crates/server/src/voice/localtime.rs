@@ -126,6 +126,91 @@ mod tests {
         assert_eq!(days((2026, 3, 9), 9), 0);
     }
 
+    /// Every caller of local time against Go, in twelve zones, around each
+    /// change of offset of 2026 and each month's end: the date the quota
+    /// year and month are read from, the days until the reset, the app log
+    /// cutoff seven calendar days back, and the history cutoff's text
+    /// (tools/localtime-callers-vectors.go).
+    #[test]
+    fn callers_match_go_across_month_ends_and_offset_changes() {
+        const ZONES: &str = include_str!("../../tests/localtime_go_vectors.txt");
+        const VECTORS: &str = include_str!("../../tests/localtime_callers_go_vectors.txt");
+        const NANOS: i128 = 1_000_000_000;
+        let utc = Zone::utc();
+        let mut zone = None;
+        // Checks made, and those of them a server that reads UTC would fail.
+        let (mut checked, mut not_utc, mut short_or_long) = (0, 0, 0);
+        for line in VECTORS.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            if f[0] == "zone" {
+                let file = ZONES
+                    .lines()
+                    .find(|l| l.starts_with(&format!("zone {} ", f[1])))
+                    .and_then(|l| l.split(' ').nth(3))
+                    .unwrap_or_else(|| panic!("no zone file for {}", f[1]));
+                zone = Some(Zone::from_tzif(&hex::decode(file).unwrap(), 0).unwrap());
+                continue;
+            }
+            let z = zone.as_ref().unwrap();
+            let unix: i64 = f[1].parse().unwrap();
+            match f[0] {
+                "day" => {
+                    let n: Vec<i64> = f[2..].iter().map(|v| v.parse().unwrap()).collect();
+                    let (y, m, d, hh, mm, ss) = z.fields(unix);
+                    assert_eq!(
+                        (y, i64::from(m), i64::from(d)),
+                        (n[0], n[1], n[2]),
+                        "{line}"
+                    );
+                    let days = days_until_reset_in(z, (y, m, d), (hh, mm, ss), n[3]);
+                    assert_eq!(days, n[4], "{line}");
+                    let (uy, um, ud, uh, umin, us) = utc.fields(unix);
+                    if (uy, um) != (y, m)
+                        || days_until_reset_in(&utc, (uy, um, ud), (uh, umin, us), n[3]) != n[4]
+                    {
+                        not_utc += 1;
+                    }
+                    // The same days counted on the calendar, which Go does
+                    // not do: where they differ an hour was lost on the way.
+                    let reset = n[3].clamp(1, 28);
+                    if reset < n[2] {
+                        let (ny, nm) = if n[1] == 12 {
+                            (y + 1, 1)
+                        } else {
+                            (y, n[1] + 1)
+                        };
+                        let calendar =
+                            utc.date(ny, nm, reset, 0, 0, 0) - utc.date(y, n[1], n[2], 0, 0, 0);
+                        if calendar / 86_400 != n[4] {
+                            short_or_long += 1;
+                        }
+                    }
+                }
+                "cut" => {
+                    let want: i64 = f[2].parse().unwrap();
+                    let got = zone::add_days_in(z, i128::from(unix) * NANOS + 7, -7);
+                    assert_eq!(got, i128::from(want) * NANOS + 7, "{line}");
+                    if want != unix - 7 * 86_400 {
+                        not_utc += 1;
+                    }
+                }
+                "ago" => {
+                    let secs: i64 = f[2].parse().unwrap();
+                    let got = zone::sql_text_in(z, unix - secs);
+                    assert_eq!(got, f[3..].join(" "), "{line}");
+                    if got != zone::sql_text_in(&utc, unix - secs) {
+                        not_utc += 1;
+                    }
+                }
+                other => panic!("{other}"),
+            }
+            checked += 1;
+        }
+        assert!(checked > 5000, "{checked}");
+        assert!(not_utc > 1500, "{not_utc}");
+        assert!(short_or_long > 20, "{short_or_long}");
+    }
+
     #[test]
     fn sql_text_formats_utc() {
         assert_eq!(sql_text(86_400 + 3661, false), "1970-01-02 01:01:01");

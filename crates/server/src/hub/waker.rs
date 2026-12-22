@@ -50,7 +50,7 @@ impl QueueWaker {
     /// The connection comes from its own one-connection pool with the main
     /// pool's options (TLS included), outside the main pool, as Go's
     /// QueueWakeConnector does.
-    pub fn start(self, options: PgConnectOptions) {
+    pub fn start(self, options: PgConnectOptions) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
             loop {
@@ -70,7 +70,7 @@ impl QueueWaker {
                     backoff *= 2;
                 }
             }
-        });
+        })
     }
 
     async fn listen(&self, options: &PgConnectOptions) -> Result<(), sqlx::Error> {

@@ -8,8 +8,10 @@
 //!   and `TZ="UTC"` are UTC; an absolute path (after an optional `:`) is
 //!   read as a TZif file; any other name is looked up in
 //!   `/usr/share/zoneinfo/`, `/usr/share/lib/zoneinfo/`,
-//!   `/usr/lib/locale/TZ/` and `/etc/zoneinfo`. Anything that fails to load
-//!   is UTC. Go's last resort, `$GOROOT/lib/time/zoneinfo.zip`, is not read.
+//!   `/usr/lib/locale/TZ/` and `/etc/zoneinfo`. Whatever was asked for and
+//!   not found there is then looked up as a stored entry of
+//!   `$GOROOT/lib/time/zoneinfo.zip` when `GOROOT` is set (`loadLocation`).
+//!   Anything that fails to load is UTC.
 //! - Windows (`zoneinfo_windows.go`): `GetTimeZoneInformation`, with this
 //!   year's daylight rule applied to the hundred years before and after.
 //!   `TZ` is ignored there, as in Go.
@@ -696,30 +698,144 @@ fn now_unix() -> i64 {
     crate::gotime::now_nanos().div_euclid(NANOS) as i64
 }
 
-/// initLocal on Unix, with the environment and the file system passed in:
-/// `tz` is `$TZ` (None when unset), `read` returns a file's bytes.
+/// readFile (zoneinfo_read.go): the file's bytes. None when it cannot be
+/// opened or read, or holds more than 10 MiB.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn init_unix(tz: Option<&[u8]>, read: &dyn Fn(&[u8]) -> Option<Vec<u8>>, now: i64) -> Zone {
+fn read_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX: u64 = 10 << 20;
+    let file = std::fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= MAX).then_some(data)
+}
+
+/// preadn: exactly `len` bytes at `offset`, which counts back from the end
+/// of the file when it is negative. None on a short read or any error.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn read_at(path: &std::path::Path, offset: i64, len: usize) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(match u64::try_from(offset) {
+        Ok(from_start) => SeekFrom::Start(from_start),
+        Err(_) => SeekFrom::End(offset),
+    })
+    .ok()?;
+    let mut data = Vec::new();
+    file.take(len as u64).read_to_end(&mut data).ok()?;
+    (data.len() == len).then_some(data)
+}
+
+/// loadTzinfoFromZip: the bytes of the entry called exactly `name`. Go reads
+/// the end record from the last 22 bytes (so an archive with a comment is
+/// corrupt to it), walks the central directory, and takes a stored entry
+/// only. None is each of its errors: no such entry, a compressed one, a
+/// local header that does not agree with the directory, a short file.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn zip_entry(zip: &std::path::Path, name: &[u8]) -> Option<Vec<u8>> {
+    // get2 and get4: little-endian, zero when the bytes are not there.
+    let get2 = |b: &[u8], at: usize| {
+        b.get(at..at + 2)
+            .map_or(0, |p| usize::from(u16::from_le_bytes([p[0], p[1]])))
+    };
+    let get4 = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map_or(0, |p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize)
+    };
+    const TAIL: usize = 22;
+    let tail = read_at(zip, -(TAIL as i64), TAIL)?;
+    if get4(&tail, 0) != 0x0605_4b50 {
+        return None;
+    }
+    let (count, size, offset) = (get2(&tail, 10), get4(&tail, 12), get4(&tail, 16));
+    let directory = read_at(zip, offset as i64, size)?;
+    let mut entry = directory.as_slice();
+    for _ in 0..count {
+        if get4(entry, 0) != 0x0201_4b50 {
+            break;
+        }
+        let method = get2(entry, 10);
+        let size = get4(entry, 24);
+        let name_len = get2(entry, 28);
+        let (extra_len, comment_len) = (get2(entry, 30), get2(entry, 32));
+        let offset = get4(entry, 42);
+        // Go slices without looking and panics on a directory cut short;
+        // here that is one more unusable archive.
+        let entry_name = entry.get(46..46 + name_len)?;
+        entry = entry.get(46 + name_len + extra_len + comment_len..)?;
+        if entry_name != name {
+            continue;
+        }
+        if method != 0 {
+            return None;
+        }
+        let header = read_at(zip, offset as i64, 30 + name_len)?;
+        if get4(&header, 0) != 0x0403_4b50
+            || get2(&header, 8) != method
+            || get2(&header, 26) != name_len
+            || &header[30..] != name
+        {
+            return None;
+        }
+        // The data follows the local header's own extra field.
+        let extra_len = get2(&header, 28);
+        return read_at(zip, (offset + 30 + name_len + extra_len) as i64, size);
+    }
+    None
+}
+
+/// initLocal on Unix, with the environment and the file system passed in:
+/// `tz` is `$TZ` (None when unset), `goroot` is `$GOROOT`, and `host` turns
+/// one of Go's path strings into a path of this machine, which on Unix is
+/// the same bytes.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn init_unix(
+    tz: Option<&[u8]>,
+    goroot: Option<&[u8]>,
+    host: &dyn Fn(&[u8]) -> Option<std::path::PathBuf>,
+    now: i64,
+) -> Zone {
     const SOURCES: [&[u8]; 4] = [
         b"/usr/share/zoneinfo/",
         b"/usr/share/lib/zoneinfo/",
         b"/usr/lib/locale/TZ/",
         b"/etc/zoneinfo",
     ];
-    let load = |path: &[u8]| read(path).and_then(|data| Zone::from_tzif(&data, now));
+    // loadLocation: `name` under each source in turn, then in the archive
+    // of gorootZoneSource. The first that reads and parses is the zone.
+    // (Between the two Go tries time/tzdata, which this server does not
+    // link in.)
+    let load = |name: &[u8], sources: &[&[u8]]| -> Option<Zone> {
+        let parse = |data: Vec<u8>| Zone::from_tzif(&data, now);
+        sources
+            .iter()
+            .find_map(|dir| {
+                // loadTzinfoFromDirOrZip: the name alone under the empty
+                // source, dir + "/" + name otherwise.
+                let mut path = dir.to_vec();
+                if !dir.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(name);
+                read_file(&host(&path)?).and_then(parse)
+            })
+            .or_else(|| {
+                // runtime.GOROOT(): the variable when it is not empty. The
+                // other value Go knows, the GOROOT of the build, is empty
+                // in a -trimpath build, which is how the server is built.
+                let mut zip = goroot.filter(|g| !g.is_empty())?.to_vec();
+                zip.extend_from_slice(b"/lib/time/zoneinfo.zip");
+                zip_entry(&host(&zip)?, name).and_then(parse)
+            })
+    };
     match tz {
-        None => load(b"/etc/localtime"),
+        None => load(b"localtime", &[b"/etc"]),
         Some(tz) => {
             let tz = tz.strip_prefix(b":").unwrap_or(tz);
             if tz.first() == Some(&b'/') {
-                load(tz)
+                load(tz, &[b""])
             } else if !tz.is_empty() && tz != b"UTC" {
-                SOURCES.iter().find_map(|dir| {
-                    let mut path = dir.to_vec();
-                    path.push(b'/');
-                    path.extend_from_slice(tz);
-                    load(&path)
-                })
+                load(tz, &SOURCES)
             } else {
                 None
             }
@@ -728,20 +844,15 @@ fn init_unix(tz: Option<&[u8]>, read: &dyn Fn(&[u8]) -> Option<Vec<u8>>, now: i6
     .unwrap_or_else(Zone::utc)
 }
 
+/// The only lines that need a Unix target: Go's strings are the system's
+/// bytes there, and so are an environment value and a path.
 #[cfg(unix)]
 fn init_local() -> Zone {
-    use std::io::Read;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    // readFile: at most 10 MiB.
-    const MAX: u64 = 10 << 20;
-    let read = |path: &[u8]| -> Option<Vec<u8>> {
-        let file = std::fs::File::open(std::ffi::OsStr::from_bytes(path)).ok()?;
-        let mut data = Vec::new();
-        file.take(MAX + 1).read_to_end(&mut data).ok()?;
-        (data.len() as u64 <= MAX).then_some(data)
-    };
-    let tz = std::env::var_os("TZ").map(|v| v.into_vec());
-    init_unix(tz.as_deref(), &read, now_unix())
+    let host = |path: &[u8]| Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+    let tz = std::env::var_os("TZ").map(OsStringExt::into_vec);
+    let goroot = std::env::var_os("GOROOT").map(OsStringExt::into_vec);
+    init_unix(tz.as_deref(), goroot.as_deref(), &host, now_unix())
 }
 
 #[cfg(windows)]
@@ -1025,69 +1136,355 @@ mod tests {
         );
     }
 
-    /// initLocal's choice of file, with a made-up file system.
-    #[test]
-    fn unix_zone_sources() {
+    /// A directory that stands for the root of a Unix file system: Go's
+    /// path "/etc/localtime" is `<dir>/etc/localtime` in it. The files are
+    /// real, so `init_unix` opens and reads them as it does on Unix.
+    struct Root(std::path::PathBuf);
+
+    impl Root {
+        fn new(tag: &str) -> Root {
+            let dir = std::env::temp_dir().join(format!(
+                "hichat-localtime-{tag}-{}-{}",
+                std::process::id(),
+                now_unix()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Root(dir)
+        }
+
+        fn path(&self, unix: &str) -> std::path::PathBuf {
+            unix.split('/')
+                .filter(|part| !part.is_empty())
+                .fold(self.0.clone(), |path, part| path.join(part))
+        }
+
+        fn put(&self, unix: &str, data: &[u8]) {
+            let path = self.path(unix);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+
+        fn remove(&self, unix: &str) {
+            std::fs::remove_file(self.path(unix)).unwrap();
+        }
+
+        /// initLocal with this directory as the file system.
+        fn init(&self, tz: Option<&str>, goroot: Option<&str>) -> Zone {
+            let host = |path: &[u8]| Some(self.path(std::str::from_utf8(path).ok()?));
+            init_unix(tz.map(str::as_bytes), goroot.map(str::as_bytes), &host, 0)
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn vector_zone(name: &str) -> Vec<u8> {
         let line = VECTORS
             .lines()
-            .find(|l| l.starts_with("zone Europe/Istanbul "))
+            .find(|l| l.starts_with(&format!("zone {name} ")))
             .unwrap();
-        let tzif = unhex(line.split(' ').nth(3).unwrap());
+        unhex(line.split(' ').nth(3).unwrap())
+    }
+
+    /// initLocal's choice of file (zoneinfo_unix.go), one case of TZ at a
+    /// time: unset, empty, a name, ":name", an absolute path, and a machine
+    /// without the zone database.
+    #[test]
+    fn unix_zone_sources() {
+        let tzif = vector_zone("Europe/Istanbul");
         let istanbul = Zone::from_tzif(&tzif, 0).unwrap();
-        let fs = |have: &'static [&'static str]| {
-            let tzif = tzif.clone();
-            move |path: &[u8]| -> Option<Vec<u8>> {
-                let path = std::str::from_utf8(path).unwrap();
-                have.contains(&path).then(|| tzif.clone())
-            }
-        };
-        let init = |tz: Option<&str>, have: &'static [&'static str]| {
-            init_unix(tz.map(str::as_bytes), &fs(have), 0)
-        };
+        let new_york = Zone::from_tzif(&vector_zone("America/New_York"), 0).unwrap();
+        assert_ne!(istanbul, new_york);
         let utc = Zone::utc();
-        // TZ unset: /etc/localtime, or UTC without it.
-        assert_eq!(init(None, &["/etc/localtime"]), istanbul);
-        assert_eq!(init(None, &["/usr/share/zoneinfo//UTC"]), utc);
-        // TZ="" and TZ="UTC" never read a file.
-        assert_eq!(init(Some(""), &["/etc/localtime"]), utc);
-        assert_eq!(
-            init(Some("UTC"), &["/usr/share/zoneinfo//UTC", "/etc/localtime"]),
-            utc
+        let name = Some("Europe/Istanbul");
+
+        // No zone database and no /etc/localtime: UTC, whatever TZ says.
+        let root = Root::new("sources");
+        for tz in [
+            None,
+            Some(""),
+            Some(":"),
+            Some("UTC"),
+            name,
+            Some(":Europe/Istanbul"),
+            Some("/etc/localtime"),
+            Some("/usr/share/zoneinfo/Europe/Istanbul"),
+        ] {
+            assert_eq!(root.init(tz, None), utc, "{tz:?}");
+        }
+
+        // TZ unset: /etc/localtime, and nothing else.
+        root.put("/usr/share/zoneinfo/localtime", &tzif);
+        root.put("/usr/share/zoneinfo/UTC", &tzif);
+        assert_eq!(root.init(None, None), utc);
+        root.put("/etc/localtime", &tzif);
+        assert_eq!(root.init(None, None), istanbul);
+        // TZ="", ":" and "UTC" are UTC and read no file, though both a
+        // /etc/localtime and a zone file called UTC are there.
+        assert_eq!(root.init(Some(""), None), utc);
+        assert_eq!(root.init(Some(":"), None), utc);
+        assert_eq!(root.init(Some("UTC"), None), utc);
+        assert_eq!(root.init(Some(":UTC"), None), utc);
+        // A name that is in no directory is UTC, not /etc/localtime.
+        assert_eq!(root.init(name, None), utc);
+        assert_eq!(root.init(Some("localtime"), None), istanbul);
+
+        // A name is looked up in the four directories, in Go's order, with
+        // or without the colon.
+        let dirs = [
+            "/usr/share/zoneinfo",
+            "/usr/share/lib/zoneinfo",
+            "/usr/lib/locale/TZ",
+            "/etc/zoneinfo",
+        ];
+        for dir in dirs.iter().rev() {
+            // The directory before it in the list holds another zone, so
+            // this one must win over every later one already written.
+            root.put(&format!("{dir}/Europe/Istanbul"), &tzif);
+            assert_eq!(root.init(name, None), istanbul, "{dir}");
+            assert_eq!(root.init(Some(":Europe/Istanbul"), None), istanbul);
+            root.put(
+                &format!("{dir}/Europe/Istanbul"),
+                &vector_zone("America/New_York"),
+            );
+            assert_eq!(root.init(name, None), new_york, "{dir}");
+            root.put(&format!("{dir}/Europe/Istanbul"), &tzif);
+        }
+        // A file that is not a zone file is passed over for the next
+        // directory; so is a directory of that name, which cannot be read.
+        root.put("/usr/share/zoneinfo/Europe/Istanbul", b"not a zone");
+        root.put(
+            "/usr/share/lib/zoneinfo/Europe/Istanbul",
+            &vector_zone("America/New_York"),
         );
-        assert_eq!(init(Some(":"), &["/etc/localtime"]), utc);
-        // A name is looked up in the four directories, in order.
+        assert_eq!(root.init(name, None), new_york);
+        root.remove("/usr/share/zoneinfo/Europe/Istanbul");
+        std::fs::create_dir_all(root.path("/usr/share/zoneinfo/Europe/Istanbul")).unwrap();
+        assert_eq!(root.init(name, None), new_york);
+        assert_eq!(root.init(Some("Europe"), None), utc);
+
+        // An absolute path is read as it is: no directory is put before it
+        // and nothing is tried after it.
+        root.put("/srv/zone", &tzif);
+        assert_eq!(root.init(Some("/srv/zone"), None), istanbul);
+        assert_eq!(root.init(Some(":/srv/zone"), None), istanbul);
+        assert_eq!(root.init(Some("/srv/none"), None), utc);
+        assert_eq!(root.init(Some("srv/zone"), None), utc);
+        root.put("/srv/bad", b"TZif but not really");
+        assert_eq!(root.init(Some("/srv/bad"), None), utc);
+        assert_eq!(root.init(Some("/srv"), None), utc);
+        assert_eq!(root.init(Some("/etc/localtime"), None), istanbul);
+        // Only one colon is taken off.
+        assert_eq!(root.init(Some("::/srv/zone"), None), utc);
+    }
+
+    /// readFile's limit: a file of 10 MiB is read, one byte more is an
+    /// error, and so the next source is asked.
+    #[test]
+    fn a_zone_file_over_ten_mebibytes_is_not_read() {
+        let root = Root::new("limit");
+        let tzif = vector_zone("Europe/Istanbul");
+        let istanbul = Zone::from_tzif(&tzif, 0).unwrap();
+        let limit = 10 << 20;
+        // Zeros after a zone file take its last line, the rule for the
+        // years after the table, and leave the table: in Go and here.
+        let mut padded = tzif.clone();
+        padded.resize(limit, 0);
+        let padded_zone = Zone::from_tzif(&padded, 0).unwrap();
+        assert_ne!(padded_zone, istanbul);
+        assert_eq!(padded_zone.offset(1_797_514_748), 10_800);
+
+        root.put("/etc/localtime", &padded);
         assert_eq!(
-            init(
-                Some("Europe/Istanbul"),
-                &["/usr/share/zoneinfo//Europe/Istanbul"]
-            ),
-            istanbul
+            read_file(&root.path("/etc/localtime")).map(|d| d.len()),
+            Some(limit)
         );
-        assert_eq!(
-            init(
-                Some(":Europe/Istanbul"),
-                &["/usr/lib/locale/TZ//Europe/Istanbul"]
-            ),
-            istanbul
-        );
-        assert_eq!(
-            init(Some("Europe/Istanbul"), &["/etc/zoneinfo/Europe/Istanbul"]),
-            istanbul
-        );
-        assert_eq!(init(Some("Europe/Istanbul"), &["/etc/localtime"]), utc);
-        // An absolute path is read as it is, with no fallback.
-        assert_eq!(init(Some("/tmp/zone"), &["/tmp/zone"]), istanbul);
-        assert_eq!(init(Some(":/tmp/zone"), &["/tmp/zone"]), istanbul);
-        assert_eq!(init(Some("/tmp/none"), &["/etc/localtime"]), utc);
-        // A file that is not TZif is skipped; the next directory is tried.
-        let mixed = |path: &[u8]| -> Option<Vec<u8>> {
-            match path {
-                b"/usr/share/zoneinfo//X" => Some(b"not a zone".to_vec()),
-                b"/usr/share/lib/zoneinfo//X" => Some(tzif.clone()),
-                _ => None,
+        assert_eq!(root.init(None, None), padded_zone);
+        padded.push(0);
+        root.put("/etc/localtime", &padded);
+        assert_eq!(read_file(&root.path("/etc/localtime")), None);
+        assert_eq!(root.init(None, None), Zone::utc());
+
+        // Too large in the first directory, found in the second.
+        root.put("/usr/share/zoneinfo/Big", &padded);
+        root.put("/usr/share/lib/zoneinfo/Big", &tzif);
+        assert_eq!(root.init(Some("Big"), None), istanbul);
+
+        assert_eq!(read_file(&root.path("/etc")), None);
+        assert_eq!(read_file(&root.path("/etc/none")), None);
+        root.put("/etc/empty", b"");
+        assert_eq!(read_file(&root.path("/etc/empty")), Some(Vec::new()));
+    }
+
+    /// preadn: from the start, from the end, and a short read is an error.
+    #[test]
+    fn reads_a_range_like_preadn() {
+        let root = Root::new("range");
+        root.put("/f", b"0123456789");
+        let f = root.path("/f");
+        assert_eq!(read_at(&f, 0, 4).as_deref(), Some(&b"0123"[..]));
+        assert_eq!(read_at(&f, 7, 3).as_deref(), Some(&b"789"[..]));
+        assert_eq!(read_at(&f, -3, 3).as_deref(), Some(&b"789"[..]));
+        assert_eq!(read_at(&f, -10, 10).as_deref(), Some(&b"0123456789"[..]));
+        assert_eq!(read_at(&f, 3, 0).as_deref(), Some(&b""[..]));
+        assert_eq!(read_at(&f, 7, 4), None);
+        assert_eq!(read_at(&f, 10, 1), None);
+        assert_eq!(read_at(&f, 99, 1), None);
+        assert_eq!(read_at(&f, -11, 2), None);
+        assert_eq!(read_at(&root.path("/none"), 0, 0), None);
+    }
+
+    /// The archives of tools/localtime-zip-vectors.go, each with what Go's
+    /// time.LoadLocation answered out of it.
+    struct ZipCase {
+        label: String,
+        now: i64,
+        archive: Vec<u8>,
+        /// name, and the offsets at `instants` when Go loaded it.
+        loads: Vec<(String, Option<Vec<i64>>)>,
+    }
+
+    fn zip_cases() -> (Vec<i64>, Vec<ZipCase>) {
+        const ZIPS: &str = include_str!("../tests/localtime_zip_go_vectors.txt");
+        let numbers = |f: &[&str]| -> Vec<i64> { f.iter().map(|v| v.parse().unwrap()).collect() };
+        let (mut instants, mut cases) = (Vec::new(), Vec::<ZipCase>::new());
+        for line in ZIPS.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f[0] {
+                "instants" => instants = numbers(&f[1..]),
+                "zip" => cases.push(ZipCase {
+                    label: f[1].to_string(),
+                    now: f[2].parse().unwrap(),
+                    archive: unhex(f[3]),
+                    loads: Vec::new(),
+                }),
+                "load" => {
+                    let offsets = (f[2] == "ok").then(|| numbers(&f[3..]));
+                    cases
+                        .last_mut()
+                        .unwrap()
+                        .loads
+                        .push((f[1].to_string(), offsets));
+                }
+                other => panic!("{other}"),
             }
+        }
+        (instants, cases)
+    }
+
+    /// loadTzinfoFromZip against Go: every name Go loaded out of the
+    /// archive gives the same offsets here, and every name Go refused (a
+    /// deflated entry, a missing one, an entry that is not a zone file, a
+    /// directory, another case, any name at all once the archive carries a
+    /// comment) is refused here.
+    #[test]
+    fn goroot_archive_entries_match_go() {
+        let (instants, cases) = zip_cases();
+        let root = Root::new("zip");
+        let (mut loaded, mut refused) = (0, 0);
+        for case in &cases {
+            root.put("/go/lib/time/zoneinfo.zip", &case.archive);
+            let zip = root.path("/go/lib/time/zoneinfo.zip");
+            for (name, want) in &case.loads {
+                let zone = zip_entry(&zip, name.as_bytes())
+                    .and_then(|data| Zone::from_tzif(&data, case.now));
+                let got = zone
+                    .as_ref()
+                    .map(|z| instants.iter().map(|&at| z.offset(at)).collect::<Vec<_>>());
+                assert_eq!(&got, want, "{} {name}", case.label);
+                match want {
+                    Some(_) => loaded += 1,
+                    None => refused += 1,
+                }
+                // The same through initLocal, as TZ=<name> with no zone
+                // directory on the machine.
+                let local = init_unix(
+                    Some(name.as_bytes()),
+                    Some(b"/go"),
+                    &|path: &[u8]| Some(root.path(std::str::from_utf8(path).ok()?)),
+                    case.now,
+                );
+                assert_eq!(
+                    local,
+                    zone.unwrap_or_else(Zone::utc),
+                    "{} {name}",
+                    case.label
+                );
+            }
+        }
+        assert_eq!((cases.len(), loaded, refused), (2, 5, 17));
+    }
+
+    /// Where the archive stands among Go's sources: after every directory,
+    /// for each of the three kinds of TZ, and only under a GOROOT that is
+    /// set and not empty.
+    #[test]
+    fn goroot_archive_is_the_last_source() {
+        let (_, cases) = zip_cases();
+        let plain = &cases[0];
+        assert_eq!(plain.label, "plain");
+        let root = Root::new("goroot");
+        root.put("/go/lib/time/zoneinfo.zip", &plain.archive);
+        let entry = |name: &str| {
+            let data = zip_entry(&root.path("/go/lib/time/zoneinfo.zip"), name.as_bytes());
+            Zone::from_tzif(&data.unwrap(), 0).unwrap()
         };
-        assert_eq!(init_unix(Some(b"X"), &mixed, 0), istanbul);
+        let (berlin, auckland) = (entry("Europe/Berlin"), entry("localtime"));
+        let istanbul_file = vector_zone("Europe/Istanbul");
+        let istanbul = Zone::from_tzif(&istanbul_file, 0).unwrap();
+        let utc = Zone::utc();
+        let go = Some("/go");
+
+        // A name: the archive answers when no directory has it.
+        assert_eq!(root.init(Some("Europe/Berlin"), go), berlin);
+        assert_eq!(root.init(Some(":Europe/Berlin"), go), berlin);
+        assert_eq!(root.init(Some("Europe/Berlin"), None), utc);
+        assert_eq!(root.init(Some("Europe/Berlin"), Some("")), utc);
+        assert_eq!(root.init(Some("Europe/Berlin"), Some("/nowhere")), utc);
+        // GOROOT is joined as it is; a slash at its end changes nothing.
+        assert_eq!(root.init(Some("Europe/Berlin"), Some("/go/")), berlin);
+        // A directory that has the name wins, even the last one.
+        root.put("/etc/zoneinfo/Europe/Berlin", &istanbul_file);
+        assert_eq!(root.init(Some("Europe/Berlin"), go), istanbul);
+        // A file there that does not parse leaves it to the archive.
+        root.put("/etc/zoneinfo/Europe/Berlin", b"not a zone");
+        assert_eq!(root.init(Some("Europe/Berlin"), go), berlin);
+        // "UTC" and "" never get as far as the archive.
+        assert_eq!(root.init(Some("UTC"), go), utc);
+        assert_eq!(root.init(Some(""), go), utc);
+
+        // TZ unset: /etc/localtime, then the entry called "localtime".
+        assert_eq!(root.init(None, go), auckland);
+        assert_eq!(root.init(None, None), utc);
+        root.put("/etc/localtime", &istanbul_file);
+        assert_eq!(root.init(None, go), istanbul);
+
+        // An absolute path is looked up in the archive under its own name,
+        // slash included, which no entry has.
+        assert_eq!(root.init(Some("/Europe/Berlin"), go), utc);
+        assert_eq!(root.init(Some("/srv/none"), go), utc);
+
+        // An archive cut short anywhere is no source: UTC. (Go's own code
+        // panics on some of these cuts; see the note in zip_entry.)
+        for cut in [
+            0,
+            1,
+            21,
+            22,
+            23,
+            plain.archive.len() / 2,
+            plain.archive.len() - 1,
+        ] {
+            root.put("/go/lib/time/zoneinfo.zip", &plain.archive[..cut]);
+            assert_eq!(root.init(Some("Europe/Berlin"), go), utc, "cut at {cut}");
+        }
+        root.remove("/go/lib/time/zoneinfo.zip");
+        std::fs::create_dir_all(root.path("/go/lib/time/zoneinfo.zip")).unwrap();
+        assert_eq!(root.init(Some("Europe/Berlin"), go), utc);
     }
 
     #[test]

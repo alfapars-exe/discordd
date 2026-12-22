@@ -55,7 +55,7 @@ impl IdlePoll {
 
 /// The delivery loop: drain, then wait for the idle poll, a wake hint,
 /// the 30-second preparation sweep or the 5-minute retention sweep.
-pub fn start(pool: PgPool, wake: Arc<Notify>) {
+pub fn start(pool: PgPool, wake: Arc<Notify>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut poll = IdlePoll {
             base: Duration::from_millis(500),
@@ -76,7 +76,7 @@ pub fn start(pool: PgPool, wake: Arc<Notify>) {
                 _ = retention.tick() => clean(&pool).await,
             }
         }
-    });
+    })
 }
 
 /// dmDeliveryTick: up to 64 events within 10 seconds.
