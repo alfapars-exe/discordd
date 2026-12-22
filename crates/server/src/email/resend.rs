@@ -102,38 +102,51 @@ pub struct Client {
     http: gohttp::Client,
 }
 
-/// What json.NewDecoder(body).Decode has read when it returns: it reads in
-/// steps (512 bytes, then as its buffer doubles) and stops at the end of the
-/// first value, so a body with more behind it is not read to its end and its
-/// connection is not kept. The error is a read's.
-fn decoder_read(body: &mut dyn Read) -> (Vec<u8>, Option<std::io::Error>) {
-    use crate::gojson::{Scan, scan_first};
+/// What json.NewDecoder(body).Decode reads before it returns, as Go 1.27's
+/// encoding/json (over jsontext.Decoder) reads it: a 64-byte buffer filled
+/// read by read, doubled whenever a read leaves it three quarters full;
+/// each byte checked once as it arrives (`godecode::Stream`); reading stops
+/// at the first refused byte or where the first value ends, so a body with
+/// more behind it is not read to its end and its connection is not kept.
+/// The buffer has no bound, as Go's has none.
+///
+/// The answer: the bytes read, how the value stood, and the error of the
+/// read that ended it (a read that returned bytes is not an error yet: the
+/// next read returns it, as fetch ignores an error that came with data).
+fn decoder_read(body: &mut dyn Read) -> (Vec<u8>, super::godecode::Fed, Option<std::io::Error>) {
+    use super::godecode::{Fed, Stream};
+    let mut stream = Stream::default();
     let mut buf: Vec<u8> = Vec::new();
-    let mut cap = 0usize;
+    let mut cap = 64usize;
     loop {
-        match scan_first(&buf) {
-            // An object or array ends with its bracket; a scalar needs the
-            // byte after it.
-            Scan::Complete(end) if end < buf.len() || matches!(buf[end - 1], b'}' | b']') => {
-                return (buf, None);
-            }
-            Scan::Syntax => return (buf, None),
-            _ => {}
-        }
-        if cap - buf.len() < 512 {
-            cap = 2 * cap + 512;
+        // fetch: grow when three quarters of the buffer are in use.
+        if buf.len() >= cap / 4 * 3 {
+            cap = cap.saturating_mul(2);
         }
         let have = buf.len();
         buf.resize(cap, 0);
-        match body.read(&mut buf[have..]) {
+        let read = loop {
+            match body.read(&mut buf[have..]) {
+                Ok(n) => break Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        match read {
             Ok(0) => {
                 buf.truncate(have);
-                return (buf, None);
+                return (buf, stream.at_eof(), None);
             }
-            Ok(n) => buf.truncate(have + n),
+            Ok(n) => {
+                buf.truncate(have + n);
+                let fed = stream.feed(&buf[have..]);
+                if fed != Fed::More {
+                    return (buf, fed, None);
+                }
+            }
             Err(e) => {
                 buf.truncate(have);
-                return (buf, Some(e));
+                return (buf, Fed::More, Some(e));
             }
         }
     }
@@ -192,9 +205,14 @@ fn perform(http: &gohttp::Client, req: gohttp::Request, ctx: &Ctx) -> Result<Str
     if status == 204 {
         return Ok(String::new());
     }
-    let (payload, _) = decoder_read(&mut body);
-    // The decoder's error is the send's.
-    if let Some(text) = super::godecode::decode_error(&payload) {
+    let (payload, fed, read_err) = decoder_read(&mut body);
+    // The decoder's error is the send's, in its order: a refused byte among
+    // those read, then the read that failed (as it is: a timeout's or a
+    // reset's text), then the end of the input.
+    if let Some(e) = read_err {
+        return Err(SendError::Failed(e.to_string()));
+    }
+    if let Some(text) = super::godecode::stream_error(&payload, fed) {
         return Err(SendError::Failed(text));
     }
     let (fields, _) = crate::gojson::decode(&payload, &[("id", crate::gojson::Kind::Str)]);
@@ -295,6 +313,10 @@ impl Client {
         };
         let http = self.http.clone();
         let job_ctx = ctx.clone();
+        // Dropping the send (its caller gave up, a batch timed out, a
+        // service stopped) cancels the request, as cancelling the context
+        // aborts Go's: the blocking exchange ends at once.
+        let _abort = CancelOnDrop(ctx.cancel.clone());
         let job = tokio::task::spawn_blocking(move || perform(&http, req, &job_ctx));
         // The client observes its deadlines itself; this only bounds a step
         // that cannot be interrupted (a name lookup).
@@ -312,6 +334,15 @@ impl Client {
                 ))
             }
         }
+    }
+}
+
+/// Cancels a request when the future that waits for it is dropped.
+struct CancelOnDrop(gohttp::Cancel);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -335,13 +366,14 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
                 rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             #[allow(deprecated)] // the provider sqlx itself uses
             let provider = Arc::new(rustls::crypto::ring::default_provider());
-            Arc::new(
-                rustls::ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .expect("default protocol versions")
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            )
+            let mut config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("default protocol versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            // No ClientSessionCache in Go's clients: no resumption.
+            config.resumption = rustls::client::Resumption::disabled();
+            Arc::new(config)
         })
         .clone()
 }
@@ -564,7 +596,11 @@ fn provider_error(
         if !json {
             return status_text.to_string();
         }
-        let (payload, _) = decoder_read(body);
+        // Any decode error, a failed read's included, is resp.Status.
+        let (payload, fed, read_err) = decoder_read(body);
+        if read_err.is_some() || super::godecode::stream_error(&payload, fed).is_some() {
+            return status_text.to_string();
+        }
         let (fields, res) = decode(&payload, spec);
         if res.is_err() {
             return status_text.to_string();
@@ -720,6 +756,49 @@ fn parse_response(raw: &[u8], closed: bool) -> Result<(u16, String, Vec<u8>), St
 mod tests {
     use super::*;
     use crate::gohttp::testwire;
+
+    /// A send whose future is dropped (its caller timed out or stopped)
+    /// ends its request: the provider sees the connection close at once,
+    /// not when the client's minute is up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_send_ends_its_request() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            // Read the request, answer nothing, wait for the hang-up.
+            loop {
+                match c.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = tx.send(Instant::now());
+        });
+        let client = Client::for_test(
+            "re_test",
+            &format!("http://127.0.0.1:{port}/"),
+            gohttp::ProxySource::None,
+        );
+        let send = client.send_until("{}".into(), None, None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), send)
+                .await
+                .is_err()
+        );
+        let dropped = Instant::now();
+        let closed = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .expect("join")
+            .expect("the request was not ended");
+        assert!(
+            closed.saturating_duration_since(dropped) < Duration::from_secs(2),
+            "{:?}",
+            closed.saturating_duration_since(dropped)
+        );
+    }
 
     /// One e-mail scenario of tools/outbound-vectors.go as its child
     /// process runs it: SendPreparedCategoryEmail `sends` times, 150 ms

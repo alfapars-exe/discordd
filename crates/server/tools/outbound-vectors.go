@@ -21,12 +21,15 @@
 //	decode <hex 2xx body> <hex id> <hex error text, empty for none>
 //	scenario <name> <client preview|email> <url> <http_proxy> <https_proxy> <no_proxy> <sends> <timeout_ms> <listeners>
 //	conn <listener> <kind http|socks>
-//	step <mode http|tls> <delay_ms> <close 0|1> <hex reply>
+//	step <mode http|tls> <delay_ms> <close 0|1|2> <hex reply>   (2: reset 300 ms after the reply)
 //	expect <listener> <connection> <hex bytes received>
 //	result <send> <hex text>
 //	end
 //
-// In a scenario `PORTn` stands for the port of listener n.
+// In a scenario `PORTn` stands for the port of listener n. In results the
+// client's own port of a loopback connection is `LOCAL`, and a connection
+// reset reads `RECV: RESET` (Windows' "wsarecv: " and the system's words,
+// in its language; Linux's "read: connection reset by peer").
 package main
 
 import (
@@ -45,6 +48,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +67,9 @@ type step struct {
 	mode  string // "http" or "tls"
 	delay int
 	close bool
+	// reset: 300 ms after the reply the connection is closed with a RST
+	// (SO_LINGER 0).
+	reset bool
 	reply string
 }
 
@@ -269,6 +276,12 @@ func serve(l net.Listener, idx int, scripts []connScript, ports []int, cap *capt
 					reply = strings.ReplaceAll(reply, "PORT"+strconv.Itoa(i), strconv.Itoa(p))
 				}
 				c.Write([]byte(reply))
+				if st.reset {
+					time.Sleep(300 * time.Millisecond)
+					c.(*net.TCPConn).SetLinger(0)
+					c.Close()
+					return
+				}
 				if st.close {
 					return
 				}
@@ -279,10 +292,18 @@ func serve(l net.Listener, idx int, scripts []connScript, ports []int, cap *capt
 	}
 }
 
+var localPort = regexp.MustCompile(`127\.0\.0\.1:[0-9]+->`)
+
+// Windows words a reset in the system's language.
+var wsarecv = regexp.MustCompile(`wsarecv: [^\n]*`)
+
 func normalize(s string, ports []int) string {
+	s = localPort.ReplaceAllString(s, "127.0.0.1:LOCAL->")
 	for i, p := range ports {
 		s = strings.ReplaceAll(s, ":"+strconv.Itoa(p), ":PORT"+strconv.Itoa(i))
 	}
+	s = wsarecv.ReplaceAllString(s, "RECV: RESET")
+	s = strings.ReplaceAll(s, "read: connection reset by peer", "RECV: RESET")
 	return s
 }
 
@@ -475,6 +496,9 @@ func run(sc scenario) {
 			cl := 0
 			if st.close {
 				cl = 1
+			}
+			if st.reset {
+				cl = 2
 			}
 			fmt.Printf("step\t%s\t%d\t%d\t%s\n", st.mode, st.delay, cl, hx([]byte(st.reply)))
 		}
@@ -818,6 +842,18 @@ func main() {
 			step{reply: reply("503 Service Unavailable", jsonh, `not json`)})},
 		{name: "email slow answer", url: base, sends: 1, timeoutMs: 500, listeners: 1, conns: one(step{delay: 1500, reply: okID("late")})},
 		{name: "email closes without answer", url: base, sends: 1, listeners: 1, conns: one(step{close: true, reply: ""})},
+		// A 2xx whose body stops coming: the decoder's read ends with the
+		// context's deadline; with a syntax error already read, that error
+		// comes first and nothing is waited for.
+		{name: "email 2xx body stalls", url: base, sends: 1, timeoutMs: 600, listeners: 1, conns: one(step{reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id":"a`})},
+		{name: "email 2xx number stalls", url: base, sends: 1, timeoutMs: 600, listeners: 1, conns: one(step{reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n12"})},
+		{name: "email 2xx syntax error then stall", url: base, sends: 1, timeoutMs: 5000, listeners: 1, conns: one(step{reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id":x`})},
+		{name: "email 2xx chunked body stalls", url: base, sends: 1, timeoutMs: 600, listeners: 1, conns: one(step{reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"id\r\n"})},
+		// A 2xx whose connection is reset inside the body: the read's error.
+		{name: "email 2xx body reset", url: base, sends: 1, listeners: 1, conns: one(step{reset: true, reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id":"a`})},
+		{name: "email 2xx syntax error then reset", url: base, sends: 1, listeners: 1, conns: one(step{reset: true, reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id" 1`})},
+		{name: "email 2xx body cut short", url: base, sends: 1, listeners: 1, conns: one(step{close: true, reply: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"id":"a`})},
+		{name: "email 500 body reset", url: base, sends: 1, listeners: 1, conns: one(step{reset: true, reply: "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" + `{"message":"bo`})},
 		{name: "email kept connection closed without answer", url: base, sends: 3, listeners: 1, conns: []connScript{
 			{0, "http", []step{{reply: okID("a")}, {close: true, reply: ""}}},
 			{0, "http", []step{{reply: okID("c")}}},
