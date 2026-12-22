@@ -45,6 +45,8 @@ use tokio::time::Instant;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const ERR_MALFORMED_URL: &str = "malformed ws or wss URL";
 pub const ERR_BAD_HANDSHAKE: &str = "websocket: bad handshake";
+/// errWriteTimeout (conn.go:176).
+const ERR_WRITE_TIMEOUT: &str = "websocket: write timeout";
 pub const ERR_CLOSE_SENT: &str = "websocket: close sent";
 /// gorilla's write buffer: the payload of one frame at most.
 const WRITE_CHUNK: usize = 4096;
@@ -276,6 +278,14 @@ async fn tcp(addr: &str, deadline: Instant) -> Result<(TcpStream, Addrs), String
     )
     .await?;
     let _ = s.set_nodelay(true);
+    // gorilla dials with a zero net.Dialer (client.go:436), whose
+    // keep-alive is on: 15 s idle, then 9 probes 15 s apart
+    // (net/dial.go, tcpsockopt_*.go).
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(15))
+        .with_retries(9);
+    let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&probes);
     let addrs = Addrs {
         local: s.local_addr().ok(),
         remote: s.peer_addr().ok(),
@@ -921,22 +931,52 @@ impl Writer {
     /// Conn.write: the sticky error, else the frame; a failed write is
     /// fatal (`write tcp L->R: ...`) and a sent close makes every later
     /// write "websocket: close sent".
-    async fn write_frame(&self, op: u8, bytes: &[u8]) -> Result<(), String> {
-        let mut io = self.0.io.lock().await;
+    ///
+    /// `deadline` is WriteControl's: while it waits for the connection it
+    /// only gives up (`websocket: write timeout`); once it writes, part of
+    /// the frame may be out, so the timeout is fatal as any write error.
+    async fn write_frame(
+        &self,
+        op: u8,
+        bytes: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<(), String> {
+        let mut io = match deadline {
+            None => self.0.io.lock().await,
+            Some(d) => tokio::time::timeout_at(d, self.0.io.lock())
+                .await
+                .map_err(|_| ERR_WRITE_TIMEOUT.to_string())?,
+        };
         if let Some(e) = self.sticky() {
             return Err(e);
         }
         let addrs = self.0.addrs;
-        let r = match io.as_mut() {
+        let mut closed = self.0.closed.subscribe();
+        // Close does not wait for this lock before it says so.
+        let gone = *closed.borrow();
+        let timeout = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        let r = match io.as_mut().filter(|_| !gone) {
             // After Conn.Close gorilla fails at SetWriteDeadline: an
             // OpError "set" with the local address alone.
             None => Err(match addrs.local {
                 Some(l) => format!("set tcp {l}: use of closed network connection"),
                 None => "set tcp: use of closed network connection".to_string(),
             }),
-            Some(w) => match w.write_all(bytes).await {
-                Ok(()) => w.flush().await.map_err(|e| addrs.op("write", &io_text(&e))),
-                Err(e) => Err(addrs.op("write", &io_text(&e))),
+            Some(w) => tokio::select! {
+                biased;
+                r = async {
+                    w.write_all(bytes).await?;
+                    w.flush().await
+                } => r.map_err(|e| addrs.op("write", &io_text(&e))),
+                _ = closed.wait_for(|c| *c) => {
+                    Err(addrs.op("write", "use of closed network connection"))
+                }
+                _ = timeout => Err(addrs.op("write", "i/o timeout")),
             },
         };
         match r {
@@ -974,7 +1014,7 @@ impl Writer {
         let last = chunks.len() - 1;
         for (i, c) in chunks.into_iter().enumerate() {
             let op = if i == 0 { op } else { 0 };
-            self.write_frame(op, &frame(i == last, op, c)).await?;
+            self.write_frame(op, &frame(i == last, op, c), None).await?;
         }
         Ok(())
     }
@@ -982,18 +1022,19 @@ impl Writer {
     /// WriteControl: errors are the caller's to ignore.
     async fn write_control(&self, op: u8, payload: &[u8]) -> Result<(), String> {
         let f = frame(true, op, payload);
-        let w = tokio::time::timeout(Duration::from_secs(1), self.write_frame(op, &f));
-        w.await.unwrap_or_else(|_| Err("i/o timeout".into()))
+        self.write_frame(op, &f, Some(Instant::now() + Duration::from_secs(1)))
+            .await
     }
 
     /// Conn.Close: no close frame; TLS sends close_notify, then the
-    /// connection is shut and the reader stops.
+    /// connection is shut. A write that is waiting for the peer and the
+    /// reader end at once (conn.go:343-345 takes no lock).
     pub async fn close(&self) {
+        self.0.closed.send_replace(true);
         let mut io = self.0.io.lock().await;
         if let Some(mut w) = io.take() {
             let _ = tokio::time::timeout(Duration::from_secs(1), w.shutdown()).await;
         }
-        let _ = self.0.closed.send(true);
     }
 }
 
@@ -2177,6 +2218,71 @@ mod tests {
         ];
         assert_eq!(got, want[1]);
         drop(peer);
+    }
+
+    /// A peer that has stopped reading (tools/lk-stuck-write-vectors.go):
+    /// Close returns at once and ends the write; a control frame gives up
+    /// on a connection in use without a trace, and spoils it for good when
+    /// its own write was cut.
+    #[tokio::test]
+    async fn stuck_writes_end_like_gorillas() {
+        let vectors = include_str!("../../../tests/lk_stuck_write_go_vectors.txt");
+        let mut want = vectors.lines();
+        let mut check = |name: &str, since: Instant, r: Result<(), String>| {
+            let text = r.err().unwrap_or("<nil>".into());
+            let text = text
+                .replace("127.0.0.1:1", "LOCAL")
+                .replace("127.0.0.1:2", "REMOTE");
+            let tenths = (since.elapsed().as_millis() + 50) / 100;
+            let w: Vec<&str> = want.next().unwrap().split('\t').collect();
+            assert_eq!((name, text.as_str()), (w[0], w[2]));
+            let w: u128 = w[1].parse().unwrap();
+            assert!(tenths.abs_diff(w) <= 3, "{name}: {tenths} against {w}");
+        };
+        let (writer, _peer) = pipe_writer_sized(16);
+        let w = writer.clone();
+        let message = tokio::spawn(async move { w.write_binary(&[0; 64]).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t = Instant::now();
+        check("control-waits", t, writer.write_control(PONG, b"p").await);
+        assert_eq!(writer.sticky(), None);
+        let t = Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), writer.close())
+            .await
+            .expect("Close waits for the write");
+        let closed = t.elapsed();
+        check("message-after", t, message.await.unwrap());
+        check("close-returns", Instant::now() - closed, Ok(()));
+
+        let (writer, _peer) = pipe_writer_sized(16);
+        let t = Instant::now();
+        check(
+            "control-stuck",
+            t,
+            writer.write_control(PONG, &[0; 125]).await,
+        );
+        let t = Instant::now();
+        check("after-stuck", t, writer.write_binary(b"x").await);
+        check("control-again", t, writer.write_control(PING, b"").await);
+    }
+
+    /// The dialled socket sends Go's keep-alive probes.
+    #[tokio::test]
+    async fn the_connection_is_kept_alive_like_gos() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (s, _) = tcp(&addr, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        let s = socket2::SockRef::from(&s);
+        assert!(s.keepalive().unwrap());
+        // socket2 reads these two back on unix only.
+        #[cfg(unix)]
+        {
+            assert_eq!(s.tcp_keepalive_time().unwrap(), Duration::from_secs(15));
+            assert_eq!(s.tcp_keepalive_interval().unwrap(), Duration::from_secs(15));
+        }
+        assert_eq!(s.tcp_keepalive_retries().unwrap(), 9);
     }
 
     /// Request.Write's header values (the ws token-crlf and token-empty
