@@ -79,7 +79,6 @@ impl Cancel {
     }
 }
 
-/// A request's context: its deadline and its cancellation.
 /// Cancels a request when the future that waits for it is dropped: the
 /// caller that gave up is a cancelled context, and the blocking exchange
 /// ends at once.
@@ -91,6 +90,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// A request's context: its deadline and its cancellation.
 #[derive(Clone, Default)]
 pub struct Ctx {
     pub deadline: Option<Instant>,

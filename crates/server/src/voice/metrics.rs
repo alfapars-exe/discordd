@@ -5,7 +5,7 @@ use crate::gohttp;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Entry {
     labels: HashMap<String, String>,
@@ -225,14 +225,22 @@ fn client(timeout: Duration) -> gohttp::Client {
 /// another status, a body that fails). The request is cancelled, its
 /// socket shut, when the caller stops waiting (the admin request's
 /// context, the collector's stop).
+///
+/// Go's Do arms Client.Timeout in the caller's goroutine
+/// (net/http/client.go:623) and the caller has its failure when it runs
+/// out: the limit counts from here and ends the wait here, also while the
+/// request is still queued for the blocking pool.
 pub async fn scrape(url: &str, timeout: Duration) -> Option<Metrics> {
     let full = metrics_url(url);
     let parsed = crate::msgextras::gourl::parse(full.as_bytes())?;
     let http = client(timeout);
     let ctx = gohttp::Ctx::default();
     let _abort = gohttp::CancelOnDrop(ctx.cancel.clone());
+    let start = Instant::now();
     let job = tokio::task::spawn_blocking(move || {
-        let mut resp = http.do_(gohttp::Request::get(parsed, &[]), &ctx).ok()?;
+        let mut resp = http
+            .do_at(gohttp::Request::get(parsed, &[]), &ctx, start)
+            .ok()?;
         if resp.status != 200 {
             return None;
         }
@@ -241,7 +249,10 @@ pub async fn scrape(url: &str, timeout: Duration) -> Option<Metrics> {
         (&mut resp.body).take(5 << 20).read_to_end(&mut body).ok()?;
         Some(body)
     });
-    let body = job.await.ok()??;
+    let body = tokio::time::timeout_at((start + timeout).into(), job)
+        .await
+        .ok()?
+        .ok()??;
     Some(Metrics::parse(&String::from_utf8_lossy(&body)))
 }
 
@@ -329,6 +340,54 @@ mod tests {
             "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Go-http-client/1.1\r\nAccept-Encoding: gzip\r\n\r\n"
         );
         assert_eq!(seen, [(0, head.clone()), (0, head)]);
+    }
+
+    /// The client's timeout counts from the call and ends it, as Go's does
+    /// (net/http/client.go:623), when the blocking pool is full: no answer
+    /// at the limit, not when the pool gets to the request, and nothing is
+    /// sent afterwards.
+    #[test]
+    fn a_full_blocking_pool_does_not_stretch_the_timeout() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let count = conns.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = c.read(&mut [0u8; 1024]);
+                let _ =
+                    c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\ngo_goroutines 7\n");
+            }
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        rt.block_on(async move {
+            let url = format!("ws://127.0.0.1:{port}");
+            // The one blocking thread is taken for two seconds.
+            let busy = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(2)));
+            let start = Instant::now();
+            let got = scrape(&url, Duration::from_millis(300)).await;
+            let took = start.elapsed();
+            assert!(got.is_none(), "answered after {took:?}");
+            assert!(
+                took >= Duration::from_millis(300) && took < Duration::from_millis(1500),
+                "{took:?}"
+            );
+            // The pool runs in order: once this is done the abandoned
+            // request has had its turn.
+            busy.await.expect("busy");
+            tokio::task::spawn_blocking(|| ()).await.expect("fence");
+            assert_eq!(conns.load(Ordering::SeqCst), 0);
+            // With the pool free the same scrape is answered.
+            let m = scrape(&url, Duration::from_secs(5)).await.expect("scraped");
+            assert_eq!(m.int("go_goroutines"), 7);
+        });
     }
 
     #[test]
