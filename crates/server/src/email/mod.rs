@@ -206,7 +206,6 @@ impl Sender {
     }
 
     /// SendPlatformBanNotification (for the admin domain).
-    #[allow(dead_code)]
     pub async fn send_platform_ban(&self, to: &str, reason: &str) -> Result<(), SendError> {
         let body = sprintf(templates::PLATFORM_BAN, &[&html_escape(reason)]);
         let req = request_json(
@@ -220,6 +219,7 @@ impl Sender {
             .send(req, None, resend::CLIENT_TIMEOUT)
             .await
             .map(|_| ())
+            .map_err(|e| wrap("failed to send platform ban notification", e))
     }
 
     /// SendAccountDeleteNotification (for the admin domain).
@@ -237,6 +237,7 @@ impl Sender {
             .send(req, None, resend::CLIENT_TIMEOUT)
             .await
             .map(|_| ())
+            .map_err(|e| wrap("failed to send account delete notification", e))
     }
 
     /// SendServerDeleteNotification (for the admin domain).
@@ -262,6 +263,7 @@ impl Sender {
             .send(req, None, resend::CLIENT_TIMEOUT)
             .await
             .map(|_| ())
+            .map_err(|e| wrap("failed to send server delete notification", e))
     }
 
     /// SendDiagnosticsReport (for the diagnostics domain): a text body and
@@ -311,6 +313,13 @@ impl Sender {
                 other => other,
             })
     }
+}
+
+/// `fmt.Errorf("<context>: %w", err)` around a send error, as the three
+/// admin notices wrap what resend-go returns. The result is only ever
+/// logged, so the immutable-payload sentinel is kept as its text.
+fn wrap(context: &str, e: SendError) -> SendError {
+    SendError::Failed(format!("{context}: {}", e.text()))
 }
 
 /// fmt.Sprintf for the templates: `%s` verbs in order, `%%` a percent sign.
@@ -609,6 +618,27 @@ pub fn category_allowed(raw: Option<&str>, category: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_notices_wrap_the_provider_error_as_go_does() {
+        // fmt.Errorf("failed to send platform ban notification: %w", err).
+        let e = wrap(
+            "failed to send platform ban notification",
+            SendError::Failed("[ERROR]: boom".into()),
+        );
+        assert_eq!(
+            e.text(),
+            "failed to send platform ban notification: [ERROR]: boom"
+        );
+        let e = wrap(
+            "failed to send account delete notification",
+            SendError::Immutable,
+        );
+        assert_eq!(
+            e.text(),
+            "failed to send account delete notification: provider rejected immutable email payload"
+        );
+    }
 
     #[test]
     fn templates_fill_like_sprintf() {

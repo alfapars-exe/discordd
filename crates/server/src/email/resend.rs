@@ -1,6 +1,7 @@
 //! The Resend HTTP API client as pkg/email/email.go drives resend-go v3.17.0:
 //! `POST {RESEND_BASE_URL}emails` with the SDK's headers and a body written
-//! by json.Encoder (HTML escapes and a trailing newline), a one-minute client
+//! by json.Encoder (HTML escapes and a trailing newline) and sent chunked,
+//! as Go sends a body resend-go gives it without a length, a one-minute client
 //! timeout, any 2xx as success and the 409 `invalid_idempotent_request`
 //! answer kept apart (idempotencyTransport).
 //!
@@ -27,6 +28,16 @@ pub enum SendError {
     Immutable,
     /// Anything else; the text never reaches a client.
     Failed(String),
+}
+
+impl SendError {
+    /// err.Error(): the text a log record carries.
+    pub fn text(&self) -> String {
+        match self {
+            SendError::Immutable => "provider rejected immutable email payload".to_string(),
+            SendError::Failed(t) => t.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,20 +127,13 @@ impl Client {
             (Some(_), false) => format!("http://{}{}", target.authority, target.path),
             _ => target.path.clone(),
         };
-        let mut head = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nContent-Length: {}\r\nAccept: application/json\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\n",
-            line_target,
-            target.authority,
-            body.len(),
-            self.api_key
+        let request = request_bytes(
+            &line_target,
+            &target.authority,
+            &self.api_key,
+            idempotency_key.as_deref(),
+            &body,
         );
-        if let Some(k) = idempotency_key.filter(|k| !k.is_empty()) {
-            head.push_str(&format!("Idempotency-Key: {k}\r\n"));
-        }
-        // net/http's Transport asks for gzip itself and unzips the answer.
-        head.push_str("Accept-Encoding: gzip\r\nConnection: close\r\n\r\n");
-        let mut request = head.into_bytes();
-        request.extend_from_slice(body.as_bytes());
         let timeout = timeout.min(CLIENT_TIMEOUT);
         let deadline = Instant::now() + timeout;
         let job = tokio::task::spawn_blocking(move || {
@@ -174,6 +178,38 @@ impl Client {
         }
         Ok(fields[0].string())
     }
+}
+
+/// The request as net/http writes resend-go's: Host, User-Agent, the
+/// transfer header, the SDK's headers in sorted order, then the Transport's
+/// own Accept-Encoding. resend-go hands the body over as an io.NopCloser
+/// with no length, so Go sends it chunked, the whole document as one chunk
+/// (captured from the Go server: `Transfer-Encoding: chunked`, then
+/// `{hex length}\r\n{body}\r\n0\r\n\r\n`). `Connection: close` is this
+/// client's own: it uses one connection per request.
+fn request_bytes(
+    line_target: &str,
+    authority: &str,
+    api_key: &str,
+    idempotency_key: Option<&str>,
+    body: &str,
+) -> Vec<u8> {
+    let mut head = format!(
+        "POST {line_target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {USER_AGENT}\r\nTransfer-Encoding: chunked\r\nAccept: application/json\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\n"
+    );
+    if let Some(k) = idempotency_key.filter(|k| !k.is_empty()) {
+        head.push_str(&format!("Idempotency-Key: {k}\r\n"));
+    }
+    // net/http's Transport asks for gzip itself and unzips the answer.
+    head.push_str("Accept-Encoding: gzip\r\nConnection: close\r\n\r\n");
+    let mut request = head.into_bytes();
+    if !body.is_empty() {
+        request.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        request.extend_from_slice(body.as_bytes());
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"0\r\n\r\n");
+    request
 }
 
 fn tls_config() -> Arc<rustls::ClientConfig> {
@@ -574,6 +610,33 @@ mod tests {
         let t = resolve("http://h/v1/x?q=1").unwrap();
         assert_eq!(t.path, "/v1/emails");
         assert!(resolve("ftp://h/").is_err());
+    }
+
+    #[test]
+    fn request_is_chunked_as_go_sends_it() {
+        // The bytes the Go server sent for a ban notice, with this client's
+        // Connection header added (captured with a raw TCP listener).
+        let body = "{\"from\":\"mqvi <a@b.c>\",\"to\":[\"x@y.z\"]}\n";
+        let got = request_bytes("/emails", "127.0.0.1:9884", "re_test_key", None, body);
+        let want = format!(
+            "POST /emails HTTP/1.1\r\nHost: 127.0.0.1:9884\r\nUser-Agent: resend-go/3.17.0\r\nTransfer-Encoding: chunked\r\nAccept: application/json\r\nAuthorization: Bearer re_test_key\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        assert_eq!(String::from_utf8(got).unwrap(), want);
+        // The chunk size is in bytes, in lower-case hex, also past 32 KiB.
+        let big = "é".repeat(21_146);
+        let got = request_bytes("/emails", "h", "k", Some("key-1"), &big);
+        let text = String::from_utf8(got).unwrap();
+        assert!(text.contains(
+            "Content-Type: application/json\r\nIdempotency-Key: key-1\r\nAccept-Encoding: gzip\r\n"
+        ));
+        assert!(!text.to_ascii_lowercase().contains("content-length"));
+        let payload = &text[text.find("\r\n\r\n").unwrap() + 4..];
+        assert!(payload.starts_with("a534\r\n"));
+        assert!(payload.ends_with("é\r\n0\r\n\r\n"));
+        // An empty idempotency key sets no header.
+        let none = String::from_utf8(request_bytes("/emails", "h", "k", Some(""), "{}\n")).unwrap();
+        assert!(!none.contains("Idempotency-Key"));
     }
 
     #[test]

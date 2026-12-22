@@ -14,6 +14,7 @@ use crate::web::{App, Ctx, HandlerFuture};
 use axum::http::StatusCode;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// A timestamptz scanned into a Go string: RFC3339Nano in UTC.
@@ -30,6 +31,69 @@ fn float(row: &PgRow, i: usize) -> Result<String, sqlx::Error> {
 
 fn json_opt(v: Option<String>) -> String {
     v.map_or_else(|| "null".to_owned(), |s| goresp::json_string(&s))
+}
+
+/// `time.Now().UTC().Format("2006-01-02 15:04:05")` for a Unix time: the
+/// form livekit_admin_service.go writes into last_activity for a user or a
+/// server with a live voice session. It is not the RFC 3339 form the stored
+/// value is scanned into; Go sends the two side by side and so does Rust.
+fn voice_now(unix: i64) -> String {
+    let (y, m, d) = gotime::civil(unix.div_euclid(86_400));
+    let sod = unix.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        sod / 3600,
+        sod / 60 % 60,
+        sod % 60
+    )
+}
+
+fn now_unix() -> i64 {
+    (gotime::now_nanos() / 1_000_000_000) as i64
+}
+
+/// The last_activity a list row carries: "now" while the row's user or
+/// server has a live voice session, else the stored value.
+fn last_activity(stored: Option<String>, in_voice: bool, now: Option<&str>) -> Option<String> {
+    match now {
+        Some(now) if in_voice => Some(now.to_owned()),
+        _ => stored,
+    }
+}
+
+/// voiceProvider.GetAllVoiceStates: (user, channel) of every live voice
+/// session; empty before the voice service starts.
+fn voice_sessions() -> Vec<(String, String)> {
+    crate::voice::get().map_or_else(Vec::new, |v| {
+        v.all_states()
+            .into_iter()
+            .map(|s| (s.user_id, s.channel_id))
+            .collect()
+    })
+}
+
+/// getActiveVoiceUserIDs.
+fn active_voice_users() -> HashSet<String> {
+    voice_sessions().into_iter().map(|(user, _)| user).collect()
+}
+
+/// getActiveVoiceServerIDs: the servers of the channels that hold a voice
+/// session. A voice state knows its channel; the server comes from the
+/// channel row (channelRepo.GetByID), one read per distinct channel, and a
+/// channel that is gone or cannot be read is skipped.
+async fn active_voice_servers(pool: &sqlx::PgPool) -> HashSet<String> {
+    let channels: HashSet<String> = voice_sessions().into_iter().map(|(_, ch)| ch).collect();
+    let mut servers = HashSet::new();
+    for channel in channels {
+        let row = sqlx::query_scalar::<_, String>("SELECT server_id FROM channels WHERE id = $1")
+            .bind(&channel)
+            .fetch_optional(pool)
+            .await;
+        if let Ok(Some(server)) = row {
+            servers.insert(server);
+        }
+    }
+    servers
 }
 
 /// GET /api/admin/users.
@@ -75,11 +139,17 @@ pub fn list_users(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 );
             }
         };
+        // Users in a voice channel right now are active now: the stored
+        // value only records when they joined.
+        let active = active_voice_users();
+        let now = (!active.is_empty()).then(|| voice_now(now_unix()));
         let mut items = Vec::with_capacity(rows.len());
         for r in &rows {
             let one = || -> Result<String, sqlx::Error> {
+                let id: String = r.try_get(0)?;
+                let seen = last_activity(ts(r, 8)?, active.contains(&id), now.as_deref());
                 Ok(Obj::new()
-                    .str("id", &r.try_get::<String, _>(0)?)
+                    .str("id", &id)
                     .str("username", &r.try_get::<String, _>(1)?)
                     .opt_str(
                         "display_name",
@@ -89,9 +159,7 @@ pub fn list_users(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                     .bool("is_platform_admin", r.try_get(4)?)
                     .str("created_at", &ts(r, 6)?.unwrap_or_default())
                     .str("status", &r.try_get::<String, _>(7)?)
-                    // In-memory voice states would raise last_activity to now:
-                    // the Rust server has no voice state yet.
-                    .raw("last_activity", &json_opt(ts(r, 8)?))
+                    .raw("last_activity", &json_opt(seen))
                     .raw("message_count", &r.try_get::<i64, _>(9)?.to_string())
                     .raw("storage_mb", &float(r, 10)?)
                     .raw("owned_self_servers", &r.try_get::<i64, _>(11)?.to_string())
@@ -162,11 +230,16 @@ pub fn list_servers(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 );
             }
         };
+        // Servers with a live voice session are active now.
+        let active = active_voice_servers(&app.admin.pool).await;
+        let now = (!active.is_empty()).then(|| voice_now(now_unix()));
         let mut items = Vec::with_capacity(rows.len());
         for r in &rows {
             let one = || -> Result<String, sqlx::Error> {
+                let id: String = r.try_get(0)?;
+                let seen = last_activity(ts(r, 12)?, active.contains(&id), now.as_deref());
                 Ok(Obj::new()
-                    .str("id", &r.try_get::<String, _>(0)?)
+                    .str("id", &id)
                     .str("name", &r.try_get::<String, _>(1)?)
                     .opt_str("icon_url", r.try_get::<Option<String>, _>(2)?.as_deref())
                     .str("owner_id", &r.try_get::<String, _>(3)?)
@@ -181,7 +254,7 @@ pub fn list_servers(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                     .raw("channel_count", &r.try_get::<i64, _>(9)?.to_string())
                     .raw("message_count", &r.try_get::<i64, _>(10)?.to_string())
                     .raw("storage_mb", &float(r, 11)?)
-                    .raw("last_activity", &json_opt(ts(r, 12)?))
+                    .raw("last_activity", &json_opt(seen))
                     .finish())
             };
             match one() {
@@ -323,13 +396,25 @@ pub fn ban(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     }
                 }
             }
-            // Go also asks LiveKit to drop the user from every voice room
-            // (voiceKit.DisconnectUser); the Rust server has no voice yet.
+            // voiceKit.DisconnectUser and hub.DisconnectUser: the publish
+            // helper ends the voice session with the sockets.
             crate::hub::publish::disconnect_user(&target_id);
             // Drop the HTTP auth cache so the ban applies on the next call.
             crate::permcache::invalidate_user(&target_id);
-            // The ban notice email goes out only with an email sender; the
-            // Rust server has none.
+            // The ban notice: only with a reason, an address and a
+            // configured sender. A failed send is logged and the ban stands.
+            if !reason.is_empty()
+                && let (Some(to), Some(sender)) = (t.email.as_deref(), app.email.sender.as_ref())
+                && let Err(e) = sender.send_platform_ban(to, &reason).await
+            {
+                crate::logx::Rec::error(
+                    "service.admin_user",
+                    "failed to send ban notification email",
+                )
+                .str("target_id", &target_id)
+                .err("err", &e.text())
+                .log();
+            }
             Ok(())
         }
         .await;
@@ -417,4 +502,39 @@ pub fn set_admin(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             Err(e) => goresp::error(&e, &ctx.request_id),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_now_is_gos_space_separated_utc_form() {
+        assert_eq!(voice_now(0), "1970-01-01 00:00:00");
+        // 2026-12-22T14:05:09Z
+        assert_eq!(voice_now(1_797_948_309), "2026-12-22 14:05:09");
+        // The last second of a leap day.
+        assert_eq!(voice_now(1_709_251_199), "2024-02-29 23:59:59");
+    }
+
+    #[test]
+    fn last_activity_is_now_only_for_a_live_voice_session() {
+        let stored = Some("2025-03-04T10:11:12.345678Z".to_owned());
+        let now = Some("2026-12-22 14:05:09");
+        // In voice: now, whatever is stored (also for a row with no activity).
+        assert_eq!(last_activity(stored.clone(), true, now).as_deref(), now);
+        assert_eq!(last_activity(None, true, now).as_deref(), now);
+        // Not in voice: the stored value, null included.
+        assert_eq!(last_activity(stored.clone(), false, now), stored);
+        assert_eq!(last_activity(None, false, now), None);
+        // Nobody is in voice at all: Go never takes the time.
+        assert_eq!(last_activity(stored.clone(), false, None), stored);
+    }
+
+    #[test]
+    fn no_voice_service_means_nobody_is_in_voice() {
+        // voice::get() is None in a unit test process.
+        assert!(voice_sessions().is_empty());
+        assert!(active_voice_users().is_empty());
+    }
 }

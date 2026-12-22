@@ -313,6 +313,13 @@ async fn main() {
     );
     // NewMusicBotService: loads the paused durable queues.
     let music = music::Music::new(pool.clone()).await;
+    // WithAccountAnonymization(…, deps.MusicRetirement): the music bot
+    // service observes identity retirement.
+    let retirement = music.service.clone();
+    auth::music_retirement::set_observer(Box::new(move |id| {
+        let service = retirement.clone();
+        Box::pin(async move { service.anonymize_requester(&id).await })
+    }));
     // StartVoiceUsageDelivery.
     media::voice_usage::start(pool.clone());
     // The voice service with its fanout, activity writer, orphan sweep
