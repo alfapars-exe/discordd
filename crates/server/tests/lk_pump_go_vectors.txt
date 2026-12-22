@@ -1,0 +1,1016 @@
+section clock
+case steady
+arrivals 0 20000000 40000000 60000000 80000000 100000000
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 40000000
+ready 40000000 true
+write 40000000
+done 3 40000000 ok next=60000000 elapsed=60000000 started=0
+call 4 60000000
+ready 60000000 true
+write 60000000
+done 4 60000000 ok next=80000000 elapsed=80000000 started=0
+call 5 80000000
+ready 80000000 true
+write 80000000
+done 5 80000000 ok next=100000000 elapsed=100000000 started=0
+call 6 100000000
+ready 100000000 true
+write 100000000
+done 6 100000000 ok next=120000000 elapsed=120000000 started=0
+case burst
+arrivals 0 0 0 0 0 0 0 0
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+write 40000000
+done 3 40000000 ok next=60000000 elapsed=60000000 started=0
+call 4 40000000
+ready 40000000 true
+wait 40000000 20000000
+ready 60000000 true
+write 60000000
+done 4 60000000 ok next=80000000 elapsed=80000000 started=0
+call 5 60000000
+ready 60000000 true
+wait 60000000 20000000
+ready 80000000 true
+write 80000000
+done 5 80000000 ok next=100000000 elapsed=100000000 started=0
+call 6 80000000
+ready 80000000 true
+wait 80000000 20000000
+ready 100000000 true
+write 100000000
+done 6 100000000 ok next=120000000 elapsed=120000000 started=0
+call 7 100000000
+ready 100000000 true
+wait 100000000 20000000
+ready 120000000 true
+write 120000000
+done 7 120000000 ok next=140000000 elapsed=140000000 started=0
+call 8 120000000
+ready 120000000 true
+wait 120000000 20000000
+ready 140000000 true
+write 140000000
+done 8 140000000 ok next=160000000 elapsed=160000000 started=0
+case early-arrivals
+arrivals 0 5000000 9000000 33000000 41000000 79000000
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 5000000
+ready 5000000 true
+wait 5000000 15000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+write 40000000
+done 3 40000000 ok next=60000000 elapsed=60000000 started=0
+call 4 40000000
+ready 40000000 true
+wait 40000000 20000000
+ready 60000000 true
+write 60000000
+done 4 60000000 ok next=80000000 elapsed=80000000 started=0
+call 5 60000000
+ready 60000000 true
+wait 60000000 20000000
+ready 80000000 true
+write 80000000
+done 5 80000000 ok next=100000000 elapsed=100000000 started=0
+call 6 80000000
+ready 80000000 true
+wait 80000000 20000000
+ready 100000000 true
+write 100000000
+done 6 100000000 ok next=120000000 elapsed=120000000 started=0
+case late-just-under-a-frame
+arrivals 0 20000000 59999999 0 0 0
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 59999999
+ready 59999999 true
+write 59999999
+done 3 59999999 ok next=60000000 elapsed=60000000 started=0
+call 4 59999999
+ready 59999999 true
+wait 59999999 1
+ready 60000000 true
+write 60000000
+done 4 60000000 ok next=80000000 elapsed=80000000 started=0
+call 5 60000000
+ready 60000000 true
+wait 60000000 20000000
+ready 80000000 true
+write 80000000
+done 5 80000000 ok next=100000000 elapsed=100000000 started=0
+call 6 80000000
+ready 80000000 true
+wait 80000000 20000000
+ready 100000000 true
+write 100000000
+done 6 100000000 ok next=120000000 elapsed=120000000 started=0
+case late-exactly-a-frame
+arrivals 0 20000000 60000000 0 0 0
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 60000000
+ready 60000000 true
+write 60000000
+done 3 60000000 ok next=80000000 elapsed=60000000 started=0
+call 4 60000000
+ready 60000000 true
+wait 60000000 20000000
+ready 80000000 true
+write 80000000
+done 4 80000000 ok next=100000000 elapsed=80000000 started=0
+call 5 80000000
+ready 80000000 true
+wait 80000000 20000000
+ready 100000000 true
+write 100000000
+done 5 100000000 ok next=120000000 elapsed=100000000 started=0
+call 6 100000000
+ready 100000000 true
+wait 100000000 20000000
+ready 120000000 true
+write 120000000
+done 6 120000000 ok next=140000000 elapsed=120000000 started=0
+case late-by-one-ns
+arrivals 0 20000001 0 0
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 20000001
+ready 20000001 true
+write 20000001
+done 2 20000001 ok next=40000000 elapsed=40000000 started=0
+call 3 20000001
+ready 20000001 true
+wait 20000001 19999999
+ready 40000000 true
+write 40000000
+done 3 40000000 ok next=60000000 elapsed=60000000 started=0
+call 4 40000000
+ready 40000000 true
+wait 40000000 20000000
+ready 60000000 true
+write 60000000
+done 4 60000000 ok next=80000000 elapsed=80000000 started=0
+case very-late
+arrivals 0 20000000 400000000 0 0
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 400000000
+ready 400000000 true
+write 400000000
+done 3 400000000 ok next=420000000 elapsed=60000000 started=0
+call 4 400000000
+ready 400000000 true
+wait 400000000 20000000
+ready 420000000 true
+write 420000000
+done 4 420000000 ok next=440000000 elapsed=80000000 started=0
+call 5 420000000
+ready 420000000 true
+wait 420000000 20000000
+ready 440000000 true
+write 440000000
+done 5 440000000 ok next=460000000 elapsed=100000000 started=0
+case partial-wait
+arrivals 0 13000000 0 47000000 0
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 13000000
+ready 13000000 true
+wait 13000000 7000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+write 40000000
+done 3 40000000 ok next=60000000 elapsed=60000000 started=0
+call 4 47000000
+ready 47000000 true
+wait 47000000 13000000
+ready 60000000 true
+write 60000000
+done 4 60000000 ok next=80000000 elapsed=80000000 started=0
+call 5 60000000
+ready 60000000 true
+wait 60000000 20000000
+ready 80000000 true
+write 80000000
+done 5 80000000 ok next=100000000 elapsed=100000000 started=0
+case write-cost
+arrivals 0 0 0 0 0 0
+cost 3000000
+call 1 0
+ready 0 true
+write 0
+onstart 3000000
+done 1 3000000 ok next=20000000 elapsed=20000000 started=0
+call 2 3000000
+ready 3000000 true
+wait 3000000 17000000
+ready 20000000 true
+write 20000000
+done 2 23000000 ok next=40000000 elapsed=40000000 started=0
+call 3 23000000
+ready 23000000 true
+wait 23000000 17000000
+ready 40000000 true
+write 40000000
+done 3 43000000 ok next=60000000 elapsed=60000000 started=0
+call 4 43000000
+ready 43000000 true
+wait 43000000 17000000
+ready 60000000 true
+write 60000000
+done 4 63000000 ok next=80000000 elapsed=80000000 started=0
+call 5 63000000
+ready 63000000 true
+wait 63000000 17000000
+ready 80000000 true
+write 80000000
+done 5 83000000 ok next=100000000 elapsed=100000000 started=0
+call 6 83000000
+ready 83000000 true
+wait 83000000 17000000
+ready 100000000 true
+write 100000000
+done 6 103000000 ok next=120000000 elapsed=120000000 started=0
+case write-cost-over-a-frame
+arrivals 0 0 0 0
+cost 25000000
+call 1 0
+ready 0 true
+write 0
+onstart 25000000
+done 1 25000000 ok next=20000000 elapsed=20000000 started=0
+call 2 25000000
+ready 25000000 true
+write 25000000
+done 2 50000000 ok next=40000000 elapsed=40000000 started=0
+call 3 50000000
+ready 50000000 true
+write 50000000
+done 3 75000000 ok next=60000000 elapsed=60000000 started=0
+call 4 75000000
+ready 75000000 true
+write 75000000
+done 4 100000000 ok next=80000000 elapsed=80000000 started=0
+case pause-during-wait
+arrivals 0 0 0 0 0 0
+event 30000000 pause
+event 115000000 resume
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+wait 40000000 20000000
+ready 60000000 true
+wait 60000000 20000000
+ready 80000000 true
+wait 80000000 20000000
+ready 100000000 true
+wait 100000000 20000000
+ready 120000000 true
+write 120000000
+done 3 120000000 ok next=140000000 elapsed=60000000 started=0
+call 4 120000000
+ready 120000000 true
+wait 120000000 20000000
+ready 140000000 true
+write 140000000
+done 4 140000000 ok next=160000000 elapsed=80000000 started=0
+call 5 140000000
+ready 140000000 true
+wait 140000000 20000000
+ready 160000000 true
+write 160000000
+done 5 160000000 ok next=180000000 elapsed=100000000 started=0
+call 6 160000000
+ready 160000000 true
+wait 160000000 20000000
+ready 180000000 true
+write 180000000
+done 6 180000000 ok next=200000000 elapsed=120000000 started=0
+case paused-at-start
+arrivals 0 0 0
+event 0 pause
+event 50000000 resume
+call 1 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+wait 40000000 20000000
+ready 60000000 true
+write 60000000
+onstart 60000000
+done 1 60000000 ok next=80000000 elapsed=20000000 started=60000000
+call 2 60000000
+ready 60000000 true
+wait 60000000 20000000
+ready 80000000 true
+write 80000000
+done 2 80000000 ok next=100000000 elapsed=40000000 started=60000000
+call 3 80000000
+ready 80000000 true
+wait 80000000 20000000
+ready 100000000 true
+write 100000000
+done 3 100000000 ok next=120000000 elapsed=60000000 started=60000000
+case pause-one-second
+arrivals 0 0 0 0
+event 21000000 pause
+event 1021000000 resume
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+wait 40000000 20000000
+ready 60000000 true
+wait 60000000 20000000
+ready 80000000 true
+wait 80000000 20000000
+ready 100000000 true
+wait 100000000 20000000
+ready 120000000 true
+wait 120000000 20000000
+ready 140000000 true
+wait 140000000 20000000
+ready 160000000 true
+wait 160000000 20000000
+ready 180000000 true
+wait 180000000 20000000
+ready 200000000 true
+wait 200000000 20000000
+ready 220000000 true
+wait 220000000 20000000
+ready 240000000 true
+wait 240000000 20000000
+ready 260000000 true
+wait 260000000 20000000
+ready 280000000 true
+wait 280000000 20000000
+ready 300000000 true
+wait 300000000 20000000
+ready 320000000 true
+wait 320000000 20000000
+ready 340000000 true
+wait 340000000 20000000
+ready 360000000 true
+wait 360000000 20000000
+ready 380000000 true
+wait 380000000 20000000
+ready 400000000 true
+wait 400000000 20000000
+ready 420000000 true
+wait 420000000 20000000
+ready 440000000 true
+wait 440000000 20000000
+ready 460000000 true
+wait 460000000 20000000
+ready 480000000 true
+wait 480000000 20000000
+ready 500000000 true
+wait 500000000 20000000
+ready 520000000 true
+wait 520000000 20000000
+ready 540000000 true
+wait 540000000 20000000
+ready 560000000 true
+wait 560000000 20000000
+ready 580000000 true
+wait 580000000 20000000
+ready 600000000 true
+wait 600000000 20000000
+ready 620000000 true
+wait 620000000 20000000
+ready 640000000 true
+wait 640000000 20000000
+ready 660000000 true
+wait 660000000 20000000
+ready 680000000 true
+wait 680000000 20000000
+ready 700000000 true
+wait 700000000 20000000
+ready 720000000 true
+wait 720000000 20000000
+ready 740000000 true
+wait 740000000 20000000
+ready 760000000 true
+wait 760000000 20000000
+ready 780000000 true
+wait 780000000 20000000
+ready 800000000 true
+wait 800000000 20000000
+ready 820000000 true
+wait 820000000 20000000
+ready 840000000 true
+wait 840000000 20000000
+ready 860000000 true
+wait 860000000 20000000
+ready 880000000 true
+wait 880000000 20000000
+ready 900000000 true
+wait 900000000 20000000
+ready 920000000 true
+wait 920000000 20000000
+ready 940000000 true
+wait 940000000 20000000
+ready 960000000 true
+wait 960000000 20000000
+ready 980000000 true
+wait 980000000 20000000
+ready 1000000000 true
+wait 1000000000 20000000
+ready 1020000000 true
+wait 1020000000 20000000
+ready 1040000000 true
+write 1040000000
+done 3 1040000000 ok next=1060000000 elapsed=60000000 started=0
+call 4 1040000000
+ready 1040000000 true
+wait 1040000000 20000000
+ready 1060000000 true
+write 1060000000
+done 4 1060000000 ok next=1080000000 elapsed=80000000 started=0
+case not-ready-window
+arrivals 0 0 0 0 0 0
+event 25000000 notready
+event 87000000 ready
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 false
+wait 40000000 20000000
+ready 60000000 false
+wait 60000000 20000000
+ready 80000000 false
+wait 80000000 20000000
+ready 100000000 true
+write 100000000
+done 3 100000000 ok next=120000000 elapsed=60000000 started=0
+call 4 100000000
+ready 100000000 true
+wait 100000000 20000000
+ready 120000000 true
+write 120000000
+done 4 120000000 ok next=140000000 elapsed=80000000 started=0
+call 5 120000000
+ready 120000000 true
+wait 120000000 20000000
+ready 140000000 true
+write 140000000
+done 5 140000000 ok next=160000000 elapsed=100000000 started=0
+call 6 140000000
+ready 140000000 true
+wait 140000000 20000000
+ready 160000000 true
+write 160000000
+done 6 160000000 ok next=180000000 elapsed=120000000 started=0
+case not-ready-at-start
+arrivals 0 0 0
+event 0 notready
+event 61000000 ready
+call 1 0
+ready 0 false
+wait 0 20000000
+ready 20000000 false
+wait 20000000 20000000
+ready 40000000 false
+wait 40000000 20000000
+ready 60000000 false
+wait 60000000 20000000
+ready 80000000 true
+write 80000000
+onstart 80000000
+done 1 80000000 ok next=100000000 elapsed=20000000 started=80000000
+call 2 80000000
+ready 80000000 true
+wait 80000000 20000000
+ready 100000000 true
+write 100000000
+done 2 100000000 ok next=120000000 elapsed=40000000 started=80000000
+call 3 100000000
+ready 100000000 true
+wait 100000000 20000000
+ready 120000000 true
+write 120000000
+done 3 120000000 ok next=140000000 elapsed=60000000 started=80000000
+case paused-and-not-ready
+arrivals 0 0 0
+event 10000000 pause
+event 30000000 notready
+event 70000000 resume
+event 95000000 ready
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 false
+wait 40000000 20000000
+ready 60000000 false
+wait 60000000 20000000
+ready 80000000 false
+wait 80000000 20000000
+ready 100000000 true
+write 100000000
+done 2 100000000 ok next=120000000 elapsed=40000000 started=0
+call 3 100000000
+ready 100000000 true
+wait 100000000 20000000
+ready 120000000 true
+write 120000000
+done 3 120000000 ok next=140000000 elapsed=60000000 started=0
+case kill-while-waiting
+arrivals 0 0 0 0 0
+event 45000000 kill
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+write 40000000
+done 3 40000000 ok next=60000000 elapsed=60000000 started=0
+call 4 40000000
+ready 40000000 true
+wait 40000000 20000000
+done 4 60000000 "context canceled" next=60000000 elapsed=60000000 started=0
+call 5 60000000
+done 5 60000000 "context canceled" next=60000000 elapsed=60000000 started=0
+case stopping-while-paused
+arrivals 0 0 0
+event 10000000 pause
+event 75000000 stopping
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+wait 40000000 20000000
+ready 60000000 true
+wait 60000000 20000000
+done 2 80000000 "context canceled" next=zero elapsed=20000000 started=0
+call 3 80000000
+done 3 80000000 "context canceled" next=zero elapsed=20000000 started=0
+case cancel-while-waiting
+arrivals 0 0 0 0 0
+event 50000000 cancel
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+write 40000000
+done 3 40000000 ok next=60000000 elapsed=60000000 started=0
+call 4 40000000
+ready 40000000 true
+wait 40000000 20000000
+done 4 60000000 "context canceled" next=60000000 elapsed=60000000 started=0
+call 5 60000000
+done 5 60000000 "context canceled" next=60000000 elapsed=60000000 started=0
+case cancel-while-paused
+arrivals 0 0 0
+event 5000000 pause
+event 66000000 cancel
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+wait 40000000 20000000
+ready 60000000 true
+wait 60000000 20000000
+done 2 80000000 "context canceled" next=zero elapsed=20000000 started=0
+call 3 80000000
+done 3 80000000 "context canceled" next=zero elapsed=20000000 started=0
+case deadline-while-waiting
+arrivals 0 0 0 0 0
+event 50000000 deadline
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+write 40000000
+done 3 40000000 ok next=60000000 elapsed=60000000 started=0
+call 4 40000000
+ready 40000000 true
+wait 40000000 20000000
+done 4 60000000 "context deadline exceeded" next=60000000 elapsed=60000000 started=0
+call 5 60000000
+done 5 60000000 "context deadline exceeded" next=60000000 elapsed=60000000 started=0
+case cancel-and-kill
+arrivals 0 0 0
+event 30000000 kill
+event 30000000 cancel
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+done 3 40000000 "context canceled" next=40000000 elapsed=40000000 started=0
+case write-fails
+arrivals 0 0 0 0 0
+fail 3 "boom"
+call 1 0
+ready 0 true
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+write 40000000
+done 3 40000000 "boom" next=40000000 elapsed=40000000 started=0
+call 4 40000000
+ready 40000000 true
+write 40000000
+done 4 40000000 ok next=60000000 elapsed=60000000 started=0
+call 5 40000000
+ready 40000000 true
+wait 40000000 20000000
+ready 60000000 true
+write 60000000
+done 5 60000000 ok next=80000000 elapsed=80000000 started=0
+case first-write-fails
+arrivals 0 0 0
+fail 1 "frame encryption: no key"
+call 1 0
+ready 0 true
+write 0
+done 1 0 "frame encryption: no key" next=zero elapsed=0 started=nil
+call 2 0
+ready 0 true
+write 0
+onstart 0
+done 2 0 ok next=20000000 elapsed=20000000 started=0
+call 3 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 3 20000000 ok next=40000000 elapsed=40000000 started=0
+case already-started
+arrivals 0 0 0
+flag started
+call 1 0
+ready 0 true
+write 0
+done 1 0 ok next=20000000 elapsed=20000000 started=-3600000000000
+call 2 0
+ready 0 true
+wait 0 20000000
+ready 20000000 true
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=-3600000000000
+call 3 20000000
+ready 20000000 true
+wait 20000000 20000000
+ready 40000000 true
+write 40000000
+done 3 40000000 ok next=60000000 elapsed=60000000 started=-3600000000000
+case ready-nil
+arrivals 0 0 0
+event 25000000 pause
+event 60000000 resume
+flag noready
+call 1 0
+write 0
+onstart 0
+done 1 0 ok next=20000000 elapsed=20000000 started=0
+call 2 0
+wait 0 20000000
+write 20000000
+done 2 20000000 ok next=40000000 elapsed=40000000 started=0
+call 3 20000000
+wait 20000000 20000000
+wait 40000000 20000000
+write 60000000
+done 3 60000000 ok next=80000000 elapsed=60000000 started=0
+section rtp
+limit "packetization payload size should not greater than 1200 bytes"
+case plain
+w 1 none ok
+firstseq-in-range true
+pkt 0 0 true 2 false false 1 287454020 111
+w 160 none ok
+pkt 1 960 true 2 false false 160 287454020 111
+w 320 none ok
+pkt 2 1920 true 2 false false 320 287454020 111
+w 1200 none ok
+pkt 3 2880 true 2 false false 1200 287454020 111
+w 1201 none "packetization payload size should not greater than 1200 bytes"
+w 900 none ok
+pkt 5 4800 true 2 false false 900 287454020 111
+w 1500 none "packetization payload size should not greater than 1200 bytes"
+w 200 none ok
+pkt 7 6720 true 2 false false 200 287454020 111
+case encrypted
+w 160 pad30 ok
+firstseq-in-range true
+pkt 0 0 true 2 false false 190 287454020 111
+w 1170 pad30 ok
+pkt 1 960 true 2 false false 1200 287454020 111
+w 1171 pad30 "packetization payload size should not greater than 1200 bytes"
+w 500 pad30 ok
+pkt 3 2880 true 2 false false 530 287454020 111
+w 400 fail "frame encryption: no key for index 3"
+w 300 pad30 ok
+pkt 4 3840 true 2 false false 330 287454020 111
+w 400 fail "frame encryption: no key for index 3"
+w 1 pad30 ok
+pkt 5 4800 true 2 false false 31 287454020 111
+case empty-sample
+w 100 none ok
+firstseq-in-range true
+pkt 0 0 true 2 false false 100 287454020 111
+w 0 none ok
+w 100 none ok
+pkt 1 1920 true 2 false false 100 287454020 111
+w 0 none ok
+w 0 none ok
+w 100 none ok
+pkt 2 4800 true 2 false false 100 287454020 111
+case unbound
+flag unbound
+w 100 none ok
+w 1500 none ok
+w 100 fail ok
+case packetizer-wrap
+packetize 0 10 1
+seq 65534 ts 4294963200 marker true len 10
+packetize 1 20 1
+seq 65535 ts 4294964160 marker true len 20
+packetize 2 0 0
+packetize 3 30 1
+seq 0 ts 4294966080 marker true len 30
+packetize 4 40 1
+seq 1 ts 4294967040 marker true len 40
+packetize 5 1500 1
+seq 2 ts 704 marker true len 1500
+section exit
+exit 0 nil
+exit 1 "exit status 1"
+exit 3 "exit status 3"
+exit 101 "exit status 101"
+exit 255 "exit status 255"
+exit 256 "exit status 256"
+exit 65535 "exit status 65535"
+exit 65536 "exit status 0x10000"
+exit -1073741819 "exit status 0xc0000005"
+exit -1 "exit status 0xffffffff"
+exit 2147483647 "exit status 0x7fffffff"
+signal -1 "signal -1"
+signal 0 "signal 0"
+signal 1 "hangup"
+signal 2 "interrupt"
+signal 3 "quit"
+signal 4 "illegal instruction"
+signal 5 "trace/breakpoint trap"
+signal 6 "aborted"
+signal 7 "bus error"
+signal 8 "floating point exception"
+signal 9 "killed"
+signal 10 "user defined signal 1"
+signal 11 "segmentation fault"
+signal 12 "user defined signal 2"
+signal 13 "broken pipe"
+signal 14 "alarm clock"
+signal 15 "terminated"
+signal 16 "stack fault"
+signal 17 "child exited"
+signal 18 "continued"
+signal 19 "stopped (signal)"
+signal 20 "stopped"
+signal 21 "stopped (tty input)"
+signal 22 "stopped (tty output)"
+signal 23 "urgent I/O condition"
+signal 24 "CPU time limit exceeded"
+signal 25 "file size limit exceeded"
+signal 26 "virtual timer expired"
+signal 27 "profiling timer expired"
+signal 28 "window changed"
+signal 29 "I/O possible"
+signal 30 "power failure"
+signal 31 "bad system call"
+signal 32 "signal 32"
+signal 33 "signal 33"
+signal 34 "signal 34"
+signal 35 "signal 35"
+signal 36 "signal 36"
+signal 37 "signal 37"
+signal 38 "signal 38"
+signal 39 "signal 39"
+signal 40 "signal 40"
+signal 41 "signal 41"
+signal 42 "signal 42"
+signal 43 "signal 43"
+signal 44 "signal 44"
+signal 45 "signal 45"
+signal 46 "signal 46"
+signal 47 "signal 47"
+signal 48 "signal 48"
+signal 49 "signal 49"
+signal 50 "signal 50"
+signal 51 "signal 51"
+signal 52 "signal 52"
+signal 53 "signal 53"
+signal 54 "signal 54"
+signal 55 "signal 55"
+signal 56 "signal 56"
+signal 57 "signal 57"
+signal 58 "signal 58"
+signal 59 "signal 59"
+signal 60 "signal 60"
+signal 61 "signal 61"
+signal 62 "signal 62"
+signal 63 "signal 63"
+signal 64 "signal 64"
+signal 65 "signal 65"
+signal 66 "signal 66"
+section ffmpeg
+arg "-hide_banner"
+arg "-loglevel"
+arg "warning"
+arg "-nostdin"
+arg "-re"
+arg "-i"
+arg "pipe:0"
+arg "-vn"
+arg "-ac"
+arg "2"
+arg "-ar"
+arg "48000"
+arg "-c:a"
+arg "libopus"
+arg "-b:a"
+arg "128k"
+arg "-application"
+arg "audio"
+arg "-frame_duration"
+arg "20"
+arg "-page_duration"
+arg "20000"
+arg "-f"
+arg "ogg"
+arg "pipe:1"
