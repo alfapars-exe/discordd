@@ -1,10 +1,20 @@
 # HiChat! single-container image with the Rust server (crates/server).
 # ----------------------------------------------------------------
-# The same image as ./Dockerfile, with one difference: /app/hichat-server is
-# the Rust port instead of the Go binary. Production still builds
-# ./Dockerfile; switching to this one is the owner's decision.
+# The same image as ./Dockerfile, with two differences: /app/hichat-server is
+# the Rust port instead of the Go binary, and the server runs as uid 1000
+# instead of root. Production still builds ./Dockerfile; switching to this one
+# is the owner's decision.
 #
 #   docker build -f Dockerfile.rust -t hichat-server-rust .
+#
+# Where the data mount belongs to root (a Hugging Face storage bucket at
+# /data), build with
+#   --build-arg HICHAT_RUN_UID=0
+# On a Space, set HICHAT_RUN_UID=0 as a Variable: Spaces pass Variables as
+# build arguments. deploy/rust-image/start.sh then still drops to uid 1000 if
+# that user can write the data, and logs a warning if it has to stay root.
+# Without it the container stops at start with one line saying why. See
+# crates/server/parity-notes/w13-image.md.
 #
 # Dockerfile.rust.dockerignore is this build's context filter (BuildKit reads
 # <Dockerfile>.dockerignore in place of .dockerignore).
@@ -171,9 +181,16 @@ RUN --mount=type=secret,id=DATABASE_URL \
     --mount=type=secret,id=HICHAT_PG_KEY_PEM \
     /app/hichat-pgprobe --build-preflight
 
-# HF Spaces Dev Mode: /app owned by uid 1000; the process runs as root for the
-# root-owned /data mount (see ./Dockerfile).
-RUN chown -R 1000:1000 /app
+# The user the server runs as, with a home for the caches of hf, yt-dlp and
+# deno. A fresh named volume at /data takes its ownership from here; a bind
+# mount or a storage bucket brings its own. HF Spaces Dev Mode needs /app
+# owned by uid 1000.
+RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin hichat && \
+    mkdir -p /data/uploads /data/exports /data/landing && \
+    chown -R 1000:1000 /data /app
+
+# Outside /app and owned by root: with HICHAT_RUN_UID=0 root runs it.
+COPY --chmod=0755 deploy/rust-image/start.sh /usr/local/bin/hichat-start
 
 # HF Space defaults to port 7860 (the value of $PORT inside the container).
 ENV SERVER_HOST=0.0.0.0 \
@@ -189,14 +206,13 @@ EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD curl -fsS http://localhost:${SERVER_PORT}/api/health || exit 1
 
-# --- Self-host hardening (commented out for HF Space compatibility) ---
-#
-# RUN useradd --create-home --uid 1000 --shell /sbin/nologin hichat && \
-#     mkdir -p /data/uploads /data/landing && \
-#     chown -R hichat:hichat /data /app
-# USER hichat
-# -------------------------------------------------------------------
+# Last, so that every build step above still runs as root (the preflight reads
+# root-only secret mounts). 0 keeps root for a root-owned data mount; see the
+# top of this file.
+ARG HICHAT_RUN_UID=1000
+USER ${HICHAT_RUN_UID}
 
 # CMD (not ENTRYPOINT): HF Spaces Dev Mode starts and restarts the app as a
-# sub-process (see ./Dockerfile).
-CMD ["/app/hichat-server"]
+# sub-process (see ./Dockerfile). hichat-start checks the data directories and
+# then execs the server, which stays PID 1 and gets the stop signal itself.
+CMD ["/usr/local/bin/hichat-start", "/app/hichat-server"]
