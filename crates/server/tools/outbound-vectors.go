@@ -18,6 +18,7 @@
 //
 //	proxy <http_proxy> <https_proxy> <no_proxy> <cgi 0|1> <url> <proxy URL | - | !error>
 //	idna <hex host> <Host header | !> <dialled host | !>
+//	decode <hex 2xx body> <hex id> <hex error text, empty for none>
 //	scenario <name> <client preview|email> <url> <http_proxy> <https_proxy> <no_proxy> <sends> <timeout_ms> <listeners>
 //	conn <listener> <kind http|socks>
 //	step <mode http|tls> <delay_ms> <close 0|1> <hex reply>
@@ -35,6 +36,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -51,6 +53,7 @@ import (
 
 	"github.com/argeinfina/hichat/models"
 	"github.com/argeinfina/hichat/pkg/email"
+	"github.com/resend/resend-go/v3"
 	"golang.org/x/net/http/httpproxy"
 )
 
@@ -654,6 +657,29 @@ func idnaVectors() {
 	}
 }
 
+// decodeVectors is what resend-go does with a 2xx body:
+// json.NewDecoder(resp.Body).Decode(&resend.SendEmailResponse{}).
+func decodeVectors() {
+	bodies := []string{
+		"", " \n\t", `{"id":"a"}`, ` {"id":"a"} trailing <b>`, `{"id":"a"}{"id":"b"}`, `{"ID":"up"}`, `{"id":"a","Id":"b"}`,
+		`{"id":null}`, `null`, `nul`, `nulL`, `{}`, `{"other":[1,{"id":"deep"}]}`, `{"id":"\u00e9\ud83d\ude00\n"}`,
+		`<html>`, `x`, `'a'`, `{"id":"a"`, `{"id":"a",}`, `{"id" "a"}`, `{"id":"a" "b":1}`, `{id:1}`, `{,}`, `{"id":}`,
+		`[1 2]`, `[1,]`, `[`, `[]`, `[1,2]`, `"str"`, `"str`, "\"a\x01b\"", `"a\qb"`, `"\u12g4"`, `"\u12`, "\"\\u\x00\"",
+		`12`, `12x`, `-`, `-x`, `1.`, `1.x`, `1e`, `1ex`, `1e+`, `1e+x`, `01`, `1.5e3`, `true`, `trux`, `tx`, `fals`, `falsx`, `fx`, `nx`, `nux`,
+		`{"id":1}`, `{"id":1.5,"id":"later"}`, `{"id":true}`, `{"id":[1]}`, `{"id":{"a":1}}`, `{"id":"first","id":2}`, `{"id":1,"id":true}`,
+		`{"a":1}x`, "\x00", "\x7f", "\x80", "\xa0", "\xa1", "\xad", "\xe9", "\xff", "\"", `\`, "{\"id\":\"a\x1f\"}", "\t\v", "{\"a\":\n\x0c}",
+		"\xef\xbb\xbf{}", `{"id":"\ud800"}`, "{\"id\":\"\xff\"}", `{"a":{"b":[{"c":"]"}]},"id":"n"}`, `{"id":"a"}}`, `[[[[`, `{"a":tru}`, `{"a":-}`,
+	}
+	for _, body := range bodies {
+		var out resend.SendEmailResponse
+		text := ""
+		if err := json.NewDecoder(strings.NewReader(body)).Decode(&out); err != nil {
+			text = err.Error()
+		}
+		fmt.Printf("decode\t%s\t%s\t%s\n", hx([]byte(body)), hx([]byte(out.Id)), hx([]byte(text)))
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "child" {
 		sends, _ := strconv.Atoi(os.Args[2])
@@ -663,6 +689,7 @@ func main() {
 	}
 	proxyVectors()
 	idnaVectors()
+	decodeVectors()
 
 	page := "<html><head><title>T</title></head><body></body></html>"
 	html := []string{"Content-Type: text/html; charset=utf-8"}
@@ -791,6 +818,15 @@ func main() {
 			step{reply: reply("503 Service Unavailable", jsonh, `not json`)})},
 		{name: "email slow answer", url: base, sends: 1, timeoutMs: 500, listeners: 1, conns: one(step{delay: 1500, reply: okID("late")})},
 		{name: "email closes without answer", url: base, sends: 1, listeners: 1, conns: one(step{close: true, reply: ""})},
+		{name: "email kept connection closed without answer", url: base, sends: 3, listeners: 1, conns: []connScript{
+			{0, "http", []step{{reply: okID("a")}, {close: true, reply: ""}}},
+			{0, "http", []step{{reply: okID("c")}}},
+		}},
+		{name: "email redirect retried on a dead kept connection", url: base, sends: 1, listeners: 1, conns: []connScript{
+			{0, "http", []step{{reply: reply("301 Moved Permanently", []string{"Location: /moved"}, "")}, {close: true, reply: ""}}},
+			{0, "http", []step{{reply: okID("moved")}}},
+		}},
+		{name: "email garbage answer", url: base, sends: 1, listeners: 1, conns: one(step{close: true, reply: "garbage\r\n\r\n"})},
 		{name: "email http proxy", url: "http://resend.example.test/api/", httpProxy: "http://user:p%40ss@127.0.0.1:PORT0", sends: 2, listeners: 1, conns: one(step{reply: okID("a")}, step{reply: okID("b")})},
 		{name: "email proxy without scheme", url: "http://resend.example.test:8080/", httpProxy: "127.0.0.1:PORT0", sends: 1, listeners: 1, conns: one(step{reply: okID("a")})},
 		{name: "email proxy bypassed for loopback", url: base, httpProxy: "http://127.0.0.1:PORT1", sends: 1, listeners: 2, conns: one(step{reply: okID("direct")})},

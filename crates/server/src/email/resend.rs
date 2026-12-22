@@ -60,6 +60,7 @@ fn http_client() -> gohttp::Client {
         transport,
         timeout: Some(CLIENT_TIMEOUT),
         check_redirect: None,
+        wrapped_transport: true,
     }
 }
 
@@ -78,6 +79,7 @@ fn http_client_with(proxy: gohttp::ProxySource) -> gohttp::Client {
         transport: Arc::new(t),
         timeout: Some(CLIENT_TIMEOUT),
         check_redirect: None,
+        wrapped_transport: true,
     }
 }
 
@@ -181,16 +183,11 @@ fn perform(http: &gohttp::Client, req: gohttp::Request, ctx: &Ctx) -> Result<Str
         return Ok(String::new());
     }
     let (payload, _) = decoder_read(&mut body);
-    let (fields, res) = crate::gojson::decode(&payload, &[("id", crate::gojson::Kind::Str)]);
-    if res.is_err() {
-        // The decoder's error; an empty body is its io.EOF.
-        let text = if payload.iter().all(u8::is_ascii_whitespace) {
-            "EOF"
-        } else {
-            "undecodable provider response"
-        };
-        return Err(SendError::Failed(text.into()));
+    // The decoder's error is the send's.
+    if let Some(text) = super::godecode::decode_error(&payload) {
+        return Err(SendError::Failed(text));
     }
+    let (fields, _) = crate::gojson::decode(&payload, &[("id", crate::gojson::Kind::Str)]);
     Ok(fields[0].string())
 }
 

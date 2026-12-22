@@ -102,6 +102,35 @@ impl Transport {
     }
 }
 
+/// bufio.Writer.Write for each part in turn, then Flush: the writes that
+/// reach the connection through a 4 KiB buffer. A part that does not fit
+/// fills the buffer, which is written out; with the buffer empty, a part of
+/// the buffer's size or more is written as it is.
+fn bufio_writes(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+    const SIZE: usize = 4096;
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(SIZE);
+    for part in parts {
+        let mut p: &[u8] = part;
+        while p.len() > SIZE - buf.len() {
+            if buf.is_empty() {
+                out.push(p.to_vec());
+                p = &[];
+            } else {
+                let n = SIZE - buf.len();
+                buf.extend_from_slice(&p[..n]);
+                p = &p[n..];
+                out.push(std::mem::replace(&mut buf, Vec::with_capacity(SIZE)));
+            }
+        }
+        buf.extend_from_slice(p);
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
 /// Strips " (os error N)"; on Unix the first letter is lower-cased, since Go
 /// prints an errno as its lower-case description.
 fn os_text(e: &io::Error) -> String {
@@ -1188,25 +1217,41 @@ impl Transport {
     ) -> Result<Response, (Cause, bool)> {
         let (head, gzip) =
             request_head(req, &conn, self.disable_keep_alives).map_err(|c| (c, false))?;
-        let mut wrote = conn.br.stream.write_all(&head);
-        if wrote.is_ok()
-            && let Some(body) = &req.body
-        {
-            // One chunk for the whole body, flushed, then the last chunk.
+        // The request goes through pc.bw, a 4 KiB bufio.Writer: the head,
+        // then one chunk for the whole body and the last chunk.
+        let size_line;
+        let mut parts: Vec<&[u8]> = vec![&head];
+        if let Some(body) = &req.body {
             if !body.is_empty() {
-                let mut chunk = format!("{:x}\r\n", body.len()).into_bytes();
-                chunk.extend(body);
-                chunk.extend(b"\r\n");
-                wrote = conn.br.stream.write_all(&chunk);
+                size_line = format!("{:x}\r\n", body.len());
+                parts.extend([size_line.as_bytes(), body.as_slice(), b"\r\n"]);
             }
-            if wrote.is_ok() {
-                wrote = conn.br.stream.write_all(b"0\r\n\r\n");
+            parts.push(b"0\r\n\r\n");
+        }
+        let mut wrote = Ok(());
+        let mut wrote_any = false;
+        for piece in bufio_writes(&parts) {
+            wrote = conn.br.stream.write_all(&piece);
+            if wrote.is_err() {
+                break;
             }
+            wrote_any = true;
         }
         if wrote.is_ok() {
             wrote = conn.br.stream.flush();
         }
-        let write_err = wrote.err().map(|e| conn.cause("write", &e));
+        let write_err = wrote.err().map(|e| {
+            let cause = conn.cause("write", &e);
+            if wrote_any && !cause.timeout && !cause.canceled {
+                // mapRoundTripError on a connection that took part of it.
+                Cause::new(format!(
+                    "net/http: HTTP/1.x transport connection broken: {}",
+                    cause.text
+                ))
+            } else {
+                cause
+            }
+        });
         if let Some(e) = &write_err
             && (e.timeout || e.canceled)
         {
@@ -1231,12 +1276,9 @@ impl Transport {
                     if let Some(e) = write_err {
                         return Err((e, true));
                     }
-                    let text = if conn.reused {
-                        "http: server closed idle connection"
-                    } else {
-                        "EOF"
-                    };
-                    return Err((Cause::new(text), true));
+                    // transportReadFromServerError, unwrapped: the read's
+                    // io.EOF, on a new connection and on a kept one.
+                    return Err((Cause::new("EOF"), true));
                 }
                 Err(e) => {
                     let cause = conn.cause("read", &e);
@@ -1716,5 +1758,37 @@ fn reap(transport: Weak<Transport>) {
             idle.reaper = false;
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// bufio.Writer's writes for a request of each size class.
+    #[test]
+    fn bufio_write_pattern() {
+        let lens =
+            |parts: &[&[u8]]| -> Vec<usize> { bufio_writes(parts).iter().map(Vec::len).collect() };
+        let head = [b'h'; 300];
+        // Everything fits: one write at the flush.
+        assert_eq!(
+            lens(&[&head, b"9c\r\n", &[b'x'; 156], b"\r\n", b"0\r\n\r\n"]),
+            [467]
+        );
+        // The body overflows the buffer: a full buffer, then the rest.
+        assert_eq!(
+            lens(&[&head, b"1388\r\n", &[b'x'; 5000], b"\r\n", b"0\r\n\r\n"]),
+            [4096, 1217]
+        );
+        // What is left of the body is a buffer or more: written directly.
+        assert_eq!(
+            lens(&[&head, b"4e20\r\n", &[b'x'; 20000], b"\r\n", b"0\r\n\r\n"]),
+            [4096, 16210, 7]
+        );
+        // A part of exactly the free space is buffered, not written.
+        assert_eq!(lens(&[&[b'a'; 4096], b"b"]), [4096, 1]);
+        assert_eq!(lens(&[&[b'a'; 4097]]), [4097]);
+        assert_eq!(lens(&[]), Vec::<usize>::new());
     }
 }

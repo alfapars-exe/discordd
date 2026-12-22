@@ -247,6 +247,12 @@ pub struct Client {
     pub timeout: Option<Duration>,
     /// None is defaultCheckRedirect ("stopped after 10 redirects").
     pub check_redirect: Option<Arc<CheckRedirect>>,
+    /// The client's RoundTripper is not an `*http.Transport` itself but a
+    /// wrapper around one (the e-mail client's idempotencyTransport).
+    /// setRequestCancel then always arms its own timer, so a failure that
+    /// comes back after that timer fired is a Client.Timeout even when the
+    /// request's context expired first.
+    pub wrapped_transport: bool,
 }
 
 /// urlErrorOp.
@@ -332,9 +338,10 @@ impl Client {
             deadline,
             cancel: ctx.cancel.clone(),
         };
-        // A context that expires first leaves the client's timer out of it.
+        // With the transport itself as RoundTripper, a context that
+        // expires first leaves the client's timer out of it.
         let client_deadline = match (ctx.deadline, client_deadline) {
-            (Some(c), Some(d)) if c <= d => None,
+            (Some(c), Some(d)) if c <= d && !self.wrapped_transport => None,
             (_, d) => d,
         };
         let did_timeout = || client_deadline.is_some_and(|d| Instant::now() >= d);

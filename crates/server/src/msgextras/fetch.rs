@@ -224,6 +224,7 @@ impl Client {
                 transport: Arc::new(transport),
                 timeout: Some(TIMEOUT),
                 check_redirect: Some(check),
+                wrapped_transport: false,
             },
         }
     }

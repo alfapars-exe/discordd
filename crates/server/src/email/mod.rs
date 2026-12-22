@@ -10,6 +10,7 @@
 
 pub mod anniversary;
 pub mod delivery;
+mod godecode;
 pub mod recovery;
 pub mod resend;
 #[rustfmt::skip] // generated from pkg/email (Go's raw string templates)
