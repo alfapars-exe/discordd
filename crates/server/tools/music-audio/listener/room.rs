@@ -75,6 +75,10 @@ impl Out {
     }
 }
 
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// An enum value the way the LiveKit Rust SDK's Debug prints it:
 /// `TF_NO_DTX` is `TfNoDtx`.
 pub fn camel(name: &str) -> String {
@@ -293,6 +297,10 @@ pub struct Room {
     pub gone: Notify,
     /// Instant 0 on the wall clock.
     epoch: (Instant, SystemTime),
+    /// `MUSIC_AUDIO_LISTENER_RAW` is set: the frames as received, the keys
+    /// and the injected frames' trailer are written too, for
+    /// tools/lk-packets-ref.go. Only for a room of a test.
+    raw: bool,
 }
 
 impl Room {
@@ -311,7 +319,16 @@ impl Room {
             changed: Notify::new(),
             gone: Notify::new(),
             epoch: (Instant::now(), SystemTime::now()),
+            raw: std::env::var_os("MUSIC_AUDIO_LISTENER_RAW").is_some(),
         })
+    }
+
+    /// The key of a slot, for a raw record.
+    pub fn raw_key(&self, passphrase: &str, index: u32) {
+        if self.raw {
+            self.out
+                .line(json!({"ev": "raw_key", "passphrase": passphrase, "index": index}));
+        }
     }
 
     pub fn connected(&self) {
@@ -322,7 +339,7 @@ impl Room {
         self.out.first(v);
     }
 
-    fn unix_us(&self, at: Instant) -> u64 {
+    pub fn unix_us(&self, at: Instant) -> u64 {
         (self.epoch.1 + at.saturating_duration_since(self.epoch.0))
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_micros() as u64)
@@ -497,6 +514,9 @@ impl Room {
         let mut record = r.packet(&h, frame, self.unix_us(at), matches!(opened, Ok(None)));
         record["identity"] = json!(who.identity);
         record["sid"] = json!(sid);
+        if self.raw {
+            record["raw"] = json!(hex(frame));
+        }
 
         let mut s = lock(&self.state);
         if let Some(sub) = s.subscribed.get_mut(sid) {
@@ -595,6 +615,12 @@ impl EngineEvents for Events {
         // Go's Room.SifTrailer() of a join without one would drop every
         // frame (lk/e2ee.rs); here no trailer is no trailer.
         let trailer = Some(join.sif_trailer.clone()).filter(|t| !t.is_empty());
+        if self.0.raw {
+            let trailer = trailer.as_deref().map(hex);
+            self.0
+                .out
+                .line(json!({"ev": "raw_trailer", "trailer": trailer.unwrap_or_default()}));
+        }
         let _ = self
             .0
             .decryptor

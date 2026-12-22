@@ -33,10 +33,15 @@
 //!   here) and the Opus codec of each as the server's offer and our answer
 //!   have it, on request.
 //!
+//! `MUSIC_AUDIO_LISTENER_LOG` names a file that gets a copy of every line;
+//! with `MUSIC_AUDIO_LISTENER_RAW` set, `packet` lines carry the frame as
+//! received (`raw`) and `raw_key` / `raw_trailer` lines what opens it, so
+//! that Go's SDK can do the same (tools/lk-packets-ref.go).
+//!
 //! Commands on stdin, one JSON object per line: `{"cmd":"key",
 //! "passphrase":"...","index":1,"clear":[0]}` (a rotated key; the cleared
 //! slots stop decrypting), `{"cmd":"mark",
-//! "label":"..."}`, `{"cmd":"stats"}`, `{"cmd":"speak","ms":1500}` (the
+//! "label":"..."}` (a line with `at_us`, on the packets' clock), `{"cmd":"stats"}`, `{"cmd":"speak","ms":1500}` (the
 //! listener itself publishes a tone for that long, so that a test can see
 //! that this room reports speakers at all; ends with a `spoke` line),
 //! `{"cmd":"quit"}`.
@@ -87,6 +92,7 @@ async fn main() {
     let other = derive_key(NOT_THE_KEY);
     let keys = Arc::new(KeyRing::new(other, derive_key(passphrase), index));
     let room = Room::new(keys.clone());
+    room.raw_key(passphrase, index);
     let params = ConnectParams {
         dialer: ws::Dialer {
             proxies: ws::Proxies::None,
@@ -122,7 +128,7 @@ async fn main() {
         let Some(cmd) = cmd else { break };
         match cmd["cmd"].as_str().unwrap_or("") {
             "quit" => break,
-            "mark" => room.out.line(json!({"ev": "mark", "label": cmd["label"]})),
+            "mark" => room.out.line(json!({"ev": "mark", "label": cmd["label"], "at_us": room.unix_us(std::time::Instant::now())})),
             "speak" => {
                 let ms = cmd["ms"].as_u64().unwrap_or(1500);
                 let (engine, room) = (engine.clone(), room.clone());
@@ -135,8 +141,10 @@ async fn main() {
                 });
             }
             "key" => {
-                let key = derive_key(cmd["passphrase"].as_str().unwrap_or(""));
+                let passphrase = cmd["passphrase"].as_str().unwrap_or("");
+                let key = derive_key(passphrase);
                 let i = cmd["index"].as_u64().unwrap_or(0) as u32;
+                room.raw_key(passphrase, i);
                 // Slots that must no longer decrypt anything.
                 let clear: Vec<u32> = cmd["clear"]
                     .as_array()

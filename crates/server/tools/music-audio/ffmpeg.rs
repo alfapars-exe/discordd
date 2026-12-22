@@ -10,8 +10,19 @@
 //! Ogg/Opus with one 20 ms packet per page (libopus through the opus2
 //! crate, 128 kbit/s, application "audio"). An empty input writes nothing
 //! and exits 1, which is what ffmpeg does with one.
+//!
+//! With `MUSIC_AUDIO_FFMPEG_REAL` naming a real ffmpeg it runs that one
+//! with the same command line instead, passes its output on byte for byte
+//! and ends with its exit code. When the server kills this process the
+//! real ffmpeg's output breaks and it ends at its next page.
+//!
+//! Either way every Ogg page is logged on the way out (pagelog.rs).
 
-use std::io::{Read, Write};
+#[path = "pagelog.rs"]
+mod pagelog;
+
+use pagelog::{PageLog, fill, tee};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 const FRAME_BYTES: usize = 960 * 2 * 2;
@@ -75,16 +86,26 @@ fn opus_tags() -> Vec<u8> {
     t
 }
 
-/// Reads up to one frame; the count is short only at the end of input.
-fn read_frame(input: &mut impl Read, buf: &mut [u8]) -> usize {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match input.read(&mut buf[filled..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => filled += n,
-        }
+/// Runs the real ffmpeg behind the page log.
+fn real(ffmpeg: &std::ffi::OsStr, args: &[String]) -> ! {
+    let ogg = args.windows(2).any(|w| w[0] == "-f" && w[1] == "ogg");
+    let mut child = std::process::Command::new(ffmpeg)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("MUSIC_AUDIO_FFMPEG_REAL");
+    let mut input = child.stdout.take().expect("piped");
+    let mut out = std::io::stdout().lock();
+    if ogg {
+        let mut log = PageLog::open();
+        tee(&mut input, &mut out, |granule, p| log.page(granule, p));
+    } else {
+        let _ = std::io::copy(&mut input, &mut out);
     }
-    filled
+    // A closed output must reach the real ffmpeg too.
+    drop(input);
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    std::process::exit(code)
 }
 
 fn main() {
@@ -97,6 +118,9 @@ fn main() {
     {
         let line: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
         let _ = writeln!(f, "[\"ffmpeg\",{}]", line.join(","));
+    }
+    if let Some(ffmpeg) = std::env::var_os("MUSIC_AUDIO_FFMPEG_REAL") {
+        real(&ffmpeg, &args);
     }
     if args.iter().any(|a| a == "-version") {
         println!("ffmpeg version stand-in");
@@ -120,7 +144,7 @@ fn main() {
     let mut out = std::io::stdout().lock();
     // The WAV header up to and including the data chunk's size.
     let mut header = [0u8; 44];
-    if read_frame(&mut input, &mut header) < header.len() || &header[..4] != b"RIFF" {
+    if fill(&mut input, &mut header) < header.len() || &header[..4] != b"RIFF" {
         eprintln!(
             "[in#0 @ stand-in] Error opening input: Invalid data found when processing input"
         );
@@ -137,17 +161,20 @@ fn main() {
     });
     let serial = 0x4843_4154;
     let mut sequence = 0u32;
-    if ogg {
-        let _ = out.write_all(&page(0x02, 0, serial, 0, &opus_head()));
-        let _ = out.write_all(&page(0, 0, serial, 1, &opus_tags()));
-        sequence = 2;
+    let mut log = ogg.then(PageLog::open);
+    if let Some(log) = log.as_mut() {
+        for (flags, payload) in [(0x02, opus_head()), (0, opus_tags())] {
+            log.page(0, &payload);
+            let _ = out.write_all(&page(flags, 0, serial, sequence, &payload));
+            sequence += 1;
+        }
     }
 
     let started = Instant::now();
     let mut frames = 0u32;
     let mut buf = [0u8; FRAME_BYTES];
     loop {
-        let n = read_frame(&mut input, &mut buf);
+        let n = fill(&mut input, &mut buf);
         if n == 0 {
             break;
         }
@@ -171,6 +198,9 @@ fn main() {
                 let granule = u64::from(frames) * 960;
                 let p = page(0, granule, serial, sequence, &packet);
                 sequence += 1;
+                if let Some(log) = log.as_mut() {
+                    log.page(granule, &packet);
+                }
                 out.write_all(&p)
             }
         };
