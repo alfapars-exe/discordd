@@ -297,9 +297,20 @@ try {
       ["three bytes, then the end", `${get("/api/nope", "a")}GET`, { halfClose: true }],
       ["POST, CRLF, then the end", `${login}Content-Length: 2\r\n\r\n{}\r\n`, { halfClose: true }],
     ]) out.pipelined[name] = await runAll(raw, opts);
-    // Ten bytes of a next head end the idle wait: 15 s from the answer.
+    // The bytes of a next head end the idle wait: 15 s from the answer. A
+    // line that is cut short is judged as it is, a whole one gets silence.
     const began = Date.now();
-    out.pipelined["half a head, never finished"] = [...await runAll(`${get("/api/nope", "a")}GET /api/n`, { quiet: 25000, limit: 25000 }), `after ${Math.round((Date.now() - began) / 1000)} s`];
+    await Promise.all([
+      ["half a request line", "GET /api/n"],
+      ["a request line", "GET /api/n HTTP/1.1"],
+      ["half a header name", `GET /api/n HTTP/1.1\r\n${H}X-`],
+      ["half a header value", `GET /api/n HTTP/1.1\r\n${H}X-A: b`],
+      ["a bad header line, its end not known", `GET /api/n HTTP/1.1\r\n${H}X(: b\r\n`],
+    ].flatMap(([name, part]) => [["first: ", ""], ["next: ", get("/api/nope", "a")]].map(async ([which, before]) => {
+      out.pipelined[`${which}${name}, never finished`] = null; // the order of the cases
+      const got = await runAll(before + part, { quiet: 25000, limit: 25000 });
+      out.pipelined[`${which}${name}, never finished`] = [...got, `after ${Math.round((Date.now() - began) / 1000)} s`];
+    })));
     // A connection that is reused after each kind of answer.
     out.pipelined["one after another"] = await runAll([get(file, "a"), get("/api/bots", "b", auth), get(file, "c").replace("GET", "HEAD"), large, get("/api/nope", "e")], { gap: 200 });
   }
@@ -312,12 +323,16 @@ try {
     const quick = async (raw) => {
       const began = Date.now();
       const answers = await runAll(raw, { quiet: 4000 });
+      // Go drops the socket of a request that says close with its body
+      // unread, and the client may see a reset; here it is always a FIN.
+      if (answers.at(-1) === "error ECONNRESET") answers[answers.length - 1] = "closed";
       return [...answers, Date.now() - began < 3000 || answers.at(-1) === "open" ? "at once" : "late"];
     };
     out.closing = {
       "1.0 Expect with its body": await quick(post("1.0", expect) + "ab"),
       "1.0 Expect without its body": await quick(post("1.0", expect)),
-      "1.1 Expect without its body": await quick(post("1.1", expect)),
+      // (Go keeps this connection to the read deadline, for the body.)
+      "1.1 Expect without its body": (await quick(post("1.1", expect))).slice(0, 1),
       "1.0 body held back": await quick(post("1.0", "Content-Length: 2\r\n")),
       "1.0 Content-Length 300000": await quick(post("1.0", "Content-Length: 300000\r\n") + "x".repeat(300000)),
       "1.1 close, body held back": await quick(post("1.1", "Connection: close\r\nContent-Length: 2\r\n")),

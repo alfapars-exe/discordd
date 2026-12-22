@@ -174,8 +174,8 @@ pub struct HeadReader {
     /// The header line in hand: the next one may continue it.
     open: Option<Vec<u8>>,
     fields: Vec<Field>,
-    /// A line hyper would read differently, or not at all.
-    rewrite: bool,
+    /// A header line was folded: hyper refuses those.
+    folded: bool,
     /// Bytes searched for a line end.
     #[cfg(test)]
     looked_at: usize,
@@ -193,7 +193,7 @@ impl HeadReader {
             line: None,
             open: None,
             fields: Vec::new(),
-            rewrite: false,
+            folded: false,
             #[cfg(test)]
             looked_at: 0,
         }
@@ -236,20 +236,56 @@ impl HeadReader {
     /// it will send. The caller never calls this with no bytes at all
     /// (io.EOF there is a silent close).
     pub fn judge(&mut self, buf: &[u8], eof: bool) -> Verdict {
-        let more = if buf.len() >= READ_LIMIT {
+        match self.read(buf) {
             // connReader stops at the limit: whatever readRequest then
             // fails on, hitReadLimit turns it into errTooLarge.
-            Verdict::Refuse(Refusal::TooLarge)
-        } else if eof {
-            // io.ErrUnexpectedEOF (or a request line cut short).
-            Verdict::Refuse(Refusal::BadRequest)
-        } else {
-            Verdict::More
+            Verdict::More if buf.len() >= READ_LIMIT => Verdict::Refuse(Refusal::TooLarge),
+            Verdict::More if eof && self.start.is_none() => Verdict::Ended,
+            // io.ErrUnexpectedEOF, unless the line cut short says more.
+            Verdict::More if eof => {
+                Verdict::Refuse(self.cut_off(buf).unwrap_or(Refusal::BadRequest))
+            }
+            verdict => verdict,
+        }
+    }
+
+    /// The read deadline passed with this much of the head there. Reads that
+    /// fail so get no answer (isCommonNetReadError), but bufio's ReadLine
+    /// gives what it has of a line first and the error only for the next
+    /// one: a line that is cut short is judged as if it had ended, and
+    /// refused when it is not a whole one.
+    pub fn cut_off(&mut self, buf: &[u8]) -> Option<Refusal> {
+        self.start?;
+        let line = self.at..buf.len();
+        if self.line.is_none() {
+            let refused = !line.is_empty() && request_line(buf, line).is_none();
+            return refused.then_some(Refusal::BadRequest);
+        }
+        let first = self.fields.is_empty();
+        let kv = match self.open.take() {
+            Some(mut kv) => {
+                if !line.is_empty() {
+                    kv.push(b' ');
+                    kv.extend_from_slice(trim_blank(&buf[line]));
+                }
+                kv
+            }
+            None if line.is_empty() => return None,
+            None if first && matches!(buf[line.start], b' ' | b'\t') => {
+                return Some(first_line_folded(line.len()));
+            }
+            None if !buf[line.clone()].contains(&b':') => return Some(Refusal::BadRequest),
+            None => trim_blank(&buf[line]).to_vec(),
         };
+        self.field(&kv).err()
+    }
+
+    /// readRequestLimit on what is there: `More` when it would read on.
+    fn read(&mut self, buf: &[u8]) -> Verdict {
         let bad = Verdict::Refuse(Refusal::BadRequest);
         if self.start.is_none() {
             if self.peek && buf.len() < 4 {
-                return if eof { Verdict::Ended } else { Verdict::More };
+                return Verdict::More;
             }
             let skip = if self.after_post {
                 // c.bufr.Peek(4), then Discard(numLeadingCRorLF(peek)).
@@ -265,7 +301,7 @@ impl HeadReader {
         }
         if self.line.is_none() {
             let Some((line, next)) = self.read_line(buf) else {
-                return more;
+                return Verdict::More;
             };
             let Some(line) = request_line(buf, line) else {
                 return bad;
@@ -281,18 +317,18 @@ impl HeadReader {
                 match buf.get(self.at) {
                     None => {
                         self.open = Some(kv);
-                        return more;
+                        return Verdict::More;
                     }
                     Some(b' ' | b'\t') => {
                         let mut kv = kv;
                         let Some((line, next)) = self.read_line(buf) else {
                             self.open = Some(kv);
-                            return more;
+                            return Verdict::More;
                         };
                         kv.push(b' ');
-                        kv.extend_from_slice(trim(&buf[line]));
+                        kv.extend_from_slice(trim_blank(&buf[line]));
                         self.open = Some(kv);
-                        self.rewrite = true;
+                        self.folded = true;
                         self.at = next;
                     }
                     Some(_) => {
@@ -304,19 +340,13 @@ impl HeadReader {
                 continue;
             }
             let Some(&first) = buf.get(self.at) else {
-                return more;
+                return Verdict::More;
             };
             let Some((line, next)) = self.read_line(buf) else {
-                return more;
+                return Verdict::More;
             };
             if self.fields.is_empty() && (first == b' ' || first == b'\t') {
-                // "malformed MIME header initial line", read with a limit
-                // of 80.
-                return Verdict::Refuse(if line.len() > 80 {
-                    Refusal::TooLarge
-                } else {
-                    Refusal::BadRequest
-                });
+                return Verdict::Refuse(first_line_folded(line.len()));
             }
             self.at = next;
             if line.is_empty() {
@@ -327,9 +357,7 @@ impl HeadReader {
             if !line.contains(&b':') {
                 return bad;
             }
-            // A CR that survives the checks is one trimmed off an end.
-            self.rewrite |= line.contains(&b'\r');
-            self.open = Some(trim(line).to_vec());
+            self.open = Some(trim_blank(line).to_vec());
         }
         if self.at > READ_LIMIT {
             return Verdict::Refuse(Refusal::TooLarge);
@@ -421,10 +449,16 @@ impl HeadReader {
         // Accepted. What hyper would read differently is rewritten.
         let version_11 = (major == 1 && minor > 1) || h2_upgrade;
         let large = head_end - start > HYPER_HEAD || fields.len() > HYPER_HEADERS;
-        let hyper_target = url.for_hyper(connect);
+        // serverHandler and the ServeMux look at r.RequestURI for "*", which
+        // is a CONNECT's host otherwise.
+        let hyper_target = if target == b"*" {
+            target.to_vec()
+        } else {
+            url.for_hyper(connect)
+        };
         let hyper_query = url.query.as_deref().map(escaped_query);
         let mut aside = Vec::new();
-        let rewritten = (self.rewrite
+        let rewritten = (self.folded
             || start > 0
             || (!te.is_empty() && !at_least_11)
             || (chunked && !lengths.is_empty())
@@ -517,6 +551,15 @@ impl HeadReader {
                 aside,
             },
         })
+    }
+}
+
+/// "malformed MIME header initial line", which is read with a limit of 80.
+fn first_line_folded(len: usize) -> Refusal {
+    if len > 80 {
+        Refusal::TooLarge
+    } else {
+        Refusal::BadRequest
     }
 }
 
@@ -641,7 +684,18 @@ fn valid_host_byte(c: u8) -> bool {
         )
 }
 
-/// textproto's trim: ASCII space, tab, CR and LF off both ends.
+/// textproto's trim: spaces and tabs off both ends of a line. (A CR stays,
+/// and is no byte of a value.)
+fn trim_blank(s: &[u8]) -> &[u8] {
+    let s = trim_left(s);
+    let end = s
+        .iter()
+        .rposition(|b| *b != b' ' && *b != b'\t')
+        .map_or(0, |e| e + 1);
+    &s[..end]
+}
+
+/// textproto's TrimString: ASCII space, tab, CR and LF off both ends.
 fn trim(s: &[u8]) -> &[u8] {
     let ws = |b: &u8| matches!(*b, b' ' | b'\t' | b'\r' | b'\n');
     let start = s.iter().position(|b| !ws(b)).unwrap_or(s.len());
@@ -722,9 +776,6 @@ impl Target {
     /// takes and reads the same. The host of an absolute target goes into
     /// the Host header, where Go's r.Host has it as well.
     fn for_hyper(&self, connect: bool) -> Vec<u8> {
-        if self.path == b"*" {
-            return b"*".to_vec();
-        }
         if connect && self.path.is_empty() {
             // An authority: r.URL.Path is "" as it is in the http crate.
             return b"connect:0".to_vec();
@@ -1179,6 +1230,7 @@ mod tests {
                 Some("/api/nope"),
             ),
             ("CONNECT /api/nope HTTP/1.1", false, None),
+            ("CONNECT * HTTP/1.1", false, None),
             ("GET * HTTP/1.1", false, None),
         ] {
             let a = accepted(&format!("{line}\r\n{H}\r\n"));
@@ -1322,7 +1374,15 @@ mod tests {
             refused("GET / HTTP/1.1\r\nHost : x\r\n\r\n"),
             Refusal::Status(400, "missing required Host header")
         );
-        for line in ["NoColon", ": x", "X(a): x", "X-A: a\x01b", "X-A: a\x7fb"] {
+        for line in [
+            "NoColon",
+            ": x",
+            "X-A: a\r",
+            "\rX-A: a",
+            "X(a): x",
+            "X-A: a\x01b",
+            "X-A: a\x7fb",
+        ] {
             assert_eq!(
                 refused(&format!("GET /api/nope HTTP/1.1\r\n{H}{line}\r\n\r\n")),
                 Refusal::BadRequest,
@@ -1420,6 +1480,33 @@ mod tests {
             judge(b"GET /api/no", false, true),
             Verdict::Refuse(Refusal::BadRequest)
         );
+        // At the read deadline a line cut short is judged as it is, and
+        // what is whole up to there gets no answer.
+        for (raw, refused) in [
+            ("GET /api/no", true),
+            ("GET /api/nope HTTP/1.", true),
+            ("GET /api/nope HTTP/1.1", false),
+            ("GET /api/nope HTTP/1.1\r\n", false),
+            ("GET /api/nope HTTP/1.1\r\nHo", true),
+            ("GET /api/nope HTTP/1.1\r\nHost: x", false),
+            ("GET /api/nope HTTP/1.1\r\nHost: x\r\n", false),
+            ("GET /api/nope HTTP/1.1\r\nHost: x\r\n y", false),
+            ("GET /api/nope HTTP/1.1\r\nHost: x\r\n\x01", true),
+            ("GET /api/nope HTTP/1.1\r\nX(: x\r\n", true),
+            ("GET /api/nope HTTP/1.1\r\n x", true),
+        ] {
+            let mut reader = HeadReader::first();
+            assert_eq!(
+                reader.judge(raw.as_bytes(), false),
+                Verdict::More,
+                "{raw:?}"
+            );
+            let got = reader.cut_off(raw.as_bytes());
+            assert_eq!(got, refused.then_some(Refusal::BadRequest), "{raw:?}");
+        }
+        let mut reader = HeadReader::next(false);
+        assert_eq!(reader.judge(b"GET", false), Verdict::More);
+        assert_eq!(reader.cut_off(b"GET"), None);
         // A bad request line is refused before the headers arrive.
         assert_eq!(
             verdict("G(T / HTTP/1.1\r\n"),

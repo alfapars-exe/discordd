@@ -74,7 +74,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, Sleep};
 
-use crate::conn_head::{Beside, HeadReader, Verdict};
+use crate::conn_head::{Beside, HeadReader, Refusal, Verdict};
 
 /// net/http rstAvoidanceDelay.
 const RST_AVOIDANCE_DELAY: Duration = Duration::from_millis(500);
@@ -743,6 +743,14 @@ impl HeadGate {
             in_flight: false,
         }
     }
+
+    fn refuse(&mut self, refusal: &Refusal) {
+        self.at = Gate::Refusing {
+            answer: refusal.answer(),
+            written: 0,
+            lingers: refusal.lingers(),
+        };
+    }
 }
 
 /// Where a chunked body (net/http/internal/chunked.go) is.
@@ -1010,7 +1018,15 @@ impl LingerStream {
                         return Poll::Pending;
                     }
                     match self.gate.reader.judge(&self.gate.pending, self.gate.eof) {
-                        Verdict::More => ready!(self.fill(cx))?,
+                        Verdict::More => match ready!(self.fill(cx)) {
+                            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                                match self.gate.reader.cut_off(&self.gate.pending) {
+                                    Some(refusal) => self.gate.refuse(&refusal),
+                                    None => return Poll::Ready(Err(e)),
+                                }
+                            }
+                            other => other?,
+                        },
                         Verdict::Ended => self.gate.at = Gate::Refused,
                         Verdict::Accept(head) => {
                             let rest = self.gate.pending.split_off(head.consumed);
@@ -1025,13 +1041,7 @@ impl LingerStream {
                             };
                             self.conn.set_beside(head.beside);
                         }
-                        Verdict::Refuse(refusal) => {
-                            self.gate.at = Gate::Refusing {
-                                answer: refusal.answer(),
-                                written: 0,
-                                lingers: refusal.lingers(),
-                            };
-                        }
+                        Verdict::Refuse(refusal) => self.gate.refuse(&refusal),
                     }
                 }
             }
@@ -1566,7 +1576,7 @@ mod tests {
         // Bytes that arrive do not move the deadline (the head gate holds
         // an unfinished head back).
         tokio::time::sleep(Duration::from_millis(150)).await;
-        client.write_all(b"GET / HT").await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
         let err = read_some(&mut server).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
@@ -1607,6 +1617,7 @@ mod tests {
         serve_one(&mut server).await;
         let flushed = Instant::now();
         // Three bytes do not end the idle wait (Peek(4)).
+        server.gate.reader = HeadReader::next(false);
         tokio::time::sleep(Duration::from_millis(100)).await;
         client.write_all(b"GET").await.unwrap();
         let err = read_some(&mut server).await.unwrap_err();
@@ -1625,8 +1636,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         client.write_all(b"GET ").await.unwrap();
         let began = Instant::now();
-        let err = read_some(&mut server).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        // "GET " is a request line to Go when the deadline passes: a 400.
+        assert_eq!(read_some(&mut server).await.unwrap(), 0);
         assert!(near(began.elapsed(), FAST.read), "{:?}", began.elapsed());
     }
 
@@ -1656,7 +1667,7 @@ mod tests {
         let (server, mut client) = pair_with(FAST).await;
         let turn = server.conn.request_started();
         server.conn.body_done(turn);
-        client.write_all(b"GET /next").await.unwrap();
+        client.write_all(b"GET /next HTTP/1.1\r\n").await.unwrap();
         // hyper's read while the handler runs: the gate holds the bytes.
         let conn = server.conn.clone();
         let (mut rd, mut wr) = tokio::io::split(server);
@@ -1996,6 +2007,59 @@ mod tests {
         client.write_all(b"BAD\r\n\r\n").await.unwrap();
         let held = tokio::time::timeout(Duration::from_millis(200), read_some(&mut server)).await;
         assert!(held.is_err(), "the refusal waits for the first answer");
+    }
+
+    /// conn.serve reads one request at a time: the second head is not handed
+    /// on, nor what goes beside it, before the first answer is out; and a
+    /// refusal comes after every answer owed.
+    #[tokio::test]
+    async fn the_next_head_waits_for_the_answer() {
+        let (mut server, mut client) = pair().await;
+        let lines = "X-A: a\r\n".repeat(150);
+        let sent = format!(
+            "GET http://x HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n{lines}\r\nBAD\r\n\r\n"
+        );
+        client.write_all(sent.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 4096];
+        for (head, empty_path, aside) in [
+            ("GET / HTTP/1.1\r\nHost: x\r\n\r\n", true, 0),
+            ("GET /b HTTP/1.1\r\nHost: x\r\n\r\n", false, 150),
+        ] {
+            let n = server.read(&mut buf).await.unwrap();
+            assert_eq!(std::str::from_utf8(&buf[..n]), Ok(head));
+            // hyper reads on before the request's service has begun.
+            let ahead = tokio::time::timeout(Duration::from_millis(100), server.read(&mut buf));
+            assert!(ahead.await.is_err(), "{head}: the next head waits");
+            let beside = server.conn.take_beside();
+            assert_eq!(beside.empty_path, empty_path);
+            assert_eq!(beside.aside.len(), aside);
+            serve_one(&mut server).await;
+        }
+        assert_eq!(server.read(&mut buf).await.unwrap(), 0);
+        drop(server);
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        let mut want = b"HTTP/1.1 200 OK\r\n\r\n".repeat(2);
+        want.extend(Refusal::BadRequest.answer());
+        assert_eq!(got, want);
+    }
+
+    /// Bytes of a next head that came in one read with the request before it
+    /// count for its deadline: 15 s from the answer, not the idle 60 s.
+    #[tokio::test]
+    async fn half_a_next_head_in_the_same_read_has_the_read_timeout() {
+        let (mut server, mut client) = pair_with(FAST).await;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHo")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        server.read(&mut buf).await.unwrap();
+        serve_one(&mut server).await;
+        let began = Instant::now();
+        // The line that was cut short is answered, a 400.
+        assert_eq!(server.read(&mut buf).await.unwrap(), 0);
+        assert!(near(began.elapsed(), FAST.read), "{:?}", began.elapsed());
     }
 
     /// A head that arrives a byte at a time is judged as one that came
