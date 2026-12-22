@@ -102,7 +102,14 @@ pub async fn sanitize(conn: &mut PgConnection, tracks: &[Track]) -> Result<Vec<T
     Ok(result)
 }
 
+/// SanitizeMusicTracks on the raw *sql.DB: database/sql takes a connection
+/// only for the query, and sanitizeMusicTracks makes none when no track
+/// names a requester (repository/music_requester_privacy.go:69-71), so then
+/// no connection is taken either.
 pub async fn sanitize_pool(pool: &PgPool, tracks: &[Track]) -> Result<Vec<Track>, MusicErr> {
+    if tracks.iter().all(|t| t.requested_by_user_id.is_empty()) {
+        return Ok(tracks.to_vec());
+    }
     let mut conn = pool.acquire().await.map_err(db)?;
     sanitize(&mut conn, tracks).await
 }
@@ -442,4 +449,41 @@ fn equal_queue_json(left: &str, right: &str) -> Result<bool, MusicErr> {
         serde_json::from_str::<serde_json::Value>(s).map_err(|e| MusicErr::Internal(e.to_string()))
     };
     Ok(parse(left)? == parse(right)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// sanitizeMusicTracks returns its copy before any query when no track
+    /// names a requester (repository/music_requester_privacy.go:69-71), so
+    /// a dead database is never asked; a track that names one is.
+    #[tokio::test]
+    async fn no_requester_needs_no_database() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        let anonymous = vec![
+            Track {
+                queue_item_id: "a".into(),
+                requested_by_name: "Name".into(),
+                ..Track::default()
+            },
+            Track {
+                queue_item_id: "b".into(),
+                ..Track::default()
+            },
+        ];
+        let cleaned = sanitize_pool(&pool, &anonymous).await.expect("no query");
+        assert_eq!(cleaned.len(), 2);
+        assert_eq!(cleaned[0].queue_item_id, "a");
+        assert_eq!(cleaned[0].requested_by_name, "Name");
+        assert!(sanitize_pool(&pool, &[]).await.is_ok());
+        let named = vec![Track {
+            requested_by_user_id: "u".into(),
+            ..Track::default()
+        }];
+        assert!(sanitize_pool(&pool, &named).await.is_err());
+    }
 }

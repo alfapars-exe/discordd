@@ -3146,16 +3146,19 @@ mod tests {
     /// sessionRepoTimeout is one context for every channel the retirement
     /// touched: two channels whose sanitizing reads hang take 5 s together,
     /// the second failing at once, not 5 s each (and not the pool's 30 s).
-    #[tokio::test]
+    /// The clock is the test's: paused, it moves only to the next timer
+    /// when nothing else can run, so the time taken is the sum of the
+    /// limits that fired, whatever the machine's load.
+    #[tokio::test(start_paused = true)]
     async fn the_channels_share_one_deadline() {
         let service = service_on_a_silent_database(&[("a", "gone", "x"), ("b", "gone", "x")]).await;
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(20), service.anonymize_requester("gone"))
             .await
             .expect("bounded");
         let took = start.elapsed();
         assert!(
-            took >= Duration::from_millis(4500) && took < Duration::from_millis(8000),
+            took >= SESSION_REPO_TIMEOUT && took < SESSION_REPO_TIMEOUT + Duration::from_millis(50),
             "{took:?}"
         );
     }
@@ -3164,20 +3167,344 @@ mod tests {
     /// whose state needs no statement (the retired user is only its last
     /// requester, no track names anybody) still has its publication cut at
     /// 5 s, not left to the pool's 30 s.
-    #[tokio::test]
+    /// On the test's paused clock, as above.
+    #[tokio::test(start_paused = true)]
     async fn the_broadcast_has_its_own_time_limit() {
         let service = service_on_a_silent_database(&[("c", "", "gone")]).await;
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(20), service.anonymize_requester("gone"))
             .await
             .expect("bounded");
         let took = start.elapsed();
         assert!(
-            took >= Duration::from_millis(4500) && took < Duration::from_millis(8000),
+            took >= SESSION_REPO_TIMEOUT && took < SESSION_REPO_TIMEOUT + Duration::from_millis(50),
             "{took:?}"
         );
         let bot = service.lookup_bot("c").unwrap();
         assert!(!bot.published_active.load(Ordering::SeqCst));
+    }
+
+    /// A Postgres that answers the extended protocol with fixed rows, picked
+    /// by a piece of each statement's text: `(piece, [(column, type oid)],
+    /// rows)`, a row's None being NULL. Any other statement has no rows.
+    /// Values go out in the format the Bind asked for (text or binary; int
+    /// columns are int8 or int4).
+    type Answer = (
+        &'static str,
+        Vec<(&'static str, u32)>,
+        Vec<Vec<Option<String>>>,
+    );
+
+    fn pg_msg(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![kind];
+        m.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        m.extend_from_slice(body);
+        m
+    }
+
+    fn pg_cstr(b: &[u8], at: usize) -> (String, usize) {
+        let end = at + b[at..].iter().position(|&c| c == 0).unwrap_or(0);
+        (String::from_utf8_lossy(&b[at..end]).into_owned(), end + 1)
+    }
+
+    /// One frontend message's answer on the scripted database.
+    fn pg_answer(
+        answers: &[Answer],
+        statements: &mut HashMap<String, usize>,
+        bound: &mut Option<(usize, Vec<i16>)>,
+        kind: u8,
+        b: &[u8],
+    ) -> Vec<u8> {
+        const NONE: usize = usize::MAX;
+        let mut out = Vec::new();
+        match kind {
+            b'P' => {
+                let (name, at) = pg_cstr(b, 0);
+                let (sql, _) = pg_cstr(b, at);
+                let which = answers.iter().position(|a| sql.contains(a.0));
+                statements.insert(name, which.unwrap_or(NONE));
+                out.extend(pg_msg(b'1', &[]));
+            }
+            b'D' => {
+                let (name, _) = pg_cstr(b, 1);
+                let which = if b[0] == b'S' {
+                    out.extend(pg_msg(b't', &[0, 0]));
+                    statements.get(&name).copied().unwrap_or(NONE)
+                } else {
+                    bound.as_ref().map_or(NONE, |p| p.0)
+                };
+                match answers.get(which) {
+                    Some(a) if !a.1.is_empty() => {
+                        let mut d = (a.1.len() as u16).to_be_bytes().to_vec();
+                        for (col, oid) in &a.1 {
+                            d.extend_from_slice(col.as_bytes());
+                            d.push(0);
+                            d.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+                            d.extend_from_slice(&oid.to_be_bytes());
+                            d.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0]);
+                        }
+                        out.extend(pg_msg(b'T', &d));
+                    }
+                    _ => out.extend(pg_msg(b'n', &[])),
+                }
+            }
+            b'B' => {
+                let (_, at) = pg_cstr(b, 0);
+                let (name, mut at) = pg_cstr(b, at);
+                let i16_at = |at: usize| i16::from_be_bytes([b[at], b[at + 1]]);
+                let formats = i16_at(at) as usize;
+                at += 2 + 2 * formats;
+                let values = i16_at(at) as usize;
+                at += 2;
+                for _ in 0..values {
+                    let l = i32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+                    at += 4 + l.max(0) as usize;
+                }
+                let results = i16_at(at) as usize;
+                let fmts = (0..results).map(|k| i16_at(at + 2 + 2 * k)).collect();
+                *bound = Some((statements.get(&name).copied().unwrap_or(NONE), fmts));
+                out.extend(pg_msg(b'2', &[]));
+            }
+            b'E' => {
+                let (which, fmts) = bound.take().unwrap_or((NONE, Vec::new()));
+                let empty = Vec::new();
+                let (cols, rows) = answers
+                    .get(which)
+                    .map_or((&empty, &[][..]), |a| (&a.1, &a.2[..]));
+                for row in rows {
+                    let mut d = (row.len() as u16).to_be_bytes().to_vec();
+                    for (k, v) in row.iter().enumerate() {
+                        let binary = match fmts.len() {
+                            0 => false,
+                            1 => fmts[0] == 1,
+                            _ => fmts[k] == 1,
+                        };
+                        let bytes = v.as_ref().map(|v| match (binary, cols[k].1) {
+                            (true, 20) => v.parse::<i64>().unwrap().to_be_bytes().to_vec(),
+                            (true, 23) => v.parse::<i32>().unwrap().to_be_bytes().to_vec(),
+                            _ => v.as_bytes().to_vec(),
+                        });
+                        match bytes {
+                            None => d.extend_from_slice(&(-1i32).to_be_bytes()),
+                            Some(x) => {
+                                d.extend_from_slice(&(x.len() as i32).to_be_bytes());
+                                d.extend_from_slice(&x);
+                            }
+                        }
+                    }
+                    out.extend(pg_msg(b'D', &d));
+                }
+                out.extend(pg_msg(b'C', format!("SELECT {}\0", rows.len()).as_bytes()));
+            }
+            b'S' => out.extend(pg_msg(b'Z', b"I")),
+            b'Q' => {
+                out.extend(pg_msg(b'I', &[]));
+                out.extend(pg_msg(b'Z', b"I"));
+            }
+            b'C' => out.extend(pg_msg(b'3', &[])),
+            _ => {}
+        }
+        out
+    }
+
+    async fn scripted_database(answers: Vec<Answer>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let answers = Arc::new(answers);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    let mut len = [0u8; 4];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut rest = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+                    if stream.read_exact(&mut rest).await.is_err() {
+                        return;
+                    }
+                    let mut hello = pg_msg(b'R', &[0, 0, 0, 0]);
+                    hello.extend(pg_msg(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+                    hello.extend(pg_msg(b'Z', b"I"));
+                    if stream.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    let mut statements = HashMap::new();
+                    let mut bound = None;
+                    loop {
+                        let mut head = [0u8; 5];
+                        if stream.read_exact(&mut head).await.is_err() || head[0] == b'X' {
+                            return;
+                        }
+                        let n = (u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize)
+                            .saturating_sub(4);
+                        let mut b = vec![0u8; n];
+                        if stream.read_exact(&mut b).await.is_err() {
+                            return;
+                        }
+                        let out = pg_answer(&answers, &mut statements, &mut bound, head[0], &b);
+                        if !out.is_empty() && stream.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        format!("postgres://u:p@127.0.0.1:{port}/none?sslmode=disable")
+    }
+
+    /// A connected bot room that plays nothing.
+    struct Joined;
+
+    impl MediaRoom for Joined {
+        fn play<'a>(
+            &'a self,
+            _: &'a Track,
+            _: u64,
+            _: PlaybackCtl,
+        ) -> super::super::BoxFut<'a, Result<(), super::super::metadata::Failure>> {
+            Box::pin(std::future::pending())
+        }
+        fn disconnect(&self) {}
+    }
+
+    /// The voice channel's participants as the music service reads them.
+    struct Seated(Vec<super::super::VoiceState>);
+
+    impl MusicVoice for Seated {
+        fn user_voice_state(&self, user_id: &str) -> Option<super::super::VoiceState> {
+            self.0.iter().find(|s| s.user_id == user_id).cloned()
+        }
+        fn channel_participants(&self, channel_id: &str) -> Vec<super::super::VoiceState> {
+            self.0
+                .iter()
+                .filter(|s| s.channel_id == channel_id)
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// The live-bot end of AnonymizeMusicRequester's publication
+    /// (music_requester_privacy.go:222-226): a channel whose bot is in its
+    /// room is published to its current listener, and the bot is then
+    /// marked as published active, so its later updates go out too.
+    #[tokio::test]
+    async fn a_live_bot_is_marked_published_after_the_retirement() {
+        let s = |v: &str| Some(v.to_string());
+        let (text, int8) = (25, 20);
+        let channel_cols = [
+            ("id", text),
+            ("server_id", text),
+            ("name", text),
+            ("type", text),
+            ("category_id", text),
+            ("topic", text),
+            ("position", int8),
+            ("user_limit", int8),
+            ("bitrate", int8),
+            ("created_at", int8),
+            ("parent_channel_id", text),
+            ("starter_message_id", text),
+            ("archived_at", int8),
+        ];
+        let role_cols = [
+            ("id", text),
+            ("server_id", text),
+            ("name", text),
+            ("color", text),
+            ("position", int8),
+            ("permissions", int8),
+            ("is_default", int8),
+            ("is_owner", int8),
+            ("mentionable", int8),
+            ("created_at", int8),
+        ];
+        let admin = crate::servers::perm::ADMIN.to_string();
+        let url = scripted_database(vec![
+            (
+                "SELECT server_id, type FROM channels",
+                vec![("server_id", text), ("type", text)],
+                vec![vec![s("srv"), s("voice")]],
+            ),
+            (
+                "FROM server_members",
+                vec![("?column?", 23)],
+                vec![vec![s("1")]],
+            ),
+            (
+                "SELECT id, server_id, name, type, category_id",
+                channel_cols.to_vec(),
+                vec![vec![
+                    s("stage"),
+                    s("srv"),
+                    s("Stage"),
+                    s("voice"),
+                    None,
+                    None,
+                    s("0"),
+                    s("0"),
+                    s("64000"),
+                    s("1"),
+                    None,
+                    None,
+                    None,
+                ]],
+            ),
+            (
+                "FROM roles r INNER JOIN user_roles ur",
+                role_cols.to_vec(),
+                vec![vec![
+                    s("r"),
+                    s("srv"),
+                    s("@everyone"),
+                    s("#99AAB5"),
+                    s("0"),
+                    s(&admin),
+                    s("1"),
+                    s("0"),
+                    s("0"),
+                    s("1"),
+                ]],
+            ),
+        ])
+        .await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy(&url)
+            .expect("lazy pool");
+        let listener = super::super::VoiceState {
+            user_id: "listener".into(),
+            server_id: "srv".into(),
+            channel_id: "stage".into(),
+            joined_at: 1,
+            channel_generation: 1,
+        };
+        let service = Service::build(
+            pool,
+            Arc::new(Seated(vec![listener])),
+            Arc::new(super::super::NoMedia),
+            IDLE_LEAVE_AFTER,
+        )
+        .await;
+        let bot = Arc::new(Bot::new("stage", "srv"));
+        {
+            // The retired user only gave the last command: no track names
+            // anybody, so the sanitizing asks the database nothing.
+            let mut st = bot.st();
+            st.room = Some(Arc::new(Joined));
+            st.user = Some(("gone".into(), "Gone Name".into()));
+        }
+        service.maps_mut().bots.insert("stage".into(), bot.clone());
+        assert!(!bot.published_active.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(10), service.anonymize_requester("gone"))
+            .await
+            .expect("bounded");
+        assert_eq!(
+            bot.st().user,
+            Some(("gone".to_string(), "Deleted User".to_string()))
+        );
+        assert!(bot.published_active.load(Ordering::SeqCst));
     }
 
     #[test]
