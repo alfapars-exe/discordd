@@ -17,6 +17,7 @@
 use super::pipeline::{self, CHANNELS, FRAME_SAMPLES, SAMPLE_RATE};
 use super::service::PlaybackCtl;
 use super::{BoxFut, ConnectErr, ConnectRequest, MediaRoom, MusicMedia, Track, metadata};
+use livekit::DisconnectReason;
 use livekit::e2ee::key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions};
 use livekit::e2ee::{E2eeOptions, EncryptionType};
 use livekit::options::{AudioEncoding, TrackPublishOptions};
@@ -26,7 +27,7 @@ use livekit::prelude::{
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
-use livekit::webrtc::stats::{DtlsTransportState, RtcStats};
+use livekit::webrtc::stats::{DtlsTransportState, IceTransportState, RtcStats};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,8 +37,15 @@ const LOG: &str = "service.musicbot";
 
 /// The bitrate Go asks ffmpeg's libopus for (`-b:a 128k`).
 const OPUS_BITRATE: u64 = 128_000;
-/// lksdk.WithConnectTimeout.
+/// lksdk.WithConnectTimeout: the whole join, signalling and transports.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// lksdk's ErrConnectionTimeout and ErrCannotConnectSignal.
+const ERR_CONNECTION_TIMEOUT: &str = "could not connect after timeout";
+const ERR_CANNOT_CONNECT_SIGNAL: &str = "could not establish signal connection";
+/// How long the Leave of a join that ran out of time may take to write.
+const ABANDON_TIMEOUT: Duration = Duration::from_secs(1);
+/// The bound on the SDK's own close of a room (it has none).
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The token's validity (SetValidFor).
 const TOKEN_VALID_SECS: i64 = 24 * 60 * 60;
 /// e2eetypes.SDKSalt.
@@ -106,10 +114,13 @@ fn slot(epoch: u32) -> i32 {
 }
 
 struct LiveRoom {
-    room: Room,
+    room: Arc<Room>,
+    track: LocalAudioTrack,
     source: NativeAudioSource,
     key: RoomKey,
     pub_sid: String,
+    /// The bot's signalling connection (the Leave is seen there).
+    link: Arc<super::signal::Link>,
     /// The publishing transport is up and carries the track (see `gate`).
     publishing: AtomicBool,
     /// The room is being left, or was: it is closed once.
@@ -179,9 +190,7 @@ impl MediaRoom for LiveRoom {
             if self.closing.swap(true, Ordering::SeqCst) {
                 return;
             }
-            // Room.Disconnect: the leave is sent and the transports closed
-            // before this returns.
-            let _ = self.room.close().await;
+            leave(self.room.clone(), &self.link).await;
         })
     }
 
@@ -192,22 +201,32 @@ impl MediaRoom for LiveRoom {
 
 impl MusicMedia for LiveKitMedia {
     fn connect(&self, req: ConnectRequest) -> BoxFut<'_, Result<Arc<dyn MediaRoom>, ConnectErr>> {
-        Box::pin(async move {
-            // The join runs in its own task: a request that goes away while
-            // the bot is dialing must not leave a half-built room behind.
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let result = connect(req).await;
-                if let Err(Ok(room)) = tx.send(result) {
-                    room.disconnect().await;
-                }
-            });
-            match rx.await {
-                Ok(Ok(room)) => Ok(room as Arc<dyn MediaRoom>),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err(ConnectErr::Failed("livekit connect: panic".to_string())),
-            }
-        })
+        // A request handler runs to its end whether or not its client is
+        // still there (web::gate), so the join is never dropped half-way.
+        Box::pin(async move { connect(req).await.map(|room| room as Arc<dyn MediaRoom>) })
+    }
+}
+
+/// Room.Disconnect. lksdk writes the Leave and returns; its transports
+/// close in a goroutine. The callers hold the channel's locks, so this
+/// waits for the same thing and no longer: the Leave being written. The
+/// SDK's close goes on in its own task, with a bound, because the SDK
+/// gives it none.
+async fn leave(room: Arc<Room>, link: &super::signal::Link) {
+    let close = tokio::spawn(async move {
+        if tokio::time::timeout(CLOSE_TIMEOUT, room.close())
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "WARN {LOG} bot leave: the room did not close within {}s",
+                CLOSE_TIMEOUT.as_secs()
+            );
+        }
+    });
+    tokio::select! {
+        _ = link.left() => {}
+        _ = close => {}
     }
 }
 
@@ -300,6 +319,11 @@ async fn connect(req: ConnectRequest) -> Result<Arc<LiveRoom>, ConnectErr> {
     options.connect_timeout = CONNECT_TIMEOUT;
     // One attempt, as lksdk's join: the SDK would otherwise try four times.
     options.join_retries = 0;
+    // lksdk's bot does not ask for WithSinglePeerConnection: it signals on
+    // `/rtc` with a publisher and a subscriber connection on every server
+    // version. The Rust SDK's default is one connection on `/rtc/v1`,
+    // falling back when a server (v1.9.12) answers 404 there.
+    options.single_peer_connection = false;
     // The bot only publishes. Go's SDK subscribes to every track in the
     // room and drops the packets; libwebrtc would decode them.
     options.auto_subscribe = false;
@@ -307,16 +331,51 @@ async fn connect(req: ConnectRequest) -> Result<Arc<LiveRoom>, ConnectErr> {
         encryption_type: EncryptionType::Gcm,
         key_provider: key.provider.clone(),
     });
-    let (room, events) = match Room::connect(&instance.url, &token, options).await {
-        Ok(r) => r,
+    // The join in its own task: lksdk bounds the signal join and the wait
+    // for the transports by the 10 s together, where the Rust SDK bounds
+    // only the WebSocket connect (then 5 s for the join response and 15 s
+    // for ICE). A join that is still running at the bound is not dropped
+    // half-built: it is ended the way lksdk ends it, and whatever the SDK
+    // still produces is closed.
+    let link = super::signal::link(&token);
+    let mut dial = {
+        let (url, token) = (instance.url.clone(), token.clone());
+        tokio::spawn(async move { Room::connect(&url, &token, options).await })
+    };
+    let dialed = match tokio::time::timeout(CONNECT_TIMEOUT, &mut dial).await {
+        Ok(Ok(Ok(joined))) => Ok(joined),
+        Ok(Ok(Err(e))) => Err(e.to_string()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => {
+            // With the join response in hand lksdk is waiting for the
+            // transports (waitUntilConnected): ErrConnectionTimeout, then
+            // cleanupConnection sends a Leave and closes the socket. Before
+            // it, the signal join itself ran out of time.
+            let text = if link.answered() {
+                ERR_CONNECTION_TIMEOUT
+            } else {
+                ERR_CANNOT_CONNECT_SIGNAL
+            };
+            let _ = tokio::time::timeout(ABANDON_TIMEOUT, link.abandon()).await;
+            tokio::spawn(async move {
+                if let Ok(Ok((room, _events))) = dial.await {
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, room.close()).await;
+                }
+            });
+            Err(text.to_string())
+        }
+    };
+    let (room, events) = match dialed {
+        Ok(joined) => joined,
         Err(e) => {
             crate::logx::Rec::error(LOG, "connectBotToRoom: livekit dial failed")
                 .str("url", &instance.url)
-                .err("err", &e.to_string())
+                .err("err", &e)
                 .log();
             return Err(failed(format!("livekit connect: {e}")));
         }
     };
+    let room = Arc::new(room);
     eprintln!(
         "INFO {LOG} connectBotToRoom: livekit connected room={}",
         req.room_name
@@ -343,7 +402,7 @@ async fn connect(req: ConnectRequest) -> Result<Arc<LiveRoom>, ConnectErr> {
         let publication = room
             .local_participant()
             .publish_track(
-                LocalTrack::Audio(track),
+                LocalTrack::Audio(track.clone()),
                 TrackPublishOptions {
                     source: TrackSource::Microphone,
                     dtx: false,
@@ -362,22 +421,25 @@ async fn connect(req: ConnectRequest) -> Result<Arc<LiveRoom>, ConnectErr> {
                 failed(format!("publish track: {e}"))
             })?;
         (req.recheck)().await.map_err(ConnectErr::Access)?;
-        Ok::<_, ConnectErr>(publication.sid().to_string())
+        Ok::<_, ConnectErr>((track, publication.sid().to_string()))
     }
     .await;
-    let pub_sid = match published {
-        Ok(sid) => sid,
+    let (track, pub_sid) = match published {
+        Ok(p) => p,
         Err(e) => {
-            let _ = room.close().await;
+            // room.Disconnect() on every failure after the dial.
+            leave(room, &link).await;
             return Err(e);
         }
     };
 
     let live = Arc::new(LiveRoom {
         room,
+        track,
         source,
         key,
         pub_sid,
+        link,
         publishing: AtomicBool::new(false),
         closing: AtomicBool::new(false),
     });
@@ -387,38 +449,47 @@ async fn connect(req: ConnectRequest) -> Result<Arc<LiveRoom>, ConnectErr> {
     Ok(live)
 }
 
-/// How often the publishing transport is looked at before it is up, and
-/// after.
+/// How often the publishing transport is looked at. Go reads the
+/// publisher's connection state for every 20 ms sample; the SDK shows it
+/// only through the track's statistics, which libwebrtc recomputes at most
+/// every 50 ms.
 const GATE_POLL: Duration = Duration::from_millis(50);
-const GATE_RECHECK: Duration = Duration::from_secs(1);
 
 /// playTrack's `ready`, the part Go reads from the publisher peer
-/// connection and the track binding. The SDK shows neither directly, so
-/// this reads them from the publisher's statistics: its DTLS transport is
-/// connected and it has an outbound RTP stream (the track is negotiated).
+/// connection and the track binding (`audio.IsBound()` and
+/// `publisher.ConnectionState() == Connected`). The SDK shows neither
+/// directly, so this reads them from the statistics of the track's sender,
+/// which cover the publisher connection only: the track has an outbound
+/// RTP stream (it is bound), and its transport's ICE state is connected or
+/// completed and its DTLS state connected, which is what makes a peer
+/// connection "connected". An ICE transport that lost its path is
+/// "disconnected" at once, while DTLS stays connected.
+fn publisher_up(stats: &[RtcStats]) -> bool {
+    let connected = stats.iter().any(|s| {
+        matches!(s, RtcStats::Transport(t)
+        if t.transport.dtls_state == Some(DtlsTransportState::Connected)
+            && matches!(
+                t.transport.ice_state,
+                Some(IceTransportState::Connected | IceTransportState::Completed)
+            ))
+    });
+    let bound = stats.iter().any(|s| matches!(s, RtcStats::OutboundRtp(_)));
+    connected && bound
+}
+
 async fn gate(live: std::sync::Weak<LiveRoom>) {
     loop {
         let Some(l) = live.upgrade() else { return };
         if l.closing.load(Ordering::SeqCst) {
             return;
         }
-        let up = match l.room.get_stats().await {
-            Ok(stats) => {
-                let connected = stats.publisher_stats.iter().any(|s| {
-                    matches!(s, RtcStats::Transport(t)
-                        if t.transport.dtls_state == Some(DtlsTransportState::Connected))
-                });
-                let bound = stats
-                    .publisher_stats
-                    .iter()
-                    .any(|s| matches!(s, RtcStats::OutboundRtp(_)));
-                connected && bound
-            }
+        let up = match l.track.get_stats().await {
+            Ok(stats) => publisher_up(&stats),
             Err(_) => false,
         };
         l.publishing.store(up, Ordering::SeqCst);
         drop(l);
-        tokio::time::sleep(if up { GATE_RECHECK } else { GATE_POLL }).await;
+        tokio::time::sleep(GATE_POLL).await;
     }
 }
 
@@ -431,11 +502,17 @@ async fn watch(
 ) {
     while let Some(event) = events.recv().await {
         match event {
-            // Also after the bot's own leave, as lksdk calls OnDisconnected
-            // for it: the hook logs, and recovers only a bot that was not
-            // being stopped.
-            RoomEvent::Disconnected { .. } => {
-                on_disconnected();
+            // lksdk calls OnDisconnected when the server ends the session
+            // or a reconnect gives up (engine.go), never for the bot's own
+            // Room.Disconnect. The Rust SDK reports its own close as well.
+            RoomEvent::Disconnected { reason } => {
+                let own = reason == DisconnectReason::ClientInitiated
+                    || live
+                        .upgrade()
+                        .is_none_or(|l| l.closing.load(Ordering::SeqCst));
+                if !own {
+                    on_disconnected();
+                }
                 return;
             }
             RoomEvent::Reconnecting => {
@@ -456,6 +533,48 @@ async fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go's `ready`: the track is bound and the publisher connection is
+    /// connected. A transport whose ICE lost its path is not, although its
+    /// DTLS state still says connected.
+    #[test]
+    fn the_gate_follows_the_ice_state() {
+        use livekit::webrtc::stats::{OutboundRtpStats, TransportStats};
+        let transport = |ice, dtls| {
+            let mut t = TransportStats::default();
+            t.transport.ice_state = ice;
+            t.transport.dtls_state = dtls;
+            RtcStats::Transport(t)
+        };
+        let bound = || RtcStats::OutboundRtp(OutboundRtpStats::default());
+        let dtls = Some(DtlsTransportState::Connected);
+        for ice in [IceTransportState::Connected, IceTransportState::Completed] {
+            assert!(publisher_up(&[transport(Some(ice), dtls), bound()]));
+            // Not bound yet.
+            assert!(!publisher_up(&[transport(Some(ice), dtls)]));
+        }
+        for ice in [
+            IceTransportState::New,
+            IceTransportState::Checking,
+            IceTransportState::Disconnected,
+            IceTransportState::Failed,
+            IceTransportState::Closed,
+        ] {
+            assert!(
+                !publisher_up(&[transport(Some(ice), dtls), bound()]),
+                "{ice:?}"
+            );
+        }
+        assert!(!publisher_up(&[transport(None, dtls), bound()]));
+        assert!(!publisher_up(&[
+            transport(
+                Some(IceTransportState::Connected),
+                Some(DtlsTransportState::Connecting)
+            ),
+            bound()
+        ]));
+        assert!(!publisher_up(&[bound()]));
+    }
 
     #[test]
     fn key_slot_is_the_low_byte_of_the_epoch() {

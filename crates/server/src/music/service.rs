@@ -460,29 +460,6 @@ pub struct Service {
     reconnect_delays: Vec<Duration>,
 }
 
-/// A bot between its entry in the map and the end of its connect. Dropped
-/// armed (the request future went away), the bot is abandoned so that its
-/// waiters are released and the channel can get a new bot.
-struct Dialing {
-    service: Weak<Service>,
-    bot: Option<Arc<Bot>>,
-}
-
-impl Drop for Dialing {
-    fn drop(&mut self) {
-        let (Some(bot), Some(service)) = (self.bot.take(), self.service.upgrade()) else {
-            return;
-        };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        runtime.spawn(async move {
-            let err = MusicErr::Internal("livekit connect failed: context canceled".into());
-            service.abandon_connecting_bot(&bot, err).await;
-        });
-    }
-}
-
 /// A request identity's lock and its waiter count.
 type RequestEntry = (Arc<tokio::sync::Mutex<()>>, usize);
 
@@ -2112,13 +2089,10 @@ impl Service {
                 }
             };
             drop(lifecycle);
-            // Go's request context: a caller that goes away while the bot
-            // is dialing fails the connect, and the bot is abandoned. Here
-            // the request future is dropped instead.
-            let mut dialing = Dialing {
-                service: self.me.clone(),
-                bot: Some(bot.clone()),
-            };
+            // Go passes the request context to the dial, so a caller that
+            // goes away cancels it. Here the handler runs to its end
+            // (web::gate): the join is finished and the track plays, which
+            // is where Go is when the caller leaves a moment later.
             let mut cerr = call.recheck().await.err();
             if cerr.is_none() {
                 cerr = self.connect_bot(call, &bot).await.err();
@@ -2126,7 +2100,6 @@ impl Service {
             if cerr.is_none() {
                 cerr = call.recheck().await.err();
             }
-            dialing.bot = None;
             match cerr {
                 None => {
                     let still_current = {
@@ -2245,7 +2218,7 @@ impl Service {
     }
 
     /// abandonConnectingBot.
-    pub(super) async fn abandon_connecting_bot(&self, bot: &Arc<Bot>, err: MusicErr) {
+    async fn abandon_connecting_bot(&self, bot: &Arc<Bot>, err: MusicErr) {
         bot.stopping.store(true, Ordering::SeqCst);
         let room = {
             let _session = bot.session.clone().lock_owned().await;
