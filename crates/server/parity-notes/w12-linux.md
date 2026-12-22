@@ -66,7 +66,7 @@ Observed:
 
 | How | Exit code | Signal to exit |
 |---|---|---|
-| `docker stop -t 60` (run 1) | 0 | about 10 ms between the first shutdown log line and the container's finish time |
+| `docker stop -t 60` (run 1) | 0 | not timed (no wall clock); the first shutdown log line came 6 ms before the container's FinishedAt |
 | `docker stop -t 60` (run 2) | 0 | 0.68 s wall time for the `docker stop` call |
 | `docker kill -s TERM`, then `docker wait` | 0 | 0.87 s wall time, kill to wait returning |
 
@@ -264,8 +264,9 @@ Stages:
 - **Pinning:** follows the existing Dockerfiles. Builder and base images are
   pinned by tag (golang, rust, node, debian), deno by digest, yt-dlp by
   version and checksum, and huggingface_hub by version.
-  - The local `rust` image (`9181b56c...`) is an older push of 1.99.1-bookworm.
-  - The tag now resolves to index `sha256:e6f2cff3...`.
+  - The local `rust` image (`9181b56c...`) is untagged: Rust 1.99.1 on Debian
+    12. Its digest is not the tag's current index, which is
+    `sha256:e6f2cff3...`, so a build would pull the tag.
 
 `docker build --check -f Dockerfile.rust .` reports no warnings. All five base
 tags resolve.
@@ -274,7 +275,7 @@ tags resolve.
 
 `df -h /c` showed 3.6 GB free when the build was due; the limit is 8 GB. The
 build was not started. It would pull rust:1.99.1-bookworm (the local copy is
-an older digest), golang:1.27.5-bookworm and node:26-alpine (neither is
+a different digest), golang:1.27.5-bookworm and node:26-alpine (neither is
 local), npm and Go modules, and the apt packages.
 
 Size estimate, unverified:
@@ -302,7 +303,9 @@ Still to verify, once disk allows:
 ## What the cutover still needs
 
 - The image built and run once: health, register/login, the HEALTHCHECK
-  state, `docker history` sizes, and SIGTERM inside the image (as PID 1).
+  state, `docker history` sizes. SIGTERM to the binary as PID 1 is already
+  shown above (debian container, exit 0); only the run in the image itself
+  remains.
 - Go's full shutdown order and its `shutting down` and `server stopped
   gracefully` lines (another agent's task: src/main.rs, src/shutdown.rs).
 - Music audio (libwebrtc) merged, with its build step and run-time libraries
