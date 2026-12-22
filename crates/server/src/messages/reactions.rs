@@ -398,8 +398,27 @@ impl Messages {
                     )
                     .forward();
             }
+            // The frame is the struct CreateReactionIfAbsent filled: a
+            // failed read-back leaves created_at empty and a failed actor
+            // lookup leaves the actor null, and it is sent either way.
             Ok(d) if d.rows_affected() > 0 => {
-                super::hubcast::notification_create(conn, &message.user_id, &id).await;
+                use crate::notifications::push;
+                let created_at = push::stored_created_at(conn, &id).await;
+                let who = push::actor_json(conn, actor).await;
+                let n = push::Built {
+                    id: &id,
+                    user_id: &message.user_id,
+                    kind: "system",
+                    actor_id: Some(actor),
+                    actor: who.as_deref(),
+                    server_id: Some(server),
+                    channel_id: Some(&message.channel_id),
+                    message_id: Some(&message.id),
+                    payload: &payload,
+                    created_at: &created_at,
+                    ..Default::default()
+                };
+                push::create(&message.user_id, &n.to_json());
             }
             Ok(_) => {}
         }

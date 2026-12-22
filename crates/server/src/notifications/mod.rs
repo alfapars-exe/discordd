@@ -9,6 +9,7 @@
 //! the inbox frames every writer shares.
 
 pub mod handlers;
+pub mod online_friends;
 pub mod personalization;
 pub mod push;
 pub mod server_events;

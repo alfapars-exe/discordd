@@ -4,7 +4,6 @@
 
 use crate::goresp::Obj;
 use crate::hub::{Frame, publish};
-use sqlx::PgConnection;
 
 /// Hub.BroadcastToUser(user, ws.Event{Op: op, Data: data}).
 pub(crate) fn to_user(user: &str, op: &str, data: &str) {
@@ -37,33 +36,6 @@ pub(crate) fn strings_json(items: &[String]) -> String {
         .map(|s| crate::goresp::json_string(s))
         .collect();
     format!("[{}]", parts.join(","))
-}
-
-/// One notification row with its actor, as scanNotificationRow gives it
-/// (models.Notification JSON). None when it cannot be read.
-pub(crate) async fn notification_json(conn: &mut PgConnection, id: &str) -> Option<String> {
-    let sql = concat!(
-        "SELECT n.id, n.user_id, n.kind, n.actor_id, n.server_id, n.channel_id, n.message_id, n.dm_channel_id, n.payload, ",
-        crate::epoch_micros!("n.read_at"),
-        ", ",
-        crate::epoch_micros!("n.created_at"),
-        ", n.group_dm_channel_id, u.id, u.username, u.display_name, u.avatar_url, u.status, u.custom_status, ",
-        crate::epoch_micros!("u.created_at"),
-        " FROM notifications n LEFT JOIN users u ON u.id = n.actor_id WHERE n.id = $1"
-    );
-    let row = sqlx::query(sql)
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await
-        .ok()??;
-    crate::notifications::scan_row(&row).ok()
-}
-
-/// broadcastNotificationCreate for a committed row read back by id.
-pub(crate) async fn notification_create(conn: &mut PgConnection, user: &str, id: &str) {
-    if let Some(json) = notification_json(conn, id).await {
-        to_user(user, "notification_create", &json);
-    }
 }
 
 /// broadcastNotificationRead: a Go map, so the keys are sorted; more than
