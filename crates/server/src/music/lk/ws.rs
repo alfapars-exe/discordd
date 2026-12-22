@@ -238,11 +238,36 @@ async fn until<T>(
     }
 }
 
+/// TcpStream::connect with Go's loopback rule on Windows: a refused local
+/// port fails at once (gohttp's fail_fast_on_loopback).
+async fn connect(addr: &str) -> std::io::Result<TcpStream> {
+    #[cfg(windows)]
+    {
+        let mut last = None;
+        for a in tokio::net::lookup_host(addr).await? {
+            let s = if a.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            crate::gohttp::fail_fast_on_loopback(&s, &a);
+            match s.connect(a).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last
+            .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address")))
+    }
+    #[cfg(not(windows))]
+    TcpStream::connect(addr).await
+}
+
 async fn tcp(addr: &str, deadline: Instant) -> Result<(TcpStream, Addrs), String> {
     let s = until(
         deadline,
         async {
-            TcpStream::connect(addr)
+            connect(addr)
                 .await
                 .map_err(|e| format!("dial tcp {addr}: {}", io_text(&e)))
         },
@@ -2280,6 +2305,37 @@ mod tests {
             go_bad[0].replace(&go_bad[1], "TOKEN")
         );
         println!("live: {} messages, kinds {:?}", msgs.len(), kinds(&msgs));
+    }
+
+    /// A refused loopback port fails at once, as Go's does on Windows too:
+    /// here and through gohttp (validate).
+    #[tokio::test]
+    async fn refused_loopback_port_fails_at_once() {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dialer = Dialer {
+            proxies: Proxies::None,
+            ..Dialer::default()
+        };
+        let t = std::time::Instant::now();
+        let e = dialer
+            .dial(&format!("ws://127.0.0.1:{port}/rtc"), "t", None)
+            .await
+            .err()
+            .expect("refused");
+        // The rest of the text is the system's, in its language.
+        assert!(e.text.starts_with("dial tcp 127.0.0.1:"), "{}", e.text);
+        let ws = t.elapsed();
+        let t = std::time::Instant::now();
+        let v = super::super::validate::validate(format!("ws://127.0.0.1:{port}"), "t".into());
+        let v = v.await.unwrap_err();
+        assert!(v.text.contains("dial tcp 127.0.0.1:"), "{}", v.text);
+        let http = t.elapsed();
+        println!("refused after {ws:?} (ws), {http:?} (validate)");
+        assert!(ws < Duration::from_millis(500), "{ws:?}");
+        assert!(http < Duration::from_millis(500), "{http:?}");
     }
 
     /// The join frame of the Go tool's fake (taken from the "ok" scenario's

@@ -154,6 +154,82 @@ fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
+/// On Windows a connect to a closed port is retried by the TCP stack for
+/// about two seconds. Go's dialer turns the retries off for a loopback
+/// address (net/fd_windows.go:131-165, SIO_TCP_INITIAL_RTO), so that a
+/// refused local port fails at once; so does this. Nothing elsewhere, and
+/// a failure is ignored: as in Go it only costs the time.
+#[cfg(windows)]
+pub fn fail_fast_on_loopback(s: &impl std::os::windows::io::AsRawSocket, addr: &SocketAddr) {
+    let loopback = match addr.ip() {
+        IpAddr::V4(ip) => ip.octets()[0] == 127,
+        IpAddr::V6(ip) => ip.is_loopback(),
+    };
+    if !loopback {
+        return;
+    }
+    #[repr(C)]
+    struct TcpInitialRtoParameters {
+        rtt: u16,
+        max_syn_retransmissions: u8,
+    }
+    const SIO_TCP_INITIAL_RTO: u32 = 0x9800_0011;
+    const UNSPECIFIED_RTT: u16 = 0xFFFF;
+    const NO_SYN_RETRANSMISSIONS: u8 = 0xFE;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            code: u32,
+            input: *const TcpInitialRtoParameters,
+            input_len: u32,
+            output: *mut std::ffi::c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut std::ffi::c_void,
+            completion: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let params = TcpInitialRtoParameters {
+        rtt: UNSPECIFIED_RTT,
+        max_syn_retransmissions: NO_SYN_RETRANSMISSIONS,
+    };
+    let mut returned = 0u32;
+    // SAFETY: the socket is open for the borrow of `s`; the input has the
+    // layout of TCP_INITIAL_RTO_PARAMETERS and outlives the call, which is
+    // synchronous (no OVERLAPPED).
+    unsafe {
+        WSAIoctl(
+            s.as_raw_socket() as usize,
+            SIO_TCP_INITIAL_RTO,
+            &params,
+            std::mem::size_of::<TcpInitialRtoParameters>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+/// TcpStream::connect_timeout, with Go's loopback rule on Windows.
+fn connect(addr: &SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+    #[cfg(windows)]
+    {
+        let s = socket2::Socket::new(
+            socket2::Domain::for_address(*addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        fail_fast_on_loopback(&s, addr);
+        s.connect_timeout(&(*addr).into(), timeout)?;
+        Ok(s.into())
+    }
+    #[cfg(not(windows))]
+    TcpStream::connect_timeout(addr, timeout)
+}
+
 /// net.Dialer{Timeout, KeepAlive}: resolve, then each address in turn; the
 /// connection gets TCP keep-alive probes after `keep_alive` idle, fifteen
 /// seconds apart (Go's default interval).
@@ -192,7 +268,7 @@ pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
                 return Err(Cause::timeout(format!("dial tcp {addr}: i/o timeout")));
             }
             let share = (left / (addrs.len() - i) as u32).max(Duration::from_secs(2).min(left));
-            match TcpStream::connect_timeout(addr, share) {
+            match connect(addr, share) {
                 Ok(s) => {
                     let probes = socket2::TcpKeepalive::new()
                         .with_time(keep_alive)
