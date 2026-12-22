@@ -13,6 +13,8 @@
 //! - `participant`, `track_published`, `track_subscribed`,
 //!   `track_unsubscribed`, `track_unpublished`, `track_muted`,
 //!   `track_unmuted`, `participant_left`, `e2ee`, `disconnected`;
+//! - `speakers`: the room's active speakers, each time they change (the
+//!   identities the server reports as speaking, loudest first);
 //! - `audio`: one per 100 ms of decoded audio of a subscribed track: the
 //!   level of each channel (dBFS), the strongest base tone in each channel
 //!   and how far it is above the same tone in the other channel (dB), and
@@ -22,7 +24,10 @@
 //! Commands on stdin, one JSON object per line: `{"cmd":"key",
 //! "passphrase":"...","index":1,"clear":[0]}` (a rotated key; the cleared
 //! slots stop decrypting), `{"cmd":"mark",
-//! "label":"..."}`, `{"cmd":"stats"}`, `{"cmd":"quit"}`.
+//! "label":"..."}`, `{"cmd":"stats"}`, `{"cmd":"speak","ms":1500}` (the
+//! listener itself publishes a tone for that long, so that a test can see
+//! that this room reports speakers at all; ends with a `spoke` line),
+//! `{"cmd":"quit"}`.
 
 // The listener reads the signal's constants; the generator is the
 // stand-in yt-dlp's.
@@ -33,7 +38,11 @@ mod signal;
 use futures_util::StreamExt;
 use livekit::e2ee::key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions};
 use livekit::e2ee::{E2eeOptions, EncryptionType};
+use livekit::options::TrackPublishOptions;
 use livekit::prelude::*;
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::stats::RtcStats;
 use serde_json::{Value, json};
@@ -177,6 +186,53 @@ async fn listen(track: RemoteAudioTrack, identity: String, out: Arc<Out>) {
     }
 }
 
+/// Publishes a 440 Hz tone (about -9 dBFS, mono) for `ms` milliseconds
+/// and takes the track away again.
+async fn speak(room: Arc<Room>, ms: u64, out: Arc<Out>) {
+    let source = NativeAudioSource::new(AudioSourceOptions::default(), signal::RATE, 1, 0);
+    let track =
+        LocalAudioTrack::create_audio_track("probe", RtcAudioSource::Native(source.clone()));
+    let options = TrackPublishOptions {
+        source: TrackSource::Microphone,
+        ..Default::default()
+    };
+    let publication = match room
+        .local_participant()
+        .publish_track(LocalTrack::Audio(track), options)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            out.line(json!({"ev": "speak_failed", "error": e.to_string()}));
+            return;
+        }
+    };
+    let per_frame = (signal::RATE / 100) as usize;
+    let w = 2.0 * std::f64::consts::PI * 440.0 / f64::from(signal::RATE);
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
+    for n in 0..ms / 10 {
+        tick.tick().await;
+        let data: Vec<i16> = (0..per_frame)
+            .map(|i| {
+                let t = (n as usize * per_frame + i) as f64;
+                (0.35 * (w * t).sin() * 32767.0) as i16
+            })
+            .collect();
+        let frame = AudioFrame {
+            data: data.into(),
+            sample_rate: signal::RATE,
+            num_channels: 1,
+            samples_per_channel: per_frame as u32,
+        };
+        let _ = source.capture_frame(&frame).await;
+    }
+    let _ = room
+        .local_participant()
+        .unpublish_track(&publication.sid())
+        .await;
+    out.line(json!({"ev": "spoke", "ms": ms}));
+}
+
 fn key_options() -> KeyProviderOptions {
     KeyProviderOptions {
         ratchet_window_size: 0,
@@ -214,7 +270,12 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    out.line(json!({"ev": "connected", "room": room.name(), "single_pc": room.is_single_peer_connection_active()}));
+    let room = Arc::new(room);
+    out.line(json!({
+        "ev": "connected", "room": room.name(),
+        "identity": room.local_participant().identity().as_str(),
+        "single_pc": room.is_single_peer_connection_active(),
+    }));
     for (_, p) in room.remote_participants() {
         out.line(participant(&p));
         for (_, publication_) in p.track_publications() {
@@ -243,6 +304,10 @@ async fn main() {
                 match cmd["cmd"].as_str().unwrap_or("") {
                     "quit" => break,
                     "mark" => out.line(json!({"ev": "mark", "label": cmd["label"]})),
+                    "speak" => {
+                        let ms = cmd["ms"].as_u64().unwrap_or(1500);
+                        tokio::spawn(speak(room.clone(), ms, out.clone()));
+                    }
                     "key" => {
                         let p = cmd["passphrase"].as_str().unwrap_or("");
                         let i = cmd["index"].as_i64().unwrap_or(0) as i32;
@@ -341,6 +406,10 @@ async fn main() {
                     })),
                     RoomEvent::ParticipantNameChanged { participant: p, name, .. } => out.line(json!({
                         "ev": "name_changed", "identity": p.identity().as_str(), "name": name,
+                    })),
+                    RoomEvent::ActiveSpeakersChanged { speakers } => out.line(json!({
+                        "ev": "speakers",
+                        "identities": speakers.iter().map(|p| p.identity().as_str().to_string()).collect::<Vec<_>>(),
                     })),
                     RoomEvent::E2eeStateChanged { participant: p, state } => out.line(json!({
                         "ev": "e2ee", "identity": p.identity().as_str(), "state": format!("{state:?}"),

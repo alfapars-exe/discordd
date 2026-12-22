@@ -43,23 +43,6 @@ async-trait = "0.1"
 
 [dev-dependencies]
 hex = "0.4"
-# The stand-in ffmpeg of the music audio tests encodes Ogg/Opus for the Go
-# server (tools/music-audio).
-opus2 = "0.4.0"
-
-# The music audio test tools (contract/parity/music-audio.mjs). The stand-ins
-# carry the names the servers look up on PATH.
-[[example]]
-name = "yt-dlp"
-path = "tools/music-audio/yt-dlp.rs"
-
-[[example]]
-name = "ffmpeg"
-path = "tools/music-audio/ffmpeg.rs"
-
-[[example]]
-name = "music-subscriber"
-path = "tools/music-audio/subscriber.rs"
 
 [profile.release]
 lto = "thin"
