@@ -179,18 +179,20 @@ async fn close_excess(
     max_idle: usize,
     returned: Arc<tokio::sync::Notify>,
 ) {
-    use futures_util::FutureExt;
     const FIRST: Duration = Duration::from_millis(1);
     let watch = async {
         loop {
             returned.notified().await;
             let mut wait = FIRST;
             while wait <= Duration::from_secs(1) {
-                tokio::time::sleep(wait).await;
-                wait = match returned.notified().now_or_never() {
-                    Some(()) => FIRST,
-                    None => wait * 2,
-                };
+                // A return ends the wait: the next look is soon after it.
+                match tokio::time::timeout(wait, returned.notified()).await {
+                    Ok(()) => {
+                        tokio::time::sleep(FIRST).await;
+                        wait = FIRST;
+                    }
+                    Err(_) => wait *= 2,
+                }
                 // sqlx counts a connection only after it can be taken again:
                 // for that instant the count may be below zero (wrapped).
                 while (max_idle + 1..=max_open).contains(&pool.num_idle()) {
@@ -540,6 +542,26 @@ mod tests {
         assert_eq!(pool.size(), 6);
         drop(held);
         settles_at(&pool, 2).await;
+        pool.close().await;
+    }
+
+    // Connections that come back a while after an earlier one are closed as
+    // soon as after a quiet time.
+    #[tokio::test]
+    async fn an_earlier_return_does_not_delay_the_idle_cap() {
+        let (options, _) = fake_postgres().await;
+        let pool = new_pool(options, 8, 2, Duration::from_secs(300));
+        let mut held = Vec::new();
+        for _ in 0..7 {
+            held.push(pool.acquire().await.unwrap());
+        }
+        drop(held.pop());
+        // Looks at 1, 3, 7 ... 511 and 1023 ms after it.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(held);
+        let start = std::time::Instant::now();
+        settles_at(&pool, 2).await;
+        assert!(start.elapsed() < Duration::from_millis(200));
         pool.close().await;
     }
 

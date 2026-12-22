@@ -15,6 +15,7 @@ import { open } from "./harness.mjs";
 
 const [exe, port] = process.argv.slice(2);
 const h = await open(exe, port);
+let zipBytes = -1;
 const { q, call, anon, users, as } = h;
 
 const T = `'2026-02-03 04:05:06.789012+00'`;
@@ -113,6 +114,7 @@ try {
   await fetch(`http://127.0.0.1:${port}/api/users/me/data-exports/${okId}/attachments`, { method: "HEAD", headers: as("alice") });
   const zr = await fetch(`http://127.0.0.1:${port}/api/users/me/data-exports/${okId}/attachments`, { headers: as("alice") });
   const zip = Buffer.from(await zr.arrayBuffer());
+  zipBytes = zip.length;
   out.archiveHead = [zr.status, zr.headers.get("content-type"), mask(zr.headers.get("content-disposition") ?? "").replace(okId.slice(0, 12), "ID12"), zr.headers.get("cache-control"), zr.headers.get("content-length") === String(zip.length)];
   const readZip = (b) => {
     const eocd = b.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
@@ -194,5 +196,6 @@ try {
   out.crash = String(e.stack);
 }
 await new Promise((r) => setTimeout(r, 300));
-out.accessLog = h.accessLog(/data-exports\/[^/]+\//);
+// The archive's size varies by a byte with the times in it.
+out.accessLog = h.accessLog(/data-exports\/[^/]+\//).map((l) => l.replace(/[0-9a-f]{48}/, "<ID>").replace(new RegExp(` ${zipBytes}$`), " <zip>")).sort();
 h.done(out);

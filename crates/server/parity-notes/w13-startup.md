@@ -58,9 +58,9 @@ How Go prints, and where Rust does the same (`src/logx.rs`):
   `http request` record per request with event_kind, route, request_id,
   method, path, status, bytes, duration_ms, ip. Debug for /api/client-log,
   /api/version, /api/health, /api/ready and */music/state below 400, and
-  Info after 2 s whatever the path (accessLogLevel). `bytes` is the body's
-  exact size hint; a streamed body without one reports its lower bound,
-  where Go counts what it wrote.
+  Info after 2 s whatever the path (accessLogLevel). `bytes` is what the
+  handler wrote (statusRecorder.Write, request_logger.go:100-107): see "Bytes
+  in the access log".
 
 Boot lines fixed (reviews/w12-linux.json for_other_agents): `starting`
 (main.go:42), `config loaded` with a raw port (main.go:49),
@@ -85,17 +85,55 @@ library line either: sqlx, hyper and the other crates log through the
 `log`/`tracing` facades, and no logger or subscriber is installed. A handler
 panic was not compared.
 
-Legacy `msg k=v` lines (startup.rs, voice/collector.rs, ops/backup.rs)
+Legacy `msg k=v` lines (voice/collector.rs, ops/backup.rs)
 go through `logx::line`, which splits the message from the attributes; an
-unquoted `err=` takes the rest of the line, so a database error with spaces
-and quotes stays one attribute as in Go's record (startup.mjs reads the
-message of `failed to update empty-ID livekit instance` and `failed to
-update server livekit refs`; without this they were left out). Runtime
+unquoted `err=` takes the rest of the line. Its attributes are bounded and
+its error redacted like a record's. Runtime
 lines outside these scenarios that other modules still print with
 `eprintln!` in the older `LEVEL component msg` form were not converted.
 
 Known difference: Rust prints one extra stderr line (BOOT_NOTE) when pprof
 is requested, because there is no pprof in Rust.
+
+### Bytes in the access log
+
+A body of known length counts at once, a streamed one as it is written
+(`logx::count_body`, called in `web::entry`); the record is made at the end of
+the response. Every file (`servecontent::file_body`) logged `bytes=0` before.
+What a handler writes and this server's answer does not carry is reported by
+the handler (`logx::handler_wrote`): net/http takes the writes to a HEAD and
+drops them (chunkWriter.Write), and a CONNECT's body follows on the bare
+connection. http.ServeContent writes nothing to a HEAD, so that is 0.
+
+Checks: `the_access_log_counts_streamed_bodies` (logx),
+`the_access_log_counts_what_a_handler_wrote` (frontend), `request` in
+process-log.mjs, and `accessLog` in landing, export, ranges, uploads-serve and
+frontend (`METHOD path status bytes` of every matching request, sorted;
+`h.accessLog` in harness.mjs). Left in frontend's: `/%77s`, which Go's
+RequestLogger passes through as `/ws` and this branch logs (2 records), and an
+absolute-form target without a path, which Go logs with an empty path and
+this server as `/` (3). `server/w13-web` changes the first in web.rs and marks
+the second (`linger::EmptyPath`), which the record's path could then read. The
+profiles
+under /debug/pprof/ differ by design.
+
+### LOG_LEVEL and app_logs
+
+pipelineHandler.Enabled (server/pkg/logx/pipeline.go:84-86) follows the
+configured level, so a warning at LOG_LEVEL=error reaches neither stdout nor
+the app sink. `Rec::handle` checked the level only when printing and still
+wrote the app_logs row; it returns first now. `appLogs` in process-log.mjs
+compares the rows of a boot with an orphaned attachment at warn (one row) and
+error (none).
+
+### Startup repair records
+
+startup.rs builds its records with `logx::Rec`: the driver's text as pgconn
+prints it (`ERROR: ... (SQLSTATE 23503)`), the os.Remove and SafeJoin errors
+(`file_errors_read_like_go`), the quoted username and user_id of the admin
+bootstrap (startup_repair.go:93-101 quotes them itself) and its created_at as
+a time. startup.mjs compares every `component=startup` record whole and in
+order; the build before differs in 7 of them.
 
 ### Records of the running process
 
@@ -159,6 +197,19 @@ is requested, because there is no pprof in Rust.
   a kill by the harness), where Go reports network_connection at once.
   `ping_retries_only_transient_failures` and
   `a_dead_port_reads_as_network_connection` fail without it.
+- The categories (postgresConnectFailureCode). sqlx returns a handshake
+  failure as an io::Error that holds the rustls error. InvalidCertificate
+  (unknown authority, wrong host name, expired) is `tls_certificate`, never
+  retried; the server's alert is a net.OpError in Go, so
+  `network_connection`, retried; any other handshake error, a server without
+  TLS (`Error::Tls`) and a hang-up (io.EOF) are `connection_unknown`. The
+  host name is looked up on its own first: the system's lookup error comes
+  in the system's language and looks like any other afterwards.
+  `tls_and_lookup_failures_have_gos_categories`; process-log.mjs `config`:
+  wrongCa, wrongHost, wrongClient, noTlsServer, hangUp, noSuchHost. (sqlx
+  also trusts the public web roots next to sslrootcert, Go only
+  sslrootcert: a server certificate from a public authority would pass here.
+  Not changed.)
   Difference: Go's ping connection goes back into the pool and becomes the
   owner's; Rust closes it, so Rust opens one more session at boot.
 - The FK probe (database/integrity.go) binds expires_at as
@@ -209,7 +260,7 @@ keeps the session well inside its own 30 s idle_session_timeout.
 | setting | Go database/sql | Rust sqlx 0.9.0 |
 | --- | --- | --- |
 | POSTGRES_MAX_OPEN_CONNS (8, 2..256) | SetMaxOpenConns: hard cap, owner included | max_connections, owner included |
-| POSTGRES_MAX_IDLE_CONNS (= open) | SetMaxIdleConns: putConnDBLocked closes a returned connection when the idle list is full; 0 keeps none | `after_release` returns false when `num_idle() >= max_idle`: the connection is closed instead of kept. Was ignored before this branch. |
+| POSTGRES_MAX_IDLE_CONNS (= open) | SetMaxIdleConns: putConnDBLocked (sql.go:1547-1576) gives a returned connection to a waiting request; with none waiting it closes it when the idle list is full; 0 keeps none | `capped_pool`: every connection goes back, then `close_excess` closes the idle ones beyond the cap. Was ignored before this branch. |
 | lifetime 30 min | SetConnMaxLifetime: checked when a connection is handed out and by the cleaner; no jitter | max_lifetime: checked on release and by the reaper; no jitter |
 | POSTGRES_CONN_MAX_IDLE_SECONDS (300, 1..1800) | SetConnMaxIdleTime: the cleaner runs every min(lifetime, idle) and closes connections idle longer | idle_timeout: the reaper runs every min(lifetime, idle) and closes connections idle longer |
 
@@ -256,12 +307,34 @@ Rust before the fix below fails the shape (8 sessions after the burst).
 | Rust before the fix below | 3 | 8 | 8 5 5 4 3 3 3 3 3 3 3 3 3 3 3 |
 | Rust | 3 | 8 | 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 |
 
-The first `after_release` cap read the pool's idle count. sqlx pings a
-released connection after that hook and queues it only then, so six
-released together all read the count from before the burst and all stayed
-until the reaper closed them. `IdleCap` (`src/db.rs`) counts the
-connections let through until a checkout takes one or the reaper has
-closed them (`the_idle_cap_counts_connections_on_their_way_back`).
+The first version of this branch decided in `after_release` and closed
+connections that requests were waiting for, which cost a TLS and SCRAM
+handshake each. sqlx does not say whether anyone waits, but its semaphore
+hands a released permit to the longest waiting request first, so
+`try_acquire` returns nothing while someone does. `close_excess` uses that:
+after each return it looks at the pool's own idle count (at 1, 2, 4 ... ms,
+because sqlx queues the connection only after a ping) and closes what
+`try_acquire` gives it beyond the cap. No count is kept beside the pool's, so
+none can go stale; with idle = open (the default) nothing is installed. With a
+cap of 0 and a connection still to be opened nobody can be waiting, and
+`after_release` closes at once.
+
+`waiters` in pool-conn.mjs: open 4, 300 requests from 30 clients, sessions
+opened (pg_stat_database.sessions). Compared: at most 40.
+
+| sessions opened | Go | Rust, decided on release | Rust |
+| --- | --- | --- | --- |
+| idle 1, 30 clients | 8 | 50 | 2 |
+| idle 0, 30 clients | 16 | 310 | 9 |
+| idle 1, 60 requests one by one | 0 | 30 | 4 |
+| idle 0, 60 requests one by one | 76 | 71 | 65 |
+
+Unit tests against a stand-in server that counts sessions:
+`waiting_requests_get_a_returned_connection_before_the_idle_cap`,
+`at_most_max_idle_connections_stay_after_a_burst`,
+`an_earlier_return_does_not_delay_the_idle_cap`,
+`a_reaped_connection_frees_its_idle_place`,
+`no_idle_connection_is_reused_with_a_cap_of_zero`.
 
 What is left is the queue order: Go lets one of its two idle connections
 age out at about 2 s (it reuses the most recently returned one, so the
@@ -315,10 +388,10 @@ failed, 2 ignored. An earlier run was filtered to the eight tests of this branch
 `a_missing_program_reads_like_go`, `a_refused_dial_reads_like_go`,
 `a_mime_types_file_with_stray_bytes_loads`,
 `a_utf8_upload_dir_reaches_the_filesystem_unchanged`,
-`the_idle_cap_counts_connections_on_their_way_back`,
+the idle cap's test of that build,
 `legacy_lines_split_into_message_and_attributes`): 8 passed.
 
-## Parity runs on the final build
+## Parity runs of the first pass
 
 2026-12-22, Go then Rust, one script at a time, while other parity runs
 loaded the same machine and PostgreSQL cluster. Every script in
@@ -349,3 +422,4 @@ contract/parity was run; no differing line except:
 `mfa-login` (Go and Rust) and `reverse` (both directions) are equal.
 Negative control: the build before the last conversion differs in `minute`
 and `sweep`.
+

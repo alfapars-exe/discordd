@@ -75,6 +75,8 @@ const mask = (line) => line
   .replace(/held by pid \d+ \(application \\?"(?:[^"\\]|\\.)*?\\?", client \\?"(?:[^"\\]|\\.)*?\\?", state \\?"(?:[^"\\]|\\.)*?\\?", since \S+, last change \S+\)/g, "held by <HOLDER>")
   .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<UUID>")
   .replace(/\b(duration_ms[=":]+)\d+/g, "$1<MS>")
+  // The health answer holds a time, whose trailing zeros Go leaves out.
+  .replace(/(\/api\/health"?,?"? ?"?status[=":]+\d+,?"? ?"?bytes[=":]+)\d+/g, "$1<N>")
   .replace(/run-\d+-\d+-[0-9a-f]+/g, "<RUN>")
   .replace(new RegExp(dbName, "g"), "<DB>")
   .replace(new RegExp(`\\b${port}\\b`, "g"), "<PORT>");
