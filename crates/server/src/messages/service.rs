@@ -519,6 +519,14 @@ impl Messages {
 
     /// messageService.Create. The bool is Replayed: an earlier send with
     /// the same client_message_id and request.
+    ///
+    /// One checkout serves the whole send: the checks, the transaction and
+    /// the reads after the commit run on `conn`, in Go's statement order.
+    /// Go checks out per statement at no cost on release; sqlx pings on
+    /// every release, so three checkouts here were two more round trips and
+    /// two more waits for a pool slot. Nothing below waits on anything but
+    /// the database while `conn` is held, and nothing checks out a second
+    /// connection.
     pub async fn create(
         &self,
         server: &str,
@@ -598,11 +606,8 @@ impl Messages {
         if req.request_hash.is_empty() {
             req.request_hash = req.hash();
         }
-        drop(conn);
 
-        let mut tx = self
-            .pool
-            .begin()
+        let mut tx = sqlx::Connection::begin(&mut *conn)
             .await
             .map_err(|e| internal("failed to begin transaction", e))?;
         let replay = match claim_send(&mut tx, channel_id, user, &req).await? {
@@ -627,11 +632,6 @@ impl Messages {
         if !req.has_files {
             self.wake_delivery();
         }
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| internal("acquire", e))?;
         if let Some(id) = replay {
             let existing = match repo::message_by_id(&mut conn, &id).await {
                 Ok(Some(m)) => m,
