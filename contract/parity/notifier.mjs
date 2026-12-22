@@ -38,7 +38,9 @@ const times = (s) => s
   .replace(/\b(\d{4}-\d\d-\d\d) \d\d:\d\d:\d\d(\.\d+)?([+-]\d\d(?::?\d\d)?)?/g, (m, d, frac, zone = "no zone") => (d.startsWith("2025-") ? m : `<space ${precision(frac)} ${zone}>`));
 const ids = (s) => diskNames(h, s).replace(/(group-message|reaction)-[0-9a-f]{64}/g, (m) => label(m));
 const mask = (v) => JSON.parse(times(anon(ids(JSON.stringify(v)))));
-const sum = (r) => mask([r.status, r.json === null ? r.text : r.json]);
+// A REST body may carry a time the server took from its own clock, whose
+// last digit is random: there only the layout and zone are kept.
+const sum = (r) => JSON.parse(JSON.stringify(mask([r.status, r.json === null ? r.text : r.json])).replace(/<(T|space) (?:us|ns) /g, "<$1 frac "));
 const J = (method, path, body, u) => call(method, path, body === undefined ? undefined : JSON.stringify(body), as(u));
 
 const ws = wsClients(h, port);
