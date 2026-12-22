@@ -410,7 +410,7 @@ Windows (`hichat-go.exe` on 9962, this branch's release build on 9972):
 | `uploads-avatar`, `uploads-expressions`, `media-uploads`, `multipart-sends`, `uploads-serve`, `uploads-cleanup`, `uploads-cleanup-bound` | identical |
 | `admin-delete`, `admin-badges-users`, `dms`, `export`, `export-bound`, `startup` | identical |
 | `diagnostics`, `email`, `verification-provider` (dummy RESEND_*, HTTPS_PROXY at a closed port) | identical |
-| `groups`, `messages-extras` | identical. In the first batch the Rust run of each ended in `fetch failed` part way; the script does not record why. Rerun alone: identical, and three more Rust runs of each gave the same output. The cause was not found. |
+| `groups`, `messages-extras` | identical. In the first batch the Rust run of each ended in `fetch failed` part way; the script does not record why. Rerun alone: identical, and three more Rust runs of each gave the same output. Windows logged no crash of the server at that time (Application log, events 1000 and 1001). The cause was not found. |
 | `shutdown` | identical. A run while a Linux build loaded the machine had one line more from Go, after its last one: `expired data export cleanup failed` with `sql: database is closed`. |
 | `outbound` | 3 lines: Go offers ALPN `h2` (w9-outbound.md). A run under the same load also differed in the text and the time of one 65 s timeout. |
 | `forms` | 8 lines, all inside its `knownDifferences` |
@@ -418,6 +418,7 @@ Windows (`hichat-go.exe` on 9962, this branch's release build on 9972):
 ## Not run
 
 - The log stream's records: another group's work.
+- `setup.sh` end to end as committed: its steps were run one by one.
 - arm64, the secrets preflight, and real LiveKit, music and backups in the
   image (section 2).
 - `services/report_upload_service.go` and group files in the `modes` case:
