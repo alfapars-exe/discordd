@@ -1243,6 +1243,16 @@ struct JPos {
     items: Vec<JPos>,
 }
 
+/// Not one stack frame a level: a text frame may nest 10000 of them.
+impl Drop for JPos {
+    fn drop(&mut self) {
+        let mut rest = std::mem::take(&mut self.items);
+        while let Some(mut p) = rest.pop() {
+            rest.append(&mut p.items);
+        }
+    }
+}
+
 fn skip_ws(t: &[u8], i: &mut usize) {
     while *i < t.len() && matches!(t[*i], b' ' | b'\t' | b'\n' | b'\r') {
         *i += 1;
@@ -1262,48 +1272,70 @@ fn scan_string(t: &[u8], mut i: usize) -> usize {
     t.len()
 }
 
-/// The positions of the JSON value at `i` (the text already parsed).
+/// The positions of the JSON value at `i` (the text already parsed, so its
+/// nesting is within gojson's limit; the open containers are kept on a list,
+/// not on the stack).
 fn scan_json(t: &[u8], i: &mut usize) -> JPos {
-    skip_ws(t, i);
-    let mut p = JPos {
-        start: *i,
-        ..JPos::default()
-    };
-    match t.get(*i) {
-        Some(b'{') | Some(b'[') => {
-            let object = t[*i] == b'{';
-            *i += 1;
-            loop {
-                skip_ws(t, i);
-                if matches!(t.get(*i), Some(b'}') | Some(b']') | None) {
-                    *i += 1;
-                    break;
-                }
-                if object {
-                    let end = scan_string(t, *i);
-                    p.keys.push((*i, end));
-                    *i = end;
-                    skip_ws(t, i);
-                    *i += 1; // ':'
-                }
-                p.items.push(scan_json(t, i));
-                skip_ws(t, i);
-                if t.get(*i) == Some(&b',') {
-                    *i += 1;
-                }
-            }
-        }
-        Some(b'"') => *i = scan_string(t, *i),
-        _ => {
-            while *i < t.len()
-                && !matches!(t[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
-            {
+    // Each open container, and whether it is an object.
+    let mut open: Vec<(JPos, bool)> = Vec::new();
+    loop {
+        skip_ws(t, i);
+        let mut p = JPos {
+            start: *i,
+            end: 0,
+            keys: Vec::new(),
+            items: Vec::new(),
+        };
+        match t.get(*i) {
+            Some(b'{') | Some(b'[') => {
+                open.push((p, t[*i] == b'{'));
                 *i += 1;
             }
+            c => {
+                if c == Some(&b'"') {
+                    *i = scan_string(t, *i);
+                } else {
+                    while *i < t.len()
+                        && !matches!(t[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+                    {
+                        *i += 1;
+                    }
+                }
+                p.end = *i;
+                let Some((parent, _)) = open.last_mut() else {
+                    return p;
+                };
+                parent.items.push(p);
+            }
+        }
+        // Up to the next value of the innermost container, closing those
+        // that end here.
+        loop {
+            skip_ws(t, i);
+            match t.get(*i) {
+                Some(b',') => *i += 1,
+                Some(b'}') | Some(b']') | None => {
+                    *i += 1;
+                    let Some((mut p, _)) = open.pop() else {
+                        return JPos::default();
+                    };
+                    p.end = *i;
+                    let Some((parent, _)) = open.last_mut() else {
+                        return p;
+                    };
+                    parent.items.push(p);
+                }
+                Some(_) => break,
+            }
+        }
+        if let Some((p, true)) = open.last_mut() {
+            let end = scan_string(t, *i);
+            p.keys.push((*i, end));
+            *i = end;
+            skip_ws(t, i);
+            *i += 1; // ':'
         }
     }
-    p.end = *i;
-    p
 }
 
 /// A protojson error: where its token is, and what is wrong.
@@ -1747,6 +1779,39 @@ pub(crate) mod tests_support {
 pub(crate) mod tests {
     use super::tests_support::{lines, text, unhex};
     use super::*;
+
+    /// A text frame nested as deep as encoding/json allows is refused by its
+    /// unknown field, and one deeper by its syntax, on a worker's stack.
+    #[test]
+    fn deep_text_frames_are_refused() {
+        let run = |n: usize| {
+            std::thread::Builder::new()
+                .stack_size(crate::gojson::WORKER_STACK / 2)
+                .spawn(move || {
+                    let t = format!("{{\"zz\":{}{}}}", "[".repeat(n), "]".repeat(n));
+                    let mut i = 0;
+                    if n < crate::gojson::MAX_DEPTH {
+                        // The positions alone need no stack to speak of.
+                        let text = t.clone();
+                        std::thread::Builder::new()
+                            .stack_size(64 << 10)
+                            .spawn(move || {
+                                assert_eq!(scan_json(text.as_bytes(), &mut i).end, text.len())
+                            })
+                            .unwrap()
+                            .join()
+                            .unwrap();
+                    }
+                    from_json(t.as_bytes()).err()
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(run(9_999), "proto: (line 1:2): unknown field \"zz\"");
+        assert_eq!(run(10_000), "proto: syntax error");
+    }
 
     fn req(name: &str) -> Vec<u8> {
         let l = lines("req");

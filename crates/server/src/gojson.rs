@@ -13,7 +13,8 @@
 //!   other fields are still filled;
 //! - invalid UTF-8 and lone surrogate escapes become U+FFFD, one per bad byte.
 //!
-//! Vectors from Go itself: tools/gojson-vectors.go.
+//! Vectors from Go itself: tools/gojson-vectors.go and, for the nesting
+//! limit, tools/gojson-depth-vectors.go.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
@@ -329,7 +330,20 @@ struct Parser<'a> {
     i: usize,
 }
 
-const MAX_DEPTH: usize = 10_000; // encoding/json maxNestingDepth
+/// encoding/json maxNestingDepth: containers open at once.
+pub const MAX_DEPTH: usize = 10_000;
+
+/// The stack of the server's worker threads. A [`Value`] this deep is
+/// dropped, copied and walked by recursion (one frame a level, about 1 KiB
+/// at most: `deep_values_fit_the_worker_stack`), where Go's stacks grow.
+pub const WORKER_STACK: usize = 32 << 20;
+
+/// A container that has not ended: an object with the key its next value
+/// belongs to.
+enum Open {
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>, String),
+}
 
 impl Parser<'_> {
     fn ws(&mut self) {
@@ -347,60 +361,86 @@ impl Parser<'_> {
         }
     }
 
+    /// One value, inside `depth` open containers. The containers opened here
+    /// are kept on a list of their own, not on the stack: encoding/json
+    /// follows 10000 of them, more than a thread's stack holds.
     fn value(&mut self, depth: usize) -> Option<Value> {
-        if depth > MAX_DEPTH {
+        let mut open: Vec<Open> = Vec::new();
+        loop {
+            self.ws();
+            let mut done = match *self.b.get(self.i)? {
+                c @ (b'{' | b'[') => {
+                    // scanner.pushParseState: the 10001st is refused, empty
+                    // or not.
+                    if depth + open.len() >= MAX_DEPTH {
+                        return None;
+                    }
+                    self.i += 1;
+                    self.ws();
+                    if c == b'{' {
+                        if !self.eat(b'}') {
+                            open.push(Open::Object(Vec::new(), self.key()?));
+                            continue;
+                        }
+                        Value::Object(Vec::new())
+                    } else {
+                        if !self.eat(b']') {
+                            open.push(Open::Array(Vec::new()));
+                            continue;
+                        }
+                        Value::Array(Vec::new())
+                    }
+                }
+                _ => self.scalar()?,
+            };
+            // The value ends its container as often as the text says so.
+            loop {
+                let Some(top) = open.pop() else {
+                    return Some(done);
+                };
+                self.ws();
+                let more = self.eat(b',');
+                done = match top {
+                    Open::Array(mut items) => {
+                        items.push(done);
+                        if more {
+                            open.push(Open::Array(items));
+                            break;
+                        }
+                        if !self.eat(b']') {
+                            return None;
+                        }
+                        Value::Array(items)
+                    }
+                    Open::Object(mut members, key) => {
+                        members.push((key, done));
+                        if more {
+                            open.push(Open::Object(members, self.key()?));
+                            break;
+                        }
+                        if !self.eat(b'}') {
+                            return None;
+                        }
+                        Value::Object(members)
+                    }
+                };
+            }
+        }
+    }
+
+    /// An object member's key and its colon.
+    fn key(&mut self) -> Option<String> {
+        self.ws();
+        if self.b.get(self.i) != Some(&b'"') {
             return None;
         }
+        let key = self.string()?;
         self.ws();
+        self.eat(b':').then_some(key)
+    }
+
+    fn scalar(&mut self) -> Option<Value> {
         match *self.b.get(self.i)? {
-            b'{' => {
-                self.i += 1;
-                let mut members = Vec::new();
-                self.ws();
-                if self.eat(b'}') {
-                    return Some(Value::Object(members));
-                }
-                loop {
-                    self.ws();
-                    if self.b.get(self.i) != Some(&b'"') {
-                        return None;
-                    }
-                    let key = self.string()?;
-                    self.ws();
-                    if !self.eat(b':') {
-                        return None;
-                    }
-                    let v = self.value(depth + 1)?;
-                    members.push((key, v));
-                    self.ws();
-                    if self.eat(b',') {
-                        continue;
-                    }
-                    if self.eat(b'}') {
-                        return Some(Value::Object(members));
-                    }
-                    return None;
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut items = Vec::new();
-                self.ws();
-                if self.eat(b']') {
-                    return Some(Value::Array(items));
-                }
-                loop {
-                    items.push(self.value(depth + 1)?);
-                    self.ws();
-                    if self.eat(b',') {
-                        continue;
-                    }
-                    if self.eat(b']') {
-                        return Some(Value::Array(items));
-                    }
-                    return None;
-                }
-            }
             b'"' => self.string().map(Value::Str),
             b't' => self.literal(b"true").then_some(Value::Bool(true)),
             b'f' => self.literal(b"false").then_some(Value::Bool(false)),
@@ -616,6 +656,95 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 96);
+    }
+
+    fn on_stack<T: Send + 'static>(size: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(size)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .expect("the thread")
+    }
+
+    /// 10000 open containers and not one more, as encoding/json has it, on
+    /// a stack no recursive parser could do it with.
+    #[test]
+    fn nesting_ends_where_gos_does() {
+        const VECTORS: &str = include_str!("../tests/gojson_depth_go_vectors.txt");
+        let mut n = 0;
+        for line in VECTORS.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            let depth: usize = f[2].parse().unwrap();
+            let (open, inner, end, levels) = match f[0] {
+                "arrays" => ("[", "", "]", depth),
+                "arrays-scalar" => ("[", "1", "]", depth),
+                "objects" => ("{\"a\":", "{}", "}", depth - 1),
+                "objects-scalar" => ("{\"a\":", "1", "}", depth),
+                "unclosed" => ("[", "", "", depth),
+                other => panic!("{other}"),
+            };
+            // "login" puts one level less inside the request's own object.
+            let nested = |n: usize| format!("{}{inner}{}", open.repeat(n), end.repeat(n));
+            let body = match f[1] {
+                "top" => nested(levels),
+                _ => format!("{{\"username\":\"u\",\"zz\":{}}}", nested(levels - 1)),
+            };
+            let deep = depth > MAX_DEPTH;
+            let got = on_stack(256 << 10, move || {
+                let b = body.as_bytes();
+                // Dropping what was parsed is not this test's.
+                let keep = std::mem::forget::<Option<Value>>;
+                let first = first_value(b).ok();
+                let whole = parse_document(b);
+                let class = |ok: bool| if ok { "ok" } else { "refused" };
+                let (first_ok, whole_ok) = (class(first.is_some()), class(whole.is_some()));
+                keep(first);
+                keep(whole);
+                (first_ok, whole_ok)
+            });
+            assert_eq!((got.0, got.1), (f[3], f[4]), "{}: {depth}", f[0]);
+            n += 1;
+            if f[1] == "login" {
+                let body = format!("{{\"username\":\"u\",\"zz\":{}}}", nested(levels - 1));
+                let (fields, spans, scan) = on_stack(WORKER_STACK, move || {
+                    let b = body.as_bytes();
+                    let d = decode(b, &[("username", Kind::Str)]);
+                    let end = b.len();
+                    (
+                        d,
+                        object_spans(b).is_some(),
+                        scan_first(b) == Scan::Complete(end),
+                    )
+                });
+                assert_eq!(fields.1.is_ok(), f[3] == "ok");
+                assert_eq!(spans, f[5] == "ok");
+                assert_eq!(scan, !deep);
+            }
+        }
+        assert_eq!(n, 72);
+    }
+
+    /// What is left to recursion fits [`WORKER_STACK`] with room to spare:
+    /// the drop, a copy, a comparison and the largest walker's frames.
+    #[test]
+    fn deep_values_fit_the_worker_stack() {
+        let shapes = [("[", "]"), ("{\"a\":", "}"), ("[{\"a\":", "}]")];
+        for (open, end) in shapes {
+            let n = if open.len() > 5 {
+                MAX_DEPTH / 2
+            } else {
+                MAX_DEPTH
+            };
+            let body = format!("{}1{}", open.repeat(n), end.repeat(n));
+            on_stack(WORKER_STACK / 2, move || {
+                let v = parse_document(body.as_bytes()).unwrap();
+                assert!(v == v.clone());
+                let a = crate::users::prefs::Any::from(v);
+                assert!(!crate::users::prefs::marshal(&a).is_empty());
+                assert!(crate::game::wire::remarshal(Some(&body)).is_some());
+            });
+        }
     }
 
     #[test]
