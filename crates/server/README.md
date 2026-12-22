@@ -29,16 +29,18 @@ of libwebrtc is built or linked, and no C or C++ is compiled for it.
   only permissive licences and refuses aws-lc, openssl, native-tls,
   libwebrtc, webrtc-sys, livekit and opus crates. CI runs it before the
   build (`.github/workflows/rust-server.yml`).
-- **State:** the signalling transport, the frame encryption, the Ogg reader
-  and the pump are in `src/music/lk/`; the engine and the peer connections
-  are not wired yet, so `src/music/media.rs` refuses the LiveKit join with
-  `music audio publisher is not available in this build`. The steps before
-  the join (room key, instance, token) and their log records are Go's.
+- **State:** the bot joins, publishes its encrypted track, plays and leaves
+  as Go's does. A lost connection is not resumed yet: the bot is recovered
+  the way Go recovers after its SDK gives up (plan-v2 step 12). What is in
+  place, what was compared and what differs is in `parity-notes/music.md`.
 - **The test tools are a crate of their own**, `tools/music-audio/`
   (stand-ins for yt-dlp and ffmpeg, and a LiveKit listener). That listener
   still links the prebuilt libwebrtc (`LK_CUSTOM_WEBRTC` must name an
   unpacked `webrtc-a545de4` archive) and is test-only: it is never part of
   the server. It is to be replaced by a webrtc-rs listener (plan-v2 §17).
+  Its `ffmpeg` binary does not link with the crate's own `crt-static` flag
+  (`__imp_floor` unresolved, from libopus); build that one alone with
+  `RUSTFLAGS="-C target-feature=-crt-static"` and another target directory.
 - `contract/parity/music-audio.mjs` runs the bot against a LiveKit server of
   your own and `contract/parity/music-join.mjs` its join when the media
   cannot connect; `parity-notes/music.md` says what they cover.

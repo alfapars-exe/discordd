@@ -36,7 +36,7 @@ The parts behind them:
   - the transition retry backoff, Stop and StopAll at shutdown (paused queues are kept);
   - reconnect after a disconnect, publisher ownership and the per-request cleanup of a bot that an attempt created.
 
-## The media connection (w13: webrtc-rs base, publishing not built yet)
+## The media connection (w13: webrtc-rs)
 
 `MusicMedia` / `MediaRoom` (`music/mod.rs`) are implemented by `music/media.rs` (the connect), `music/pipeline.rs` (yt-dlp | ffmpeg for one track) and `music/lk/` (the pure-Rust LiveKit client of plan-v2: signalling, E2EE, the Ogg pump). The wave-7 publisher on the LiveKit Rust SDK and libwebrtc (`livekit_media.rs`, `signal.rs`, commit 83104715) is gone, and with it the `livekit`, `livekit-net`, `livekit-protocol` and `prost` crates, `.cargo/config.toml` (`crt-static`), `LICENSE-MUSIC-AUDIO`, `libwebrtc.sha256`, `tools/fetch-libwebrtc.mjs`, the CI steps that fetched libwebrtc and the `LK_CUSTOM_WEBRTC` guard of `contract/with-rust-server.mjs`. `Cargo.lock` is phase A's (309 packages); phase2-contracts added none. `cargo tree -i` finds no `aws-lc-sys`, `openssl-sys`, `webrtc-sys` or `livekit`.
 
@@ -46,26 +46,27 @@ The parts behind them:
 
 **Exit texts.** One implementation, `ops::backup::exit_text` (os.ProcessState.String); `pipeline` and `lk::pump` call it. Unit tests `exit_texts_match_go` (pump, Go vectors: exit codes 0-255 and signals -1..66 on Linux) and `exit_texts_like_go`, `a_real_childs_exit_text` (pipeline).
 
-**The connect** (`media.rs`, connectBotToRoom music_bot_pipeline.go:39-140) runs Go's steps up to the dial: prepareMusicFrameEncryptor (music_bot_connection_setup.go:16-29) before the instance lookup, the instance and its log lines, the decrypted credentials, the 24 h token (roomJoin, canPublish, canSubscribe, no data; identity `__music_bot__:<channel>`, name `MusicBot`), the access re-check, "dialing livekit". Then, until the publisher exists, it logs Error `connectBotToRoom: livekit dial failed` with `url` and `err` (music_bot_pipeline.go:81) and returns `livekit connect: music audio publisher is not available in this build` (`media::NOT_AVAILABLE`), wrapped by getOrCreateBot as `livekit connect failed: ...` (music_bot_service.go:1298). With no voice service the first step returns Go's bare `music room E2EE key source is unavailable` (music_bot_connection_setup.go:18; unit test `the_stub_media_without_voice_is_gos_text`).
+**The connect** (`media.rs`, connectBotToRoom music_bot_pipeline.go:39-140) runs Go's steps in Go's order: prepareMusicFrameEncryptor (music_bot_connection_setup.go:16-29) before the instance lookup, the instance and its log lines, the decrypted credentials, the 24 h token (roomJoin, canPublish, canSubscribe, no data; identity `__music_bot__:<channel>`, name `MusicBot`), "dialing livekit", the access re-check, the join, "livekit connected", then the track and its publication with a re-check before, between and after. See "The publication" below. With no voice service the first step returns Go's bare `music room E2EE key source is unavailable` (music_bot_connection_setup.go:18), which getOrCreateBot wraps as `livekit connect failed: ...` (music_bot_service.go:1298; unit test `a_connect_without_voice_is_gos_text`).
 
 **The caller's context** (`service::CallerCtx`). Go passes ctx to the join (`JoinWithContextAndToken(ctx, ...)`, music_bot_pipeline.go:78), and waitReady returns `ctx.Err()` when ctx ends first (music_bot_service.go:179-195). getOrCreateBot runs under beginMusicWork's context, cancelled also when the music lifetime ends (music_worker_lifecycle.go:20-21, `CallerCtx::child_of`). Reconnect recovery uses `context.WithTimeout(context.Background(), 12*time.Second)` (music_bot_service.go:1060). Wave 7 wrapped `restore()` in `tokio::time::timeout(12 s)`, which dropped restore half-way through a join and could leave a bot in the map that nobody would ever mark ready (the w12 review's major defect). Now:
 
 - recovery passes a 12 s `CallerCtx` down to the join; restore always runs to its end;
-- `connect_bot` runs `MusicMedia::connect` in a task of its own and races it against the context; at the context's end the attempt fails with `livekit connect: context deadline exceeded` (or `context canceled`), getOrCreateBot wraps it as Go does, abandons the bot (music_bot_service.go:1298-1299) and so releases every waiter on `ready`;
-- a room the connect still produces after that is disconnected at once, so an abandoned bot leaves nothing in the LiveKit room (how lksdk cleans up a join whose ctx ended was not read; the publisher step must match it);
+- the instance lookup and the join observe the context, and nothing else of the connect does, as in Go (GetByServerID and JoinWithContextAndToken take ctx, PublishTrack does not: music_bot_pipeline.go:45, 78, 107). A context that ends during the publication keeps the room. Step 6a raced the whole connect against the context; that was not Go's behaviour and is gone;
+- a join that the context ends fails with `livekit connect: context deadline exceeded` (or `context canceled`) after the engine has left the room; getOrCreateBot wraps it, abandons the bot (music_bot_service.go:1298-1299) and so releases every waiter on `ready`;
+- a refused re-check marks the bot as stopping before the room is left (music_bot_pipeline.go:73-77, 84-88), so that the server's answer to our Leave starts no recovery;
 - a panic in the connect abandons the bot with `livekit connect panic: <value>` (music_bot_service.go:1318-1323).
 
-Unit tests: `a_join_that_never_returns_ends_with_the_context` (a MusicMedia whose connect never returns: the attempt ends with the context, the waiter gets the same error, the bot leaves the map, `ready` is set), `a_room_that_arrives_after_the_context_is_left`, `the_music_lifetime_cancels_the_join`, `wait_ready_ends_with_the_context`. The first three fail when the context branch of the race is replaced by a future that never completes (measured); `wait_ready_ends_with_the_context` covers the waiter half.
+Unit tests: `a_join_ends_with_the_context`, `a_context_that_ends_in_the_publication_keeps_the_room`, `a_refused_recheck_marks_the_bot_before_the_leave`, `the_music_lifetime_cancels_the_join`, `wait_ready_ends_with_the_context`.
 
 **Room keys after voice shutdown.** Go's clearFinalVoiceMetadata sets `sessionsFinalized` (voice_shutdown.go:78-81) and MusicRoomKey then returns `context.Canceled` (voice_e2ee.go:18-19), so a music connect after the voice shutdown fails with `prepare music room E2EE key: music room key: context canceled`. Rust's `Voice::shutdown` sets the same flag and `Voice::music_room_key` returns `context canceled` (unit test `voice_source_fails_after_shutdown_like_go`). In Go only MusicRoomKey reads the flag (`grep sessionsFinalized server/services/*.go`), so the voice token path is unchanged in both.
 
-**`tools/music-audio`** (the listener and the stand-in yt-dlp and ffmpeg of the audio scripts) is unchanged: it still links libwebrtc through the LiveKit Rust SDK, needs `LK_CUSTOM_WEBRTC`, and is test-only. It is never part of the server build or of the shipped binary.
+**`tools/music-audio`** (the listener and the stand-in yt-dlp and ffmpeg of the audio scripts) still links libwebrtc through the LiveKit Rust SDK, needs `LK_CUSTOM_WEBRTC`, and is test-only. It is never part of the server build or of the shipped binary. Its `ffmpeg` binary fails to link under the crate's `crt-static` flag (`__imp_floor`, from libopus built for the DLL runtime); `RUSTFLAGS="-C target-feature=-crt-static"` with a target directory of its own builds it.
 
-**Binary size**: 51,464,704 bytes with libwebrtc (83104715), 24,672,256 bytes now; see "Binary size" below.
+**Binary size**: 51,464,704 bytes with libwebrtc (83104715), 31,414,784 bytes now; see "Binary size" below.
 
 ## The join (w13 step 7: lk/pc.rs, lk/xr.rs, lk/engine.rs)
 
-Built and compared with Go, called by nothing yet (step 8 calls it). SDK paths are server-sdk-go v2.19.0; pion is webrtc v4.2.26, ice v4.4.8, dtls v3.1.15, interceptor v0.1.51.
+SDK paths are server-sdk-go v2.19.0; pion is webrtc v4.2.26, ice v4.4.8, dtls v3.1.15, interceptor v0.1.51.
 
 | Piece | Go |
 | --- | --- |
@@ -116,7 +117,53 @@ Not run: a TURN or TURN/TLS relay (the settings are built, no relay was at hand)
 
 ### Left for later steps
 
-Publishing (step 8) and recovery (plan 8.6-8.8). Until recovery is built, a lost connection ends the way Go's ends when it gives up: OnDisconnected(SIGNAL_CLOSE), then Close.
+Recovery (plan 8.6-8.8). Until it is built, a lost connection ends the way Go's ends when it gives up: OnDisconnected(SIGNAL_CLOSE), then Close.
+
+## The publication (w13 step 8: lk/track.rs, lk/engine.rs, media.rs)
+
+| Piece | Go |
+| --- | --- |
+| The track: codec `{audio/opus, 48000, 2}`, ids `TR_` / `ST_` and 12 characters, the encryptor | music_bot_pipeline.go:91-95, localtrack.go:112-160 |
+| PublishTrack: sender, codec preferences, listener, AddTrackRequest (GCM, MICROPHONE, `music`, stereo, DTX off, RED on), the offer, 10 s for TrackPublishedResponse (`timed out publishing track`; no publisher: `peer connection not established`) | localparticipant.go:59-222 |
+| Binding: when the applied answer accepts the track's own section | peerconnection.go:1399-1407, 1923-1934; rtpsender.go:301-375; localtrack.go:210-269 |
+| New random sequence and timestamp for each binding; SSRC and payload type in every packet | localtrack.go:244-252, track_local_static.go:202-203 |
+| Unbound: a sample is no error and nothing goes out | localtrack.go WriteSample, track_local_static.go |
+| Readiness: bound, room connected, publisher connected | music_bot_pipeline.go:689-700 |
+| Leave: Leave request, Close, tracks closed | room.go:522-532, 784-786 |
+| Play's answer to a failed connect | handlers/music.go:59-78, 212-236 |
+
+webrtc-rs reports no binding, so the engine reads the applied answer: the section with the track's mid must be there, with a port and a receiving direction. An answer to the first offer, which has no track yet, binds nothing (unit test `the_tracks_section_of_an_answer_decides`).
+
+The pump thread encrypts and packetizes under the bot lock, as Go does, and hands the packet over after the lock, through 8 slots to one writer task. A full channel blocks the pump thread, never the lock; leaving the room releases it (`leaving_releases_a_blocked_pump`).
+
+**Vectors.** `tools/lk-bind-vectors.go` drives the SDK's own LocalTrack through unbound, bound, unbound, bound again (`bindings_match_go_local_track`). `tools/lk-connect-http-vectors.go` runs the real `MusicHandler.Play` on 14 connect errors (`connect_failures_answer_like_go`): a deadline is 504 `MUSIC_NETWORK`, access errors keep their status, everything else is 500 `failed to queue track`.
+
+**Live**, livekit-server v1.9.12 and v1.13.11, the Go server and the Rust release build in turn, the real ffmpeg n8.1.4, five pairs on each version:
+
+- *Payload.* A webrtc-rs listener records every packet; decrypted, they equal the packets of ffmpeg's own Ogg output for the same source, in order, to the last one, in all 20 runs. The listener subscribes to a track that is already running, so it starts at packet 0, 1 or 2 of 251, with either server.
+- *On the wire*, between bot and LiveKit (2 pairs on v1.9.12, 5 on v1.13.11): 251 packets each, one SSRC, payload type 111, marker set, sequence +1, timestamp +960, no header extension; SRTP_AEAD_AES_128_GCM on both connections.
+- *ListParticipants.* 55 fields on v1.9.12 (one pair), 57 on v1.13.11 (three pairs); only ids and times differ. After the slow join below the participant's `version` was 5 instead of 4: LiveKit had announced the participant and its track in two updates.
+- *From Play to the first audio packet at the listener:*
+
+| | v1.9.12 | v1.13.11 |
+| --- | --- | --- |
+| Go, answer to Play | 440-567 ms | 424-518 ms |
+| Rust, answer to Play | 282-349 ms | 279-384 ms |
+| Go, first packet | 1454-1565 ms, mean 1489 | 1445-1537 ms, mean 1487 |
+| Rust, first packet | 1282-1333 ms, mean 1315 | 1276-1380 ms, mean 1337 |
+
+About a second of it is, in both, the publisher's ICE. One earlier Rust run, outside the five, took 2816 ms: its Play was answered after 1691 ms, and every stage of it was slow, those before LiveKit was contacted too.
+
+- `music-audio.mjs` with the stand-in ffmpeg: once on v1.9.12 and twice on v1.13.11, 1063 values each, equal but for Go's version runs at startup. An earlier pair on v1.9.12 differed in two rounded `elapsed_seconds` and one heard span, all from a slow Go run.
+- `music-join.mjs` on both versions and `music.mjs`: identical.
+
+LiveKit injects silence frames when a bot vanishes without a Leave and its track is still subscribed. A listener that joins within some 15 s of a killed server sees them, whichever server it was.
+
+### Differences for plan section 20
+
+- A write error of the connection does not fail the track. Go's WriteSample returns it (`io: read/write on closed pipe` in the bind vectors) and the track ends with `pumpOggToTrack: WriteSample failed`; here the packet is dropped.
+- Up to 8 packets wait between the pump and the socket. A pause that falls between the write and the hand-over lets one packet out after Pause was answered (`pause_between_write_and_hand_off_lets_one_packet_out`).
+- The SSRC is drawn with the track, not with the sender. One track has one sender, so nothing shows.
 
 ## Binary size
 
@@ -126,13 +173,14 @@ Windows, `cargo build --release --offline`, `hichat-server.exe`:
 |---|---|
 | server/w7-music-audio 83104715 (LiveKit Rust SDK, libwebrtc webrtc-a545de4 linked statically, `crt-static`) | 51,464,704 |
 | phase A, webrtc-rs crates in the lock but unused (reviews/music-phase-a) | 24,342,528 |
-| this branch (phase2-contracts + phase A, libwebrtc removed, stub publisher) | 24,672,256 |
+| phase2-contracts + phase A, libwebrtc removed, stub publisher | 24,672,256 |
+| this branch, the webrtc-rs publisher wired (step 8) | 31,414,784 |
 
-The 83104715 figure was built here from `git archive 83104715` with `LK_CUSTOM_WEBRTC` naming the local webrtc-a545de4 win-x64-release directory. Removing libwebrtc takes 26.8 MB (52 %) off the binary. The webrtc-rs publisher, once wired, will add to the last figure.
+The 83104715 figure was built here from `git archive 83104715` with `LK_CUSTOM_WEBRTC` naming the local webrtc-a545de4 win-x64-release directory. With the publisher wired the binary is 20.0 MB (39 %) smaller than with libwebrtc; webrtc-rs adds 6.7 MB to the stub.
 
 ## The audio parity scripts
 
-Everything in this section and in "What the tests reach" below was measured on the wave-7 publisher (LiveKit Rust SDK on libwebrtc, commit 83104715). This build stops every join at the stub, so `music-audio.mjs` and `music-join.mjs` cannot pass on it; they run again when the webrtc-rs publisher is wired (plan-v2 steps 7 and 8). The ffmpeg stand-in already answers Go's Ogg/Opus command line, which Rust now sends too.
+The results and measurements in this section and in "What the tests reach" are of the wave-7 publisher (LiveKit Rust SDK on libwebrtc, commit 83104715), except where they say w13. What the scripts do and compare is current; the results of the webrtc-rs publisher are in "The publication" above. The ffmpeg command line is compared now.
 
 
 `contract/parity/music-audio.mjs <server-exe> <port> [real-ffmpeg]` runs one scenario against a server and a LiveKit of your own (it refuses a URL that is not on this machine). The tools it needs are the crate `tools/music-audio` (its own `Cargo.toml` and `Cargo.lock`; the server's build, tests and clippy need neither cmake nor libopus):
@@ -179,7 +227,7 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 - **A browser client.** The listener is the LiveKit Rust SDK (libwebrtc), not HiChat's client. It uses the same key derivation and frame format as livekit-client's E2EE worker, and it decrypts Go's frames and Rust's frames alike, but no browser was run.
 - **Linux.** Built and run on Windows only. The CI change in `.github/workflows/rust-server.yml` (clang 21, pkg-config, glib headers, the verified libwebrtc fetch) has not run.
-- **Reconnect and an ICE drop.** The code paths exist (the SDK resumes or rejoins; a lost room runs Go's `OnDisconnected` recovery; the key slot is applied again to a new sender; the gate holds frames while ICE is down), but no test cuts the connection.
+- **Reconnect and an ICE drop.** Not built for webrtc-rs yet (plan-v2 step 12).
 - **A room close against a LiveKit that has gone away**, the stall watchdog, the idle leave after 5 minutes, StopAll at shutdown with a live bot, three failures in a row. By reading only; the scenario has one failing track.
 - **wss:// and LiveKit Cloud.** All runs used ws:// on 127.0.0.1.
 - **Real yt-dlp.** Both servers accept only YouTube URLs and the tests may not reach YouTube.
@@ -187,14 +235,13 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 ## Parity result
 
-**w13 (this branch, 2026-12-22).** `music.mjs` (Go 18240, Rust 18241), `startup.mjs` (18250, 18251) and `shutdown.mjs` (18260, 18261), each server alone, against the e2e Postgres: identical output, as on phase2-contracts (14,604, 5,931 and 10,879 bytes). Not run: `music-audio.mjs` and `music-join.mjs`. They need the stand-in tools of `tools/music-audio`, which link libwebrtc, and they resolve www.youtube.com. Rust's answers would also differ by design while the publisher is the stub.
+**w13 (this branch, 2026-12-22).** `music.mjs` (Go 18180, Rust 18181): identical, 14,604 bytes. `music-join.mjs`: identical on v1.9.12 (1,417 bytes) and v1.13.11 (1,418). `music-audio.mjs`: see "The publication". `startup.mjs` and `shutdown.mjs`: identical, 5,931 and 10,879 bytes.
 
 **`git grep -i 'libwebrtc\|webrtc-sys\|LK_CUSTOM_WEBRTC\|crt-static'`** still finds:
 
 - parity notes: this file (the wave-7 history), `w12-linux.md`, `w13-lk-deps.md`;
 - the licence gate's forbidden names (`tools/licence-gate.mjs`), and the comment of its CI step and the README text about it;
 - `tools/music-audio` (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`) and the README paragraph about it;
-- `contract/parity/music-audio.mjs:529`, a comment about the wave-7 encoder;
 - `Dockerfile.rust:94-99`, a "not included yet" comment (a deploy file, not edited here);
 - `migration/` (the Flutter client's libwebrtc.dll evidence; not the server).
 
@@ -254,10 +301,10 @@ None of these differences came from this change.
 - **`AnonymizeMusicRequester`.** Called now on account deletion and on application removal, with Go's two five-second limits on the publication (`w8-admin.md`). One detail is left: when the audience broadcast of a channel is cut off by its limit after it already reached a listener, Go still counts the state as published and Rust does not (`published_active`, which only matters for a live bot). The live-bot branch is covered by a unit test; no parity script deletes an account while a bot plays.
 - **`started_at`.** Written with the local offset, as Go's `time.Now()` marshals (the audio script compares its form).
 - **LiveKit Cloud regions.** Both SDKs ask a `*.livekit.cloud` host for its regions; not run.
-- **Music audio (temporary).** Until the webrtc-rs publisher is wired, every join that gets past the access checks and the instance lookup fails with `livekit connect failed: livekit connect: music audio publisher is not available in this build` (Play answers 500 "failed to queue track" with that record in the app log), where Go joins and plays. The wave-7 measurements (Opus bytes, first audio, signalling of the Rust SDK) no longer apply: Rust now sends Go's ffmpeg argv and forwards ffmpeg's Opus untouched.
+- **Music audio.** Listed under "Differences for plan section 20" of the join and of the publication.
 - **A request that goes away while the bot joins.** Go cancels the join; Rust finishes it (every handler runs to its end, `web::detached`, web.rs:674; the accepted difference of `w6-conn.md`). HTTP calls carry a context with no deadline (`CallerCtx::default()`); only StopAll and reconnect recovery's 12 s end a join early, as in Go.
 - **Reconnect recovery's 12 s.** Go's context bounds every step of restore, the database calls too (music_bot_service.go:1060-1062). Rust's context is observed by the join and by waitReady only; the session repository calls inside restore keep their own 5 s bounds (`SESSION_REPO_TIMEOUT`), so against a slow database one recovery attempt can take longer than 12 s. Nothing blocks for ever.
-- **A panic inside the connect.** Go abandons the bot and re-panics into the HTTP recover middleware (music_bot_service.go:1316-1328); Rust abandons the bot the same way and returns `livekit connect failed: livekit connect panic: <value>` as an internal error. The connect is the stub today and does not panic.
+- **A panic inside the connect.** Go abandons the bot and re-panics into the HTTP recover middleware (music_bot_service.go:1316-1328); Rust abandons the bot the same way and returns `livekit connect failed: livekit connect panic: <value>` as an internal error.
 - **Tool check at startup.** Go runs `yt-dlp --version` and `ffmpeg -version`; Rust looks both up on PATH. Log only.
 - **Permission cache.** Permissions are read uncached (`servers::overrides::resolve_channel`). Go's `requirePerm` reads through the 30 s cache, which every permission write through the API invalidates. The results are the same, except that a change made outside the API (raw SQL) shows at once in Rust and within 30 s in Go.
 - **Logs.** The stderr lines are not in slog's format. The `service.musicbot` records reach `app_logs` with Go's messages and keys (`logging.md`).
