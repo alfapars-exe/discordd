@@ -18,6 +18,9 @@
 //!   service by [`LiveVoice`] (GetUserVoiceState, GetChannelParticipants).
 
 pub mod handlers;
+// Not wired into the bot yet (step 6 of plan-v2): kept compiled and tested.
+#[allow(dead_code)]
+mod lk;
 pub mod metadata;
 pub mod repo;
 pub mod service;
