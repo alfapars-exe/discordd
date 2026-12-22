@@ -1752,22 +1752,7 @@ impl Voice {
     }
 }
 
-/// fmt.Sprintf("%q", s) for the ids these metadata carry (plain ASCII).
+/// fmt.Sprintf("%q", s): strconv.Quote.
 pub fn go_quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    crate::social::go_quote(s)
 }
