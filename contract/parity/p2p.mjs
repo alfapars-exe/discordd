@@ -530,6 +530,9 @@ try {
     FROM app_logs WHERE created_at > '${since}'::timestamptz AND level <> 'info'
       AND NOT (user_id = '${id("gina")}' AND message IN ('p2p call decline failed', 'rate limit exceeded, event dropped'))
     GROUP BY 1,2,3,4,5,6,7,8,9,10) t`) || "[]");
+  // A call given up before any frame named it is known only from its row:
+  // those ids are labelled in the order the calls were made.
+  for (const callId of q(`SELECT (metadata::jsonb)->>'call_id' FROM app_logs WHERE message LIKE 'P2P call initiate: % lookup failed' ORDER BY created_at`).split("\n").filter(Boolean)) h.label(callId);
   // Sorted once the ids are labelled: the stored order follows random ids.
   out.appLogs = rows.map((r) => anon(JSON.stringify(r))).sort().map((r) => JSON.parse(r));
   out.emailJobs = JSON.parse(anon(q(`SELECT coalesce(json_agg(t ORDER BY t.user_id, t.dedupe_key), '[]') FROM (
