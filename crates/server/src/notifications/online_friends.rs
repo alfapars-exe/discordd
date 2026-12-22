@@ -13,6 +13,7 @@
 //! status is persisted or the user goes invisible by hand, and an idle epoch
 //! is forgotten after 30 minutes.
 
+use crate::export::pgcancel::Session;
 use crate::gojson::{self, Value};
 use crate::goresp::json_string;
 use sqlx::{PgConnection, PgPool, Row};
@@ -213,6 +214,8 @@ impl Fail {
 
 /// context.DeadlineExceeded's text.
 const DEADLINE: &str = "context deadline exceeded";
+/// What pgx answers for a statement the context ended while it ran.
+const CUT: &str = "timeout: context deadline exceeded";
 
 /// errors.Join(firstErr, ctx.Err()) when the run finds its deadline passed
 /// at a recipient: an earlier failure keeps its line.
@@ -244,7 +247,7 @@ async fn bounded<T>(
             text: if waits {
                 DEADLINE.to_string()
             } else {
-                format!("timeout: {DEADLINE}")
+                CUT.to_string()
             },
             deadline: true,
         }),
@@ -252,17 +255,31 @@ async fn bounded<T>(
 }
 
 /// database/sql's connection for one call, waited for under the run's
-/// deadline.
-async fn pooled(
-    pool: &PgPool,
-    deadline: tokio::time::Instant,
-) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, Fail> {
+/// deadline, as a `pgcancel::Session`: taking it costs one
+/// `SELECT pg_backend_pid()` that Go does not send, which is how a
+/// statement the deadline cuts can be cancelled on the server (`settle`).
+async fn session(pool: &PgPool, deadline: tokio::time::Instant) -> Result<Session, Fail> {
+    let mut sess = Session::new(pool);
     bounded(deadline, true, async {
-        pool.acquire()
+        sess.conn()
             .await
+            .map(|_| ())
             .map_err(|e| crate::logx::db_err_text(&e))
     })
-    .await
+    .await?;
+    Ok(sess)
+}
+
+/// The end of a step that ran on `sess`. When the deadline cut one of its
+/// statements while it ran, pgx's asyncClose cancels it on the server
+/// (pgconn.go:830-866), so its transaction rolls back and lets go of its
+/// locks at once; `Session::abort` does the same. Otherwise the connection
+/// goes back to the pool.
+fn settle<T>(out: Result<T, Fail>, sess: Session) -> Result<T, Fail> {
+    if matches!(&out, Err(f) if f.deadline && f.text.ends_with(CUT)) {
+        sess.abort();
+    }
+    out
 }
 
 /// The NULL that Go's prefs.Get cannot scan into its string field.
@@ -298,18 +315,19 @@ async fn notify_online(
         return Err("online friend notifier: actor ID is required".into());
     }
     let db = |e: sqlx::Error| crate::logx::db_err_text(&e);
+    let load = "online friend notifier: load actor: failed to get user by id: ";
     let actor = {
-        let mut conn = pooled(pool, deadline).await.map_err(|f| {
-            f.wrap("online friend notifier: load actor: failed to get user by id: ")
-        })?;
-        bounded(deadline, false, async {
-            crate::auth::repo::user_by_id(&mut conn, actor_id)
+        let mut sess = session(pool, deadline).await.map_err(|f| f.wrap(load))?;
+        let out = bounded(deadline, false, async {
+            let conn = sess.conn().await.map_err(db)?;
+            crate::auth::repo::user_by_id(conn, actor_id)
                 .await
                 .map_err(db)
         })
-        .await
-        .map_err(|f| f.wrap("online friend notifier: load actor: failed to get user by id: "))?
-        .ok_or("online friend notifier: load actor: not found")?
+        .await;
+        settle(out, sess)
+            .map_err(|f| f.wrap(load))?
+            .ok_or("online friend notifier: load actor: not found")?
     };
     if actor.id != actor_id || actor.status == "offline" || !visible(actor_id) {
         return Ok(());
@@ -326,19 +344,20 @@ async fn notify_online(
     // stored data passes the device-local filter (which refuses anything
     // but an object).
     let prefs_err = "online friend notifier: load actor preferences: read preferences: ";
-    let mut conn = pooled(pool, deadline)
+    let mut sess = session(pool, deadline)
         .await
         .map_err(|f| f.wrap(prefs_err))?;
-    let stored: Option<(String, Option<String>)> = bounded(deadline, false, async {
+    let out = bounded(deadline, false, async {
+        let conn = sess.conn().await.map_err(db)?;
         sqlx::query_as("SELECT data, updated_at::text FROM user_preferences WHERE user_id = $1")
             .bind(actor_id)
-            .fetch_optional(&mut *conn)
+            .fetch_optional(conn)
             .await
             .map_err(db)
     })
-    .await
-    .map_err(|f| f.wrap(prefs_err))?;
-    drop(conn);
+    .await;
+    let stored: Option<(String, Option<String>)> =
+        settle(out, sess).map_err(|f| f.wrap(prefs_err))?;
     let actor_prefs = match stored {
         None => "{}".to_string(),
         Some((_, None)) => return Err(format!("{prefs_err}{NULL_UPDATED_AT}").into()),
@@ -352,19 +371,24 @@ async fn notify_online(
         return Ok(());
     }
 
-    let mut conn = pooled(pool, deadline)
+    let mut sess = session(pool, deadline)
         .await
         .map_err(|f| f.wrap("online friend candidates: "))?;
-    let candidates = bounded(deadline, false, list_candidates(&mut conn, actor_id))
-        .await
-        .map_err(|f| {
-            if f.deadline {
-                f.wrap("online friend candidates: ")
-            } else {
-                f
-            }
-        })?;
-    drop(conn);
+    let out = bounded(deadline, false, async {
+        let conn = sess
+            .conn()
+            .await
+            .map_err(|e| format!("online friend candidates: {}", db(e)))?;
+        list_candidates(conn, actor_id).await
+    })
+    .await;
+    let candidates = settle(out, sess).map_err(|f| {
+        if f.deadline {
+            f.wrap("online friend candidates: ")
+        } else {
+            f
+        }
+    })?;
     let actor_name = match actor.display_name.as_deref() {
         Some(d) if !d.is_empty() => d,
         _ => actor.username.as_str(),
@@ -478,9 +502,28 @@ async fn list_candidates(conn: &mut PgConnection, actor: &str) -> Result<Vec<Can
 /// after an unfriend, block or preference change has committed. `Ok(None)`
 /// is an ineligible pair; `Ok(Some)` is the committed notification as the
 /// frame carries it. The transaction has a pooled connection of its own
-/// (database.WithTx on the raw *sql.DB), under the run's deadline.
+/// (database.WithTx on the raw *sql.DB), under the run's deadline; a
+/// statement the deadline cuts is cancelled on the server, so the SHARE
+/// locks the transaction holds are let go of then, not when the statement
+/// it waits behind ends (`settle`).
 async fn create_if_eligible(
     pool: &PgPool,
+    actor: &str,
+    recipient: &str,
+    payload: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Option<String>, Fail> {
+    let begin = "failed to begin transaction: ";
+    let mut sess = session(pool, deadline).await.map_err(|f| f.wrap(begin))?;
+    let out = eligible_on(&mut sess, actor, recipient, payload, deadline).await;
+    settle(out, sess)
+}
+
+/// create_if_eligible's transaction on the session's connection. A cut
+/// statement leaves the transaction dropped here: its ROLLBACK is queued
+/// behind the statement and read when the session is aborted.
+async fn eligible_on(
+    sess: &mut Session,
     actor: &str,
     recipient: &str,
     payload: &str,
@@ -490,10 +533,17 @@ async fn create_if_eligible(
     let db = |e: sqlx::Error| crate::logx::db_err_text(&e);
     let id = crate::auth::repo::random_hex(8);
     let begin = "failed to begin transaction: ";
-    let mut conn = pooled(pool, deadline).await.map_err(|f| f.wrap(begin))?;
-    let mut tx = bounded(deadline, false, async { conn.begin().await.map_err(db) })
+    let conn = sess
+        .conn()
         .await
-        .map_err(|f| f.wrap(begin))?;
+        .map_err(|e| Fail::from(db(e)).wrap(begin))?;
+    let mut tx = bounded(
+        deadline,
+        false,
+        async move { conn.begin().await.map_err(db) },
+    )
+    .await
+    .map_err(|f| f.wrap(begin))?;
     match bounded(
         deadline,
         false,

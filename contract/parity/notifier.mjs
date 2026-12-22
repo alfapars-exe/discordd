@@ -14,7 +14,9 @@
 //    checked to be held while the run goes; a NULL updated_at on the
 //    actor's preferences row; a run whose 5 s run out while its insert
 //    waits on a lock, so one recipient fails with the statement's text and
-//    the next finds the deadline passed).
+//    the next finds the deadline passed, and the cut statement is
+//    cancelled on the server: its SHARE locks are gone before the lock it
+//    waited behind is).
 // 2. Each notification_create frame as sent, with nothing hidden but ids
 //    and the digits of times: a time keeps its layout ("T" or a space, the
 //    zone as written) and its precision (none, up to microseconds, finer).
@@ -105,7 +107,10 @@ try {
   const logs = () => JSON.parse(times(anon(ids(q(`SELECT coalesce(json_agg(t ORDER BY t.message, t.metadata), '[]') FROM (
     SELECT level, category, user_id, message, metadata, event_code, component, error_kind, occurrence_count FROM app_logs
     WHERE created_at > '${since}'::timestamptz AND (message LIKE 'online friend%' OR message LIKE 'committed group inbox%')) t`) || "[]"))
-    .replace(/\\"duration_ms\\":\\"\d+\\"/g, '\\"duration_ms\\":\\"N\\"')));
+    .replace(/\\"duration_ms\\":\\"\d+\\"/g, '\\"duration_ms\\":\\"N\\"')))
+    // The rows' order once masked: the database's order follows the raw
+    // ids and durations, which differ from run to run.
+    .map((r) => [JSON.stringify([r.message, r.metadata]), r]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map((p) => p[1]);
   const say = (c, status, extra = {}) => c.send({ op: "presence_update", d: { status, ...extra } });
 
   // ---- 1. the notifier
@@ -265,7 +270,25 @@ try {
   say(iv, "offline");
   await sleep(600);
   say(iv, "online");
-  await sleep(6000);
+  // While the insert waits, its transaction holds the SHARE locks of the
+  // guarded write. At the deadline pgx cancels the statement on the server
+  // (pgconn asyncClose), so they go away then, well before the holder
+  // commits; a statement left running would keep them until it does.
+  const guardLocks = () => q(`SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    WHERE l.pid<>pg_backend_pid() AND ((c.relname IN ('account_lifecycle','friendships','user_preferences') AND l.mode='ShareLock')
+    OR (c.relname='notifications' AND NOT l.granted))`);
+  const started = Date.now();
+  let taken = false, gone = false;
+  while (Date.now() - started < 6000) {
+    const now = guardLocks() !== "0";
+    if (now) taken = true;
+    else if (taken) gone = true;
+    if (gone) break;
+    await sleep(100);
+  }
+  n.deadlineGuardLocksTaken = taken;
+  n.deadlineGuardLocksGoneBeforeHolderEnds = gone;
+  while (Date.now() - started < 6000) await sleep(100);
   n.deadlineLockHeldPastRun = held("notifications", "AccessExclusiveLock");
   if (!n.deadlineLockHeldPastRun) throw new Error("the notifications lock ended before the run's deadline");
   const code2 = await released2;
