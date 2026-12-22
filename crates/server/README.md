@@ -14,6 +14,29 @@ DATABASE_URL=... PORT=9091 target/debug/hichat-server
 Versions (checked against current docs, 2026-12-17): axum 0.8.9, tokio 1.54,
 sqlx 0.9.0 (postgres, rustls-ring). `livekit-api` 0.10.0 is cached for later.
 
+### libwebrtc (the music bot's audio, 2026-12-22)
+
+The music bot publishes its audio with the `livekit` crate (0.10.0), which
+links a prebuilt libwebrtc (tag `webrtc-a545de4`). Its licences are in
+`LICENSE-MUSIC-AUDIO`.
+
+- The build script of `webrtc-sys-build` downloads the archive for the target
+  (`webrtc-<os>-<arch>-release.zip` from the releases of
+  github.com/livekit/rust-sdks) unless `LK_CUSTOM_WEBRTC` names a directory
+  that already holds it. An offline build needs `LK_CUSTOM_WEBRTC`.
+- **Windows:** the archive uses the static MSVC runtime, so
+  `.cargo/config.toml` sets `+crt-static` (without it the link fails with
+  LNK2038). Only release builds were made (`cargo build --release`); a debug
+  build was not tried.
+- **Linux (untested):** clang++ 21 or later (`CXX`), pkg-config and the glib
+  headers (`libglib2.0-dev`); see `.github/workflows/rust-server.yml`.
+- The test tools (`cargo build --release --examples`, sources in
+  `tools/music-audio/`) need cmake for libopus. In a deep checkout on Windows
+  the Visual Studio generator runs into the 260-character path limit; set
+  `CMAKE_GENERATOR=Ninja` with ninja on PATH.
+- `contract/parity/music-audio.mjs` runs the bot against a LiveKit server of
+  your own; `parity-notes/music.md` says what it covers.
+
 ## Kept identical to Go
 
 | Rule | Go source | Here |

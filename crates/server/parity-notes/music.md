@@ -1,7 +1,7 @@
-# Music bot (wave 2)
+# Music bot (wave 2; audio in wave 7)
 
-Module: `crates/server/src/music/` (`mod.rs`, `handlers.rs`, `service.rs`, `repo.rs`, `metadata.rs`).
-Parity script: `contract/parity/music.mjs`.
+Module: `crates/server/src/music/` (`mod.rs`, `handlers.rs`, `service.rs`, `repo.rs`, `metadata.rs`, and for the audio `livekit_media.rs`, `pipeline.rs`, `signal.rs`).
+Parity scripts: `contract/parity/music.mjs` (routes and stored state), `contract/parity/music-audio.mjs` (the audio, end to end).
 
 ## What is ported
 
@@ -36,57 +36,81 @@ The parts behind them:
   - the transition retry backoff, Stop and StopAll at shutdown (paused queues are kept);
   - reconnect after a disconnect, publisher ownership and the per-request cleanup of a bot that an attempt created.
 
-## The boundaries that are not ported
+## The media connection (wave 7)
 
-The two parts that need code outside this build sit behind traits in `music/mod.rs`.
+`MusicMedia` / `MediaRoom` (`music/mod.rs`) are implemented by `music/livekit_media.rs`, `music/pipeline.rs` and `music/signal.rs`. `NoMedia` is gone.
 
-- **`MusicMedia` / `MediaRoom`.** In Go this is `connectBotToRoom` and `playTrack`'s audio pipeline: the E2EE key, the LiveKit join, publishing the Opus track, and yt-dlp | ffmpeg | Ogg/Opus frames.
-  - In this build it is `NoMedia`: every connect fails. The bot is removed, `get_or_create_bot` returns "livekit connect failed: …", and Play answers 500 "failed to queue track" with code INTERNAL. That is Go's answer when the bot cannot join.
-  - `PlaybackCtl::write_sample` holds Go's sample clock (`musicSampleController`): the pause gate, the 20 ms pacing, StartedAt on the first sample (with one state broadcast), and Elapsed. A media implementation calls it for every frame.
-  - `metadata::play_args` gives the yt-dlp arguments.
-- **`MusicVoice`.** This is the in-memory voice state: `LiveVoice` reads the voice port (`crate::voice::get()`) on every call, so the Speak/voice checks, `broadcast_audience` and `access_context` see the real sessions. `NoMedia::connect` first creates the room key (`Voice::music_room_key`) and looks up the server's LiveKit instance as Go's `connectBotToRoom` does, then fails with "livekit connect: WebRTC publishing is not available in this build". The voice port's music stop hook (`voice::set_music_stop_hook`) stops the channel's bot when its last listener leaves.
+**Design.** Go forwards Opus that ffmpeg encoded (yt-dlp, ffmpeg `-c:a libopus -b:a 128k -application audio`, Ogg pages, one E2EE frame per packet, a pion track). The LiveKit Rust SDK (livekit 0.10.0 on a prebuilt libwebrtc) cannot publish encoded Opus, so:
+
+- ffmpeg decodes to PCM (`-ac 2 -ar 48000 -c:a pcm_s16le -f s16le`), 20 ms frames;
+- libwebrtc encodes Opus once: stereo, 128 kbit/s maximum, the `audio` application (libwebrtc picks it for two channels), no DTX, no RED, no audio processing (echo cancellation, noise suppression and gain control are off on the source);
+- the SDK's frame cryptor encrypts each Opus frame with the room key.
+
+Audio is encoded once in both servers. Nothing decodes and re-encodes Opus.
+
+**The connect steps** are `connectBotToRoom`'s, in its order and with its error texts and log lines: the room key before the instance lookup, the instance, the decrypted credentials, a 24 h token (roomJoin, canPublish, canSubscribe, no data), the access re-check between the steps, one dial attempt of 10 s, the track, "bot stopped while dialing". `OnDisconnected` runs after the bot's own leave too, as in lksdk ("bot disconnected" in the log; recovery only for a bot that was not being stopped).
+
+**The play pipeline** is `playTrack` / `pumpOggToTrack`: ffmpeg is started first and reads yt-dlp's stdout through an OS pipe, both stderr tails are kept (8 KiB, 2 KiB in the log), a cancel kills both, the 45 s stall watchdog (a pause counts as progress), the exit texts, the yt-dlp `ERROR:` line in front of the cause, "oggreader init: EOF" for a tool that produced nothing, and the clock of `PlaybackCtl::write_sample` (pause gate, 20 ms pacing, StartedAt on the first frame, Elapsed). A panic inside one track is logged ("playTrack panic recovered") and counted as a failure of reason unknown, as `safePlay` does.
+
+**E2EE.** The key provider is set up as the clients' (PBKDF2, salt `LKFrameEncryptionKey`, ratchet window 0, key ring 256). The room's passphrase goes into slot `epoch % 256`, and the track's frame cryptor is pointed at that slot before every frame, so a rotation (kick, move, leave) takes effect on the next frame as in Go, where the key is read per frame.
+
+**The track request** (`music/signal.rs`). The SDK's `AddTrackRequest` for an audio track says mono, and in an encrypted room "no RED"; it has no option for either. Measured with the unchanged SDK: the server's answer carried no `stereo=1`, libwebrtc mixed both channels into one, and the listener heard the same sum in both ears (0 dB separation). The SDK takes its signalling WebSocket from a client the host may provide (`livekit_net::set_ws_client`); ours hands every connection to the SDK's own client and rewrites two outgoing messages:
+
+- an audio `AddTrackRequest` gets `stereo = true` and `disable_red = false`, which is Go's request;
+- an SDP offer loses RED from the audio sections that send, so the bot sends plain Opus as Go's does (with RED the server could not read the encrypted frames).
+
+With it the `TrackInfo` the room reports is Go's, field for field.
 
 ## What plays audio end to end
 
-**Rust: nothing.** No bot ever joins LiveKit or publishes a track:
+Both servers, measured by `contract/parity/music-audio.mjs` (below). The Rust chain is yt-dlp, ffmpeg (PCM), libwebrtc Opus, E2EE, LiveKit.
 
-- A caller in the voice channel passes the voice check (`contract/parity/voice-gaps.mjs`: state, the legacy and protocol 2 commands, AdoptControl, Search, Restore and Stop; the protocol 2 edits broadcast `music_bot_state` to the voice audience only). A caller outside it gets 403 as in Go.
-- Restore of a stored queue reaches the bot join and fails there with 500 INTERNAL, as Go does when its join fails against the fake LiveKit. Go's lksdk dials the fake's `/rtc` and `/rtc/validate` first; Rust fails without dialing (no WebRTC stack).
-- Play is not run by a test: both servers resolve the YouTube host (`validate_url_network`, Go's `validateMusicURLNetwork`) before yt-dlp, which is a DNS lookup outside the machine. With the lookup passing, Play reaches the same failed join as Restore and answers 500 "failed to queue track" / INTERNAL.
+## The audio parity script
 
-**Go:** the full chain plays: yt-dlp, then ffmpeg, then Ogg/Opus, then E2EE frames, then a pion track published to LiveKit.
+`contract/parity/music-audio.mjs <server-exe> <port> [real-ffmpeg]` runs one scenario against a server and a LiveKit of your own (it refuses a URL that is not on this machine). The tools it needs are Cargo examples of this crate (`cargo build --release --examples`):
 
-**What a Rust media implementation needs.** In the offline cache:
+| Tool | Source | What it is |
+|---|---|---|
+| `yt-dlp.exe` | `tools/music-audio/yt-dlp.rs` | Answers the metadata, search and play command lines of both servers. A video id `t<SS>L<FFF>R<FFF>` is a track of SS seconds with one tone left and another right, plus a tone that changes every 100 ms and so tells the position. Ids starting with `fail` have metadata but no audio. |
+| `ffmpeg.exe` | `tools/music-audio/ffmpeg.rs` | Paces its input like `-re` and writes what the command line asks: raw PCM (Rust) or Ogg/Opus with libopus at 128 kbit/s, one 20 ms packet per page (Go). |
+| `music-subscriber.exe` | `tools/music-audio/subscriber.rs` | A listener on the LiveKit Rust SDK. It joins with the token and passphrase the server gives a client, holds the passphrase only in the key slot the server named (slot 0 gets a wrong key unless it is the named one), and prints the participant, the track, the E2EE state and, per 100 ms, the level, the tone and the separation of each channel and the position. |
 
-| Crate | .crate size |
-|---|---|
-| livekit-0.10.0 (with livekit-api, -protocol, -common, -net, -signaling and the others) | 246 KB |
-| libwebrtc-0.3.55 | 84 KB |
-| webrtc-sys-0.3.52 | 690 KB |
-| webrtc-sys-build-0.3.21 | 18 KB |
-| opus2-0.4.0 | 28 KB |
-| libopus_sys-0.3.3 | 4.1 MB |
+The script seeds a server with a voice channel, joins two users over the WebSocket, starts the listener with alice's voice token and then: plays A; queues B and a failing track; pauses at 3 s for 2 s; resumes; compares the position of the state route with the position heard; seeks to 9 s; lets A end (B starts); sets repeat to all; skips B (the failing track fails, the queue is empty, the bot stays); rotates the room key by kicking bob; plays C; rotates again while C plays; lets C repeat; turns repeat off; queues D and skips to it; stops (the bot leaves); plays E (the bot joins again); and has the last listener leave.
 
-- They cannot be built offline. The build script of `webrtc-sys-build` downloads a prebuilt libwebrtc unless `LK_CUSTOM_WEBRTC` points to a local copy. On Windows x86_64 that is `https://github.com/livekit/rust-sdks/releases/download/webrtc-a545de4/webrtc-win-x64-release.zip` (`download_url()`: `target_os()` maps windows to `win`, `target_arch()` maps x86_64 to `x64`). The size was not measured: no download was made. Prebuilt libwebrtc archives are typically 100 to 250 MB, but that is an estimate.
-- No local libwebrtc was found, and the cache has no pure-Rust WebRTC crate (webrtc-rs).
-- No crate was added.
+**Result, stand-in tools:** Go and Rust print the same JSON except `knownDifferences` (the ffmpeg command line, and Go's two version runs at startup). That covers:
+
+- the bot as `RoomService.ListParticipants` reports it: identity `__music_bot__:<channel>`, name `MusicBot`, empty metadata and attributes, kind STANDARD, the permission block, and the track: name `music`, source MICROPHONE, type AUDIO, mime `audio/opus`, stereo true, disable_dtx true, disable_red false, encryption GCM, stream `camera`, audio features TF_STEREO and TF_NO_DTX, backup codec policy SIMULCAST, no simulcast;
+- the same seen by the listener (participant, track published, track subscribed, the three events when the bot leaves);
+- every HTTP answer and every `music_bot_state` / `music_bot_error` frame of the scenario, with `elapsed_seconds` to the second and the form of `started_at` (RFC 3339 with the local offset);
+- what was heard, in order: A 0-3 s, A 3-5 s, A 9-12 s, B 0-2 s, C 0-6 s, C again, D 0-2 s, E 0-2 s; each in stereo (the least separation inside a run was above 30 dB on both); 2 s of silence for the pause; the resume within 200 ms of where it paused; the seek on 9 s;
+- E2EE: the listener decrypts both bots with the key in slot 0, then 1, then 2; the slots it was told to forget hold a wrong key;
+- stop: the bot is gone from the room when the answer arrives (3 to 4 ms after it on both); last listener: gone about 65 ms after the leave on both;
+- the stored rows, the app log rows (`playTrack failed` for the seek and for the failing track, `music playback failed`, `pumpOggToTrack: oggreader init failed`), and every yt-dlp command line;
+- no packet lost at the receiver, which negotiated `audio/opus 2ch minptime=10;stereo=1;useinbandfec=1`.
+
+**Result, real ffmpeg** (n8.1.4, the third argument `real-ffmpeg`; yt-dlp stays the stand-in because both servers accept only YouTube URLs): the same JSON on Go and Rust apart from `knownDifferences`, with the same list of what was heard. Level of the steady part of each track at the listener: Go -11.4 / -11.5 / -11.5 / -11.5 dBFS, Rust -11.6 / -11.7 / -11.5 / -11.5 dBFS. Separation above 30 dB on both.
+
+**Repeatability.** The compared JSON rounds times (`elapsed_seconds` to the second, what was heard to the second), and the scenario keeps its steps a few hundred milliseconds away from the rounding edges. The stand-in pair matched on every run of the final build. Of four Rust runs with the real ffmpeg, three matched Go's output; in one the listener buffered about 0.3 s more, the pause therefore landed at 3.46 s instead of 3.14 s, and three rounded values differed. Rerun a pair that differs in such values.
+
+**Raw numbers** go to stderr: the timeline in 100 ms steps, levels, separation, the receiver's counters.
+
+**Limits of the measurement.** A position is heard to 100 ms, so "no gap and no repeated frame" across a pause or a seek is shown to 200 ms, plus zero lost packets at the receiver; that each 20 ms frame is written exactly once follows from the code (a frame waits in the pause gate and is written after the resume), as in Go.
+
+**The one thing that leaves the machine.** Both servers resolve `www.youtube.com` through the system resolver before a track plays (the URL guard, no override in either server). Nothing connects to YouTube: yt-dlp is the stand-in, and LiveKit is a container on 127.0.0.1.
 
 ## What the tests reach, and what they do not
 
-**Exercised** by parity and the unit tests:
+**Exercised:** everything in the scenario above, the database-only paths of `music.mjs`, the music routes with a caller in voice and a join that fails (`voice-gaps.mjs`), and unit tests for the frame reader, the stderr tail, the exit texts, the key slot, the SDP rewrite and the track request.
 
-- the database-only paths;
-- the order of the validation, the protocol 2 guard and the permission checks;
-- the sample clock.
+**Not exercised:**
 
-**Not exercised.** Nothing in Rust gets past the voice gate, so these paths are compiled and were checked against Go by reading only:
-
-- enqueue past the yt-dlp extraction;
-- the `NoMedia` connect failure. By reading, Play answers 500 "failed to queue track" with code INTERNAL, which is Go's answer when the bot cannot join. No test runs it.
-- live-bot queue edits, Restore, the play loop, repeat and seek replay;
-- the idle leave, reconnect after a disconnect, and the StopAll drain with a live bot.
-
-Whoever ports voice will run these paths for the first time.
+- **A browser client.** The listener is the LiveKit Rust SDK (libwebrtc), not HiChat's client. It uses the same key derivation and frame format as livekit-client's E2EE worker, and it decrypts Go's frames and Rust's frames alike, but no browser was run.
+- **Linux.** Built and run on Windows only. The CI change in `.github/workflows/rust-server.yml` (clang 21, pkg-config, glib headers, the libwebrtc download) is untested.
+- **Reconnect.** The code paths exist (the SDK resumes or rejoins; a lost room runs Go's `OnDisconnected` recovery; the key slot is applied again to a new sender), but no test cuts the connection.
+- **The stall watchdog, the idle leave after 5 minutes, StopAll at shutdown with a live bot, three failures in a row.** By reading only; the scenario has one failing track.
+- **An older LiveKit.** Run against livekit-server v1.13.11 only. `docker-compose.yml` names v1.9.12; the SDK falls back from `/rtc/v1` to `/rtc` there, which was not run.
+- **Real yt-dlp.** Both servers accept only YouTube URLs and the tests may not reach YouTube.
+- **Volume.** Neither server has a server-side volume; it is a client setting.
 
 ## Parity result
 
@@ -127,7 +151,7 @@ Whoever ports voice will run these paths for the first time.
 - The stored receipts (the request hash is checked against sha256 of Go's canonical JSON), the heads and the sessions.
 - State after a second restart, every table count, and the music-worker socket paths when no token is set.
 
-**Other scripts run** against both servers:
+**Other scripts run** against both servers (wave 2):
 
 - `account.mjs`, `lifecycle.mjs`, `startup.mjs`, `admin.mjs`, `groups.mjs`, `messages.mjs` and `messages-extras.mjs`: identical.
 - `path-ids.mjs`: all 84 music entries are identical. Four entries differ, none of them music: three group-DM message routes and one feedback reply. In two, Go answers 429 "too many messages" and Rust answers 500. The other two are the Windows 31/30-second cooldown. This change touches neither route nor their limiters.
@@ -142,7 +166,14 @@ None of these differences come from this change.
 - **Remote yt-dlp executor.** The executor in `music_worker_bridge.go` and `musicworker/` is used only when `HICHAT_MUSIC_WORKER_TOKEN` is set, through the WS routes `/api/internal/music-worker/control` and `/job`, with the `hichat-media-exec` helper. It is not ported. When the token is set, Rust logs a warning and runs yt-dlp locally. With no token set, neither server routes those paths; the script compares both answers. The executor only moves yt-dlp and never touches LiveKit, so keeping its protocol would not add audio to the Rust build.
 - **Network probe.** The HF-Space diagnostics in `music_network_probe.go` are not ported. They are log-only.
 - **`AnonymizeMusicRequester`.** Go calls it on account deletion; the Rust function exists (`Service::anonymize_requester`) but is not called. The Rust anonymize path already rewrites the stored `music_sessions` names, and every state read or published applies the `deleted_at` tombstone. So only the in-memory copy of a paused queue keeps the old name until it is next read, and every reader sees "Deleted User".
-- **`started_at`.** It is written in UTC; Go marshals `time.Now()` with the local offset. It only appears while a track plays, which never happens in Rust.
+- **`started_at`.** Written with the local offset, as Go's `time.Now()` marshals (the audio script compares its form).
+- **Opus bytes.** Go forwards ffmpeg's libopus packets (unconstrained VBR around 128 kbit/s); Rust encodes in libwebrtc (128 kbit/s maximum). Same codec, channels, frame length and nominal bitrate; a listener gets Opus in the same E2EE frame format. With the real ffmpeg and the test tones Go's stream measured about 213 kbit/s and Rust's 129 kbit/s at the receiver; with the stand-in encoder both measured about 129 kbit/s.
+- **Bitrate under congestion.** libwebrtc may lower the Opus bitrate when its bandwidth estimate drops; Go's bot always sends what ffmpeg produced. Not measured.
+- **First audio after a join.** Go's publisher connection takes about 1 s after the track is published before the first frame goes out; the SDK's connection is already up, so the first frame of the first track is heard about 0.2 s after Play answers (Go: 1.2 s). Later tracks start alike.
+- **The bot's signalling.** Go's SDK reports itself as `GO 2.19.0`, protocol 17, two peer connections, auto-subscribe on; the Rust SDK as `RUST 0.10.0`, protocol 18, one peer connection (on a server that offers `/rtc/v1`), auto-subscribe off (Go subscribes and drops every packet; libwebrtc would decode them). Visible to the LiveKit server's log, not to clients.
+- **LiveKit Cloud regions.** Both SDKs ask a `*.livekit.cloud` host for its regions; not run.
+- **`OnDisconnected` after a failed publish.** Go's callback also runs when its own publish fails after the dial; Rust starts watching the room after the track is published.
+- **Tool check at startup.** Go runs `yt-dlp --version` and `ffmpeg -version`; Rust looks both up on PATH. Log only.
 - **Permission cache.** Permissions are read uncached. Go's `ResolveChannelPermissions` is cached and invalidated on writes; the results are the same.
 - **Logs.** The text differs from Go's slog lines.
 
