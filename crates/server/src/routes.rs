@@ -39,9 +39,63 @@ pub struct Route {
     pub golden: bool,
 }
 
+/// The routes whose handler takes over the connection the gates read on
+/// (`web::Ctx::conn`), so the request checks out of the pool once. The table
+/// is generated from the Go registrations, which have no such notion, so the
+/// flag is kept here by method and pattern.
+///
+/// Every other handler gets no connection: `web::gate` returns it to the
+/// pool first. A route may be listed only if its handler
+/// - takes `ctx.conn` before its first await and passes it down,
+/// - never checks out a second connection while it holds this one (as many
+///   such requests as the pool has connections would all wait for the
+///   acquire timeout), and
+/// - waits on nothing but the database until the connection is dropped: no
+///   request body, no file, no outbound call, no WebSocket.
+pub const GATE_CONN: &[(&str, &str)] = &[
+    ("GET", "/api/servers"),
+    ("GET", "/api/servers/{serverId}/channels/{id}/messages"),
+];
+
+impl Route {
+    /// Whether the gates' connection goes on to this route's handler.
+    pub fn gate_conn(&self) -> bool {
+        GATE_CONN.contains(&(self.method, self.pattern))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{GATE_CONN, Gate};
     use crate::routes_table::ROUTES;
+
+    #[test]
+    fn the_gate_connection_goes_to_the_listed_read_routes_only() {
+        let flagged: Vec<_> = ROUTES.iter().filter(|r| r.gate_conn()).collect();
+        // Every entry names exactly one route.
+        assert_eq!(flagged.len(), GATE_CONN.len());
+        let handlers: Vec<&str> = flagged.iter().map(|r| r.handler).collect();
+        assert_eq!(handlers, ["Server.ListMyServers", "Message.List"]);
+        for r in flagged {
+            // A body is read at the client's pace, and a public route's
+            // gates check nothing out.
+            assert_eq!(r.method, "GET", "{}", r.pattern);
+            assert_ne!(r.gate, Gate::Public, "{}", r.pattern);
+        }
+        // The WebSocket upgrade and the bodies of the two flagged paths'
+        // other methods stay without one.
+        for (method, pattern) in [
+            ("GET", "/ws"),
+            ("POST", "/api/servers"),
+            ("POST", "/api/servers/{serverId}/channels/{id}/messages"),
+        ] {
+            let route = ROUTES
+                .iter()
+                .find(|r| r.method == method && r.pattern == pattern)
+                .unwrap_or_else(|| panic!("{method} {pattern}"));
+            assert!(!route.gate_conn(), "{method} {pattern}");
+        }
+    }
 
     #[test]
     fn table_covers_the_golden_route_set() {

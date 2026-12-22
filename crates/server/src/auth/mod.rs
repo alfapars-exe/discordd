@@ -655,12 +655,24 @@ impl Auth {
 
     /// ValidateSession.
     pub async fn validate_session(&self, user_id: &str, session_id: &str) -> AuthResult<()> {
+        self.validate_session_conn(user_id, session_id)
+            .await
+            .map(drop)
+    }
+
+    /// ValidateSession, handing back the connection it read on: the auth
+    /// gate keeps it for the reads that follow (`web::require_auth`).
+    pub async fn validate_session_conn(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> AuthResult<sqlx::pool::PoolConnection<sqlx::Postgres>> {
         if session_id.is_empty() {
             return Err(go(Sentinel::Unauthorized, "session upgrade required"));
         }
         let mut conn = self.pool.acquire().await?;
         match repo::active_auth_session(&mut conn, user_id, session_id, now_unix()).await? {
-            Some(_) => Ok(()),
+            Some(_) => Ok(conn),
             None => Err(go(Sentinel::Unauthorized, "session revoked or expired")),
         }
     }

@@ -18,12 +18,15 @@ fn respond(request_id: &str, result: ServersResult<String>) -> Response<Body> {
 }
 
 /// GET /api/servers.
-pub fn list_my_servers(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+pub fn list_my_servers(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
+        // The route hands on the gates' connection (routes::GATE_CONN).
+        let held = ctx.conn.take();
         let Some(user) = &ctx.user else {
             return error_message(StatusCode::UNAUTHORIZED, "user not found in context");
         };
-        respond(&ctx.request_id, app.servers.user_servers(&user.id).await)
+        let result = app.servers.user_servers(held, &user.id).await;
+        respond(&ctx.request_id, result)
     })
 }
 

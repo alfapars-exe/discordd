@@ -44,8 +44,10 @@ fn is_multipart(ctx: &Ctx) -> bool {
 }
 
 /// GET /api/servers/{serverId}/channels/{id}/messages.
-pub fn list(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
+pub fn list(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
+        // The route hands on the gates' connection (routes::GATE_CONN).
+        let held = ctx.conn.take();
         let channel = ctx.path_value("id");
         let user = match actor(&ctx) {
             Ok(u) => u,
@@ -84,7 +86,7 @@ pub fn list(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         };
         match app
             .messages
-            .list(&ctx.server_id, &channel, &user, cursor, limit)
+            .list_on(held, &ctx.server_id, &channel, &user, cursor, limit)
             .await
         {
             Ok(json) => goresp::success(StatusCode::OK, &json),

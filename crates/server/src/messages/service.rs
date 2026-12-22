@@ -354,9 +354,23 @@ impl Messages {
         cursor: Cursor,
         limit: i64,
     ) -> MessagesResult<String> {
-        let mut conn = self
-            .pool
-            .acquire()
+        self.list_on(None, server, channel, user, cursor, limit)
+            .await
+    }
+
+    /// `list` on the gates' connection when the request brought one. Every
+    /// read below runs on `conn`; nothing here may check out a second
+    /// connection while it is held.
+    pub async fn list_on(
+        &self,
+        held: Option<crate::db::Conn>,
+        server: &str,
+        channel: &str,
+        user: &str,
+        cursor: Cursor,
+        limit: i64,
+    ) -> MessagesResult<String> {
+        let mut conn = crate::db::held_or_acquire(&self.pool, held)
             .await
             .map_err(|e| internal("acquire", e))?;
         self.check_read(&mut conn, server, channel, user).await?;

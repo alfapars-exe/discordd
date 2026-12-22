@@ -1,0 +1,153 @@
+// One free pooled connection: every request here must get by with a single
+// connection at a time, and must not keep one while it waits for the client.
+//
+// The server is restarted with a small pool and one request is parked on a
+// table lock, which leaves exactly one connection for everything else. A
+// request that checks out a second connection while it holds one (a gate
+// reading on its own connection and a permission-cache miss taking another)
+// can then never finish, and a request that keeps a connection while the
+// client is still sending its body starves the next one. Each step reports
+// its answer and whether it came within STEP_MS.
+//
+// The steps: the server list, the history (three cursors), the permission
+// gate on a cold cache (allowed and refused), a stranger at the membership
+// gate, sends (plain, replayed, reply), the same through a bot token, a
+// refused and an accepted send whose body arrives late while another request
+// runs, and a burst of all of them at once.
+//
+// Go keeps its ownership session inside the pool and Rust keeps it outside
+// (owner.rs), so the pool size that leaves two connections differs:
+//   POOL_OPEN=3 node contract/parity/pool-conn.mjs <go-exe> <port>
+//   POOL_OPEN=2 node contract/parity/pool-conn.mjs <rust-exe> <port>
+// Run once per server and diff.
+// Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { request } from "node:http";
+import { join } from "node:path";
+import { open } from "./harness.mjs";
+
+const [exe, port] = process.argv.slice(2);
+const POOL_OPEN = process.env.POOL_OPEN ?? "2";
+const STEP_MS = 5000;
+const h = await open(exe, port);
+const { q, anon, users, as } = h;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const base = `http://127.0.0.1:${port}`;
+
+// A request with a deadline: a stalled one is reported, not waited for.
+const timed = async (method, path, body, headers = {}) => {
+  try {
+    const r = await fetch(base + path, { method, headers: { "Content-Type": "application/json", ...headers }, body, signal: AbortSignal.timeout(STEP_MS) });
+    const text = await r.text();
+    let json = null; try { json = JSON.parse(text); } catch {}
+    return { status: r.status, json };
+  } catch (e) {
+    return { stalled: e.name };
+  }
+};
+const count = (d) => (Array.isArray(d) ? d.length : Array.isArray(d?.messages) ? d.messages.length : d === null ? null : typeof d);
+const sum = (r) => (r.stalled ? `stalled (${r.stalled})` : [r.status, anon(r.json?.error ?? null), r.json?.code ?? null, count(r.json?.data ?? null)]);
+
+// A POST whose body arrives in two halves; `between` runs while the server
+// has the head and half the body.
+const lateBody = (path, body, headers, between) => new Promise((resolve) => {
+  const buf = Buffer.from(body);
+  const req = request({ host: "127.0.0.1", port, method: "POST", path, headers: { "Content-Type": "application/json", "Content-Length": buf.length, ...headers } }, (res) => {
+    let text = "";
+    res.on("data", (d) => (text += d));
+    res.on("end", () => { let json = null; try { json = JSON.parse(text); } catch {} resolve({ first: sum({ status: res.statusCode, json }), meanwhile }); });
+  });
+  let meanwhile = null;
+  req.on("error", (e) => resolve({ first: `error ${e.code ?? e.message}`, meanwhile }));
+  req.setTimeout(4 * STEP_MS, () => req.destroy(new Error("stalled")));
+  req.write(buf.subarray(0, buf.length >> 1));
+  setTimeout(async () => { meanwhile = await between(); req.end(buf.subarray(buf.length >> 1)); }, 300);
+});
+
+const out = {};
+let lock = null;
+try {
+  await h.register(["owner", "alice", "bob", "carol", "dave", "erin"]);
+  const id = (u) => users[u].id;
+  const made = await h.call("POST", "/api/bots", JSON.stringify({ username: "pool_bot" }), as("owner"));
+  const bot = { Authorization: `Bearer ${made.json.data.token}` };
+  const botId = made.json.data.bot.id;
+  const VIEW = 4096, READ = 2048, SEND = 32, ADMIN = 512, BAN = 8;
+  const members = ["owner", "alice", "bob", "dave", "erin"].map(id).concat(botId);
+  q(`INSERT INTO servers(id,name,owner_id) VALUES ('s1','Pool','${id("owner")}');
+INSERT INTO server_members(server_id,user_id) VALUES ${members.map((u) => `('s1','${u}')`).join(",")};
+INSERT INTO roles(id,server_id,name,color,position,permissions,is_default,is_owner,mentionable) VALUES
+  ('every','s1','@everyone','#99AAB5',0,${VIEW | READ | SEND},1,0,0), ('own','s1','Owner','#FF0000',9,${ADMIN},0,1,1), ('mod','s1','Mod','#00FF00',5,${BAN},0,0,1);
+INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${id("owner")}','own','s1'), ('${id("alice")}','mod','s1'), ('${id("erin")}','mod','s1'), ${members.map((u) => `('${u}','every','s1')`).join(",")};
+INSERT INTO categories(id,server_id,name,position) VALUES ('c1','s1','General',0);
+INSERT INTO channels(id,server_id,name,type,position) VALUES ('t1','s1','general','text',0);
+INSERT INTO messages(id,channel_id,user_id,content,created_at) SELECT 'h'||g,'t1','${id("owner")}','history '||g, now() - make_interval(secs => 100-g) FROM generate_series(1,60) g;`);
+  for (let i = 0; i < 300 && q("SELECT count(*) FROM channel_delivery_outbox WHERE published_at IS NULL") !== "0"; i++) await sleep(200);
+
+  // A small pool and cold caches.
+  await h.restart({ POSTGRES_MAX_OPEN_CONNS: POOL_OPEN });
+
+  // Park one request on a table lock: it keeps one connection until the
+  // lock goes.
+  const url = JSON.parse(readFileSync(join(h.runDir, "hichat-e2e-postgres.json"), "utf8")).url;
+  const dbName = new URL(url.replace(/^postgres(ql)?:/, "http:")).pathname.slice(1);
+  lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-v", "ON_ERROR_STOP=1"], { stdio: ["pipe", "ignore", "inherit"] });
+  lock.stdin.write("BEGIN;\nLOCK TABLE server_stickers IN ACCESS EXCLUSIVE MODE;\n");
+  const locked = "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='server_stickers' AND l.mode='AccessExclusiveLock' AND l.granted";
+  for (let i = 0; i < 100 && q(locked) !== "1"; i++) await sleep(100);
+  const parked = fetch(`${base}/api/servers/s1/stickers`, { headers: as("owner") }).then(async (r) => [r.status, count((await r.json()).data)], (e) => `error ${e.cause?.code ?? e.message}`);
+  const waiting = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='hichat' AND wait_event_type='Lock'";
+  for (let i = 0; i < 100 && q(waiting) !== "1"; i++) await sleep(100);
+  out.parked = q(waiting);
+
+  const history = "/api/servers/s1/channels/t1/messages";
+  const steps = {
+    servers: () => timed("GET", "/api/servers", undefined, as("alice")),
+    serversAgain: () => timed("GET", "/api/servers", undefined, as("alice")),
+    history: () => timed("GET", `${history}?limit=50`, undefined, as("alice")),
+    historyAfter: () => timed("GET", `${history}?after=h10&limit=5`, undefined, as("bob")),
+    historyAround: () => timed("GET", `${history}?around=h30&limit=10`, undefined, as("bob")),
+    historyNoAnchor: () => timed("GET", `${history}?around=nope`, undefined, as("bob")),
+    permAllowed: () => timed("GET", "/api/servers/s1/bans", undefined, as("erin")),
+    permRefused: () => timed("GET", "/api/servers/s1/bans", undefined, as("dave")),
+    permAdmin: () => timed("GET", "/api/servers/s1/livekit", undefined, as("owner")),
+    stranger: () => timed("GET", `${history}?limit=50`, undefined, as("carol")),
+    strangerPerm: () => timed("GET", "/api/servers/s1/bans", undefined, as("carol")),
+    me: () => timed("GET", "/api/users/me", undefined, as("bob")),
+    channels: () => timed("GET", "/api/servers/s1/channels", undefined, as("bob")),
+    send: () => timed("POST", history, JSON.stringify({ content: "one" }), as("alice")),
+    sendKeyed: () => timed("POST", history, JSON.stringify({ content: "two", client_message_id: "k1" }), as("alice")),
+    sendReplayed: () => timed("POST", history, JSON.stringify({ content: "two", client_message_id: "k1" }), as("alice")),
+    sendReply: () => timed("POST", history, JSON.stringify({ content: "re <@" + id("bob") + ">", reply_to_id: "h60" }), as("alice")),
+    sendStranger: () => timed("POST", history, JSON.stringify({ content: "no" }), as("carol")),
+    botServers: () => timed("GET", "/api/servers", undefined, bot),
+    botHistory: () => timed("GET", `${history}?limit=5`, undefined, bot),
+    botPermRefused: () => timed("GET", "/api/servers/s1/bans", undefined, bot),
+    botSend: () => timed("POST", history, JSON.stringify({ content: "from the bot" }), bot),
+    badToken: () => timed("GET", "/api/servers", undefined, { Authorization: "Bearer nope" }),
+  };
+  for (const [name, step] of Object.entries(steps)) out[name] = sum(await step());
+
+  // The body arrives late; the other request must not wait for it.
+  const other = async () => sum(await timed("GET", "/api/servers", undefined, as("bob")));
+  out.lateBodyRefused = await lateBody(history, JSON.stringify({ content: "x".repeat(600) }), as("carol"), other);
+  out.lateBodySent = await lateBody(history, JSON.stringify({ content: "late" }), as("bob"), other);
+
+  // Everything at once, on the one free connection. The sends are left out
+  // of the second round: the send limiter is not what is measured here.
+  const burst = Object.entries(steps).filter(([name]) => !/^send|^botSend/.test(name));
+  const all = await Promise.all([...burst, ...burst].map(async ([name, step]) => [name, sum(await step())]));
+  out.burst = all.map(([name, r]) => `${name}: ${JSON.stringify(r)}`);
+
+  lock.stdin.end("ROLLBACK;\n");
+  await new Promise((r) => lock.on("close", r));
+  lock = null;
+  out.parkedAnswer = await parked;
+  out.messages = anon(q("SELECT string_agg(content, '|' ORDER BY created_at, id) FROM messages WHERE id NOT LIKE 'h%'"));
+  out.tables = h.tables();
+} catch (e) {
+  out.error = String(e.stack || e);
+}
+if (lock) lock.kill();
+h.done(out);

@@ -110,6 +110,23 @@ pub async fn pool(
         .await
 }
 
+/// A connection checked out of the pool.
+pub type Conn = sqlx::pool::PoolConnection<sqlx::Postgres>;
+
+/// The connection the request already holds, or a checkout. sqlx pings a
+/// connection every time it goes back to the pool, so each checkout costs a
+/// round trip Go does not pay. The gates therefore read on one connection
+/// and hand it to the handlers whose route asks for it
+/// (`routes::Route::gate_conn`); such a handler passes it here in place of
+/// a second checkout. A request authenticated by a bot token arrives
+/// without one.
+pub async fn held_or_acquire(pool: &PgPool, held: Option<Conn>) -> Result<Conn, sqlx::Error> {
+    match held {
+        Some(conn) => Ok(conn),
+        None => pool.acquire().await,
+    }
+}
+
 /// pgx's default ShouldPing: idle for more than one second.
 fn needs_ping(idle: Duration) -> bool {
     idle > Duration::from_secs(1)

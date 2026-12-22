@@ -383,7 +383,9 @@ pub fn invalidate_channel(channel: &str) {
     CHANNEL_PERMS.invalidate_channel(channel);
 }
 
-/// PermissionMiddleware.resolveEffectivePerms: the gate's cached read.
+/// PermissionMiddleware.resolveEffectivePerms: the gate's cached read, with
+/// its own checkout on a miss. This is for a caller that holds no connection
+/// (the bot path); one that does must use `server_permissions_on`.
 pub async fn server_permissions(pool: &PgPool, user: &str, server: &str) -> Result<i64, PermError> {
     SERVER_PERMS
         .resolve(user, server, || async {
@@ -392,6 +394,32 @@ pub async fn server_permissions(pool: &PgPool, user: &str, server: &str) -> Resu
             Ok(roles.iter().fold(0, |acc, r| acc | r.permissions))
         })
         .await
+}
+
+/// `server_permissions` on a connection the caller already holds. The gate
+/// has one checked out for its whole chain, and a second checkout from
+/// inside it would wait on the pool while holding the first: with as many
+/// such requests as the pool has connections, none could go on until the
+/// acquire timeout.
+pub async fn server_permissions_on(
+    conn: &mut PgConnection,
+    user: &str,
+    server: &str,
+) -> Result<i64, PermError> {
+    for _ in 0..3 {
+        let revision = match SERVER_PERMS.probe(user, server) {
+            Ok(bits) => return Ok(bits),
+            Err(rev) => rev,
+        };
+        let roles = crate::servers::repo::member_roles(conn, user, server)
+            .await
+            .map_err(PermError::Db)?;
+        let bits = roles.iter().fold(0, |acc, r| acc | r.permissions);
+        if SERVER_PERMS.publish(user, server, revision, bits) {
+            return Ok(bits);
+        }
+    }
+    Err(PermError::Superseded)
 }
 
 /// cachingPermResolver.ResolveChannelPermissions.
