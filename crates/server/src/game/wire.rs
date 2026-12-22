@@ -9,7 +9,6 @@
 
 use super::recipe::{self, Recipe};
 use crate::gojson::{self, Value};
-use crate::goresp::json_string;
 
 /// json.Marshal of the `any` that json.Unmarshal made of `raw`; None when
 /// that decode fails (a number out of the float64 range).
@@ -18,45 +17,9 @@ pub fn remarshal(raw: Option<&str>) -> Option<String> {
         return Some("null".into());
     };
     let value = gojson::parse_document(raw.as_bytes())?;
-    let mut out = String::new();
-    write(&value, &mut out)?;
-    Some(out)
-}
-
-fn write(v: &Value, out: &mut String) -> Option<()> {
-    match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Num(n) => out.push_str(&go_float(n.parse::<f64>().ok().filter(|f| f.is_finite())?)),
-        Value::Str(s) => out.push_str(&json_string(s)),
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write(item, out)?;
-            }
-            out.push(']');
-        }
-        Value::Object(members) => {
-            let mut map: std::collections::BTreeMap<&str, &Value> = Default::default();
-            for (k, v) in members {
-                map.insert(k, v);
-            }
-            out.push('{');
-            for (i, (k, v)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&json_string(k));
-                out.push(':');
-                write(v, out)?;
-            }
-            out.push('}');
-        }
-    }
-    Some(())
+    value
+        .into_any()
+        .to_text(|n| Some(go_float(n.parse::<f64>().ok().filter(|f| f.is_finite())?)))
 }
 
 /// encoding/json's float64 encoder: 'f' with the shortest digits, 'e' for

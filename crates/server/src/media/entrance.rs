@@ -212,7 +212,7 @@ pub(crate) fn validate_preset(raw: &[u8]) -> Option<String> {
 fn stored_preset(text: &str) -> Option<String> {
     let members = match gojson::parse_document(text.as_bytes())? {
         Value::Object(m) => m,
-        Value::Null => Vec::new(),
+        Value::Null => Default::default(),
         _ => return None,
     };
     let mut ints = [0i64; 5];

@@ -7,7 +7,7 @@
 use super::Voice;
 use crate::admin::applog::Level;
 use crate::auth::handlers::read_body;
-use crate::gojson::{self, Value};
+use crate::gojson::{self, Members, Value};
 use crate::goresp::error_message;
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
@@ -237,7 +237,7 @@ struct Event {
     created_at: i64,
 }
 
-fn obj_fields(v: Value) -> Option<Option<Vec<(String, Value)>>> {
+fn obj_fields(v: Value) -> Option<Option<Members>> {
     match v {
         Value::Null => Some(None),
         Value::Object(m) => Some(Some(m)),

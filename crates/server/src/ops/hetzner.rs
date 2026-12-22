@@ -548,28 +548,33 @@ fn go_g(f: f64) -> String {
 /// fmt's %v of a decoded JSON value (`any` holding nil, bool, float64,
 /// string, []any or map[string]any).
 fn go_v(v: &Value) -> String {
-    match v {
-        Value::Null => "<nil>".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Str(s) => s.clone(),
-        Value::Num(literal) => literal.parse::<f64>().map_or(literal.clone(), go_g),
-        Value::Array(items) => {
-            let parts: Vec<String> = items.iter().map(go_v).collect();
-            format!("[{}]", parts.join(" "))
+    use gojson::Step;
+    let mut out = String::new();
+    let mut after = false;
+    // The last duplicate wins; fmt prints a map's keys sorted.
+    for step in v.clone().into_any().steps() {
+        if after && !matches!(step, Step::EndArray | Step::EndObject) {
+            out.push(' ');
         }
-        Value::Object(members) => {
-            // The last duplicate wins; fmt prints a map's keys sorted.
-            let mut map: std::collections::BTreeMap<&str, &Value> = Default::default();
-            for (k, v) in members {
-                map.insert(k, v);
+        after = !matches!(step, Step::Array | Step::Object | Step::Key(_));
+        match step {
+            Step::Null => out.push_str("<nil>"),
+            Step::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            Step::Str(s) => out.push_str(s),
+            Step::Num(n) => match n.parse::<f64>() {
+                Ok(f) => out.push_str(&go_g(f)),
+                Err(_) => out.push_str(n),
+            },
+            Step::Array => out.push('['),
+            Step::EndArray | Step::EndObject => out.push(']'),
+            Step::Object => out.push_str("map["),
+            Step::Key(k) => {
+                out.push_str(k);
+                out.push(':');
             }
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{k}:{}", go_v(v)))
-                .collect();
-            format!("map[{}]", parts.join(" "))
         }
     }
+    out
 }
 
 /// serverMetricsTimeSeriesFromSchema.

@@ -127,7 +127,6 @@ fn config_fatal(err: &str) -> ! {
 fn main() {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(gojson::WORKER_STACK)
         .build()
         .expect("runtime")
         .block_on(run());

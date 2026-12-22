@@ -7,7 +7,7 @@
 
 use super::{Media, MediaResult, internal};
 use crate::epoch_micros;
-use crate::gojson::{self, Value};
+use crate::gojson::{self, Members, Value};
 use crate::goresp::{self, GoError, Obj, json_string};
 use crate::gotime::rfc3339_nano;
 use crate::ratelimit::format_retry_message;
@@ -195,7 +195,7 @@ fn canonical_hex(s: &str) -> Option<String> {
 
 fn stops(v: Option<&Value>, min: usize, max: usize) -> Option<Vec<String>> {
     let list = match v? {
-        Value::Null => Vec::new(),
+        Value::Null => Default::default(),
         Value::Array(items) => items.clone(),
         _ => return None,
     };
@@ -1170,9 +1170,9 @@ impl EquipRequest {
 
 /// decodeCosmeticBody's top level: the whole body one value (an object or
 /// null) and nothing after it; None is ErrCosmeticRequestInvalid.
-fn body_members(body: &[u8]) -> Option<Vec<(String, Value)>> {
+fn body_members(body: &[u8]) -> Option<Members> {
     match whole_value(body)? {
-        Value::Null => Some(Vec::new()),
+        Value::Null => Some(Members::default()),
         Value::Object(m) => Some(m),
         _ => None,
     }

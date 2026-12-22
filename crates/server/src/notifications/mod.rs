@@ -98,6 +98,14 @@ impl Notifications {
         for row in rows.iter().take(limit as usize) {
             items.push(scan_row(row).map_err(|e| internal("failed to scan notification", e))?);
         }
+        // A payload is a json.RawMessage: pkg.JSON answers 500 for one too deep
+        // to write inside the response, the page and its array.
+        if !items
+            .iter()
+            .all(|n| crate::gojson::marshals_within(n.as_bytes(), 3))
+        {
+            return Err(internal("write notifications", "exceeded max depth"));
+        }
         Ok(Obj::new()
             .raw("notifications", &format!("[{}]", items.join(",")))
             .bool("has_more", has_more)
