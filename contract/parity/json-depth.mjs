@@ -7,16 +7,17 @@
 //   that fills it) and verify-email (4 KiB);
 // - with one: preferences (64 KiB + 1 KiB), showcase (64 KiB), the music
 //   play body (64 KiB), client-log (16 KiB), logout-all (8 KiB);
+// - access tokens with a deep header or claims;
 // - text frames to the hub (32 KiB), as `d` of a heartbeat and of p2p_signal;
 // - a stored preferences document, read back, merged into and read by the
 //   profile of another user, and a stored notification payload: no request
 //   can store either (Validate knows every key), so SQL does;
-// - 200 of these requests at once.
+// - 300 of these requests at once.
 //
 // Run once per server and diff.
 // Usage: node contract/parity/json-depth.mjs <server-exe> <port>
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
-// JSON_DEPTH_SAMPLE: a command run with the server's pid around the parallel part, for
+// JSON_DEPTH_SAMPLE: a command run with the pid around the parallel part, for
 // memory figures (stderr, not compared).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -101,6 +102,18 @@ try {
     }
   }
 
+  // A token's header and claims, which are read before its signature is. In
+  // Rust serde_json refuses them past 128 levels and Go does not, but only a
+  // holder of the key can sign one: without it both answer 401.
+  const b64 = (t) => Buffer.from(t).toString("base64url");
+  for (const depth of [100, 200, 5000]) {
+    const deep = shapes.arrays(depth);
+    for (const [what, head, claims] of [["header", `{"alg":"HS256","zz":${deep}}`, '{"user_id":"x"}'], ["claims", '{"alg":"HS256"}', `{"iss":"k","zz":${deep}}`]]) {
+      const token = `${b64(head)}.${b64(claims)}.${b64("x".repeat(32))}`;
+      out[`bearer ${what} ${depth}`] = await send("GET", "/api/users/me", undefined, { authorization: `Bearer ${token}` });
+    }
+  }
+
   // The largest class filled: many values at the limit side by side, and
   // nothing but brackets.
   const wide = `{"zz":[${Array(Math.floor((8 << 20) / 20000) - 1).fill(shapes.arrays(9998)).join(",")}]}`;
@@ -159,7 +172,11 @@ try {
   }
   q(`DELETE FROM notifications; UPDATE user_preferences SET data=$json$${doc(9998, shapes.mixed)}$json$ WHERE user_id='${id("alice")}'`);
 
-  // 200 at once.
+  // The keys in the order an update writes them, so that every read below
+  // is the same text whenever it runs.
+  await send("PATCH", "/api/users/me/preferences", '{"data":{"theme":"old"}}', as("alice"));
+
+  // 300 at once.
   const sample = (when) => {
     if (!process.env.JSON_DEPTH_SAMPLE) return;
     const [cmd, ...args] = process.env.JSON_DEPTH_SAMPLE.split(" ");
@@ -168,11 +185,13 @@ try {
   sample("before the parallel part");
   const kinds = Object.keys(shapes);
   for (let round = 0; round < (process.env.JSON_DEPTH_SAMPLE ? 10 : 1); round++) {
-    const got = await Promise.all(Array.from({ length: 200 }, async (_, i) => {
+    const got = await Promise.all(Array.from({ length: 300 }, async (_, i) => {
       const make = shapes[kinds[i % 4]], depth = [6000, 9999, 10000, 10001][(i >> 2) % 4];
       switch (i % 5) {
         case 0: return [i, await send("GET", "/api/users/me/preferences", undefined, as("alice"))];
-        case 1: return [i, await send("PATCH", "/api/users/me/preferences", routes["preferences known"][2](depth, make), as("alice"))];
+        // Half of them are written over the deep document, more than the
+        // pool has connections.
+        case 1: return [i, await send("PATCH", "/api/users/me/preferences", i % 2 ? '{"data":{"theme":"old"}}' : routes["preferences known"][2](depth, make), as("alice"))];
         default: return [i, await send("POST", i % 2 ? "/api/auth/login" : "/api/auth/register", `{"zz":${make(depth - 1)}}`)];
       }
     }));

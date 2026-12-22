@@ -200,6 +200,10 @@ impl Users {
             viewers = Self::audience_viewers(&mut conn, user, &[old, new]).await?;
         }
         let (data, updated) = Self::upsert_preferences(&mut conn, user, partial).await?;
+        // Go's transaction has given its connection back here. PolicyChanged
+        // takes one of its own: as many updates as the pool has connections
+        // would each hold one and wait for another.
+        drop(conn);
         // GameActivityService.PolicyChanged, before the broadcasts.
         crate::game::policy_changed(user, crate::game::Cx::request()).await;
         let changed = Obj::new().str("user_id", user).finish();
