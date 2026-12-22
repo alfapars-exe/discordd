@@ -902,7 +902,12 @@ impl Writer {
         }
         let addrs = self.0.addrs;
         let r = match io.as_mut() {
-            None => Err(addrs.op("write", "use of closed network connection")),
+            // After Conn.Close gorilla fails at SetWriteDeadline: an
+            // OpError "set" with the local address alone.
+            None => Err(match addrs.local {
+                Some(l) => format!("set tcp {l}: use of closed network connection"),
+                None => "set tcp: use of closed network connection".to_string(),
+            }),
             Some(w) => match w.write_all(bytes).await {
                 Ok(()) => w.flush().await.map_err(|e| addrs.op("write", &io_text(&e))),
                 Err(e) => Err(addrs.op("write", &io_text(&e))),
@@ -2003,7 +2008,11 @@ mod tests {
 
     /// A writer over one end of a pipe, and the other end.
     fn pipe_writer() -> (Writer, tokio::io::DuplexStream) {
-        let (a, b) = tokio::io::duplex(1 << 20);
+        pipe_writer_sized(1 << 20)
+    }
+
+    fn pipe_writer_sized(size: usize) -> (Writer, tokio::io::DuplexStream) {
+        let (a, b) = tokio::io::duplex(size);
         let io: BoxIo = Box::new(a);
         let (_r, w) = tokio::io::split(io);
         let (closed, _) = watch::channel(false);
@@ -2056,10 +2065,14 @@ mod tests {
     /// transport's lock around WriteMessage, so messages sent at once from
     /// many tasks never interleave their frames; a pong (WriteControl) may
     /// go between two frames of one message, as gorilla allows.
-    #[tokio::test]
+    ///
+    /// The pipe holds 1 KiB, so every frame write waits for the reader in
+    /// the middle and the writers really overlap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_messages_do_not_interleave() {
-        let (writer, mut peer) = pipe_writer();
+        let (writer, mut peer) = pipe_writer_sized(1024);
         let messages: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 3 * WRITE_CHUNK + 7]).collect();
+        let reader = tokio::spawn(async move { client_frames(&mut peer, 8 * 4 + 1).await });
         let mut tasks = Vec::new();
         for m in messages.clone() {
             let w = writer.clone();
@@ -2072,7 +2085,7 @@ mod tests {
         for t in tasks {
             t.await.unwrap().unwrap();
         }
-        let frames = client_frames(&mut peer, 8 * 4 + 1).await;
+        let frames = reader.await.unwrap();
         let mut got: Vec<Vec<u8>> = Vec::new();
         let mut current: Option<Vec<u8>> = None;
         for (fin, op, p) in frames {
@@ -2099,32 +2112,44 @@ mod tests {
         assert_eq!(got, messages);
     }
 
-    /// gorilla's write: the first write error is sticky and has net.Conn's
-    /// `write tcp L->R:` form; after a close goes out every write is
-    /// "websocket: close sent" (conn.go write / writeFatal).
+    /// tools/lk-signal-vectors.go writeErrors: gorilla's write errors on a
+    /// real connection. After a close frame every write is "websocket:
+    /// close sent"; after Conn.Close every write fails at SetWriteDeadline
+    /// with the same sticky text.
     #[tokio::test]
     async fn write_errors_are_sticky_like_gorilla() {
+        let want: Vec<Vec<String>> = VECTORS
+            .lines()
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .filter(|f| f[0] == "write-err")
+            .map(|f| f[2..5].iter().map(|h| text(h)).collect())
+            .collect();
+        assert_eq!(want.len(), 2);
+        let masked = |r: Result<(), String>| {
+            r.err()
+                .unwrap_or_default()
+                .replace("127.0.0.1:1", "LOCAL")
+                .replace("127.0.0.1:2", "REMOTE")
+        };
+
         let (writer, peer) = pipe_writer();
-        writer
-            .write_control(CLOSE, &1000u16.to_be_bytes())
-            .await
-            .unwrap();
-        assert_eq!(writer.write_binary(b"x").await.unwrap_err(), ERR_CLOSE_SENT);
-        assert_eq!(
-            writer.write_control(PING, b"").await.unwrap_err(),
-            ERR_CLOSE_SENT
-        );
+        let got = vec![
+            masked(writer.write_control(CLOSE, &1000u16.to_be_bytes()).await),
+            masked(writer.write_binary(b"x").await),
+            masked(writer.write_control(PING, b"").await),
+        ];
+        assert_eq!(got, want[0]);
         drop(peer);
 
         let (writer, peer) = pipe_writer();
         writer.close().await;
+        let got = vec![
+            String::new(),
+            masked(writer.write_binary(b"x").await),
+            masked(writer.write_control(CLOSE, &1000u16.to_be_bytes()).await),
+        ];
+        assert_eq!(got, want[1]);
         drop(peer);
-        let e = writer.write_binary(b"x").await.unwrap_err();
-        assert_eq!(
-            e,
-            "write tcp 127.0.0.1:1->127.0.0.1:2: use of closed network connection"
-        );
-        assert_eq!(writer.write_control(CLOSE, b"").await.unwrap_err(), e);
     }
 
     /// Request.Write's header values (the ws token-crlf and token-empty
@@ -2133,6 +2158,128 @@ mod tests {
     fn header_values_like_go() {
         assert_eq!(wire_header_value("Bearer  a\r\nb\t"), "Bearer  a  b");
         assert_eq!(wire_header_value("Bearer "), "Bearer");
+    }
+
+    /// Masks what changes from one connection to the next in a summary:
+    /// the room's name, the sids, the node id and the SIF trailer.
+    fn live_mask(s: &str, room: &str) -> String {
+        let s = s.replace(room, "ROOM");
+        let mut out = String::new();
+        let mut rest = s.as_str();
+        while let Some((i, n)) = ["RM_", "PA_", "ND_", "sif_trailer="]
+            .iter()
+            .filter_map(|p| rest.find(p).map(|i| (i, p.len())))
+            .min()
+        {
+            out.push_str(&rest[..i + n]);
+            rest = &rest[i + n..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(rest.len());
+            out.push('*');
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The live check (ignored: it needs a LiveKit server). With the
+    /// server of tools/lk-signal-vectors.go's `live` command running and
+    /// that command's output in LK_LIVE_GO, the bot's join, messages,
+    /// leave and validate (good and bad token) against the same server
+    /// must match Go's: the join and the leave masked, the kinds of
+    /// messages, the validate texts (the token masked). LK_LIVE_URL,
+    /// LK_LIVE_KEY and LK_LIVE_SECRET name the server; the bot joins
+    /// LK_LIVE_ROOM, LK_LIVE_GO_ROOM is the room Go joined.
+    #[tokio::test]
+    #[ignore]
+    async fn live_livekit_like_go() {
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let (url, key, secret) = (
+            env("LK_LIVE_URL"),
+            env("LK_LIVE_KEY"),
+            env("LK_LIVE_SECRET"),
+        );
+        let (room, go_room) = (env("LK_LIVE_ROOM"), env("LK_LIVE_GO_ROOM"));
+        let go = std::fs::read_to_string(env("LK_LIVE_GO")).unwrap();
+        let field = |tag: &str| -> Vec<Vec<String>> {
+            go.lines()
+                .map(|l| l.trim_end_matches('\r').split('\t').collect::<Vec<_>>())
+                .filter(|f| f[0] == tag)
+                .map(|f| f[1..].iter().map(|h| text(h)).collect())
+                .collect()
+        };
+        let token = |secret: &str| {
+            let grant = crate::voice::livekit::VideoGrant {
+                room_join: true,
+                room: room.clone(),
+                ..Default::default()
+            };
+            crate::voice::livekit::access_token(&key, secret, "music-bot", "", &grant, 3600)
+                .unwrap()
+        };
+        let dialer = Dialer {
+            proxies: Proxies::None,
+            ..Dialer::default()
+        };
+        let ws_url = super::super::url::join_url(&url).unwrap();
+        let deadline = Some(Instant::now() + Duration::from_secs(10));
+        let Conn { mut reader, writer } = dialer
+            .dial(&ws_url, &token(&secret), deadline)
+            .await
+            .unwrap();
+        let (op, p) = reader.read_message().await.unwrap();
+        let mut msgs = vec![summary(&decode(op, &p).unwrap())];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let worker = tokio::spawn(async move {
+            while let Ok((op, p)) = reader.read_message().await {
+                let Ok(r) = decode(op, &p) else { return };
+                let _ = tx.send(summary(&r));
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        writer
+            .write_binary(&proto::leave(CLIENT_INITIATED))
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
+        writer.close().await;
+        while let Ok(m) = rx.try_recv() {
+            msgs.push(m);
+        }
+        let want: Vec<String> = field("live-msg")
+            .into_iter()
+            .map(|f| f[0].clone())
+            .collect();
+        // Which messages come, not how many trickles or in which order the
+        // server's goroutines sent them.
+        let kinds = |v: &[String]| {
+            let mut k: Vec<String> = v
+                .iter()
+                .map(|m| m.split([' ', '\n']).next().unwrap_or("").to_string())
+                .collect();
+            k.sort();
+            k.dedup();
+            k
+        };
+        assert_eq!(
+            live_mask(&msgs[0], &room),
+            live_mask(&want[0], &go_room),
+            "join"
+        );
+        assert_eq!(msgs.last(), want.last(), "leave");
+        assert_eq!(kinds(&msgs), kinds(&want), "kinds");
+        let ok = super::super::validate::validate(url.clone(), token(&secret)).await;
+        let go_ok = &field("live-validate-ok")[0];
+        assert_eq!(ok.err().map(|e| e.text).unwrap_or_default(), go_ok[0]);
+        let bad_token = token(&format!("{secret}x"));
+        let bad = super::super::validate::validate(url, bad_token.clone()).await;
+        let go_bad = &field("live-validate-bad")[0];
+        assert_eq!(
+            bad.unwrap_err().text.replace(&bad_token, "TOKEN"),
+            go_bad[0].replace(&go_bad[1], "TOKEN")
+        );
+        println!("live: {} messages, kinds {:?}", msgs.len(), kinds(&msgs));
     }
 
     /// The join frame of the Go tool's fake (taken from the "ok" scenario's

@@ -40,6 +40,7 @@
 //	json <name> <hex protojson text> <hex error or empty> <hex summary when ok>
 //	proxy-addr, socks*: see proxyAddrs and socksScenarios
 //	tls-eof: see tlsEOF
+//	write-err: see writeErrors
 package main
 
 import (
@@ -73,6 +74,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	protosignalling "github.com/livekit/protocol/signalling"
@@ -216,6 +218,15 @@ func requests() {
 		PublishTracks: []*livekit.TrackPublishedResponse{{Cid: "TR_AMkqhUTrVQ8a", Track: &parsed}},
 	}}}
 	line("tinfo", hx(ti), hx(mustMarshal(ss)))
+	// The same with an unknown group too (field 101 holding field 1 = 1):
+	// proto.Unmarshal keeps it whole and Marshal writes it back as read.
+	tg := append(append([]byte{}, ti...), 0xab, 0x06, 0x08, 0x01, 0xac, 0x06)
+	var parsedG livekit.TrackInfo
+	if err := proto.Unmarshal(tg, &parsedG); err != nil {
+		panic(err)
+	}
+	ss.GetSyncState().PublishTracks[0].Track = &parsedG
+	line("tinfo", hx(tg), hx(mustMarshal(ss)))
 }
 
 func participant(sid, identity string, tracks ...*livekit.TrackInfo) *livekit.ParticipantInfo {
@@ -1746,6 +1757,137 @@ func tlsEOF() {
 	line("tls-eof", hx(first), hs(err.Error()))
 }
 
+// The live check against a real LiveKit server (not part of the vectors):
+// `live <http url> <key> <secret> <room>` joins <room> as "music-bot"
+// through the SDK's transport, prints every message's summary, sends a
+// leave, and prints validate's result for the good token and for a token
+// signed with the wrong secret. The Rust side is ws.rs's ignored
+// live_livekit_like_go, run in another room; the two outputs are compared
+// after masking (the room, the sids, a token in a text).
+//
+//	live-msg <hex summary>
+//	live-validate-ok <hex error or empty>
+//	live-validate-bad <hex error> <hex the token sent>
+func live(u, key, secret, room string) {
+	tok := func(sec string) string {
+		at := auth.NewAccessToken(key, sec)
+		at.SetIdentity("music-bot").SetValidFor(time.Hour).SetVideoGrant(&auth.VideoGrant{RoomJoin: true, Room: room})
+		t, err := at.ToJWT()
+		if err != nil {
+			panic(err)
+		}
+		return t
+	}
+	h := &nopHandler{got: make(chan struct{}, 64)}
+	ch := &closeHandler{closed: make(chan struct{})}
+	tr := newTransport(h, ch)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	err := tr.Join(ctx, u, tok(secret), signalling.ConnectParams{AutoSubscribe: true}, nil, webrtc.SessionDescription{})
+	cancel()
+	if err != nil {
+		panic(err)
+	}
+	tr.Start()
+	time.Sleep(2 * time.Second)
+	leave := &livekit.SignalRequest{Message: &livekit.SignalRequest_Leave{Leave: &livekit.LeaveRequest{Reason: livekit.DisconnectReason_CLIENT_INITIATED}}}
+	if err := tr.SendMessage(leave); err != nil {
+		panic(err)
+	}
+	select {
+	case <-ch.closed:
+	case <-time.After(5 * time.Second):
+	}
+	tr.Close()
+	h.mu.Lock()
+	for _, m := range h.msgs {
+		line("live-msg", hs(m))
+	}
+	h.mu.Unlock()
+	sig := signalling.NewSignalling(signalling.SignallingParams{Logger: logger.GetLogger()})
+	for _, c := range []struct{ name, secret string }{{"live-validate-ok", secret}, {"live-validate-bad", secret + "x"}} {
+		t := tok(c.secret)
+		req, err := sig.HTTPRequestForValidate(context.Background(), lksdk.Version, lksdk.PROTOCOL, u, t, &signalling.ConnectParams{AutoSubscribe: true}, "")
+		if err != nil {
+			panic(err)
+		}
+		// engine.go validate, as RTCEngine runs it.
+		resp, err := http.DefaultClient.Do(req)
+		text := ""
+		if err != nil {
+			text = err.Error()
+		} else if resp.StatusCode != http.StatusOK {
+			switch resp.StatusCode {
+			case http.StatusUnauthorized:
+				text = "unauthorized: "
+			case http.StatusNotFound:
+				text = "not found"
+			case http.StatusServiceUnavailable:
+				text = "unavailable: "
+			}
+			if resp.StatusCode != http.StatusNotFound {
+				if body, err := io.ReadAll(resp.Body); err == nil {
+					text += sig.DecodeErrorResponse(body)
+				}
+			}
+			resp.Body.Close()
+		}
+		line(c.name, hs(text), hs(t))
+	}
+}
+
+// gorilla's write errors on a real connection (conn.go write, writeFatal):
+// after a close frame went out, and after Conn.Close. The connection's
+// addresses are masked as LOCAL and REMOTE; an empty field is no error.
+//
+//	write-err <name> <hex first write> <hex then a message> <hex then a control frame>
+func writeErrors() {
+	up := websocket.Upgrader{}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	go srv.Serve(ln)
+	defer srv.Close()
+	d := websocket.Dialer{}
+	dial := func() *websocket.Conn {
+		c, _, err := d.Dial("ws://"+ln.Addr().String()+"/", nil)
+		if err != nil {
+			panic(err)
+		}
+		return c
+	}
+	text := func(c *websocket.Conn, err error) string {
+		if err == nil {
+			return ""
+		}
+		s := strings.ReplaceAll(err.Error(), c.LocalAddr().String(), "LOCAL")
+		return strings.ReplaceAll(s, c.RemoteAddr().String(), "REMOTE")
+	}
+	dl := time.Now().Add(time.Second)
+	c := dial()
+	e0 := c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), dl)
+	e1 := c.WriteMessage(websocket.BinaryMessage, []byte("x"))
+	e2 := c.WriteControl(websocket.PingMessage, nil, dl)
+	line("write-err", "after-close-frame", hs(text(c, e0)), hs(text(c, e1)), hs(text(c, e2)))
+	c.Close()
+	c = dial()
+	c.Close()
+	e1 = c.WriteMessage(websocket.BinaryMessage, []byte("x"))
+	e2 = c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), dl)
+	line("write-err", "after-conn-close", hs(""), hs(text(c, e1)), hs(text(c, e2)))
+}
+
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -1754,6 +1896,9 @@ func main() {
 			return
 		case "schema":
 			schema()
+			return
+		case "live":
+			live(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
 			return
 		}
 	}
@@ -1767,4 +1912,5 @@ func main() {
 	proxyAddrs()
 	socksScenarios()
 	tlsEOF()
+	writeErrors()
 }

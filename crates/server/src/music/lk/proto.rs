@@ -1827,7 +1827,22 @@ pub(crate) mod tests {
     /// echoed in a SyncState as Go re-marshals it: unknown fields last.
     #[test]
     fn sync_state_echoes_unknown_track_fields_like_go() {
-        let l = &lines("tinfo")[0];
+        let all = lines("tinfo");
+        assert_eq!(all.len(), 2);
+        // The second has an unknown group, written back as it was read.
+        for l in &all[1..] {
+            let s = SyncState {
+                answer: Some(sd("answer", ANSWER)),
+                subscription: Some(UpdateSubscription::default()),
+                publish_tracks: vec![(
+                    "TR_AMkqhUTrVQ8a".into(),
+                    Some(TrackInfo::parse(unhex(l[1]))),
+                )],
+                ..SyncState::default()
+            };
+            assert_eq!(hexs(&sync_state(&s).unwrap()), hexs(&unhex(l[2])));
+        }
+        let l = &all[0];
         let raw = unhex(l[1]);
         let s = SyncState {
             answer: Some(sd("answer", ANSWER)),
