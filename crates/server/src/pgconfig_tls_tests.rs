@@ -1,0 +1,207 @@
+//! The connection as it is really opened, against a server in this process
+//! that speaks as much PostgreSQL as a connect needs. Every certificate and
+//! key is made when the test runs.
+
+use super::*;
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use sqlx::Connection;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let content = parts.concat();
+    let mut out = vec![tag];
+    match content.len() {
+        n @ 0..=0x7f => out.push(n as u8),
+        n @ 0x80..=0xff => out.extend([0x81, n as u8]),
+        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend(content);
+    out
+}
+
+const ED25519: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
+
+/// A certificate and its Ed25519 key.
+struct Identity {
+    subject: Vec<u8>,
+    cert: Vec<u8>,
+    pkcs8: Vec<u8>,
+}
+
+impl Identity {
+    /// Signed by `issuer`, or by itself. The name is `name`, and it is good
+    /// for 127.0.0.1.
+    fn new(name: &str, issuer: Option<&Identity>) -> Identity {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).expect("random");
+        let algorithm = der(0x30, &[ED25519]);
+        let pkcs8 = der(
+            0x30,
+            &[&[2, 1, 0], &algorithm, &der(0x04, &[&der(0x04, &[&seed])])],
+        );
+        let sign = |pkcs8: &[u8]| {
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.to_vec()));
+            rustls::crypto::ring::sign::any_supported_type(&key).expect("key")
+        };
+        let common_name = der(
+            0x30,
+            &[&[0x06, 3, 0x55, 4, 3], &der(0x0c, &[name.as_bytes()])],
+        );
+        let subject = der(0x30, &[&der(0x31, &[&common_name])]);
+        let address = der(0x30, &[&[0x87, 4, 127, 0, 0, 1]]);
+        let mut extensions = der(
+            0x30,
+            &[&[0x06, 3, 0x55, 0x1d, 0x11], &der(0x04, &[&address])],
+        );
+        if issuer.is_none() {
+            let ca = der(0x30, &[&[0x01, 1, 0xff]]);
+            extensions = der(
+                0x30,
+                &[&[0x06, 3, 0x55, 0x1d, 0x13], &[1, 1, 0xff], &der(4, &[&ca])],
+            );
+        }
+        let key = sign(&pkcs8);
+        let spki = key.public_key().expect("public key");
+        let tbs = der(
+            0x30,
+            &[
+                &[0xa0, 3, 2, 1, 2],
+                &[2, 1, 1],
+                &algorithm,
+                issuer.map_or(&subject, |i| &i.subject),
+                &der(
+                    0x30,
+                    &[
+                        &der(0x17, &[b"200101000000Z"]),
+                        &der(0x17, &[b"491231235959Z"]),
+                    ],
+                ),
+                &subject,
+                spki.as_ref(),
+                &der(0xa3, &[&der(0x30, &[&extensions])]),
+            ],
+        );
+        let signature = sign(issuer.map_or(&pkcs8, |i| &i.pkcs8))
+            .choose_scheme(&[rustls::SignatureScheme::ED25519])
+            .expect("scheme")
+            .sign(&tbs)
+            .expect("sign");
+        let cert = der(0x30, &[&tbs, &algorithm, &der(3, &[&[0], &signature])]);
+        Identity {
+            subject,
+            cert,
+            pkcs8,
+        }
+    }
+
+    fn cert_pem(&self) -> String {
+        String::from_utf8(pem_encode("CERTIFICATE", &self.cert)).unwrap()
+    }
+
+    fn key_pem(&self) -> String {
+        String::from_utf8(pem_encode("PRIVATE KEY", &self.pkcs8)).unwrap()
+    }
+}
+
+#[allow(deprecated)]
+fn ring() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// A server on a free port with `identity`'s certificate. It lets everybody
+/// in and then waits for the end of the session.
+async fn server(identity: &Identity) -> u16 {
+    let config = rustls::ServerConfig::builder_with_provider(ring())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(identity.cert.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.pkcs8.clone())),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let mut request = [0; 8];
+                tcp.read_exact(&mut request).await.ok()?;
+                tcp.write_all(b"S").await.ok()?;
+                let mut tls = acceptor.accept(tcp).await.ok()?;
+                let _ = tls.read(&mut [0; 1024]).await.ok()?;
+                // AuthenticationOk, ReadyForQuery (idle).
+                tls.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                    .await
+                    .ok()?;
+                tls.read(&mut [0; 1024]).await.ok()
+            });
+        }
+    });
+    port
+}
+
+fn target(port: u16, ca: &str, client: &Identity) -> Target {
+    let env = [
+        ("HICHAT_PG_CA_PEM", ca.to_string()),
+        ("HICHAT_PG_CERT_PEM", client.cert_pem()),
+        ("HICHAT_PG_KEY_PEM", client.key_pem()),
+    ];
+    connect_options(
+        &format!("postgres://u:p@127.0.0.1:{port}/d?sslmode=verify-full"),
+        |name| Some(env.iter().find(|(n, _)| *n == name)?.1.clone()),
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+async fn connect(target: Target) -> Result<(), sqlx::Error> {
+    crate::db::connect(&target.options).await?.close().await
+}
+
+/// Go's tls.Config.RootCAs holds what sslrootcert holds. `root_store` is the
+/// function sqlx's handshake itself calls (vendor/README.md).
+#[tokio::test]
+async fn only_the_given_authorities_are_trusted() {
+    let (first, second) = (Identity::new("first", None), Identity::new("second", None));
+    let roots = |pem: String| Material::new(pem.as_bytes(), None).unwrap().roots;
+    for (pem, want) in [
+        (first.cert_pem(), vec![&first.subject]),
+        (
+            first.cert_pem() + &second.cert_pem(),
+            vec![&first.subject, &second.subject],
+        ),
+    ] {
+        let given = String::from_utf8(roots(pem)).unwrap().into();
+        let store = sqlx::__rt::root_store(Some(&given)).await.unwrap();
+        let subjects = store.subjects();
+        let subjects: Vec<&[u8]> = subjects.iter().map(|s| s.as_ref()).collect();
+        assert_eq!(subjects, want);
+    }
+    // Without a CA upstream's rule stays. This server always gives one.
+    let store = sqlx::__rt::root_store(None).await.unwrap();
+    assert_eq!(store.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+}
+
+#[tokio::test]
+async fn a_server_of_another_authority_is_refused() {
+    let (ca, other) = (Identity::new("ca", None), Identity::new("other", None));
+    let client = Identity::new("u", Some(&ca));
+    let port = server(&Identity::new("pg", Some(&ca))).await;
+    connect(target(port, &ca.cert_pem(), &client))
+        .await
+        .unwrap();
+    let refused = connect(target(port, &other.cert_pem(), &client)).await;
+    match refused {
+        Err(sqlx::Error::Io(e)) => assert!(matches!(
+            e.get_ref().and_then(|e| e.downcast_ref()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        )),
+        other => panic!("{other:?}"),
+    }
+}

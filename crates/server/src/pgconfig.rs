@@ -23,6 +23,11 @@ use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+// Only the CA given here is trusted for the database: the patched sqlx-core
+// (vendor/README.md) sees to that. With the registry's, which adds the public
+// authorities, this line does not compile.
+const _: fn() = || _ = sqlx::__rt::root_store;
+
 #[derive(Debug)]
 pub struct ConfigError(pub &'static str);
 
@@ -816,6 +821,10 @@ fn pem_decode(data: &[u8]) -> Option<(Block, &[u8])> {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "pgconfig_tls_tests.rs"]
+mod tls_tests;
 
 #[cfg(test)]
 mod tests {

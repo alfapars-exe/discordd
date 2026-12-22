@@ -64,6 +64,10 @@ tokio-tungstenite = { version = "0.29", default-features = false }
 [dev-dependencies]
 hex = "0.4"
 
+# Upstream's source plus a few marked lines: vendor/README.md.
+[patch.crates-io]
+sqlx-core = { path = "vendor/sqlx-core" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
