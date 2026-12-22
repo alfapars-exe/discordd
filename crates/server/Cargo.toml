@@ -31,9 +31,33 @@ webpki-roots = "1"
 regex = { version = "1.13", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 flate2 = "1.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+livekit = { version = "0.10.0", default-features = false, features = ["tokio", "rustls-tls-webpki-roots"] }
+# Already part of livekit's build: its signalling transport, which the
+# music bot wraps (src/music/signal.rs), and the protobuf codec.
+livekit-net = { version = "0.1.4", default-features = false, features = ["native"] }
+livekit-protocol = "0.8.2"
+prost = "0.14.4"
+async-trait = "0.1"
 
 [dev-dependencies]
 hex = "0.4"
+# The stand-in ffmpeg of the music audio tests encodes Ogg/Opus for the Go
+# server (tools/music-audio).
+opus2 = "0.4.0"
+
+# The music audio test tools (contract/parity/music-audio.mjs). The stand-ins
+# carry the names the servers look up on PATH.
+[[example]]
+name = "yt-dlp"
+path = "tools/music-audio/yt-dlp.rs"
+
+[[example]]
+name = "ffmpeg"
+path = "tools/music-audio/ffmpeg.rs"
+
+[[example]]
+name = "music-subscriber"
+path = "tools/music-audio/subscriber.rs"
 
 [profile.release]
 lto = "thin"

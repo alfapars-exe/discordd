@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const MAX_METADATA_BYTES: usize = 4 << 20;
 /// ytDlpStderrTailBytes.
-const YTDLP_TAIL: usize = 8 << 10;
+pub(super) const YTDLP_TAIL: usize = 8 << 10;
 
 /// musicBotErrorReason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +188,7 @@ pub fn last_error_line(tail: &str) -> &str {
 }
 
 /// truncateRunes.
-fn truncate_runes(s: &str, n: usize) -> String {
+pub(super) fn truncate_runes(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
@@ -315,9 +315,7 @@ pub fn search_args(query: &str) -> Vec<String> {
     .collect()
 }
 
-/// playTrackYtdlpArgs (for a MusicMedia implementation).
-// The yt-dlp half of playTrack's pipeline, for a MusicMedia.
-#[allow(dead_code)]
+/// playTrackYtdlpArgs.
 pub fn play_args(url: &str, seek_seconds: u64) -> Vec<String> {
     let mut args: Vec<String> = [
         "--ignore-config",

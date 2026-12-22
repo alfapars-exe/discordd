@@ -96,6 +96,25 @@ pub fn sql_text(unix: i64, local: bool) -> String {
     )
 }
 
+/// json.Marshal of a time.Now() taken now (nanoseconds since the epoch):
+/// RFC 3339 with the fraction trimmed and the local zone's offset, "Z"
+/// when that is zero.
+pub fn rfc3339_now_local(nanos: i128) -> String {
+    let offset = offset_seconds();
+    let shifted = crate::gotime::rfc3339_nanos(nanos + i128::from(offset) * 1_000_000_000);
+    if offset == 0 {
+        return shifted;
+    }
+    let sign = if offset < 0 { '-' } else { '+' };
+    let abs = offset.abs();
+    format!(
+        "{}{sign}{:02}:{:02}",
+        &shifted[..shifted.len() - 1],
+        abs / 3600,
+        abs / 60 % 60
+    )
+}
+
 /// time.Now().Add(-secs) formatted as sql_text in the local zone.
 pub fn local_text_ago(secs: i64) -> String {
     sql_text(now_unix() - secs, true)

@@ -3,7 +3,8 @@
 //! music_requester_privacy.go, music_bot_clock.go, music_worker_lifecycle.go
 //! and the control flow of music_bot_pipeline.go (playLoop, nextTrack,
 //! repeat, seek replay, idle leave). The LiveKit connect and the per-track
-//! audio pipeline are the [`MusicMedia`] boundary.
+//! audio pipeline are behind the [`MusicMedia`] boundary (livekit_media.rs,
+//! pipeline.rs).
 //!
 //! Locks follow Go's order: the channel lifecycle stripe, then the bot's
 //! session lock, then its state lock (`st`, never held across an await);
@@ -13,8 +14,8 @@
 use super::metadata::{self, Failure, Reason};
 use super::repo::{self, Commit, Operation};
 use super::{
-    ConnectRequest, Head, MAX_QUEUE_LEN, MediaRoom, MusicErr, MusicMedia, MusicVoice, Session,
-    State, Track, VoiceState, go_uuid_parse, new_uuid,
+    ConnectErr, ConnectRequest, Head, MAX_QUEUE_LEN, MediaRoom, MusicErr, MusicMedia, MusicVoice,
+    Session, State, Track, VoiceState, go_uuid_parse, new_uuid,
 };
 use crate::goresp::{Sentinel, json_string};
 use sqlx::PgPool;
@@ -253,9 +254,10 @@ impl Bot {
             current_track: st.current.clone(),
             queue: st.queue.clone(),
             is_paused: st.is_paused,
-            // Go marshals time.Now() with the local zone offset; this is UTC.
+            // Go marshals the time.Now() it took at the first sample: the
+            // local zone's offset.
             started_at: st.started_at.map(|t| {
-                crate::gotime::rfc3339_nanos(
+                crate::voice::localtime::rfc3339_now_local(
                     t.duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_nanos() as i128),
                 )
@@ -269,8 +271,6 @@ impl Bot {
 
 /// The handle a [`MediaRoom`] gets for one track: cancellation, the pause
 /// gate and the delivery clock (musicSampleController).
-// Driven by a MusicMedia's audio pipeline; NoMedia never plays.
-#[allow(dead_code)]
 pub struct PlaybackCtl {
     pub cancel: CancelToken,
     bot: Arc<Bot>,
@@ -278,7 +278,6 @@ pub struct PlaybackCtl {
     next: Option<std::time::Instant>,
 }
 
-#[allow(dead_code)]
 impl PlaybackCtl {
     /// musicSampleController.WriteSample: waits for the next frame slot,
     /// holding samples while paused or while `ready` is false, then calls
@@ -349,8 +348,32 @@ impl PlaybackCtl {
         }
     }
 
+    /// The bot flags playTrack reads outside the sample clock.
+    pub fn probe(&self) -> Probe {
+        Probe(self.bot.clone())
+    }
+}
+
+/// What playTrack reads from its bot under bot.mu.
+#[derive(Clone)]
+pub struct Probe(Arc<Bot>);
+
+impl Probe {
+    pub fn channel_id(&self) -> &str {
+        &self.0.channel_id
+    }
+    /// killRequestedLocked.
+    pub fn kill_requested(&self) -> bool {
+        self.0.st().kill_requested(self.0.stopping())
+    }
+    /// skipFlag || stopFlag || stopping: the pipeline was ended on purpose
+    /// (a Seek is not: its kill is reported like a failure).
+    pub fn skipped_or_stopped(&self) -> bool {
+        let st = self.0.st();
+        st.skip_flag || st.stop_flag || self.0.stopping()
+    }
     pub fn paused(&self) -> bool {
-        self.bot.st().is_paused
+        self.0.st().is_paused
     }
 }
 
@@ -435,6 +458,29 @@ pub struct Service {
     me: Weak<Service>,
     idle_after: Duration,
     reconnect_delays: Vec<Duration>,
+}
+
+/// A bot between its entry in the map and the end of its connect. Dropped
+/// armed (the request future went away), the bot is abandoned so that its
+/// waiters are released and the channel can get a new bot.
+struct Dialing {
+    service: Weak<Service>,
+    bot: Option<Arc<Bot>>,
+}
+
+impl Drop for Dialing {
+    fn drop(&mut self) {
+        let (Some(bot), Some(service)) = (self.bot.take(), self.service.upgrade()) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let err = MusicErr::Internal("livekit connect failed: context canceled".into());
+            service.abandon_connecting_bot(&bot, err).await;
+        });
+    }
 }
 
 /// A request identity's lock and its waiter count.
@@ -1558,7 +1604,7 @@ impl Service {
             st.room.take()
         };
         if let Some(room) = room {
-            room.disconnect();
+            room.disconnect().await;
         }
         if self
             .lookup_bot(&bot.channel_id)
@@ -2066,6 +2112,13 @@ impl Service {
                 }
             };
             drop(lifecycle);
+            // Go's request context: a caller that goes away while the bot
+            // is dialing fails the connect, and the bot is abandoned. Here
+            // the request future is dropped instead.
+            let mut dialing = Dialing {
+                service: self.me.clone(),
+                bot: Some(bot.clone()),
+            };
             let mut cerr = call.recheck().await.err();
             if cerr.is_none() {
                 cerr = self.connect_bot(call, &bot).await.err();
@@ -2073,6 +2126,7 @@ impl Service {
             if cerr.is_none() {
                 cerr = call.recheck().await.err();
             }
+            dialing.bot = None;
             match cerr {
                 None => {
                     let still_current = {
@@ -2123,10 +2177,15 @@ impl Service {
             );
             let weak = self.me.clone();
             let target = Arc::downgrade(bot);
+            let recheck = call.clone();
             let req = ConnectRequest {
                 server_id: bot.server_id.clone(),
                 channel_id: bot.channel_id.clone(),
                 room_name: bot.room_name.clone(),
+                recheck: Box::new(move || {
+                    let call = recheck.clone();
+                    Box::pin(async move { call.recheck().await })
+                }),
                 on_disconnected: Box::new(move || {
                     let (Some(svc), Some(bot)) = (weak.upgrade(), target.upgrade()) else {
                         return;
@@ -2148,29 +2207,45 @@ impl Service {
             };
             let room = match self.media.connect(req).await {
                 Ok(r) => r,
-                Err(e) => {
-                    eprintln!("ERROR service.musicbot connectBotToRoom failed err={e}");
-                    return Err(MusicErr::Internal(e));
+                // The media logged the step that failed, as Go does.
+                Err(ConnectErr::Failed(e)) => return Err(MusicErr::Internal(e)),
+                Err(ConnectErr::Access(e)) => {
+                    bot.stopping.store(true, Ordering::SeqCst);
+                    return Err(e);
                 }
             };
-            if let Err(e) = call.recheck().await {
-                bot.stopping.store(true, Ordering::SeqCst);
-                room.disconnect();
-                return Err(e);
-            }
-            let mut st = bot.st();
-            if st.stop_flag || bot.stopping() {
-                drop(st);
-                room.disconnect();
+            let stopped = {
+                let mut st = bot.st();
+                if st.stop_flag || bot.stopping() {
+                    true
+                } else {
+                    st.room = Some(room.clone());
+                    false
+                }
+            };
+            if stopped {
+                // stopBot ran while the bot was dialing and found no room
+                // to leave: this connection is ours to close.
+                room.disconnect().await;
+                eprintln!(
+                    "INFO service.musicbot connectBotToRoom: bot stopped while dialing, disconnected channel_id={}",
+                    bot.channel_id
+                );
                 return Err(bot_stopping());
             }
-            st.room = Some(room);
+            eprintln!(
+                "INFO service.musicbot bot joined room room={} identity={}:{} pub_sid={}",
+                bot.room_name,
+                crate::voice::MUSIC_BOT_USER_ID,
+                bot.channel_id,
+                room.pub_sid()
+            );
             Ok(())
         })
     }
 
     /// abandonConnectingBot.
-    async fn abandon_connecting_bot(&self, bot: &Arc<Bot>, err: MusicErr) {
+    pub(super) async fn abandon_connecting_bot(&self, bot: &Arc<Bot>, err: MusicErr) {
         bot.stopping.store(true, Ordering::SeqCst);
         let room = {
             let _session = bot.session.clone().lock_owned().await;
@@ -2190,7 +2265,7 @@ impl Service {
             st.room.take()
         };
         if let Some(room) = room {
-            room.disconnect();
+            room.disconnect().await;
         }
         self.broadcast_private_state(bot, true, true).await;
         bot.ready.send_replace(Some(Err(err)));
@@ -2524,19 +2599,44 @@ impl Service {
 
     /// playTrack's URL guard and bookkeeping around the media pipeline.
     async fn play_track(&self, bot: &Arc<Bot>, track: &Track) -> Result<(), Failure> {
-        let guard = metadata::validate_url_network(&track.url, Duration::from_secs(5)).await;
-        let (room, offset) = {
+        eprintln!(
+            "INFO service.musicbot playTrack start channel_id={} video_id={} title={}",
+            bot.channel_id, track.video_id, track.title
+        );
+        const GUARD_TIMEOUT: Duration = Duration::from_secs(5);
+        let guard_started = std::time::Instant::now();
+        let guard = metadata::validate_url_network(&track.url, GUARD_TIMEOUT).await;
+        let guard_timed_out = guard_started.elapsed() >= GUARD_TIMEOUT;
+        let picked = {
             let st = bot.st();
             if st.kill_requested(bot.stopping()) || self.lifetime.is_cancelled() {
-                return Ok(());
+                None
+            } else {
+                Some((st.room.clone(), st.playback_offset))
             }
-            (st.room.clone(), st.playback_offset)
+        };
+        let Some((room, offset)) = picked else {
+            eprintln!(
+                "INFO service.musicbot playTrack: skipped or stopped before the pipeline started channel_id={} video_id={}",
+                bot.channel_id, track.video_id
+            );
+            return Ok(());
         };
         if let Err(e) = guard {
             let message = match &e {
                 MusicErr::Go(g) => g.message(),
                 other => format!("{other:?}"),
             };
+            if guard_timed_out {
+                // The guard reports a resolver timeout as its generic "DNS
+                // lookup failed"; the deadline makes it a network failure.
+                let message = format!("{message} (context deadline exceeded)");
+                return Err(Failure {
+                    reason: metadata::classify(&message, false, false, true, ""),
+                    deadline: true,
+                    message,
+                });
+            }
             return Err(Failure {
                 reason: metadata::classify(&message, false, false, false, ""),
                 deadline: false,
@@ -2559,8 +2659,27 @@ impl Service {
             next: None,
         };
         let lifetime = self.lifetime.clone();
+        // safePlay: a panic in one track is a counted failure, not the end
+        // of the play loop.
+        let play = std::panic::AssertUnwindSafe(room.play(track, offset.as_secs(), ctl));
         let result = tokio::select! {
-            r = room.play(track, offset.as_secs(), ctl) => r,
+            r = futures_util::FutureExt::catch_unwind(play) => r.unwrap_or_else(|panic| {
+                let text = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                crate::logx::Rec::error("service.musicbot", "playTrack panic recovered")
+                    .str("channel_id", &bot.channel_id)
+                    .str("video_id", &track.video_id)
+                    .str("panic", &text)
+                    .log();
+                Err(Failure {
+                    reason: Reason::Unknown,
+                    deadline: false,
+                    message: format!("playTrack panic: {text}"),
+                })
+            }),
             _ = lifetime.cancelled() => Ok(()),
         };
         let (skipped, stopped) = {
