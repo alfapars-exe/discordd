@@ -8,14 +8,21 @@
  *
  *   node crates/server/tools/klipy-scenarios.mjs
  *
- * A scenario is { name, key, calls, replies }:
+ * A scenario is { name, key, calls, replies, varies? }:
  *   calls    the HiChat requests, in order: { route: "trending"|"search", query }
  *   replies  what the fake writes for each upstream request it receives, in
  *            order over all connections: { parts, after }
- *            parts  { t: text } | { b64: bytes } | { rep: text, n: count }
+ *            parts  { t: text } | { b64: bytes } | { rep: text, n: count } |
+ *                   { pause: ms } (what comes before it is written, then
+ *                   the fake waits)
  *            after  "keep" (read the next request), "close", "stall" (hold
  *                   the connection and write nothing more)
+ *            late   parts written right after the reply in a write of their
+ *                   own (a TLS record of their own), before `after` applies
  * A request with no reply left gets its connection closed.
+ *   varies   true where Go itself does not always dial the same number of
+ *            connections (see "the drain and the dial" below): only the
+ *            answers, the requests and the log lines are compared
  */
 import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -27,6 +34,10 @@ const out = join(here, "..", "tests", "klipy_scenarios.json");
 
 const scenarios = [];
 const add = (name, calls, replies, key = "KEY") => scenarios.push({ name, key, calls: Array.isArray(calls) ? calls : [calls], replies });
+// Go's transport drains an unread body beside the client, which is already
+// looking for a connection for its next request: recorded several times,
+// Go dialled a second connection in some runs and not in others.
+const varies = (name) => { scenarios.find((s) => s.name === name).varies = true; };
 const trending = (query = "") => ({ route: "trending", query });
 const search = (query = "q=cat") => ({ route: "search", query });
 
@@ -344,6 +355,51 @@ add("status 099", [trending(), trending("page=2")], [raw("HTTP/1.1 099 Odd\r\nCo
 add("status 000 with a body", [trending(), trending("page=2")], [raw("HTTP/1.1 000 Odd\r\nContent-Length: 2\r\n\r\n{}", "keep"), ok(one)]);
 add("status 101 without an upgrade", [trending(), trending("page=2")], [raw("HTTP/1.1 101 Switching\r\n\r\n", "keep"), ok(one)]);
 add("redirect with a 5000 byte body, two calls", [trending(), trending("page=2")], [{ parts: [{ t: "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 5000\r\n\r\n" }, { rep: "x", n: 5000 }], after: "keep" }, ok(one), ok(one)]);
+
+// ---- the drain and the dial. A redirect whose body is too long to read
+// before following it is drained by the transport while the client asks for
+// a connection: with none idle a new one is dialled, and the request goes on
+// whichever is there first. When the rest of the body is 40 ms away the new
+// connection is; when all of it has arrived either can be (`varies`).
+varies("redirect with a big body");
+varies("redirect with a 5000 byte body, two calls");
+add("redirect whose body arrives late", trending(), [{ parts: [{ t: "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 5000\r\n\r\n" }, { rep: "x", n: 1000 }, { pause: 40 }, { rep: "x", n: 4000 }], after: "keep" }, ok(one)]);
+
+// ---- time again: a peer that keeps sending never moves the timeout
+const drip = (first, piece) => ({ parts: [{ t: first }, ...Array.from({ length: 9 }, () => [{ pause: 1500 }, { t: piece }]).flat()], after: "close" });
+add("body dripped past the timeout", trending(), [drip(`HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"result":true,"data":{"data":[`, " ")]);
+add("head dripped past the timeout", trending(), [drip("HTTP/1.1 200 OK\r\n", "X-Slow: yes\r\n")]);
+add("chunks dripped past the timeout", trending(), [drip(`HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n`, "1\r\n \r\n")]);
+
+// ---- bytes nobody asked for: net/http logs what its reader holds of them
+// ("Unsolicited response received on idle HTTP channel") and closes the
+// connection, unless they start like a 408
+const tail = (reply, text) => ({ ...reply, parts: [...reply.parts, { t: text }] });
+const late = (reply, part) => ({ ...reply, late: [part] });
+const answer400 = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+const answer408 = "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n";
+const notText = Buffer.from([0xff, 0x00, 0x61, 0x80, 0x22, 0x5c, 0x7f, 0xc3, 0xa9, 0xe2, 0x80, 0xa8, 0x0a, 0x09, 0x0d, 0x07, 0x1b, 0xf0, 0x9f, 0x98, 0x80,
+  0xef, 0xbf, 0xbd, 0xc2, 0x85, 0xc2, 0xa0, 0xed, 0xa0, 0x80, 0xc3, 0x27, 0xf4, 0x90, 0x80, 0x80, 0xe2, 0x80]).toString("base64");
+const two = [trending(), trending("page=2")];
+add("unsolicited answer in the same write", two, [tail(ok(one), answer400), ok(one)]);
+add("unsolicited 408 in the same write", two, [tail(ok(one), answer408), ok(one)]);
+add("unsolicited HTTP/1.0 408 in the same write", two, [tail(ok(one), "HTTP/1.0 408 x\r\n\r\n"), ok(one)]);
+add("unsolicited 408 of twelve bytes", two, [tail(ok(one), "HTTP/1.1 408"), ok(one)]);
+add("unsolicited eleven bytes of a 408", two, [tail(ok(one), "HTTP/1.1 40"), ok(one)]);
+add("unsolicited HTTP/2.0 408", two, [tail(ok(one), "HTTP/2.0 408 x\r\n\r\n"), ok(one)]);
+add("unsolicited bytes that are not text", two, [{ ...ok(one), parts: [...ok(one).parts, { b64: notText }] }, ok(one)]);
+add("unsolicited answer that names a secret", two, [tail(ok(one), "HTTP/1.1 400 Bad\r\nX: password=hunter2 Authorization: Bearer abc.def.ghi\r\n\r\n"), ok(one)]);
+add("unsolicited answer after a small non-200", two, [tail(status("404 Not Found", "nope"), answer400), ok(one)]);
+add("unsolicited answer after a body left unread", two, [{ parts: [{ t: `HTTP/1.1 200 OK\r\nContent-Length: ${len(small) + 3000}\r\n\r\n${small}` }, { rep: "x", n: 3000 }, { t: answer400 }], after: "keep" }, ok(one)]);
+add("unsolicited answer after a failed decode", two, [tail(ok(`{"result":false}`), answer400), ok(one)]);
+add("unsolicited answer after a redirect", trending(), [tail(redirect(302, "/next"), answer400), ok(one)]);
+add("bytes after connection close", two, [tail(ok(one, ["Connection: close"], "close"), answer400), ok(one)]);
+add("bytes after a chunked body", two, [raw(`HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${chunked(asciiOne, [64])}${answer400}`, "keep"), ok(one)]);
+add("unsolicited answer in a record of its own", two, [late(ok(one), { t: answer400 }), ok(one)]);
+add("unsolicited 408 in a record of its own", two, [late(ok(one), { t: answer408 }), ok(one)]);
+add("unsolicited bytes that are not text in a record of their own", two, [late(ok(one), { b64: notText }), ok(one)]);
+add("unsolicited answer in a record of its own, then closed", two, [late(ok(one, [], "close"), { t: answer400 }), ok(one)]);
+add("one unsolicited byte in a record of its own", two, [late(ok(one), { t: "x" }), ok(one)]);
 
 writeFileSync(out, `${JSON.stringify({ scenarios }, null, 0).replace(/\{"name"/g, '\n{"name"')}\n`);
 console.log(`${scenarios.length} scenarios -> ${out}`);

@@ -5,13 +5,18 @@
 //! sent for the same list (tools/klipy_golden_test.go). The fake speaks TLS
 //! with a certificate for api.klipy.com made here and trusted only by the
 //! transport under test.
+//!
+//! What the recording cannot hold is tested below it against peers written
+//! here: a peer that stops inside a TLS record or a handshake, proxies of
+//! every kind, and what happens to connections nobody is using.
 
 use super::*;
 use crate::uploads::gif;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
 use std::collections::VecDeque;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Condvar;
 use std::sync::atomic::AtomicBool;
 
@@ -24,32 +29,70 @@ struct Part {
     rep: Option<String>,
     #[serde(default)]
     n: usize,
+    #[serde(default)]
+    pause: u64,
 }
 
 #[derive(Deserialize)]
 struct Reply {
     parts: Vec<Part>,
     after: String,
+    #[serde(default)]
+    late: Vec<Part>,
+}
+
+/// What the fake does on a connection: a write, or a wait.
+#[derive(Clone)]
+enum Step {
+    Send(Vec<u8>),
+    Wait(Duration),
+}
+
+/// The parts as writes: one, or one for each stretch between two pauses.
+fn steps(parts: &[Part]) -> Vec<Step> {
+    use base64::Engine;
+    let mut steps = Vec::new();
+    let mut out = Vec::new();
+    for p in parts {
+        if p.pause > 0 {
+            steps.push(Step::Send(std::mem::take(&mut out)));
+            steps.push(Step::Wait(Duration::from_millis(p.pause)));
+        } else if let Some(t) = &p.t {
+            out.extend_from_slice(t.as_bytes());
+        } else if let Some(b) = &p.b64 {
+            out.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b)
+                    .expect("base64"),
+            );
+        } else if let Some(r) = &p.rep {
+            out.extend(r.repeat(p.n).into_bytes());
+        }
+    }
+    steps.push(Step::Send(out));
+    steps
+}
+
+/// One answer of the fake: the reply, what it writes after it in a write of
+/// its own, and what it does with the connection then.
+#[derive(Clone)]
+struct Canned {
+    reply: Vec<Step>,
+    late: Vec<Step>,
+    after: String,
 }
 
 impl Reply {
-    fn bytes(&self) -> Vec<u8> {
-        use base64::Engine;
-        let mut out = Vec::new();
-        for p in &self.parts {
-            if let Some(t) = &p.t {
-                out.extend_from_slice(t.as_bytes());
-            } else if let Some(b) = &p.b64 {
-                out.extend(
-                    base64::engine::general_purpose::STANDARD
-                        .decode(b)
-                        .expect("base64"),
-                );
-            } else if let Some(r) = &p.rep {
-                out.extend(r.repeat(p.n).into_bytes());
-            }
+    fn canned(&self) -> Canned {
+        Canned {
+            reply: steps(&self.parts),
+            late: if self.late.is_empty() {
+                Vec::new()
+            } else {
+                steps(&self.late)
+            },
+            after: self.after.clone(),
         }
-        out
     }
 }
 
@@ -65,6 +108,9 @@ struct Scenario {
     key: String,
     calls: Vec<Call>,
     replies: Vec<Reply>,
+    /// Go does not always dial the same number of connections here.
+    #[serde(default)]
+    varies: bool,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +137,7 @@ struct Record {
     answers: Vec<Answer>,
     dials: Vec<String>,
     upstream: Vec<Seen>,
+    logs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -109,8 +156,8 @@ fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A self-signed Ed25519 certificate for api.klipy.com and its key.
-fn identity() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+/// A self-signed Ed25519 certificate for `host` and its key.
+fn identity(host: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let mut pkcs8 = vec![
         0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
         0x20,
@@ -123,13 +170,13 @@ fn identity() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let spki = key.public_key().expect("public key");
 
     let algorithm = der(0x30, &der(0x06, &[0x2b, 0x65, 0x70]));
-    let common_name = [der(0x06, &[0x55, 0x04, 0x03]), der(0x0c, HOST.as_bytes())].concat();
+    let common_name = [der(0x06, &[0x55, 0x04, 0x03]), der(0x0c, host.as_bytes())].concat();
     let name = der(0x30, &der(0x31, &der(0x30, &common_name)));
     let validity = der(
         0x30,
         &[der(0x17, b"200101000000Z"), der(0x17, b"491231235959Z")].concat(),
     );
-    let alt_names = der(0x30, &der(0x82, HOST.as_bytes()));
+    let alt_names = der(0x30, &der(0x82, host.as_bytes()));
     let san = der(
         0x30,
         &[der(0x06, &[0x55, 0x1d, 0x11]), der(0x04, &alt_names)].concat(),
@@ -161,10 +208,16 @@ fn identity() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 struct Certs {
     server: Arc<rustls::ServerConfig>,
     roots: rustls::RootCertStore,
+    cert: CertificateDer<'static>,
 }
 
 fn tls() -> Certs {
-    let (cert, key) = identity();
+    tls_for(HOST, true)
+}
+
+/// A server's side of TLS as `host`, offering HTTP/1.1 or no protocol.
+fn tls_for(host: &str, alpn: bool) -> Certs {
+    let (cert, key) = identity(host);
     #[allow(deprecated)] // the provider sqlx itself uses
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut server = rustls::ServerConfig::builder_with_provider(provider)
@@ -173,12 +226,15 @@ fn tls() -> Certs {
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key)
         .expect("server config");
-    server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    if alpn {
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    }
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert).expect("root");
+    roots.add(cert.clone()).expect("root");
     Certs {
         server: Arc::new(server),
         roots,
+        cert,
     }
 }
 
@@ -191,7 +247,7 @@ struct Fake {
 
 struct FakeState {
     config: Arc<rustls::ServerConfig>,
-    replies: Mutex<VecDeque<(Vec<u8>, String)>>,
+    replies: Mutex<VecDeque<Canned>>,
     seen: Mutex<Vec<Seen>>,
     done: Mutex<bool>,
     done_signal: Condvar,
@@ -199,7 +255,7 @@ struct FakeState {
 }
 
 impl Fake {
-    fn start(config: Arc<rustls::ServerConfig>, replies: Vec<(Vec<u8>, String)>) -> Fake {
+    fn start(config: Arc<rustls::ServerConfig>, replies: Vec<Canned>) -> Fake {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -250,11 +306,7 @@ impl FakeState {
         let _ = tls.conn.write_tls(&mut tls.sock);
     }
 
-    fn talk(
-        &self,
-        tls: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
-        conn: usize,
-    ) {
+    fn talk<S: Read + Write>(&self, tls: &mut S, conn: usize) {
         loop {
             let mut head = Vec::new();
             let mut byte = [0u8; 1];
@@ -268,13 +320,20 @@ impl FakeState {
                 conn,
                 head: gojson::go_lossy(&head),
             });
-            let Some((bytes, after)) = self.replies.lock().expect("replies").pop_front() else {
+            let Some(canned) = self.replies.lock().expect("replies").pop_front() else {
                 return;
             };
-            if tls.write_all(&bytes).is_err() || tls.flush().is_err() {
-                return;
+            for step in canned.reply.iter().chain(&canned.late) {
+                match step {
+                    Step::Wait(time) => std::thread::sleep(*time),
+                    Step::Send(bytes) => {
+                        if tls.write_all(bytes).is_err() || tls.flush().is_err() {
+                            return;
+                        }
+                    }
+                }
             }
-            match after.as_str() {
+            match canned.after.as_str() {
                 "keep" => {}
                 "stall" => {
                     let mut done = self.done.lock().expect("done");
@@ -316,12 +375,8 @@ async fn settled(transport: &Arc<Transport>) {
     }
 }
 
-async fn replay(scenario: Scenario, tls: Arc<Certs>) -> Record {
-    let replies = scenario
-        .replies
-        .iter()
-        .map(|r| (r.bytes(), r.after.clone()))
-        .collect();
+async fn replay(scenario: &Scenario, tls: Arc<Certs>) -> Record {
+    let replies = scenario.replies.iter().map(Reply::canned).collect();
     let fake = Fake::start(tls.server.clone(), replies);
     let transport = Arc::new(Transport::new(
         tls.roots.clone(),
@@ -339,13 +394,39 @@ async fn replay(scenario: Scenario, tls: Arc<Certs>) -> Record {
     settled(&transport).await;
     let upstream = fake.finish();
     let dials = transport.dials.lock().expect("dials").clone();
-    transport.idle.lock().expect("idle").clear();
+    let logs = transport.logged.lock().expect("logged").clone();
+    transport.close_idle();
     Record {
-        name: scenario.name,
+        name: scenario.name.clone(),
         answers,
         dials,
         upstream,
+        logs,
     }
+}
+
+/// The two differ in nothing but how long an answer took.
+fn only_slower(got: &Record, want: &Record, varies: bool) -> bool {
+    let timeless = |r: &Record| -> Vec<(u16, String)> {
+        r.answers
+            .iter()
+            .map(|a| (a.status, a.body.clone()))
+            .collect()
+    };
+    let heads = |r: &Record| -> Vec<String> { r.upstream.iter().map(|s| s.head.clone()).collect() };
+    timeless(got) == timeless(want)
+        && got.logs == want.logs
+        && heads(got) == heads(want)
+        && (varies || (got.dials == want.dials && got.upstream == want.upstream))
+}
+
+/// What is compared where Go's own runs differ in the connections they use.
+fn steady(record: &Record) -> (&[Answer], Vec<&str>, &[String]) {
+    (
+        &record.answers,
+        record.upstream.iter().map(|s| s.head.as_str()).collect(),
+        &record.logs,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -367,20 +448,48 @@ async fn answers_and_requests_match_the_go_recording() {
         {
             continue;
         }
-        let (tls, gate) = (tls.clone(), gate.clone());
+        let scenario = Arc::new(scenario);
+        let (tls, gate, again) = (tls.clone(), gate.clone(), scenario.clone());
         running.push((
             want,
+            again,
             tokio::spawn(async move {
                 let _permit = gate.acquire().await.expect("gate");
-                replay(scenario, tls).await
+                replay(&scenario, tls).await
             }),
         ));
     }
     let total = running.len();
     let mut differing = Vec::new();
-    for (want, task) in running {
+    let mut slow = Vec::new();
+    let same = |got: &Record, want: &Record, varies: bool| {
+        if varies {
+            steady(got) == steady(want)
+        } else {
+            got == want
+        }
+    };
+    for (want, scenario, task) in running {
         let got = task.await.expect("scenario");
-        if got != want {
+        if same(&got, &want, scenario.varies) {
+            continue;
+        }
+        // The durations are whole seconds measured while 24 scenarios and
+        // the other tests run: on a loaded machine an answer can take half
+        // a second. A run that differs in a duration only is made again
+        // with no other scenario beside it, and that run is the one compared.
+        if only_slower(&got, &want, scenario.varies) {
+            slow.push((want, scenario));
+        } else {
+            differing.push(format!(
+                "--- {}\n go:   {want:?}\n rust: {got:?}",
+                want.name
+            ));
+        }
+    }
+    for (want, scenario) in slow {
+        let got = replay(&scenario, tls.clone()).await;
+        if !same(&got, &want, scenario.varies) {
             differing.push(format!(
                 "--- {}\n go:   {want:?}\n rust: {got:?}",
                 want.name
@@ -397,14 +506,21 @@ async fn answers_and_requests_match_the_go_recording() {
 
 const PAGE: &str = r#"{"result":true,"data":{"data":[{"id":1,"title":"t","file":{"md":{"gif":{"url":"u","width":2,"height":3}}}}],"has_next":true}}"#;
 
-fn ok(body: &str) -> (Vec<u8>, String) {
-    (
-        format!(
+fn canned(reply: &str, after: &str) -> Canned {
+    Canned {
+        reply: vec![Step::Send(reply.as_bytes().to_vec())],
+        late: Vec::new(),
+        after: after.to_string(),
+    }
+}
+
+fn ok(body: &str) -> Canned {
+    canned(
+        &format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
-        )
-        .into_bytes(),
-        "keep".to_string(),
+        ),
+        "keep",
     )
 }
 
@@ -443,8 +559,8 @@ async fn tunnels_through_a_proxy_as_go_does() {
     let transport = Arc::new(Transport::new(
         tls.roots.clone(),
         Route::Fixed {
-            addr: target,
-            proxy: Some(proxy_addr),
+            addr: proxy_addr,
+            proxy: Some(format!("http://{proxy_addr}")),
         },
     ));
     let answer = call(&transport, "KEY", "trending", "").await;
@@ -476,8 +592,8 @@ async fn a_refused_tunnel_is_a_502() {
     let transport = Arc::new(Transport::new(
         tls.roots.clone(),
         Route::Fixed {
-            addr: fake.addr,
-            proxy: Some(proxy_addr),
+            addr: proxy_addr,
+            proxy: Some(format!("http://{proxy_addr}")),
         },
     ));
     let answer = call(&transport, "KEY", "search", "q=cat").await;
@@ -790,7 +906,7 @@ fn the_decoder_asks_as_go_asks() {
 }
 
 fn page(json: &str) -> Result<Page, String> {
-    page_of(&gojson::first_value(json.as_bytes()).expect("json"))
+    page_of(json.as_bytes())
 }
 
 /// encoding/json into klipyAPIResponse, then the handler's mapping.
@@ -889,4 +1005,1107 @@ fn the_request_is_gos() {
         String::from_utf8(request_bytes(&url, Some(b"https://api.klipy.com/y"))).expect("utf8"),
         "GET /x HTTP/1.1\r\nHost: api.klipy.com\r\nUser-Agent: Go-http-client/1.1\r\nAuthorization: Basic dXNlcjpwYXNz\r\nReferer: https://api.klipy.com/y\r\nAccept-Encoding: gzip\r\n\r\n"
     );
+}
+
+// ---------------------------------------------------------------- peers
+// What follows is not in the Go recording: Go's fake cannot stop inside a
+// TLS record, and the recording runs without a proxy.
+
+/// Listens on 127.0.0.1; every connection goes to `serve` on a thread of
+/// its own, with its number.
+fn listen(serve: impl Fn(TcpStream, usize) + Send + Sync + 'static) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let serve = Arc::new(serve);
+    std::thread::spawn(move || {
+        for (index, tcp) in listener.incoming().enumerate() {
+            let Ok(tcp) = tcp else { return };
+            let _ = tcp.set_nodelay(true);
+            let serve = serve.clone();
+            std::thread::spawn(move || serve(tcp, index));
+        }
+    });
+    addr
+}
+
+/// How long a peer that has stopped talking keeps its connection: past the
+/// end of any test here.
+const HOLD: Duration = Duration::from_secs(14);
+
+fn read_head(from: &mut impl Read) -> Option<Vec<u8>> {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if !matches!(from.read(&mut byte), Ok(1)) {
+            return None;
+        }
+        head.push(byte[0]);
+    }
+    Some(head)
+}
+
+/// Writes `bytes` one at a time, `every` apart, until `HOLD` has passed.
+fn drip(to: &mut impl Write, bytes: &[u8], every: Duration) {
+    let start = Instant::now();
+    for byte in bytes {
+        if start.elapsed() > HOLD || to.write_all(&[*byte]).is_err() || to.flush().is_err() {
+            return;
+        }
+        std::thread::sleep(every);
+    }
+    std::thread::sleep(HOLD.saturating_sub(start.elapsed()));
+}
+
+/// A TLS server driven by hand, so that a test chooses which bytes reach
+/// the socket.
+struct Peer {
+    tcp: TcpStream,
+    session: rustls::ServerConnection,
+}
+
+impl Peer {
+    fn new(tcp: TcpStream, config: &Arc<rustls::ServerConfig>) -> Peer {
+        Peer {
+            tcp,
+            session: rustls::ServerConnection::new(config.clone()).expect("session"),
+        }
+    }
+
+    /// What the session has to send, not sent.
+    fn pending(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while self.session.wants_write() {
+            if self.session.write_tls(&mut out).is_err() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The server's answer to the client's hello, not sent.
+    fn flight(&mut self) -> Vec<u8> {
+        while !self.session.wants_write() {
+            if self.session.read_tls(&mut self.tcp).unwrap_or(0) == 0 {
+                break;
+            }
+            let _ = self.session.process_new_packets();
+        }
+        self.pending()
+    }
+
+    fn handshake(&mut self) -> bool {
+        while self.session.is_handshaking() {
+            if self.session.complete_io(&mut self.tcp).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Finishes the handshake and reads a request head.
+    fn request(&mut self) -> Option<Vec<u8>> {
+        if !self.handshake() {
+            return None;
+        }
+        read_head(&mut rustls::Stream::new(&mut self.session, &mut self.tcp))
+    }
+
+    /// `plain` as TLS records, not sent.
+    fn seal(&mut self, plain: &[u8]) -> Vec<u8> {
+        self.session.writer().write_all(plain).expect("plain");
+        self.pending()
+    }
+}
+
+/// A CONNECT proxy's work once it has the request: `reply`, then bytes
+/// both ways between the client and `target`.
+fn relay(mut client: TcpStream, target: SocketAddr, reply: &[u8]) {
+    if client.write_all(reply).is_err() {
+        return;
+    }
+    let Ok(mut upstream) = TcpStream::connect(target) else {
+        return;
+    };
+    let (Ok(mut client_in), Ok(mut upstream_in)) = (client.try_clone(), upstream.try_clone())
+    else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut client_in, &mut upstream);
+        let _ = upstream.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut upstream_in, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+}
+
+const TUNNEL_OPEN: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
+
+fn via(roots: &rustls::RootCertStore, addr: SocketAddr, proxy: Option<&str>) -> Arc<Transport> {
+    Arc::new(Transport::new(
+        roots.clone(),
+        Route::Fixed {
+            addr,
+            proxy: proxy.map(str::to_string),
+        },
+    ))
+}
+
+/// A trending call: its status, and how long it took.
+async fn timed(transport: &Arc<Transport>) -> (u16, Duration) {
+    let start = Instant::now();
+    let response = gif::respond(transport, "KEY", gif::Route::Trending, None, Some(USER)).await;
+    (response.status().as_u16(), start.elapsed())
+}
+
+fn idle_count(transport: &Transport) -> usize {
+    transport.pool.lock().expect("pool").idle.len()
+}
+
+/// Waits, for at most `limit`, until `ready` holds.
+async fn eventually(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !ready() {
+        if start.elapsed() > limit {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    true
+}
+
+type Serve = Box<dyn Fn(TcpStream, usize) + Send + Sync>;
+
+/// Client.Timeout ends the exchange 10 seconds after it began, whatever the
+/// peer is doing at that moment: saying nothing, stopped inside a TLS record
+/// or a handshake, or sending a byte now and then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_timeout_cuts_the_call_wherever_the_peer_stops() {
+    let klipy = Arc::new(tls());
+    let proxy_tls = Arc::new(tls_for("proxy.test", false));
+    let mut roots = klipy.roots.clone();
+    roots.add(proxy_tls.cert.clone()).expect("root");
+    let every = Duration::from_millis(100);
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\n{{\"result\":true,\"data\":{{\"data\":[{}",
+        " ".repeat(3000)
+    );
+    let http = Some("http://proxy.test:3128");
+    let socks = Some("socks5://proxy.test");
+    let https = Some("https://proxy.test");
+    let (k1, k2, k3, k4, k5) = (
+        klipy.clone(),
+        klipy.clone(),
+        klipy.clone(),
+        klipy.clone(),
+        klipy.clone(),
+    );
+    let (a3, a4) = (answer.clone(), answer.clone());
+    let p1 = proxy_tls.clone();
+    // The name, the proxy, whether the dial's own limit (the 10 second TLS
+    // handshake) ends its work with the call, and the peer.
+    let cases: Vec<(&str, Option<&str>, bool, Serve)> = vec![
+        (
+            "silent after the TCP handshake",
+            None,
+            true,
+            Box::new(|tcp, _| {
+                std::thread::sleep(HOLD);
+                drop(tcp);
+            }),
+        ),
+        (
+            "stopped inside its ServerHello",
+            None,
+            true,
+            Box::new(move |tcp, _| {
+                let mut peer = Peer::new(tcp, &k1.server);
+                let flight = peer.flight();
+                let _ = peer.tcp.write_all(&flight[..20]);
+                std::thread::sleep(HOLD);
+            }),
+        ),
+        (
+            "its handshake a byte at a time",
+            None,
+            true,
+            Box::new(move |tcp, _| {
+                let mut peer = Peer::new(tcp, &k2.server);
+                let flight = peer.flight();
+                drip(&mut peer.tcp, &flight, every);
+            }),
+        ),
+        (
+            "stopped inside a record of the answer",
+            None,
+            true,
+            Box::new(move |tcp, _| {
+                let mut peer = Peer::new(tcp, &k3.server);
+                if peer.request().is_none() {
+                    return;
+                }
+                let sealed = peer.seal(a3.as_bytes());
+                let _ = peer.tcp.write_all(&sealed[..sealed.len() - 10]);
+                std::thread::sleep(HOLD);
+            }),
+        ),
+        (
+            "a record of the answer a byte at a time",
+            None,
+            true,
+            Box::new(move |tcp, _| {
+                let mut peer = Peer::new(tcp, &k4.server);
+                if peer.request().is_none() {
+                    return;
+                }
+                let sealed = peer.seal(a4.as_bytes());
+                drip(&mut peer.tcp, &sealed, every);
+            }),
+        ),
+        (
+            "the body a record at a time",
+            None,
+            true,
+            Box::new(move |tcp, _| {
+                let mut peer = Peer::new(tcp, &k5.server);
+                if peer.request().is_none() {
+                    return;
+                }
+                let start = Instant::now();
+                let mut next: &[u8] =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\n{\"result\":true,\"data\":[";
+                while start.elapsed() < HOLD {
+                    let sealed = peer.seal(next);
+                    if peer.tcp.write_all(&sealed).is_err() {
+                        return;
+                    }
+                    next = b" ";
+                    std::thread::sleep(every);
+                }
+            }),
+        ),
+        (
+            "stopped inside its CONNECT reply",
+            http,
+            false,
+            Box::new(|mut tcp, _| {
+                if read_head(&mut tcp).is_some() {
+                    let _ = tcp.write_all(b"HTTP/1.1 200 Connec");
+                    std::thread::sleep(HOLD);
+                }
+            }),
+        ),
+        (
+            "its CONNECT reply a byte at a time",
+            http,
+            false,
+            Box::new(move |mut tcp, _| {
+                if read_head(&mut tcp).is_some() {
+                    let reply = format!("HTTP/1.1 200 OK\r\nX-Pad: {}\r\n\r\n", "p".repeat(400));
+                    drip(&mut tcp, reply.as_bytes(), every);
+                }
+            }),
+        ),
+        (
+            "silent once the tunnel is open",
+            http,
+            true,
+            Box::new(|mut tcp, _| {
+                if read_head(&mut tcp).is_some() {
+                    let _ = tcp.write_all(TUNNEL_OPEN);
+                    std::thread::sleep(HOLD);
+                }
+            }),
+        ),
+        (
+            "a SOCKS5 proxy that says nothing",
+            socks,
+            false,
+            Box::new(|tcp, _| {
+                std::thread::sleep(HOLD);
+                drop(tcp);
+            }),
+        ),
+        (
+            "stopped inside its SOCKS5 answer",
+            socks,
+            false,
+            Box::new(|mut tcp, _| {
+                let mut hello = [0u8; 3];
+                if tcp.read_exact(&mut hello).is_ok() {
+                    let _ = tcp.write_all(&[5]);
+                    std::thread::sleep(HOLD);
+                }
+            }),
+        ),
+        (
+            "an https proxy that says nothing",
+            https,
+            true,
+            Box::new(|tcp, _| {
+                std::thread::sleep(HOLD);
+                drop(tcp);
+            }),
+        ),
+        (
+            "an https proxy stopped inside its CONNECT reply",
+            https,
+            false,
+            Box::new(move |tcp, _| {
+                let mut peer = Peer::new(tcp, &p1.server);
+                if peer.request().is_none() {
+                    return;
+                }
+                let sealed = peer.seal(b"HTTP/1.1 200 Connec");
+                let _ = peer.tcp.write_all(&sealed);
+                std::thread::sleep(HOLD);
+            }),
+        ),
+    ];
+    let mut running = Vec::new();
+    for (name, proxy, ends, serve) in cases {
+        let transport = via(&roots, listen(serve), proxy);
+        running.push((
+            name,
+            ends,
+            transport.clone(),
+            tokio::spawn(async move { timed(&transport).await }),
+        ));
+    }
+    let mut wrong = Vec::new();
+    for (name, ends, transport, task) in running {
+        let (status, took) = task.await.expect("call");
+        let seconds = took.as_secs_f64();
+        if status != 502 || !(9.9..=11.0).contains(&seconds) {
+            wrong.push(format!("{name}: {status} after {seconds:.2} s"));
+        }
+        // Nothing is left working for a call that has ended, but a dial
+        // under a longer limit of its own (a CONNECT exchange has a minute).
+        if ends
+            && !eventually(Duration::from_secs(3), || {
+                transport.busy.load(Ordering::SeqCst) == 0
+            })
+            .await
+        {
+            wrong.push(format!("{name}: still at work after the call"));
+        }
+        assert_eq!(idle_count(&transport), 0, "{name}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Go does not stop a dial when its request gives up: the connection it
+/// makes is kept, and the next request uses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dial_that_outlives_its_request_serves_the_next() {
+    let tls = tls();
+    let fake = Fake::start(tls.server.clone(), vec![ok(PAGE)]);
+    let target = fake.addr;
+    let tunnels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = tunnels.clone();
+    let proxy = listen(move |mut client, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        if read_head(&mut client).is_some() {
+            std::thread::sleep(Duration::from_millis(10_400));
+            relay(client, target, TUNNEL_OPEN);
+        }
+    });
+    let transport = via(&tls.roots, proxy, Some("http://proxy.test:3128"));
+    let (status, took) = timed(&transport).await;
+    assert_eq!(status, 502);
+    assert!(took < Duration::from_millis(10_350), "{took:?}");
+    assert_eq!(idle_count(&transport), 0);
+    settled(&transport).await;
+    assert_eq!(idle_count(&transport), 1);
+    let answer = call(&transport, "KEY", "trending", "").await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    settled(&transport).await;
+    assert_eq!(transport.dials.lock().expect("dials").len(), 1);
+    assert_eq!(tunnels.load(Ordering::SeqCst), 1);
+    let seen = fake.finish();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].conn, 0);
+}
+
+/// A runtime whose one blocking thread is taken until the returned sender
+/// is dropped.
+fn starved() -> (tokio::runtime::Runtime, std::sync::mpsc::Sender<()>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (taken, taking) = std::sync::mpsc::channel::<()>();
+    runtime.spawn_blocking(move || {
+        let _ = taken.send(());
+        let _ = held.recv();
+    });
+    taking.recv().expect("blocking thread");
+    (runtime, release)
+}
+
+/// A call holds no thread: with the blocking pool exhausted, forty calls
+/// that each wait 300 ms for Klipy all answer, and together, as forty
+/// goroutines would.
+#[test]
+fn calls_need_no_blocking_thread() {
+    let (runtime, release) = starved();
+    runtime.block_on(async {
+        let tls = tls();
+        let slow = Canned {
+            reply: vec![
+                Step::Wait(Duration::from_millis(300)),
+                ok(PAGE).reply.remove(0),
+            ],
+            late: Vec::new(),
+            after: "keep".to_string(),
+        };
+        let fake = Fake::start(tls.server.clone(), vec![slow; 40]);
+        let transport = via(&tls.roots, fake.addr, None);
+        let start = Instant::now();
+        let calls: Vec<_> = (0..40)
+            .map(|_| {
+                let transport = transport.clone();
+                tokio::spawn(async move { call(&transport, "KEY", "trending", "").await.status })
+            })
+            .collect();
+        for task in calls {
+            let status = tokio::time::timeout(Duration::from_secs(8), task)
+                .await
+                .expect("a call waited for a thread")
+                .expect("call");
+            assert_eq!(status, 200);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        settled(&transport).await;
+        assert_eq!(fake.finish().len(), 40);
+        // http.DefaultMaxIdleConnsPerHost.
+        assert_eq!(idle_count(&transport), 2);
+    });
+    drop(release);
+}
+
+/// Lookups of one name share one question to the resolver, as Go's
+/// resolver shares them, and a caller stops waiting at its own deadline.
+#[test]
+fn lookups_of_a_name_share_one_question() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (runtime, release) = starved();
+    runtime.block_on(async {
+        let before = net::LOOKUPS_STARTED.load(SeqCst);
+        // The resolver cannot run yet: the first caller gives up in time.
+        let start = Instant::now();
+        let early = net::lookup("localhost", 443, start + Duration::from_millis(200)).await;
+        assert_eq!(early, Err("lookup localhost: i/o timeout".to_string()));
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        let waiting: Vec<_> = (0..30)
+            .map(|_| {
+                tokio::spawn(net::lookup(
+                    "localhost",
+                    443,
+                    Instant::now() + Duration::from_secs(20),
+                ))
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(net::LOOKUPS_STARTED.load(SeqCst) - before, 1);
+        drop(release);
+        for task in waiting {
+            let addrs = task.await.expect("lookup").expect("addresses");
+            assert!(
+                addrs
+                    .iter()
+                    .all(|a| a.ip().is_loopback() && a.port() == 443)
+            );
+        }
+        assert_eq!(net::LOOKUPS_STARTED.load(SeqCst) - before, 1);
+        // A literal address is not looked up.
+        let literal = net::lookup("192.0.2.7", 8443, Instant::now()).await;
+        assert_eq!(literal, Ok(vec!["192.0.2.7:8443".parse().expect("addr")]));
+    });
+}
+
+/// A document nested as deep as encoding/json allows is decoded on a small
+/// stack: values no field takes are stepped over, not descended into.
+#[test]
+fn a_deeply_nested_document_needs_no_stack() {
+    let depth = MAX_DEPTH - 8;
+    let deep_arrays = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let deep_objects = format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+    let good = [
+        r#"{"result":true,"junk":"#,
+        &deep_arrays,
+        r#","data":{"data":[{"id":1,"deep":"#,
+        &deep_objects,
+        r#","file":{"md":{"gif":{"url":"u","other":"#,
+        &deep_arrays,
+        r#"}}}}],"has_next":true}}"#,
+    ]
+    .concat();
+    // A field of the wrong type fails the decode however deep its value.
+    let bad = [r#"{"result":"#, &deep_arrays, r#","data":null}"#].concat();
+    let worst = [
+        r#"{"data":{"data":[{"file":{"md":{"gif":{"url":"#,
+        &deep_objects,
+        r#"}}}}]}}"#,
+    ]
+    .concat();
+    let decode = |body: String| {
+        std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(move || {
+                let mut document = Document::new();
+                document.bytes.extend_from_slice(body.as_bytes());
+                match document.advance(true) {
+                    Verdict::Value(end) => page_of(&document.bytes[..end]),
+                    _ => Err("not a value".to_string()),
+                }
+            })
+            .expect("thread")
+            .join()
+            .expect("the decode overflowed its stack")
+    };
+    let (results, has_next) = decode(good).expect("page");
+    assert!(has_next);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].url, "u");
+    assert_eq!(decode(bad), Err("klipy response decode failed".into()));
+    assert_eq!(decode(worst), Err("klipy response decode failed".into()));
+}
+
+const UNASKED: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+const UNASKED_LINE: &str = "Unsolicited response received on idle HTTP channel starting with \"HTTP/1.1 400 Bad Request\\r\\nContent-Length: 0\\r\\n\\r\\n\"; err=<nil>";
+
+/// What the fake writes 150 ms after its reply, and what it does then.
+fn then(reply: Canned, text: &str, after: &str) -> Canned {
+    Canned {
+        late: vec![
+            Step::Wait(Duration::from_millis(150)),
+            Step::Send(text.as_bytes().to_vec()),
+        ],
+        after: after.to_string(),
+        ..reply
+    }
+}
+
+/// The transport watches a connection nobody is using: what the server
+/// writes on it is logged as net/http logs it and the connection is closed,
+/// with no request needed to find out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bytes_on_an_idle_connection_are_logged_and_close_it() {
+    let tls = tls();
+    let fake = Fake::start(
+        tls.server.clone(),
+        vec![then(ok(PAGE), UNASKED, "keep"), ok(PAGE)],
+    );
+    let transport = via(&tls.roots, fake.addr, None);
+    assert_eq!(call(&transport, "KEY", "trending", "").await.status, 200);
+    settled(&transport).await;
+    assert_eq!(idle_count(&transport), 1);
+    assert!(transport.logged.lock().expect("logged").is_empty());
+    let logged = || !transport.logged.lock().expect("logged").is_empty();
+    assert!(eventually(Duration::from_secs(3), logged).await);
+    assert_eq!(idle_count(&transport), 0);
+    assert_eq!(
+        *transport.logged.lock().expect("logged"),
+        vec![UNASKED_LINE.to_string()]
+    );
+    assert_eq!(call(&transport, "KEY", "trending", "").await.status, 200);
+    settled(&transport).await;
+    assert_eq!(transport.dials.lock().expect("dials").len(), 2);
+    let seen = fake.finish();
+    assert_eq!(seen.iter().map(|s| s.conn).collect::<Vec<_>>(), [0, 1]);
+}
+
+/// A 408 on an idle connection is the server giving it up: closed, not
+/// logged (is408Message).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_408_on_an_idle_connection_closes_it_quietly() {
+    let tls = tls();
+    let timeout = "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n";
+    let fake = Fake::start(tls.server.clone(), vec![then(ok(PAGE), timeout, "keep")]);
+    let transport = via(&tls.roots, fake.addr, None);
+    assert_eq!(call(&transport, "KEY", "trending", "").await.status, 200);
+    settled(&transport).await;
+    assert_eq!(idle_count(&transport), 1);
+    assert!(eventually(Duration::from_secs(3), || idle_count(&transport) == 0).await);
+    assert!(transport.logged.lock().expect("logged").is_empty());
+    fake.finish();
+}
+
+/// An idle connection the server closes leaves the pool when it is closed,
+/// not when the next request finds it dead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_connection_the_server_closes_is_dropped_at_once() {
+    let tls = tls();
+    let fake = Fake::start(
+        tls.server.clone(),
+        vec![then(ok(PAGE), "", "close"), ok(PAGE)],
+    );
+    let transport = via(&tls.roots, fake.addr, None);
+    assert_eq!(call(&transport, "KEY", "trending", "").await.status, 200);
+    settled(&transport).await;
+    assert_eq!(idle_count(&transport), 1);
+    assert!(eventually(Duration::from_secs(3), || idle_count(&transport) == 0).await);
+    assert!(transport.logged.lock().expect("logged").is_empty());
+    assert_eq!(call(&transport, "KEY", "trending", "").await.status, 200);
+    settled(&transport).await;
+    assert_eq!(transport.dials.lock().expect("dials").len(), 2);
+    assert_eq!(fake.finish().len(), 2);
+}
+
+/// The line as pkg/logx records it, and what it shows of the bytes.
+#[test]
+fn the_unsolicited_line_is_gos() {
+    assert_eq!(
+        unsolicited_line(UNASKED.as_bytes()).as_deref(),
+        Some(UNASKED_LINE)
+    );
+    assert_eq!(
+        stdlog_record(UNASKED_LINE),
+        format!("INFO {UNASKED_LINE} via_stdlog=true")
+    );
+    // is408Message looks at twelve bytes.
+    assert_eq!(unsolicited_line(b"HTTP/1.1 408"), None);
+    assert_eq!(
+        unsolicited_line(b"HTTP/1.0 408 Request Timeout\r\n\r\n"),
+        None
+    );
+    assert!(unsolicited_line(b"HTTP/1.1 40").is_some());
+    assert!(unsolicited_line(b"HTTP/2.0 408 x").is_some());
+    // %q of bytes: what is not UTF-8 is shown byte by byte.
+    assert_eq!(
+        unsolicited_line(b"\xff\x00a\"\\\xc3\xa9\xe2\x80").expect("line"),
+        "Unsolicited response received on idle HTTP channel starting with \"\\xff\\x00a\\\"\\\\\u{e9}\\xe2\\x80\"; err=<nil>"
+    );
+    // Only what the connection's 4096-byte reader can hold is shown.
+    let long = unsolicited_line(&[b'z'; 6000]).expect("line");
+    assert_eq!(long.matches('z').count(), LINE_BUFFER);
+    // The record: secrets masked as everywhere, the message 1024 bytes at most.
+    let record = stdlog_record(&long);
+    assert_eq!(
+        record.len(),
+        "INFO ".len() + 1024 + " via_stdlog=true".len()
+    );
+    let secret = unsolicited_line(b"HTTP/1.1 400 Bad\r\nX: token=abc&x=1\r\n\r\n").expect("line");
+    assert!(secret.contains("token=abc"));
+    let record = stdlog_record(&secret);
+    assert!(record.contains("token=***&x=1"), "{record}");
+    assert!(!record.contains("abc"), "{record}");
+}
+
+/// crypto/tls on the default transport has no session cache: every
+/// connection makes a full handshake, and so does this client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_tls_session_is_resumed() {
+    let tls = tls();
+    let closing = canned(
+        &format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{PAGE}",
+            PAGE.len()
+        ),
+        "close",
+    );
+    let fake = Fake::start(
+        tls.server.clone(),
+        vec![closing.clone(), closing.clone(), closing],
+    );
+    let transport = via(&tls.roots, fake.addr, None);
+    for _ in 0..3 {
+        assert_eq!(call(&transport, "KEY", "trending", "").await.status, 200);
+        settled(&transport).await;
+    }
+    assert_eq!(
+        *transport.resumed.lock().expect("resumed"),
+        [false, false, false]
+    );
+    assert_eq!(fake.finish().len(), 3);
+}
+
+/// Credentials in the proxy URL go out as Proxy-Authorization, where Go
+/// writes it; what the proxy sends in the same write after its reply is
+/// thrown away with the reader that read the reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_credentials_go_out_with_the_connect() {
+    let tls = tls();
+    let fake = Fake::start(tls.server.clone(), vec![ok(PAGE)]);
+    let target = fake.addr;
+    let (head_tx, head_rx) = std::sync::mpsc::channel();
+    let head_tx = Mutex::new(head_tx);
+    let proxy = listen(move |mut client, _| {
+        if let Some(head) = read_head(&mut client) {
+            let _ = head_tx.lock().expect("head").send(head);
+            relay(
+                client,
+                target,
+                b"HTTP/1.1 200 OK\r\nX-Proxy: yes\r\n\r\nleft in the reader",
+            );
+        }
+    });
+    let transport = via(
+        &tls.roots,
+        proxy,
+        Some("http://parity%20user:p%40ss@proxy.test:3128"),
+    );
+    let answer = call(&transport, "KEY", "trending", "").await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(
+        String::from_utf8(head_rx.recv().expect("head")).expect("utf8"),
+        "CONNECT api.klipy.com:443 HTTP/1.1\r\nHost: api.klipy.com:443\r\nUser-Agent: Go-http-client/1.1\r\nProxy-Authorization: Basic cGFyaXR5IHVzZXI6cEBzcw==\r\n\r\n"
+    );
+    assert_eq!(
+        *transport.dials.lock().expect("dials"),
+        ["proxy.test:3128".to_string()]
+    );
+    settled(&transport).await;
+    fake.finish();
+}
+
+/// What a proxy may answer to CONNECT: only a 200 opens the tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_200_opens_the_tunnel() {
+    use net::probe::tunnel;
+    assert_eq!(tunnel(TUNNEL_OPEN).await, Ok(()));
+    assert_eq!(tunnel(b"HTTP/1.0 200 OK\nServer: x\n\n").await, Ok(()));
+    assert_eq!(
+        tunnel(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await,
+        Err("proxy refused CONNECT: 407".to_string())
+    );
+    assert_eq!(
+        tunnel(b"HTTP/1.1 202 Accepted\r\n\r\n").await,
+        Err("proxy refused CONNECT: 202".to_string())
+    );
+    assert!(
+        tunnel(b"HTTP/1.1 200 OK\r\nNo Colon Here\r\n\r\n")
+            .await
+            .is_err()
+    );
+    assert!(tunnel(b"SSH-2.0-nope\r\n\r\n").await.is_err());
+    assert!(tunnel(b"\r\n\r\n").await.is_err());
+    assert!(tunnel(b"HTTP/1.1 200 OK\r\n").await.is_err());
+    assert!(tunnel(b"").await.is_err());
+}
+
+/// The SOCKS5 handshake net/http makes for a `socks5://` proxy: the
+/// target by name, and the user name and password of the URL offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_socks5_handshake_is_gos() {
+    use net::probe::socks;
+    let mut connect = vec![5, 1, 0, 3, 13];
+    connect.extend_from_slice(b"api.klipy.com");
+    connect.extend_from_slice(&[0x01, 0xbb]);
+    let granted = vec![5, 0, 0, 1, 127, 0, 0, 1, 0x1f, 0x90];
+
+    let (sent, out) = socks(None, vec![vec![5, 0], granted.clone()]).await;
+    assert_eq!(out, Ok(()));
+    assert_eq!(sent, [vec![5, 1, 0], connect.clone()]);
+
+    let user = Some((&b"me"[..], &b"secret"[..]));
+    let mut login = vec![1, 2];
+    login.extend_from_slice(b"me");
+    login.push(6);
+    login.extend_from_slice(b"secret");
+    let (sent, out) = socks(user, vec![vec![5, 2], vec![1, 0], granted.clone()]).await;
+    assert_eq!(out, Ok(()));
+    assert_eq!(sent, [vec![5, 2, 0, 2], login.clone(), connect.clone()]);
+    // The proxy may ask for no login after all.
+    let (sent, out) = socks(user, vec![vec![5, 0], granted.clone()]).await;
+    assert_eq!(out, Ok(()));
+    assert_eq!(sent, [vec![5, 2, 0, 2], connect.clone()]);
+    // A bound address given as a name or as IPv6.
+    let mut named = vec![5, 0, 0, 3, 4];
+    named.extend_from_slice(b"host");
+    named.extend_from_slice(&[0, 80]);
+    assert_eq!(socks(None, vec![vec![5, 0], named]).await.1, Ok(()));
+    let mut v6 = vec![5, 0, 0, 4];
+    v6.extend_from_slice(&[0; 18]);
+    assert_eq!(socks(None, vec![vec![5, 0], v6]).await.1, Ok(()));
+
+    for (replies, want) in [
+        (vec![vec![4, 0]], "unexpected protocol version 4"),
+        (vec![vec![5, 0xff]], "no acceptable authentication methods"),
+        (
+            vec![vec![5, 0], vec![5, 5, 0, 1, 0, 0, 0, 0, 0, 0]],
+            "unknown error 5",
+        ),
+        (
+            vec![vec![5, 0], vec![5, 0, 1, 1, 0, 0, 0, 0, 0, 0]],
+            "non-zero reserved field",
+        ),
+        (
+            vec![vec![5, 0], vec![5, 0, 0, 9, 0, 0, 0, 0, 0, 0]],
+            "unknown address type 9",
+        ),
+        (
+            vec![vec![5, 0], vec![4, 0, 0, 1, 0, 0, 0, 0, 0, 0]],
+            "unexpected protocol version 4",
+        ),
+    ] {
+        assert_eq!(socks(None, replies).await.1, Err(want.to_string()));
+    }
+    for (replies, want) in [
+        (vec![vec![5, 1]], "unsupported authentication method 1"),
+        (
+            vec![vec![5, 2], vec![2, 0]],
+            "invalid username/password version",
+        ),
+        (
+            vec![vec![5, 2], vec![1, 1]],
+            "username/password authentication failed",
+        ),
+    ] {
+        assert_eq!(socks(user, replies).await.1, Err(want.to_string()));
+    }
+    let nobody = Some((&b""[..], &b"x"[..]));
+    assert_eq!(
+        socks(nobody, vec![vec![5, 2]]).await.1,
+        Err("invalid username/password".to_string())
+    );
+}
+
+/// A call through a SOCKS5 proxy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnels_through_a_socks5_proxy() {
+    let tls = tls();
+    let fake = Fake::start(tls.server.clone(), vec![ok(PAGE)]);
+    let target = fake.addr;
+    let proxy = listen(move |mut client, _| {
+        let mut hello = [0u8; 3];
+        if client.read_exact(&mut hello).is_err() || client.write_all(&[5, 0]).is_err() {
+            return;
+        }
+        let mut request = [0u8; 5 + 13 + 2];
+        if client.read_exact(&mut request).is_err() {
+            return;
+        }
+        relay(client, target, &[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]);
+    });
+    for scheme in ["socks5", "socks5h"] {
+        let transport = via(&tls.roots, proxy, Some(&format!("{scheme}://proxy.test")));
+        let answer = call(&transport, "KEY", "trending", "").await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert_eq!(
+            *transport.dials.lock().expect("dials"),
+            ["proxy.test:1080".to_string()]
+        );
+        settled(&transport).await;
+        transport.close_idle();
+        fake.state
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(ok(PAGE));
+    }
+    assert_eq!(fake.finish().len(), 2);
+}
+
+/// A call through an `https://` proxy: TLS to the proxy under its own
+/// name and without a protocol offered, the CONNECT inside it, then TLS
+/// with Klipy inside the tunnel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnels_through_an_https_proxy() {
+    let klipy = tls();
+    let outer = tls_for("proxy.test", false);
+    let mut roots = klipy.roots.clone();
+    roots.add(outer.cert.clone()).expect("root");
+    let fake = Fake::start(klipy.server.clone(), vec![ok(PAGE), ok(PAGE)]);
+    let state = fake.state.clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let seen_tx = Mutex::new(seen_tx);
+    let outer_config = outer.server.clone();
+    let proxy = listen(move |tcp, conn| {
+        let session = rustls::ServerConnection::new(outer_config.clone()).expect("session");
+        let mut outer = rustls::StreamOwned::new(session, tcp);
+        let Some(head) = read_head(&mut outer) else {
+            return;
+        };
+        let _ = seen_tx.lock().expect("seen").send((
+            head,
+            outer.conn.server_name().map(str::to_string),
+            outer.conn.alpn_protocol().map(<[u8]>::to_vec),
+        ));
+        if outer.write_all(TUNNEL_OPEN).is_err() || outer.flush().is_err() {
+            return;
+        }
+        // The proxy plays Klipy itself, inside the tunnel.
+        let inner = rustls::ServerConnection::new(state.config.clone()).expect("session");
+        let mut inner = rustls::StreamOwned::new(inner, outer);
+        state.talk(&mut inner, conn);
+    });
+    let transport = via(&roots, proxy, Some("https://me:pw@proxy.test"));
+    for _ in 0..2 {
+        let answer = call(&transport, "KEY", "trending", "").await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        settled(&transport).await;
+    }
+    let (head, name, protocol) = seen_rx.recv().expect("seen");
+    assert_eq!(
+        String::from_utf8(head).expect("utf8"),
+        "CONNECT api.klipy.com:443 HTTP/1.1\r\nHost: api.klipy.com:443\r\nUser-Agent: Go-http-client/1.1\r\nProxy-Authorization: Basic bWU6cHc=\r\n\r\n"
+    );
+    assert_eq!(name.as_deref(), Some("proxy.test"));
+    assert_eq!(protocol, None);
+    // One tunnel, kept and used again.
+    assert_eq!(
+        *transport.dials.lock().expect("dials"),
+        ["proxy.test:443".to_string()]
+    );
+    let seen = fake.finish();
+    assert_eq!(seen.iter().map(|s| s.conn).collect::<Vec<_>>(), [0, 0]);
+}
+
+/// The first hop net/http dials for a proxy URL, and what HTTPS_PROXY may
+/// hold (golang.org/x/net/http/httpproxy's parseProxy).
+#[test]
+fn the_first_hop_is_the_one_go_dials() {
+    use net::probe::hop_of;
+    for (proxy, hop) in [
+        ("http://proxy.test", "proxy.test:80"),
+        ("https://proxy.test", "proxy.test:443"),
+        ("socks5://proxy.test", "proxy.test:1080"),
+        ("socks5h://u:p@proxy.test", "proxy.test:1080"),
+        ("http://proxy.test:3128", "proxy.test:3128"),
+        ("proxy.test:3128", "proxy.test:3128"),
+        ("proxy.test", "proxy.test:80"),
+        ("http://[::1]:8080", "[::1]:8080"),
+        ("HTTP://Proxy.Test", "Proxy.Test:80"),
+        // A scheme net/http has no port for: the dial fails.
+        ("ftp://proxy.test", "proxy.test:"),
+    ] {
+        assert_eq!(hop_of(proxy).as_deref(), Some(hop), "{proxy}");
+    }
+    assert_eq!(hop_of(""), None);
+}
+
+/// net.Dialer's share of the time for each address, and its race between
+/// the two address families.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addresses_are_dialled_as_net_dials_them() {
+    use net::probe::{parallel, share};
+    let seconds = |left: u64, remaining| share(Duration::from_secs(left), remaining);
+    assert_eq!(seconds(30, 2), Some(Duration::from_secs(15)));
+    assert_eq!(seconds(30, 1), Some(Duration::from_secs(30)));
+    assert_eq!(seconds(3, 2), Some(Duration::from_secs(2)));
+    assert_eq!(seconds(1, 3), Some(Duration::from_secs(1)));
+    assert_eq!(seconds(0, 1), None);
+
+    let open = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let v4 = open.local_addr().expect("addr");
+    // Nothing listens on the port over IPv6: that family fails, or is slow
+    // to fail, and the other is tried beside it after 300 ms at the latest.
+    let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v4.port()));
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    let start = Instant::now();
+    assert_eq!(parallel(&[v6, v4], deadline()).await, Ok(()));
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(parallel(&[v4, v6], deadline()).await, Ok(()));
+    assert_eq!(parallel(&[v4], deadline()).await, Ok(()));
+    // With nothing listening at all, the first family's error is the answer.
+    drop(open);
+    let failed = parallel(&[v6, v4], deadline()).await.expect_err("dial");
+    assert!(failed.starts_with(&format!("dial tcp {v6}: ")), "{failed}");
+}
+
+fn pem(cert: &CertificateDer<'_>) -> String {
+    use base64::Engine;
+    let text = base64::engine::general_purpose::STANDARD.encode(cert);
+    let lines: Vec<&str> = text
+        .as_bytes()
+        .chunks(64)
+        .map(|l| std::str::from_utf8(l).expect("base64"))
+        .collect();
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        lines.join("\n")
+    )
+}
+
+/// The system roots as crypto/x509 loads them on Linux: the first file
+/// that can be read, and every file of the directories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roots_are_loaded_from_pem_as_go_loads_them() {
+    let (first, second, third) = (tls(), tls(), tls());
+    let mut name = [0u8; 8];
+    getrandom::fill(&mut name).expect("random");
+    let dir = std::env::temp_dir().join(format!("hichat-klipy-roots-{}", u64::from_le_bytes(name)));
+    let certs = dir.join("certs");
+    std::fs::create_dir_all(&certs).expect("dir");
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let bundle = dir.join("bundle.pem");
+    let later = dir.join("later.pem");
+    std::fs::write(
+        &bundle,
+        format!("# a bundle\n{}\nnot a certificate\n", pem(&first.cert)),
+    )
+    .expect("write");
+    std::fs::write(&later, pem(&third.cert)).expect("write");
+    std::fs::write(certs.join("one.pem"), pem(&second.cert)).expect("write");
+    std::fs::write(certs.join("README"), "no certificate here").expect("write");
+    let files = [path(&dir.join("missing.pem")), path(&bundle), path(&later)];
+    let directories = [path(&dir.join("no-such-dir")), path(&certs)];
+    let roots = net::pem_roots(&files, &directories);
+    // The first file that exists and the directory: not the second file.
+    assert_eq!(roots.len(), 2);
+    assert_eq!(net::pem_roots(&files[..1], &directories[..1]).len(), 0);
+    for (server, trusted) in [(&first, true), (&second, true), (&third, false)] {
+        let fake = Fake::start(server.server.clone(), vec![ok(PAGE)]);
+        let transport = via(&roots, fake.addr, None);
+        let status = call(&transport, "KEY", "trending", "").await.status;
+        assert_eq!(status == 200, trusted, "{status}");
+        settled(&transport).await;
+        fake.finish();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The transport the handlers use: Go's settings, not a test's.
+#[test]
+fn the_shared_transport_is_set_up_as_gos() {
+    let dialer = &TRANSPORT.dialer;
+    let (klipy, proxy) = dialer.configs();
+    // HTTP/1.1 offered to Klipy (Go also offers h2: parity-notes/w8-gif.md),
+    // nothing offered to an https proxy.
+    assert_eq!(klipy.alpn_protocols, [b"http/1.1".to_vec()]);
+    assert!(proxy.alpn_protocols.is_empty());
+    assert!(dialer.is_system());
+    // The roots: the system's on Linux, read as Go reads them (the loader
+    // is tested above); elsewhere the bundled ones.
+    let roots = net::system_roots();
+    if !cfg!(target_os = "linux") {
+        assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+    }
+    assert_eq!(TIMEOUT, Duration::from_secs(10));
+    assert_eq!((MAX_IDLE, IDLE_TIMEOUT), (2, Duration::from_secs(90)));
+}
+
+/// A real call to Klipy through the shared transport: the resolver, the
+/// system's proxy settings and roots. It needs the network and a key, so it
+/// runs only when asked for:
+///
+///   KLIPY_API_KEY=... cargo test --release -- --ignored a_live_call_to_klipy
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the network and KLIPY_API_KEY"]
+async fn a_live_call_to_klipy() {
+    let key = std::env::var("KLIPY_API_KEY").expect("set KLIPY_API_KEY");
+    let trending = call(&TRANSPORT, &key, "trending", "per_page=3").await;
+    assert_eq!(trending.status, 200, "{}", trending.body);
+    assert!(
+        trending
+            .body
+            .starts_with("{\"success\":true,\"data\":{\"results\":[{")
+    );
+    // The second call goes out on the connection the first one left.
+    let search = call(&TRANSPORT, &key, "search", "q=cat&per_page=3").await;
+    assert_eq!(search.status, 200, "{}", search.body);
+    settled(&TRANSPORT).await;
+    assert_eq!(TRANSPORT.dials.lock().expect("dials").len(), 1);
 }

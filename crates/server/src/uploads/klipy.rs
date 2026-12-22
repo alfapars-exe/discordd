@@ -7,8 +7,11 @@
 //! - one `GET` over TLS to `api.klipy.com:443`, HTTP/1.1, with the three
 //!   headers Go's transport writes (`Host`, `User-Agent: Go-http-client/1.1`,
 //!   `Accept-Encoding: gzip`) and a gzip answer inflated;
-//! - 10 seconds for the whole call: resolving, connecting, redirects and
-//!   reading the body;
+//! - 10 seconds for the whole call, as Client.Timeout cuts it: wherever the
+//!   exchange is at that moment (waiting for a connection, writing,
+//!   reading a head or a body, between two bytes of a TLS record) it ends
+//!   then. The dial is not part of the request, as in Go: it goes on under
+//!   its own limits and its connection is kept for the next request;
 //! - at most two redirects (301, 302, 303, 307, 308 with a Location), each
 //!   only to `https://api.klipy.com`, with the `Referer` Go adds and the
 //!   `Authorization: Basic` it derives from a Location's userinfo;
@@ -25,30 +28,42 @@
 //! - the value is decoded as encoding/json decodes into klipyAPIResponse
 //!   (key matching, null handling, duplicate keys merging, type errors);
 //! - connections are kept and reused as http.DefaultTransport keeps them:
-//!   two idle ones at most, 90 seconds idle, a response left unread drained
-//!   for up to 256 KiB and 50 ms, a request that fails on a reused
-//!   connection before any answer byte sent again on another one;
-//! - `HTTPS_PROXY` / `NO_PROXY` (http.ProxyFromEnvironment): a CONNECT
-//!   tunnel through an `http://` proxy, with Go's CONNECT request.
+//!   two idle ones at most, 90 seconds idle, closed as soon as the server
+//!   closes or writes on one, a response left unread drained for up to
+//!   256 KiB and 50 ms, a request that fails on a reused connection before
+//!   any answer byte sent again on another one; a request that waits for a
+//!   connection takes the first of the one dialled for it and one another
+//!   request returns;
+//! - what a server writes on a connection with no request outstanding is
+//!   logged as net/http logs it ("Unsolicited response received on idle
+//!   HTTP channel"), except a 408;
+//! - `HTTPS_PROXY` / `NO_PROXY` as http.ProxyFromEnvironment reads them
+//!   (httpproxy.rs): a CONNECT tunnel through an `http://` or `https://`
+//!   proxy with Go's CONNECT request and `Proxy-Authorization`, or SOCKS5;
+//! - every connection makes a full TLS handshake: no session is resumed.
 //!
 //! What differs is listed in parity-notes/w8-gif.md. The one that shows on
 //! the wire: Go offers HTTP/2 and speaks it when Klipy picks it; this
 //! client offers and speaks HTTP/1.1 only, which is what Go sends to a
-//! server without HTTP/2. Also: the roots are webpki-roots rather than the
-//! system store, addresses are tried one after another, and proxies with
-//! credentials or another scheme are refused.
+//! server without HTTP/2.
 //!
-//! The socket work is blocking; `fetch` runs it on the blocking pool.
+//! Nothing here blocks a thread: the sockets are the runtime's
+//! (klipy_net.rs), so any number of calls can wait on Klipy at once, as any
+//! number of goroutines can.
 //! Recorded Go behaviour: tests/klipy_go_golden.json, written by
 //! tools/klipy_golden_test.go from tests/klipy_scenarios.json.
 
 use crate::gojson::{self, Value};
 use crate::msgextras::gourl::{self, Url};
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use net::{Dialer, Link, Route};
+use std::collections::VecDeque;
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 /// klipyBaseURL.
 pub const BASE_URL: &str = "https://api.klipy.com";
@@ -148,21 +163,112 @@ struct ApiResponse {
 
 type Decoded = Result<(), ()>;
 
-fn set_string(v: &Value, to: &mut String) -> Decoded {
-    match v {
-        Value::Null => Ok(()),
-        Value::Str(s) => {
-            to.clone_from(s);
+/// A place in a document the scanner has accepted (`Document::advance`).
+/// Values that no field takes are stepped over without recursion, so a
+/// document nested as deep as the scanner allows (10,000 levels) costs no
+/// stack: the deepest value decoded here is seven structs down.
+struct Cursor<'a> {
+    doc: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    /// The next byte that is not white space, 0 at the end.
+    fn peek(&mut self) -> u8 {
+        while matches!(self.doc.get(self.at), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.at += 1;
+        }
+        self.doc.get(self.at).copied().unwrap_or(0)
+    }
+
+    /// The string literal that starts here, quotes included.
+    fn string(&mut self) -> &'a [u8] {
+        let start = self.at;
+        self.at += 1;
+        loop {
+            match self.doc.get(self.at) {
+                Some(b'\\') => self.at += 2,
+                Some(b'"') => {
+                    self.at += 1;
+                    break;
+                }
+                Some(_) => self.at += 1,
+                None => break,
+            }
+        }
+        self.at = self.at.min(self.doc.len());
+        &self.doc[start..self.at]
+    }
+
+    /// Steps over the value that starts here, whatever it is, and returns
+    /// its text.
+    fn skip(&mut self) -> &'a [u8] {
+        self.peek();
+        let start = self.at;
+        let mut depth = 0usize;
+        loop {
+            match self.doc.get(self.at) {
+                None => break,
+                Some(b'"') => {
+                    self.string();
+                }
+                Some(b'{' | b'[') => {
+                    depth += 1;
+                    self.at += 1;
+                }
+                Some(b'}' | b']') => {
+                    depth = depth.saturating_sub(1);
+                    self.at += 1;
+                }
+                // A number or a literal on its own: up to what ends it.
+                Some(_) if depth == 0 => {
+                    while let Some(c) = self.doc.get(self.at) {
+                        if matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                            break;
+                        }
+                        self.at += 1;
+                    }
+                }
+                Some(_) => self.at += 1,
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        &self.doc[start..self.at]
+    }
+
+    /// A string literal as Go unquotes it.
+    fn text(&mut self) -> Result<String, ()> {
+        match gojson::first_value(self.string()) {
+            Ok(Value::Str(s)) => Ok(s),
+            _ => Err(()),
+        }
+    }
+}
+
+fn set_string(cur: &mut Cursor, to: &mut String) -> Decoded {
+    match cur.peek() {
+        b'n' => {
+            cur.skip();
+            Ok(())
+        }
+        b'"' => {
+            *to = cur.text()?;
             Ok(())
         }
         _ => Err(()),
     }
 }
 
-fn set_int(v: &Value, to: &mut i64) -> Decoded {
-    match v {
-        Value::Null => Ok(()),
-        Value::Num(literal) => {
+fn set_int(cur: &mut Cursor, to: &mut i64) -> Decoded {
+    match cur.peek() {
+        b'n' => {
+            cur.skip();
+            Ok(())
+        }
+        b'-' | b'0'..=b'9' => {
+            let literal = std::str::from_utf8(cur.skip()).map_err(|_| ())?;
             *to = gojson::go_int(literal).ok_or(())?;
             Ok(())
         }
@@ -170,99 +276,142 @@ fn set_int(v: &Value, to: &mut i64) -> Decoded {
     }
 }
 
-fn set_bool(v: &Value, to: &mut bool) -> Decoded {
-    match v {
-        Value::Null => Ok(()),
-        Value::Bool(b) => {
-            *to = *b;
-            Ok(())
-        }
-        _ => Err(()),
+fn set_bool(cur: &mut Cursor, to: &mut bool) -> Decoded {
+    let value = match cur.peek() {
+        b'n' => None,
+        b't' => Some(true),
+        b'f' => Some(false),
+        _ => return Err(()),
+    };
+    cur.skip();
+    if let Some(value) = value {
+        *to = value;
     }
+    Ok(())
 }
 
 /// A struct value: `null` is a no-op, an object fills the named fields in
-/// document order, anything else is a type error.
-fn object<'a>(v: &'a Value, names: &[&str]) -> Result<Vec<(usize, &'a Value)>, ()> {
-    match v {
-        Value::Null => Ok(Vec::new()),
-        Value::Object(members) => Ok(members
-            .iter()
-            .filter_map(|(k, val)| gojson::field_index(names, k).map(|i| (i, val)))
-            .collect()),
+/// document order (`field` gets the field's index with the cursor at its
+/// value), anything else is a type error. A type error fails the whole
+/// decode, as it does for the handler, so nothing after it is looked at.
+fn object(
+    cur: &mut Cursor,
+    names: &[&str],
+    mut field: impl FnMut(usize, &mut Cursor) -> Decoded,
+) -> Decoded {
+    match cur.peek() {
+        b'n' => {
+            cur.skip();
+            Ok(())
+        }
+        b'{' => {
+            cur.at += 1;
+            loop {
+                match cur.peek() {
+                    b'}' => {
+                        cur.at += 1;
+                        return Ok(());
+                    }
+                    b',' => {
+                        cur.at += 1;
+                        continue;
+                    }
+                    b'"' => {}
+                    _ => return Err(()),
+                }
+                let key = cur.text()?;
+                if cur.peek() != b':' {
+                    return Err(());
+                }
+                cur.at += 1;
+                match gojson::field_index(names, &key) {
+                    Some(i) => field(i, cur)?,
+                    None => {
+                        cur.skip();
+                    }
+                }
+            }
+        }
         _ => Err(()),
     }
 }
 
-fn set_media(v: &Value, to: &mut Option<Media>) -> Decoded {
-    if matches!(v, Value::Null) {
+fn set_media(cur: &mut Cursor, to: &mut Option<Media>) -> Decoded {
+    if cur.peek() == b'n' {
+        cur.skip();
         *to = None;
         return Ok(());
     }
-    let fields = object(v, &["url", "width", "height", "size"])?;
+    if cur.peek() != b'{' {
+        return Err(());
+    }
     let media = to.get_or_insert_with(Media::default);
-    for (i, val) in fields {
-        match i {
-            0 => set_string(val, &mut media.url)?,
-            1 => set_int(val, &mut media.width)?,
-            2 => set_int(val, &mut media.height)?,
-            _ => set_int(val, &mut media.size)?,
-        }
-    }
-    Ok(())
+    object(cur, &["url", "width", "height", "size"], |i, cur| match i {
+        0 => set_string(cur, &mut media.url),
+        1 => set_int(cur, &mut media.width),
+        2 => set_int(cur, &mut media.height),
+        _ => set_int(cur, &mut media.size),
+    })
 }
 
-fn set_formats(v: &Value, to: &mut Formats) -> Decoded {
-    for (i, val) in object(v, &["gif", "webp", "mp4"])? {
-        match i {
-            0 => set_media(val, &mut to.gif)?,
-            1 => set_media(val, &mut to.webp)?,
-            _ => set_media(val, &mut to.mp4)?,
-        }
-    }
-    Ok(())
+fn set_formats(cur: &mut Cursor, to: &mut Formats) -> Decoded {
+    object(cur, &["gif", "webp", "mp4"], |i, cur| match i {
+        0 => set_media(cur, &mut to.gif),
+        1 => set_media(cur, &mut to.webp),
+        _ => set_media(cur, &mut to.mp4),
+    })
 }
 
-fn set_files(v: &Value, to: &mut Files) -> Decoded {
-    for (i, val) in object(v, &["hd", "md", "sm", "xs"])? {
-        match i {
-            0 => set_formats(val, &mut to.hd)?,
-            1 => set_formats(val, &mut to.md)?,
-            2 => set_formats(val, &mut to.sm)?,
-            _ => set_formats(val, &mut to.xs)?,
-        }
-    }
-    Ok(())
+fn set_files(cur: &mut Cursor, to: &mut Files) -> Decoded {
+    object(cur, &["hd", "md", "sm", "xs"], |i, cur| match i {
+        0 => set_formats(cur, &mut to.hd),
+        1 => set_formats(cur, &mut to.md),
+        2 => set_formats(cur, &mut to.sm),
+        _ => set_formats(cur, &mut to.xs),
+    })
 }
 
-fn set_item(v: &Value, to: &mut Item) -> Decoded {
-    for (i, val) in object(v, &["id", "slug", "title", "file"])? {
-        match i {
-            0 => set_int(val, &mut to.id)?,
-            1 => set_string(val, &mut to.slug)?,
-            2 => set_string(val, &mut to.title)?,
-            _ => set_files(val, &mut to.file)?,
-        }
-    }
-    Ok(())
+fn set_item(cur: &mut Cursor, to: &mut Item) -> Decoded {
+    object(cur, &["id", "slug", "title", "file"], |i, cur| match i {
+        0 => set_int(cur, &mut to.id),
+        1 => set_string(cur, &mut to.slug),
+        2 => set_string(cur, &mut to.title),
+        _ => set_files(cur, &mut to.file),
+    })
 }
 
-fn set_items(v: &Value, to: &mut DataWrap) -> Decoded {
-    match v {
-        Value::Null => {
+fn set_items(cur: &mut Cursor, to: &mut DataWrap) -> Decoded {
+    match cur.peek() {
+        b'n' => {
+            cur.skip();
             to.items.clear();
             to.len = 0;
             Ok(())
         }
-        Value::Array(values) => {
-            for (i, val) in values.iter().enumerate() {
-                if i >= to.items.len() {
+        b'[' => {
+            cur.at += 1;
+            let mut count = 0;
+            loop {
+                match cur.peek() {
+                    b']' => {
+                        cur.at += 1;
+                        break;
+                    }
+                    b',' => {
+                        cur.at += 1;
+                        continue;
+                    }
+                    0 => return Err(()),
+                    _ => {}
+                }
+                if count >= to.items.len() {
                     to.items.push(Item::default());
                 }
-                set_item(val, &mut to.items[i])?;
+                set_item(cur, &mut to.items[count])?;
+                count += 1;
             }
-            to.len = values.len();
-            if values.is_empty() {
+            to.len = count;
+            if count == 0 {
                 // reflect.MakeSlice(.., 0, 0): a fresh, empty slice.
                 to.items.clear();
             }
@@ -272,14 +421,11 @@ fn set_items(v: &Value, to: &mut DataWrap) -> Decoded {
     }
 }
 
-fn set_data(v: &Value, to: &mut DataWrap) -> Decoded {
-    for (i, val) in object(v, &["data", "has_next"])? {
-        match i {
-            0 => set_items(val, to)?,
-            _ => set_bool(val, &mut to.has_next)?,
-        }
-    }
-    Ok(())
+fn set_data(cur: &mut Cursor, to: &mut DataWrap) -> Decoded {
+    object(cur, &["data", "has_next"], |i, cur| match i {
+        0 => set_items(cur, to),
+        _ => set_bool(cur, &mut to.has_next),
+    })
 }
 
 fn first_url(options: [Option<&Media>; 3]) -> &str {
@@ -291,19 +437,18 @@ fn first_url(options: [Option<&Media>; 3]) -> &str {
         .unwrap_or("")
 }
 
-/// The tail of fetchKlipyResults: the decoded document into results.
-fn page_of(document: &Value) -> Result<Page, String> {
+/// The tail of fetchKlipyResults: the document (one JSON value the scanner
+/// has accepted) into results.
+fn page_of(document: &[u8]) -> Result<Page, String> {
     let mut resp = ApiResponse::default();
-    let decoded = match document {
-        Value::Null => Ok(()),
-        Value::Object(_) => object(document, &["result", "data"]).and_then(|fields| {
-            for (i, val) in fields {
-                match i {
-                    0 => set_bool(val, &mut resp.result)?,
-                    _ => set_data(val, &mut resp.data)?,
-                }
-            }
-            Ok(())
+    let mut cur = Cursor {
+        doc: document,
+        at: 0,
+    };
+    let decoded = match cur.peek() {
+        b'{' | b'n' => object(&mut cur, &["result", "data"], |i, cur| match i {
+            0 => set_bool(cur, &mut resp.result),
+            _ => set_data(cur, &mut resp.data),
         }),
         _ => Err(()),
     };
@@ -1230,15 +1375,18 @@ impl Stop {
     }
 }
 
-type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+/// What one read of the connection asks for: a whole TLS record fits.
+const READ_SIZE: usize = 16 * 1024;
 
 /// One connection to Klipy (persistConn).
 struct Conn {
-    tls: Tls,
+    link: Link,
     /// Read from the peer and not consumed yet.
     buf: Vec<u8>,
-    /// It has carried a request before (persistConn.isReused).
+    /// It has carried a request before, or has sat in the idle pool
+    /// (persistConn.isReused).
     reused: bool,
+    scratch: Box<[u8; READ_SIZE]>,
 }
 
 fn left(deadline: Instant) -> Result<Duration, Stop> {
@@ -1250,78 +1398,73 @@ fn left(deadline: Instant) -> Result<Duration, Stop> {
     }
 }
 
-fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+fn until(deadline: Instant) -> tokio::time::Instant {
+    tokio::time::Instant::from_std(deadline)
+}
+
+/// What an idle connection shows when it is looked at without waiting.
+enum Idleness {
+    /// Nothing has arrived.
+    Quiet,
+    /// The peer has closed it, or it has failed.
+    Closed,
+    /// The peer has sent something nobody asked for; it is in `buf`.
+    Data,
 }
 
 impl Conn {
-    /// Reads once from the peer into `buf`.
-    fn fill(&mut self, deadline: Instant) -> Result<(), Stop> {
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            let wait = left(deadline)?;
-            self.tls
-                .sock
-                .set_read_timeout(Some(wait))
-                .map_err(|e| Stop::Failed(e.to_string()))?;
-            match self.tls.read(&mut chunk) {
-                Ok(0) => return Err(Stop::Eof),
-                Ok(n) => {
-                    self.buf.extend_from_slice(&chunk[..n]);
-                    return Ok(());
-                }
-                // crypto/tls reports a close without close_notify at a
-                // record boundary as io.EOF.
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Err(Stop::Eof),
-                Err(e) if is_timeout(&e) || e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(Stop::Failed(e.to_string())),
+    fn new(link: Link) -> Self {
+        Conn {
+            link,
+            buf: Vec::new(),
+            reused: false,
+            scratch: Box::new([0; READ_SIZE]),
+        }
+    }
+
+    /// Reads once from the peer into `buf`: what one TLS record holds, at
+    /// most. It ends at the deadline wherever the peer has stopped: between
+    /// records, inside one, or sending a byte now and then.
+    async fn fill(&mut self, deadline: Instant) -> Result<(), Stop> {
+        left(deadline)?;
+        match self.link.read(&mut self.scratch[..], deadline).await? {
+            0 => Err(Stop::Eof),
+            n => {
+                self.buf.extend_from_slice(&self.scratch[..n]);
+                Ok(())
             }
         }
     }
 
-    fn send(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Stop> {
-        let wait = left(deadline)?;
-        let io = |e: std::io::Error| {
-            if is_timeout(&e) {
-                Stop::Timeout
-            } else {
-                Stop::Failed(e.to_string())
-            }
-        };
-        self.tls.sock.set_write_timeout(Some(wait)).map_err(io)?;
-        // The handshake of a new connection runs here, under the same clock.
-        self.tls.sock.set_read_timeout(Some(wait)).map_err(io)?;
-        self.tls.write_all(bytes).map_err(io)?;
-        self.tls.flush().map_err(io)
+    async fn send(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Stop> {
+        left(deadline)?;
+        self.link.write_all(bytes, deadline).await
     }
 
-    /// An idle connection the peer has neither closed nor written to
-    /// (the transport's read loop would have retired it otherwise).
-    fn alive(&mut self) -> bool {
-        if !self.buf.is_empty() || self.tls.sock.set_nonblocking(true).is_err() {
-            return false;
+    /// The transport's read loop on an idle connection: one read of what
+    /// bufio would take (4096 bytes of one record), without waiting.
+    fn peek(&mut self) -> Idleness {
+        if !self.buf.is_empty() {
+            return Idleness::Data;
         }
-        let verdict = loop {
-            match self.tls.conn.read_tls(&mut self.tls.sock) {
-                Ok(0) => break false,
-                Ok(_) => match self.tls.conn.process_new_packets() {
-                    // Session tickets and key updates are fine; data or a
-                    // close is not.
-                    Ok(state)
-                        if state.plaintext_bytes_to_read() == 0 && !state.peer_has_closed() => {}
-                    _ => break false,
-                },
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break true,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => break false,
+        match self.link.try_read(&mut self.scratch[..LINE_BUFFER]) {
+            Ok(0) => Idleness::Closed,
+            Ok(n) => {
+                self.buf.extend_from_slice(&self.scratch[..n]);
+                Idleness::Data
             }
-        };
-        self.tls.sock.set_nonblocking(false).is_ok() && verdict
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Idleness::Quiet,
+            Err(_) => Idleness::Closed,
+        }
     }
 
     /// The next response head's bytes, without the blank line. `budget` is
     /// what is left of the transport's header limit.
-    fn head_bytes(&mut self, deadline: Instant, budget: &mut usize) -> Result<Vec<u8>, String> {
+    async fn head_bytes(
+        &mut self,
+        deadline: Instant,
+        budget: &mut usize,
+    ) -> Result<Vec<u8>, String> {
         let mut searched = 0;
         loop {
             // The head ends at the first empty line after the status line.
@@ -1369,7 +1512,7 @@ impl Conn {
                 let lines = &self.buf[..nl];
                 parse_head(lines.strip_suffix(b"\r").unwrap_or(lines), true)?;
             }
-            self.fill(deadline).map_err(|s| s.text())?;
+            self.fill(deadline).await.map_err(|s| s.text())?;
         }
     }
 }
@@ -1377,12 +1520,7 @@ impl Conn {
 impl Drop for Conn {
     /// tls.Conn.Close: a close_notify, written if the socket takes it at once.
     fn drop(&mut self) {
-        self.tls.conn.send_close_notify();
-        let _ = self
-            .tls
-            .sock
-            .set_write_timeout(Some(Duration::from_secs(1)));
-        let _ = self.tls.conn.write_tls(&mut self.tls.sock);
+        self.link.close();
     }
 }
 
@@ -1410,7 +1548,13 @@ impl Body {
     /// connection, gives what has arrived; a chunked one reads on until
     /// `want` is full or a chunk has ended and the next has not arrived. An
     /// error comes after the bytes read before it.
-    fn pull(&mut self, conn: &mut Conn, out: &mut Vec<u8>, want: usize, deadline: Instant) -> Pull {
+    async fn pull(
+        &mut self,
+        conn: &mut Conn,
+        out: &mut Vec<u8>,
+        want: usize,
+        deadline: Instant,
+    ) -> Pull {
         let start = out.len();
         loop {
             let grew = out.len() > start;
@@ -1458,7 +1602,7 @@ impl Body {
             if !wait {
                 return Pull::Data;
             }
-            match conn.fill(deadline) {
+            match conn.fill(deadline).await {
                 Ok(()) => {}
                 Err(Stop::Eof) if matches!(self.framing, Framing::UntilClose) => self.ended = true,
                 Err(_) => self.broken = true,
@@ -1505,12 +1649,19 @@ impl Response {
     }
 
     /// One Read of resp.Body: at most `want` bytes appended to `out`.
-    fn read(&mut self, conn: &mut Conn, out: &mut Vec<u8>, want: usize, deadline: Instant) -> Pull {
-        let Some(gz) = self.gzip.as_mut() else {
-            return self.body.pull(conn, out, want, deadline);
-        };
+    async fn read(
+        &mut self,
+        conn: &mut Conn,
+        out: &mut Vec<u8>,
+        want: usize,
+        deadline: Instant,
+    ) -> Pull {
+        if self.gzip.is_none() {
+            return self.body.pull(conn, out, want, deadline).await;
+        }
         let mut raw = Vec::new();
         loop {
+            let gz = self.gzip.as_mut().expect("gzip");
             if !gz.ready.is_empty() {
                 let k = want.min(gz.ready.len());
                 out.extend(gz.ready.drain(..k));
@@ -1520,7 +1671,9 @@ impl Response {
                 return end;
             }
             raw.clear();
-            match self.body.pull(conn, &mut raw, GZIP_READ, deadline) {
+            let pulled = self.body.pull(conn, &mut raw, GZIP_READ, deadline).await;
+            let gz = self.gzip.as_mut().expect("gzip");
+            match pulled {
                 Pull::Data => {
                     if gz.feed(&raw).is_err() {
                         gz.finish();
@@ -1546,11 +1699,11 @@ impl Response {
     /// io.CopyN(io.Discard, resp.Body, limit) and io.ReadAll over a
     /// LimitReader, for what they do to the connection: reads until
     /// `limit` bytes, the end of the body or an error.
-    fn discard(&mut self, conn: &mut Conn, limit: usize, deadline: Instant) {
+    async fn discard(&mut self, conn: &mut Conn, limit: usize, deadline: Instant) {
         let mut sink = Vec::new();
         while sink.len() < limit {
             let want = limit - sink.len();
-            if !matches!(self.read(conn, &mut sink, want, deadline), Pull::Data) {
+            if !matches!(self.read(conn, &mut sink, want, deadline).await, Pull::Data) {
                 break;
             }
         }
@@ -1559,256 +1712,342 @@ impl Response {
 
 // ---------------------------------------------------------------- transport
 
+/// Stops the task that watches an idle connection when the connection
+/// leaves the pool.
+struct Watch(tokio::task::AbortHandle);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Idle {
     id: u64,
     since: Instant,
     conn: Conn,
+    _watch: Watch,
 }
 
-/// Where connections go.
-enum Route {
-    /// The resolver and the proxy environment, as http.DefaultTransport.
-    System,
-    /// Tests: one address stands in for api.klipy.com, optionally behind a
-    /// proxy, with trust in the fake's certificate.
-    #[cfg(test)]
-    Fixed {
-        addr: SocketAddr,
-        proxy: Option<SocketAddr>,
-    },
+/// A request waiting for a connection (wantConn): it takes whichever comes
+/// first, a connection another request has finished with or the one being
+/// dialled for it.
+struct Want {
+    slot: Mutex<Option<oneshot::Sender<Result<Conn, String>>>>,
+}
+
+impl Want {
+    /// wantConn.tryDeliver: hands the request a connection, or its dial's
+    /// error. Refused, and given back, when the request already has its
+    /// answer or has gone.
+    fn deliver(&self, what: Result<Conn, String>) -> Result<(), Result<Conn, String>> {
+        match self.slot.lock().expect("want").take() {
+            Some(tx) => tx.send(what),
+            None => Err(what),
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.slot
+            .lock()
+            .expect("want")
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    /// Transport.idleConn: most recently used last.
+    idle: Vec<Idle>,
+    /// Transport.idleConnWait.
+    waiters: VecDeque<Arc<Want>>,
 }
 
 /// http.DefaultTransport for this client: the idle pool and how to dial.
 pub struct Transport {
-    tls: Arc<rustls::ClientConfig>,
-    route: Route,
-    idle: Mutex<Vec<Idle>>,
+    dialer: Dialer,
+    pool: Mutex<Pool>,
     next_id: AtomicU64,
-    /// The targets dialled, as the transport names them.
+    /// The first hops dialled, as the transport names them.
     #[cfg(test)]
     pub(crate) dials: Mutex<Vec<String>>,
-    /// Calls still at work, their connection clean-up included.
+    /// Work in progress: calls, dials, and connections being put away.
     #[cfg(test)]
     pub(crate) busy: std::sync::atomic::AtomicUsize,
+    /// The lines given to the standard logger.
+    #[cfg(test)]
+    pub(crate) logged: Mutex<Vec<String>>,
+    /// Whether each connection dialled resumed a TLS session.
+    #[cfg(test)]
+    pub(crate) resumed: Mutex<Vec<bool>>,
 }
 
 /// The process-wide transport, as klipyHTTPClient shares http.DefaultTransport.
-pub static TRANSPORT: LazyLock<Arc<Transport>> = LazyLock::new(|| {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Arc::new(Transport::new(roots, Route::System))
-});
+pub static TRANSPORT: LazyLock<Arc<Transport>> =
+    LazyLock::new(|| Arc::new(Transport::new(net::system_roots(), Route::System)));
 
-/// HTTPS_PROXY for api.klipy.com, read once like httpproxy.FromEnvironment.
-fn system_proxy() -> &'static Result<Option<(String, u16)>, String> {
-    static PROXY: LazyLock<Result<Option<(String, u16)>, String>> = LazyLock::new(|| {
-        crate::email::resend::proxy_for(&crate::email::resend::Target {
-            tls: true,
-            host: HOST.to_string(),
-            port: PORT,
-            authority: HOST.to_string(),
-            path: "/".to_string(),
-        })
-    });
-    &PROXY
+/// is408Message: the start of an HTTP/1.x 408 answer, which servers send
+/// on a connection they are about to close for being idle.
+fn is_408(buf: &[u8]) -> bool {
+    buf.len() >= 12 && &buf[..7] == b"HTTP/1." && &buf[8..12] == b" 408"
 }
 
-fn connect(addr: SocketAddr, deadline: Instant) -> Result<TcpStream, String> {
-    let wait = left(deadline).map_err(|s| s.text())?;
-    let tcp = TcpStream::connect_timeout(&addr, wait).map_err(|e| e.to_string())?;
-    let _ = tcp.set_nodelay(true);
-    Ok(tcp)
+/// fmt's %q of a byte slice: strconv.Quote, a byte that is not UTF-8 as \xNN.
+fn go_quote_bytes(bytes: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for chunk in bytes.utf8_chunks() {
+        let quoted = crate::social::go_quote(chunk.valid());
+        out.push_str(&quoted[1..quoted.len() - 1]);
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out.push('"');
+    out
 }
 
-/// net.Dialer over the resolved addresses, each given its share of the
-/// time left (dialSerial's partial deadlines).
-fn connect_host(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
-    // The resolver has no timeout of its own: it runs aside and is
-    // abandoned when the time is up.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let name = host.to_string();
-    std::thread::spawn(move || {
-        let found = (name.as_str(), port)
-            .to_socket_addrs()
-            .map(|a| a.collect::<Vec<SocketAddr>>());
-        let _ = tx.send(found);
-    });
-    let addrs = match rx.recv_timeout(left(deadline).map_err(|s| s.text())?) {
-        Ok(Ok(addrs)) => addrs,
-        Ok(Err(e)) => return Err(format!("lookup {host}: {e}")),
-        Err(_) => return Err(Stop::Timeout.text()),
-    };
-    let mut last = format!("lookup {host}: no such host");
-    for (i, addr) in addrs.iter().enumerate() {
-        let wait = left(deadline).map_err(|s| s.text())?;
-        let share = (wait / (addrs.len() - i) as u32)
-            .max(Duration::from_secs(2))
-            .min(wait);
-        match connect(*addr, Instant::now() + share) {
-            Ok(tcp) => return Ok(tcp),
-            Err(e) => last = e,
-        }
+/// The line net/http logs when a server writes on a connection that has no
+/// request outstanding (readLoopPeekFailLocked). `buffered` is what the
+/// connection's 4096-byte reader holds; the error is nil whenever there are
+/// bytes to show.
+fn unsolicited_line(buffered: &[u8]) -> Option<String> {
+    let buffered = &buffered[..buffered.len().min(LINE_BUFFER)];
+    if is_408(buffered) {
+        return None;
     }
-    Err(last)
+    Some(format!(
+        "Unsolicited response received on idle HTTP channel starting with {}; err=<nil>",
+        go_quote_bytes(buffered)
+    ))
 }
 
-/// The CONNECT exchange of Transport.dialConn for an https target behind an
-/// http proxy: Go's request, and only a 200 opens the tunnel.
-fn tunnel(tcp: &mut TcpStream, deadline: Instant) -> Result<(), String> {
-    let wait = left(deadline).map_err(|s| s.text())?;
-    tcp.set_read_timeout(Some(wait))
-        .map_err(|e| e.to_string())?;
-    tcp.set_write_timeout(Some(wait))
-        .map_err(|e| e.to_string())?;
-    let request = format!(
-        "CONNECT {HOST}:{PORT} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nUser-Agent: {USER_AGENT}\r\n\r\n"
-    );
-    tcp.write_all(request.as_bytes())
-        .map_err(|e| e.to_string())?;
-    // Byte by byte: what follows the head belongs to the TLS handshake.
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        if head.ends_with(b"\n\n") || head.ends_with(b"\n\r\n") {
-            break;
-        }
-        if head.len() > 64 << 10 {
-            return Err("proxy response too large".into());
-        }
-        left(deadline).map_err(|s| s.text())?;
-        match tcp.read(&mut byte) {
-            Ok(0) => return Err("unexpected EOF".into()),
-            Ok(_) => head.push(byte[0]),
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    while head.ends_with(b"\n") || head.ends_with(b"\r") {
-        head.pop();
-    }
-    let parsed = parse_head(&head, false)?;
-    transfer(&parsed)?;
-    if parsed.status != 200 {
-        return Err(format!("proxy refused CONNECT: {}", parsed.status));
-    }
-    Ok(())
+/// A line of the standard logger as pkg/logx records it: an INFO record
+/// with via_stdlog, its message with secrets masked and cut to 1024 bytes.
+/// INFO records are printed and not stored.
+fn stdlog_record(line: &str) -> String {
+    format!(
+        "INFO {} via_stdlog=true",
+        crate::admin::applog::safe_log_string(line, 1024)
+    )
 }
 
 impl Transport {
     fn new(roots: rustls::RootCertStore, route: Route) -> Self {
-        #[allow(deprecated)] // the provider sqlx itself uses
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("default protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Transport {
-            tls: Arc::new(config),
-            route,
-            idle: Mutex::new(Vec::new()),
+            dialer: Dialer::new(roots, route),
+            pool: Mutex::new(Pool::default()),
             next_id: AtomicU64::new(1),
             #[cfg(test)]
             dials: Mutex::new(Vec::new()),
             #[cfg(test)]
             busy: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            logged: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            resumed: Mutex::new(Vec::new()),
         }
     }
 
-    /// A new connection (Transport.dialConn).
-    fn dial(&self, deadline: Instant) -> Result<Conn, String> {
+    /// Counts work in progress, for tests that wait for it to end.
+    fn work(&self, _start: bool) {
+        #[cfg(test)]
+        if _start {
+            self.busy.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.busy.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// log.Printf of the unsolicited-response line.
+    fn unsolicited(&self, buffered: &[u8]) {
+        let Some(line) = unsolicited_line(buffered) else {
+            return;
+        };
+        eprintln!("{}", stdlog_record(&line));
+        #[cfg(test)]
+        self.logged.lock().expect("logged").push(line);
+    }
+
+    /// persistConn.readLoop for a connection in the idle pool: it is closed
+    /// as soon as the peer closes it or writes on it, and when it has sat
+    /// unused for IdleConnTimeout.
+    fn watch(self: &Arc<Self>, id: u64, since: Instant, socket: Arc<TcpStream>) -> Watch {
+        let transport = Arc::downgrade(self);
+        let expiry = until(since + IDLE_TIMEOUT);
+        let task = tokio::spawn(async move {
+            loop {
+                let expired = tokio::select! {
+                    ready = socket.readable() => ready.is_err(),
+                    () = tokio::time::sleep_until(expiry) => true,
+                };
+                let Some(transport) = transport.upgrade() else {
+                    return;
+                };
+                let gone = {
+                    let mut pool = transport.pool.lock().expect("pool");
+                    let Some(at) = pool.idle.iter().position(|i| i.id == id) else {
+                        return;
+                    };
+                    if !expired && matches!(pool.idle[at].conn.peek(), Idleness::Quiet) {
+                        None
+                    } else {
+                        Some(pool.idle.remove(at))
+                    }
+                };
+                if let Some(gone) = gone {
+                    if !gone.conn.buf.is_empty() {
+                        transport.unsolicited(&gone.conn.buf);
+                    }
+                    return;
+                }
+            }
+        });
+        Watch(task.abort_handle())
+    }
+
+    /// Transport.tryPutIdleConn: to a request that is waiting for a
+    /// connection, else into the pool unless the host has its idle share.
+    fn put_idle(self: &Arc<Self>, mut conn: Conn) {
+        conn.reused = true;
+        // The read loop looks at the connection as soon as nothing is
+        // expected on it: bytes that are already there are an answer nobody
+        // asked for, logged, and the connection is closed.
+        match conn.peek() {
+            Idleness::Quiet => {}
+            Idleness::Closed => return,
+            Idleness::Data => {
+                self.unsolicited(&conn.buf);
+                return;
+            }
+        }
+        let mut pool = self.pool.lock().expect("pool");
+        let mut conn = Some(conn);
+        while let Some(want) = pool.waiters.pop_front() {
+            match want.deliver(Ok(conn.take().expect("conn"))) {
+                Ok(()) => return,
+                Err(Ok(back)) => conn = Some(back),
+                Err(Err(_)) => return,
+            }
+        }
+        let conn = conn.expect("conn");
+        if pool.idle.len() >= MAX_IDLE {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let since = Instant::now();
+        let watch = self.watch(id, since, conn.link.socket());
+        pool.idle.push(Idle {
+            id,
+            since,
+            conn,
+            _watch: watch,
+        });
+    }
+
+    /// Transport.CloseIdleConnections.
+    #[cfg(test)]
+    pub(crate) fn close_idle(&self) {
+        let idle = std::mem::take(&mut self.pool.lock().expect("pool").idle);
+        drop(idle);
+    }
+
+    /// Transport.queueForDial and dialConnFor: a new connection, dialled
+    /// beside the request. It goes to the request if that still waits, else
+    /// to the pool: Go does not stop a dial when its request gives up.
+    fn start_dial(self: &Arc<Self>, want: Arc<Want>) {
         #[cfg(test)]
         self.dials
             .lock()
             .expect("dials")
-            .push(format!("{HOST}:{PORT}"));
-        let tcp = match &self.route {
-            Route::System => match system_proxy() {
-                Err(e) => return Err(format!("proxyconnect: {e}")),
-                Ok(Some((host, port))) => {
-                    let mut tcp = connect_host(host, *port, deadline)?;
-                    tunnel(&mut tcp, deadline)?;
-                    tcp
-                }
-                Ok(None) => connect_host(HOST, PORT, deadline)?,
-            },
+            .push(self.dialer.first_hop());
+        let transport = self.clone();
+        self.work(true);
+        tokio::spawn(async move {
+            let dialled = transport.dialer.dial().await.map(Conn::new);
             #[cfg(test)]
-            Route::Fixed { addr, proxy } => match proxy {
-                Some(proxy) => {
-                    let mut tcp = connect(*proxy, deadline)?;
-                    tunnel(&mut tcp, deadline)?;
-                    tcp
+            if let Ok(conn) = &dialled {
+                transport
+                    .resumed
+                    .lock()
+                    .expect("resumed")
+                    .push(conn.link.resumed());
+            }
+            if let Err(Ok(conn)) = want.deliver(dialled) {
+                transport.put_idle(conn);
+            }
+            transport.work(false);
+        });
+    }
+
+    /// Transport.getConn: the most recently used idle connection, or the
+    /// first of a connection another request returns and a new one.
+    async fn get_conn(self: &Arc<Self>, deadline: Instant) -> Result<Conn, String> {
+        let (tx, mut rx) = oneshot::channel();
+        let want = Arc::new(Want {
+            slot: Mutex::new(Some(tx)),
+        });
+        let mut retired = Vec::new();
+        let found = {
+            let mut pool = self.pool.lock().expect("pool");
+            let mut found = None;
+            while let Some(Idle {
+                since, mut conn, ..
+            }) = pool.idle.pop()
+            {
+                if since.elapsed() < IDLE_TIMEOUT && matches!(conn.peek(), Idleness::Quiet) {
+                    found = Some(conn);
+                    break;
                 }
-                None => connect(*addr, deadline)?,
-            },
+                retired.push(conn);
+            }
+            if found.is_none() {
+                while pool.waiters.front().is_some_and(|w| !w.waiting()) {
+                    pool.waiters.pop_front();
+                }
+                pool.waiters.push_back(want.clone());
+            }
+            found
         };
-        let name = rustls::pki_types::ServerName::try_from(HOST).map_err(|e| e.to_string())?;
-        let conn =
-            rustls::ClientConnection::new(self.tls.clone(), name).map_err(|e| e.to_string())?;
-        Ok(Conn {
-            tls: rustls::StreamOwned::new(conn, tcp),
-            buf: Vec::new(),
-            reused: false,
-        })
-    }
-
-    /// An idle connection that is still good, most recently used first.
-    fn take_idle(&self) -> Option<Conn> {
-        loop {
-            let idle = self.idle.lock().expect("idle pool").pop()?;
-            let mut conn = idle.conn;
-            if idle.since.elapsed() < IDLE_TIMEOUT && conn.alive() {
-                conn.reused = true;
-                return Some(conn);
+        for conn in retired {
+            if !conn.buf.is_empty() {
+                self.unsolicited(&conn.buf);
             }
         }
-    }
-
-    /// tryPutIdleConn: kept unless the host already has its idle share.
-    fn put_idle(self: &Arc<Self>, conn: Conn) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut idle = self.idle.lock().expect("idle pool");
-            if idle.len() >= MAX_IDLE {
-                return;
-            }
-            idle.push(Idle {
-                id,
-                since: Instant::now(),
-                conn,
-            });
+        if let Some(conn) = found {
+            return Ok(conn);
         }
-        // IdleConnTimeout: closed once it has sat unused that long.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let transport = self.clone();
-            runtime.spawn(async move {
-                tokio::time::sleep(IDLE_TIMEOUT).await;
-                let stale = {
-                    let mut idle = transport.idle.lock().expect("idle pool");
-                    idle.iter()
-                        .position(|i| i.id == id)
-                        .map(|at| idle.remove(at))
-                };
-                if let Some(stale) = stale {
-                    let _ = tokio::task::spawn_blocking(move || drop(stale)).await;
+        self.start_dial(want);
+        match tokio::time::timeout_at(until(deadline), &mut rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("no connection".into()),
+            Err(_) => {
+                // wantConn.cancel: a connection that arrived at the same
+                // moment goes to the pool.
+                rx.close();
+                if let Ok(Ok(conn)) = rx.try_recv() {
+                    self.put_idle(conn);
                 }
-            });
+                Err(Stop::Timeout.text())
+            }
         }
     }
 
     /// Transport.roundTrip: the request on an idle or new connection, up to
     /// the response head. A request that fails on a reused connection
     /// before any answer byte is sent again (shouldRetryRequest).
-    fn round_trip(&self, request: &[u8], deadline: Instant) -> Result<(Conn, Response), String> {
+    async fn round_trip(
+        self: &Arc<Self>,
+        request: &[u8],
+        deadline: Instant,
+    ) -> Result<(Conn, Response), String> {
         loop {
             left(deadline).map_err(|s| s.text())?;
-            let mut conn = match self.take_idle() {
-                Some(conn) => conn,
-                None => self.dial(deadline)?,
+            let mut conn = self.get_conn(deadline).await?;
+            let first = match conn.send(request, deadline).await {
+                Ok(()) => conn.fill(deadline).await,
+                Err(stop) => Err(stop),
             };
-            let first = conn
-                .send(request, deadline)
-                .and_then(|()| conn.fill(deadline));
             match first {
                 Ok(()) => {}
                 Err(Stop::Timeout) => return Err(Stop::Timeout.text()),
@@ -1817,7 +2056,7 @@ impl Transport {
             }
             let mut budget = MAX_HEAD;
             let (head, transfer) = loop {
-                let head = parse_head(&conn.head_bytes(deadline, &mut budget)?, false)?;
+                let head = parse_head(&conn.head_bytes(deadline, &mut budget).await?, false)?;
                 let transfer = transfer(&head)?;
                 // 1xx answers other than 101 are skipped.
                 if (100..=199).contains(&head.status) && head.status != 101 {
@@ -1835,10 +2074,11 @@ impl Transport {
         }
     }
 
-    /// What the transport does once the caller closes a response body:
-    /// the connection goes back to the pool if the body was read to its
-    /// end, or can be within 256 KiB and 50 ms; otherwise it is closed.
-    fn settle(self: &Arc<Self>, mut conn: Conn, mut response: Response) {
+    /// What the transport's read loop does once the caller closes a
+    /// response body: the connection goes back to the pool if the body was
+    /// read to its end, or can be within 256 KiB and 50 ms; otherwise it is
+    /// closed.
+    async fn settle(self: &Arc<Self>, mut conn: Conn, mut response: Response) {
         if response.close || response.body.broken {
             return;
         }
@@ -1850,7 +2090,11 @@ impl Transport {
             let mut sink = Vec::new();
             let mut drained = 0u64;
             loop {
-                match response.body.pull(&mut conn, &mut sink, 8192, deadline) {
+                match response
+                    .body
+                    .pull(&mut conn, &mut sink, 8192, deadline)
+                    .await
+                {
                     Pull::Data => {
                         drained += sink.len() as u64;
                         sink.clear();
@@ -1863,32 +2107,29 @@ impl Transport {
                 }
             }
         }
-        // Bytes past the response are an unsolicited answer: not kept.
-        if conn.buf.is_empty() {
-            self.put_idle(conn);
+        self.put_idle(conn);
+    }
+
+    /// `settle` while the client goes on to its next request, as the read
+    /// loop runs beside the client: what needs no waiting is done before
+    /// the client looks for a connection, the rest beside it.
+    async fn settle_beside(self: &Arc<Self>, conn: Conn, response: Response) {
+        let transport = self.clone();
+        let mut rest = Box::pin(async move { transport.settle(conn, response).await });
+        let done = std::future::poll_fn(|cx| Poll::Ready(rest.as_mut().poll(cx).is_ready())).await;
+        if !done {
+            let transport = self.clone();
+            self.work(true);
+            tokio::spawn(async move {
+                rest.await;
+                transport.work(false);
+            });
         }
     }
 
-    /// fetchKlipyResults(url) from the guard on, blocking. `done` gets the
-    /// outcome as soon as it is known; the connection is settled after it.
-    pub fn run(
-        self: &Arc<Self>,
-        raw_url: &str,
-        deadline: Instant,
-        done: impl FnOnce(Result<Page, String>),
-    ) {
-        #[cfg(test)]
-        self.busy.fetch_add(1, Ordering::SeqCst);
-        let (outcome, rest) = self.exchange(raw_url, deadline);
-        done(outcome);
-        if let Some((conn, response)) = rest {
-            self.settle(conn, response);
-        }
-        #[cfg(test)]
-        self.busy.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    fn exchange(
+    /// fetchKlipyResults(url) from the guard on: the outcome, and the
+    /// connection with the response whose body the caller then closes.
+    async fn exchange(
         self: &Arc<Self>,
         raw_url: &str,
         deadline: Instant,
@@ -1905,7 +2146,7 @@ impl Transport {
         let mut referer: Option<Vec<u8>> = None;
         loop {
             let request = request_bytes(&url, referer.as_deref());
-            let (mut conn, mut response) = match self.round_trip(&request, deadline) {
+            let (mut conn, mut response) = match self.round_trip(&request, deadline).await {
                 Ok(r) => r,
                 Err(e) => return (Err(format!("klipy request failed: {e}")), None),
             };
@@ -1933,7 +2174,7 @@ impl Transport {
                 // the connection reusable, and closed.
                 if response.content_length == -1 || response.content_length <= REDIRECT_SLURP as i64
                 {
-                    response.discard(&mut conn, REDIRECT_SLURP, deadline);
+                    response.discard(&mut conn, REDIRECT_SLURP, deadline).await;
                 }
                 if let Some(why) = refused {
                     return (
@@ -1941,7 +2182,7 @@ impl Transport {
                         Some((conn, response)),
                     );
                 }
-                self.settle(conn, response);
+                self.settle_beside(conn, response).await;
                 // refererForURL: the last URL without its userinfo.
                 let mut last = url.clone();
                 last.user = None;
@@ -1951,7 +2192,7 @@ impl Transport {
             }
 
             if response.status != 200 {
-                response.discard(&mut conn, ERROR_BODY, deadline);
+                response.discard(&mut conn, ERROR_BODY, deadline).await;
                 return (
                     Err(format!("klipy returned {}", response.status)),
                     Some((conn, response)),
@@ -1963,19 +2204,16 @@ impl Transport {
                 let ended = match document.want() {
                     0 => true,
                     want => !matches!(
-                        response.read(&mut conn, &mut document.bytes, want, deadline),
+                        response
+                            .read(&mut conn, &mut document.bytes, want, deadline)
+                            .await,
                         Pull::Data
                     ),
                 };
                 match document.advance(ended) {
                     Verdict::Pending => {}
                     Verdict::Fail => break Err("klipy response decode failed".to_string()),
-                    Verdict::Value(end) => {
-                        break match gojson::first_value(&document.bytes[..end]) {
-                            Ok(value) => page_of(&value),
-                            Err(_) => Err("klipy response decode failed".to_string()),
-                        };
-                    }
+                    Verdict::Value(end) => break page_of(&document.bytes[..end]),
                 }
             };
             return (outcome, Some((conn, response)));
@@ -2015,26 +2253,34 @@ fn request_bytes(url: &Url, referer: Option<&[u8]>) -> Vec<u8> {
     out
 }
 
-/// fetchKlipyResults(url): the call on the blocking pool, under the
-/// client's 10 second timeout.
+/// fetchKlipyResults(url) under the client's 10 second timeout.
+///
+/// The exchange runs on a task of its own: the answer comes back as soon as
+/// it is known, and what the transport still does with the connection (the
+/// read loop's work once the body is closed) follows it. Every wait inside
+/// ends at the deadline at the latest, whatever the peer is doing, so the
+/// answer is never later than that; nothing here holds a thread.
 pub async fn fetch(transport: &Arc<Transport>, url: String) -> Result<Page, String> {
     let deadline = Instant::now() + TIMEOUT;
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = oneshot::channel();
     let transport = transport.clone();
-    tokio::task::spawn_blocking(move || {
-        transport.run(&url, deadline, |outcome| {
-            let _ = tx.send(outcome);
-        });
+    transport.work(true);
+    tokio::spawn(async move {
+        let (outcome, rest) = transport.exchange(&url, deadline).await;
+        let _ = tx.send(outcome);
+        if let Some((conn, response)) = rest {
+            transport.settle(conn, response).await;
+        }
+        transport.work(false);
     });
-    // Every blocking step watches the deadline itself, and a read it cuts
-    // can still complete the answer; this timer only bounds a step that
-    // fails to.
-    match tokio::time::timeout_at((deadline + Duration::from_secs(2)).into(), rx).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(_)) => Err("klipy request failed".into()),
-        Err(_) => Err("klipy request failed: Client.Timeout exceeded".into()),
+    match rx.await {
+        Ok(outcome) => outcome,
+        Err(_) => Err("klipy request failed".into()),
     }
 }
+
+#[path = "klipy_net.rs"]
+mod net;
 
 #[cfg(test)]
 #[path = "klipy_tests.rs"]

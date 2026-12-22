@@ -9,6 +9,7 @@ pub mod avatar;
 pub mod cleanup;
 pub mod expressions;
 pub mod gif;
+pub mod httpproxy;
 pub mod image;
 pub mod klipy;
 pub mod multipart;
