@@ -154,7 +154,11 @@ async fn server(identity: &Identity, client_ca: &Identity) -> (u16, Seen) {
                 tls.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
                     .await
                     .ok()?;
-                tls.read(&mut [0; 1024]).await.ok()
+                // And ready again after whatever comes: a ping.
+                while tls.read(&mut [0; 1024]).await.ok()? > 0 {
+                    tls.write_all(b"Z\0\0\0\x05I").await.ok()?;
+                }
+                Some(())
             });
         }
     });
@@ -279,4 +283,40 @@ fn the_statement_cache_has_pgxs_size() {
         let text = format!("{:?}", target.options);
         assert!(text.contains(&format!("statement_cache_capacity: {want},")));
     }
+}
+
+/// database/sql: a request waits for a free connection as long as its
+/// context allows, and the error of a new connection is the caller's at once.
+#[tokio::test]
+async fn the_pool_waits_for_a_connection_and_not_for_the_server() {
+    let ca = Identity::new("ca", None);
+    let (port, _) = server(&Identity::new("pg", Some(&ca)), &ca).await;
+    let client = Identity::new("u", Some(&ca));
+    let limit = std::time::Duration::from_secs(2);
+    let pool = |port| {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(limit)
+            .connect_lazy_with(target(port, &ca.cert_pem(), &client).options)
+    };
+    let busy = pool(port);
+    let held = busy.acquire().await.unwrap();
+    let next = tokio::spawn({
+        let busy = busy.clone();
+        async move { busy.acquire().await.map(drop) }
+    });
+    tokio::time::sleep(limit + limit / 2).await;
+    assert!(!next.is_finished());
+    drop(held);
+    next.await.unwrap().unwrap();
+
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let start = std::time::Instant::now();
+    match pool(port).acquire().await {
+        Err(sqlx::Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused),
+        other => panic!("{:?}", other.map(drop)),
+    }
+    assert!(start.elapsed() < limit);
 }

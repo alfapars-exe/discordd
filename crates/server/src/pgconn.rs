@@ -66,6 +66,8 @@ fn dial<'a>(
         for addr in tokio::net::lookup_host((host, port)).await? {
             let result = match limit {
                 None => dial_one(addr).await,
+                // `timeout` would still look at the dial once.
+                Some(Duration::ZERO) => Err(io::ErrorKind::TimedOut.into()),
                 Some(limit) => tokio::time::timeout(limit, dial_one(addr))
                     .await
                     .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),

@@ -25,6 +25,8 @@ changed in sqlx-core.
 | **Trust.** A given CA replaces the built-in public authorities instead of joining them, as pgx's `tls.Config.RootCAs` does. | `src/net/tls/tls_rustls.rs`, and one `pub use` each in `src/net/tls/mod.rs` and `src/rt/mod.rs` (`sqlx::__rt`) so that the server's test reaches the function the handshake calls |
 | **Client certificate.** Whether to send it is decided by a function of the server's (`CLIENT_AUTH`), which knows the authorities the PostgreSQL server accepts, as crypto/tls does. | the same three |
 | **No client certificate.** An empty certificate with an empty key is none. Upstream takes `PGSSLCERT` and `PGSSLKEY` where it is given none, and has no way to clear them. | `src/net/tls/tls_rustls.rs` |
+| **Dial.** `connect_tcp` calls a function of the server's (`DIAL`), which applies the DSN's `connect_timeout`, `TCP_NODELAY` and Go's keep-alive. | `src/net/socket/mod.rs`, `src/net/mod.rs`, `src/rt/mod.rs` |
+| **Pool.** The wait for a connection to come free has no limit; `acquire_timeout` is for the check of an idle connection and for opening one. Opening is one attempt, whose error goes to the caller, also that of `after_connect`; upstream retries a refused connection until the limit. Both as Go's database/sql. | `src/pool/inner.rs` |
 
 The server's side is `src/pgconn.rs`. `src/pgconfig_tls_tests.rs` fails
 without them. Each row is a commit of its own on `server/w13-pg-trust`; the

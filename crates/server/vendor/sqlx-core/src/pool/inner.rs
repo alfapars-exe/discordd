@@ -249,15 +249,18 @@ impl<DB: Database> PoolInner<DB> {
         }
 
         let acquire_started_at = Instant::now();
-        let deadline = acquire_started_at + self.options.acquire_timeout;
 
-        let acquired = crate::rt::timeout(
-            self.options.acquire_timeout,
-            async {
-                loop {
-                    // Handles the close-event internally
-                    let permit = self.acquire_permit().await?;
+        // HiChat: the wait for a connection to come free has no limit, as in
+        // Go's database/sql; the caller's context ends it. acquire_timeout
+        // is for what follows: the check of an idle connection, or a new one.
+        let acquired = loop {
+            // Handles the close-event internally
+            let permit = self.acquire_permit().await?;
+            let deadline = Instant::now() + self.options.acquire_timeout;
 
+            let usable = crate::rt::timeout(
+                self.options.acquire_timeout,
+                async {
 
                     // First attempt to pop a connection from the idle queue.
                     let guard = match self.pop_idle(permit) {
@@ -266,7 +269,7 @@ impl<DB: Database> PoolInner<DB> {
                         Ok(conn) => match check_idle_conn(conn, &self.options).await {
 
                             // All good!
-                            Ok(live) => return Ok(live),
+                            Ok(live) => return Ok(Some(live)),
 
                             // if the connection isn't usable for one reason or another,
                             // we get the `DecrementSizeGuard` back to open a new one
@@ -284,17 +287,21 @@ impl<DB: Database> PoolInner<DB> {
                             // and so we should yield to let any spawned return_to_pool() tasks
                             // execute.
                             crate::rt::yield_now().await;
-                            continue;
+                            return Ok(None);
                         }
                     };
 
                     // Attempt to connect...
-                    return self.connect(deadline, guard).await;
+                    self.connect(deadline, guard).await.map(Some)
                 }
+            )
+                .await
+                .map_err(|_| Error::PoolTimedOut)??;
+
+            if let Some(live) = usable {
+                break live;
             }
-        )
-            .await
-            .map_err(|_| Error::PoolTimedOut)??;
+        };
 
         let acquired_after = acquire_started_at.elapsed();
 
@@ -331,10 +338,8 @@ impl<DB: Database> PoolInner<DB> {
             return Err(Error::PoolClosed);
         }
 
-        let mut backoff = Duration::from_millis(10);
-        let max_backoff = deadline_as_timeout(deadline)? / 5;
-
-        loop {
+        // HiChat: one attempt; database/sql gives its error to the caller.
+        {
             let timeout = deadline_as_timeout(deadline)?;
 
             // clone the connect options arc so it can be used without holding the RwLockReadGuard
@@ -346,7 +351,6 @@ impl<DB: Database> PoolInner<DB> {
                 .clone();
 
             // result here is `Result<Result<C, Error>, TimeoutError>`
-            // if this block does not return, sleep for the backoff timeout and try again
             match crate::rt::timeout(timeout, connect_options.connect()).await {
                 // successfully established connection
                 Ok(Ok(mut raw)) => {
@@ -363,36 +367,24 @@ impl<DB: Database> PoolInner<DB> {
                     };
 
                     match res {
-                        Ok(()) => return Ok(Floating::new_live(raw, guard)),
+                        Ok(()) => Ok(Floating::new_live(raw, guard)),
                         Err(error) => {
                             tracing::error!(%error, "error returned from after_connect");
                             // The connection is broken, don't try to close nicely.
                             let _ = raw.close_hard().await;
 
-                            // Fall through to the backoff.
+                            Err(error)
                         }
                     }
                 }
 
-                // an IO error while connecting is assumed to be the system starting up
-                Ok(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionRefused => (),
-
-                // We got a transient database error, retry.
-                Ok(Err(Error::Database(error))) if error.is_transient_in_connect_phase() => (),
-
                 // Any other error while connection should immediately
                 // terminate and bubble the error up
-                Ok(Err(e)) => return Err(e),
+                Ok(Err(e)) => Err(e),
 
                 // timed out
-                Err(_) => return Err(Error::PoolTimedOut),
+                Err(_) => Err(Error::PoolTimedOut),
             }
-
-            // If the connection is refused, wait in exponentially
-            // increasing steps for the server to come up,
-            // capped by a factor of the remaining time until the deadline
-            crate::rt::sleep(backoff).await;
-            backoff = cmp::min(backoff * 2, max_backoff);
         }
     }
 
