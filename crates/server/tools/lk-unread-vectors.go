@@ -47,7 +47,9 @@ func main() {
 		return 0, nil
 	}))
 	packet := func(b []byte) interceptor.RTPReaderFunc {
-		return func(out []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) { return copy(out, b), a, nil }
+		return func(out []byte, a interceptor.Attributes) (int, interceptor.Attributes, error) {
+			return copy(out, b), a, nil
+		}
 	}
 	first, err := (&rtp.Packet{Header: rtp.Header{Version: 2, SSRC: 77, SequenceNumber: 65501, Timestamp: 1111}}).Marshal()
 	must(err)

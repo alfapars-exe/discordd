@@ -19,12 +19,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -61,6 +64,51 @@ func save(dir, name string, sd *webrtc.SessionDescription) {
 	must(os.WriteFile(filepath.Join(dir, name+".sdp"), []byte(b.String()), 0o644))
 }
 
+// reports is an interceptor of the connections (nearer the wire than the
+// default ones) that notes the receiver reports they send.
+type reports struct {
+	interceptor.NoOp
+	m   sync.Mutex
+	all []rtcp.ReceptionReport
+}
+
+func (w *reports) NewInterceptor(string) (interceptor.Interceptor, error) { return w, nil }
+
+func (w *reports) BindRTCPWriter(next interceptor.RTCPWriter) interceptor.RTCPWriter {
+	return interceptor.RTCPWriterFunc(func(p []rtcp.Packet, a interceptor.Attributes) (int, error) {
+		w.m.Lock()
+		for _, p := range p {
+			if r, ok := p.(*rtcp.ReceiverReport); ok {
+				w.all = append(w.all, r.Reports...)
+			}
+		}
+		w.m.Unlock()
+		return next.Write(p, a)
+	})
+}
+
+func (w *reports) say() {
+	w.m.Lock()
+	defer w.m.Unlock()
+	of := map[uint32][]rtcp.ReceptionReport{}
+	for _, r := range w.all {
+		of[r.SSRC] = append(of[r.SSRC], r)
+	}
+	for ssrc, rs := range of {
+		var changes int
+		var fraction uint8
+		var lost, jitter uint32
+		for i, r := range rs {
+			if i > 0 && r.LastSequenceNumber != rs[i-1].LastSequenceNumber {
+				changes++
+			}
+			fraction, lost, jitter = max(fraction, r.FractionLost), max(lost, r.TotalLost), max(jitter, r.Jitter)
+		}
+		fmt.Fprintf(os.Stderr, "receiver reports of %d: %d\n", ssrc, len(rs))
+		say("receiver_reports", fmt.Sprintf("highest_changes=%d fraction=%d lost=%d jitter=%d", changes, fraction, lost, jitter))
+	}
+}
+
 func join(a []string) {
 	url, key, secret, room, identity, out := a[0], a[1], a[2], a[3], a[4], a[6]
 	seconds, err := strconv.ParseFloat(a[5], 64)
@@ -69,20 +117,16 @@ func join(a []string) {
 	r := lksdk.NewRoom(&lksdk.RoomCallback{
 		OnDisconnected: func() { say("disconnected", "") },
 		ParticipantCallback: lksdk.ParticipantCallback{
-			OnTrackSubscribed: func(t *webrtc.TrackRemote, _ *lksdk.RemoteTrackPublication, _ *lksdk.RemoteParticipant) {
+			OnTrackSubscribed: func(_ *webrtc.TrackRemote, _ *lksdk.RemoteTrackPublication, _ *lksdk.RemoteParticipant) {
 				say("remote_track", 1)
-				go func() {
-					for {
-						if _, _, err := t.ReadRTP(); err != nil {
-							return
-						}
-					}
-				}()
+				// The bot has no callback here: nobody reads the track.
 			},
 		},
 	})
+	watch := &reports{}
 	t0 := time.Now()
-	if err := r.JoinWithContextAndToken(context.Background(), url, token(key, secret, room, identity), lksdk.WithConnectTimeout(10*time.Second)); err != nil {
+	if err := r.JoinWithContextAndToken(context.Background(), url, token(key, secret, room, identity), lksdk.WithConnectTimeout(10*time.Second),
+		lksdk.WithInterceptors([]interceptor.Factory{watch}), lksdk.WithIncludeDefaultInterceptors(true)); err != nil {
 		say("join_error", err)
 		say("ms", time.Since(t0).Milliseconds())
 		os.Exit(2)
@@ -122,6 +166,7 @@ func join(a []string) {
 		}()
 	}
 	time.Sleep(time.Duration(seconds * float64(time.Second)))
+	watch.say()
 	close(stop)
 	r.Disconnect()
 	time.Sleep(500 * time.Millisecond)

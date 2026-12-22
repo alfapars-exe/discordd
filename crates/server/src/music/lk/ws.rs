@@ -2239,19 +2239,27 @@ mod tests {
             let w: u128 = w[1].parse().unwrap();
             assert!(tenths.abs_diff(w) <= 3, "{name}: {tenths} against {w}");
         };
+        // A write that never ends fails the test instead of hanging it.
+        async fn ends<T>(f: impl Future<Output = T>) -> T {
+            tokio::time::timeout(Duration::from_secs(5), f)
+                .await
+                .expect("still blocked after 5 s")
+        }
         let (writer, _peer) = pipe_writer_sized(16);
         let w = writer.clone();
         let message = tokio::spawn(async move { w.write_binary(&[0; 64]).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         let t = Instant::now();
-        check("control-waits", t, writer.write_control(PONG, b"p").await);
+        check(
+            "control-waits",
+            t,
+            ends(writer.write_control(PONG, b"p")).await,
+        );
         assert_eq!(writer.sticky(), None);
         let t = Instant::now();
-        tokio::time::timeout(Duration::from_secs(5), writer.close())
-            .await
-            .expect("Close waits for the write");
+        ends(writer.close()).await;
         let closed = t.elapsed();
-        check("message-after", t, message.await.unwrap());
+        check("message-after", t, ends(message).await.unwrap());
         check("close-returns", Instant::now() - closed, Ok(()));
 
         let (writer, _peer) = pipe_writer_sized(16);
@@ -2259,11 +2267,15 @@ mod tests {
         check(
             "control-stuck",
             t,
-            writer.write_control(PONG, &[0; 125]).await,
+            ends(writer.write_control(PONG, &[0; 125])).await,
         );
         let t = Instant::now();
-        check("after-stuck", t, writer.write_binary(b"x").await);
-        check("control-again", t, writer.write_control(PING, b"").await);
+        check("after-stuck", t, ends(writer.write_binary(b"x")).await);
+        check(
+            "control-again",
+            t,
+            ends(writer.write_control(PING, b"")).await,
+        );
     }
 
     /// The dialled socket sends Go's keep-alive probes.

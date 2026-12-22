@@ -7,8 +7,9 @@
 //!   ... -- fail <ws-url> <token> [give up after ms] [the caller's deadline in ms]
 //!
 //! `join` prints `key<TAB>value` lines and writes the descriptions it sent
-//! to <out-dir>; `publish` adds the music track and sends a silent Opus
-//! frame every 20 ms, so that sender reports go out. `fail` prints the
+//! to <out-dir>; `publish` publishes the music track as the bot does and
+//! sends a silent Opus frame every 20 ms. The receiver reports sent about
+//! the room's other tracks are summed up at the end. `fail` prints the
 //! error of a join and how long it took.
 //!
 //! The server is a binary without a library, so its modules are compiled
@@ -156,17 +157,18 @@ mod voice;
 mod web;
 
 use music::lk::engine::{ConnectParams, Engine, EngineEvents};
+use music::lk::pump::{FRAME, FrameEncryptor, TrackSink};
+use music::lk::track::MusicTrack;
 use music::lk::{proto, ws};
 use music::service::CallerCtx;
-use rtc::media_stream::MediaStreamTrack;
-use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
-};
+use rtc::interceptor::{Interceptor, Packet, Slot, StreamInfo, TaggedPacket};
+use rtc::rtcp::receiver_report::ReceiverReport;
+use rtc::sansio::Protocol;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use webrtc::media_stream::track_local::TrackLocal;
-use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{RTCPeerConnectionState, RTCStatsReportEntry, StatsSelector};
 
 fn fatal(message: &str) -> ! {
@@ -202,15 +204,68 @@ impl EngineEvents for Log {
         let ms = self.t0.elapsed().as_millis();
         eprintln!("[{ms:>6}] connection {target}: {state}");
     }
-    fn on_media_track(&self, track: Arc<dyn TrackRemote>) {
+    // As the bot: nobody reads it.
+    fn on_media_track(&self, _: Arc<dyn TrackRemote>) {
         println!("remote_track\t1");
-        tokio::spawn(async move {
-            while let Some(e) = track.poll().await {
-                if matches!(e, TrackRemoteEvent::OnEnded) {
-                    break;
+    }
+}
+
+/// The receiver reports the connections send: ssrc, highest sequence
+/// number, fraction lost, total lost, jitter.
+#[derive(Default)]
+struct Reports(Mutex<Vec<[u32; 5]>>);
+
+struct Watch(Arc<Reports>, VecDeque<TaggedPacket>, VecDeque<TaggedPacket>);
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for Watch {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = rtc::shared::error::Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, m: TaggedPacket) -> Result<(), Self::Error> {
+        self.1.push_back(m);
+        Ok(())
+    }
+    fn poll_read(&mut self) -> Option<TaggedPacket> {
+        self.1.pop_front()
+    }
+    fn handle_write(&mut self, m: TaggedPacket) -> Result<(), Self::Error> {
+        if let Packet::Rtcp(packets) = &m.message.packet {
+            for p in packets {
+                if let Some(r) = p.as_any().downcast_ref::<ReceiverReport>() {
+                    self.0.0.lock().unwrap().extend(r.reports.iter().map(|b| {
+                        [
+                            b.ssrc,
+                            b.last_sequence_number,
+                            b.fraction_lost.into(),
+                            b.total_lost,
+                            b.jitter,
+                        ]
+                    }));
                 }
             }
-        });
+        }
+        self.2.push_back(m);
+        Ok(())
+    }
+    fn poll_write(&mut self) -> Option<TaggedPacket> {
+        self.2.pop_front()
+    }
+}
+
+impl Interceptor for Watch {
+    fn bind_local_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _: &StreamInfo) {}
+}
+
+struct Plain;
+impl FrameEncryptor for Plain {
+    fn encrypt_frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(payload.to_vec())
     }
 }
 
@@ -250,7 +305,16 @@ async fn join(a: &[String]) {
         t0: Instant::now(),
         room: Mutex::new(None),
     });
-    let e = Engine::new(url, &token, params(), log.clone());
+    let reports = Arc::new(Reports::default());
+    let watched = reports.clone();
+    let params = ConnectParams {
+        extra_interceptors: Some(Arc::new(move |r| {
+            let w = Watch(watched.clone(), VecDeque::new(), VecDeque::new());
+            r.with(Slot::from(100), w)
+        })),
+        ..params()
+    };
+    let e = Engine::new(url, &token, params, log.clone());
     let t0 = Instant::now();
     if let Err(err) = e.join(&CallerCtx::default()).await {
         log.say("join_error", &err.text);
@@ -277,63 +341,27 @@ async fn join(a: &[String]) {
     save("first-offer", local(p.clone()).await).await;
     save("answer", local(s.clone()).await).await;
 
+    let stop = Arc::new(AtomicBool::new(false));
     let mut writer = None;
     if publish {
-        let ssrc = 0x4d55_5349;
-        let (stream, cid) = (
-            "ST_lkjoinexample".to_string(),
-            "TR_lkjoinexample".to_string(),
-        );
-        let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-            stream,
-            cid.clone(),
-            cid.clone(),
-            RtpCodecKind::Audio,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(ssrc),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: "audio/opus".into(),
-                    clock_rate: 48000,
-                    channels: 2,
-                    sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
-                    rtcp_feedback: vec![],
-                },
-                ..Default::default()
-            }],
-        )));
-        let published = e.register_track_published(&cid);
-        p.add_audio_track(track.clone()).await.unwrap();
-        let add = proto::add_track(&proto::AddTrackRequest::music(&cid));
-        e.signal().send(&add).await.unwrap();
-        p.negotiate();
-        let info = tokio::time::timeout(Duration::from_secs(10), published).await;
-        log.say("published", matches!(info, Ok(Ok(Some(_)))));
+        let track = MusicTrack::new(Box::new(Plain));
+        log.say("published", e.publish_track(&track).await.is_ok());
         while !p.is_connected() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         save("audio-offer", local(p.clone()).await).await;
-        writer = Some(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(20));
-            let mut n = 0u32;
-            loop {
-                tick.tick().await;
-                let packet = rtc::rtp::Packet {
-                    header: rtc::rtp::header::Header {
-                        version: 2,
-                        marker: n == 0,
-                        payload_type: 111,
-                        sequence_number: n as u16,
-                        timestamp: n.wrapping_mul(960),
-                        ssrc,
-                        ..Default::default()
-                    },
-                    payload: vec![0xf8, 0xff, 0xfe].into(),
-                };
-                let _ = track.write_rtp(packet).await;
-                n += 1;
+        while !e.gate().ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ended = stop.clone();
+        writer = Some(std::thread::spawn(move || {
+            let mut song = track.output();
+            let mut at = Instant::now();
+            while !ended.load(Ordering::SeqCst) {
+                song.write_sample(&[0xf8, 0xff, 0xfe], FRAME).unwrap();
+                song.flush();
+                at += FRAME;
+                std::thread::sleep(at.saturating_duration_since(Instant::now()));
             }
         }));
     }
@@ -354,8 +382,30 @@ async fn join(a: &[String]) {
         .map(|(t, l, _)| format!("{t}:{l}"))
         .collect();
     log.say("data_channels", channels.join(" "));
+    // What the server is told of each track, without the ssrc and the
+    // number itself: how many numbers, the largest figures.
+    let all = reports.0.lock().unwrap().clone();
+    let mut ssrcs: Vec<u32> = all.iter().map(|r| r[0]).collect();
+    ssrcs.sort();
+    ssrcs.dedup();
+    for ssrc in ssrcs {
+        let of: Vec<_> = all.iter().filter(|r| r[0] == ssrc).collect();
+        let mut highest: Vec<u32> = of.iter().map(|r| r[1]).collect();
+        highest.dedup();
+        let max = |i: usize| of.iter().map(|r| r[i]).max().unwrap_or(0);
+        eprintln!("receiver reports of {ssrc}: {}", of.len());
+        let v = format!(
+            "highest_changes={} fraction={} lost={} jitter={}",
+            highest.len() - 1,
+            max(2),
+            max(3),
+            max(4)
+        );
+        log.say("receiver_reports", v);
+    }
+    stop.store(true, Ordering::SeqCst);
     if let Some(w) = writer {
-        w.abort();
+        let _ = tokio::task::spawn_blocking(move || w.join()).await;
     }
     e.disconnect().await;
     tokio::time::sleep(Duration::from_millis(500)).await;

@@ -1609,6 +1609,12 @@ mod tests {
                 } else if field(&m, 8).is_some() {
                     say("leave");
                     if fake.answer_leave.load(Ordering::SeqCst) {
+                        // As near as LiveKit on this machine: 2 ms, which
+                        // the runtime's timer is too coarse for.
+                        let t = Instant::now();
+                        while t.elapsed() < Duration::from_millis(2) {
+                            std::hint::spin_loop();
+                        }
                         let _ = tx.send(r#"{"leave":{"action":"DISCONNECT"}}"#.into());
                     }
                 }
