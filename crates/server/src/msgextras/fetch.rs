@@ -21,7 +21,7 @@
 use super::gourl::{self, Url};
 use crate::gohttp::{self, Cause, Ctx};
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,73 +105,72 @@ fn blocked(what: &str) -> Cause {
     Cause::tagged(BLOCKED, format!("{BLOCKED}: {what}"))
 }
 
-/// net.DefaultResolver.LookupIPAddr: an IP literal is itself. The error is
-/// Go's `lookup HOST: no such host`.
-fn lookup(host: &str) -> Result<Vec<IpAddr>, Cause> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![ip]);
-    }
-    let none = || Cause::new(format!("lookup {host}: no such host"));
-    if host.is_empty() {
-        return Err(none());
-    }
-    let ips: Vec<IpAddr> = (host, 0)
-        .to_socket_addrs()
-        .map_err(|_| none())?
-        .map(|a| a.ip())
-        .collect();
-    if ips.is_empty() {
-        return Err(none());
-    }
-    Ok(ips)
+/// net.DefaultResolver.LookupIPAddr(ctx, host), replaceable in tests.
+pub type Resolver = dyn Fn(&str, &Ctx) -> Result<Vec<IpAddr>, Cause> + Send + Sync;
+
+fn system_resolver() -> Arc<Resolver> {
+    Arc::new(gohttp::net::lookup_ip)
 }
 
-/// The transport's DialContext.
-fn safe_dial(host: &[u8], port: &[u8], ctx: &Ctx) -> Result<TcpStream, Cause> {
+/// The transport's DialContext: the port policy, the lookup under the
+/// dial's context (its deadline is the client's 8 seconds, or the flight's
+/// earlier one), the private-address refusal, then safeDialer (5 seconds,
+/// 15-second keep-alive) on the first address.
+fn safe_dial(resolve: &Resolver, host: &[u8], port: &[u8], ctx: &Ctx) -> Result<TcpStream, Cause> {
     let port = String::from_utf8_lossy(port).into_owned();
     // Only standard web ports.
     if port != "80" && port != "443" {
         return Err(blocked(&format!("port {port} not allowed")));
     }
     let host = String::from_utf8_lossy(host).into_owned();
-    let ips = lookup(&host).map_err(|c| Cause::new(format!("DNS lookup failed: {}", c.text)))?;
+    let ips = resolve(&host, ctx).map_err(|c| Cause {
+        text: format!("DNS lookup failed: {}", c.text),
+        ..c
+    })?;
     if ips.iter().any(|ip| is_private_ip(*ip)) {
         return Err(blocked("private target"));
     }
     let port_n: u16 = if port == "80" { 80 } else { 443 };
     let addr = SocketAddr::new(ips[0], port_n);
-    let mut timeout = Duration::from_secs(5);
+    let mut end = std::time::Instant::now() + Duration::from_secs(5);
     if let Some(d) = ctx.deadline {
-        let left = d.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            return Err(Cause::deadline());
-        }
-        timeout = timeout.min(left);
+        end = end.min(d);
     }
-    match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(s) => Ok(s),
-        Err(_) if ctx.cancel.is_canceled() => Err(Cause::canceled()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            Err(Cause::timeout(format!("dial tcp {addr}: i/o timeout")))
-        }
-        Err(e) => {
-            let mut text = e.to_string();
-            if let Some(i) = text.rfind(" (os error ") {
-                text.truncate(i);
-            }
-            let call = if cfg!(windows) {
-                "connectex"
-            } else {
-                "connect"
-            };
-            Err(Cause::new(format!("dial tcp {addr}: {call}: {text}")))
-        }
+    let s = gohttp::net::dial_serial(&[addr], end, ctx, None)?;
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&probes);
+    Ok(s)
+}
+
+/// CheckRedirect: three requests at most, then the SSRF check on the
+/// target's host as written, looked up under the request's context (the
+/// caller's: the flight's deadline and cancellation).
+fn check_redirect(
+    resolve: &Resolver,
+    policy: bool,
+    req: &gohttp::Request,
+    via: usize,
+    ctx: &Ctx,
+) -> Result<(), Cause> {
+    if via >= MAX_REDIRECTS {
+        return Err(Cause::new(format!(
+            "too many redirects (max {MAX_REDIRECTS})"
+        )));
     }
+    if !policy {
+        return Ok(());
+    }
+    let host = String::from_utf8_lossy(&req.url.hostname()).into_owned();
+    let ips = resolve(&host, ctx).map_err(|c| Cause {
+        text: format!("redirect DNS lookup failed: {}", c.text),
+        ..c
+    })?;
+    if ips.into_iter().any(is_private_ip) {
+        return Err(blocked("private redirect target"));
+    }
+    Ok(())
 }
 
 pub type Response = gohttp::Response;
@@ -188,9 +187,12 @@ const MAX_REDIRECTS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(8);
 
 impl Client {
-    fn build(policy: bool) -> Client {
+    fn build(policy: bool, resolve: Arc<Resolver>) -> Client {
         let dial: Arc<gohttp::DialFn> = if policy {
-            Arc::new(safe_dial)
+            let resolve = resolve.clone();
+            Arc::new(move |host: &[u8], port: &[u8], ctx: &Ctx| {
+                safe_dial(&*resolve, host, port, ctx)
+            })
         } else {
             gohttp::default_dial(Duration::from_secs(5), Duration::from_secs(15))
         };
@@ -201,24 +203,8 @@ impl Client {
             false,
         );
         transport.disable_keep_alives = true;
-        let check: Arc<gohttp::CheckRedirect> = Arc::new(move |req, via| {
-            if via >= MAX_REDIRECTS {
-                return Err(Cause::new(format!(
-                    "too many redirects (max {MAX_REDIRECTS})"
-                )));
-            }
-            if !policy {
-                return Ok(());
-            }
-            // The SSRF check on the redirect target, on the host as written.
-            let host = String::from_utf8_lossy(&req.url.hostname()).into_owned();
-            let ips = lookup(&host)
-                .map_err(|c| Cause::new(format!("redirect DNS lookup failed: {}", c.text)))?;
-            if ips.into_iter().any(is_private_ip) {
-                return Err(blocked("private redirect target"));
-            }
-            Ok(())
-        });
+        let check: Arc<gohttp::CheckRedirect> =
+            Arc::new(move |req, via, ctx| check_redirect(&*resolve, policy, req, via, ctx));
         Client {
             http: gohttp::Client {
                 transport: Arc::new(transport),
@@ -231,20 +217,20 @@ impl Client {
 
     /// NewLinkPreviewService's client.
     pub fn new() -> Client {
-        Client::build(true)
+        Client::build(true, system_resolver())
     }
 
     /// A client without the address policy, for tests against 127.0.0.1.
     #[cfg(test)]
     pub fn for_test() -> Client {
-        Client::build(false)
+        Client::build(false, system_resolver())
     }
 
     /// The same transport settings over another dialer and timeout, for
     /// tests that send any host name to a local fake.
     #[cfg(test)]
     fn with_dial(dial: Arc<gohttp::DialFn>, timeout: Duration) -> Client {
-        let mut client = Client::build(false);
+        let mut client = Client::build(false, system_resolver());
         let mut transport = gohttp::Transport::new(
             dial,
             gohttp::ProxySource::None,
@@ -415,6 +401,128 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The production client's CheckRedirect: the redirect target's host is
+    /// looked up under the request's context and refused when any address
+    /// is private (an IPv4-mapped address counts as IPv4); a failed lookup
+    /// keeps the resolver's words; the fourth request is refused first.
+    #[test]
+    fn policy_redirect_check() {
+        let looked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = looked.clone();
+        let resolve: Arc<Resolver> = Arc::new(move |host: &str, ctx: &Ctx| {
+            seen.lock().unwrap().push(host.to_string());
+            match host {
+                "private.test" => Ok(vec![
+                    "93.184.216.34".parse().unwrap(),
+                    "10.0.0.5".parse().unwrap(),
+                ]),
+                "mapped.test" => Ok(vec!["::ffff:192.168.1.1".parse().unwrap()]),
+                "public.test" => Ok(vec!["93.184.216.34".parse().unwrap()]),
+                "slow.test" => gohttp::net::lookup_ip("example.test", ctx),
+                h if h.parse::<IpAddr>().is_ok() => gohttp::net::lookup_ip(h, ctx),
+                h => Err(Cause::new(format!(
+                    "lookup {h} on 10.0.0.2:53: no such host"
+                ))),
+            }
+        });
+        let client = Client::build(true, resolve);
+        let check = client.http.check_redirect.clone().expect("CheckRedirect");
+        let ctx = Ctx::default();
+        let run = |url: &str, via: usize, ctx: &Ctx| {
+            let req = gohttp::Request::get(request_url(url.as_bytes()).unwrap(), &[]);
+            check(&req, via, ctx).map_err(|c| (classify(&c), c.text))
+        };
+        assert_eq!(run("https://public.test/a", 1, &ctx), Ok(()));
+        let refused = |what: &str| {
+            Err((
+                FetchErr::Blocked(format!("{BLOCKED}: {what}")),
+                format!("{BLOCKED}: {what}"),
+            ))
+        };
+        assert_eq!(
+            run("https://private.test/", 1, &ctx),
+            refused("private redirect target")
+        );
+        assert_eq!(
+            run("http://127.0.0.1/", 2, &ctx),
+            refused("private redirect target")
+        );
+        assert_eq!(
+            run("http://[::ffff:10.0.0.1]/", 1, &ctx),
+            refused("private redirect target")
+        );
+        assert_eq!(
+            run("https://mapped.test/", 1, &ctx),
+            refused("private redirect target")
+        );
+        let gone = "redirect DNS lookup failed: lookup gone.test on 10.0.0.2:53: no such host";
+        assert_eq!(
+            run("https://gone.test/", 1, &ctx),
+            Err((FetchErr::Upstream(gone.into()), gone.into()))
+        );
+        // The redirect limit comes before any lookup.
+        let before = looked.lock().unwrap().len();
+        let too_many = "too many redirects (max 3)";
+        assert_eq!(
+            run("https://private.test/", 3, &ctx),
+            Err((FetchErr::Upstream(too_many.into()), too_many.into()))
+        );
+        assert_eq!(looked.lock().unwrap().len(), before);
+        // A lookup under a cancelled flight is the flight's cancellation; past
+        // its deadline, a timeout (504).
+        let canceled = Ctx::default();
+        canceled.cancel.cancel();
+        assert_eq!(
+            run("https://slow.test/", 1, &canceled).unwrap_err().0,
+            FetchErr::Canceled
+        );
+        let late = Ctx {
+            deadline: Some(std::time::Instant::now()),
+            cancel: gohttp::Cancel::new(),
+        };
+        let (kind, text) = run("https://slow.test/", 1, &late).unwrap_err();
+        assert_eq!(kind, FetchErr::Timeout);
+        assert_eq!(
+            text,
+            "redirect DNS lookup failed: lookup example.test: i/o timeout"
+        );
+    }
+
+    /// The production dialer refuses other ports and private targets before
+    /// it dials, and a refused connection reads as Go prints it.
+    #[test]
+    fn policy_dial() {
+        let resolve: Arc<Resolver> = Arc::new(|host: &str, ctx: &Ctx| match host {
+            "public.test" => Ok(vec!["93.184.216.34".parse().unwrap()]),
+            h => gohttp::net::lookup_ip(h, ctx),
+        });
+        let ctx = Ctx::default();
+        let err = |host: &str, port: &str| {
+            safe_dial(&*resolve, host.as_bytes(), port.as_bytes(), &ctx).unwrap_err()
+        };
+        assert_eq!(
+            err("public.test", "8080").text,
+            format!("{BLOCKED}: port 8080 not allowed")
+        );
+        assert_eq!(
+            err("127.0.0.1", "443").text,
+            format!("{BLOCKED}: private target")
+        );
+        assert_eq!(
+            err("::ffff:127.0.0.1", "80").text,
+            format!("{BLOCKED}: private target")
+        );
+        // Cancelled before the dial: no packet leaves.
+        let canceled = Ctx::default();
+        canceled.cancel.cancel();
+        let e = safe_dial(&*resolve, b"public.test", b"443", &canceled).unwrap_err();
+        assert_eq!(
+            (e.text.as_str(), e.canceled),
+            ("dial tcp 93.184.216.34:443: operation was canceled", true)
+        );
+        assert_eq!(classify(&e), FetchErr::Canceled);
     }
 
     #[test]

@@ -17,6 +17,7 @@
 //! Everything is blocking; callers run it inside `spawn_blocking`.
 
 pub mod idna;
+pub mod net;
 pub mod proxy;
 pub mod roots;
 #[cfg(test)]
@@ -236,8 +237,9 @@ impl Response {
     }
 }
 
-/// CheckRedirect: the upcoming request and how many requests were made.
-pub type CheckRedirect = dyn Fn(&Request, usize) -> Result<(), Cause> + Send + Sync;
+/// CheckRedirect: the upcoming request, how many requests were made, and
+/// the request's context (the caller's: Go's redirect carries ireq.ctx).
+pub type CheckRedirect = dyn Fn(&Request, usize, &Ctx) -> Result<(), Cause> + Send + Sync;
 
 /// http.Client.
 #[derive(Clone)]
@@ -474,7 +476,7 @@ impl Client {
                 body: None,
             };
             let checked = match &self.check_redirect {
-                Some(f) => f(&next, made.len()),
+                Some(f) => f(&next, made.len(), ctx),
                 None if made.len() >= 10 => Err(Cause::new("stopped after 10 redirects")),
                 None => Ok(()),
             };

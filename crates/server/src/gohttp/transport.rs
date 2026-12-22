@@ -2,13 +2,14 @@
 //! proxy, SOCKS5), the dial and its TLS layers, the idle pool, the request
 //! bytes and the response framing.
 
+use super::net::os_text;
 use super::proxy::{self, canonical_addr};
 use super::{Cancel, Cause, Ctx, Header, Request, Response, header_get, idna};
 use crate::gojson::go_lossy;
 use crate::msgextras::gourl::Url;
 use crate::social::go_quote;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -68,12 +69,81 @@ fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
+/// x509.Certificate.Verify's order over webpki's: a certificate that is
+/// both untrusted and issued for other names is refused for its names, as
+/// Go checks the validity period and the host name before it builds a
+/// chain (webpki builds the chain first and reports the unknown issuer).
+#[derive(Debug)]
+struct GoOrder(Arc<rustls::client::WebPkiServerVerifier>);
+
+impl rustls::client::danger::ServerCertVerifier for GoOrder {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self
+            .0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+        {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) => {
+                let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
+                rustls::client::verify_server_name(&parsed, server_name)?;
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer,
+                ))
+            }
+            other => other,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
 fn tls_config(roots: &Arc<rustls::RootCertStore>, alpn: bool) -> Arc<rustls::ClientConfig> {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+    let provider = Arc::new(ring_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .expect("TLS 1.2 and 1.3")
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
+        .expect("TLS 1.2 and 1.3");
+    let mut config =
+        match rustls::client::WebPkiServerVerifier::builder_with_provider(roots.clone(), provider)
+            .build()
+        {
+            Ok(v) => builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(GoOrder(v)))
+                .with_no_client_auth(),
+            // An empty root store: webpki's own verifier refuses everything.
+            Err(_) => builder
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth(),
+        };
+    // crypto/tls resumes only with a ClientSessionCache, which net/http
+    // never sets: every connection is a full handshake.
+    config.resumption = rustls::client::Resumption::disabled();
     if alpn {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
     }
@@ -131,22 +201,6 @@ fn bufio_writes(parts: &[&[u8]]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Strips " (os error N)"; on Unix the first letter is lower-cased, since Go
-/// prints an errno as its lower-case description.
-fn os_text(e: &io::Error) -> String {
-    let mut text = e.to_string();
-    if let Some(i) = text.rfind(" (os error ") {
-        text.truncate(i);
-    }
-    if cfg!(unix)
-        && let Some(first) = text.get(..1)
-    {
-        let lower = first.to_ascii_lowercase();
-        text.replace_range(..1, &lower);
-    }
-    text
-}
-
 fn is_timeout(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -154,9 +208,11 @@ fn is_timeout(e: &io::Error) -> bool {
     )
 }
 
-/// net.Dialer{Timeout, KeepAlive}: resolve, then each address in turn; the
-/// connection gets TCP keep-alive probes after `keep_alive` idle, fifteen
-/// seconds apart (Go's default interval).
+/// net.Dialer{Timeout, KeepAlive}: the name resolved under the dial's
+/// deadline, the addresses dialled as dialParallel does (Happy Eyeballs
+/// between the families, each family in turn with partial deadlines, the
+/// first error kept); the connection gets TCP keep-alive probes after
+/// `keep_alive` idle, fifteen seconds apart (Go's default interval).
 pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
     Arc::new(move |host: &[u8], port: &[u8], ctx: &Ctx| {
         let host = String::from_utf8_lossy(host).into_owned();
@@ -166,54 +222,29 @@ pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
                 "dial tcp: lookup tcp/{port_text}: unknown port"
             )));
         };
+        // Dialer.deadline: its Timeout, or the context's earlier deadline.
         let mut end = Instant::now() + timeout;
         if let Some(d) = ctx.deadline {
             end = end.min(d);
         }
-        let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_) => (host.as_str(), port)
-                .to_socket_addrs()
-                .map(Iterator::collect)
-                .unwrap_or_default(),
+        let dial_ctx = Ctx {
+            deadline: Some(end),
+            cancel: ctx.cancel.clone(),
         };
-        if addrs.is_empty() {
-            return Err(Cause::new(format!("dial tcp: lookup {host}: no such host")));
-        }
-        let mut last = Cause::new("dial tcp: missing address");
-        for (i, addr) in addrs.iter().enumerate() {
-            if let Some(e) = ctx.err() {
-                return Err(e);
-            }
-            // partialDeadline: the time left, shared among the addresses
-            // still to try, two seconds at least.
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Cause::timeout(format!("dial tcp {addr}: i/o timeout")));
-            }
-            let share = (left / (addrs.len() - i) as u32).max(Duration::from_secs(2).min(left));
-            match TcpStream::connect_timeout(addr, share) {
-                Ok(s) => {
-                    let probes = socket2::TcpKeepalive::new()
-                        .with_time(keep_alive)
-                        .with_interval(Duration::from_secs(15));
-                    let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&probes);
-                    return Ok(s);
-                }
-                Err(e) if is_timeout(&e) => {
-                    last = Cause::timeout(format!("dial tcp {addr}: i/o timeout"));
-                }
-                Err(e) => {
-                    let call = if cfg!(windows) {
-                        "connectex"
-                    } else {
-                        "connect"
-                    };
-                    last = Cause::new(format!("dial tcp {addr}: {call}: {}", os_text(&e)));
-                }
-            }
-        }
-        Err(last)
+        let ips = super::net::lookup_ip(&host, &dial_ctx).map_err(|c| Cause {
+            text: format!("dial tcp: {}", c.text),
+            ..c
+        })?;
+        let addrs: Vec<SocketAddr> = ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        let s = super::net::dial_parallel(&addrs, end, &dial_ctx)?;
+        let probes = socket2::TcpKeepalive::new()
+            .with_time(keep_alive)
+            .with_interval(Duration::from_secs(15));
+        let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&probes);
+        Ok(s)
     })
 }
 
@@ -992,7 +1023,43 @@ impl RawBody {
 }
 
 impl Read for RawBody {
+    /// A failed read as Go's body returns it: the request's cancellation
+    /// (`context canceled`, also for a connection that ended because it was
+    /// shut down), the `read tcp local->peer: …` of the socket, `unexpected
+    /// EOF` for a body cut short; a deadline is left to `Body`.
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let Some(conn) = self.conn.as_ref() else {
+            return self.read_inner(out);
+        };
+        let ctl = conn.ctl.clone();
+        let addrs = (conn.sock.local_addr().ok(), conn.sock.peer_addr().ok());
+        let canceled = || io::Error::other("context canceled");
+        match self.read_inner(out) {
+            Ok(0) if !out.is_empty() && ctl.canceled() => Err(canceled()),
+            Ok(n) => Ok(n),
+            Err(_) if ctl.canceled() => Err(canceled()),
+            Err(e) => Err(match e.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::InvalidData => e,
+                io::ErrorKind::UnexpectedEof => {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF")
+                }
+                kind => {
+                    let text = match addrs {
+                        (Some(local), Some(peer)) => {
+                            let call = if cfg!(windows) { "wsarecv" } else { "read" };
+                            format!("read tcp {local}->{peer}: {call}: {}", os_text(&e))
+                        }
+                        _ => format!("read: {}", os_text(&e)),
+                    };
+                    io::Error::new(kind, text)
+                }
+            }),
+        }
+    }
+}
+
+impl RawBody {
+    fn read_inner(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
@@ -1598,19 +1665,138 @@ impl Transport {
     }
 }
 
-/// crypto/tls's text for the failure an unknown issuer causes; anything
-/// else keeps the TLS library's own words.
+/// crypto/tls's text for a failed handshake: a certificate the verifier
+/// refused is `tls: failed to verify certificate: ` and x509's own words
+/// (unknown authority, validity period, names), an alert from the peer is
+/// `remote error: tls: ` and Go's name for it; anything else keeps the TLS
+/// library's words.
 fn tls_error_text(e: &io::Error) -> String {
     let inner = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>());
     match inner {
-        Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) => {
-            "tls: failed to verify certificate: x509: certificate signed by unknown authority"
-                .into()
-        }
+        Some(rustls::Error::InvalidCertificate(c)) => match x509_text(c) {
+            Some(t) => format!("tls: failed to verify certificate: {t}"),
+            None => format!("tls: {}", rustls::Error::InvalidCertificate(c.clone())),
+        },
+        Some(rustls::Error::AlertReceived(a)) => match alert_text(*a) {
+            Some(t) => format!("remote error: tls: {t}"),
+            None => format!("remote error: tls: alert({})", u8::from(*a)),
+        },
         Some(other) => format!("tls: {other}"),
         None if e.kind() == io::ErrorKind::UnexpectedEof => "EOF".into(),
         None => os_text(e),
     }
+}
+
+/// time.Time.Format(time.RFC3339) of a Unix time: in the local zone for
+/// the verifier's current time, in UTC for a certificate's bound.
+fn rfc3339(secs: u64, local: bool) -> String {
+    let nanos = i128::from(secs) * 1_000_000_000;
+    if local {
+        crate::localtime::rfc3339_nano(nanos)
+    } else {
+        crate::gotime::rfc3339_nanos(nanos)
+    }
+}
+
+/// x509's error text for a certificate rustls refused, where Go has one.
+fn x509_text(c: &rustls::CertificateError) -> Option<String> {
+    use rustls::CertificateError as E;
+    Some(match c {
+        E::UnknownIssuer => "x509: certificate signed by unknown authority".into(),
+        E::ExpiredContext { time, not_after } => format!(
+            "x509: certificate has expired or is not yet valid: current time {} is after {}",
+            rfc3339(time.as_secs(), true),
+            rfc3339(not_after.as_secs(), false)
+        ),
+        E::NotValidYetContext { time, not_before } => format!(
+            "x509: certificate has expired or is not yet valid: current time {} is before {}",
+            rfc3339(time.as_secs(), true),
+            rfc3339(not_before.as_secs(), false)
+        ),
+        E::NotValidForNameContext {
+            expected,
+            presented,
+        } => hostname_error(&expected.to_str(), presented),
+        _ => return None,
+    })
+}
+
+/// x509.HostnameError.Error() from the names the certificate presented
+/// (webpki lists them as `DnsName("…")` and `IpAddress(…)`).
+fn hostname_error(host: &str, presented: &[String]) -> String {
+    let (mut dns, mut ips): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for p in presented {
+        if let Some(n) = p
+            .strip_prefix("DnsName(\"")
+            .and_then(|r| r.strip_suffix("\")"))
+        {
+            dns.push(n.to_string());
+        } else if let Some(n) = p
+            .strip_prefix("IpAddress(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            ips.push(
+                n.parse::<IpAddr>()
+                    .map_or_else(|_| n.to_string(), |ip| ip.to_string()),
+            );
+        }
+    }
+    let valid = if host.parse::<IpAddr>().is_ok() {
+        if ips.is_empty() {
+            return format!(
+                "x509: cannot validate certificate for {host} because it doesn't contain any IP SANs"
+            );
+        }
+        ips.join(", ")
+    } else {
+        dns.join(", ")
+    };
+    if valid.is_empty() {
+        return format!("x509: certificate is not valid for any names, but wanted to match {host}");
+    }
+    format!("x509: certificate is valid for {valid}, not {host}")
+}
+
+/// crypto/tls's alertText.
+fn alert_text(a: rustls::AlertDescription) -> Option<&'static str> {
+    use rustls::AlertDescription as A;
+    Some(match a {
+        A::CloseNotify => "close notify",
+        A::UnexpectedMessage => "unexpected message",
+        A::BadRecordMac => "bad record MAC",
+        A::DecryptionFailed => "decryption failed",
+        A::RecordOverflow => "record overflow",
+        A::DecompressionFailure => "decompression failure",
+        A::HandshakeFailure => "handshake failure",
+        A::BadCertificate => "bad certificate",
+        A::UnsupportedCertificate => "unsupported certificate",
+        A::CertificateRevoked => "revoked certificate",
+        A::CertificateExpired => "expired certificate",
+        A::CertificateUnknown => "unknown certificate",
+        A::IllegalParameter => "illegal parameter",
+        A::UnknownCA => "unknown certificate authority",
+        A::AccessDenied => "access denied",
+        A::DecodeError => "error decoding message",
+        A::DecryptError => "error decrypting message",
+        A::ExportRestriction => "export restriction",
+        A::ProtocolVersion => "protocol version not supported",
+        A::InsufficientSecurity => "insufficient security level",
+        A::InternalError => "internal error",
+        A::InappropriateFallback => "inappropriate fallback",
+        A::UserCanceled => "user canceled",
+        A::NoRenegotiation => "no renegotiation",
+        A::MissingExtension => "missing extension",
+        A::UnsupportedExtension => "unsupported extension",
+        A::CertificateUnobtainable => "certificate unobtainable",
+        A::UnrecognisedName => "unrecognized name",
+        A::BadCertificateStatusResponse => "bad certificate status response",
+        A::BadCertificateHashValue => "bad certificate hash value",
+        A::UnknownPSKIdentity => "unknown PSK identity",
+        A::CertificateRequired => "certificate required",
+        A::NoApplicationProtocol => "no application protocol",
+        A::EncryptedClientHelloRequired => "encrypted client hello required",
+        _ => return None,
+    })
 }
 
 enum SocksErr {
@@ -1764,6 +1950,202 @@ fn reap(transport: Weak<Transport>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TLS server on 127.0.0.1 for `cert`: each connection's handshake
+    /// kind is recorded and every request gets an empty 200 that closes.
+    fn tls_server(
+        cert: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let server = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .expect("server config"),
+        );
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for tcp in l.incoming().flatten() {
+                let (server, record) = (server.clone(), record.clone());
+                std::thread::spawn(move || {
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                    let conn = rustls::ServerConnection::new(server).expect("conn");
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match tls.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => {
+                                record.lock().unwrap().push("failed".into());
+                                return;
+                            }
+                        }
+                    }
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", tls.conn.handshake_kind()));
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn tls_client(roots: rustls::RootCertStore) -> crate::gohttp::Client {
+        let dial: Arc<DialFn> = Arc::new(|_: &[u8], port: &[u8], _: &Ctx| {
+            let port: u16 = String::from_utf8_lossy(port).parse().expect("port");
+            TcpStream::connect(("127.0.0.1", port)).map_err(|e| Cause::new(e.to_string()))
+        });
+        crate::gohttp::Client {
+            transport: Arc::new(Transport::new(
+                dial,
+                ProxySource::None,
+                Arc::new(roots),
+                true,
+            )),
+            timeout: Some(Duration::from_secs(10)),
+            check_redirect: None,
+            wrapped_transport: false,
+        }
+    }
+
+    fn get(client: &crate::gohttp::Client, url: &str) -> Result<u16, String> {
+        let url = crate::msgextras::gourl::parse(url.as_bytes()).expect("url");
+        client
+            .do_(crate::gohttp::Request::get(url, &[]), &Ctx::default())
+            .map(|r| r.status)
+            .map_err(|e| e.cause.text)
+    }
+
+    /// net/http's TLS config has no ClientSessionCache: a second
+    /// connection to the same server is a full handshake again, where
+    /// rustls left to itself resumes the first one's session.
+    #[test]
+    fn tls_sessions_are_not_resumed() {
+        let (cert, key) =
+            crate::gohttp::testwire::identity(&["localhost"], "200101000000Z", "491231235959Z");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).expect("root");
+        let (port, seen) = tls_server(cert, key);
+        let client = tls_client(roots);
+        let url = format!("https://localhost:{port}/");
+        for _ in 0..3 {
+            assert_eq!(get(&client, &url), Ok(200));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*seen.lock().unwrap(), vec!["Some(Full)"; 3]);
+    }
+
+    /// crypto/x509's words for the certificates rustls refuses, in Go's
+    /// order: the validity period, then the names, then the issuer.
+    #[test]
+    fn certificate_errors_read_as_go() {
+        let prefix = "tls: failed to verify certificate: x509: ";
+        // Trusted, but for other names.
+        let (cert, key) = crate::gohttp::testwire::identity(
+            &["a.test", "b.test"],
+            "200101000000Z",
+            "491231235959Z",
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).expect("root");
+        let (port, _) = tls_server(cert, key);
+        assert_eq!(
+            get(&tls_client(roots), &format!("https://localhost:{port}/")),
+            Err(format!(
+                "{prefix}certificate is valid for a.test, b.test, not localhost"
+            ))
+        );
+        // Untrusted and for other names: the names come first.
+        let (cert, key) =
+            crate::gohttp::testwire::identity(&["a.test"], "200101000000Z", "491231235959Z");
+        let (port, _) = tls_server(cert, key);
+        // Roots that do not include the server's certificate.
+        let other =
+            crate::gohttp::testwire::identity(&["other.test"], "200101000000Z", "491231235959Z").0;
+        let empty = || {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(other.clone()).expect("root");
+            roots
+        };
+        assert_eq!(
+            get(&tls_client(empty()), &format!("https://localhost:{port}/")),
+            Err(format!(
+                "{prefix}certificate is valid for a.test, not localhost"
+            ))
+        );
+        assert_eq!(
+            get(&tls_client(empty()), &format!("https://127.0.0.1:{port}/")),
+            Err(format!(
+                "{prefix}cannot validate certificate for 127.0.0.1 because it doesn't contain any IP SANs"
+            ))
+        );
+        // Untrusted, right name.
+        let (cert, key) =
+            crate::gohttp::testwire::identity(&["localhost"], "200101000000Z", "491231235959Z");
+        let (port, _) = tls_server(cert, key);
+        assert_eq!(
+            get(&tls_client(empty()), &format!("https://localhost:{port}/")),
+            Err(format!("{prefix}certificate signed by unknown authority"))
+        );
+        // Expired, whatever else is wrong with it.
+        let (cert, key) =
+            crate::gohttp::testwire::identity(&["a.test"], "000101000000Z", "011231235959Z");
+        let (port, _) = tls_server(cert, key);
+        let err = get(&tls_client(empty()), &format!("https://localhost:{port}/")).unwrap_err();
+        let expired = format!("{prefix}certificate has expired or is not yet valid: current time ");
+        let when = err
+            .strip_prefix(&expired)
+            .and_then(|r| r.strip_suffix(" is after 2001-12-31T23:59:59Z"))
+            .unwrap_or_else(|| panic!("{err}"));
+        // time.Now() in the local zone, as RFC 3339 prints it: whole seconds.
+        assert!(!when.contains('.'), "{when}");
+        let at = crate::gotime::parse_rfc3339(when).expect("rfc3339");
+        assert!(
+            (crate::gotime::now_nanos() - at).abs() < 60_000_000_000,
+            "{when}"
+        );
+        let local = crate::localtime::rfc3339_nano(at);
+        assert_eq!(local, when);
+    }
+
+    #[test]
+    fn alert_names_are_go_names() {
+        assert_eq!(
+            alert_text(rustls::AlertDescription::HandshakeFailure),
+            Some("handshake failure")
+        );
+        assert_eq!(
+            alert_text(rustls::AlertDescription::UnrecognisedName),
+            Some("unrecognized name")
+        );
+        assert_eq!(
+            alert_text(rustls::AlertDescription::UnknownCA),
+            Some("unknown certificate authority")
+        );
+        let e = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(rustls::AlertDescription::ProtocolVersion),
+        );
+        assert_eq!(
+            tls_error_text(&e),
+            "remote error: tls: protocol version not supported"
+        );
+    }
 
     /// bufio.Writer's writes for a request of each size class.
     #[test]

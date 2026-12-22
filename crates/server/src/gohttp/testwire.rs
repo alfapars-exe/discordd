@@ -31,6 +31,8 @@ pub struct Step {
     pub tls: bool,
     pub delay_ms: u64,
     pub close: bool,
+    /// 300 ms after the reply the connection is reset (SO_LINGER 0).
+    pub reset: bool,
     pub reply: Vec<u8>,
 }
 
@@ -91,6 +93,7 @@ pub fn scenarios(client: &str) -> Vec<Scenario> {
                     tls: f[1] == "tls",
                     delay_ms: f[2].parse().expect("delay"),
                     close: f[3] == "1",
+                    reset: f[3] == "2",
                     reply: unhex(f[4]),
                 });
             }
@@ -348,6 +351,12 @@ fn serve_conn(
         add(got);
         std::thread::sleep(Duration::from_millis(st.delay_ms));
         let _ = c.write_all(&substitute(&st.reply, &ports));
+        if st.reset {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = socket2::SockRef::from(&c).set_linger(Some(Duration::ZERO));
+            drop(c);
+            return;
+        }
         if st.close {
             return;
         }
@@ -429,8 +438,30 @@ impl Fakes {
     }
 
     /// A result text with the ports named again.
+    /// A result as the vector file has it: the listeners' ports, the
+    /// client's own port of a loopback connection (`LOCAL`) and a reset
+    /// (`RECV: RESET`, whichever system words it).
     pub fn norm(&self, s: &str) -> String {
-        String::from_utf8_lossy(&normalize(s.as_bytes(), &self.ports)).into_owned()
+        let mut s = s.to_string();
+        let mut from = 0;
+        while let Some(i) = s[from..].find("127.0.0.1:").map(|i| i + from) {
+            let digits = i + "127.0.0.1:".len();
+            let end = digits + s[digits..].bytes().take_while(u8::is_ascii_digit).count();
+            if end > digits && s[end..].starts_with("->") {
+                s.replace_range(digits..end, "LOCAL");
+            }
+            from = digits;
+        }
+        let s = String::from_utf8_lossy(&normalize(s.as_bytes(), &self.ports)).into_owned();
+        // Windows words a reset in the system's language.
+        let s = match s.find("wsarecv: ") {
+            Some(i) => {
+                let end = s[i..].find('\n').map_or(s.len(), |n| i + n);
+                format!("{}RECV: RESET{}", &s[..i], &s[end..])
+            }
+            None => s,
+        };
+        s.replace("read: connection reset by peer", "RECV: RESET")
     }
 
     /// Lets the fakes record what is still on its way, stops them and
@@ -457,4 +488,81 @@ pub fn fnv64(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
         (h ^ u64::from(*c)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        n @ 0..=127 => out.push(n as u8),
+        n @ 128..=255 => out.extend([0x81, n as u8]),
+        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// A self-signed Ed25519 certificate naming `dns` in its SANs, valid
+/// between two UTCTime values (`YYMMDDhhmmssZ`), and its key.
+pub fn identity(
+    dns: &[&str],
+    not_before: &str,
+    not_after: &str,
+) -> (
+    rustls::pki_types::CertificateDer<'static>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+) {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let mut pkcs8 = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).expect("random");
+    pkcs8.extend_from_slice(&seed);
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8));
+    let key = rustls::crypto::ring::sign::any_supported_type(&key_der).expect("key");
+    let spki = key.public_key().expect("public key");
+    let algorithm = der(0x30, &der(0x06, &[0x2b, 0x65, 0x70]));
+    let common_name = [
+        der(0x06, &[0x55, 0x04, 0x03]),
+        der(0x0c, dns.first().copied().unwrap_or("x").as_bytes()),
+    ]
+    .concat();
+    let name = der(0x30, &der(0x31, &der(0x30, &common_name)));
+    let validity = der(
+        0x30,
+        &[
+            der(0x17, not_before.as_bytes()),
+            der(0x17, not_after.as_bytes()),
+        ]
+        .concat(),
+    );
+    let names: Vec<u8> = dns.iter().flat_map(|d| der(0x82, d.as_bytes())).collect();
+    let alt_names = der(0x30, &names);
+    let san = der(
+        0x30,
+        &[der(0x06, &[0x55, 0x1d, 0x11]), der(0x04, &alt_names)].concat(),
+    );
+    let tbs = der(
+        0x30,
+        &[
+            der(0xa0, &der(0x02, &[2])),
+            der(0x02, &[1]),
+            algorithm.clone(),
+            name.clone(),
+            validity,
+            name,
+            spki.as_ref().to_vec(),
+            der(0xa3, &der(0x30, &san)),
+        ]
+        .concat(),
+    );
+    let signature = key
+        .choose_scheme(&[rustls::SignatureScheme::ED25519])
+        .expect("scheme")
+        .sign(&tbs)
+        .expect("sign");
+    let bits = [&[0u8][..], &signature].concat();
+    let cert = der(0x30, &[tbs, algorithm, der(0x03, &bits)].concat());
+    (CertificateDer::from(cert), key_der)
 }
