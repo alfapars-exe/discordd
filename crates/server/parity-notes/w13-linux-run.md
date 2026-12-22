@@ -379,6 +379,11 @@ also serves the CheckRedirect lookup on the host as written).
     before the check (`dnsclient_unix.go:639-655`). Rust refuses it;
   - `hosts: files` alone in nsswitch.conf: Go asks no server for any name
     and prints none. Rust still names the server;
+  - an nsswitch `hosts` line with an `mdns*` source (a `.local` name) or
+    `myhostname` (the machine's own name): production's cgo build gives
+    such names to libc (`net/conf.go:395-415`, hostLookupCgo), whose
+    error names no server. Debian bookworm-slim, the base of both images,
+    ships `hosts: files dns`, so this does not arise there;
   - `0x7f.1`, `0x7f000001` and other inet_aton forms that are domain names:
     Go sends them to DNS (`lookup 0x7f.1 on S: ...`), while glibc reads them
     as 127.0.0.1. Matching this needs a DNS client or an inet_aton
@@ -492,13 +497,17 @@ first run, because `server/` is unchanged.
 | `email` | Windows | identical |
 | `outbound` | Windows | 3 lines: Go offers ALPN `h2` (as listed) |
 | `verification-provider` (env as above) | Windows | identical |
+| `shutdown` (its `window` scenario previews `https://example.com/window`) | Windows | identical |
 
 Not rerun after review:
-- `shutdown-linux.mjs`, `shutdown` and `linux-texts.mjs mime tz signal`.
+- `shutdown-linux.mjs` and `linux-texts.mjs mime tz signal`.
   `lookup_host` serves only the Resend client (`email/resend.rs`, through
   `default_dial`) and the link preview (`msgextras/fetch.rs`). Those
-  scripts send no e-mail and fetch no preview by host name; their fake
+  scripts send no e-mail and fetch no preview by host name; the fake
   LiveKit is an IP literal.
+- `admin-delete`, `campaign` and `w8-admin`: their Resend fakes are at
+  `http://127.0.0.1:<port>/`, an IP literal that never reaches
+  `lookup_host`.
 
 ## Not run
 
