@@ -21,6 +21,8 @@ sha2 = "0.11"
 base64 = "0.23"
 uuid = { version = "1.29", features = ["v4"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+# Already in the tree through tokio; named for the keep-alive probes net.Dialer sets.
+socket2 = { version = "0.6", features = ["all"] }
 # Already in the tree through axum; named for hyper::ext::ReasonPhrase.
 hyper = { version = "1", default-features = false, features = ["http1"] }
 subtle = "2"

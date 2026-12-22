@@ -9,6 +9,10 @@
 // Everything else is Go's own client: http.DefaultTransport's settings, the
 // 10 second timeout and CheckRedirect. The fake offers HTTP/1.1 only.
 //
+// What net/http gives the standard logger meanwhile is recorded too (the
+// line about an answer nobody asked for): in the server pkg/logx turns each
+// such line into an INFO record with via_stdlog.
+//
 // The file is compiled into the handlers package through an overlay, so
 // nothing is added to server/. From server/:
 //
@@ -33,6 +37,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"math"
 	"math/big"
 	"net"
@@ -49,15 +54,38 @@ import (
 )
 
 type klipyPart struct {
-	T   *string `json:"t"`
-	B64 *string `json:"b64"`
-	Rep *string `json:"rep"`
-	N   int     `json:"n"`
+	T     *string `json:"t"`
+	B64   *string `json:"b64"`
+	Rep   *string `json:"rep"`
+	N     int     `json:"n"`
+	Pause int     `json:"pause"`
 }
 
 type klipyReply struct {
 	Parts []klipyPart `json:"parts"`
 	After string      `json:"after"`
+	Late  []klipyPart `json:"late"`
+}
+
+// klipyLog collects what is written to the standard logger, a line a write.
+type klipyLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *klipyLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	l.lines = append(l.lines, strings.TrimRight(string(p), "\n"))
+	l.mu.Unlock()
+	return len(p), nil
+}
+
+func (l *klipyLog) take() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := append([]string{}, l.lines...)
+	l.lines = nil
+	return out
 }
 
 type klipyCall struct {
@@ -88,12 +116,21 @@ type klipyRecord struct {
 	Answers  []klipyAnswer `json:"answers"`
 	Dials    []string      `json:"dials"`
 	Upstream []klipySeen   `json:"upstream"`
+	Logs     []string      `json:"logs"`
 }
 
-func (r klipyReply) bytes(t *testing.T) []byte {
+// klipyWrite writes the parts: one write, or one for each stretch between
+// two pauses.
+func klipyWrite(t *testing.T, c net.Conn, parts []klipyPart) error {
 	var out bytes.Buffer
-	for _, p := range r.Parts {
+	for _, p := range parts {
 		switch {
+		case p.Pause > 0:
+			if _, err := c.Write(out.Bytes()); err != nil {
+				return err
+			}
+			out.Reset()
+			time.Sleep(time.Duration(p.Pause) * time.Millisecond)
 		case p.T != nil:
 			out.WriteString(*p.T)
 		case p.B64 != nil:
@@ -106,7 +143,8 @@ func (r klipyReply) bytes(t *testing.T) []byte {
 			out.WriteString(strings.Repeat(*p.Rep, p.N))
 		}
 	}
-	return out.Bytes()
+	_, err := c.Write(out.Bytes())
+	return err
 }
 
 type klipyFake struct {
@@ -156,8 +194,13 @@ func (f *klipyFake) conn(c net.Conn, idx int) {
 		if reply == nil {
 			return
 		}
-		if _, err := c.Write(reply.bytes(f.t)); err != nil {
+		if err := klipyWrite(f.t, c, reply.Parts); err != nil {
 			return
+		}
+		if len(reply.Late) > 0 {
+			if err := klipyWrite(f.t, c, reply.Late); err != nil {
+				return
+			}
 		}
 		switch reply.After {
 		case "keep":
@@ -222,6 +265,14 @@ func TestKlipyGolden(t *testing.T) {
 	cert, pool := klipyCert(t)
 	saved := klipyHTTPClient.Transport
 	defer func() { klipyHTTPClient.Transport = saved }()
+	logged := &klipyLog{}
+	flags := log.Flags()
+	log.SetFlags(0)
+	log.SetOutput(logged)
+	defer func() {
+		log.SetOutput(os.Stderr)
+		log.SetFlags(flags)
+	}()
 
 	only := os.Getenv("KLIPY_ONLY")
 	records := make([]klipyRecord, len(file.Scenarios))
@@ -275,6 +326,7 @@ func TestKlipyGolden(t *testing.T) {
 		close(fake.done)
 		tr.CloseIdleConnections()
 		ln.Close()
+		records[i].Logs = logged.take()
 		fake.mu.Lock()
 		records[i].Upstream = append([]klipySeen{}, fake.seen...)
 		fake.mu.Unlock()
