@@ -66,7 +66,8 @@ Checks:
 - **`new`:** abort and join, unchanged.
 - **`cooperative`:** the worker gets a `Cancel`; stop cancels it and waits
   (`cancel(); <-done`).
-- **`cancel_only`:** stop cancels and does not wait.
+- **`cancel_only`:** stop cancels and does not wait. The maintenance
+  sweeper's loop reads the cancel only between sweeps (3a).
 
 Workers whose Go loop logs a batch cut by the cancel see the cancel. Every
 repository call of a batch runs through `pgcancel::under` (`CallCtx` when
@@ -95,7 +96,7 @@ stop:
   context.Canceled)`);
 - account asset cleanup (`account_asset_cleanup.go:63-67`: returns before
   any record when `ctx.Err()`);
-- the maintenance sweeper, readiness and the owner watch.
+- readiness and the owner watch.
 
 Checks:
 - unit tests `shutdown::tests::a_cooperative_worker_finishes_its_record_before_stop_returns`
@@ -111,6 +112,42 @@ Go and Rust are identical in all three. The server built from `d2ce913e`
 differs in each: bare `context canceled` / `context deadline exceeded`
 texts, cut statements still waiting (2 for 1 at 17 s), and no delivery
 records at all.
+
+## 3a. The maintenance sweep (`src/maintenance.rs`)
+
+This replaces what an earlier version of this note, and the `stopMaintenance()`
+line of `w11-shutdown.md` ("cancelled and joined"), said about the sweeper.
+
+**The stop leaves a running sweep alone.** Go's stop is `close(stop)`, read
+by the loop between sweeps (`maintenance.go:216-227`), and the sweep runs
+under `context.Background()` (`:172`). It neither ends the sweep nor waits for
+it. The sweeper was aborted here, and once a dropped `Session` was cancelled
+on the server, a stop during the expired-export purge left the row behind.
+
+**The sweep's minute ends it as Go's context does** (`:172`). The statement
+in flight fails with `timeout: context deadline exceeded` and is cancelled
+on the server. Every later step is refused, and each writes its own record
+(`:174-213`): export cleanup, archive worker recovery, link previews, and
+the census with one line per table. Before, the sweep was dropped whole with
+one console line that Go does not have, and nothing reached `app_logs`. A
+failed archive recovery was not a record at all.
+
+**`db.Close` does not wait for a connection in use** (`close_pool` in
+`main.rs`). Go closes `db.freeConn` only (`database/sql/sql.go:931-963`).
+sqlx's close first waits for every connection, which was bounded at 10 s, so
+a sweep still waiting for a lock would have held up the exit. The idle
+connections are now closed first, and 250 ms are left for those on their way
+back to the pool.
+
+Checks:
+- `shutdown.mjs` `maintenanceSweep`. `held`: the process exits while the
+  purge waits for a row lock; 1 statement still waits, and the row is gone
+  once the lock is released. `released`: the lock goes during the drain, and
+  the sweep goes on to delete the old link preview. `bound`: the records and
+  `app_logs` rows after the minute. The server built from `4a848300` differs
+  in all three (0 waiting and 1 row left; the preview kept; no rows);
+- unit test `closing_the_pool_does_not_wait_for_a_connection_in_use`. With
+  the old wait it fails (`closed after 2.69s`, the length of the statement).
 
 ## 4. voiceOperations admission (`src/voice/lifecycle.rs`)
 
@@ -168,9 +205,28 @@ This is cosmetic, so it has no check.
   is aborted: the cancel and close run on a spawned task, as pgx's context
   watcher acts whoever ends the context. `finish()` (and `settle(Some)`)
   hands a completed session's connection back to the pool.
+- **What a session costs.** sqlx keeps the backend's id private and gives a
+  connection no identity to remember it by, so each session asks for it: one
+  round trip. `CallCtx` made a session per call, so a delivered event paid
+  three. Its calls now follow each other on one connection, and a batch pays
+  once per run of calls. sqlx also pings a connection on every return to the
+  pool, and those are saved as well. Counted from the code, not measured,
+  with the ping:
+
+  | Tick | before this branch | session per call | now |
+  | --- | --- | --- | --- |
+  | idle poll | 2 | 3 | 3 |
+  | one channel event, then the empty claim (4 calls) | 8 | 12 | 8 |
+  | one DM event, then the empty claim (4 calls) | 8 | 12 | 6 |
+
+  (A call that sends several statements counts as one here.) **An idle poll
+  still costs one round trip more than Go's.** The connection goes back to
+  the pool before anything that is not a call (the viewers' lookup, an
+  e-mail send), after a failed call, and at the end of the batch, so no
+  worker holds one while it waits for another.
 - **Callers outside this file.** Two callers ended sessions by dropping
   them and now call `finish()`: `uploads/cleanup.rs` (on a pass within its
-  bound) and `export/archive.rs` `purge_expired` (which ran to its end).
+  bound) and `export/archive.rs` `purge_expired` (when it ran to its end).
 
 Checks:
 - unit test `a_dropped_session_is_cancelled_even_with_the_pool_exhausted`.
@@ -181,6 +237,13 @@ Checks:
   the pool opens a new connection. Against the previous code this cannot
   happen: the cancel waited for the very pool slot the abandoned statement
   held, and nothing aborted a dropped session.
+- unit test `a_batch_asks_for_its_backend_once_and_lets_go_between_other_work`
+  (test database). It reads the id query's run count from
+  `pg_prepared_statements`. With a session per call it fails (`left: 3,
+  right: 1`).
+- unit test `a_refused_call_is_not_one_in_flight`: a call refused while the
+  batch still holds a connection reads `context deadline exceeded`, without
+  `timeout: `.
 - unit tests `a_finished_session_returns_its_connection`,
   `the_close_sequence_is_bounded_as_a_whole` and
   `the_texts_are_pgx_and_database_sql`.
@@ -231,7 +294,7 @@ the session. No API raises them at one console.
 
 ## Parity
 
-After the settle pass (`server/w13-stop-settle`), Go on 9860 and Rust on
+After the first settle pass (`4a848300`), Go on 9860 and Rust on
 9880, one server at a time, on a busy machine.
 
 | Script | Result |
@@ -243,13 +306,23 @@ After the settle pass (`server/w13-stop-settle`), Go on 9860 and Rust on
 | multipart-sends | **Run 1:** the Go server stopped answering partway (`fetch failed`). **Run 2:** identical. |
 | lock-handover | chains, refuse, zero, lost: no difference. **orphan: inconclusive**, for Rust in the full run and for both servers when run alone: the records named only the owners of other databases on the shared cluster, where other servers were running. Not proved for this branch. |
 
-A server went away in the middle of a run once for Go and once for Rust,
+In the first pass a server went away in the middle of a run once for Go and once for Rust,
 and not when the run was repeated. The cause was not found.
+
+**After the sweeper and the per-batch connection (3a, 6)**, the same ports,
+each server alone. All identical: shutdown (613 lines; Rust twice),
+maintenance, startup, lifecycle, export, export-bound,
+uploads-cleanup-bound, ops, pool-conn (`POOL_OPEN=3` for Go, `2` for Rust,
+as the script says), messages, messages-core2, messages-extras,
+multipart-sends, dms, notifications, notifier, viewers-errors, email,
+campaign, ws, hub-rest. The other scripts of the table were not run again.
 
 ## What still differs
 
 - A usage credit refused in DisconnectServerMember or DeleteVoiceChannel
   does not hold up its caller (see 4).
+- An idle poll of a delivery worker costs one round trip more than before
+  (see 6).
 - The cancel connection is a full session that counts against
   `max_connections`, where pgx's CancelRequest does not.
 - `messages::delivery::recover`, the channel outbox's startup recovery, has
