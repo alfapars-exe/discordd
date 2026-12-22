@@ -396,8 +396,16 @@ pub fn ban(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     }
                 }
             }
-            // voiceKit.DisconnectUser and hub.DisconnectUser: the publish
-            // helper ends the voice session with the sockets.
+            // voiceKit.DisconnectUser, then hub.DisconnectUser
+            // (admin_user_service.go:110-111). Go's voice call returns with
+            // the session removed, so it is awaited here, before the
+            // sockets close: the publish helper would only start it in a
+            // task of its own (its second attempt then finds nothing). The
+            // lists read `all_states`, so a read right after the answer no
+            // longer shows the banned user as active.
+            if let Some(voice) = crate::voice::get() {
+                voice.disconnect_user(&target_id).await;
+            }
             crate::hub::publish::disconnect_user(&target_id);
             // Drop the HTTP auth cache so the ban applies on the next call.
             crate::permcache::invalidate_user(&target_id);

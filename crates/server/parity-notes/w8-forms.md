@@ -8,6 +8,12 @@ Branch `server/w8-forms` (from `95968634`). Commits:
 - `866817dd` parity: forms script for multipart feedback and reports, DM and group report sources
 - (this notes commit)
 
+Review fixes on branch `server/w10-forms` (from `bbe653af`) are folded into
+the text below: the parser reads the body as it arrives and spools large
+files to a temp file, a stored file is tied to its row the moment the row
+is written, the remaining log texts exist, and the script records the
+connection's fate at the limit.
+
 Before this branch the four requests answered 501 in Rust
 (`admin/feedback.rs` `multipart_501`, `admin/reports.rs` `NOT_PORTED`, both
 removed).
@@ -18,12 +24,13 @@ removed).
 | --- | --- |
 | `handlers/feedback.go:29` `CreateTicket`, multipart branch (`:48`–`:95`) | `admin/feedback.rs` `create`. Content type test is the byte prefix `multipart/`. The limiter runs first (429 before the body is read). `LimitedParseMultipartFormN(…, 5)` failure is 400 "invalid multipart form" (plain message, no code). `type`, `subject`, `content` come from the URL query first, then the form (`r.FormValue`). After the ticket row, each `files` part is uploaded; the 201 body carries `attachments` only when at least one was stored. |
 | `handlers/feedback.go:141` `AddReply`, `:221` `AdminReply`, `:257` `parseAndCreateReply` | `admin/feedback.rs` `reply`, `add_reply`, `admin_reply`. Parse failure is `bad request: invalid multipart form` (BAD_REQUEST). Files are stored with the reply id. `AdminReply` has no limiter. |
-| `services/feedback_upload_service.go:46` `Upload`, `services/report_upload_service.go:59` `sniffImageUpload`, `:72` `Upload`, `services/upload_file_writer.go` | `admin/forms.rs` `store_image` and the two `upload` functions. Order and texts as in Go: `file too large (max {n}MB)` when the part is over `UPLOAD_MAX_SIZE`; the first 512 bytes sniffed and normalized, only `image/jpeg`, `image/png`, `image/gif`, `image/webp` (the claimed `Content-Type` is never read): `only images are allowed (got: …)` / `only images are allowed for report evidence (got: …)`; disk name `{16 hex}_{SanitizeFilename(name)}` in `UPLOAD_DIR` through the safe join; `failed to create file: open {path}: {system text}`; `file_url` `/api/uploads/{disk name}`; the row (`feedback_attachments` with a UUID id, `report_attachments` with a 16-hex id). A file whose row cannot be written is removed. |
-| The failed-upload log rows (`handlers/feedback.go:75`, `:86`, `:286`, `:296`) | `admin/feedback.rs` `upload_all`: app log, level `error`, category `feedback`, the user, no server, `failed to upload file {name} for ticket {id}: {error}` / `failed to upload reply attachment {name}: {error}`, through `app_log.log` with the request id. |
+| `services/feedback_upload_service.go:46` `Upload`, `services/report_upload_service.go:59` `sniffImageUpload`, `:72` `Upload`, `services/upload_file_writer.go` | `admin/forms.rs` `store_image` and the two `upload` functions. Order and texts as in Go: `file too large (max {n}MB)` when the part is over `UPLOAD_MAX_SIZE`; the first 512 bytes sniffed and normalized, only `image/jpeg`, `image/png`, `image/gif`, `image/webp` (the claimed `Content-Type` is never read): `only images are allowed (got: …)` / `only images are allowed for report evidence (got: …)`; disk name `{16 hex}_{SanitizeFilename(name)}` in `UPLOAD_DIR` through the safe join; `failed to create file: open {path}: {system text}`; `file_url` `/api/uploads/{disk name}`; the row (`feedback_attachments` with a UUID id, `report_attachments` with a 16-hex id). The part is opened first (`fh.Open()`, the handler's own step) and copied from where the form left it (memory, or its section of the temp file) to the upload directory on the blocking pool, with `writeUploadFile`'s three texts: `failed to create file: open …`, `failed to save file: read|write …` (`short write` for io.ErrShortWrite), `failed to finalize file: close …`. The cleanup guard exists from the moment the file is created, before its first byte, and comes back with the result. `FileGuard::record` runs the insert: the file is kept the moment the insert succeeds (for a report, before `created_at` is read back) and removed when the insert fails or never finishes. |
+| The failed-upload log rows (`handlers/feedback.go:75`, `:86`, `:286`, `:296`) | `admin/feedback.rs` `upload_all` and `failure_text`: app log, level `error`, category `feedback`, the user, no server, through `app_log.log` with the request id. All four texts: `failed to open uploaded file {name}: {error}` and `failed to open reply attachment {name}: {error}` (the part's temp file cannot be opened), `failed to upload file {name} for ticket {id}: {error}` and `failed to upload reply attachment {name}: {error}`. The error goes through the secret masking, the name does not, as in Go. |
 | `handlers/report.go:35` `CreateReport`, multipart branch (`:58`, `:90`) | `admin/reports.rs` `create`. Multipart is the prefix `multipart/form-data`; any other content type takes the JSON path. Parse failure is 400 "failed to parse multipart form". Fields: `reason`, `description`, `source_kind`, `source_server_id`, `source_channel_id`, `source_message_id`, `evidence_consent` (only the text `true`), `evidence_content` (set when not empty). Files that fail are skipped without a log row. `attachments` is always an array; an attachment's `created_at` is read back from the row. |
 | `services/report_service.go:84` source kind `dm` (`dmService.GetMessagesAround(reporter, channel, message, 1)`) | `dms/report.rs` `Dms::report_source_author`: the reporter's membership of the DM, the anchor in that channel, the one-message window and its enrichment; anything else is `forbidden: message is unavailable`. |
 | `services/report_service.go:90` source kind `group` (`IsMember`, `GetMessage`) | `groups/report.rs` `Groups::report_source_author`: membership, then the group's message; anything else is `forbidden: message is unavailable`. |
-| `pkg/multipart.go:59` `LimitedParseMultipartFormN` over `mime/multipart.ReadForm` | `uploads/multipart.rs` (shared parser, see below). |
+| `pkg/multipart.go:59` `LimitedParseMultipartFormN` over `mime/multipart.ReadForm` | `uploads/multipart.rs` (shared parser, see below). The four form routes here use `parse_limited_n_spooled`. |
+| `services/feedback_service.go:187` `UpdateStatus`: `%w: %s` with `pkg.ErrText` of "invalid feedback status: …" | `admin/feedback.rs` `admin_status`: the text goes through `redact::redact_secrets`, as the type's text already did. |
 
 The author check (`reported user did not author this message`), the
 pending-report check by message, the snapshot (`evidence_content`,
@@ -41,35 +48,76 @@ attachment for the reporter or a platform admin). The script checks it.
 
 ### The shared multipart parser
 
-`uploads/multipart.rs` is used by every multipart route. Three things moved
-to Go's behaviour there, for all of them:
+`uploads/multipart.rs` is used by every multipart route. It reads the body
+as it arrives (no copy of the whole body is held) and stops reading where
+the form ends or fails; what is left of the body is `linger::Turn::respond`'s
+to discard or to close on, as it is net/http's in Go. A part's bytes are
+copied once, from the socket's chunk to where the part is kept.
+
+It follows Go 1.27's `mime/multipart`, `net/textproto` and
+`mime/quotedprintable` in these points, for all routes:
 
 - **Memory budget.** `ReadForm` lets a form keep `maxMemory + 10 MiB` in
   memory: each part's name plus 200, each value's bytes, each file part's
-  header size plus 300, and file bytes while they fit in `maxMemory` (past
-  that Go writes the file to disk and it costs nothing). A form over the
-  budget is refused. The header reader also takes Go's limits on lines,
-  count and size.
+  header size plus 300, and file bytes while they fit in `maxMemory`. A
+  form over the budget is refused. The header reader also takes Go's limits
+  on lines, count and size.
+- **Files past `maxMemory`.** With `parse_limited_n_spooled` (the feedback
+  and report routes) they are written to one temp file,
+  `multipart-{random number}` in the system temp directory, each as a
+  section of it at its offset, exactly as `ReadForm` lays them out
+  (`formdata.go`, the combined layout). What such a request holds in memory
+  is Go's: at most `maxMemory` of files plus the 10 MiB of everything else.
+  `SpooledFile::open` is `FileHeader.Open`. The other routes
+  (`parse_limited`, `parse_limited_n`) keep every file in memory as before:
+  their handlers work on the bytes, and a file past `maxMemory` there costs
+  the budget nothing, as in Go.
 - **End of input inside a header block.** Go ends the form there and keeps
-  the parts read so far; Rust used to refuse the form.
+  the parts read so far. That includes input that ends in the blanks of a
+  continuation line: `readContinuedLineSlice` returns io.EOF before the
+  header pair collected so far is looked at, so even a pair with a bad key
+  or value ends the form quietly. With text after the blanks, or a line
+  end, the pair is validated and a bad one refuses the form.
 - **Body over the cap.** `http.MaxBytesReader` hands out the bytes under
   the cap before it fails, so a form that finishes inside the cap parses
-  even when more bytes follow. Rust now reads up to the cap and refuses
-  only when the parser needs more.
+  even when more bytes follow.
+- **Quoted-printable parts** are decoded as `quotedprintable.Reader` does
+  it: a line at a time through a 4096-byte buffer (a longer line refuses
+  the form), `=` followed by something other than two hex digits kept as it
+  is unless it ends the line, soft line breaks, trailing blanks of a line
+  dropped, a bare LF kept as LF and CRLF as CRLF, bytes outside the
+  printable range refused. The earlier Rust decoder refused `a=ZZ`, turned
+  a bare LF into CRLF and had no line limit.
 
 `Form` also keeps the first value of a field as bytes when it is not UTF-8
 (`value_bytes`), which the two handlers here need.
 
+The parser's answers are pinned to Go's by a table of 64 bodies whose
+expected results were produced by running Go's `multipart.Reader.ReadForm`
+on them (`uploads::multipart::tests::vectors`, `answers_are_gos`). Each is
+fed whole, cut at every single position and a byte at a time (bodies up to
+600 bytes), cut at random positions, and with a temp file.
+
 ## How it was verified
 
-`contract/parity/forms.mjs` (new), 166 requests on a fresh database with
-`UPLOAD_DIR` in a temp folder and `UPLOAD_MAX_SIZE=65536`, then a restart
-with 3 MiB. Go and Rust output is **byte-identical**. It covers:
+`contract/parity/forms.mjs`, 199 answers on a fresh database with
+`UPLOAD_DIR` and the servers' temp directory (`TMP`, `TEMP`, `TMPDIR`) in a
+temp folder and `UPLOAD_MAX_SIZE=65536`, then a restart with 3 MiB. Go and
+Rust output is byte-identical except the three values under
+`knownDifferences` (see "What still differs"). A request that gets no
+answer makes the script exit 1 instead of printing a value to compare. It
+covers:
 
 - Tickets: no files, one to five files, six files, files under another
   field (counted, not stored), a file over the size limit, a body over the
   cap, each refused type (text, empty, SVG, HTML, PDF, BMP) with its app-log
   row, jpeg/png/gif/webp with a lying `Content-Type`.
+- The connection at the limit (`limitConnection`, each on a keep-alive
+  connection of its own: status, error, the `Connection` response header,
+  whether the server closed): a body one byte over the cap and one over it
+  by 200 KiB (no header, connection kept, on both), one over it by 2 MiB
+  (`Connection: close` and closed, on both), six files, the same through the
+  admin reply and the report routes, and a JSON body over its 4 KiB limit.
 - Ticket validation through the form: type (wrong case, missing, a secret
   that is redacted, bytes that are not UTF-8), subject and content length
   edges in characters, non-UTF-8 subject (500 from the database on both),
@@ -77,9 +125,17 @@ with 3 MiB. Go and Rust output is **byte-identical**. It covers:
 - Content types: `multipart/mixed`, `multipart/related`, no boundary, wrong
   boundary, `Multipart/…`, quoted boundary, a JSON body sent as a form, an
   empty body, urlencoded, JSON as `text/plain`.
-- Form shapes: LF-only lines, preamble and epilogue, quoted-printable, no
-  final boundary, input ending in a header block, after a boundary and in
-  part data, a malformed header, a part without a name, an empty file name.
+- Form shapes: LF-only lines, preamble and epilogue, no final boundary,
+  input ending in a header block, after a boundary and in part data, input
+  ending in the blanks of a continuation line (after a bad pair and after a
+  good one: both accepted), in continuation text, after a continuation line
+  and in an unfinished bad header (all three refused), a folded header, a
+  malformed header, a part without a name, an empty file name.
+- Quoted-printable (`ticketQuoted`): a literal `=`, lower-case hex, soft
+  breaks with CRLF, LF and trailing blanks, `=` at the end of the input,
+  `==`, `=A` before a line end, bare LF and CR, trailing blanks, a control
+  byte, DEL, bytes over 127, a 4095-byte and a 4097-byte line, a file part,
+  a part without a name.
 - File names: Unicode, `..`, a path, bidi and zero-width characters, spaces,
   a control character, names Windows refuses (the `open …` failure is
   logged with the same text), a 300-character name, duplicates, bytes that
@@ -97,28 +153,55 @@ with 3 MiB. Go and Rust output is **byte-identical**. It covers:
   pick the form or the JSON path, six files, over the cap, files (stored,
   skipped, exact size limit), the query string over the form.
 - Report sources: DM (not a member, unknown channel, unknown message, a
-  message of another DM, a group id, wrong author, own message, non-UTF-8
-  id, success, duplicate by message in both body forms, consented evidence
-  with files, the other side reporting back) and group (not a member, a
-  removed member, unknown group or message, a message of another group, a
-  DM id, wrong author, success, duplicate, evidence, an author who left,
-  another member), and a channel source through the form.
+  message of another DM, a group id, wrong author, own message, bytes that
+  are not UTF-8 in the message id, the kind, the channel id, the server id,
+  the evidence and the consent, success, duplicate by message in both body
+  forms, consented evidence with files, the other side reporting back) and
+  group (not a member, a removed member, unknown group or message, a
+  message of another group, a DM id, wrong author, success, duplicate,
+  evidence, an author who left, another member), and a channel source
+  through the form.
 - What an admin reads back (`GET /api/admin/reports`), the status change
   and a new report after it, the `reports` and `report_attachments` rows,
   the stored files, serving to the reporter, an admin, the reported user,
   another user and no user. No app-log row is written for a skipped report
   file.
+- The feedback status change (`feedbackStatus`): a status holding
+  `token=…` comes back masked, as do the other refused values, on both.
 - The memory budget with 3 MiB files: a value that fits exactly and one
   byte over, a value after a file kept in memory and after a file that goes
   to disk, a file of exactly the limit and one byte over.
+- The temp file with 3 MiB files (`tempFile`, `tempFileReport`,
+  `tempFileFailed`): a ticket with four files of which the second and the
+  third (2 MiB each) do not fit in memory. The body is held back in the
+  middle of the third file until exactly one new `multipart-{number}` file
+  is in the temp directory and holds the second file; then all four stored
+  files are compared with what was sent, by hash. The same through a report
+  (one file over the size limit among them), and a form that fails after a
+  file went to the temp file (nothing is left, on both).
 - Row counts of every table at the end.
 
-Unit tests (`cargo test --release --offline`, 253 passed):
-`uploads::multipart` (`memory_budget_is_gos`,
-`input_that_ends_in_a_header_block_ends_the_form`,
-`keeps_the_bytes_of_a_value_that_is_not_utf8`) and `admin::forms`
-(`stores_only_sniffed_images`, `names_and_create_failures`,
-`path_error_text`, `field_forms`).
+Unit tests (`cargo test --release --offline`, 331 passed):
+
+- `uploads::multipart`: `answers_are_gos`,
+  `answers_do_not_depend_on_how_the_body_arrives`,
+  `answers_are_gos_with_a_temp_file` (the Go-produced table),
+  `files_past_the_budget_are_sections_of_one_temp_file`,
+  `nothing_is_read_past_the_end_of_the_form`,
+  `the_cap_hands_out_the_bytes_under_it`, `memory_budget_is_gos`,
+  `input_that_ends_in_a_header_block_ends_the_form`,
+  `keeps_the_bytes_of_a_value_that_is_not_utf8` and the older ones.
+- `admin::forms`: `stores_only_sniffed_images`,
+  `stores_a_part_from_the_forms_temp_file` (also: a part whose temp file is
+  gone is the "open" failure and writes nothing),
+  `the_row_keeps_or_removes_the_file` (kept once the insert returned,
+  whatever happens after; removed when the insert fails or is abandoned),
+  `write_failures_have_gos_texts_and_remove_the_file` (create, write, short
+  write, read and close failures), `a_stored_file_is_flushed`,
+  `names_and_create_failures`, `path_error_text`, `field_forms`.
+- `admin::feedback`: `a_left_out_file_has_gos_log_text` (the four log
+  texts).
+
 `cargo clippy --release --offline --all-targets -- -D warnings`: clean.
 
 Existing scripts rerun against both servers, because the parser is shared
@@ -126,32 +209,85 @@ or the handlers changed: `admin-feedback`, `admin`, `multipart-sends`,
 `diagnostics`, `uploads-avatar`, `uploads-expressions`, `media-uploads`,
 `dms`, `groups`, `uploads-serve`, `admin-badges-users`, `gate-body`,
 `messages`, `messages-core2`, `admin-delete`, `hub-rest`,
-`uploads-cleanup`, `applog-http`: identical. `path-ids`: identical apart
-from the known 30-against-31-second cooldown text (two lines).
+`uploads-cleanup`, `applog-http`, `timeouts`: identical. `path-ids`:
+identical apart from the known 30-against-31-second cooldown text (two
+lines).
 
 ## What still differs, and why
 
+Seen by the script (`knownDifferences` in `forms.mjs`):
+
+- **The form's temp file after the request.** The Go server leaves it in
+  the temp directory for good; the Rust server removes it when the request
+  is over (`Spool`'s drop). net/http removes a form's files at the end of
+  the request (`server.go:1743`, `w.req.MultipartForm.RemoveAll()`), but on
+  the request it created; the handlers parse a copy of it (the request
+  logger's `r.WithContext`, `middleware/request_logger.go:190`, and the
+  auth middleware's, `middleware/auth.go:104`), so `w.req.MultipartForm` is
+  nil and nothing is removed. `handlers/feedback.go` and
+  `handlers/report.go` do not call `RemoveAll` themselves
+  (`handlers/message.go:225` does). The leak is not ported: it is not part
+  of what a client or the database sees, and each leaked file is up to the
+  form's cap. A form that fails is cleaned up by `ReadForm` itself in Go,
+  and by the Rust server too.
+- **Open: `Connection: close` just past 256 KiB of unread body.** The limit
+  itself adds nothing in Go on these routes: `http.MaxBytesReader` gets the
+  request logger's `statusRecorder`, which has no `requestTooLarge`, so the
+  header comes only from net/http's own rule, when 256 KiB or more of the
+  body are unread once the handler answers (`limitConnection` shows both
+  servers agree one byte, 200 KiB and 2 MiB over the cap, and for a JSON
+  body over its limit). The difference is in how much counts as unread: Go
+  stops one byte past the cap; the Rust parser has taken the whole chunk
+  that crossed the cap (`uploads/multipart.rs`, `Input::more`), so
+  `linger::Turn::respond` sees up to one chunk less. A body 257 KiB over
+  the cap closes in Go and is read to its end and kept open in Rust
+  (`knownDifferences.ticketOver257k`). The fix belongs to the connection
+  layer (`linger.rs` / `web.rs`): it needs the count of bytes a capped
+  reader took past cap + 1.
+
+Not seen by the script:
+
+- **`failed to finalize file` is an fsync.** Go reports what `Close`
+  returns. Rust's std reports nothing from a close, and the crate has no
+  `unsafe` to call the system's close itself, so `Dest::finalize` calls
+  `File::sync_data` before the file is dropped: that is where the system
+  reports a write that did not reach the disk. The text is Go's
+  (`failed to finalize file: close {path}: {system text}`) and the file is
+  removed, as in Go. Two consequences: every stored feedback or report
+  image costs one flush to the device, and a flush can fail where Go's
+  close would have succeeded (the error would then show up later, or
+  never, in Go). The form's temp file is not flushed that way; tokio's
+  `flush` on it reports a failed write, which refuses the form as Go's
+  `file.Close()` error does.
 - **Database error text in a log row.** If the attachment row cannot be
   written, the logged message ends with the driver's error text, which is
   sqlx's in Rust and pgx's in Go. The response is the same (the file is
-  left out). Not reached by the script.
+  left out).
 - **Field bytes that are not UTF-8.** Go sends the raw bytes to PostgreSQL,
   which refuses them; Rust sends a NUL in place of each such byte, which
-  PostgreSQL refuses as well. Both answer 500 "internal server error" (in
-  the script); only the server-side error text names a different byte. In
-  an error message that echoes the value both print U+FFFD.
+  PostgreSQL refuses as well (a Rust `String` cannot carry the bytes and
+  sqlx binds text from one). Both answer 500 "internal server error" (in
+  the script, for every field); only the server-side error text names a
+  different byte. In an error message that echoes the value both print
+  U+FFFD.
 - **System error text outside Windows.** `failed to create file: open …:`
-  ends with the system's text. On Windows both servers print the system
-  message (identical in the script). On other systems Go prints the errno
-  text in lower case; Rust takes std's text, drops ` (os error N)` and
-  lowers the first letter, which matches for the common errors but was not
-  run on Linux here.
-- **`failed to save file` and `failed to finalize file`.** A write error
-  mid-file is reported with Go's text; a close error cannot be observed in
-  Rust, so the second text is never produced.
-- **Large files stay in memory.** Go spools a file past `maxMemory` to a
-  temp file; Rust holds the request body, at most the cap (five times
-  `UPLOAD_MAX_SIZE` plus 1 MiB). Nothing differs on the wire.
+  and the other path errors end with the system's text. On Windows both
+  servers print the system message (identical in the script). On other
+  systems Go prints the errno text in lower case; Rust takes std's text,
+  drops ` (os error N)` and lowers the first letter, which matches for the
+  common errors but was not run on Linux here.
+- **Quoted-printable corners that depend on Go's buffer state.** A final
+  line of exactly 4096 bytes with no line end is accepted or refused in Go
+  depending on where its bufio buffer happens to be filled; Rust refuses
+  it. A part without a name is passed over undecoded in both, but Go's
+  `Part.Close` still runs the decoder over it and stops quietly at the
+  first error; nothing of that is visible.
+- **A handler that is no longer waited for.** Every handler runs in its own
+  task now (`web::detached`, `parity-notes/w6-conn.md`), so a client that
+  goes away no longer drops a handler between the file and its row. In Go
+  the insert then fails on the cancelled context and the file is removed;
+  in Rust the insert succeeds and the file stays with its row. Either way
+  there is no file without a row and no row without a file.
 
 ## Lines that can be removed from the open list
 

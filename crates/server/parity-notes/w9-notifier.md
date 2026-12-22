@@ -1,0 +1,270 @@
+# Wave 9: the online-friend notifier, notification frames, group push order
+
+Branch `server/w9-notifier`, on top of 7da25cb7. Three items of the open
+list: the online-friend notifier (`hub.md`), "a notification frame is the
+row read back" (`hub-rest.md`) and "group notifications are published after
+the commit" (`multipart-sends.md`).
+
+## What changed
+
+### 1. The online-friend notifier is ported
+
+Go: `services/online_friend_notifier.go`, `presence_notification_wiring.go`,
+the three presence callbacks of `init_callbacks.go`,
+`repository/online_friend_candidates.go` and
+`repository/online_friend_notification_repository.go`.
+Rust: `notifications/online_friends.rs` (new), called from
+`hub/presence.rs`.
+
+When Go runs it, and Rust now too:
+
+| Presence event | Go | Rust (`hub/presence.rs`) |
+| --- | --- | --- |
+| First connection, status persisted and broadcast, not a reconnect inside the 8 s offline grace, user visible | `init_callbacks.go:191-194` notify | `first_connect`: `notify_online_presence` |
+| Reconnect inside the grace (`debouncer.cancel` was true) | nothing | nothing |
+| Connection with preferred status `offline` (invisible) | nothing | nothing |
+| Connection with preferred status `idle` or `dnd` | notify | notify |
+| A second connection of an online user | no callback | no callback |
+| Offline status persisted after the grace | `init_callbacks.go:324` `ObserveOffline`, before the offline broadcast | `offline_transition`: `observe_offline` |
+| Manual `presence_update` to `offline` | `init_callbacks.go:443` `ObserveOffline` | `manual_update`: `observe_offline` |
+| Manual `presence_update` to a visible status | `init_callbacks.go:445` notify (the epoch decides whether anyone is told) | `manual_update`: `notify_online_presence` |
+| Automatic `presence_update` (`is_auto`) | nothing | nothing |
+
+Who is told (`notify_online`, `list_candidates`, `guarded_insert`):
+
+- Candidates are the actor's accepted friendships in either direction, read
+  with Go's statement (no `ORDER BY` in either server). A pair with a
+  `blocked` row in either direction is skipped and not remembered.
+- The recipient must have `notifications.onlineFriendNotifications` set to
+  `true` (the default is off). The actor's `privacy.shareOnlineUpdates`
+  defaults to on. There is no mute check and no check of the recipient's
+  own status: a recipient with no socket still gets the row.
+- One recipient is told at most once per online epoch of the actor. A
+  recipient who was opted out when the epoch reached them is remembered as
+  decided; a recipient whose write failed or was refused is not, and is
+  tried again on the next visible presence change.
+- An epoch ends with `ObserveOffline`. An idle epoch is forgotten after 30
+  minutes, and at 10,000 tracked users the least recently used idle one is
+  evicted (`Epochs::acquire`, `prune`).
+- The write is Go's guarded transaction: both user rows `FOR SHARE NOWAIT`,
+  `LOCK TABLE account_lifecycle, friendships, user_preferences IN SHARE MODE
+  NOWAIT`, both users active (not deleted, not a bot, not banned, not
+  disabled, the actor not offline), the pair accepted and not blocked, both
+  stored preference flags read again with the map semantics of that
+  function (a stored `null` flag is "off" there though the first read takes
+  it as unset), then the insert and `SELECT CAST(created_at AS TEXT)`. A
+  refusal writes nothing and sends nothing.
+- A run is bounded to 5 seconds and is cut off by `online_friends::stop()`,
+  which `main.rs` calls when shutdown begins (Go's `Stop`, `main.go:484`).
+
+What is written and sent, and nothing else (no e-mail, no counter push):
+
+- The row: `kind='system'`, `actor_id` the actor, `payload`
+  `{"action":"friend_online","body":"<name> is now online.","title":"Friend
+  is online"}` where name is the display name when it is not empty, else
+  the username (sorted keys, Go's HTML escaping).
+- The frame `notification_create`: `actor` is `null` (Go never sets it
+  here), `read_at` is `null`, `group_dm_channel_id` is absent, and
+  `created_at` is PostgreSQL's cast text as it is, for example
+  `2026-12-22 10:00:00.123456+00`. Go passes that text through
+  `dbTextToRFC3339`, which only converts the SQLite shape; the REST list
+  shows the same row as RFC 3339.
+- A failed run is logged once: component `server`, message `online friend
+  notification failed`, `area=presence`, `user_id`,
+  `event_code=PRESENCE_NOTIFY_FAILED`, `error_kind` `internal` (error) or
+  `timeout` (warn), `err` with Go's text and counters, `processed`,
+  `delivered`, `skipped`, `failed`, `duration_ms`.
+
+### 2. Notification frames are built from what the writer holds
+
+Go sends the `models.Notification` struct its writer filled in. Each kind
+was compared with Rust:
+
+| Kind | Go builds the frame from | Rust |
+| --- | --- | --- |
+| Channel mention, reply, incoming message | the delivery outbox snapshot | same (`messages/delivery.rs`), unchanged |
+| DM request, DM incoming message, DM reaction | the DM outbox snapshot (`dmDurableHub` drops the direct push) | same (`dms/delivery.rs`), unchanged |
+| Group incoming message | the row (`scanNotificationRow`) | same, unchanged |
+| Reminder | memory, `now` as RFC 3339 seconds | same (`msgextras/reminders.rs`), unchanged |
+| Server event | memory plus `CAST(created_at AS TEXT)` read in the transaction; a failed read rolls back | same (`notifications/server_events.rs`), unchanged |
+| Friend anniversary | the same, with the actor read in the transaction | same (`email/anniversary.rs`), unchanged |
+| Stream start | the same | **changed**: a failed read-back now fails the delivery (rollback) instead of committing the row without a frame (`voice/stream.rs`) |
+| Friend request | memory, the sender as actor, best-effort `SELECT created_at` | **changed** (`social/mod.rs`) |
+| Profile update | memory, no actor, best-effort `SELECT created_at` | **changed** (`users/profile.rs`) |
+| Channel reaction, group reaction | memory, best-effort `SELECT created_at`, best-effort actor lookup | **changed** (`messages/reactions.rs`, `groups/service.rs`) |
+| Friend online | memory plus the cast text | new, see above |
+
+The four changed writers now build the frame with `push::Built` from the
+values they inserted. `push::stored_created_at` is Go's best-effort
+read-back: the stored time as RFC 3339 with up to microseconds in UTC, or
+the empty string when the read fails. `push::actor_json` is Go's
+best-effort `users.GetByID`. So when the read-back fails the frame still
+goes out with `"created_at":""` (and for a reaction with `"actor":null`
+when the actor lookup fails), where Rust used to send nothing. On the
+success path the frames are byte-identical to before.
+
+`messages/hubcast.rs` lost `notification_json` and `notification_create`
+(no caller is left).
+
+### 3. Group notifications are pushed before the delivery commit
+
+`groups/repo.rs` `committed_notifications` now takes the push as a callback
+and runs it for every row before `COMMIT`, as Go's
+`DeliverCommittedGroupNotifications` does
+(`repository/sqlite_group_notifications.go:93-96`). A client can observe
+the order in two ways:
+
+- The pushes happen while the group row lock is held, so a member removal
+  (which takes the same lock) cannot be acknowledged between the read and
+  the push.
+- If the commit fails, the frames have already gone out, and `committed
+  group inbox push skipped` is logged with the driver's text. Rust used to
+  send nothing in that case.
+
+No frame is sent for data that was never stored: the inbox rows are written
+and committed by the send transaction. The delivery transaction only takes
+the lock and reads; its commit decides nothing about the rows.
+
+The error this function returns is only logged, so it now carries the
+driver's text (`ERROR: … (SQLSTATE …)`) as Go's does, also for the lock
+statement.
+
+## How it was verified
+
+`contract/parity/notifier.mjs` (new), Go on 9940 and Rust on 9941:
+identical. It covers:
+
+- The notifier: first connection (one opted-in friend told; a friend who
+  did not opt in, a blocked pair, a banned recipient, a pending request and
+  a recipient whose preferences do not decode are not), manual `dnd` and
+  `idle` and an automatic idle in the same epoch, a second tab, the display
+  name in the body, going invisible and back, a reconnect inside the grace
+  (nobody told, also not a newly eligible friend, who is told on the next
+  manual change), offline past the grace then a connection with preferred
+  status `dnd`, an invisible connection then `online`, the actor opting
+  out, a stored `null` share flag (nothing written, nobody remembered, the
+  same epoch still delivers later), a recipient who opts in again inside
+  the epoch (not told), a recipient with no socket (row only), a held
+  `friendships` lock (every write fails with 55P03, nobody is remembered,
+  the same epoch delivers after the lock is released), the inbox list and
+  unread counts, read-all, and the two `app_logs` records.
+- Frames as sent, with only ids and the digits of times hidden (layout,
+  zone and precision kept): friend online, profile update, friend request,
+  channel reaction, group reaction, group message.
+- The commit order: a deferred constraint trigger refuses the commit of the
+  delivery transaction; both servers still deliver the frame and log the
+  failure.
+- The table row counts at the end (without `runtime_telemetry`, which the
+  runtime stats logger owns).
+
+Existing scripts rerun against the final build, Go against Rust, all
+identical: `ws`, `hub-rest`, `groups`, `multipart-sends`, `notifications`,
+`friends`, `profile`, `messages-core2`, `voice-gaps`, `applog-copy`, `dms`.
+
+Unit tests (`cargo test --release --offline`, 273 pass):
+`notifications::online_friends::tests` (the two preference decoders against
+encoding/json's rules and error texts, the epoch gate, its TTL and cap,
+`observe_offline`) and `notifications::push::tests` (`db_text_to_rfc3339`,
+`Built`).
+
+`cargo clippy --release --offline --all-targets -- -D warnings` is clean.
+
+## What still differs, and why
+
+- **Invalid JSON in stored preferences.** If a recipient's
+  `user_preferences.data` is not valid JSON, Go's log record names the
+  offending byte (`invalid character 'x' looking for …`); Rust's says
+  `invalid character in preferences JSON`. The counters, level and every
+  other field match. The API never stores such a value; only a row edited
+  by hand reaches this.
+- **A run that hits its 5 s bound.** Go's queries fail one by one with the
+  context's error, so the remaining candidates are counted as failed and
+  the cause carries the failing step's prefix. Rust drops the run at the
+  bound: the counters stop where they were and the cause is `context
+  deadline exceeded`. Level (`warn`), `error_kind=timeout` and the event
+  code match. Not reachable by a script without stalling the database for
+  five seconds.
+- **Shutdown.** Go cancels the notifier's context; Rust drops the run at
+  its next await. Neither logs it, and a write in flight is rolled back in
+  both.
+- **Anniversary and stream-start actor time.** Go parses
+  `CAST(users.created_at AS TEXT)` and keeps the zero time when it does not
+  parse; Rust reads the column as microseconds. PostgreSQL's cast of a
+  finite timestamptz always parses, so the two differ only for `infinity`
+  or a year outside 0001-9999 in `users.created_at`, which nothing writes.
+- **Read-back failure paths have no script.** They need the database to
+  fail between two statements on one connection. The frame shape for that
+  case is covered by `a_built_notification_prints_what_the_writer_set`.
+- **The friend anniversary frame has no script.** Its worker runs at
+  startup and then every 15 minutes; the code path was compared by reading
+  (`repository/sqlite_friend_anniversary_delivery.go:170-191` against
+  `email/anniversary.rs`).
+
+## Shared files touched
+
+- `crates/server/src/main.rs`: two lines in the graceful-shutdown future
+  (`notifications::online_friends::stop()` after the signal).
+- `crates/server/src/hub/presence.rs`: the three callbacks call the
+  notifier (see the table above).
+- `crates/server/src/voice/stream.rs`: the last statement of `deliver_tx`.
+
+## Lines that are now false
+
+`crates/server/PARITY.md`, "Open differences":
+
+```
+- **The online-friend notifier** (inbox notification when a friend comes
+  online). (`hub.md`)
+```
+
+```
+- A notification frame is the row read back, not Go's in-memory struct.
+  (`hub-rest.md`)
+- Group notifications are published after the commit; Go publishes just
+  before it. (`multipart-sends.md`)
+```
+
+`crates/server/PARITY.md`, background jobs (drop the last item of the
+list):
+
+```
+worker bridge and the music network probe (`parity-notes/music.md`), and
+the online-friend notifier (`parity-notes/hub.md`). Decide each one before
+```
+
+`parity-notes/hub.md`:
+
+```
+- The online-friend notifier (inbox notifications when a friend comes online) is not ported.
+```
+
+`parity-notes/hub-rest.md`:
+
+```
+frame is the stored row read back inside the same connection or transaction:
+```
+
+```
+removal (w2-misc.md), bot revoke and transfer (w2-misc.md). Still open: the
+online-friend notifier (driven by the hub's presence, not ported, see
+`hub/presence.rs`). `UpdatePresence` has no caller in Go.
+```
+
+```
+- Go builds the notification frame from its in-memory struct; Rust reads the
+  row back. A read-back failure right after the insert skips the frame in
+  Rust, where Go would still send its struct. The anniversary actor's
+  `created_at` comes from the row as micros; Go parses `CAST(created_at AS
+  TEXT)` and falls back to the zero time when that fails to parse.
+```
+
+(The last sentence of that bullet, about the anniversary actor, stays true;
+see "What still differs".)
+
+`parity-notes/multipart-sends.md`:
+
+```
+- **Group notifications:** `DeliverCommittedGroupNotifications` publishes
+  after its transaction commits. Go publishes just before the commit. The
+  frames are the same.
+```

@@ -211,7 +211,7 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         let (mut req, files) = if multipart {
             let max = crate::media::limits::upload_max_size();
             let Ok(mut form) =
-                crate::uploads::multipart::parse_limited_n(&mut ctx, max, MAX_FILES).await
+                crate::uploads::multipart::parse_limited_n_spooled(&mut ctx, max, MAX_FILES).await
             else {
                 return error_message(StatusCode::BAD_REQUEST, "failed to parse multipart form");
             };
@@ -271,7 +271,7 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         };
         // Evidence files are optional: one that fails is left out, silently.
         let mut attachments = Vec::new();
-        for part in &files {
+        for part in files {
             if let Ok(json) = upload(&app, &report.id, part).await {
                 attachments.push(json);
             }
@@ -281,14 +281,15 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     })
 }
 
-/// ReportUploadService.Upload: the image on disk and its row, as the
-/// ReportAttachment JSON of the response.
+/// `fileHeader.Open()` and ReportUploadService.Upload: the image on disk
+/// and its row, as the ReportAttachment JSON of the response. The handler
+/// skips a file that fails, whatever failed.
 async fn upload(
     app: &App,
     report_id: &str,
-    part: &crate::uploads::multipart::FilePart,
-) -> Result<String, GoError> {
-    let image = forms::store_image(
+    part: crate::uploads::multipart::SpooledFile,
+) -> Result<String, forms::StoreError> {
+    let (image, file) = forms::store_image(
         &app.admin.upload_dir,
         part,
         crate::media::limits::upload_max_size(),
@@ -296,34 +297,41 @@ async fn upload(
     )
     .await?;
     let pool = &app.admin.pool;
-    // generateID: 8 random bytes in hex.
-    let mut raw = [0u8; 8];
-    getrandom::fill(&mut raw).map_err(|e| {
-        internal(
-            "failed to create report attachment record",
-            format!("failed to create report attachment: failed to generate id: {e}"),
-        )
-    })?;
-    let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-    sqlx::query(
-        "INSERT INTO report_attachments (id, report_id, filename, file_url, file_size, mime_type)
+    // CreateAttachment. The file is kept the moment the row is written,
+    // before the read-back below, and removed when it is not written.
+    let id = file
+        .record(async {
+            // generateID: 8 random bytes in hex.
+            let mut raw = [0u8; 8];
+            getrandom::fill(&mut raw).map_err(|e| {
+                internal(
+                    "failed to create report attachment record",
+                    format!("failed to create report attachment: failed to generate id: {e}"),
+                )
+            })?;
+            let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            sqlx::query(
+                "INSERT INTO report_attachments (id, report_id, filename, file_url, file_size, mime_type)
 		VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(&id)
-    .bind(report_id)
-    .bind(&image.filename)
-    .bind(&image.file_url)
-    .bind(image.file_size)
-    .bind(&image.mime_type)
-    .execute(pool)
-    .await
-    // Dropping `image` here removes the file, as Go does.
-    .map_err(|e| {
-        internal(
-            "failed to create report attachment record",
-            format!("failed to create report attachment: {e}"),
-        )
-    })?;
+            )
+            .bind(&id)
+            .bind(report_id)
+            .bind(&image.filename)
+            .bind(&image.file_url)
+            .bind(image.file_size)
+            .bind(&image.mime_type)
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                internal(
+                    "failed to create report attachment record",
+                    format!("failed to create report attachment: {e}"),
+                )
+            })?;
+            Ok(id)
+        })
+        .await
+        .map_err(forms::StoreError::Upload)?;
     // Best-effort read-back of the default created_at: "" when it fails.
     let created_at = sqlx::query_scalar::<_, i64>(concat!(
         "SELECT ",
@@ -346,7 +354,6 @@ async fn upload(
             &created_at.map(gotime::rfc3339_nano).unwrap_or_default(),
         )
         .finish();
-    image.keep();
     Ok(json)
 }
 

@@ -325,15 +325,41 @@ pub async fn create(
 
 /// DeliverCommittedGroupNotifications: under the group lock, the unread
 /// incoming-message inbox rows of one message (members only), each with its
-/// actor; `deliver` runs on each before the commit.
+/// actor. `deliver(user, notification)` runs on each row before the commit,
+/// while the lock is still held: a membership removal waits for it, so a
+/// removed member gets no push after the removal is acknowledged. The rows
+/// were committed with the message; a failed commit here is reported after
+/// the pushes went out, as in Go.
 pub async fn committed_notifications(
     c: &mut PgConnection,
     group: &str,
     message: &str,
-) -> GroupResult<Vec<(String, String)>> {
+    mut deliver: impl FnMut(&str, &str),
+) -> GroupResult<()> {
     use sqlx::Connection;
+    // The caller only logs this error: it keeps the driver's text, as Go's
+    // does.
+    let db = |e: sqlx::Error| GoError::chain(Sentinel::Internal, crate::logx::db_err_text(&e));
+    let scan = |e: sqlx::Error| {
+        GoError::chain(
+            Sentinel::Internal,
+            format!(
+                "failed to scan notification: {}",
+                crate::logx::db_err_text(&e)
+            ),
+        )
+    };
     let mut tx = c.begin().await.map_err(db)?;
-    lock_group(&mut tx, group).await?;
+    // lockGroupDM, with the driver's text kept.
+    let locked = sqlx::query("UPDATE group_dm_channels SET key_epoch=key_epoch WHERE id=$1")
+        .bind(group)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected();
+    if locked != 1 {
+        return Err(bare(Sentinel::NotFound));
+    }
     let sql = concat!(
         "SELECT n.id,n.user_id,n.kind,n.actor_id,n.server_id,n.channel_id,n.message_id,n.dm_channel_id,n.payload,",
         crate::epoch_micros!("n.read_at"),
@@ -353,13 +379,17 @@ pub async fn committed_notifications(
         .fetch_all(&mut *tx)
         .await
         .map_err(db)?;
-    let mut out = Vec::with_capacity(rows.len());
+    // Every row is scanned before the first push: a scan failure sends
+    // nothing.
+    let mut out: Vec<(String, String)> = Vec::with_capacity(rows.len());
     for row in &rows {
-        let user: String = row.try_get(1).map_err(db)?;
-        out.push((user, crate::notifications::scan_row(row).map_err(db)?));
+        let user: String = row.try_get(1).map_err(scan)?;
+        out.push((user, crate::notifications::scan_row(row).map_err(scan)?));
     }
-    tx.commit().await.map_err(db)?;
-    Ok(out)
+    for (user, json) in &out {
+        deliver(user, json);
+    }
+    tx.commit().await.map_err(db)
 }
 
 /// lockGroupDM: 404 for a missing group.

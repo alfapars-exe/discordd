@@ -4,15 +4,15 @@
 //! If-None-Match, If-Modified-Since, If-Range), the Content-Type from the
 //! caller, the extension or DetectContentType, parseRange with single and
 //! multipart/byteranges answers, 416 with `bytes */size`, Accept-Ranges,
-//! Content-Length and HEAD. Used by uploads::serve (UploadDownload.Serve)
-//! and landing (landingHandler's http.FileServer).
+//! Content-Length and HEAD. Used by uploads::serve (UploadDownload.Serve),
+//! landing (landingHandler's http.FileServer) and frontend (serveFrontend's
+//! http.FileServer, from disk or from the binary).
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, header};
 use std::collections::VecDeque;
 use std::io::SeekFrom;
-use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 
 use crate::web::Ctx;
 
@@ -36,6 +36,11 @@ impl<'a> Req<'a> {
         }
     }
 }
+
+/// What serveContent reads its body from (Go's io.ReadSeeker): a file on
+/// disk, or bytes in memory for a file embedded in the binary.
+pub trait Content: AsyncRead + AsyncSeek + Unpin + Send + 'static {}
+impl<T: AsyncRead + AsyncSeek + Unpin + Send + 'static> Content for T {}
 
 /// internal.SniffLen: the bytes DetectContentType looks at.
 pub const SNIFF_LEN: usize = 512;
@@ -422,7 +427,7 @@ pub fn no_body(method: &str) -> Body {
 }
 
 /// io.ReadFull into a SniffLen buffer: what was read before EOF or an error.
-pub async fn read_sniff(file: &mut File) -> std::io::Result<Vec<u8>> {
+pub async fn read_sniff<F: AsyncRead + Unpin>(file: &mut F) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; SNIFF_LEN];
     let mut n = 0;
     while n < SNIFF_LEN {
@@ -448,8 +453,8 @@ struct Part {
     len: u64,
 }
 
-struct BodyState {
-    file: File,
+struct BodyState<F> {
+    file: F,
     parts: VecDeque<Part>,
     /// Bytes of the current part still to copy; None between parts.
     left: Option<u64>,
@@ -461,7 +466,7 @@ struct BodyState {
 /// trailer. A read error or a file shorter than its size ends the body
 /// with an error, so the connection closes short of Content-Length as
 /// Go's does.
-fn file_body(file: File, parts: Vec<Part>, trailer: Bytes) -> Body {
+fn file_body<F: Content>(file: F, parts: Vec<Part>, trailer: Bytes) -> Body {
     let state = BodyState {
         file,
         parts: parts.into(),
@@ -535,12 +540,12 @@ fn random_boundary() -> String {
 /// type is set after the preconditions, as Go sets it. `mod_secs` is the
 /// modification time in whole seconds, None for the zero time. `file` is
 /// read from its start; `size` is its length.
-pub async fn serve_content(
+pub async fn serve_content<F: Content>(
     req: Req<'_>,
     mut headers: HeaderMap,
     ext_type: &str,
     mod_secs: Option<i64>,
-    mut file: File,
+    mut file: F,
     size: u64,
 ) -> Response<Body> {
     let method = req.method;
@@ -725,6 +730,7 @@ pub async fn serve_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::fs::File;
 
     #[test]
     fn dates_round_trip() {

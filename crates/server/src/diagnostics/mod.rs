@@ -125,14 +125,16 @@ fn queue_email(
     tokio::spawn(async move {
         let _permit = permit;
         let to = app.diagnostics.report_to.clone();
-        let sent = tokio::time::timeout(
-            EMAIL_TIMEOUT,
-            sender.send_diagnostics(&to, &reporter, &description, FILENAME, &data),
-        )
-        .await;
+        // context.WithTimeout(h.lifecycle, diagnosticsEmailTimeout): the
+        // context's deadline comes before the client's own minute, so a
+        // timeout reads `Post "<url>": context deadline exceeded`.
+        let deadline = std::time::Instant::now() + EMAIL_TIMEOUT;
+        let sent = sender
+            .send_diagnostics(&to, &reporter, &description, FILENAME, &data, deadline)
+            .await;
         let log = &app.admin.app_log;
         match sent {
-            Ok(Ok(())) => log.log(
+            Ok(()) => log.log(
                 Level::Info,
                 "general",
                 Some(&uid),
@@ -141,22 +143,13 @@ fn queue_email(
                 &meta(&[("to", to.clone()), ("bytes", data.len().to_string())]),
                 "",
             ),
-            Ok(Err(e)) => log.log(
+            Err(e) => log.log(
                 Level::Error,
                 "general",
                 Some(&uid),
                 None,
                 "diagnostics_email_failed",
                 &meta(&[("error", send_error_text(&e))]),
-                "",
-            ),
-            Err(_) => log.log(
-                Level::Error,
-                "general",
-                Some(&uid),
-                None,
-                "diagnostics_email_failed",
-                &meta(&[("error", "context deadline exceeded".to_string())]),
                 "",
             ),
         }

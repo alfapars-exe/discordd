@@ -670,8 +670,12 @@ async fn deliver_tx(
     .execute(&mut *tx)
     .await?;
     // The notification as Go builds it from the row it just wrote: no
-    // server, channel or message ids, the actor's public fields.
-    Ok(crate::messages::hubcast::notification_json(tx, &id).await)
+    // server, channel or message ids, the actor's public fields. A failed
+    // read fails the delivery, which rolls the row back.
+    crate::notifications::push::created_json(tx, &id, true)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+        .map(Some)
 }
 
 #[cfg(test)]

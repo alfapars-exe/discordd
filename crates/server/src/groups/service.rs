@@ -386,12 +386,14 @@ impl Groups {
             }
         };
         hubcast::to_users(&ids, "group_dm_message_create", &m.to_json());
-        match repo::committed_notifications(c, &m.group_id, &m.id).await {
-            Ok(list) => {
-                for (user, json) in list {
-                    hubcast::to_user(&user, "notification_create", &json);
-                }
-            }
+        // The pushes go out inside the delivery transaction, before its
+        // commit (broadcastNotificationCreate as the callback).
+        let pushed = repo::committed_notifications(c, &m.group_id, &m.id, |user, json| {
+            hubcast::to_user(user, "notification_create", json);
+        })
+        .await;
+        match pushed {
+            Ok(()) => {}
             Err(e) => {
                 eprintln!(
                     "ERROR service.group_dm committed group inbox push skipped group_id={} err={}",
@@ -1132,7 +1134,24 @@ async fn deliver_reaction_notification(
     if let Ok(Some(id)) =
         repo::create_reaction_notification(c, recipient, actor, message, emoji, &payload).await
     {
-        hubcast::notification_create(c, recipient, &id).await;
+        // The frame is the struct CreateReactionIfAbsent filled: a failed
+        // read-back leaves created_at empty and a failed actor lookup
+        // leaves the actor null, and it is sent either way.
+        use crate::notifications::push;
+        let created_at = push::stored_created_at(c, &id).await;
+        let who = push::actor_json(c, actor).await;
+        let n = push::Built {
+            id: &id,
+            user_id: recipient,
+            kind: "system",
+            actor_id: Some(actor),
+            actor: who.as_deref(),
+            message_id: Some(message),
+            payload: &payload,
+            created_at: &created_at,
+            ..Default::default()
+        };
+        push::create(recipient, &n.to_json());
     }
 }
 

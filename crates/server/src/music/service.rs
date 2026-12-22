@@ -1756,10 +1756,17 @@ impl Service {
     }
 
     /// AnonymizeMusicRequester: tombstone a retired requester in memory and
-    /// republish what changed.
-    // Not called yet: Go calls it from account deletion; the Rust
-    // anonymize path only rewrites the stored rows (see parity-notes).
-    #[allow(dead_code)]
+    /// republish what changed. Account deletion and application removal call
+    /// it through `auth::music_retirement`, once the retirement committed and
+    /// the identity's sockets and voice session are gone.
+    ///
+    /// The publication runs under the write fence and Go bounds it twice:
+    /// one sessionRepoTimeout for the state reads and identity lookups of all
+    /// affected channels together (music_requester_privacy.go:203), and one
+    /// more inside each broadcastMusicAudience (music_audience.go:77). A
+    /// database that stalls therefore costs the fence, and the deletion or
+    /// removal request that waits on it, about five seconds per channel that
+    /// reached its broadcast, not forever.
     pub async fn anonymize_requester(&self, id: &str) {
         if id.is_empty() {
             return;
@@ -1795,8 +1802,50 @@ impl Service {
             }
         }
         let _fence = self.publication.write().await;
+        // context.WithTimeout(context.Background(), sessionRepoTimeout),
+        // taken with the fence held: one deadline for every channel below.
+        let deadline = tokio::time::Instant::now() + SESSION_REPO_TIMEOUT;
+        // A repository call under that context. database/sql refuses an
+        // expired context before it takes a connection (the context's own
+        // text); pgx reports one that expires during the query as
+        // "timeout: ...". Either way the repository's prefix comes first.
+        // A step that reads no database never looks at the context.
+        async fn bound<T>(
+            deadline: tokio::time::Instant,
+            reads_database: bool,
+            prefix: &str,
+            step: impl Future<Output = Result<T, MusicErr>>,
+        ) -> Result<T, MusicErr> {
+            if !reads_database {
+                return step.await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(MusicErr::Internal(format!(
+                    "{prefix}: context deadline exceeded"
+                )));
+            }
+            match tokio::time::timeout_at(deadline, step).await {
+                Ok(r) => r,
+                Err(_) => Err(MusicErr::Internal(format!(
+                    "{prefix}: timeout: context deadline exceeded"
+                ))),
+            }
+        }
         for (channel, server) in affected {
-            let state = match self.raw_state(&channel).await {
+            // rawMusicState reads the database only for a channel with
+            // neither a bot nor a restored queue (MusicControlHead).
+            let in_memory = {
+                let m = self.maps();
+                m.bots.contains_key(&channel) || m.restored.contains_key(&channel)
+            };
+            let state = match bound(
+                deadline,
+                !in_memory,
+                "read music control head",
+                self.raw_state(&channel),
+            )
+            .await
+            {
                 Ok(Some(s)) => s,
                 Ok(None) => continue,
                 Err(e) => {
@@ -1814,7 +1863,21 @@ impl Service {
             {
                 c.requested_by_name = DELETED_REQUESTER.into();
             }
-            let state = match self.sanitize_state(Some(state)).await {
+            // sanitizeMusicTracks asks the database only when a track names
+            // a requester.
+            let names_requester = state
+                .queue
+                .iter()
+                .chain(state.current_track.iter())
+                .any(|t| !t.requested_by_user_id.is_empty());
+            let state = match bound(
+                deadline,
+                names_requester,
+                "read music requester privacy",
+                self.sanitize_state(Some(state)),
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!(
@@ -1830,9 +1893,20 @@ impl Service {
                 }
             };
             let active = state.as_ref().is_some_and(|s| s.is_active);
-            if self
-                .publish_state(&server, &channel, state.as_ref(), None)
-                .await
+            // broadcastMusicAudience's own sessionRepoTimeout: the channel
+            // read and every recipient's membership and permission reads
+            // end with it, without a log record, and whoever was reached by
+            // then keeps the frame. Go then still reports whether anybody
+            // was reached; a broadcast cut off here counts as nobody, so
+            // `published_active` is not raised for it (parity-notes/
+            // w8-admin.md).
+            let sent = tokio::time::timeout(
+                SESSION_REPO_TIMEOUT,
+                self.publish_state(&server, &channel, state.as_ref(), None),
+            )
+            .await
+            .unwrap_or(false);
+            if sent
                 && active
                 && let Some(b) = self.lookup_bot(&channel)
             {
@@ -2993,6 +3067,104 @@ use std::future::Future;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AnonymizeMusicRequester on what the running server holds
+    /// (music_requester_privacy.go:163-200; Go's
+    /// TestMusicRequesterPrivacySlowEnqueueCannotReintroduceDeletedName
+    /// asserts the same fields): a live bot's queue, its current track and
+    /// its last requester's name, and a paused queue loaded at startup. Only
+    /// the retired identity's name changes. No database answers here, so the
+    /// publication ends at its identity lookup and the call still returns.
+    #[tokio::test]
+    async fn retired_requester_is_tombstoned_in_live_and_restored_copies() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        let service = Service::build(
+            pool,
+            Arc::new(super::super::LiveVoice),
+            // No connect happens here: the media layer is never asked.
+            Arc::new(super::super::livekit_media::LiveKitMedia),
+            IDLE_LEAVE_AFTER,
+        )
+        .await;
+        let track = |item: &str, user: &str, name: &str, title: &str| Track {
+            queue_item_id: item.into(),
+            title: title.into(),
+            requested_by_user_id: user.into(),
+            requested_by_name: name.into(),
+            ..Track::default()
+        };
+        let live = Arc::new(Bot::new("live", "s"));
+        {
+            let mut st = live.st();
+            st.queue = vec![
+                track("q1", "gone", "Gone Name", "one"),
+                track("q2", "stays", "Stays", "two"),
+            ];
+            // The title is the old name: only the requester field is identity.
+            st.current = Some(track("q0", "gone", "Gone Name", "Gone Name"));
+            st.user = Some(("gone".into(), "Gone Name".into()));
+        }
+        let other = Arc::new(Bot::new("other", "s"));
+        {
+            let mut st = other.st();
+            st.queue = vec![track("q3", "stays", "Stays", "three")];
+            st.user = Some(("stays".into(), "Stays".into()));
+        }
+        {
+            let mut m = service.maps_mut();
+            m.bots.insert("live".into(), live.clone());
+            m.bots.insert("other".into(), other.clone());
+            m.restored.insert(
+                "paused".into(),
+                Session {
+                    channel_id: "paused".into(),
+                    server_id: "s".into(),
+                    queue: vec![
+                        track("q4", "stays", "Stays", "four"),
+                        track("q5", "gone", "Gone Name", "five"),
+                    ],
+                    ..Session::default()
+                },
+            );
+        }
+
+        // An empty id matches nothing (Go returns at once).
+        service.anonymize_requester("").await;
+        assert_eq!(live.st().queue[0].requested_by_name, "Gone Name");
+
+        let call = service.anonymize_requester("gone");
+        tokio::time::timeout(Duration::from_secs(4), call)
+            .await
+            .expect("the publication must not wait on a dead database");
+
+        let names = |tracks: &[Track]| -> Vec<String> {
+            tracks.iter().map(|t| t.requested_by_name.clone()).collect()
+        };
+        {
+            let st = live.st();
+            assert_eq!(names(&st.queue), ["Deleted User", "Stays"]);
+            let current = st.current.as_ref().unwrap();
+            assert_eq!(current.requested_by_name, "Deleted User");
+            assert_eq!(current.requested_by_user_id, "gone");
+            assert_eq!(current.title, "Gone Name");
+            assert_eq!(
+                st.user,
+                Some(("gone".to_string(), "Deleted User".to_string()))
+            );
+        }
+        {
+            let st = other.st();
+            assert_eq!(names(&st.queue), ["Stays"]);
+            assert_eq!(st.user, Some(("stays".to_string(), "Stays".to_string())));
+        }
+        let paused = service.restored("paused").unwrap();
+        assert_eq!(names(&paused.queue), ["Stays", "Deleted User"]);
+        // Nothing was published, so nothing marks the live bot as published.
+        assert!(!live.published_active.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn canonical_command_like_go() {

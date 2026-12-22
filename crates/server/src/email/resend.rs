@@ -1,17 +1,26 @@
 //! The Resend HTTP API client as pkg/email/email.go drives resend-go v3.17.0:
 //! `POST {RESEND_BASE_URL}emails` with the SDK's headers and a body written
-//! by json.Encoder (HTML escapes and a trailing newline) and sent chunked,
-//! as Go sends a body resend-go gives it without a length, a one-minute client
+//! by json.Encoder (HTML escapes and a trailing newline), a one-minute client
 //! timeout, any 2xx as success and the 409 `invalid_idempotent_request`
 //! answer kept apart (idempotencyTransport).
 //!
 //! RESEND_BASE_URL is read once at start, as resend-go reads it into a
-//! package variable (default `https://api.resend.com/`). HTTP/1.1 is spoken
-//! directly, over rustls for https, with `Accept-Encoding: gzip` and a gzip
-//! answer unzipped as Go's Transport does; differences from Go's net/http
-//! client (no redirects followed, one connection per request) are listed in
-//! the parity notes.
+//! package variable (default `https://api.resend.com/`).
+//!
+//! The request goes through `crate::gohttp`, the port of the net/http client
+//! Go's `http.DefaultTransport` gives the SDK: the body chunked (the SDK sets
+//! `req.Body` after `http.NewRequest`, so its length is not declared),
+//! connections kept alive and pooled, redirects by net/http's rules (301,
+//! 302 and 303 become a GET; 307 and 308 are the answer, since the body
+//! cannot be sent again), `Accept-Encoding: gzip`, and the proxies of
+//! HTTPS_PROXY / HTTP_PROXY / NO_PROXY. HTTP/2 is the one thing Go's
+//! transport offers that this one does not (parity-notes/w9-outbound.md).
+//!
+//! The one-shot `exchange` below the client is what the LiveKit client
+//! (voice/livekit.rs) still uses.
 
+use crate::gohttp::{self, Cause, Ctx};
+use crate::msgextras::gourl::{self, Url};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
@@ -40,6 +49,274 @@ impl SendError {
     }
 }
 
+/// `http.Client{Transport: idempotencyTransport{http.DefaultTransport},
+/// Timeout: time.Minute}`. DefaultTransport is one per process, so its idle
+/// connections are shared by every client built here.
+fn http_client() -> gohttp::Client {
+    static TRANSPORT: OnceLock<Arc<gohttp::Transport>> = OnceLock::new();
+    let transport = TRANSPORT
+        .get_or_init(|| {
+            let mut t = gohttp::Transport::new(
+                gohttp::default_dial(Duration::from_secs(30), Duration::from_secs(30)),
+                gohttp::ProxySource::Environment,
+                gohttp::roots::system(),
+                true,
+            );
+            t.tls_handshake_timeout = Some(Duration::from_secs(10));
+            Arc::new(t)
+        })
+        .clone();
+    gohttp::Client {
+        transport,
+        timeout: Some(CLIENT_TIMEOUT),
+        check_redirect: None,
+        wrapped_transport: true,
+    }
+}
+
+/// The same client over a transport of its own with a fixed proxy
+/// configuration, for tests.
+#[cfg(test)]
+fn http_client_with(proxy: gohttp::ProxySource) -> gohttp::Client {
+    let mut t = gohttp::Transport::new(
+        gohttp::default_dial(Duration::from_secs(30), Duration::from_secs(30)),
+        proxy,
+        gohttp::roots::system(),
+        true,
+    );
+    t.tls_handshake_timeout = Some(Duration::from_secs(10));
+    gohttp::Client {
+        transport: Arc::new(t),
+        timeout: Some(CLIENT_TIMEOUT),
+        check_redirect: None,
+        wrapped_transport: true,
+    }
+}
+
+/// The configured client: the API key as NewCustomClient trims it.
+#[derive(Clone)]
+pub struct Client {
+    api_key: String,
+    /// c.BaseURL.Parse("emails").
+    url: Result<Url, String>,
+    http: gohttp::Client,
+}
+
+/// What json.NewDecoder(body).Decode has read when it returns: it reads in
+/// steps (512 bytes, then as its buffer doubles) and stops at the end of the
+/// first value, so a body with more behind it is not read to its end and its
+/// connection is not kept. The error is a read's.
+fn decoder_read(body: &mut dyn Read) -> (Vec<u8>, Option<std::io::Error>) {
+    use crate::gojson::{Scan, scan_first};
+    let mut buf: Vec<u8> = Vec::new();
+    let mut cap = 0usize;
+    loop {
+        match scan_first(&buf) {
+            // An object or array ends with its bracket; a scalar needs the
+            // byte after it.
+            Scan::Complete(end) if end < buf.len() || matches!(buf[end - 1], b'}' | b']') => {
+                return (buf, None);
+            }
+            Scan::Syntax => return (buf, None),
+            _ => {}
+        }
+        if cap - buf.len() < 512 {
+            cap = 2 * cap + 512;
+        }
+        let have = buf.len();
+        buf.resize(cap, 0);
+        match body.read(&mut buf[have..]) {
+            Ok(0) => {
+                buf.truncate(have);
+                return (buf, None);
+            }
+            Ok(n) => buf.truncate(have + n),
+            Err(e) => {
+                buf.truncate(have);
+                return (buf, Some(e));
+            }
+        }
+    }
+}
+
+/// Emails.SendWithContext under `ctx`, on the calling (blocking) thread.
+fn perform(http: &gohttp::Client, req: gohttp::Request, ctx: &Ctx) -> Result<String, SendError> {
+    let mut resp = http
+        .do_(req, ctx)
+        .map_err(|e| SendError::Failed(e.text()))?;
+    let mut replay: Vec<u8> = Vec::new();
+    if resp.status == 409 {
+        // idempotencyTransport: at most 64 KiB and a byte are read for the
+        // sentinel name; what was read is given back to the SDK.
+        let mut limited = (&mut resp.body).take(65537);
+        if limited.read_to_end(&mut replay).is_err() {
+            return Err(SendError::Failed(
+                gohttp::url_error(
+                    "POST",
+                    &resp.url,
+                    Cause::new("provider response unavailable"),
+                )
+                .text(),
+            ));
+        }
+        if replay.len() <= 65536
+            && let Some(crate::gojson::Value::Object(m)) = crate::gojson::parse_document(&replay)
+        {
+            let mut name = None;
+            for (k, v) in m {
+                if k == "name" {
+                    name = Some(v);
+                }
+            }
+            if name
+                == Some(crate::gojson::Value::Str(
+                    "invalid_idempotent_request".into(),
+                ))
+            {
+                return Err(SendError::Immutable);
+            }
+        }
+    }
+    let status = resp.status;
+    let status_text = resp.status_text.clone();
+    let header = resp.header.clone();
+    let mut body = std::io::Cursor::new(replay).chain(resp.body);
+    if !(200..300).contains(&status) {
+        return Err(SendError::Failed(provider_error(
+            status,
+            &status_text,
+            &header,
+            &mut body,
+        )));
+    }
+    if status == 204 {
+        return Ok(String::new());
+    }
+    let (payload, _) = decoder_read(&mut body);
+    // The decoder's error is the send's.
+    if let Some(text) = super::godecode::decode_error(&payload) {
+        return Err(SendError::Failed(text));
+    }
+    let (fields, _) = crate::gojson::decode(&payload, &[("id", crate::gojson::Kind::Str)]);
+    Ok(fields[0].string())
+}
+
+impl Client {
+    /// A client with its own connections and the given proxies.
+    #[cfg(test)]
+    fn for_test(api_key: &str, base_url: &str, proxy: gohttp::ProxySource) -> Client {
+        Client {
+            http: http_client_with(proxy),
+            ..Client::new(api_key, base_url)
+        }
+    }
+
+    /// One send on the calling thread, under a context ending at `deadline`.
+    #[cfg(test)]
+    fn send_blocking(
+        &self,
+        body: String,
+        idempotency_key: &str,
+        deadline: Option<Instant>,
+    ) -> Result<String, SendError> {
+        let (req, _) = self.request(body, Some(idempotency_key.to_string()))?;
+        let ctx = Ctx {
+            deadline,
+            cancel: gohttp::Cancel::new(),
+        };
+        perform(&self.http, req, &ctx)
+    }
+
+    /// NewRequestWithOptions: the request and its URL.
+    fn request(
+        &self,
+        body: String,
+        idempotency_key: Option<String>,
+    ) -> Result<(gohttp::Request, Url), SendError> {
+        let url = self.url.clone().map_err(SendError::Failed)?;
+        // NewRequest's headers; the transport writes them sorted.
+        let mut header: gohttp::Header = vec![
+            ("Content-Type".into(), b"application/json".to_vec()),
+            ("Accept".into(), b"application/json".to_vec()),
+            ("User-Agent".into(), USER_AGENT.as_bytes().to_vec()),
+            (
+                "Authorization".into(),
+                format!("Bearer {}", self.api_key).into_bytes(),
+            ),
+        ];
+        if let Some(k) = idempotency_key.filter(|k| !k.is_empty()) {
+            header.push(("Idempotency-Key".into(), k.into_bytes()));
+        }
+        let req = gohttp::Request {
+            method: "POST",
+            url: url.clone(),
+            header,
+            body: Some(body.into_bytes()),
+        };
+        Ok((req, url))
+    }
+
+    pub fn new(api_key: &str, base_url: &str) -> Client {
+        let url = gourl::parse(base_url.as_bytes())
+            .and_then(|base| base.parse_ref(b"emails"))
+            .ok_or_else(|| format!("parse {}: invalid URL", crate::social::go_quote(base_url)));
+        Client {
+            api_key: api_key.trim().trim_matches('\'').to_string(),
+            url,
+            http: http_client(),
+        }
+    }
+
+    /// Emails.SendWithContext / SendWithOptions: the provider's email id
+    /// ("" when a 2xx carried none, or no body for 204). A `timeout` under
+    /// the client's minute is the caller's context deadline.
+    pub async fn send(
+        &self,
+        body: String,
+        idempotency_key: Option<String>,
+        timeout: Duration,
+    ) -> Result<String, SendError> {
+        let deadline = (timeout < CLIENT_TIMEOUT).then(|| Instant::now() + timeout);
+        self.send_until(body, idempotency_key, deadline).await
+    }
+
+    /// The same under a context that ends at `deadline` (None: no deadline
+    /// but the client's own timeout).
+    pub async fn send_until(
+        &self,
+        body: String,
+        idempotency_key: Option<String>,
+        deadline: Option<Instant>,
+    ) -> Result<String, SendError> {
+        let (req, url) = self.request(body, idempotency_key)?;
+        let ctx = Ctx {
+            deadline,
+            cancel: gohttp::Cancel::new(),
+        };
+        let http = self.http.clone();
+        let job_ctx = ctx.clone();
+        let job = tokio::task::spawn_blocking(move || perform(&http, req, &job_ctx));
+        // The client observes its deadlines itself; this only bounds a step
+        // that cannot be interrupted (a name lookup).
+        let limit = deadline
+            .unwrap_or_else(|| Instant::now() + CLIENT_TIMEOUT)
+            .min(Instant::now() + CLIENT_TIMEOUT)
+            + Duration::from_secs(2);
+        match tokio::time::timeout_at(limit.into(), job).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => Err(SendError::Failed(e.to_string())),
+            Err(_) => {
+                ctx.cancel.cancel();
+                Err(SendError::Failed(
+                    gohttp::url_error("POST", &url, Cause::deadline()).text(),
+                ))
+            }
+        }
+    }
+}
+
+// ------------------------------------------------- one-shot exchange (LiveKit)
+
 #[derive(Debug, Clone)]
 pub(crate) struct Target {
     pub(crate) tls: bool,
@@ -48,168 +325,6 @@ pub(crate) struct Target {
     /// The Host header: the authority as written.
     pub(crate) authority: String,
     pub(crate) path: String,
-}
-
-/// url.Parse(base).Parse("emails") for the http(s) forms the SDK can use.
-fn resolve(base: &str) -> Result<Target, String> {
-    let (scheme, rest) = base
-        .split_once("://")
-        .ok_or_else(|| format!("unsupported protocol scheme in {base:?}"))?;
-    let tls = match scheme.to_ascii_lowercase().as_str() {
-        "https" => true,
-        "http" => false,
-        other => return Err(format!("unsupported protocol scheme {other:?}")),
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..end];
-    let mut path = &rest[end..];
-    if let Some(i) = path.find(['?', '#']) {
-        path = &path[..i];
-    }
-    let authority = authority.rsplit('@').next().unwrap_or("");
-    if authority.is_empty() {
-        return Err("no Host in request URL".into());
-    }
-    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-        let (h, tail) = v6.split_once(']').ok_or("bad host")?;
-        (h.to_string(), tail.strip_prefix(':').unwrap_or(""))
-    } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p),
-            None => (authority.to_string(), ""),
-        }
-    };
-    let port = if port.is_empty() {
-        if tls { 443 } else { 80 }
-    } else {
-        port.parse().map_err(|_| format!("invalid port {port:?}"))?
-    };
-    let dir = match path.rfind('/') {
-        Some(i) => &path[..=i],
-        None => "/",
-    };
-    Ok(Target {
-        tls,
-        host,
-        port,
-        authority: authority.to_string(),
-        path: format!("{dir}emails"),
-    })
-}
-
-/// The configured client: the API key as NewCustomClient trims it.
-#[derive(Clone)]
-pub struct Client {
-    api_key: String,
-    target: Result<Target, String>,
-}
-
-impl Client {
-    pub fn new(api_key: &str, base_url: &str) -> Client {
-        Client {
-            api_key: api_key.trim().trim_matches('\'').to_string(),
-            target: resolve(base_url),
-        }
-    }
-
-    /// Emails.SendWithContext / SendWithOptions: the provider's email id
-    /// ("" when a 2xx carried none, or no body for 204).
-    pub async fn send(
-        &self,
-        body: String,
-        idempotency_key: Option<String>,
-        timeout: Duration,
-    ) -> Result<String, SendError> {
-        let target = self.target.clone().map_err(SendError::Failed)?;
-        let proxy = proxy_for(&target).map_err(SendError::Failed)?;
-        // Through an HTTP proxy a plain-http request names the whole URL.
-        let line_target = match (&proxy, target.tls) {
-            (Some(_), false) => format!("http://{}{}", target.authority, target.path),
-            _ => target.path.clone(),
-        };
-        let request = request_bytes(
-            &line_target,
-            &target.authority,
-            &self.api_key,
-            idempotency_key.as_deref(),
-            &body,
-        );
-        let timeout = timeout.min(CLIENT_TIMEOUT);
-        let deadline = Instant::now() + timeout;
-        let job = tokio::task::spawn_blocking(move || {
-            exchange(&target, proxy.as_ref(), &request, deadline)
-        });
-        let (status, head, payload) = match tokio::time::timeout(timeout, job).await {
-            Ok(Ok(r)) => r.map_err(SendError::Failed)?,
-            Ok(Err(e)) => return Err(SendError::Failed(e.to_string())),
-            Err(_) => return Err(SendError::Failed("context deadline exceeded".into())),
-        };
-        if status == 409 {
-            // idempotencyTransport: only a complete body up to 64 KiB is read
-            // for the sentinel name.
-            if payload.len() <= 65536
-                && let Some(crate::gojson::Value::Object(m)) =
-                    crate::gojson::parse_document(&payload)
-            {
-                let mut name = None;
-                for (k, v) in m {
-                    if k == "name" {
-                        name = Some(v);
-                    }
-                }
-                if name
-                    == Some(crate::gojson::Value::Str(
-                        "invalid_idempotent_request".into(),
-                    ))
-                {
-                    return Err(SendError::Immutable);
-                }
-            }
-        }
-        if !(200..300).contains(&status) {
-            return Err(SendError::Failed(provider_error(status, &head, &payload)));
-        }
-        if status == 204 {
-            return Ok(String::new());
-        }
-        let (fields, res) = crate::gojson::decode(&payload, &[("id", crate::gojson::Kind::Str)]);
-        if res.is_err() {
-            return Err(SendError::Failed("undecodable provider response".into()));
-        }
-        Ok(fields[0].string())
-    }
-}
-
-/// The request as net/http writes resend-go's: Host, User-Agent, the
-/// transfer header, the SDK's headers in sorted order, then the Transport's
-/// own Accept-Encoding. resend-go hands the body over as an io.NopCloser
-/// with no length, so Go sends it chunked, the whole document as one chunk
-/// (captured from the Go server: `Transfer-Encoding: chunked`, then
-/// `{hex length}\r\n{body}\r\n0\r\n\r\n`). `Connection: close` is this
-/// client's own: it uses one connection per request.
-fn request_bytes(
-    line_target: &str,
-    authority: &str,
-    api_key: &str,
-    idempotency_key: Option<&str>,
-    body: &str,
-) -> Vec<u8> {
-    let mut head = format!(
-        "POST {line_target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {USER_AGENT}\r\nTransfer-Encoding: chunked\r\nAccept: application/json\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\n"
-    );
-    if let Some(k) = idempotency_key.filter(|k| !k.is_empty()) {
-        head.push_str(&format!("Idempotency-Key: {k}\r\n"));
-    }
-    // net/http's Transport asks for gzip itself and unzips the answer.
-    head.push_str("Accept-Encoding: gzip\r\nConnection: close\r\n\r\n");
-    let mut request = head.into_bytes();
-    if !body.is_empty() {
-        request.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
-        request.extend_from_slice(body.as_bytes());
-        request.extend_from_slice(b"\r\n");
-    }
-    request.extend_from_slice(b"0\r\n\r\n");
-    request
 }
 
 fn tls_config() -> Arc<rustls::ClientConfig> {
@@ -238,6 +353,53 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
     }
     Ok(left)
 }
+
+fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .collect();
+    let mut last = String::from("no address");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, remaining(deadline)?) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+/// The CONNECT tunnel through an HTTP proxy for an https target.
+fn tunnel(tcp: &mut TcpStream, target: &Target) -> Result<(), String> {
+    let hostport = if target.host.contains(':') {
+        format!("[{}]:{}", target.host, target.port)
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
+    tcp.write_all(format!("CONNECT {hostport} HTTP/1.1\r\nHost: {hostport}\r\n\r\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 64 << 10 {
+            return Err("proxy response too large".into());
+        }
+        let n = tcp.read(&mut byte).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("unexpected EOF from proxy".into());
+        }
+        head.push(byte[0]);
+    }
+    let line = String::from_utf8_lossy(&head);
+    let status = line.split_whitespace().nth(1).unwrap_or("");
+    if status != "200" {
+        return Err(format!("proxy refused CONNECT: {status}"));
+    }
+    Ok(())
+}
+
+// ---- the one-shot path (`exchange`) and what its callers need: the
+// LiveKit room client and the Hetzner metrics client still use it.
 
 /// One request on a fresh connection: (status, content type, body).
 /// Proxy settings read once, like httpproxy.FromEnvironment.
@@ -329,48 +491,15 @@ pub(crate) fn proxy_for(target: &Target) -> Result<Option<(String, u16)>, String
     Ok(Some((h, p)))
 }
 
-fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
-    let addrs: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-        .collect();
-    let mut last = String::from("no address");
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, remaining(deadline)?) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = e.to_string(),
-        }
-    }
-    Err(last)
-}
-
-/// The CONNECT tunnel through an HTTP proxy for an https target.
-fn tunnel(tcp: &mut TcpStream, target: &Target) -> Result<(), String> {
-    let hostport = if target.host.contains(':') {
-        format!("[{}]:{}", target.host, target.port)
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
-    tcp.write_all(format!("CONNECT {hostport} HTTP/1.1\r\nHost: {hostport}\r\n\r\n").as_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() > 64 << 10 {
-            return Err("proxy response too large".into());
-        }
-        let n = tcp.read(&mut byte).map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Err("unexpected EOF from proxy".into());
-        }
-        head.push(byte[0]);
-    }
-    let line = String::from_utf8_lossy(&head);
-    let status = line.split_whitespace().nth(1).unwrap_or("");
-    if status != "200" {
-        return Err(format!("proxy refused CONNECT: {status}"));
-    }
-    Ok(())
+/// The first value of a response header (canonical-name lookup, as
+/// http.Header.Get does), or "".
+pub(crate) fn head_field(head: &str, name: &str) -> String {
+    head.split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_string())
+        .unwrap_or_default()
 }
 
 pub(crate) fn exchange(
@@ -412,36 +541,33 @@ pub(crate) fn exchange(
     Ok((status, head, body))
 }
 
-/// The first value of a response header (canonical-name lookup, as
-/// http.Header.Get does), or "".
-pub(crate) fn header(head: &str, name: &str) -> String {
-    head.split("\r\n")
-        .skip(1)
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.trim().to_string())
+/// The first value of a response header (http.Header.Get), or "".
+fn header(h: &gohttp::Header, name: &str) -> String {
+    h.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| crate::gojson::go_lossy(v))
         .unwrap_or_default()
 }
 
 /// resend-go's handleError text for a non-2xx answer: the JSON `message`
 /// when the body decodes (Content-Type starting application/json), else
 /// resp.Status.
-fn provider_error(status: u16, head: &str, body: &[u8]) -> String {
+fn provider_error(
+    status: u16,
+    status_text: &str,
+    head: &gohttp::Header,
+    body: &mut dyn Read,
+) -> String {
     use crate::gojson::{Kind, decode};
-    let status_text = head
-        .split("\r\n")
-        .next()
-        .and_then(|l| l.split_once(' '))
-        .map(|(_, rest)| rest.to_string())
-        .unwrap_or_else(|| status.to_string());
     let json = header(head, "content-type").starts_with("application/json");
-    let message = |spec: &[(&str, Kind)], at: usize| -> String {
+    let mut message = |spec: &[(&str, Kind)], at: usize| -> String {
         if !json {
-            return status_text.clone();
+            return status_text.to_string();
         }
-        let (fields, res) = decode(body, spec);
+        let (payload, _) = decoder_read(body);
+        let (fields, res) = decode(&payload, spec);
         if res.is_err() {
-            return status_text.clone();
+            return status_text.to_string();
         }
         fields[at].string()
     };
@@ -593,50 +719,116 @@ fn parse_response(raw: &[u8], closed: bool) -> Result<(u16, String, Vec<u8>), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gohttp::testwire;
 
-    #[test]
-    fn base_url_resolves_like_net_url() {
-        let t = resolve("https://api.resend.com/").unwrap();
-        assert!(t.tls);
-        assert_eq!(
-            (t.host.as_str(), t.port, t.path.as_str()),
-            ("api.resend.com", 443, "/emails")
+    /// One e-mail scenario of tools/outbound-vectors.go as its child
+    /// process runs it: SendPreparedCategoryEmail `sends` times, 150 ms
+    /// apart, over one client.
+    fn run_email(sc: &testwire::Scenario, fakes: &testwire::Fakes) -> Vec<String> {
+        let env = gohttp::proxy::Env {
+            http_proxy: fakes.sub(&sc.http_proxy),
+            https_proxy: fakes.sub(&sc.https_proxy),
+            no_proxy: fakes.sub(&sc.no_proxy),
+            cgi: false,
+        };
+        let client = Client::for_test(
+            " 're_test_key' ",
+            &fakes.sub(&sc.url),
+            gohttp::ProxySource::Fixed(Arc::new(gohttp::proxy::Config::new(&env))),
         );
-        let t = resolve("http://127.0.0.1:9999").unwrap();
-        assert_eq!(
-            (t.port, t.path.as_str(), t.authority.as_str()),
-            (9999, "/emails", "127.0.0.1:9999")
-        );
-        let t = resolve("http://h/v1/x?q=1").unwrap();
-        assert_eq!(t.path, "/v1/emails");
-        assert!(resolve("ftp://h/").is_err());
+        let mut out = Vec::new();
+        for i in 0..sc.sends {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let key = if i > 0 {
+                format!("key-{i}")
+            } else {
+                String::new()
+            };
+            let body = crate::email::request_json(
+                "HiChat <noreply@example.test>",
+                "user@example.test",
+                &format!("S <{i}>"),
+                "<p>hi & bye</p>",
+                "",
+            );
+            let deadline =
+                (sc.timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(sc.timeout_ms));
+            let url = client.url.clone().expect("url");
+            out.push(match client.send_blocking(body, &key, deadline) {
+                // Sender::send_prepared's check.
+                Ok(id) if id.is_empty() => "err category delivery unconfirmed".to_string(),
+                Ok(id) => format!("id {id}"),
+                // idempotencyTransport's error under Client.Do's url.Error.
+                Err(SendError::Immutable) => format!(
+                    "err {}",
+                    fakes.norm(
+                        &gohttp::url_error(
+                            "POST",
+                            &url,
+                            Cause::new("provider rejected immutable email payload")
+                        )
+                        .text()
+                    )
+                ),
+                Err(SendError::Failed(text)) => format!("err {}", fakes.norm(&text)),
+            });
+        }
+        out
     }
 
+    /// The Resend client against Go's (resend-go over http.DefaultTransport):
+    /// every scenario's requests as the provider or the proxy saw them, and
+    /// what each send returned.
+    ///
+    /// One difference is expected and written into the comparison: Go
+    /// offers `h2` before `http/1.1` in its TLS hello, this client offers
+    /// `http/1.1` only (parity-notes/w9-outbound.md).
     #[test]
-    fn request_is_chunked_as_go_sends_it() {
-        // The bytes the Go server sent for a ban notice, with this client's
-        // Connection header added (captured with a raw TCP listener).
-        let body = "{\"from\":\"mqvi <a@b.c>\",\"to\":[\"x@y.z\"]}\n";
-        let got = request_bytes("/emails", "127.0.0.1:9884", "re_test_key", None, body);
-        let want = format!(
-            "POST /emails HTTP/1.1\r\nHost: 127.0.0.1:9884\r\nUser-Agent: resend-go/3.17.0\r\nTransfer-Encoding: chunked\r\nAccept: application/json\r\nAuthorization: Bearer re_test_key\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
-            body.len()
-        );
-        assert_eq!(String::from_utf8(got).unwrap(), want);
-        // The chunk size is in bytes, in lower-case hex, also past 32 KiB.
-        let big = "é".repeat(21_146);
-        let got = request_bytes("/emails", "h", "k", Some("key-1"), &big);
-        let text = String::from_utf8(got).unwrap();
-        assert!(text.contains(
-            "Content-Type: application/json\r\nIdempotency-Key: key-1\r\nAccept-Encoding: gzip\r\n"
-        ));
-        assert!(!text.to_ascii_lowercase().contains("content-length"));
-        let payload = &text[text.find("\r\n\r\n").unwrap() + 4..];
-        assert!(payload.starts_with("a534\r\n"));
-        assert!(payload.ends_with("é\r\n0\r\n\r\n"));
-        // An empty idempotency key sets no header.
-        let none = String::from_utf8(request_bytes("/emails", "h", "k", Some(""), "{}\n")).unwrap();
-        assert!(!none.contains("Idempotency-Key"));
+    fn email_wire_matches_go() {
+        let all = testwire::scenarios("email");
+        assert!(all.len() >= 28, "{} email scenarios", all.len());
+        let mut failed = Vec::new();
+        for sc in &all {
+            let fakes = sc.start();
+            let got = run_email(sc, &fakes);
+            let wire = fakes.finish();
+            let want: Vec<(usize, usize, Vec<u8>)> = sc
+                .expect
+                .iter()
+                .map(|(l, c, b)| {
+                    let text = String::from_utf8_lossy(b).into_owned();
+                    let b = if text.starts_with("sni=") {
+                        text.replace("alpn=h2,http/1.1", "alpn=http/1.1")
+                            .into_bytes()
+                    } else {
+                        b.clone()
+                    };
+                    (*l, *c, b)
+                })
+                .collect();
+            let show = |v: &[(usize, usize, Vec<u8>)]| -> Vec<String> {
+                v.iter()
+                    .map(|(l, c, b)| format!("{l}/{c} {:?}", String::from_utf8_lossy(b)))
+                    .collect()
+            };
+            if got != sc.results {
+                failed.push(format!(
+                    "{}: results\n  rust {got:#?}\n  go   {:#?}",
+                    sc.name, sc.results
+                ));
+            }
+            if wire != want {
+                failed.push(format!(
+                    "{}: wire\n  rust {:#?}\n  go   {:#?}",
+                    sc.name,
+                    show(&wire),
+                    show(&want)
+                ));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
     #[test]
