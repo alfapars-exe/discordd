@@ -229,7 +229,7 @@ impl Client {
     /// The same transport settings over another dialer and timeout, for
     /// tests that send any host name to a local fake.
     #[cfg(test)]
-    fn with_dial(dial: Arc<gohttp::DialFn>, timeout: Duration) -> Client {
+    pub(crate) fn with_dial(dial: Arc<gohttp::DialFn>, timeout: Duration) -> Client {
         let mut client = Client::build(false, system_resolver());
         let mut transport = gohttp::Transport::new(
             dial,
