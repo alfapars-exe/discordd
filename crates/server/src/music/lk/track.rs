@@ -291,6 +291,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         pump.join().unwrap();
+        // Every packet was tried: the writer still waits for the next one.
+        while track.packets.capacity() < WRITER_SLOTS {
+            assert!(Instant::now() < end, "the writer stopped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!lock(&track.tasks)[0].is_finished());
+        assert!(!track.packets.is_closed());
     }
 
     /// U7, the closed channel: a pump thread blocked on a full channel is

@@ -65,10 +65,8 @@ impl EngineEvents for RoomEvents {
     // (AutoSubscribe stays on), and never reads what it gets. What the
     // server is told about it is lk/unread.rs'.
     //
-    // OnMessage: TrackUnpublished (room.go:1309, localparticipant.go
-    // unpublishes the track) and the mute resync of a ParticipantUpdate
-    // (localparticipant.go:748-761) are plan-v2 step 11; until then both are
-    // dropped here.
+    // OnMessage: nothing to do. What the server says of the bot's own track
+    // (its mutes, TrackUnpublished) the engine answers itself.
 }
 
 /// The joined room with its published track.
