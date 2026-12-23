@@ -44,15 +44,15 @@ use rtc::rtp_transceiver::rtp_sender::{
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex;
-use webrtc::data_channel::DataChannel;
+use webrtc::data_channel::{DataChannel, RTCDataChannelState};
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfiguration, RTCIceCandidateInit, RTCIceConnectionState, RTCIceGatheringState,
     RTCIceProtocol, RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSdpType,
-    RTCSessionDescription, Registry, SettingEngine, SettingEngineBuilder, SrtpProtectionProfile,
-    configure_nack, configure_rtcp_reports,
+    RTCSessionDescription, RTCStatsReportEntry, Registry, SettingEngine, SettingEngineBuilder,
+    SrtpProtectionProfile, StatsSelector, configure_nack, configure_rtcp_reports,
 };
 use webrtc::rtp_transceiver::RtpSender;
 
@@ -736,6 +736,27 @@ impl PcTransport {
         })
     }
 
+    /// The SCTP stream ids of the data channels that have one, with their
+    /// labels: pion's DataChannel.ID. webrtc-rs' own `id()` is a handle;
+    /// only the statistics name the stream, as 0 until it is assigned.
+    pub async fn channel_ids(&self) -> Vec<(String, u16)> {
+        let report = self
+            .pc
+            .get_stats(std::time::Instant::now(), StatsSelector::None)
+            .await;
+        report
+            .iter()
+            .filter_map(|e| match e {
+                RTCStatsReportEntry::DataChannel(d)
+                    if d.state != RTCDataChannelState::Connecting =>
+                {
+                    Some((d.label.clone(), d.data_channel_identifier))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub async fn set_configuration(&self, c: RTCConfiguration) -> Result<(), String> {
         self.pc
             .set_configuration(c)
@@ -769,10 +790,7 @@ mod tests {
     use std::time::Instant;
     use webrtc::data_channel::RTCDataChannelInit;
     use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-    use webrtc::peer_connection::{
-        RTCConfigurationBuilder, RTCIceCandidate, RTCIceCandidateType, RTCStatsReportEntry,
-        StatsSelector,
-    };
+    use webrtc::peer_connection::{RTCConfigurationBuilder, RTCIceCandidate, RTCIceCandidateType};
 
     const VECTORS: &str = include_str!("../../../tests/lk_engine_go_vectors.txt");
 

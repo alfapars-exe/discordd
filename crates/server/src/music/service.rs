@@ -2305,6 +2305,7 @@ impl Service {
             let target = Arc::downgrade(bot);
             let refused = target.clone();
             let recheck = call.clone();
+            let channel = bot.channel_id.clone();
             let req = ConnectRequest {
                 server_id: bot.server_id.clone(),
                 channel_id: bot.channel_id.clone(),
@@ -2326,17 +2327,16 @@ impl Service {
                     })
                 }),
                 on_disconnected: Box::new(move || {
+                    // A Leave that ends a running recovery reports twice, the
+                    // second time for a bot that is stopped and maybe gone.
+                    eprintln!("INFO service.musicbot bot disconnected channel_id={channel}");
                     let (Some(svc), Some(bot)) = (weak.upgrade(), target.upgrade()) else {
                         return;
                     };
-                    eprintln!(
-                        "INFO service.musicbot bot disconnected channel_id={}",
-                        bot.channel_id
-                    );
                     if bot.stopping() {
                         return;
                     }
-                    let channel = bot.channel_id.clone();
+                    let channel = channel.clone();
                     let s2 = svc.clone();
                     svc.launch(async move {
                         s2.stop_all_for_channel(&channel).await;
