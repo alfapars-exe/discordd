@@ -591,6 +591,7 @@ impl Material {
         for block in pem_blocks(ca) {
             if block.label == b"CERTIFICATE"
                 && block.headers.is_empty()
+                && crate::pgroots::readable(&block.der)
                 && store.add(CertificateDer::from(block.der.clone())).is_ok()
             {
                 roots.extend(pem_encode("CERTIFICATE", &block.der));

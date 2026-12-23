@@ -169,7 +169,8 @@ webpki's. The rules are Go 1.27.5's (`crypto/x509/verify.go`, `isValid`,
 | a keyUsage with no bit set at all | serves |
 | an extendedKeyUsage without serverAuth | `(tls_certificate)` |
 | none, an empty one, or one with `anyExtendedKeyUsage` | serves |
-| a critical extension Go does not know | `(tls_certificate)` |
+| a critical extension Go does not know, a critical subjectAltName without an address, name or URI, critical nameConstraints of another kind than these | `(tls_certificate)` |
+| one Go cannot read: an extension twice, a negative serial number, two different signature algorithms, a version above 3, a critical authorityKeyIdentifier, subjectKeyIdentifier or authorityInfoAccess, a basicConstraints, keyUsage or extendedKeyUsage that does not parse | passed over; refused at the start if the file has no other (`AppendCertsFromPEM`) |
 | one of these next to a good one | serves: the good one is enough |
 | the server's own certificate, itself in the file and issued by itself | serves, whatever the rows above say; only its own validity, name and extendedKeyUsage count |
 
@@ -180,12 +181,21 @@ Left as they are:
 | `pathlen:0` with an intermediate below it | `(tls_certificate)` | **serves** |
 | the server's certificate is itself a CA, self-signed or signed by the CA | serves | `(tls_certificate)` |
 | the server's own certificate in the file, signed by a CA that is not | serves | `(tls_certificate)` |
-| critical nameConstraints of a kind Go does not handle | `(tls_certificate)` | webpki's rules |
-| a certificate `x509-parser` cannot read and Go can | serves | `(tls_certificate)` |
+| the other certificates Go cannot read: text of the wrong kind in a name, a malformed extension that is none of the three above, a public key it refuses | passed over | taken, if webpki reads it |
+| a certificate `x509-parser` cannot read and Go can | serves | passed over |
 
 The first needs the chain webpki built, the next two a verifier of our own.
 Only the first and the fourth trust more than Go, and only a CA the operator
 has named.
+
+Compared on 23.12.2026 with real authorities: 338 different certificates from
+the CA files on the development machine (Windows' stores, Debian's
+`ca-certificates`, Mozilla's list as Git and Python's certifi ship it, those of
+other programs), read by Go 1.27.5 and by `src/pgroots.rs`. Go reads 337 and
+lets 242 sign for a server. Rust agrees on every one that Go reads; the last
+one, an RSA key with a negative modulus, it reads too but does not let sign.
+No bundle of a database provider (Amazon RDS, Azure, Cloud SQL) was on the
+machine; none was downloaded.
 
 The certificates of `deploy/infra/bootstrap-postgres.sh` (CA RSA 4096, server
 and client RSA 3072, X.509 v3) are inside the limits.

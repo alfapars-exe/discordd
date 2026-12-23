@@ -302,6 +302,16 @@ fn an_authority_is_held_to_gos_rules() {
     let ca = |more: &[Vec<u8>]| Terms::v3([&[authority()], more].concat());
     let usage = |bits: &[u8]| extension(15, true, &der(3, &[bits]));
     let extended = |usages: &[&[u8]]| extension(37, false, &der(0x30, usages));
+    let plain = |id| extension(id, false, &[0x30, 0]);
+    let key = |critical| extension(14, critical, &[4, 1, 1]);
+    let named = |critical, name: &[u8]| extension(17, critical, &der(0x30, &[name]));
+    // 127.0.0.0/8, and a directory name without parts.
+    const LOCAL: &[u8] = &[0x87, 8, 127, 0, 0, 0, 255, 0, 0, 0];
+    const NOBODY: &[u8] = &[0xa4, 2, 0x30, 0];
+    let limited = |critical, base: &[u8]| {
+        let subtrees = der(0xa0, &[&der(0x30, &[base])]);
+        extension(30, critical, &der(0x30, &[&subtrees]))
+    };
     let v1 = Terms {
         v3: false,
         ..ca(&[])
@@ -334,6 +344,24 @@ fn an_authority_is_held_to_gos_rules() {
             false,
         ),
         ("CA:TRUE twice", ca(&[authority()]), false),
+        ("an unknown one twice", ca(&[plain(99), plain(99)]), false),
+        ("an authorityKeyIdentifier", ca(&[plain(35)]), true),
+        ("critical", ca(&[extension(35, true, &[0x30, 0])]), false),
+        ("a subjectKeyIdentifier", ca(&[key(false)]), true),
+        ("critical", ca(&[key(true)]), false),
+        ("a name", ca(&[named(true, &[0x82, 1, b'a'])]), true),
+        (
+            "another kind of name",
+            ca(&[named(false, &[0x88, 1, 42])]),
+            true,
+        ),
+        ("critical", ca(&[named(true, &[0x88, 1, 42])]), false),
+        ("limited to addresses", ca(&[limited(true, LOCAL)]), true),
+        (
+            "limited to directories",
+            ca(&[limited(true, NOBODY)]),
+            false,
+        ),
     ] {
         let root = Identity::with("ca", None, &terms);
         let pg = Identity::new("pg", Some(&root));
@@ -344,6 +372,18 @@ fn an_authority_is_held_to_gos_rules() {
         let pg = Identity::new("pg", Some(&good));
         assert!(vouched(&[&root, &good], &pg, NOW), "{what}");
     }
+}
+
+/// A file without a certificate Go can read is not a configuration; one
+/// beside a good one is passed over.
+#[test]
+fn a_file_needs_a_certificate_go_reads() {
+    let twice = Terms::v3(vec![authority(), authority()]);
+    let bad = Identity::with("ca", None, &twice).cert_pem();
+    let good = Identity::new("ca", None);
+    let dsn = "postgres://u:p@h/db?sslmode=verify-full";
+    assert!(target_of(dsn, &bad, &good).is_err());
+    assert!(target_of(dsn, &(bad + &good.cert_pem()), &good).is_ok());
 }
 
 #[test]
