@@ -214,6 +214,7 @@ try {
   const id = (u) => users[u].id;
   await h.restart({ LIVEKIT_URL: control ? PROXY : LK, LIVEKIT_API_KEY: LK_KEY, LIVEKIT_API_SECRET: LK_SECRET });
   const lk1 = q(`SELECT id FROM livekit_instances ORDER BY created_at LIMIT 1`);
+  anon(lk1); // its label must not depend on which of two records comes first
   const T = `TIMESTAMPTZ '2025-03-04 10:11:12.345678+00'`;
   q(`INSERT INTO servers(id,name,owner_id,icon_url,created_at,livekit_instance_id) VALUES ('s1','Main','${id("alice")}',NULL,${T},'${lk1}')`);
   q(`INSERT INTO server_members(server_id,user_id,position) VALUES ${NAMES.map((u) => `('s1','${id(u)}',1)`)}`);
