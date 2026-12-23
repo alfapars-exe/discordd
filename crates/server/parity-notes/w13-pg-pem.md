@@ -82,12 +82,9 @@ Left:
   side (`src/linger.rs` and the rate limiter's look at the database), not the
   pool. The trigger inside hyper was not found, and `pool-conn.mjs` leaves this
   case out.
-- **Game activity updates and join offers** have five seconds in Go
-  (`server/game_activity_callback_wiring.go:38`,
-  `server/game_join_offer_adapter.go:29`) and no limit here. With no connection
-  free they wait for one; before, ten seconds for each read. Go's
-  `context.WithTimeout` calls and Rust's limits were listed side by side for
-  this, not read pair by pair: another such place is possible.
+- **A request without a limit of its own** waits 30 seconds for a connection
+  and then fails; in Go it waits until its client goes away ("The wait for a
+  connection" below).
 - The check of a connection that was idle for over a second has ten seconds;
   in Go the request's context ends it.
 
@@ -149,6 +146,36 @@ every connection.
 | server key P-521 | serves | `(network_connection)` |
 | CA with a P-521 key | serves | `(tls_certificate)` |
 
+**The authorities themselves.** crypto/x509 checks a CA from `sslrootcert` as
+it checks any certificate of the chain; webpki takes a name and a key from it
+and looks at nothing else. Not from this branch: sqlx has always done so.
+Measured, the CA and a server certificate it signed:
+
+| The CA, or the pair | Go | Rust |
+| --- | --- | --- |
+| expired; also next to a good one in the bundle | `(tls_certificate)` | **serves** |
+| not valid yet | `(tls_certificate)` | **serves** |
+| `CA:FALSE`; a client certificate that signed the server's, alone or next to a good CA in the bundle | `(tls_certificate)` | **serves** |
+| no basicConstraints (X.509 v3) | `(tls_certificate)` | **serves** |
+| `CA:TRUE` with a keyUsage that lacks keyCertSign | `(tls_certificate)` | **serves** |
+| extendedKeyUsage `clientAuth` only | `(tls_certificate)` | **serves** |
+| `pathlen:0` with an intermediate below it | `(tls_certificate)` | **serves** |
+| the server's certificate is itself a CA, self-signed or signed by the CA | serves | `(tls_certificate)` |
+
+In every case where Rust serves, the operator has named that very certificate
+as trusted, and the server must hold a key it signed for. The risk is a CA
+that should no longer count: one that ran out, or an end certificate put into
+the file by mistake, whose holder could then sign for the server. The
+certificates of `bootstrap-postgres.sh` are none of these.
+
+A small fix, not made: `root_store()` in `vendor/sqlx-core`, already patched
+and called at every handshake, could leave out each CA that Go would refuse:
+outside its validity, X.509 v3 without `CA:TRUE`, a keyUsage without
+keyCertSign, an extendedKeyUsage without serverAuth. It can only narrow the
+trust, and the handshake then ends as in Go. It needs a certificate parser
+there (`x509-parser` is in `Cargo.lock`). `pathlen` and the last row stay: the
+first needs the chain, the second a verifier of our own.
+
 The certificates of `deploy/infra/bootstrap-postgres.sh` (CA RSA 4096, server
 and client RSA 3072, X.509 v3) are inside the limits.
 
@@ -196,7 +223,6 @@ Left, small:
 
 - The first look-up of the host name (`src/db.rs`, `ping`) is outside the ten
   second connect limit. So it is in Go (pgconn.go:217); 90 seconds limit both.
-- `POSTGRES_MAX_IDLE_CONNS` is checked but not applied (PARITY.md).
 
 ## The connections
 
@@ -205,19 +231,68 @@ Left, small:
   `net/dial.go:18`, the same in Go 1.26 and 1.27). sqlx set none. It keeps the
   LISTEN and ownership connections alive behind a NAT and finds a dead peer in
   about two and a half minutes.
-- **Pool exhausted**: a request waits for a connection as long as it lives; the
-  server's write deadline is 15 s (`server/main.go:464`). A read or a send that
-  waits 12 s is answered in both; Rust answered 500 after ten. One that waits
-  longer than 15 s gets no answer in either (see "Left" for its effect).
-  Where Go gives a piece of work a limit of its own, Rust needs one too. Four
-  had none and leaned on the pool's old ten seconds; they have Go's five now
-  (`db::within`): the end of a channel send and its attachment slots
-  (`server/handlers/message.go:330,352`), a DM file that is thrown away
-  (`server/services/dm_upload_service.go:148`) and the reads of the voice
-  moderation events (`server/voice_callback_wiring.go:44`; each read here, the
-  whole event in Go).
+- **Pool exhausted**: see "The wait for a connection".
 - **Database refuses or is gone**: the request gets its error at once, as in
   database/sql. sqlx tried a refused connection again for ten seconds.
+
+## The wait for a connection
+
+database/sql has no limit there: the caller's context ends the wait, and a
+request's context ends when its client goes away. **Rust waits 30 seconds at
+most** (`WAIT_LIMIT` in `vendor/sqlx-core/src/pool/inner.rs`) and then fails
+the read as Go does when a context ends.
+
+- **Why a limit.** Without one, tasks that hold connections and wait for more
+  stop the server for good: no request ends, `/api/health` still answers, and
+  the stop waits for a callback that never returns. That is what this branch
+  did before.
+- **Why not the client's leaving, as in Go.** Handlers run to their end in a
+  task of their own (`src/web.rs`, `detached`; `w6-conn.md`). The pool cannot
+  tell a read Go does with `r.Context()` from one it does with
+  `context.Background()` or `WithoutCancel`, and many follow a commit
+  (`services/message.go:330,352`, `services/dm_upload_service.go:148`,
+  `services/friendship_service.go:239`, `services/voice_lifecycle.go:286`).
+  Ending them all with the client would drop work that Go does. To do it right
+  every call needs its own context, as in Go.
+- **Why 30 seconds.** The server's write deadline is 15 s
+  (`server/main.go:464`): nobody can still be answered then. The limits in the
+  table below are all shorter, so it does not decide in their place; a worker
+  with minutes for one pass fails that pass and has its next one.
+- A stop ends too: what it waits for ends with its own limit or with this
+  one, and closing the pool fails every wait that is left.
+
+**Nothing holds a connection while it asks for another.** Where Go runs
+separate statements on its `*sql.DB`, Rust gives the connection back first
+or passes it down. These asked for a second one: DM read, accept and decline;
+group send, read, leave, member removal and message deletion (the unread
+count, `messages/hubcast.rs`); device deletion; voice game joins
+(`game/join.rs`); every private file (`uploads/access.rs`); emoji and sticker
+clones; preferences. `contract/parity/hold-and-wait.mjs` runs each of them:
+many at once on the usual pool, and alone with one free connection.
+
+**Go's own limits.** Where Go gives work a context of its own, Rust has the
+same limit, and passing it takes Go's path:
+
+| Work | Limit | Go |
+| --- | --- | --- |
+| game activity: connection events, updates, snapshots, presence, the worker; every read shares one deadline, and an update that cannot be checked still withdraws the game | 5 s | `server/game_activity_callback_wiring.go:38` |
+| game join offers: `denied` | 5 s | `server/game_join_offer_adapter.go:29` |
+| music: requester names after a write; the state of a broadcast; its channel and listeners | 5 s each | `services/music_requester_privacy.go:84,130`, `services/music_audience.go:77` |
+| voice access recheck, per channel: logged, the sessions stay | 5 s | `services/voice_state.go:1023` |
+| the unread-DM email after a send | 3 s | `services/dm_message.go:394` |
+| end of a channel send, its attachment slots | 5 s | `server/handlers/message.go:330,352` |
+| a DM file that is thrown away | 5 s | `services/dm_upload_service.go:148` |
+| voice moderation events; each read here, the whole event in Go | 5 s | `server/voice_callback_wiring.go:44` |
+
+Left without Go's limit, because Rust does them on a connection it already
+holds, so none waits for the pool: the listeners of a cosmetics change and of
+a pin (5 s, `services/cosmetic_service.go:222,285`, `services/pin_service.go:56`)
+and the email of a friend request (3 s, `services/friendship_service.go:239`).
+Only a statement that itself hangs would show it.
+
+A DM send's `FinalizeDMCreate` has none in either server: the handler calls it
+with the request's context (`handlers/dm_send_files.go:22`), and the five
+seconds of `BroadcastCreate` (`services/dm_message.go:450`) then find it done.
 
 ## Secrets
 
@@ -270,7 +345,7 @@ record which of the secrets they find, by name.
 
 The output of Go and Rust is identical in both scenarios, and
 `startup`, `config-strict`, `ownership`, `shutdown` and `pool-conn` (three
-connections for Go, two for Rust, as its header says) are still identical.
+connections) are still identical.
 `lock-handover` (all chains and single cases) reports no differences.
 
 **The image** (`Dockerfile.rust`), built from `42548383`'s server code, against a PostgreSQL 18.6 set up like
@@ -301,26 +376,3 @@ tests of `src/pgconfig.rs`. The certificate tables were measured by hand.
 Not checked: the real Space, its `DATABASE_URL` and its certificates; a
 certificate from a real public authority (a private one stood in for it);
 `ffmpeg`'s environment was only read in the code.
-
-## Merging with `server/w13-startup`
-
-Conflicts in `db.rs`, `main.rs`, `migrate.rs` and `owner.rs` (tried with
-`git merge-tree` at `b9b29085`): both branches wrote the ping with its
-retries, the categories and the 90 seconds. No other open branch conflicts.
-Not merged here. Take
-
-- from this branch: `pgconfig.rs` whole, `pgconfig::connect_options` in place
-  of its `db::connect_options` (which knows no PEMs), `db::connect`,
-  `CONNECT_TIMEOUT`, `pgconn.rs`, `vendor/`, and `ping_with_retry(target)`:
-  call it in its `db::open` before `new_pool`, and give the options it returns
-  to the pool and to `queue_waker.start`. **Its `new_pool` must begin with
-  `pgconn::validated(PgPoolOptions::new(), &options)`**, or
-  `target_session_attrs` holds at the start only. An owner on a pool
-  connection is then checked too;
-- from that branch: `new_pool` with the idle cap, the owner on a pool
-  connection, the log records (the retry warning too), maintenance mode, and
-  the `LookupFailed` marker, which can replace the separate look-up here.
-  Since `415cec9e` its `failure_category` also knows `tls_certificate`.
-  This branch has no `HUNG_UP` any more: a reset is `network_connection`.
-
-Then run `pg-pem.mjs` in both forms again.
