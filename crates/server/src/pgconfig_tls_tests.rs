@@ -374,8 +374,9 @@ async fn work_with_a_limit_of_its_own_does_not_wait_for_the_pool() {
         tokio::join!(
             messages.attachment_outcome("m", 0, None, "x"),
             crate::voice::state::bounded_perms(&pool, "u", "c"),
+            crate::voice::state::bulk_perms(&pool, None, ["u"].into_iter(), "c"),
         )
-        .1
+        .2
     };
     let limit = std::time::Duration::from_secs(8);
     assert!(tokio::time::timeout(limit, work).await.unwrap().is_err());

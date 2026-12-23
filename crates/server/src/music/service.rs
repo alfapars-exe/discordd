@@ -1897,7 +1897,7 @@ impl Service {
             let st = bot.st();
             bot.snapshot(&st)
         };
-        let cleaned = match self.sanitize_state(Some(snapshot)).await {
+        let cleaned = match timed(self.sanitize_state(Some(snapshot))).await {
             Ok(Some(c)) => c,
             Ok(None) => return,
             Err(e) => {
@@ -2061,19 +2061,10 @@ impl Service {
                 }
             };
             let active = state.as_ref().is_some_and(|s| s.is_active);
-            // broadcastMusicAudience's own sessionRepoTimeout: the channel
-            // read and every recipient's membership and permission reads
-            // end with it, without a log record, and whoever was reached by
-            // then keeps the frame. Go then still reports whether anybody
-            // was reached; a broadcast cut off here counts as nobody, so
-            // `published_active` is not raised for it (parity-notes/
-            // w8-admin.md).
-            let sent = tokio::time::timeout(
-                SESSION_REPO_TIMEOUT,
-                self.publish_state(&server, &channel, state.as_ref(), None),
-            )
-            .await
-            .unwrap_or(false);
+            // Bounded by broadcast_audience's own sessionRepoTimeout.
+            let sent = self
+                .publish_state(&server, &channel, state.as_ref(), None)
+                .await;
             if sent
                 && active
                 && let Some(b) = self.lookup_bot(&channel)
@@ -2591,8 +2582,10 @@ impl Service {
         {
             return;
         }
+        // One sessionRepoTimeout for both reads; the publication has its own.
+        let deadline = tokio::time::Instant::now() + SESSION_REPO_TIMEOUT;
         let state = if fin {
-            match self.raw_state(&bot.channel_id).await {
+            match timed_at(deadline, self.raw_state(&bot.channel_id)).await {
                 Ok(Some(s)) => Ok(Some(s)),
                 Ok(None) => Ok(Some(State {
                     channel_id: bot.channel_id.clone(),
@@ -2613,7 +2606,7 @@ impl Service {
             Ok(Some(s))
         };
         let state = match state {
-            Ok(s) => self.sanitize_state(s).await,
+            Ok(s) => timed_at(deadline, self.sanitize_state(s)).await,
             Err(e) => Err(e),
         };
         let state = match state {
@@ -2696,7 +2689,9 @@ impl Service {
     }
 
     /// broadcastMusicAudience: each current voice participant of the channel
-    /// who is still a member with fresh View rights, one at a time.
+    /// who is still a member with fresh View rights, one at a time. One
+    /// sessionRepoTimeout covers every read of it; whoever was reached by
+    /// then counts as sent.
     async fn broadcast_audience(
         &self,
         server_id: &str,
@@ -2705,7 +2700,8 @@ impl Service {
         data: &str,
         publisher: Option<&Publisher>,
     ) -> bool {
-        let Ok(ch) = channel(&self.pool, channel_id).await else {
+        let deadline = tokio::time::Instant::now() + SESSION_REPO_TIMEOUT;
+        let Ok(ch) = timed_at(deadline, channel(&self.pool, channel_id)).await else {
             return false;
         };
         if ch.0 != server_id || ch.1 != "voice" {
@@ -2716,6 +2712,9 @@ impl Service {
         let mut seen: Vec<String> = Vec::new();
         let mut sent = false;
         for expected in candidates {
+            if tokio::time::Instant::now() >= deadline {
+                return sent;
+            }
             if expected.user_id.is_empty()
                 || expected.joined_at == 0
                 || expected.channel_generation == 0
@@ -2726,7 +2725,8 @@ impl Service {
                 continue;
             }
             seen.push(expected.user_id.clone());
-            if !self.recipient_current(&expected).await {
+            let current = tokio::time::timeout_at(deadline, self.recipient_current(&expected));
+            if !current.await.unwrap_or(false) {
                 continue;
             }
             if let Some(p) = publisher {
@@ -3182,7 +3182,15 @@ fn transition_delay(attempt: u32) -> Duration {
 
 /// A repository call bounded by sessionRepoTimeout.
 async fn timed<T>(fut: impl Future<Output = Result<T, MusicErr>>) -> Result<T, MusicErr> {
-    match tokio::time::timeout(SESSION_REPO_TIMEOUT, fut).await {
+    timed_at(tokio::time::Instant::now() + SESSION_REPO_TIMEOUT, fut).await
+}
+
+/// The same under a context several calls share.
+async fn timed_at<T>(
+    deadline: tokio::time::Instant,
+    fut: impl Future<Output = Result<T, MusicErr>>,
+) -> Result<T, MusicErr> {
+    match tokio::time::timeout_at(deadline, fut).await {
         Ok(r) => r,
         Err(_) => Err(MusicErr::Internal("context deadline exceeded".into())),
     }
@@ -3383,45 +3391,7 @@ mod tests {
     /// closed at once), with bots `(channel, queue requester, last
     /// requester)` installed.
     async fn service_on_a_silent_database(bots: &[(&str, &str, &str)]) -> Arc<Service> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let mut first = true;
-            while let Ok((mut stream, _)) = listener.accept().await {
-                if first {
-                    first = false;
-                    drop(stream);
-                    continue;
-                }
-                tokio::spawn(async move {
-                    // The startup message, then AuthenticationOk,
-                    // BackendKeyData and ReadyForQuery; after that, silence.
-                    let mut len = [0u8; 4];
-                    if stream.read_exact(&mut len).await.is_err() {
-                        return;
-                    }
-                    let mut rest = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
-                    if stream.read_exact(&mut rest).await.is_err() {
-                        return;
-                    }
-                    let mut hello = vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0];
-                    hello.extend_from_slice(&[b'K', 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 2]);
-                    hello.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
-                    if stream.write_all(&hello).await.is_err() {
-                        return;
-                    }
-                    let mut sink = [0u8; 1024];
-                    while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
-                });
-            }
-        });
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(Duration::from_secs(30))
-            .connect_lazy(&format!(
-                "postgres://u:p@127.0.0.1:{port}/none?sslmode=disable"
-            ))
-            .expect("lazy pool");
+        let pool = crate::db::tests::silent_postgres(true).await;
         let service = Service::build(
             pool,
             Arc::new(super::super::LiveVoice),
@@ -3466,6 +3436,29 @@ mod tests {
             took >= SESSION_REPO_TIMEOUT && took < SESSION_REPO_TIMEOUT + Duration::from_millis(50),
             "{took:?}"
         );
+    }
+
+    /// Every broadcast of a live bot ends too: the queue's requesters are
+    /// looked up under one limit, and the channel and its listeners under
+    /// the publication's own. So does the refresh after a durable write.
+    #[tokio::test(start_paused = true)]
+    async fn a_state_broadcast_has_its_own_time_limits() {
+        let service = service_on_a_silent_database(&[("a", "gone", "x"), ("b", "", "x")]).await;
+        let late = SESSION_REPO_TIMEOUT + Duration::from_millis(50);
+        for channel in ["a", "b"] {
+            let bot = service.lookup_bot(channel).unwrap();
+            for fin in [false, true] {
+                let start = tokio::time::Instant::now();
+                let sent = service.broadcast_private_state(&bot, fin, false);
+                let guard = Duration::from_secs(20);
+                tokio::time::timeout(guard, sent).await.expect("bounded");
+                assert!((SESSION_REPO_TIMEOUT..late).contains(&start.elapsed()));
+            }
+        }
+        let bot = service.lookup_bot("a").unwrap();
+        let refresh = service.refresh_requester_cache(&bot);
+        let guard = Duration::from_secs(20);
+        tokio::time::timeout(guard, refresh).await.expect("bounded");
     }
 
     /// broadcastMusicAudience has its own sessionRepoTimeout: a channel
@@ -3612,7 +3605,7 @@ mod tests {
         out
     }
 
-    async fn scripted_database(answers: Vec<Answer>) -> String {
+    async fn scripted_database(answers: Vec<Answer>) -> sqlx::postgres::PgConnectOptions {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3656,7 +3649,13 @@ mod tests {
                 });
             }
         });
-        format!("postgres://u:p@127.0.0.1:{port}/none?sslmode=disable")
+        sqlx::postgres::PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(port)
+            .username("u")
+            .password("p")
+            .database("none")
+            .ssl_mode(sqlx::postgres::PgSslMode::Disable)
     }
 
     /// A connected bot room that plays nothing.
@@ -3734,7 +3733,7 @@ mod tests {
             ("created_at", int8),
         ];
         let admin = crate::servers::perm::ADMIN.to_string();
-        let url = scripted_database(vec![
+        let options = scripted_database(vec![
             (
                 "SELECT server_id, type FROM channels",
                 vec![("server_id", text), ("type", text)],
@@ -3784,8 +3783,7 @@ mod tests {
         .await;
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(5))
-            .connect_lazy(&url)
-            .expect("lazy pool");
+            .connect_lazy_with(options);
         let listener = super::super::VoiceState {
             user_id: "listener".into(),
             server_id: "srv".into(),

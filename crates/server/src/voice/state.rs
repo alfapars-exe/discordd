@@ -381,6 +381,29 @@ pub(crate) async fn bounded_perms(
     crate::db::within(MODERATION_TIMEOUT, "context deadline exceeded".into(), read).await
 }
 
+/// The current permissions of a channel's sessions for a recheck, under one
+/// BroadcastContext (voice_state.go:1023), on the caller's connection if it
+/// has one.
+pub(crate) async fn bulk_perms(
+    pool: &sqlx::PgPool,
+    mut conn: Option<&mut sqlx::PgConnection>,
+    users: impl Iterator<Item = &str>,
+    channel: &str,
+) -> Result<HashMap<String, i64>, String> {
+    let read = async {
+        let mut perms = HashMap::new();
+        for id in users {
+            let p = match conn.as_deref_mut() {
+                Some(c) => crate::servers::overrides::resolve_channel(c, id, channel).await?,
+                None => super::repo::channel_perms(pool, id, channel).await?,
+            };
+            perms.insert(id.to_string(), p);
+        }
+        Ok(perms)
+    };
+    crate::db::within(MODERATION_TIMEOUT, "context deadline exceeded".into(), read).await
+}
+
 impl Voice {
     /// voiceService.logError for a moderation permission read: AppLogger.Log
     /// directly (category voice, the actor as the user).
@@ -1612,30 +1635,18 @@ impl Voice {
             }
         }
         for (ch, sessions) in by_channel {
-            let mut perms = HashMap::new();
-            let mut failed = false;
-            for (id, _, _) in &sessions {
-                let read = match conn.as_deref_mut() {
-                    Some(c) => crate::servers::overrides::resolve_channel(c, id, &ch).await,
-                    None => super::repo::channel_perms(&self.pool, id, &ch).await,
-                };
-                match read {
-                    Ok(p) => {
-                        perms.insert(id.clone(), p);
-                    }
-                    Err(e) => {
-                        crate::logx::Rec::error("voice", "voice permission recheck failed")
-                            .str("channel_id", &ch)
-                            .err("err", &e)
-                            .log();
-                        failed = true;
-                        break;
-                    }
+            let users = sessions.iter().map(|(id, _, _)| id.as_str());
+            let read = bulk_perms(&self.pool, conn.as_deref_mut(), users, &ch);
+            let perms = match read.await {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::logx::Rec::error("voice", "voice permission recheck failed")
+                        .str("channel_id", &ch)
+                        .err("err", &e)
+                        .log();
+                    continue;
                 }
-            }
-            if failed {
-                continue;
-            }
+            };
             for (id, session, generation) in sessions {
                 if perms.get(&id).is_some_and(|p| perm::has(*p, CONNECT_VOICE)) {
                     continue;

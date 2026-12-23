@@ -444,9 +444,55 @@ pub async fn probe_foreign_keys(pool: &PgPool) -> Result<bool, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sqlx::postgres::PgSslMode;
+
+    /// A pool on a database that lets clients log in and then never answers
+    /// a statement. `refuse_first` closes the first connection at once.
+    pub(crate) async fn silent_postgres(refuse_first: bool) -> PgPool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut first = refuse_first;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if first {
+                    first = false;
+                    drop(stream);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    // The startup message, then AuthenticationOk,
+                    // BackendKeyData and ReadyForQuery; after that, silence.
+                    let mut len = [0u8; 4];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut rest = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+                    if stream.read_exact(&mut rest).await.is_err() {
+                        return;
+                    }
+                    let mut hello = vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0];
+                    hello.extend_from_slice(&[b'K', 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 2]);
+                    hello.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                    if stream.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    let mut sink = [0u8; 1024];
+                    while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(port)
+            .username("u")
+            .ssl_mode(PgSslMode::Disable);
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_lazy_with(options)
+    }
 
     /// A PostgreSQL that accepts every session and answers Sync, which is
     /// all the pool itself asks for. Counts the sessions opened.

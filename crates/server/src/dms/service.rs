@@ -808,7 +808,10 @@ impl Dms {
         }
     }
 
-    /// FinalizeDMCreate: the outbox rows of a send become publishable.
+    /// FinalizeDMCreate: the outbox rows of a send become publishable. No
+    /// limit of its own: both sends call it with the request's context
+    /// (dm_send_files.go:22), and the 5 s one of BroadcastCreate that
+    /// follows finds DeliveryReady set and does nothing.
     pub async fn finalize(&self, message: &str) -> DmsResult<()> {
         sqlx::query("UPDATE dm_delivery_outbox SET ready=TRUE WHERE message_id=$1 AND NOT ready")
             .bind(message)
@@ -1249,10 +1252,12 @@ pub enum Cursor {
     After(String),
 }
 
+const UNREAD_EMAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// EmailDeliveryService.EnqueueWithOptions for the unread-DM notice;
-/// failures are logged only.
+/// failures are logged only. Go gives it 3 s (dm_message.go:394).
 async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &str) {
-    let result: Result<(), sqlx::Error> = async {
+    let work = async {
         let row: Option<(Option<String>, bool, Option<String>)> = sqlx::query_as(
             "SELECT u.email,u.email_verified_at IS NOT NULL,p.data FROM users u LEFT JOIN user_preferences p ON p.user_id=u.id \
              WHERE u.id=$1 AND u.deleted_at IS NULL AND u.is_bot=0 \
@@ -1261,7 +1266,9 @@ async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &st
         .bind(user)
         .fetch_optional(&mut *db)
         .await?;
-        let Some((address, verified, raw)) = row else { return Ok(()) };
+        let Some((address, verified, raw)) = row else {
+            return Ok(());
+        };
         if address.is_none_or(|a| a.is_empty()) || !verified {
             return Ok(());
         }
@@ -1269,9 +1276,8 @@ async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &st
             return Ok(());
         }
         let now = now_nanos();
-        let at = |offset_secs: i128| {
-            crate::gotime::rfc3339_nanos(now + offset_secs * 1_000_000_000)
-        };
+        let at =
+            |offset_secs: i128| crate::gotime::rfc3339_nanos(now + offset_secs * 1_000_000_000);
         sqlx::query(
             "INSERT INTO email_delivery_jobs(id,user_id,category,dedupe_key,subject,body_html,server_event_id,server_event_starts_at,expires_at,dm_message_id,friendship_id,friendship_event,next_attempt_at) \
              VALUES($1,$2,'communication',$3,$4,$5,NULL,NULL,$6::timestamptz,$7,NULL,NULL,COALESCE($8::timestamptz,CURRENT_TIMESTAMP)) \
@@ -1288,8 +1294,8 @@ async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &st
         .execute(db)
         .await?;
         Ok(())
-    }
-    .await;
+    };
+    let result = crate::db::within(UNREAD_EMAIL_TIMEOUT, sqlx::Error::PoolTimedOut, work).await;
     if result.is_err() {
         eprintln!("ERROR service.dm unread DM email enqueue failed category=communication");
         crate::logx::Rec::error("service.dm", "unread DM email enqueue failed")
@@ -1301,6 +1307,17 @@ async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The notice of a committed message ends with its own limit.
+    #[tokio::test]
+    async fn the_unread_email_has_its_own_time_limit() {
+        let pool = crate::db::tests::silent_postgres(false).await;
+        let mut conn = pool.acquire().await.unwrap();
+        tokio::time::pause();
+        let work = enqueue_unread_dm_email(&mut conn, "u", "m");
+        let guard = std::time::Duration::from_secs(20);
+        tokio::time::timeout(guard, work).await.expect("bounded");
+    }
 
     #[test]
     fn send_keys_follow_valid_group_send_request_id() {
