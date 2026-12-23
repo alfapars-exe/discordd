@@ -16,7 +16,7 @@ use crate::messages::hubcast;
 use crate::social;
 use sha2::{Digest, Sha256};
 use sqlx::pool::PoolConnection;
-use sqlx::{Connection, PgConnection, Postgres};
+use sqlx::{Connection, PgConnection, PgPool, Postgres};
 use std::collections::HashMap;
 
 const MAX_MESSAGE_LENGTH: usize = 999;
@@ -771,7 +771,11 @@ impl Dms {
         msg.author = Some(PublicUser::from_user(&author));
 
         if !is_self && !became_pending && channel.status == "accepted" {
-            enqueue_unread_dm_email(&mut c, &other, &msg.id).await;
+            // On a connection of its own: a statement it gives up on holds
+            // nobody else up.
+            drop(c);
+            enqueue_unread_dm_email(&self.pool, &other, &msg.id).await;
+            c = self.conn().await?;
         }
         // The dm_request / incoming-message notification_create events go
         // through the outbox (deliveryDB is set), as do message events.
@@ -1256,7 +1260,7 @@ const UNREAD_EMAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// EmailDeliveryService.EnqueueWithOptions for the unread-DM notice;
 /// failures are logged only. Go gives it 3 s (dm_message.go:394).
-async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &str) {
+async fn enqueue_unread_dm_email(pool: &PgPool, user: &str, message: &str) {
     let work = async {
         let row: Option<(Option<String>, bool, Option<String>)> = sqlx::query_as(
             "SELECT u.email,u.email_verified_at IS NOT NULL,p.data FROM users u LEFT JOIN user_preferences p ON p.user_id=u.id \
@@ -1264,7 +1268,7 @@ async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &st
              AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)",
         )
         .bind(user)
-        .fetch_optional(&mut *db)
+        .fetch_optional(pool)
         .await?;
         let Some((address, verified, raw)) = row else {
             return Ok(());
@@ -1291,7 +1295,7 @@ async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &st
         .bind(at(24 * 3600))
         .bind(message)
         .bind(at(600))
-        .execute(db)
+        .execute(pool)
         .await?;
         Ok(())
     };
@@ -1312,9 +1316,9 @@ mod tests {
     #[tokio::test]
     async fn the_unread_email_has_its_own_time_limit() {
         let pool = crate::db::tests::silent_postgres(false).await;
-        let mut conn = pool.acquire().await.unwrap();
+        drop(pool.acquire().await.unwrap());
         tokio::time::pause();
-        let work = enqueue_unread_dm_email(&mut conn, "u", "m");
+        let work = enqueue_unread_dm_email(&pool, "u", "m");
         let guard = std::time::Duration::from_secs(20);
         tokio::time::timeout(guard, work).await.expect("bounded");
     }

@@ -221,8 +221,10 @@ impl Social {
         let Some(sender) = user_by_id(&mut conn, sender_id).await? else {
             return Err(GoError::bare(Sentinel::NotFound));
         };
-        self.enqueue_email(&mut conn, &target.id, &friendship.id, REQUEST_EMAIL)
+        drop(conn);
+        self.enqueue_email(&target.id, &friendship.id, REQUEST_EMAIL)
             .await;
+        let mut conn = self.conn().await?;
         let result = FriendView {
             id: friendship.id.clone(),
             status: "pending".into(),
@@ -321,18 +323,17 @@ impl Social {
         ))
     }
 
-    /// enqueueFriendshipEmail: failures are logged, never returned.
-    async fn enqueue_email(
-        &self,
-        conn: &mut PgConnection,
-        user: &str,
-        friendship_id: &str,
-        mail: (&str, &str, &str),
-    ) {
+    /// enqueueFriendshipEmail: failures are logged, never returned. It has
+    /// three seconds, on a connection of its own: a statement it gives up on
+    /// holds nobody else up.
+    async fn enqueue_email(&self, user: &str, friendship_id: &str, mail: (&str, &str, &str)) {
         let (event, subject, body) = mail;
-        if let Err(e) =
-            repo::enqueue_friend_email(conn, user, friendship_id, event, subject, body).await
-        {
+        let work = async {
+            let mut conn = self.pool.acquire().await?;
+            repo::enqueue_friend_email(&mut conn, user, friendship_id, event, subject, body).await
+        };
+        let limit = std::time::Duration::from_secs(3);
+        if let Err(e) = crate::db::within(limit, sqlx::Error::PoolTimedOut, work).await {
             eprintln!("ERROR failed to enqueue friendship email event={event}: {e}");
             crate::logx::Rec::error("service.friendship", "failed to enqueue friendship email")
                 .str("event", event)
@@ -359,9 +360,10 @@ impl Social {
     ) -> SocialResult<String> {
         let mut conn = self.conn().await?;
         self.mark_accepted(&mut conn, &existing.id).await?;
-        self.enqueue_email(&mut conn, &existing.user_id, &existing.id, ACCEPTED_EMAIL)
+        drop(conn);
+        self.enqueue_email(&existing.user_id, &existing.id, ACCEPTED_EMAIL)
             .await;
-        self.finish_accept(conn, &existing, acceptor_id).await
+        self.finish_accept(&existing, acceptor_id).await
     }
 
     pub async fn accept_request(&self, user_id: &str, request_id: &str) -> SocialResult<String> {
@@ -380,18 +382,14 @@ impl Social {
         }
         self.mark_accepted(&mut conn, request_id).await?;
         self.hub.relationship_changed(&f.user_id, &f.friend_id);
-        self.enqueue_email(&mut conn, &f.user_id, &f.id, ACCEPTED_EMAIL)
-            .await;
-        self.finish_accept(conn, &f, user_id).await
+        drop(conn);
+        self.enqueue_email(&f.user_id, &f.id, ACCEPTED_EMAIL).await;
+        self.finish_accept(&f, user_id).await
     }
 
     /// The reads, events, DM acceptance and inbox settling after an accept.
-    async fn finish_accept(
-        &self,
-        mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
-        f: &Friendship,
-        acceptor_id: &str,
-    ) -> SocialResult<String> {
+    async fn finish_accept(&self, f: &Friendship, acceptor_id: &str) -> SocialResult<String> {
+        let mut conn = self.conn().await?;
         let Some(sender) = user_by_id(&mut conn, &f.user_id).await? else {
             return Err(GoError::bare(Sentinel::NotFound));
         };
@@ -617,6 +615,17 @@ fn mark_read_failed(user: &str, e: &sqlx::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mail of a friend request has three seconds.
+    #[tokio::test]
+    async fn the_mail_of_a_request_has_a_limit() {
+        let ((), took) = crate::db::tests::unanswered(async |pool: PgPool| {
+            let social = Social::new(pool);
+            social.enqueue_email("u", "f", REQUEST_EMAIL).await
+        })
+        .await;
+        assert!(took.as_secs() <= 4, "{took:?}");
+    }
 
     #[test]
     fn quotes_like_strconv() {
