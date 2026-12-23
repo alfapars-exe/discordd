@@ -397,26 +397,28 @@ No page was lost in these four runs, nor in 120 more faults of the Rust server a
 
 `tools/ice-lab.sh` puts the bot's server and the listener into two Docker networks, with a LiveKit of its own in both. In the layouts `far` and `far-tcp` LiveKit's media address is one the bot cannot reach, so audio at the listener came through LiveKit's embedded TURN server; without a TURN server both bots fail to join (`noServers`), and LiveKit logs `"connectionType": "turn"` for the bot. Each way plays a song, resumes, joins again and stops, and counts 300 packets after each step. Where LiveKit's configuration cannot name a server, `signal-proxy.mjs` writes the join and reconnect answers.
 
-Result, 2026-12-23, server and bot on Linux, LiveKit v1.13.11 with `use_ice_lite: true` as in `deploy/livekit.yaml` (`near` and `tcp` without), Go against Rust, one pair each: no difference.
+Result, 2026-12-23, server and bot on Linux, LiveKit v1.13.11 with `use_ice_lite: true` as in `deploy/livekit.yaml` (`near` and `tcp` without), Go against Rust, one pair each on commit 7c2a92d9: no difference.
 
 | Way | Go and Rust | Play answered, ms: Go / Rust |
 | --- | --- | --- |
-| LiveKit's own answer (`turn:<node ip>` UDP, out of reach, and `turns:<domain>:443`) | heard, by the relay | 2233 / 2316 |
-| TURN over UDP | heard, by the relay | 2214 / 2288 |
-| TURN over TCP | heard, by the relay | 2178 / 2696 |
-| TURN over TLS, certificate of a CA that only the server process is given (`SSL_CERT_FILE`) | heard, by the relay | 2219 / 2341 |
-| the same without that CA; with it, under a name the certificate has not | refused: Play is 500 `could not connect after timeout` | 10097 / 10155; 10092 / 10142 |
-| no TURN server | 500, the same text | 10111 / 10151 |
-| `force_relay`, media address in reach | heard, by the relay | 2267 / 2335 |
-| `turns:...?transport=udp` beside a `turn:` that works | heard, by the other one | 2208 / 2302 |
-| LiveKit with `rtc.force_tcp` | 500 `could not connect after timeout` | 10094 / 10128 |
-| 5 % of the datagrams lost and 5 % overtaken, both ways, by a seeded generator, for 40 s | 95.0 / 95.3 % of the packets heard, all decrypted, no reconnect | |
+| LiveKit's own answer (`turn:<node ip>` UDP, out of reach, and `turns:<domain>:443`) | heard, by the relay | 2260 / 2329 |
+| TURN over UDP | heard, by the relay | 2231 / 2330 |
+| TURN over TCP | heard, by the relay | 2252 / 2305 |
+| TURN over TLS, certificate of a CA that only the server process is given (`SSL_CERT_FILE`) | heard, by the relay | 2270 / 2322 |
+| the same, only another CA trusted | refused (Rust logs `UnknownIssuer`): Play is 500 `could not connect after timeout` | 10111 / 10120 |
+| the right CA, a name the certificate has not | refused (`certificate not valid for name`), the same 500 | 10095 / 10127 |
+| no trust anchor at all | the server is not usable (Rust makes no attempt), the same 500 | 10111 / 10142 |
+| no TURN server | 500, the same text | 10119 / 10155 |
+| `force_relay`, media address in reach | heard, by the relay | 2238 / 2344 |
+| `turns:...?transport=udp` beside a `turn:` that works | heard, by the other one | 2249 / 2313 |
+| LiveKit with `rtc.force_tcp` | 500 `could not connect after timeout` | 10094 / 10141 |
+| 5 % of the datagrams lost and 5 % overtaken, both ways, by a seeded generator, for 40 s | 95.1 / 95.2 % of the packets heard, all decrypted, no reconnect | |
 
-After a resume the audio is back within 2.1 s over a relay in both, after a full reconnect 1.6 s after the publication.
+After a resume the audio came back within 21 ms in these runs; in an earlier round it took up to 2.1 s over a relay, in both servers. After a full reconnect over a relay it came about 1.5 s after the publication in both.
 
-Twelve minutes over the UDP relay, longer than an allocation (10 min) and a permission (5 min) live: 35,976 packets heard from Go and 35,975 from Rust, longest gap 67 and 86 ms, no reconnect; resume and full reconnect after it as above.
+Before that commit's lab changes, with the same server code: twelve minutes over the UDP relay, longer than an allocation (10 min) and a permission (5 min) live: 35,976 packets heard from Go and 35,975 from Rust, longest gap 67 and 86 ms, no reconnect; resume and full reconnect after it as above.
 
-On LiveKit v1.9.12, one pair each: its own answer, TURN over UDP and TCP, the untrusted certificate, `force_relay` and the lossy path; no difference. (v1.13 relays to a private address only with `turn.allow_restricted_peer_cidrs`. The lab sets it; a LiveKit on private addresses behind its own TURN needs it for either bot.)
+On LiveKit v1.9.12, one pair each: its own answer, TURN over UDP and TCP, no trust anchor, `force_relay` and the lossy path; no difference. (v1.13 relays to a private address only with `turn.allow_restricted_peer_cidrs`. The lab sets it; a LiveKit on private addresses behind its own TURN needs it for either bot.)
 
 - **ICE-TCP.** The SDK leaves pion its default network types (transport.go:219), which are UDP4 and UDP6 (webrtc networktype.go:12-19), so pion dials no TCP candidate. Neither bot reaches a LiveKit that offers TCP alone. That is Go's limit, and it stays.
 - **TLS** is checked against the system's roots, and nothing switches the check off. Without any root `turns:` is unavailable and said so on stderr ("the TLS root store holds no trust anchors"); the other servers are used. `Dockerfile.rust` installs `ca-certificates`.
@@ -463,11 +465,11 @@ Server, tools and listener built in rust:1.99.1-bookworm, offline, and run in a 
 
 Three differences of the first runs on Linux were the scripts': equal app_logs records of one second are one row with a count, so `logs` counts by `occurrence_count` now; and `signal-proxy.mjs` held small messages back (Nagle, 40 ms), which delayed the answer to Go's offers and not to Rust's; and a step queued its second song without waiting for the first to start.
 
-First audio after the first Play's answer was 0.12 s twice with Go, 0.14 and 1.09 s with Rust. Both servers show both times elsewhere (a resume in the `near` layout: 1078, 60, 1020 ms with Go, 11, 1024, 1024 with Rust): whether the first ICE checks meet or the next round a second later does is chance (from the times, not from a trace).
+First audio after the first Play's answer was 0.12 s twice with Go, 0.14 and 1.09 s with Rust. Both servers show both times elsewhere (a resume in an earlier round of the `near` layout: 1078, 60, 1020 ms with Go, 11, 1024, 1024 with Rust): whether the first ICE checks meet or the next round a second later does is chance (from the times, not from a trace).
 
 Thirty faults in one process (threads, descriptors, anonymous MB): Go 20, 53, 18.4 before, 22, 51, 24.0 at 20 s after, 22, 29, 24.0 with the bot gone; Rust 38, 40, 7.7, then 36, 42, 11.8, then 34, 30, 11.8. No page was lost in either.
 
-The unit tests: 798 passed, none failed, in a container on an internal network (no way out).
+The unit tests at 7c2a92d9: 798 passed, none failed, in a container on an internal network (no way out).
 
 ## Binary size
 
