@@ -37,7 +37,8 @@
 // The proxy takes <proxy port> and the two after it. Needs
 // HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and:
 //   MUSIC_AUDIO_LIVEKIT_URL, _KEY, _SECRET, MUSIC_AUDIO_TOOLS   as music-audio.mjs;
-//                               the LiveKit has room.enable_remote_unmute set
+//                               the LiveKit has room.enable_remote_unmute and a local
+//                               rtc.stun_servers set (livekit-local.mjs)
 //   MUSIC_FAILURES_ONLY         optional: only the tracks whose id starts so, or
 //                               "three": only the three failures in a row; in recovery,
 //                               names of steps with commas
@@ -60,6 +61,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { open } from "./harness.mjs";
+import { localIceOnly } from "./livekit-local.mjs";
 import { listen } from "./music-listener.mjs";
 import { follow, headers, publications, readRuns } from "./music-packets.mjs";
 import { bytes, number } from "./signal-proxy.mjs";
@@ -73,6 +75,7 @@ const LK = process.env.MUSIC_AUDIO_LIVEKIT_URL;
 const LK_KEY = process.env.MUSIC_AUDIO_LIVEKIT_KEY, LK_SECRET = process.env.MUSIC_AUDIO_LIVEKIT_SECRET;
 if (!LK_KEY || !LK_SECRET) throw new Error("set MUSIC_AUDIO_LIVEKIT_KEY and MUSIC_AUDIO_LIVEKIT_SECRET");
 if (!/^ws:\/\/(127\.0\.0\.1|localhost):/.test(LK ?? "")) throw new Error("MUSIC_AUDIO_LIVEKIT_URL must be a LiveKit on this machine");
+await localIceOnly(LK, LK_KEY, LK_SECRET);
 const LK_UDP = /^(.+):(\d{5})$/.exec(process.env.MUSIC_AUDIO_LIVEKIT_UDP ?? "");
 const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(here, "..", "..", "crates", "server", "tools", "music-audio", "target", "release");
 const container = process.env.MUSIC_AUDIO_CONTAINER ?? null;

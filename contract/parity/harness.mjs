@@ -32,10 +32,12 @@ export async function open(exe, port, opts = {}) {
   const fxEnv = { ...process.env, HICHAT_PG_CA_PEM: "", HICHAT_PG_CERT_PEM: "", HICHAT_PG_KEY_PEM: "" };
   let server = null;
   let created = false;
+  // In a container: only while the process of that id is the server.
+  const KILL = 'p=$(cat /tmp/server.pid) && [ "$(readlink /proc/$p/exe)" = "$(readlink -f "$0")" ] && kill -9 $p; rm -f /tmp/server.pid';
   // A server that already ended on its own (shutdown.mjs) is not killed: its
   // process id may belong to something else by now.
   const stop = () => { if (server && server.exitCode === null && server.signalCode === null) spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" }); server = null;
-    if (opts.container) spawnSync("docker", ["exec", opts.container.name, "sh", "-c", "kill -9 $(cat /tmp/server.pid)"], { stdio: "ignore" }); };
+    if (opts.container) spawnSync("docker", ["exec", opts.container.name, "sh", "-c", KILL, exe], { stdio: "ignore" }); };
   process.on("exit", () => { stop(); if (created) spawnSync(fixture, ["drop", runDir, runId], { env: fxEnv, stdio: "ignore" }); rmSync(runDir, { recursive: true, force: true }); });
 
   if (spawnSync("go", ["build", "-o", fixture, join(root, "e2e", "scripts", "pg-fixture.go")], { cwd: join(root, "server"), env: { ...process.env, CGO_ENABLED: "0" } }).status !== 0) throw new Error("fixture build");

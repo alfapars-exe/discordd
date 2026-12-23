@@ -7,6 +7,7 @@
 //            the bot's Leave, the two tools, the exit code, the log lines of
 //            the stop, the saved queue, and the same bot after the next start
 //   joining  the stop comes while a bot waits for LiveKit's join answer
+//   extracting  the stop comes while a Play waits for yt-dlp's metadata
 //   paused   the same as `one`, with the song paused
 //   two      two bots with four songs each, repeat off and repeat all.
 //            StopAll ends every song at once and then stops one bot after the
@@ -32,7 +33,7 @@
 // Usage: node contract/parity/music-shutdown.mjs <server-exe> <port> <proxy port> [scenario...]
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and
 // MUSIC_AUDIO_LIVEKIT_URL, _KEY, _SECRET and MUSIC_AUDIO_TOOLS as
-// music-failures.mjs. Optional:
+// music-failures.mjs (rtc.stun_servers must be local). Optional:
 //   MUSIC_SHUTDOWN_ROUNDS    rounds of each half of `two` (6)
 //   MUSIC_AUDIO_CONTAINER    the server is a Linux program in this container
 //                            (harness.mjs); MUSIC_PROXY_CONTROL is then the
@@ -46,6 +47,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ctrlrun } from "./ctrlrun.mjs";
 import { open } from "./harness.mjs";
+import { localIceOnly } from "./livekit-local.mjs";
 import { wsClients } from "./wsclient.mjs";
 
 const [exe, port, proxyPort, ...only] = process.argv.slice(2);
@@ -54,6 +56,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const here = fileURLToPath(new URL(".", import.meta.url));
 const { MUSIC_AUDIO_LIVEKIT_URL: LK, MUSIC_AUDIO_LIVEKIT_KEY: LK_KEY, MUSIC_AUDIO_LIVEKIT_SECRET: LK_SECRET } = process.env;
 if (!LK_KEY || !LK_SECRET || !/^ws:\/\/(127\.0\.0\.1|localhost):/.test(LK ?? "")) throw new Error("set MUSIC_AUDIO_LIVEKIT_URL (on this machine), _KEY and _SECRET");
+await localIceOnly(LK, LK_KEY, LK_SECRET);
 const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(here, "..", "..", "crates", "server", "tools", "music-audio", "target", "release");
 const container = process.env.MUSIC_AUDIO_CONTAINER ?? null;
 const raw = (name, v) => process.stderr.write(`${name}: ${typeof v === "string" ? v : JSON.stringify(v)}\n`);
@@ -98,14 +101,20 @@ const alive = (pids) => {
 };
 const pidsIn = (text) => [...text.matchAll(/pipeline started.*?ytdlp_pid=(\d+) ffmpeg_pid=(\d+)/g)].flatMap((m) => [m[1], m[2]]);
 
+// The metadata runs of the video whose extraction does not end (yt-dlp.rs).
+const SLOW = "slow0000000";
+const extractions = () => (container ? inside(`grep -l "[s]${SLOW.slice(1)}" /proc/[0-9]*/cmdline 2>/dev/null`).stdout.match(/\d+/g)
+  : spawnSync("powershell", ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "Name='yt-dlp.exe'" | Where-Object CommandLine -like '*${SLOW}*').ProcessId`], { encoding: "utf8" }).stdout.match(/\d+/g)) ?? [];
+
+let started = 0; // where the log of the current start begins
 const EVENTS = container ? ["TERM", "INT"] : ["break", "c"];
 // Raises the event and follows the stop to the process's end.
-const stopWith = async (event, clients) => {
+const stopWith = async (event, clients, more = []) => {
   const mark = h.log().length, proc = h.proc();
   const seen = Object.fromEntries(Object.entries(clients).map(([n]) => [n, { frames: [], closedAt: null }]));
   // On Windows the launcher's job ends whatever outlives the server, so the
   // tools are watched while it still runs.
-  const pids = container ? [] : pidsIn(h.log()), gone = {};
+  const pids = container ? [] : [...pidsIn(h.log().slice(started)), ...more], gone = {};
   const t0 = Date.now();
   const exited = new Promise((r) => (proc.exitCode !== null ? r({ code: proc.exitCode, at: t0 }) : proc.once("exit", (code) => r({ code, at: Date.now() }))));
   let over = false;
@@ -122,8 +131,7 @@ const stopWith = async (event, clients) => {
   if (container) inside(`kill -${event} $(cat /tmp/server.pid)`); else proc.stdin.write(`${event}\n`);
   const end = await Promise.race([exited, sleep(60000).then(() => ({ code: "still running after 60 s", at: Date.now() }))]);
   const { log } = await ctl("log");
-  const text = h.log();
-  const left = container ? alive(pidsIn(text)) : pids.filter((p) => !(p in gone));
+  const left = container ? alive([...pidsIn(h.log().slice(started)), ...more]) : pids.filter((p) => !(p in gone));
   const toolsGone = Math.max(0, ...Object.values(gone));
   await sleep(300);
   over = true;
@@ -146,6 +154,7 @@ let clients = {};
 const USERS = Array.from({ length: 60 }, (_, i) => `u${String(i).padStart(2, "0")}`);
 let turn = 0;
 const start = async (channels) => {
+  started = h.log().length;
   await h.restart({ LIVEKIT_URL: signalling, LIVEKIT_API_KEY: LK_KEY, LIVEKIT_API_SECRET: LK_SECRET });
   await ctl("clear");
   clients = {};
@@ -216,6 +225,16 @@ try {
     raw("joining: ms", { exit: r.ms, leave: r.leaves, frames: r.seen.v1.frames, log: r.lines });
     await ctl("set", {});
     out.joining = { exit: r.exit, within: r.ms < 3000 ? "3 s" : `${Math.round(r.ms / 1000)} s`, answer: mask(await Promise.race([answer, sleep(1000).then(() => "no answer")])), frames: r.seen.v1.frames.map((f) => f.f), saved: saved(), toolsLeft: r.left.length };
+  }
+
+  if (wanted("extracting")) {
+    clean();
+    await start(["v1"]);
+    const answer = play("v1", [SLOW]).then(() => "200", (e) => /: (\d+ .*)/.exec(String(e))?.[1] ?? "no answer");
+    const pids = await until(async () => { const p = extractions(); return p.length && p; }, "extraction");
+    const r = await stopWith(EVENTS[0], clients, pids);
+    raw("extracting: ms", { exit: r.ms, toolsGone: r.toolsGone, leave: r.leaves, frames: r.seen.v1.frames, log: r.lines });
+    out.extracting = { exit: r.exit, within: r.ms < 3000 ? "3 s" : `${Math.round(r.ms / 1000)} s`, answer: mask(await Promise.race([answer, sleep(1000).then(() => "no answer")])), frames: r.seen.v1.frames.map((f) => f.f), saved: saved(), toolsLeft: container ? r.left.length : "not compared" };
   }
 
   if (wanted("two")) {

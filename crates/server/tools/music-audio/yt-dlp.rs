@@ -10,6 +10,8 @@
 //! Video ids: see signal.rs for tones. An id starting with `fail` has
 //! metadata but fails to play the way yt-dlp reports a removed video.
 //! An id starting with `x` breaks as broken.rs says.
+//! The metadata of an id starting with `slow` takes two minutes; a console
+//! event does not end it, so that the server has to.
 //! With MUSIC_AUDIO_ARGV_LOG set, every invocation's arguments are
 //! appended to that file as one JSON array per line.
 
@@ -122,6 +124,21 @@ fn break_off(b: Broken) -> ! {
     broken::end(b.n)
 }
 
+#[cfg(windows)]
+fn ignore_console_events() {
+    extern "system" fn handled(_: u32) -> i32 {
+        1
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+    }
+    unsafe { SetConsoleCtrlHandler(handled, 1) };
+}
+
+#[cfg(not(windows))]
+fn ignore_console_events() {}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Ok(path) = std::env::var("MUSIC_AUDIO_ARGV_LOG")
@@ -149,6 +166,10 @@ fn main() {
         eprintln!("ERROR: [generic] Unsupported URL: {target}");
         std::process::exit(1);
     };
+    if !play && id.starts_with("slow") {
+        ignore_console_events();
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
     if !play {
         match metadata(id) {
             Some(line) => println!("{line}"),

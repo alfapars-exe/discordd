@@ -247,7 +247,7 @@ On Linux the server, LiveKit and the listener share one network namespace, so "a
 ### Differences for plan section 20
 
 - On Windows a lookup that fails for the moment (GetAddrInfoW, WSATRY_AGAIN) is asked once more, as Go does (net/lookup_windows.go:127-133, dnsconfig_windows.go:16-17), since step 15: the URL guard, `gohttp`, Klipy and the LiveKit socket (`gohttp::resolve`; test `a_lookup_that_failed_for_the_moment_is_asked_once_more_on_windows`). Before that one of about 45 Rust runs lost a track to "DNS lookup failed" and none of about 55 of Go; that its error was WSATRY_AGAIN is likely, not shown. The database's lookups (`db.rs`, `pgconn.rs`) still ask once.
-- A yt-dlp metadata run whose child process outlives it and holds its outputs: Go gives the pipes up after 5 s (WaitDelay, music_bot_metadata.go:185, 354), Rust waits until they close. From reading.
+- A yt-dlp metadata run whose child process outlives it and holds its outputs: both servers give the pipes up 5 s after the exit or the kill (WaitDelay, music_bot_metadata.go:185, 354), in the search too, and go on with what was read (`outputs_held_after_the_exit_are_given_up`, `outputs_held_after_the_kill_are_given_up`). On Windows Rust's reading thread stays until the pipe closes.
 - A queued Play is answered later in Rust, see "Linux" above.
 - On Windows ffmpeg runs further ahead of the bot. Its pipe takes less in Go than in Rust: when A was cut by the seek the test's ffmpeg was 13 to 14 pages ahead of the bot with Go (about 5 KB) and 147 with Rust, which is as far as its own pace lets it. On Linux both are at 148. Nothing outside shows it: a seek, skip or stop throws the pages away.
 
@@ -442,11 +442,14 @@ The script stops the server while a bot plays (Windows: Ctrl+Break and Ctrl+C by
 | frames | `music_bot_state` with the song back at the head of the queue, twice; nothing after it | the same |
 | saved queue, state after the next start | the interrupted song first, `repeat` kept | the same |
 | stopped while paused | the same as above | the same |
-| stopped while the join waits for LiveKit's answer | exits after 60 s | exits after 60 s |
+| stopped while the join waits for LiveKit's answer | still running when the script stopped looking, after 60 s | the same |
+| stopped while yt-dlp fetches the metadata | 0; Windows 55 ms, Linux 367 ms; yt-dlp killed, the Play answered 500 ("music extraction interrupted: context canceled" in the log) | the same; 62 ms, 307 ms |
 
 **O1, a difference that was real and is fixed.** `stopAll` ends the context of every song at once and then stops the bots one after another. In Go a song whose bot's turn has not come has *failed* (`context canceled`): `playTrack failed`, `music playback failed`, one `music_bot_error` with reason `unknown`, and the play loop goes on to the next song. The Rust server took the end of the lifetime for the end of the song. It dropped the pipeline without waiting for the tools, logged nothing, and with `repeat all` put the interrupted song at the end of the saved queue as if it had been played. Now the song's token is a child of the lifetime's (`CancelToken::child`), and the pipeline is awaited (`the_end_of_the_music_lifetime_fails_the_song`).
 
 With two bots Go's own queue moves on: the second bot can lose the interrupted song from its saved queue (`repeat off`, Go: 5 of 6 rounds on Windows, 6 of 6 on Linux; Rust: 2 and 6 of 6). How far it gets is a race in both servers; the script checks that every outcome is one that main.go's order allows. The first bot kept its queue in all rounds.
+
+**A Go defect that is kept.** A LiveKit that accepts the signal socket and then never sends its join answer holds the stop of either server, with no end that was seen: the join does not look at the end of the bot's lifetime while it waits.
 
 Differences: `music playback failed` is on stderr too in Rust, in app_logs only in Go; on Windows one tool was still seen for a moment when the server had gone, in either server (the console event reaches the tools by themselves).
 
@@ -523,9 +526,9 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 **Limits of the measurement.** A position is heard to 100 ms, so "no gap and no repeated frame" across a pause or a seek is shown to 200 ms, plus zero lost packets at the receiver; that each 20 ms frame is written exactly once follows from the code (a frame waits in the pause gate and is written after the resume), as in Go.
 
-**What leaves the machine.** Both servers resolve `www.youtube.com` through the system resolver before a track plays (the URL guard, no override in either server). Nothing connects to YouTube: yt-dlp is the stand-in, and LiveKit is a container on 127.0.0.1.
+**What leaves the machine.** Both servers resolve `www.youtube.com` through the system resolver before a track plays (the URL guard, no override in either server). Nothing connects to YouTube: yt-dlp is the stand-in, and LiveKit is a container on 127.0.0.1. Without TURN or `rtc.stun_servers` in its configuration LiveKit names public STUN servers (Google's, Twilio's) and both bots ask them, which the runs before step 15's review did; the scripts now refuse such a LiveKit (`livekit-local.mjs`).
 
-**The LiveKit container** (`hichat-musictest-livekit`, our own keys, dev mode, 127.0.0.1 only): `LIVEKIT_CONFIG` with `port: 17880`, `rtc: {tcp_port: 17881, udp_port: 17882, node_ip: 127.0.0.1, use_external_ip: false}` and one key pair, published as `-p 127.0.0.1:17880:17880 -p 127.0.0.1:17881:17881 -p 127.0.0.1:17882:17882/udp`; for `music-join.mjs` only 17880 is published and `rtc.use_ice_lite: true` is added.
+**The LiveKit container** (`hichat-musictest-livekit`, our own keys, dev mode, 127.0.0.1 only): `LIVEKIT_CONFIG` with `port: 17880`, `rtc: {tcp_port: 17881, udp_port: 17882, node_ip: 127.0.0.1, use_external_ip: false, stun_servers: ["127.0.0.1:17889"]}` (nobody listens there) and one key pair, published as `-p 127.0.0.1:17880:17880 -p 127.0.0.1:17881:17881 -p 127.0.0.1:17882:17882/udp`; for `music-join.mjs` only 17880 is published and `rtc.use_ice_lite: true` is added.
 
 ## What the tests reach, and what they do not
 

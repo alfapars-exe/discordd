@@ -123,7 +123,7 @@ fn trim_space(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/// The copy of a child's stderr into its tail.
+/// The copy of a child's output, while it runs.
 pub(super) struct TailCopy {
     /// Set at the end of the pipe.
     done: Arc<AtomicBool>,
@@ -827,8 +827,8 @@ mod tests {
         assert!(gone(alive).await);
     }
 
-    /// A song whose context has ended starts neither tool, or not the
-    /// second one (os/exec exec.go, Start).
+    /// A song whose context has ended starts neither tool (os/exec exec.go,
+    /// Start).
     #[tokio::test]
     async fn no_tool_starts_after_the_songs_end() {
         let ended = CancelToken::default();
