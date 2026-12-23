@@ -797,6 +797,66 @@ mod tests {
         assert!(took < Duration::from_secs(4), "write: {took:?}");
     }
 
+    /// A locked table costs the writes their two seconds and the pool
+    /// nothing; the writes that were reported as failed do not follow later.
+    #[tokio::test]
+    async fn a_locked_table_does_not_eat_the_pool() {
+        use sqlx::Connection;
+        let tables = "
+            CREATE TABLE users (id text, deleted_at timestamptz);
+            CREATE TABLE app_logs (id bigserial, level text, category text, user_id text,
+                server_id text, message text, metadata text, created_at timestamptz,
+                request_id text, event_code text, component text, error_kind text,
+                occurrence_count bigint, last_seen_at timestamptz)";
+        let Some((pool, mut beside)) = crate::db::tests::schema(2, tables).await else {
+            return;
+        };
+        let log = AppLog::start(pool.clone());
+        log.stop().await;
+        let write = async || {
+            let pending = Pending {
+                entry: Row_ {
+                    level: Level::Error,
+                    category: "general".into(),
+                    user_id: None,
+                    server_id: None,
+                    message: "m".into(),
+                    metadata: String::new(),
+                    created_at: "2026-01-01 00:00:00".into(),
+                    last_seen_at: "2026-01-01 00:00:00".into(),
+                    request_id: String::new(),
+                    event_code: String::new(),
+                    component: String::new(),
+                    error_kind: String::new(),
+                    occurrence_count: 1,
+                },
+                metadata: BTreeMap::new(),
+            };
+            flush(&log.inner, vec![pending], WRITE_TIMEOUT).await;
+        };
+        write().await;
+        let mut lock = beside.begin().await.unwrap();
+        let sql = "LOCK TABLE app_logs";
+        sqlx::raw_sql(sql).execute(&mut *lock).await.unwrap();
+        for _ in 0..3 {
+            write().await;
+        }
+        assert_eq!(log.inner.counters.write_failures.load(Ordering::SeqCst), 3);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let both = async { tokio::join!(pool.acquire(), pool.acquire()) };
+        let both = tokio::time::timeout(Duration::from_secs(1), both).await;
+        drop(both.expect("both places"));
+        lock.rollback().await.unwrap();
+        write().await;
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM app_logs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 2);
+        pool.close().await;
+        crate::db::tests::drop_schema(beside).await;
+    }
+
     #[test]
     fn secret_keys() {
         assert!(is_secret_key("Pass_word"));

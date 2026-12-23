@@ -35,11 +35,15 @@
 //! pool's options and closed right after, as pgx dials one for its
 //! CancelRequest: it does not wait for a free pool slot, so an exhausted
 //! pool cannot hold the cancel back. The price is one
-//! `SELECT pg_backend_pid()` when a session takes its connection (sqlx
-//! gives a connection no identity to remember its id by), and the cancel's
-//! connection is a full session (it counts against max_connections, where a
-//! CancelRequest does not). A worker's batch pays that round trip once per
-//! run of calls (`CallCtx`), not once per call.
+//! `SELECT pg_backend_pid()` when the server's pool opens a connection
+//! (`pgconn::validated`; on any other pool, when a session takes one), and
+//! the cancel's connection is a full session (it counts against
+//! max_connections, where a CancelRequest does not).
+//!
+//! A statement cut off without a session (`db::within`, a dropped request)
+//! ends here as well: its connection goes back to the pool, does not answer
+//! within a second and is closed the same way (`RETURN_LIMIT` in
+//! `vendor/sqlx-core`). So it is cancelled a second later than Go's.
 
 use crate::shutdown::Cancel;
 use sqlx::pool::PoolConnection;
@@ -81,6 +85,9 @@ impl Session {
             self.conn = Some(self.pool.acquire().await?);
         }
         let conn = self.conn.as_mut().expect("taken above");
+        if self.pid.is_none() && conn.tag() != 0 {
+            self.pid = Some(conn.tag());
+        }
         if self.pid.is_none() {
             self.pid = Some(
                 sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -197,8 +204,7 @@ async fn run_on<T, E: From<sqlx::Error>>(
 /// Once it has ended, the call in flight fails with pgconn's text and is
 /// cancelled on the server, and every later one is refused with ctx.Err().
 ///
-/// Calls that follow each other share one connection, so a batch asks for
-/// its backend's id once and not once per call. The connection goes back to
+/// Calls that follow each other share one connection. The connection goes back to
 /// the pool when the context is dropped, when a call fails, and before
 /// anything that is not a call (`release`, `alive`): Go holds none there,
 /// and work that takes a second connection while holding this one could
@@ -271,8 +277,15 @@ impl<'a> CallCtx<'a> {
 /// the backend `pid` (when known) is cancelled over a connection of its
 /// own, what the server still sends is read, and the connection is closed.
 pub(crate) fn close_abandoned(pool: &PgPool, conn: PoolConnection<Postgres>, pid: Option<i32>) {
-    let raw = conn.detach();
-    let options = pool.connect_options();
+    close_in_background(pool.connect_options(), conn.detach(), pid);
+}
+
+/// The same for a connection that has left its pool.
+pub(crate) fn close_in_background(
+    options: Arc<PgConnectOptions>,
+    raw: PgConnection,
+    pid: Option<i32>,
+) {
     match tokio::runtime::Handle::try_current() {
         Ok(rt) => {
             rt.spawn(bounded(CLOSE_LIMIT, close_cancelled(options, raw, pid)));

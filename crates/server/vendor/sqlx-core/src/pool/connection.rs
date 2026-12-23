@@ -1,6 +1,7 @@
 use std::fmt::{self, Debug, Formatter};
 use std::future::{self, Future};
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicI32, Ordering}; // HiChat
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,11 @@ use crate::pool::options::PoolConnectionMetadata;
 
 const CLOSE_ON_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// HiChat: how long a returned connection may take to answer. One whose
+/// statement was dropped answers only when that statement ends, and keeps its
+/// place in the pool until then.
+const RETURN_LIMIT: Duration = Duration::from_secs(1);
+
 /// A connection managed by a [`Pool`][crate::pool::Pool].
 ///
 /// Will be returned to the pool on-drop.
@@ -27,6 +33,7 @@ pub struct PoolConnection<DB: Database> {
 pub(super) struct Live<DB: Database> {
     pub(super) raw: DB::Connection,
     pub(super) created_at: Instant,
+    pub(super) tag: Arc<AtomicI32>, // HiChat: PoolConnectionMetadata::tag
 }
 
 pub(super) struct Idle<DB: Database> {
@@ -121,6 +128,12 @@ impl<DB: Database> PoolConnection<DB> {
     /// If you don't want to impact the pool's capacity, use [`.detach()`][Self::detach] instead.
     pub fn leak(mut self) -> DB::Connection {
         self.take_live().raw
+    }
+
+    /// HiChat: `PoolConnectionMetadata::tag`.
+    pub fn tag(&self) -> i32 {
+        let live = self.live.as_ref().expect(EXPECT_MSG);
+        live.tag.load(Ordering::Relaxed)
     }
 
     fn take_live(&mut self) -> Live<DB> {
@@ -242,11 +255,16 @@ impl<DB: Database> DerefMut for Idle<DB> {
 }
 
 impl<DB: Database> Floating<DB, Live<DB>> {
-    pub fn new_live(conn: DB::Connection, guard: DecrementSizeGuard<DB>) -> Self {
+    pub fn new_live(
+        conn: DB::Connection,
+        guard: DecrementSizeGuard<DB>,
+        tag: Arc<AtomicI32>,
+    ) -> Self {
         Self {
             inner: Live {
                 raw: conn,
                 created_at: Instant::now(),
+                tag,
             },
             guard,
         }
@@ -311,7 +329,18 @@ impl<DB: Database> Floating<DB, Live<DB>> {
         // returned to the pool; also of course, if it was dropped due to an error
         // this is simply a band-aid as SQLx-next connections should be able
         // to recover from cancellations
-        if let Err(error) = self.raw.ping().await {
+        // HiChat: within RETURN_LIMIT.
+        let Ok(answer) = crate::rt::timeout(RETURN_LIMIT, self.raw.ping()).await else {
+            let meta = self.metadata();
+            let Floating { inner, guard } = self;
+            let abandoned = guard.pool.options.on_abandoned.clone();
+            drop(guard);
+            if let Some(callback) = abandoned {
+                callback(inner.raw, meta);
+            }
+            return false;
+        };
+        if let Err(error) = answer {
             tracing::warn!(
                 %error,
                 "error occurred while testing the connection on-release",
@@ -353,6 +382,7 @@ impl<DB: Database> Floating<DB, Live<DB>> {
         PoolConnectionMetadata {
             age: self.created_at.elapsed(),
             idle_for: Duration::ZERO,
+            tag: Arc::clone(&self.tag),
         }
     }
 }
@@ -402,6 +432,7 @@ impl<DB: Database> Floating<DB, Idle<DB>> {
             // https://github.com/launchbadge/sqlx/issues/1912
             age: now.saturating_duration_since(self.created_at),
             idle_for: now.saturating_duration_since(self.idle_since),
+            tag: Arc::clone(&self.tag),
         }
     }
 }

@@ -521,6 +521,78 @@ pub(crate) mod tests {
             .connect_lazy_with(options)
     }
 
+    /// The server's own pool on a new schema of the test database, holding
+    /// what `tables` makes, or None when HICHAT_E2E_POSTGRES_DSN is not set.
+    /// The connection beside it stays outside the pool; `drop_schema` ends
+    /// the test.
+    pub(crate) async fn schema(
+        max_open: u32,
+        tables: &'static str,
+    ) -> Option<(PgPool, sqlx::PgConnection)> {
+        let dsn = std::env::var("HICHAT_E2E_POSTGRES_DSN").ok()?;
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let name = format!("unit_{}_{nanos}", std::process::id());
+        let options: PgConnectOptions = dsn.parse().unwrap();
+        let options = options.options([("search_path", &name)]);
+        let mut beside = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        let sql = format!("CREATE SCHEMA {name}; {tables}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut beside)
+            .await
+            .unwrap();
+        let pool = new_pool(options, max_open, max_open, Duration::from_secs(60));
+        Some((pool, beside))
+    }
+
+    pub(crate) async fn drop_schema(mut beside: sqlx::PgConnection) {
+        let sql = "DO $$ BEGIN EXECUTE 'DROP SCHEMA ' || current_schema() || ' CASCADE'; END $$";
+        sqlx::raw_sql(sql).execute(&mut beside).await.unwrap();
+    }
+
+    /// Statements cut off by a plain time limit while a table is locked: none
+    /// keeps its place in the pool, and none stays on the server. A
+    /// transaction cut off lets go of its locks too.
+    #[tokio::test]
+    async fn a_cut_statement_gives_its_place_back() {
+        let tables = "CREATE TABLE a (n int); CREATE TABLE b (n int)";
+        let Some((pool, mut beside)) = schema(2, tables).await else {
+            return;
+        };
+        let mut lock = beside.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE a")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let cut = within(Duration::from_millis(300), "late".to_string(), async {
+                let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+                for sql in ["INSERT INTO b VALUES (1)", "INSERT INTO a VALUES (1)"] {
+                    let done = sqlx::query(sql).execute(&mut *tx).await;
+                    done.map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            });
+            assert_eq!(cut.await, Err("late".to_string()));
+        }
+        // The return takes a second at most, the cancel follows it.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE relation IN ('a'::regclass, 'b'::regclass)
+             AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+        assert_eq!(held, 0, "still on the server");
+        let both = async { tokio::join!(pool.acquire(), pool.acquire()) };
+        let (one, two) = tokio::time::timeout(Duration::from_secs(1), both)
+            .await
+            .expect("both places");
+        assert!(one.unwrap().tag() != 0 && two.unwrap().tag() != 0);
+        lock.rollback().await.unwrap();
+        drop_schema(beside).await;
+    }
+
     /// How long `work` takes on a database that never answers, by a clock
     /// that moves by itself. Half an hour stands for "for good".
     pub(crate) async fn unanswered<T>(work: impl AsyncFnOnce(PgPool) -> T) -> (T, Duration) {

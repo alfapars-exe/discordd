@@ -4,12 +4,14 @@
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
+use sqlx::Row;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpSocket, TcpStream};
@@ -56,13 +58,32 @@ pub async fn validate(
     ask(settings(options.get_host(), options.get_port()), conn).await
 }
 
-/// The same for every connection of a pool with `options`.
+/// The same for every connection of a pool with `options`. Each also learns
+/// its backend's id (its tag), and one that comes back to the pool with a
+/// statement still running is closed as pgx closes it (`export/pgcancel.rs`).
+///
+/// The id is kept, so the backend must be the connection's own: a pooler
+/// that lends one per transaction could cancel somebody else's statement. No
+/// server runs behind one, its ownership is a lock of the session
+/// (`owner.rs`).
 pub fn validated(pool: PgPoolOptions, options: &PgConnectOptions) -> PgPoolOptions {
     let settings = settings(options.get_host(), options.get_port());
-    match settings.unwanted {
-        None => pool,
-        Some(_) => pool.after_connect(move |conn, _| Box::pin(ask(settings, conn))),
-    }
+    let options = Arc::new(options.clone());
+    pool.after_connect(move |conn, meta| {
+        Box::pin(async move {
+            ask(settings, conn).await?;
+            // Without it a statement is only abandoned.
+            let id = sqlx::raw_sql("SELECT pg_backend_pid()").fetch_one(conn);
+            if let Ok(pid) = id.await.and_then(|row| row.try_get(0)) {
+                meta.tag.store(pid, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    })
+    .on_abandoned(move |conn, meta| {
+        let pid = Some(meta.tag.load(Ordering::Relaxed)).filter(|pid| *pid != 0);
+        crate::export::pgcancel::close_in_background(options.clone(), conn, pid);
+    })
 }
 
 async fn ask(settings: Settings, conn: &mut PgConnection) -> Result<(), sqlx::Error> {

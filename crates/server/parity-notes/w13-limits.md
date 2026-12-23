@@ -35,7 +35,28 @@ numbers. "Fixed" is a difference this branch removed.
 Where the work follows a commit in a request, the request now gives its
 connection back first and the work takes one from the pool, as in Go. Cutting a
 statement off on a held connection frees nobody: the next statement on it waits
-for the old answer.
+for the old answer. That second connection can fail too, and what is stored
+then stays the answer: a friend request still answers and sends its event, a
+direct message still answers, a role change answers with the profile redacted.
+Go treats each of these steps as best effort. Only a join ends with `failed to
+get server`, as in Go.
+
+**A statement cut off by a plain timeout** (`db::within`, `tokio::time::timeout`,
+a request that was dropped). sqlx takes the connection back and waits, without
+a limit, for the abandoned statement; with a locked table each such statement
+took a place in the pool until the lock was gone. The patched pool now waits
+one second (`RETURN_LIMIT`, `vendor/README.md`), gives the place up and hands
+the connection to `export/pgcancel.rs`, which cancels the statement on the
+server and closes it, as pgx's asyncClose does. This is in the pool and not at
+the call sites, so no place can be forgotten. One case is left out: a
+connection older than 30 minutes is closed without the cancel, and the server
+finds out when the statement ends.
+
+The voice access recheck reads the permissions of a channel in three
+statements whatever the number of its sessions (`bulk_perms`, Go's
+`ResolveChannelPermissionsBulkFresh`). One by one, a full channel on a slow
+link ran out of the five seconds, and then nobody was removed. It has a
+connection of its own; its callers give theirs back first.
 
 The session writer is `src/auth/touch.rs`: one pending touch per session, 1024
 at most, dropped ones counted and reported once a minute, five seconds for the
@@ -54,8 +75,8 @@ A pool wait that ran out is now logged as `context deadline exceeded`
 | the 5 s of presence and typing callbacks (`init_callbacks.go`): the read in flight is logged as failed | the callback ends without a record (`hub/presence.rs`, `hub/inbound.rs`) | log only |
 | the AFK sweep's 10 s (`voice_lifecycle.go:856`): the read in flight fails, the users found so far are still removed | the pass is dropped (`voice/lifecycle.rs`) | they are removed by the next pass, 30 s later |
 | the 10 s of a server mute attempt (`voice_lifecycle.go:597`) are logged by the call in flight | dropped silently when muting; retried alike when unmuting | log only |
-| pgx cancels a statement on the server when its limit passes | where the limit is a plain timeout, the statement is only abandoned: the two mails, `audit.rs`, `admin/applog.rs`, the channel recovery at the start. The session writer and the workers cancel it (`export/pgcancel.rs`) | once the lock clears, a mail, an audit entry or a log row that was reported as failed is written after all; the recovery is a transaction and rolls back |
-| the voice access recheck (`voice_state.go:1023`) takes a connection of its own | it can run on its caller's (`bulk_perms`) | past the limit, the caller's next statement waits for the old answer |
+| pgx cancels a statement on the server and closes its connection the moment its limit passes | the same a second later where the limit is a plain timeout or the request was dropped (below); at once in the session writer and the workers (`export/pgcancel.rs`) | for that second the statement can still succeed although it was reported as failed, and it keeps its place in the pool |
+| the permission for a server mute or a disconnect is read holding `s.mu` (`voice_admin.go:51,831`) | read without the lock, then checked against the session, channel and generation; a target that moved is checked again in the new channel (`lock_permitted`) | none: the same answers, inside the same five seconds |
 | `queue_wake.go`: a lost LISTEN connection is opened again after the back-off, 1 s doubling to 32 s | sqlx opens it at once, then the same back-off (`hub/waker.rs`) | a little sooner |
 | the pool wait: the request's context | 30 s (`WAIT_LIMIT`; `w13-pg-pem.md`) | |
 | no limit on the Hetzner request; the server's 15 s write deadline makes a later answer unsendable | 15 s (`HETZNER_LIMIT`, `admin/livekit.rs`) | none |
@@ -137,6 +158,9 @@ Unit tests with a database that takes the login and never answers, on a clock
 that moves by itself: opening, the ownership reclaim, the channel recovery, the
 listeners of a pin, a cosmetics broadcast, the mails, a removal and a mute, the
 session writer, the stop of the audit and of the application log. The animated
-image has a test with a deadline already past. The missed ticks and the two new
+image has a test with a deadline already past. With `HICHAT_E2E_POSTGRES_DSN`
+set, against PostgreSQL 18: cut statements and a locked `app_logs` leave the
+pool whole and nothing on the server; three statements for a channel of 41; a
+target that moves while its permission is read. Without it those pass unrun. The missed ticks and the two new
 log records have none. The stalls themselves were not replayed on the Go
 server.
