@@ -17,10 +17,14 @@ pub mod ctx;
 pub mod gohttp;
 #[path = "../../src/gojson.rs"]
 pub mod gojson;
+#[path = "../../src/gotime.rs"]
+pub mod gotime;
 #[path = "../../src/msgextras/gourl.rs"]
 pub mod gourl;
 #[path = "../../src/music/lk/mod.rs"]
 pub mod lk;
+#[path = "../../src/localtime.rs"]
+pub mod localtime;
 #[path = "../../src/voice/wire.rs"]
 pub mod wire;
 
@@ -47,6 +51,14 @@ pub mod voice {
     impl Voice {
         pub fn music_room_key(&self, _room: &str) -> Result<(String, u32), String> {
             Err("no voice service in the listener".to_string())
+        }
+    }
+}
+
+pub mod admin {
+    pub mod applog {
+        pub fn safe_log_string(s: &str, max: usize) -> String {
+            s.chars().take(max).collect()
         }
     }
 }
