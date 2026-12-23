@@ -7,7 +7,7 @@
 // edit invalidates all permissions and rechecks every voice session. A
 // request must not need a second pooled connection for that recheck while it
 // still holds its own: with three connections, three such requests would
-// wait on each other until the pool's acquire timeout (10 s), the rechecks
+// wait on each other until the recheck's own limit (5 s), the rechecks
 // would be skipped with "voice permission recheck failed", and the member
 // would stay in the channel until some later recheck.
 // Expected on both servers: every edit answers 200 well inside the timeout,
@@ -79,9 +79,9 @@ try {
   const answers = await Promise.all([...extra.map((r) => patch(r, VIEW)), patch("conn", VIEW)]);
   const elapsed = Date.now() - started;
   out.statuses = answers.map((r) => r.status);
-  // The pool's acquire timeout is 10 s: a request that had to wait for a
-  // second connection would take at least that long.
-  out.insideTimeout = elapsed < 8000;
+  // A request that had to wait for a second connection would take at least
+  // the recheck's 5 s.
+  out.insideTimeout = elapsed < 4500;
   if (!out.insideTimeout) process.stderr.write(`role edits took ${elapsed} ms\n`);
   await sleep(1500);
   out.afterEdits = await states();
