@@ -323,6 +323,12 @@ impl PeerConnectionEventHandler for Handler {
         if event.candidate.protocol == RTCIceProtocol::Tcp {
             return;
         }
+        // Without an interface of a family webrtc-rs offers the socket's
+        // own `::` or `0.0.0.0`; pion offers an interface's address or none.
+        let addr = event.candidate.address.parse::<std::net::IpAddr>();
+        if addr.is_ok_and(|a| a.is_unspecified()) {
+            return;
+        }
         let Ok(init) = event.candidate.to_json() else {
             return;
         };
@@ -1107,16 +1113,21 @@ mod tests {
     }
 
     /// A TCP candidate of our own does not leave (webrtc
-    /// networktype.go:12-19), a UDP one does.
+    /// networktype.go:12-19), nor one without an address; a UDP one does.
     #[tokio::test]
     async fn tcp_candidates_are_not_sent() {
         let (t, seen) = transport().await;
         let h = Handler(t.shared.clone());
-        for (protocol, sent) in [(RTCIceProtocol::Tcp, 0), (RTCIceProtocol::Udp, 1)] {
+        for (protocol, address, sent) in [
+            (RTCIceProtocol::Tcp, "127.0.0.1", 0),
+            (RTCIceProtocol::Udp, "::", 0),
+            (RTCIceProtocol::Udp, "0.0.0.0", 0),
+            (RTCIceProtocol::Udp, "127.0.0.1", 1),
+        ] {
             let candidate = RTCIceCandidate {
                 protocol,
                 foundation: "1".into(),
-                address: "127.0.0.1".into(),
+                address: address.into(),
                 port: 9,
                 component: 1,
                 typ: RTCIceCandidateType::Host,

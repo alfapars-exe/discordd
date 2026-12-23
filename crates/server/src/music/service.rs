@@ -2763,7 +2763,12 @@ impl Service {
         );
         const GUARD_TIMEOUT: Duration = Duration::from_secs(5);
         let guard_started = std::time::Instant::now();
-        let guard = metadata::validate_url_network(&track.url, GUARD_TIMEOUT).await;
+        // The guard's context ends with the music lifetime, whose end is
+        // looked at below, whatever the guard said.
+        let guard = tokio::select! {
+            r = metadata::validate_url_network(&track.url, GUARD_TIMEOUT) => r,
+            _ = self.lifetime.cancelled() => Ok(()),
+        };
         let guard_timed_out = guard_started.elapsed() >= GUARD_TIMEOUT;
         let picked = {
             let st = bot.st();
@@ -2808,19 +2813,34 @@ impl Service {
                 message: "music bot is not connected to LiveKit".into(),
             });
         };
-        let cancel = CancelToken::default();
+        self.play_in(room, bot, track, offset).await
+    }
+
+    /// playTrack from its context on.
+    async fn play_in(
+        &self,
+        room: Arc<dyn MediaRoom>,
+        bot: &Arc<Bot>,
+        track: &Track,
+        offset: Duration,
+    ) -> Result<(), Failure> {
+        // ctx, cancel := context.WithCancel(lifetime): StopAll ends every
+        // song at once, before the bots are marked as stopping one after the
+        // other. A song that ends so has failed (`context canceled`), as in
+        // Go, and the play loop goes on until its bot's turn comes.
+        let cancel = self.lifetime.child();
         bot.st().cancel = Some(cancel.clone());
         let ctl = PlaybackCtl {
             cancel: cancel.clone(),
             bot: bot.clone(),
             service: self.me.clone(),
         };
-        let lifetime = self.lifetime.clone();
         // safePlay: a panic in one track is a counted failure, not the end
         // of the play loop.
         let play = std::panic::AssertUnwindSafe(room.play(track, offset.as_secs(), ctl));
-        let result = tokio::select! {
-            r = futures_util::FutureExt::catch_unwind(play) => r.unwrap_or_else(|panic| {
+        let result = futures_util::FutureExt::catch_unwind(play)
+            .await
+            .unwrap_or_else(|panic| {
                 let text = panic
                     .downcast_ref::<&str>()
                     .map(|s| s.to_string())
@@ -2836,9 +2856,7 @@ impl Service {
                     deadline: false,
                     message: format!("playTrack panic: {text}"),
                 })
-            }),
-            _ = lifetime.cancelled() => Ok(()),
-        };
+            });
         let (skipped, stopped) = {
             let mut st = bot.st();
             st.cancel = None;
@@ -4242,6 +4260,71 @@ mod tests {
                 "livekit connect failed: livekit connect: context canceled"
             ),
             _ => panic!("the attempt must fail"),
+        }
+    }
+
+    /// A room whose song ends with its context, as pipeline::play does, and
+    /// notes that it was awaited to the end (the tools are reaped there).
+    struct Cancelled(Arc<AtomicBool>);
+
+    impl MediaRoom for Cancelled {
+        fn play<'a>(
+            &'a self,
+            _: &'a Track,
+            _: u64,
+            ctl: PlaybackCtl,
+        ) -> super::super::BoxFut<'a, Result<(), super::super::metadata::Failure>> {
+            Box::pin(async move {
+                ctl.cancel.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                self.0.store(true, Ordering::SeqCst);
+                Err(Failure {
+                    reason: Reason::Unknown,
+                    deadline: false,
+                    message: "context canceled".into(),
+                })
+            })
+        }
+        fn output(&self) -> super::super::pipeline::TrackOut {
+            unreachable!("play is overridden")
+        }
+        fn disconnect(&self) -> super::super::BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+        fn pub_sid(&self) -> String {
+            "TR_cancelled".into()
+        }
+    }
+
+    /// StopAll ends every song at once. One whose bot is not being stopped
+    /// yet has failed; it has not been played to its end, which would make
+    /// `repeat` queue it again (music_bot_pipeline.go: only skipFlag,
+    /// stopFlag and stopping make playTrack return nil).
+    #[tokio::test]
+    async fn the_end_of_the_music_lifetime_fails_the_song() {
+        for stopping in [false, true] {
+            let service = service_with(Arc::new(WaitingMedia)).await;
+            let bot = Arc::new(Bot::new("chan", "srv"));
+            let reaped = Arc::new(AtomicBool::new(false));
+            let room = Arc::new(Cancelled(reaped.clone()));
+            let (s2, b2) = (service.clone(), bot.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                b2.stopping.store(stopping, Ordering::SeqCst);
+                s2.lifetime.cancel();
+            });
+            let r = tokio::time::timeout(
+                Duration::from_secs(5),
+                service.play_in(room, &bot, &Track::default(), Duration::ZERO),
+            )
+            .await
+            .expect("the lifetime must end the song");
+            assert_eq!(r.is_ok(), stopping);
+            if let Err(e) = r {
+                assert_eq!(e.message, "context canceled");
+            }
+            assert!(reaped.load(Ordering::SeqCst), "the pipeline was dropped");
+            assert!(bot.st().cancel.is_none());
         }
     }
 

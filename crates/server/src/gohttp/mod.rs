@@ -27,6 +27,7 @@ mod transport;
 
 #[cfg(windows)]
 pub use transport::fail_fast_on_loopback;
+pub(crate) use transport::resolve;
 pub use transport::{Body, DialFn, ProxySource, Transport, default_dial};
 
 use crate::msgextras::gourl::Url;

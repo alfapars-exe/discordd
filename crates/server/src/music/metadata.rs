@@ -429,7 +429,12 @@ fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
     };
     let mut out = child.stdout.take().expect("stdout");
     let mut err = child.stderr.take().expect("stderr");
+    // Closed when both readers are through, which is when the tool has ended
+    // (or has closed its outputs, or a child of its holds them on).
+    let (out_open, closed) = std::sync::mpsc::channel::<()>();
+    let err_open = out_open.clone();
     let out_thread = std::thread::spawn(move || {
+        let _open = out_open;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 16 << 10];
         let mut overflow = false;
@@ -448,6 +453,7 @@ fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
         (buf, overflow)
     });
     let err_thread = std::thread::spawn(move || {
+        let _open = err_open;
         let mut tail: Vec<u8> = Vec::new();
         let mut line: Vec<u8> = Vec::new();
         let mut saw = false;
@@ -474,8 +480,13 @@ fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
         saw |= partial_diagnostic(&line);
         (crate::gojson::go_lossy(&tail), saw)
     });
+    // cmd.Wait returns when the tool ends: no fixed poll, which would hold
+    // every answer up to its interval. std has no wait with a deadline, so
+    // the end of the outputs announces the exit, which follows at once.
     let deadline = std::time::Instant::now() + timeout;
+    let _ = closed.recv_timeout(timeout);
     let mut timed_out = false;
+    let mut pause = Duration::from_micros(100);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
@@ -485,7 +496,8 @@ fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
                     let _ = child.kill();
                     break child.wait().ok();
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
             }
             Err(_) => break None,
         }
@@ -969,13 +981,10 @@ fn validate_url_path(host: &str, path: &str) -> Result<(), MusicErr> {
 pub async fn validate_url_network(raw: &str, timeout: Duration) -> Result<(), MusicErr> {
     let host = validate_url_syntax(raw)?;
     let lookup = tokio::task::spawn_blocking(move || {
-        use std::net::ToSocketAddrs;
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             return Ok(vec![ip]);
         }
-        (host.as_str(), 0)
-            .to_socket_addrs()
-            .map(|a| a.map(|s| s.ip()).collect::<Vec<_>>())
+        crate::gohttp::resolve(&host, 0).map(|a| a.into_iter().map(|s| s.ip()).collect::<Vec<_>>())
     });
     let ips = match tokio::time::timeout(timeout, lookup).await {
         Ok(Ok(Ok(ips))) => ips,

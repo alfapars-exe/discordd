@@ -22,7 +22,7 @@ use crate::uploads::httpproxy;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{BufRead, ErrorKind, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -421,10 +421,7 @@ pub(super) async fn lookup(host: &str, port: u16, deadline: Instant) -> Found {
                 tokio::spawn(async move {
                     let name = key.clone();
                     let found = tokio::task::spawn_blocking(move || {
-                        (name.0.as_str(), name.1)
-                            .to_socket_addrs()
-                            .map(|a| a.collect::<Vec<SocketAddr>>())
-                            .map_err(|e| e.to_string())
+                        crate::gohttp::resolve(&name.0, name.1).map_err(|e| e.to_string())
                     })
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()));
