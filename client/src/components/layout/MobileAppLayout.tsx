@@ -24,6 +24,11 @@ import MemberList from "./MemberList";
 import SplitPaneContainer from "./SplitPaneContainer";
 import DestinationView from "./DestinationView";
 import { UI_SHELL_V2 } from "../../utils/uiShell";
+import { SHELL_REDESIGN } from "../../utils/uiRedesign";
+import { lazy, Suspense } from "react";
+
+// Redesign-only: the bottom tab bar stays out of the default bundle.
+const MobileTabBar = SHELL_REDESIGN ? lazy(() => import("./MobileTabBar")) : null;
 type MobileAppLayoutProps = {
   sidebarProps: {
     onJoinVoice: (channelId: string) => void;
@@ -100,9 +105,10 @@ function MobileAppLayout({ sidebarProps, sendTyping, sendDMTyping }: MobileAppLa
       <div className="app-body">
         {/* <main> landmark — mirrors AppLayout.tsx desktop. */}
         <main className="main-area">
-          {UI_SHELL_V2 ? <DestinationView sendTyping={sendTyping} sendDMTyping={sendDMTyping} onJoinVoice={sidebarProps.onJoinVoice} onDisconnect={sidebarProps.onDisconnect} /> : <SplitPaneContainer node={layout} sendTyping={sendTyping} sendDMTyping={sendDMTyping} />}
+          {UI_SHELL_V2 ? <DestinationView sendTyping={sendTyping} sendDMTyping={sendDMTyping} onJoinVoice={sidebarProps.onJoinVoice} onDisconnect={sidebarProps.onDisconnect} voiceControls={{ onToggleMute: sidebarProps.onToggleMute, onToggleDeafen: sidebarProps.onToggleDeafen, onToggleScreenShare: sidebarProps.onToggleScreenShare, onDisconnect: sidebarProps.onDisconnect }} /> : <SplitPaneContainer node={layout} sendTyping={sendTyping} sendDMTyping={sendDMTyping} />}
         </main>
       </div>
+      {MobileTabBar && <Suspense fallback={null}><MobileTabBar voice={{ onToggleMute: sidebarProps.onToggleMute, onDisconnect: sidebarProps.onDisconnect }} /></Suspense>}
     </div>
   );
 }
