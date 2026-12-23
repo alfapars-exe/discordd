@@ -350,7 +350,7 @@ async fn run() {
     let (max_open, max_idle) = db::pool_limits(env).unwrap_or_else(|e| db_fatal(&e));
     let idle_timeout = db::max_idle_time(env).unwrap_or_else(|e| db_fatal(&e));
     // The options the ping settled on are what every later connection uses.
-    let (pool, options) = db::open(target, max_open, max_idle, idle_timeout)
+    let (pool, options) = db::open(target, max_open, max_idle, idle_timeout, deadline)
         .await
         .unwrap_or_else(|e| db_fatal(&e));
     // The migration takes its own transaction lock, so two starting servers

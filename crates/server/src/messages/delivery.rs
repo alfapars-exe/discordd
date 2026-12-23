@@ -255,9 +255,10 @@ pub(crate) fn go_float(f: f64) -> String {
 }
 
 /// StartChannelDelivery's startup recovery: no upload of a previous process
-/// can still own a slot, and every event not held by one becomes ready.
+/// can still own a slot, and every event not held by one becomes ready. The
+/// start waits for it, ten seconds at most.
 pub async fn recover(pool: &PgPool) {
-    let result: Result<(), sqlx::Error> = async {
+    let work = async {
         let mut tx = pool.begin().await?;
         sqlx::query("UPDATE channel_attachment_jobs SET status='failed',error='attachment preparation interrupted',updated_at=CURRENT_TIMESTAMP WHERE status='preparing'")
             .execute(&mut *tx)
@@ -266,8 +267,9 @@ pub async fn recover(pool: &PgPool) {
             .execute(&mut *tx)
             .await?;
         tx.commit().await
-    }
-    .await;
+    };
+    let limit = Duration::from_secs(10);
+    let result = crate::db::within(limit, sqlx::Error::PoolTimedOut, work).await;
     if result.is_err() {
         eprintln!("ERROR service.message channel preparation recovery failed");
         crate::logx::Rec::error("service.message", "channel preparation recovery failed").forward();
@@ -302,6 +304,8 @@ pub fn start(pool: PgPool, wake: Arc<Notify>, mut cancel: Cancel) -> tokio::task
             cur: Duration::from_millis(500),
         };
         let mut preparations = tokio::time::interval(Duration::from_secs(10));
+        // time.Ticker keeps one missed tick, not all of them.
+        preparations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut retention = tokio::time::interval(Duration::from_secs(300));
         preparations.tick().await;
         retention.tick().await;
@@ -511,6 +515,14 @@ async fn publish(pool: &PgPool, ctx: &mut CallCtx<'_>, e: &Event) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The start waits for the recovery, so it has a limit.
+    #[tokio::test]
+    async fn the_startup_recovery_ends() {
+        let ((), took) =
+            crate::db::tests::unanswered(async |pool: PgPool| recover(&pool).await).await;
+        assert!(took < Duration::from_secs(12), "{took:?}");
+    }
 
     #[test]
     fn floats_print_like_encoding_json() {
