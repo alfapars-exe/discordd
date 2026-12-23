@@ -123,7 +123,9 @@ const APP = `FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.datn
 const serves = async (name, env) => {
   const run = start(env);
   let health = null;
-  for (const end = Date.now() + 60_000; run.code === undefined && Date.now() < end && !health; await sleep(250)) {
+  // "degraded" can be the first answer while the background checks start.
+  const settled = () => health && (health.data?.status ?? health.status) !== "degraded";
+  for (const end = Date.now() + 30_000; run.code === undefined && Date.now() < end && !settled(); await sleep(250)) {
     try { const r = await fetch(`${h.base}/api/health`); const b = await r.json(); if (r.ok && (b.checks ?? b.data?.checks)?.database !== undefined) health = b; } catch {}
   }
   const r = out[name] = { status: health?.data?.status ?? health?.status ?? null, database: health?.checks?.database ?? health?.data?.checks?.database ?? null };
@@ -235,6 +237,29 @@ try {
   // issuer's name but another key (an authority made anew) it sends.
   await fails("clientOfAnotherCa", { DATABASE_URL: PLAIN, ...pems(CA, ...OTHER_CA) });
   await fails("clientOfAnotherCaSameName", { DATABASE_URL: PLAIN, ...pems(CA, ...SAME_NAME_CA) });
+  // The same against a server that ends the very first connection: that is
+  // a failure to retry, not an answer about the certificate.
+  {
+    let first = true;
+    const proxy = net.createServer((s) => {
+      s.on("error", () => {});
+      if (first) { first = false; s.once("data", () => s.resetAndDestroy()); return; }
+      const up = net.connect(Number(full.port), full.hostname);
+      up.on("error", () => s.destroy());
+      s.on("close", () => up.destroy());
+      s.pipe(up).pipe(s);
+    });
+    await new Promise((r) => proxy.listen(Number(port) + 1, "127.0.0.1", r));
+    const to = dsn("sslmode=verify-full", (u) => { u.port = String(Number(port) + 1); });
+    await fails("resetThenClientOfAnotherCa", { DATABASE_URL: to, ...pems(CA, ...OTHER_CA) });
+    first = true;
+    await serves("resetThenServes", { DATABASE_URL: to, ...pems() });
+    proxy.close();
+  }
+  // Without a client certificate none is taken from the environment.
+  const libpq = { PGSSLCERT: files.cert, PGSSLKEY: files.key };
+  await fails("certmodeDisable", { DATABASE_URL: dsn("sslmode=verify-full&sslcertmode=disable"), ...pems(), ...libpq });
+  await fails("clientOfAnotherCaAndVariables", { DATABASE_URL: PLAIN, ...pems(CA, ...OTHER_CA), ...libpq });
   await fails("wrongHostName", { DATABASE_URL: dsn("sslmode=verify-full", (u) => { u.hostname = "localhost"; }), ...pems() });
   await fails("wrongUser", { DATABASE_URL: dsn("sslmode=verify-full", (u) => { u.username = "someone_else"; }), ...pems() });
   await fails("noSuchDatabase", { DATABASE_URL: dsn("sslmode=verify-full", (u) => { u.pathname = "/no_such_database"; }), ...pems() });
@@ -251,7 +276,8 @@ try {
     const silent = net.createServer((s) => { s.on("error", () => {}); });
     await new Promise((r) => silent.listen(Number(port) + 1, "127.0.0.1", r));
     const t = Date.now();
-    await fails("serverSaysNothing", { DATABASE_URL: dsn("sslmode=verify-full", (u) => { u.port = String(Number(port) + 1); }), ...pems() });
+    // connect_timeout is for the dial alone, which this server answers.
+    await fails("serverSaysNothing", { DATABASE_URL: dsn("sslmode=verify-full&connect_timeout=2", (u) => { u.port = String(Number(port) + 1); }), ...pems() });
     const seconds = (Date.now() - t) / 1000;
     out.serverSaysNothing.about31Seconds = seconds > 29 && seconds < 40;
     silent.close();
@@ -280,6 +306,9 @@ try {
   await fails("badEscape", { DATABASE_URL: PLAIN.replace("?", "%zz?"), ...pems() });
   await fails("badUserEscape", { DATABASE_URL: PLAIN.replace("://", "://%zz"), ...pems() });
   await fails("badConnectTimeout", { DATABASE_URL: dsn("sslmode=verify-full&connect_timeout=soon"), ...pems() });
+  // 2^63 nanoseconds and more: a deadline in the past for every dial.
+  await fails("connectTimeoutOverflows", { DATABASE_URL: dsn("sslmode=verify-full&connect_timeout=9223372037"), ...pems() });
+  await serves("connectTimeoutZero", { DATABASE_URL: dsn("sslmode=verify-full&connect_timeout=0"), ...pems() });
   await fails("badSessionAttrs", { DATABASE_URL: dsn("sslmode=verify-full&target_session_attrs=nonsense"), ...pems() });
   await fails("unknownParameter", { DATABASE_URL: dsn("sslmode=verify-full&no_such_setting=1"), ...pems() });
   // The same rewriting turns a space of the "options" value into a plus.
@@ -295,6 +324,31 @@ try {
   await serves("preferStandby", { DATABASE_URL: dsn("sslmode=verify-full&target_session_attrs=prefer-standby"), ...pems() });
   for (const attrs of ["read-write", "primary"]) await serves(`sessionAttrs:${attrs}`, { DATABASE_URL: dsn(`sslmode=verify-full&target_session_attrs=${attrs}`), ...pems() });
   await fails("readWriteOnReadOnly", { DATABASE_URL: dsn("sslmode=verify-full&target_session_attrs=read-write&default_transaction_read_only=on"), ...pems() });
+  {
+    // Every new connection is asked: the database turns read-only while the
+    // server runs, and its connections (not the owner's) end.
+    const run = start({ DATABASE_URL: dsn("sslmode=verify-full&target_session_attrs=read-write"), ...pems() });
+    for (let i = 0; i < 240; i++) { try { if ((await fetch(`${h.base}/api/health`)).ok) break; } catch {} await sleep(250); }
+    const db = `"${full.pathname.slice(1)}"`;
+    const login = async (n) => (await fetch(`${h.base}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json", "X-Forwarded-For": `203.0.113.${n}` },
+      body: JSON.stringify({ username: "nobody", password: "password123" }) })).status;
+    const r = out.readOnlyLater = { before: await login(50) };
+    q(`ALTER DATABASE ${db} SET default_transaction_read_only = on`);
+    await sleep(1500);
+    q(`SELECT pg_terminate_backend(a.pid) ${APP} AND NOT EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory')`);
+    await sleep(500);
+    const t = Date.now();
+    r.readOnly = [await login(51), await login(52)];
+    r.atOnce = Date.now() - t < 5000;
+    r.sessions = q(`SELECT count(*) ${APP} AND NOT EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory')`);
+    q(`SET default_transaction_read_only = off; ALTER DATABASE ${db} RESET default_transaction_read_only`);
+    r.after = await login(53);
+    r.exit = run.code ?? "running";
+    run.child.kill();
+    await run.ended;
+    watch("readOnlyLater", run.text);
+    for (let i = 0; i < 60 && q(`SELECT count(*) ${APP}`) !== "0"; i++) await sleep(500);
+  }
   await serves("sslnegotiationUnknown", { DATABASE_URL: dsn("sslmode=verify-full&sslnegotiation=nonsense"), ...pems() });
   await fails("emptyCertmodeVariable", { DATABASE_URL: PLAIN, ...pems(), PGSSLCERTMODE: "" });
   // Go's first query fails without a statement cache, after the ping.
@@ -303,6 +357,10 @@ try {
   // A fragment ends up in the last value of the query Go writes: a path, or
   // the setting that sorts after it.
   await fails("fragment", { DATABASE_URL: `${PLAIN}#x`, ...pems() });
+  // One that sets a path again: a file name like any other.
+  await fails("fragmentSetsPath", { DATABASE_URL: `${PLAIN}#a&sslrootcert=pem`, ...pems() });
+  await fails("fragmentSetsPaths", { DATABASE_URL: `${PLAIN}#a&sslrootcert=pem&sslcert=pem&sslkey=pem`, ...pems() });
+  await serves("fragmentSetsGoodPath", { DATABASE_URL: `${PLAIN}#a&sslrootcert=${encodeURIComponent(files.ca)}`, ...pems() });
   await serves("fragmentAfterTimezone", { DATABASE_URL: `${PLAIN}&timezone=UTC#x`, ...pems() });
   await serves("emptyFragment", { DATABASE_URL: `${PLAIN}#`, ...pems() });
   {
