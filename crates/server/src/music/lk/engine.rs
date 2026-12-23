@@ -536,6 +536,9 @@ pub struct Engine {
     /// Which pair of connections is the current one (the publisher is made
     /// first and let go of first): a closed one's late states do not count.
     publisher_generation: StdMutex<u64>,
+    /// The last pair a connection of which stopped by itself. A stop during
+    /// a join finds nothing to recover; `connected` looks here.
+    stopped_generation: StdMutex<Option<u64>>,
     /// The published track and its sender on the current publisher.
     local: StdMutex<Option<LocalTrack>>,
     /// LocalParticipant's publication, which outlives a publisher
@@ -582,6 +585,7 @@ impl Engine {
             closed: AtomicBool::new(false),
             gate,
             publisher_generation: StdMutex::new(0),
+            stopped_generation: StdMutex::new(None),
             local: StdMutex::new(None),
             publication: StdMutex::new(None),
             own: StdMutex::default(),
@@ -873,7 +877,7 @@ impl Engine {
                 report = Some(plain(e));
                 continue;
             }
-            self.manager.set_connected(&attempt.region);
+            self.connected(&attempt.region);
             return Ok(());
         }
         Err(report.unwrap_or_else(|| plain(validate::ERR_CANNOT_CONNECT_SIGNAL)))
@@ -1217,13 +1221,30 @@ impl Engine {
         tokio::spawn(async move {
             while dc.poll().await.is_some() {}
             let Some(e) = engine.upgrade() else { return };
-            if *lock(&e.publisher_generation) == generation && !e.is_closed() {
-                eprintln!(
-                    "ERROR {LOG} a peer connection has stopped, reconnecting target={target}"
-                );
-                e.handle_disconnect(true, None);
-            }
+            e.connection_stopped(target, generation);
         });
+    }
+
+    fn connection_stopped(self: &Arc<Self>, target: u64, generation: u64) {
+        {
+            let current = lock(&self.publisher_generation);
+            if *current != generation || self.is_closed() {
+                return;
+            }
+            *lock(&self.stopped_generation) = Some(generation);
+        }
+        eprintln!("ERROR {LOG} a peer connection has stopped, reconnecting target={target}");
+        self.handle_disconnect(true, None);
+    }
+
+    /// The end of a join. A connection that stopped while the join ran has
+    /// to be replaced all the same: nothing else would say so again.
+    fn connected(self: &Arc<Self>, region: &RegionInfo) {
+        self.manager.set_connected(region);
+        let current = *lock(&self.publisher_generation);
+        if *lock(&self.stopped_generation) == Some(current) {
+            self.handle_disconnect(true, None);
+        }
     }
 
     /// The data channels: (target, label, channel).
@@ -1681,6 +1702,19 @@ impl PcEvents for Callbacks {
                 }
             }
             e.events.on_connection_state(self.target, state);
+        }
+    }
+
+    /// The gate shuts with the restart itself; the state's next Connected
+    /// opens it.
+    fn on_ice_restart(&self, path: bool) {
+        if self.target == proto::PUBLISHER
+            && let Some(e) = self.engine.upgrade()
+        {
+            let current = lock(&e.publisher_generation);
+            if *current == self.generation {
+                e.gate.publisher_connected.store(path, Ordering::SeqCst);
+            }
         }
     }
 
@@ -2301,6 +2335,52 @@ mod tests {
         until("the gate shuts", || gate(&e) == (false, false, false)).await;
         assert_eq!(room.0.load(Ordering::SeqCst), 0);
         track.close();
+    }
+
+    /// An ICE restart shuts the gate before it takes the path away, not when
+    /// the driver reports it: a page written in between would be lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ice_restart_shuts_the_gate_at_once() {
+        let (f, url, _) = fake(false).await;
+        let (e, _room) = engine(&url, TEN);
+        e.join(&CallerCtx::default()).await.unwrap();
+        let track = MusicTrack::new(Box::new(Plain));
+        e.publish_track(&track).await.unwrap();
+        until("the gate opens", || gate(&e) == (true, true, true)).await;
+        let p = e.publisher().await.unwrap();
+        // No answer, so no new path, until it is allowed.
+        f.hold.store(true, Ordering::SeqCst);
+        // A restart during a gathering waits for its end.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        p.create_and_send_offer(true).await.unwrap();
+        assert_eq!(gate(&e), (true, false, true));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(gate(&e), (true, false, true));
+        f.hold.store(false, Ordering::SeqCst);
+        until("the gate opens again", || gate(&e) == (true, true, true)).await;
+        e.disconnect().await;
+        track.close();
+    }
+
+    /// A connection that stops while its join still runs is replaced when the
+    /// join ends; one of an earlier pair is not.
+    #[tokio::test]
+    async fn a_connection_that_stopped_during_the_join_is_replaced() {
+        let region = RegionInfo {
+            region: ORIGINAL_REGION.to_string(),
+            url: "ws://127.0.0.1:1".to_string(),
+            distance: -1,
+        };
+        for (stopped, state) in [(3, State::Reconnecting), (2, State::Connected)] {
+            let (e, _room) = engine("ws://127.0.0.1:1", TEN);
+            *lock(&e.publisher_generation) = stopped;
+            e.connection_stopped(proto::PUBLISHER, stopped);
+            assert_eq!(e.manager.state(), State::Initial);
+            *lock(&e.publisher_generation) = 3;
+            e.connected(&region);
+            assert_eq!(e.manager.state(), state);
+            e.close();
+        }
     }
 
     /// The publisher's driver ends by itself while a song plays: webrtc-rs

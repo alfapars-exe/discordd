@@ -541,15 +541,18 @@ pub async fn play(
         let stall = stall.clone();
         move || stall.progress()
     };
-    let pump_err = match pump::spawn_pump(ff_out, controller, progress) {
+    // `ff_out` stays open until both tools are collected: ff.Wait closes it
+    // in Go, so a tool that plays on after the pump failed blocks on its
+    // full pipe and is killed when the grace ends.
+    let (pump_err, ff_out) = match pump::spawn_pump(ff_out, controller, progress) {
         Ok(thread) => match tokio::task::spawn_blocking(move || thread.join()).await {
-            Ok(Ok(result)) => result.err(),
+            Ok(Ok((result, ff_out))) => (result.err(), Some(ff_out)),
             Ok(Err(panic)) => std::panic::resume_unwind(panic),
-            Err(e) => Some(PumpError::Failed(e.to_string())),
+            Err(e) => (Some(PumpError::Failed(e.to_string())), None),
         },
-        Err(e) => Some(PumpError::Failed(e.to_string())),
-    }
-    .map(|e| e.to_string());
+        Err(e) => (Some(PumpError::Failed(e.to_string())), None),
+    };
+    let pump_err = pump_err.map(|e| e.to_string());
 
     // Skip/Stop: the exit status is irrelevant, so the next track is not
     // held for the grace period.
@@ -566,6 +569,7 @@ pub async fn play(
         Ok(r) => r,
         Err(e) => (Some(e.to_string()), None),
     };
+    drop(ff_out);
     drop(killer);
     drop(watchdog);
 

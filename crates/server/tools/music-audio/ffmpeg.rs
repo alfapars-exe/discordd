@@ -100,6 +100,16 @@ fn break_off(b: Broken, whole: &[u8], serial: u32, sequence: u32, out: &mut impl
         b's' => put(&flipped(0)),
         b'v' => put(&flipped(4)),
         b'g' => put(&flipped(8)),
+        // A wrong checksum, then good pages without an end: this process
+        // lives until its output is closed or it is killed.
+        b'r' => {
+            put(&flipped(22));
+            loop {
+                if out.write_all(whole).and_then(|()| out.flush()).is_err() {
+                    break;
+                }
+            }
+        }
         // The output ends inside the header, after it, after the segment
         // table, and inside the payload.
         b'i' => put(&whole[..10]),

@@ -78,6 +78,12 @@ pub trait PcEvents: Send + Sync + 'static {
     fn on_candidate(&self, init: CandidateInit);
     fn on_ice_state(&self, state: RTCIceConnectionState);
     fn on_connection_state(&self, _state: RTCPeerConnectionState) {}
+    /// An ICE restart of ours is about to take the selected pair away
+    /// (`path` false), or could not be made (`path`: whether the old pair is
+    /// still there). webrtc-rs applies the restart inside
+    /// SetLocalDescription, but reports the state only when its driver task
+    /// runs next; until then a packet is taken and dropped.
+    fn on_ice_restart(&self, _path: bool) {}
     fn on_track(&self, _track: Arc<dyn TrackRemote>) {}
     fn on_data_channel(&self, _dc: Arc<dyn DataChannel>) {}
 }
@@ -518,6 +524,14 @@ impl PcTransport {
         *lock(&self.shared.ice) == RTCIceConnectionState::Connected
     }
 
+    /// Whether ICE has a selected pair, as last reported.
+    fn has_path(&self) -> bool {
+        matches!(
+            *lock(&self.shared.ice),
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+        )
+    }
+
     fn is_gathering(&self) -> bool {
         *lock(&self.shared.gathering)
     }
@@ -689,7 +703,15 @@ impl PcTransport {
             .create_offer(options)
             .await
             .map_err(|e| e.to_string())?;
-        self.set_local(&mut inner, offer.clone()).await?;
+        if ice_restart {
+            self.shared.events.on_ice_restart(false);
+        }
+        if let Err(e) = self.set_local(&mut inner, offer.clone()).await {
+            if ice_restart {
+                self.shared.events.on_ice_restart(self.has_path());
+            }
+            return Err(e);
+        }
         inner.restart_after_gathering = false;
         on_offer(offer).await;
         Ok(())

@@ -225,6 +225,9 @@ try {
       // The same after two seconds.
       ["xfk02000000", 2], ["xfs02000000", 2], ["xfv02000000", 2], ["xfg02000000", 2], ["xfi02000000", 2], ["xfa02000000", 2], ["xft02000000", 2], ["xfp02000000", 2],
       ["xfi02100000", 2],
+      // A bad page, and ffmpeg plays on: it blocks on the pipe nobody reads
+      // and is killed after the 3 s of grace.
+      ["xfr02000000", 5],
       // The largest packet, and one byte more.
       ["xfl01000000", 1], ["xfx01000000", 1],
       // ffmpeg's exit codes in the middle, crashes and signals, much stderr.
@@ -644,12 +647,13 @@ try {
       const f = follow(publications(ear.lines.slice(from)), readRuns(pages), true);
       // Pages nobody heard: within one publication (`seqStep` over 1: sent
       // and lost on the way; 1: never sent) or between two.
-      raw("cycles: pages lost", f.played.flatMap((c, i) => {
+      const lost = f.played.flatMap((c, i) => {
         if (!c.lost) return [];
         const before = f.played[i - 1], last = before.packets.at(-1), first = c.packets[0], fault = faults.findLast((x) => x.at <= first.at);
         return [{ lost: c.lost, samePublication: before.pub === c.pub, seqStep: (first.seq - last.seq) & 0xffff, kind: fault?.kind, afterFault: first.at - (fault?.at ?? 0), silence: first.at - last.at }];
-      }));
-      out.cycles = { resumed, republished, problem: f.problem, publications: new Set(f.played.map((c) => c.pub)).size };
+      });
+      raw("cycles: pages lost", lost);
+      out.cycles = { resumed, republished, problem: f.problem, lostWithinAPublication: lost.filter((l) => l.samePublication).length, publications: new Set(f.played.map((c) => c.pub)).size };
       await stop();
       await sleep(15000);
       raw("cycles: after the bot has left", count());
