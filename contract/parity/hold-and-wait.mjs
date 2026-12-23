@@ -99,7 +99,9 @@ INSERT INTO user_preferences(user_id,data) VALUES ('${a}','${JSON.stringify({ pr
   // Message requests to bob, each from somebody else, each with its notice.
   q(`INSERT INTO users SELECT (jsonb_populate_record(u, jsonb_build_object('id','ux'||g,'username','ux'||g,'email',null))).* FROM users u, generate_series(1,43) g WHERE u.id='${a}';
 INSERT INTO dm_channels(id,user1_id,user2_id,status,initiated_by) SELECT 'd'||g, LEAST('ux'||g,'${b}'), GREATEST('ux'||g,'${b}'),'pending','ux'||g FROM generate_series(1,43) g;
-INSERT INTO notifications(id,user_id,kind,dm_channel_id,actor_id) SELECT 'n'||g,'${b}','dm_request','d'||g,'ux'||g FROM generate_series(1,43) g;`);
+INSERT INTO notifications(id,user_id,kind,dm_channel_id,actor_id) SELECT 'n'||g,'${b}','dm_request','d'||g,'ux'||g FROM generate_series(1,43) g;
+INSERT INTO dm_messages(id,dm_channel_id,user_id,content) VALUES ('dmm1','d43','ux43','x');
+INSERT INTO notifications(id,user_id,kind,dm_channel_id,actor_id,message_id,payload) VALUES ('nm1','${b}','system','d43','ux43','dmm1','{"action":"incoming_message","source":"dm"}');`);
 
   // Three groups of alice's, and a message in each.
   const G = "/api/group-dms";
