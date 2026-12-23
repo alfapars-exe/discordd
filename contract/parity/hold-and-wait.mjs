@@ -11,9 +11,10 @@
 // Every step reports its statuses and whether all came within QUICK_MS, so
 // that a limit on the wait for a connection cannot hide such a place; after
 // each, a plain read must answer. Then a game update while no connection
-// comes free: after its five seconds the old game is withdrawn. Last, the
-// server is stopped with a WebSocket client that has just reported a game:
-// it must be gone in seconds.
+// comes free: after its five seconds the old game is withdrawn. Last, two
+// stops, each with a WebSocket client that has just reported a game: one
+// while requests wait for a connection that does not come, one right after a
+// burst. The server must be gone in seconds.
 //
 // Usage: node contract/parity/hold-and-wait.mjs <server-exe> <port> [step]
 //   [step]: only the steps whose name begins so; a server that hangs in one
@@ -66,6 +67,33 @@ const step = async (name, requests) => {
   for (const r of all) statuses[r.status] = (statuses[r.status] ?? 0) + 1;
   out[name] = { statuses, quick: took < QUICK_MS, after: (await one("GET", "/api/servers", "alice")).status };
   return all;
+};
+// Two requests that wait for a table lock, on both free connections of a pool
+// of three.
+const waiting = () => q("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='hichat' AND wait_event_type='Lock'");
+const park = async () => {
+  const url = JSON.parse(readFileSync(join(h.runDir, "hichat-e2e-postgres.json"), "utf8")).url;
+  const db = new URL(url.replace(/^postgres(ql)?:/, "http:")).pathname.slice(1);
+  lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", db, "-At"], { stdio: ["pipe", "ignore", "inherit"] });
+  lock.stdin.write("BEGIN;\nLOCK TABLE server_stickers IN ACCESS EXCLUSIVE MODE;\n");
+  for (let i = 0; i < 100 && q("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='server_stickers' AND l.mode='AccessExclusiveLock' AND l.granted") !== "1"; i++) await sleep(100);
+  const parked = [one("GET", "/api/servers/s1/stickers", "alice"), one("GET", "/api/servers/s1/stickers", "alice")];
+  for (let i = 0; i < 100 && waiting() !== "2"; i++) await sleep(100);
+  return parked;
+};
+const unpark = async () => {
+  lock.stdin.end("ROLLBACK;\n");
+  await new Promise((done) => lock.on("close", done));
+  lock = null;
+};
+// The console's stop: its exit code, and whether it was over in 20 s.
+const stop = async () => {
+  const server = h.proc(), start = Date.now();
+  const gone = new Promise((r) => server.once("exit", (code) => r(code)));
+  server.stdin.write("break\n");
+  const code = await Promise.race([gone, sleep(60_000).then(() => "still running after 60 s")]);
+  process.stderr.write(`stop took ${Date.now() - start} ms\n`);
+  return { code, quick: Date.now() - start < 20_000 };
 };
 const range = (n, f) => Array.from({ length: n }, (_, i) => f(i));
 
@@ -181,14 +209,7 @@ INSERT INTO notifications(id,user_id,kind,dm_channel_id,actor_id,message_id,payl
     play(1);
     await sleep(1500);
     const before = seen();
-    const url = JSON.parse(readFileSync(join(h.runDir, "hichat-e2e-postgres.json"), "utf8")).url;
-    const db = new URL(url.replace(/^postgres(ql)?:/, "http:")).pathname.slice(1);
-    lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", db, "-At"], { stdio: ["pipe", "ignore", "inherit"] });
-    lock.stdin.write("BEGIN;\nLOCK TABLE server_stickers IN ACCESS EXCLUSIVE MODE;\n");
-    for (let i = 0; i < 100 && q("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='server_stickers' AND l.mode='AccessExclusiveLock' AND l.granted") !== "1"; i++) await sleep(100);
-    const parked = [one("GET", "/api/servers/s1/stickers", "alice"), one("GET", "/api/servers/s1/stickers", "alice")];
-    const waiting = () => q("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='hichat' AND wait_event_type='Lock'");
-    for (let i = 0; i < 100 && waiting() !== "2"; i++) await sleep(100);
+    const parked = await park();
     seen();
     play(2);
     await sleep(3000);
@@ -196,12 +217,25 @@ INSERT INTO notifications(id,user_id,kind,dm_channel_id,actor_id,message_id,payl
     await sleep(5000);
     const late = seen();
     out["late game"] = { before, parked: waiting(), early, late };
-    lock.stdin.end("ROLLBACK;\n");
-    await new Promise((done) => lock.on("close", done));
-    lock = null;
+    await unpark();
     out["late game"].answers = (await Promise.all(parked)).map((x) => x.status);
     ws.closeAll();
     await sleep(500);
+  }
+
+  // ---- the stop while no connection is free and others wait for one
+  if ("late stop".startsWith(only)) {
+    await h.restart({ POSTGRES_MAX_OPEN_CONNS: "3" });
+    const ws = wsClients(h, port);
+    const client = await ws.open("alice");
+    await sleep(2500);
+    const parked = await park();
+    const waiters = [...parked, ...range(5, () => one("GET", "/api/servers", "bob"))];
+    client.send({ op: "game_activity_update", d: { game: { id: "33333333-3333-4333-8333-333333333333", name: "game" } } });
+    await sleep(1000);
+    out["late stop"] = { parked: waiting(), ...(await stop()) };
+    out["late stop"].answers = (await Promise.all(waiters)).map((x) => x.status);
+    await unpark();
   }
 
   // ---- the stop, right after a burst, with a client that reports a game
@@ -213,12 +247,7 @@ INSERT INTO notifications(id,user_id,kind,dm_channel_id,actor_id,message_id,payl
   client.send({ op: "game_activity_update", d: { game: { id: "22222222-2222-4222-8222-222222222222", name: "game" } } });
   await sleep(1500);
   out.ready = (await fetch(`${h.base}/api/ready`, { signal: AbortSignal.timeout(5000) }).catch(() => null))?.status ?? "no answer";
-  const server = h.proc(), start = Date.now();
-  const gone = new Promise((r) => server.once("exit", (code) => r(code)));
-  server.stdin.write("break\n");
-  const code = await Promise.race([gone, sleep(60_000).then(() => "still running after 60 s")]);
-  out.stop = { code, quick: Date.now() - start < 20_000 };
-  if (!out.stop.quick) process.stderr.write(`stop took ${Date.now() - start} ms\n`);
+  out.stop = await stop();
   const answers = {};
   for (const r of await Promise.all(late)) answers[r.status] = (answers[r.status] ?? 0) + 1;
   out.lateImages = answers;
