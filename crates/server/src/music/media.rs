@@ -210,6 +210,7 @@ pub(super) async fn connect_with(
     // never joined (Go's room.Disconnect() then writes nothing).
     (req.recheck)().await.map_err(ConnectErr::Access)?;
 
+    super::lk::logs::install();
     let engine = Engine::new(
         &instance.url,
         &token,
