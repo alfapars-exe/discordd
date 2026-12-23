@@ -30,7 +30,8 @@
 // HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and:
 //   MUSIC_AUDIO_LIVEKIT_URL, _KEY, _SECRET, MUSIC_AUDIO_TOOLS   as music-audio.mjs;
 //                               the LiveKit has room.enable_remote_unmute set
-//   MUSIC_FAILURES_ONLY         optional: only the tracks whose id starts so
+//   MUSIC_FAILURES_ONLY         optional: only the tracks whose id starts so, or
+//                               "three": only the three failures in a row
 //   MUSIC_AUDIO_KEEP_LOG        optional: a file that keeps the server's log
 //   MUSIC_AUDIO_CONTAINER       optional, as music-audio.mjs (group tools):
 //                               exit codes 5 to 9 are then signals
@@ -84,15 +85,17 @@ if (!container) {
 // The first offer, 20 ms after the subscriber's answer, and the track's
 // request leave in either order, with Go as well: the offer goes first here.
 const firstOffer = (list) => { const i = list.indexOf("add_track"); return i > 0 && list[i + 1] === "offer" ? [...list.slice(0, i), "offer", "add_track", ...list.slice(i + 2)] : list; };
-const asked = (log) => firstOffer(log.filter((e) => (e.dir === "out" && ["offer", "add_track", "mute", "leave"].includes(e.name)) || e.name === "dial" || e.name === "http")
+const asked = (log) => firstOffer(log.filter((e) => (e.dir === "out" && ["offer", "add_track", "mute", "leave"].includes(e.name)) || e.name === "dial")
   .map((e) => {
     if (e.name === "offer") return e.audio ? `offer ${e.audio.direction} msid=${e.audio.msid} ssrc=${e.audio.ssrc}` : "offer";
     if (e.name === "mute") return `mute ${e.muted}`;
     if (e.name === "leave") return `leave reason=${e.reason}`;
-    return e.name === "http" ? `http ${e.path}` : e.name;
+    return e.name;
   }));
 
-const h = await open(exe, port, container ? { container: { name: container, env: { PATH: `${tools}:/usr/local/bin:/usr/bin:/bin` } } } : {});
+// In a container the script's requests come from the bridge's address, whose
+// X-Forwarded-For (one for each registration) the server must accept.
+const h = await open(exe, port, container ? { container: { name: container, env: { PATH: `${tools}:/usr/local/bin:/usr/bin:/bin`, TRUSTED_PROXIES: "172.16.0.0/12" } } } : {});
 const { q, call, anon, users, as } = h;
 const ws = wsClients(h, port);
 
@@ -137,7 +140,7 @@ const brief = (f) => {
   if (!s) return f;
   return ["state", s.is_active ? "active" : "gone", track(s.current_track ?? null), (s.queue ?? []).map(track), s.started_at ? "started" : "waiting", s.is_paused ? "paused" : "", `${Math.round(s.elapsed_seconds)} s`, `revision ${s.revision}`].join(" ");
 };
-let logged = 0;
+const logged = new Set();
 // Records are written in batches: `failed` tracks' records are waited for.
 const recorded = async (failed) => {
   for (const end = Date.now() + 15000; Date.now() < end; await sleep(200)) {
@@ -149,8 +152,9 @@ const recorded = async (failed) => {
 let failures = 0;
 const logs = () => {
   const rows = q(`SELECT id || '|' || level || '|' || category || '|' || message || '|' || COALESCE(metadata,'') FROM app_logs WHERE id::text > '' ORDER BY created_at, id`).split("\n").filter(Boolean);
-  const fresh = rows.slice(logged);
-  logged = rows.length;
+  // By id: one batch's records can sort before those already taken.
+  const fresh = rows.filter((r) => !logged.has(r.slice(0, r.indexOf("|"))));
+  for (const r of fresh) logged.add(r.slice(0, r.indexOf("|")));
   return fresh.map((r) => mask(r.slice(r.indexOf("|") + 1))).filter((r) => /music|playTrack|connectBotToRoom|LiveKit|livekit/i.test(r)).sort();
 };
 // One step: `act` runs, then the frames, the records and the requests that
@@ -223,22 +227,25 @@ try {
         const end = await waitFor((f) => f.at >= started.at && idle(f), "end", 70000);
         // The first song of a bot also waits for the publisher.
         const ms = end.at - started.at;
-        return { answer, endedAfter: seconds > 40 ? between(track, ms, 46000, 55000) : between(track, ms, seconds * 1000 - 100, seconds * 1000 + 4500) };
+        const first = take().find((f) => f.at >= started.at && state(f)?.started_at);
+        if (first) raw(`${track}: first packet after, ms`, first.at - started.at);
+        return { answer, endedAfter: seconds > 40 ? between(track, ms, 46000, 55000) : between(track, ms, seconds * 1000 - 100, seconds * 1000 + (container && /^x.c..5/.test(track) ? 9500 : 4500)) };
       }, 400);
     }
-    if (!process.env.MUSIC_FAILURES_ONLY) {
+    if (["three", "", undefined].includes(process.env.MUSIC_FAILURES_ONLY)) {
       // One that plays, then four that do not: the bot gives up at the
       // third and leaves the fourth.
       await step("threeInARow", async () => {
         const answers = [];
         for (const t of ["t02L044R088", "xfc00100000", "xye00000000", "xfk00000000", "t02L066R088"]) answers.push(sum(await play(t)));
         await waitFor((f) => f.op === "music_bot_error" && f.d.fatal, "giving up");
-        await sleep(1500);
+        // Its last records are in the next batch.
+        await sleep(6000);
         return { answers, state: sum(await send("GET", "state", undefined, "alice")), bot: container ? null : botView(await bot()) };
       });
       // How far the 2 s track is when each of the others is queued, and
       // whether its first packet has gone, is not the point here.
-      out.threeInARow.frames = out.threeInARow.frames.map((f) => (typeof f === "string" ? f.replace(/ (started|waiting) .*? s /, " ") : f));
+      out.threeInARow.frames = out.threeInARow.frames.map((f) => (typeof f === "string" ? f.replace(/ (started|waiting) .*? s /, " ") : f)).filter((f, i, all) => f !== all[i - 1]);
     }
     await stop();
   }

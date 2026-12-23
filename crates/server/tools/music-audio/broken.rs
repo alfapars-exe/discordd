@@ -56,10 +56,27 @@ impl Broken {
 pub fn end(n: u8) -> ! {
     #[cfg(unix)]
     if n >= 5 {
-        let signal = ["KILL", "SEGV", "ABRT", "TERM", "PIPE"][usize::from(n - 5)];
-        let _ = std::process::Command::new("sh")
-            .args(["-c", &format!("kill -{signal} $PPID; sleep 5")])
-            .status();
+        unsafe extern "C" {
+            fn signal(signal: i32, handler: usize) -> usize;
+            fn raise(signal: i32) -> i32;
+        }
+        // KILL leaves a child behind that holds stderr: the server waits 5 s
+        // for the end of the pipe (exec.Cmd's WaitDelay).
+        if n == 5 {
+            let _ = std::process::Command::new("sleep")
+                .arg("20")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn();
+        }
+        // SIGKILL, SIGSEGV, SIGABRT, SIGTERM, SIGPIPE. Rust's runtime handles
+        // the second and ignores the last: back to SIG_DFL.
+        let s = [9, 11, 6, 15, 13][usize::from(n - 5)];
+        // SAFETY: two libc calls; the process ends in the second.
+        unsafe {
+            signal(s, 0);
+            raise(s);
+        }
     }
     std::process::exit(match n {
         0..=4 => [0, 1, 2, 187, 255][usize::from(n)],
