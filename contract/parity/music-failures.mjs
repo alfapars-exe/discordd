@@ -342,10 +342,12 @@ try {
     await ctl("set", { rules: [{ dir: "in", field: 1, action: "hold" }] });
     await attempt("roomClosedBeforeThePublication", 0, 6000, async () => {
       await seen((e) => e.name === "join", "join");
-      const lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q("SELECT current_database()"), "-c", "BEGIN; LOCK TABLE server_members IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(3); COMMIT"], { stdio: "ignore" });
+      const lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q("SELECT current_database()"), "-c", "BEGIN; LOCK TABLE server_members IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(4); COMMIT"], { stdio: "ignore" });
       await sleep(500);
       await ctl("release");
-      await sleep(1200);
+      // Long enough for ICE that connects only in its second round, a
+      // second after the first.
+      await sleep(2200);
       const deleted = (await room("DeleteRoom", {})).status;
       await new Promise((r) => lock.once("exit", r));
       return { deleted };
