@@ -152,9 +152,10 @@ impl Servers {
                 }
             }
         };
+        drop(conn);
         if !changes.add.is_empty() || !changes.remove.is_empty() {
             // invalidateUserPerms: the voice access recheck.
-            crate::voice::permissions_invalidated_on(&mut conn, target).await;
+            crate::voice::permissions_invalidated(target).await;
             let events = changes
                 .add
                 .iter()
@@ -175,8 +176,14 @@ impl Servers {
             self.hub
                 .to_server(server, "member_update", || public.to_json());
         }
-        self.redact_unless_visible(&mut conn, actor, target, server, &mut member)
-            .await;
+        // The change is stored: a check that cannot run redacts.
+        match self.pool.acquire().await {
+            Ok(mut conn) => {
+                self.redact_unless_visible(&mut conn, actor, target, server, &mut member)
+                    .await;
+            }
+            Err(_) => member.redact(),
+        }
         Ok(member.to_json())
     }
 

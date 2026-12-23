@@ -770,16 +770,29 @@ impl Dms {
         };
         msg.author = Some(PublicUser::from_user(&author));
 
-        if !is_self && !became_pending && channel.status == "accepted" {
+        drop(c);
+        let mail = !is_self && !became_pending && channel.status == "accepted";
+        let other = (!is_self).then_some(other.as_str());
+        self.sent(&mut msg, user, other, mail).await;
+        Ok(msg)
+    }
+
+    /// What follows a stored message whose author was read
+    /// (dm_message.go:394-442): nothing in it can fail the send any more, a
+    /// missing connection neither. `other` is None for a DM with oneself.
+    async fn sent(&self, msg: &mut DmMessage, user: &str, other: Option<&str>, mail: bool) {
+        if let Some(other) = other.filter(|_| mail) {
             // On a connection of its own: a statement it gives up on holds
             // nobody else up.
-            drop(c);
-            enqueue_unread_dm_email(&self.pool, &other, &msg.id).await;
-            c = self.conn().await?;
+            enqueue_unread_dm_email(&self.pool, other, &msg.id).await;
         }
         // The dm_request / incoming-message notification_create events go
         // through the outbox (deliveryDB is set), as do message events.
-
+        msg.attachments.get_or_insert_with(Vec::new);
+        msg.reactions = Some(Vec::new());
+        let Ok(mut c) = self.pool.acquire().await else {
+            return;
+        };
         if let Some(reply) = msg.reply_to_id.as_deref().filter(|r| !r.is_empty())
             && let Ok(Some(r)) = repo::message_by_id(&mut c, reply).await
         {
@@ -789,14 +802,10 @@ impl Dms {
                 content: r.content,
             });
         }
-        msg.attachments.get_or_insert_with(Vec::new);
-        msg.reactions = Some(Vec::new());
-
-        if !is_self {
-            Self::unhide_for_new_message(&mut c, &other, channel_id).await;
+        if let Some(other) = other {
+            Self::unhide_for_new_message(&mut c, other, &msg.dm_channel_id).await;
         }
-        Self::unhide_for_new_message(&mut c, user, channel_id).await;
-        Ok(msg)
+        Self::unhide_for_new_message(&mut c, user, &msg.dm_channel_id).await;
     }
 
     /// UnhideForNewMessage (best-effort).
@@ -1321,6 +1330,24 @@ mod tests {
         let work = enqueue_unread_dm_email(&pool, "u", "m");
         let guard = std::time::Duration::from_secs(20);
         tokio::time::timeout(guard, work).await.expect("bounded");
+    }
+
+    /// A stored message is answered also when the pool has no connection
+    /// left for what follows it.
+    #[tokio::test]
+    async fn a_stored_message_needs_no_further_connection() {
+        let pool = crate::db::tests::silent_postgres(false).await;
+        pool.close().await;
+        let mut msg = DmMessage {
+            reply_to_id: Some("r".into()),
+            ..Default::default()
+        };
+        Dms::new(pool, String::new())
+            .sent(&mut msg, "u", Some("v"), true)
+            .await;
+        assert!(msg.attachments.is_some_and(|a| a.is_empty()));
+        assert!(msg.reactions.is_some_and(|r| r.is_empty()));
+        assert!(msg.referenced_message.is_none());
     }
 
     #[test]

@@ -1026,6 +1026,115 @@ mod tests {
         ))
     }
 
+    /// "target" in the channel "c" of the server "s".
+    fn session() -> super::super::state::VoiceState {
+        super::super::state::VoiceState {
+            user_id: "target".into(),
+            channel_id: "c".into(),
+            server_id: "s".into(),
+            username: String::new(),
+            display_name: String::new(),
+            avatar_url: String::new(),
+            is_muted: false,
+            is_deafened: false,
+            is_streaming: false,
+            is_server_muted: false,
+            is_server_deafened: false,
+            last_activity: Instant::now(),
+            joined_at: SystemTime::now() - Duration::from_secs(120),
+            usage_session_id: "session".into(),
+            channel_generation: 0,
+            livekit_instance_id: "i".into(),
+            livekit_is_cloud: true,
+            force_moved: false,
+            session: 1,
+        }
+    }
+
+    /// What a permission of a channel is read from. The role "r" may
+    /// everything but administrate, and nothing in the channel "closed".
+    const PERMISSIONS: &str = "
+        CREATE TABLE channels (id text, server_id text, name text, type text, category_id text,
+            topic text, position bigint, user_limit bigint, bitrate bigint, created_at timestamptz,
+            parent_channel_id text, starter_message_id text, archived_at timestamptz);
+        CREATE TABLE roles (id text, server_id text, name text, color text, position bigint,
+            permissions bigint, is_default bigint, is_owner bigint, mentionable bigint,
+            created_at timestamptz);
+        CREATE TABLE user_roles (user_id text, role_id text, server_id text);
+        CREATE TABLE channel_permissions (channel_id text, role_id text, allow bigint, deny bigint);
+        INSERT INTO channels SELECT id, 's', id, 'voice', NULL, NULL, 0, 0, 0, now()
+            FROM unnest(ARRAY['c', 'open', 'closed']) id;
+        INSERT INTO roles VALUES ('r', 's', 'r', '', 1, 2147483135, 0, 0, 0, now());
+        INSERT INTO user_roles SELECT 'u' || n, 'r', 's' FROM generate_series(1, 40) n;
+        INSERT INTO channel_permissions VALUES ('closed', 'r', 0, 2147483135)";
+
+    /// A recheck of a full channel asks as much as one of a single session,
+    /// so a slow link does not run it out of its five seconds.
+    #[tokio::test]
+    async fn a_recheck_reads_a_channel_at_once() {
+        let Some((pool, beside)) = crate::db::tests::schema(1, PERMISSIONS).await else {
+            return;
+        };
+        let users: Vec<String> = (0..=40).map(|n| format!("u{n}")).collect();
+        let perms = super::super::state::bulk_perms(&pool, &users, "open").await;
+        let perms = perms.unwrap();
+        assert_eq!(perms.len(), 41);
+        assert_eq!((perms["u0"], perms["u40"]), (0, 2_147_483_135));
+        let statements: i64 = sqlx::query_scalar(
+            "SELECT sum(generic_plans + custom_plans)::bigint FROM pg_prepared_statements
+             WHERE statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(statements, 3);
+        pool.close().await;
+        crate::db::tests::drop_schema(beside).await;
+    }
+
+    /// The target switches channels while the permission in the old one is
+    /// read: what counts is the permission in the new one.
+    #[tokio::test]
+    async fn a_target_that_moved_is_checked_again() {
+        use sqlx::Connection;
+        for (to, want) in [("open", true), ("closed", false)] {
+            let Some((pool, mut beside)) = crate::db::tests::schema(2, PERMISSIONS).await else {
+                return;
+            };
+            let voice = voice(pool.clone());
+            voice.lock().st.states.insert("target".into(), session());
+            let mut held = beside.begin().await.unwrap();
+            let lock = "LOCK TABLE channel_permissions";
+            sqlx::raw_sql(lock).execute(&mut *held).await.unwrap();
+            let asking = async {
+                let may = |perms| match perms {
+                    0 => Err("no"),
+                    _ => Ok(()),
+                };
+                let l = voice.lock_permitted("u1", "target", "", may).await;
+                l.map(|l| l.st.states["target"].channel_id.clone())
+                    .map_err(|e| e.message())
+            };
+            let moving = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut l = voice.lock();
+                let s = l.st.states.get_mut("target").unwrap();
+                s.channel_id = to.into();
+                s.channel_generation += 1;
+                drop(l);
+                held.rollback().await.unwrap();
+            };
+            let (got, ()) = tokio::join!(asking, moving);
+            let want = match want {
+                true => Ok(to.to_string()),
+                false => Err("forbidden: no".to_string()),
+            };
+            assert_eq!(got, want);
+            pool.close().await;
+            crate::db::tests::drop_schema(beside).await;
+        }
+    }
+
     /// Ten seconds for the look-ups and the call of one removal, and for
     /// the look-ups of a mute.
     #[tokio::test]
@@ -1067,30 +1176,7 @@ mod tests {
             .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/d"))
             .expect("lazy pool");
         let voice = voice(pool);
-        voice.lock().st.states.insert(
-            "target".into(),
-            super::super::state::VoiceState {
-                user_id: "target".into(),
-                channel_id: "c".into(),
-                server_id: "s".into(),
-                username: String::new(),
-                display_name: String::new(),
-                avatar_url: String::new(),
-                is_muted: false,
-                is_deafened: false,
-                is_streaming: false,
-                is_server_muted: false,
-                is_server_deafened: false,
-                last_activity: Instant::now(),
-                joined_at: SystemTime::now() - Duration::from_secs(120),
-                usage_session_id: "session".into(),
-                channel_generation: 0,
-                livekit_instance_id: "i".into(),
-                livekit_is_cloud: true,
-                force_moved: false,
-                session: 1,
-            },
-        );
+        voice.lock().st.states.insert("target".into(), session());
         let active = || OPERATIONS.state().active;
         let until = async |want: usize| {
             for _ in 0..200 {

@@ -12,6 +12,7 @@ pub mod policy;
 pub mod repo;
 
 use crate::auth::repo::{user_by_id, user_by_username};
+use crate::auth::user::User;
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::gotime::{now_nanos, rfc3339_nano, rfc3339_nanos};
 use crate::hub::Hub;
@@ -222,9 +223,21 @@ impl Social {
             return Err(GoError::bare(Sentinel::NotFound));
         };
         drop(conn);
+        Ok(self.requested(&friendship, now, &sender, &target).await)
+    }
+
+    /// What follows the stored request (friendship_service.go:160-208): the
+    /// mail, the answer, the event and the notification. Nothing in it can
+    /// fail the request any more, a missing connection neither.
+    async fn requested(
+        &self,
+        friendship: &Friendship,
+        now: i128,
+        sender: &User,
+        target: &User,
+    ) -> String {
         self.enqueue_email(&target.id, &friendship.id, REQUEST_EMAIL)
             .await;
-        let mut conn = self.conn().await?;
         let result = FriendView {
             id: friendship.id.clone(),
             status: "pending".into(),
@@ -237,21 +250,25 @@ impl Social {
             user_custom_status: target.custom_status.clone(),
         };
         self.hub.to_user(&target.id, "friend_request_create", || {
-            user_view(&friendship.id, "pending", rfc3339_nanos(now), &sender).to_json()
+            user_view(&friendship.id, "pending", rfc3339_nanos(now), sender).to_json()
         });
-        match repo::create_friend_request_notification(
-            &mut conn,
-            &target.id,
-            &sender.id,
-            &friendship.id,
-        )
-        .await
-        {
+        let created = async {
+            let mut conn = self.pool.acquire().await?;
+            let (id, payload) = repo::create_friend_request_notification(
+                &mut conn,
+                &target.id,
+                &sender.id,
+                &friendship.id,
+            )
+            .await?;
+            Ok::<_, sqlx::Error>((conn, id, payload))
+        };
+        match created.await {
             // The frame is the struct Create filled, with the sender as
             // actor; a failed read-back only leaves created_at empty.
-            Ok((id, payload)) => {
+            Ok((mut conn, id, payload)) => {
                 let created_at = notify::stored_created_at(&mut conn, &id).await;
-                let actor = crate::messages::PublicUser::from_user(&sender).to_json();
+                let actor = crate::messages::PublicUser::from_user(sender).to_json();
                 let n = notify::Built {
                     id: &id,
                     user_id: &target.id,
@@ -281,7 +298,7 @@ impl Social {
                 .forward();
             }
         }
-        Ok(result.to_json())
+        result.to_json()
     }
 
     /// checkRequestPolicy with RepositoryFriendRequestPolicy.CanSend.
@@ -625,6 +642,33 @@ mod tests {
         })
         .await;
         assert!(took.as_secs() <= 4, "{took:?}");
+    }
+
+    /// A stored request is answered and announced also when the pool has no
+    /// connection left for what follows it.
+    #[tokio::test]
+    async fn a_stored_request_needs_no_further_connection() {
+        let pool = crate::db::tests::silent_postgres(false).await;
+        pool.close().await;
+        let user = |id: &str| User {
+            id: id.into(),
+            username: id.into(),
+            ..Default::default()
+        };
+        let friendship = Friendship {
+            id: "f".into(),
+            user_id: "asks".into(),
+            friend_id: "is-asked".into(),
+            status: "pending".into(),
+            created_at: 0,
+        };
+        let mut frames = crate::hub::tests::listen("is-asked");
+        let answer = Social::new(pool)
+            .requested(&friendship, 0, &user("asks"), &user("is-asked"))
+            .await;
+        assert!(answer.contains(r#""user_id":"is-asked""#), "{answer}");
+        let frame = frames.try_recv().expect("the event");
+        assert!(frame.contains("friend_request_create"), "{frame}");
     }
 
     #[test]

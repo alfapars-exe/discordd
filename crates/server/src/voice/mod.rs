@@ -149,25 +149,14 @@ pub fn music_stop_all_for_channel(channel: &str) {
 /// the channel and server permission caches are dropped first, then the
 /// channel cache's afterInvalidation hook (recheckVoiceAccess) runs; Go runs
 /// both synchronously inside the request that changed roles, membership or
-/// ownership. An empty user is InvalidateAll and rechecks every session.
+/// ownership. An empty user is InvalidateAll and rechecks every session. The
+/// recheck reads on a connection of its own, so the caller has given its own
+/// back, as in Go: requests that held one each while waiting for another
+/// would starve the pool, and the recheck would be skipped.
 pub async fn permissions_invalidated(user: &str) {
     crate::permcache::invalidate_permissions(user);
     if let Some(v) = get() {
         v.recheck_access(user, "").await;
-    }
-}
-
-/// `permissions_invalidated` for a caller that still holds a pooled
-/// connection: the recheck reads on that connection instead of taking a
-/// second one from the pool. In Go the caller's statement has already given
-/// its connection back when the invalidation runs, so a request never needs
-/// two at once; here eight such requests would each wait for a ninth
-/// connection, starve the pool for the acquire timeout and then skip the
-/// recheck. The connection must not be inside a transaction.
-pub async fn permissions_invalidated_on(conn: &mut sqlx::PgConnection, user: &str) {
-    crate::permcache::invalidate_permissions(user);
-    if let Some(v) = get() {
-        v.recheck_access_on(conn, user, "").await;
     }
 }
 
