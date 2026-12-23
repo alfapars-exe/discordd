@@ -56,6 +56,8 @@ webrtc = { version = "=0.21.5", features = ["turn-tls"] }
 # crypto-ring and turn-tls arrive through webrtc.
 rtc = { version = "=0.21.5", default-features = false }
 async-trait = "0.1"
+# Already in the tree through webrtc-rs, whose lines music/lk/logs.rs writes.
+log = { version = "0.4", features = ["std"] }
 # Default features include aws_lc_rs: they must stay off (licence gate).
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 # Already in the tree through axum; only WebSocketStream::from_raw_socket is used.

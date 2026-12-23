@@ -44,15 +44,15 @@ use rtc::rtp_transceiver::rtp_sender::{
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex;
-use webrtc::data_channel::DataChannel;
+use webrtc::data_channel::{DataChannel, RTCDataChannelState};
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfiguration, RTCIceCandidateInit, RTCIceConnectionState, RTCIceGatheringState,
     RTCIceProtocol, RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSdpType,
-    RTCSessionDescription, Registry, SettingEngine, SettingEngineBuilder, SrtpProtectionProfile,
-    configure_nack, configure_rtcp_reports,
+    RTCSessionDescription, RTCStatsReportEntry, Registry, SettingEngine, SettingEngineBuilder,
+    SrtpProtectionProfile, StatsSelector, configure_nack, configure_rtcp_reports,
 };
 use webrtc::rtp_transceiver::RtpSender;
 
@@ -78,6 +78,12 @@ pub trait PcEvents: Send + Sync + 'static {
     fn on_candidate(&self, init: CandidateInit);
     fn on_ice_state(&self, state: RTCIceConnectionState);
     fn on_connection_state(&self, _state: RTCPeerConnectionState) {}
+    /// An ICE restart of ours is about to take the selected pair away
+    /// (`path` false), or could not be made (`path`: whether the old pair is
+    /// still there). webrtc-rs applies the restart inside
+    /// SetLocalDescription, but reports the state only when its driver task
+    /// runs next; until then a packet is taken and dropped.
+    fn on_ice_restart(&self, _path: bool) {}
     fn on_track(&self, _track: Arc<dyn TrackRemote>) {}
     fn on_data_channel(&self, _dc: Arc<dyn DataChannel>) {}
 }
@@ -518,6 +524,14 @@ impl PcTransport {
         *lock(&self.shared.ice) == RTCIceConnectionState::Connected
     }
 
+    /// Whether ICE has a selected pair, as last reported.
+    fn has_path(&self) -> bool {
+        matches!(
+            *lock(&self.shared.ice),
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+        )
+    }
+
     fn is_gathering(&self) -> bool {
         *lock(&self.shared.gathering)
     }
@@ -689,7 +703,15 @@ impl PcTransport {
             .create_offer(options)
             .await
             .map_err(|e| e.to_string())?;
-        self.set_local(&mut inner, offer.clone()).await?;
+        if ice_restart {
+            self.shared.events.on_ice_restart(false);
+        }
+        if let Err(e) = self.set_local(&mut inner, offer.clone()).await {
+            if ice_restart {
+                self.shared.events.on_ice_restart(self.has_path());
+            }
+            return Err(e);
+        }
         inner.restart_after_gathering = false;
         on_offer(offer).await;
         Ok(())
@@ -727,6 +749,36 @@ impl PcTransport {
         Ok(sender)
     }
 
+    /// RemoveTrack (peerconnection.go:2519-2544): the sender is stopped and
+    /// its transceiver only receives from the next offer on.
+    pub async fn remove_track(&self, sender: &Arc<dyn RtpSender>) -> Result<(), String> {
+        self.pc.remove_track(sender).await.map_err(|e| match e {
+            webrtc::error::Error::ErrConnectionClosed => format!("InvalidStateError: {e}"),
+            e => e.to_string(),
+        })
+    }
+
+    /// The SCTP stream ids of the data channels that have one, with their
+    /// labels: pion's DataChannel.ID. webrtc-rs' own `id()` is a handle;
+    /// only the statistics name the stream, as 0 until it is assigned.
+    pub async fn channel_ids(&self) -> Vec<(String, u16)> {
+        let report = self
+            .pc
+            .get_stats(std::time::Instant::now(), StatsSelector::None)
+            .await;
+        report
+            .iter()
+            .filter_map(|e| match e {
+                RTCStatsReportEntry::DataChannel(d)
+                    if d.state != RTCDataChannelState::Connecting =>
+                {
+                    Some((d.label.clone(), d.data_channel_identifier))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub async fn set_configuration(&self, c: RTCConfiguration) -> Result<(), String> {
         self.pc
             .set_configuration(c)
@@ -760,10 +812,7 @@ mod tests {
     use std::time::Instant;
     use webrtc::data_channel::RTCDataChannelInit;
     use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-    use webrtc::peer_connection::{
-        RTCConfigurationBuilder, RTCIceCandidate, RTCIceCandidateType, RTCStatsReportEntry,
-        StatsSelector,
-    };
+    use webrtc::peer_connection::{RTCConfigurationBuilder, RTCIceCandidate, RTCIceCandidateType};
 
     const VECTORS: &str = include_str!("../../../tests/lk_engine_go_vectors.txt");
 
@@ -1553,15 +1602,22 @@ mod tests {
     /// as Go's is not (`tcp-passive sdk`; pion told to use TCP does).
     #[tokio::test]
     async fn passive_tcp_is_not_dialled_like_go() {
+        let ip = {
+            use std::io::ErrorKind::{HostUnreachable, NetworkUnreachable};
+            let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            // Sends nothing: the local address of the default route.
+            match s.connect("192.0.2.1:9") {
+                Ok(()) => s.local_addr().unwrap().ip(),
+                Err(e) if matches!(e.kind(), NetworkUnreachable | HostUnreachable) => {
+                    println!("skipped: no default route, so no routable address here ({e})");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         let (peer, _) = transport().await;
         peer.pc().create_data_channel("x", None).await.unwrap();
         let offer = peer.pc.create_offer(None).await.unwrap();
-        let ip = {
-            let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-            // Sends nothing: the local address of the default route.
-            s.connect("192.0.2.1:9").unwrap();
-            s.local_addr().unwrap().ip()
-        };
         let l = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
         let port = l.local_addr().unwrap().port();
         let (t, _) = transport().await;

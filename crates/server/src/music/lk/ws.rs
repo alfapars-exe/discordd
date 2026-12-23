@@ -1081,7 +1081,6 @@ impl ReadError {
     }
 
     /// isIgnoredWebsocketError: not logged by the SDK.
-    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn ignored(&self) -> bool {
         match self {
             ReadError::Close(code, _) => matches!(code, 1000 | 1001 | 1005 | 1006),

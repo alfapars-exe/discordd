@@ -875,6 +875,7 @@ dependencies = [
  "hyper",
  "idna",
  "image",
+ "log",
  "regex",
  "rtc",
  "rustls",

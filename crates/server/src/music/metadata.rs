@@ -179,7 +179,7 @@ pub fn classify(
 }
 
 /// lastYtDlpErrorLine.
-pub fn last_error_line(tail: &str) -> &str {
+fn last_error_line(tail: &str) -> &str {
     tail.split('\n')
         .rev()
         .map(|l| l.trim_matches(char::is_whitespace))
@@ -472,7 +472,7 @@ fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
             }
         }
         saw |= partial_diagnostic(&line);
-        (String::from_utf8_lossy(&tail).into_owned(), saw)
+        (crate::gojson::go_lossy(&tail), saw)
     });
     let deadline = std::time::Instant::now() + timeout;
     let mut timed_out = false;

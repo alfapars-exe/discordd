@@ -53,9 +53,7 @@ pub fn publish_sources(perms: i64, muted: bool) -> Vec<&'static str> {
 
 /// crypto.Decrypt of a stored instance credential.
 pub fn decrypt(v: &Voice, s: &str) -> Result<String, String> {
-    crate::gocrypto::decrypt(s, &v.key)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .map_err(|e| e.0.to_string())
+    crate::gocrypto::decrypt(s, &v.key).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 fn meta(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {

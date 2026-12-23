@@ -11,6 +11,8 @@
 //! the service maps lock is never held together with a bot state lock
 //! except where Go holds both (publisher ownership checks).
 
+use super::ctx::ForwardGuard;
+pub use super::ctx::{CallerCtx, CancelToken};
 use super::lk::pump::{BotGate, Ctx, CtxErr, LockedBot, SampleController, ThreadClock, TrackSink};
 use super::metadata::{self, Failure, Reason};
 use super::repo::{self, Commit, Operation};
@@ -52,109 +54,6 @@ fn bot_stopping() -> MusicErr {
 
 fn is_bot_stopping(e: &MusicErr) -> bool {
     matches!(e, MusicErr::Internal(m) if m.ends_with("music bot is stopping"))
-}
-
-// ---------------------------------------------------------------- cancellation
-
-/// A context's cancel function and Done channel.
-#[derive(Clone, Default)]
-pub struct CancelToken(Arc<(AtomicBool, Notify)>);
-
-impl CancelToken {
-    pub fn cancel(&self) {
-        self.0.0.store(true, Ordering::SeqCst);
-        self.0.1.notify_waiters();
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.0.0.load(Ordering::SeqCst)
-    }
-    pub async fn cancelled(&self) {
-        loop {
-            let notified = self.0.1.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.is_cancelled() {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
-
-/// The caller's context.Context as the music work sees it: cancellation
-/// and an optional deadline. HTTP calls carry none of their own (a handler
-/// runs to its end, web::detached); reconnect recovery carries Go's 12 s
-/// (music_bot_service.go:1060).
-#[derive(Clone, Default)]
-pub struct CallerCtx {
-    pub cancel: CancelToken,
-    pub deadline: Option<tokio::time::Instant>,
-}
-
-impl CallerCtx {
-    /// context.WithTimeout(context.Background(), d).
-    pub fn with_timeout(d: Duration) -> CallerCtx {
-        CallerCtx {
-            cancel: CancelToken::default(),
-            deadline: Some(tokio::time::Instant::now() + d),
-        }
-    }
-
-    /// ctx.Err(): None while the context is live.
-    pub fn err(&self) -> Option<CtxErr> {
-        if self.cancel.is_cancelled() {
-            Some(CtxErr::Canceled)
-        } else if self
-            .deadline
-            .is_some_and(|d| tokio::time::Instant::now() >= d)
-        {
-            Some(CtxErr::DeadlineExceeded)
-        } else {
-            None
-        }
-    }
-
-    /// <-ctx.Done(), then ctx.Err().
-    pub async fn done(&self) -> CtxErr {
-        let deadline = async {
-            match self.deadline {
-                Some(d) => tokio::time::sleep_until(d).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            _ = self.cancel.cancelled() => CtxErr::Canceled,
-            _ = deadline => CtxErr::DeadlineExceeded,
-        }
-    }
-
-    /// beginMusicWork's context (music_worker_lifecycle.go:11-23):
-    /// context.WithCancel(parent) cancelled as well when `owner` (the music
-    /// lifetime, ended by StopAll) ends. The guard stops the forwarding.
-    fn child_of(&self, owner: &CancelToken) -> (CallerCtx, ForwardGuard) {
-        let child = CallerCtx {
-            cancel: CancelToken::default(),
-            deadline: self.deadline,
-        };
-        let (parent, owner, to) = (self.cancel.clone(), owner.clone(), child.cancel.clone());
-        let forward = tokio::spawn(async move {
-            tokio::select! {
-                _ = parent.cancelled() => {}
-                _ = owner.cancelled() => {}
-            }
-            to.cancel();
-        });
-        (child, ForwardGuard(forward.abort_handle()))
-    }
-}
-
-/// context.AfterFunc's stop: the forwarding task of [`CallerCtx::child_of`].
-struct ForwardGuard(tokio::task::AbortHandle);
-
-impl Drop for ForwardGuard {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 // ---------------------------------------------------------------- the call context
@@ -2397,6 +2296,7 @@ impl Service {
             let target = Arc::downgrade(bot);
             let refused = target.clone();
             let recheck = call.clone();
+            let channel = bot.channel_id.clone();
             let req = ConnectRequest {
                 server_id: bot.server_id.clone(),
                 channel_id: bot.channel_id.clone(),
@@ -2418,17 +2318,16 @@ impl Service {
                     })
                 }),
                 on_disconnected: Box::new(move || {
+                    // A Leave that ends a running recovery reports twice, the
+                    // second time for a bot that is stopped and maybe gone.
+                    eprintln!("INFO service.musicbot bot disconnected channel_id={channel}");
                     let (Some(svc), Some(bot)) = (weak.upgrade(), target.upgrade()) else {
                         return;
                     };
-                    eprintln!(
-                        "INFO service.musicbot bot disconnected channel_id={}",
-                        bot.channel_id
-                    );
                     if bot.stopping() {
                         return;
                     }
-                    let channel = bot.channel_id.clone();
+                    let channel = channel.clone();
                     let s2 = svc.clone();
                     svc.launch(async move {
                         s2.stop_all_for_channel(&channel).await;
@@ -2452,7 +2351,7 @@ impl Service {
                 Ok(Err(ConnectErr::Failed { text, deadline })) => {
                     return Err(MusicErr::Connect { text, deadline });
                 }
-                Ok(Err(ConnectErr::Access(e))) => return Err(e),
+                Ok(Err(ConnectErr::Access(e) | ConnectErr::NoInstance(e))) => return Err(e),
                 // connectBot's recover (music_bot_service.go:1318-1323).
                 Err(e) => {
                     let text = match e.try_into_panic() {
