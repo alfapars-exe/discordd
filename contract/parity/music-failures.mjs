@@ -272,17 +272,17 @@ try {
       }, 400);
     }
     if (["three", "", undefined].includes(process.env.MUSIC_FAILURES_ONLY)) {
-      // One that plays, then four that do not: the bot gives up at the
-      // third and leaves the fourth.
+      // One that plays, long enough for all to be queued meanwhile, then
+      // four that do not: the bot gives up at the third and leaves the fourth.
       await step("threeInARow", async () => {
         const answers = [];
-        for (const t of ["t02L044R088", "xfc00100000", "xye00000000", "xfk00000000", "t02L066R088"]) answers.push(sum(await play(t)));
+        for (const t of ["t06L044R088", "xfc00100000", "xye00000000", "xfk00000000", "t02L066R088"]) answers.push(sum(await play(t)));
         await waitFor((f) => f.op === "music_bot_error" && f.d.fatal, "giving up");
         // Its last records are in the next batch.
         await sleep(6000);
         return { answers, state: sum(await send("GET", "state", undefined, "alice")), bot: container ? null : botView(await bot()) };
       });
-      // How far the 2 s track is when each of the others is queued, and
+      // How far the first track is when each of the others is queued, and
       // whether its first packet has gone, is not the point here.
       out.threeInARow.frames = out.threeInARow.frames.map((f) => (typeof f === "string" ? f.replace(/ (started|waiting) .*? s /, " ") : f)).filter((f, i, all) => f !== all[i - 1]);
     }
@@ -295,7 +295,9 @@ try {
     for (const end = Date.now() + timeout; Date.now() < end; await sleep(10)) { const e = (await ctl("log")).log.find(test); if (e) return e; }
     throw new Error(`the signal log has no ${what}`);
   };
-  // Play, with what happens to the connection meanwhile.
+  // Play, with what happens to the connection meanwhile. The limits leave
+  // room for a busy machine and are still nearer to what is expected than to
+  // one more of the 10 s waits.
   const attempt = async (name, lo, hi, meanwhile = async () => {}, u = next()) => step(name, async () => {
     const t0 = Date.now();
     const [answer, extra] = await Promise.all([play(good, u).then((r) => ({ answer: sum(r), ms: Date.now() - t0 })), meanwhile(u)]);
@@ -327,23 +329,27 @@ try {
 
     // Access is lost while the join waits: the check after it.
     await ctl("set", { rules: [{ dir: "in", field: 1, action: "hold" }] });
-    await attempt("accessLostDuringTheJoin", 0, 4000, async (u) => { await seen((e) => e.name === "join", "join"); member(u, false); await ctl("release"); return {}; }).finally(() => {});
+    await attempt("accessLostDuringTheJoin", 0, 8000, async (u) => { await seen((e) => e.name === "join", "join"); member(u, false); await ctl("release"); return {}; }).finally(() => {});
     for (const u of NAMES) q(`INSERT INTO server_members(server_id,user_id,position) SELECT 's1','${id(u)}',1 WHERE NOT EXISTS (SELECT 1 FROM server_members WHERE server_id='s1' AND user_id='${id(u)}')`);
     // The same while the publication waits: the last check.
     await ctl("set", { rules: [{ dir: "in", field: 6, action: "hold" }] });
-    await attempt("accessLostDuringThePublication", 0, 4000, async (u) => { await seen((e) => e.name === "track_published", "publication"); member(u, false); await ctl("release"); return {}; });
+    await attempt("accessLostDuringThePublication", 0, 8000, async (u) => { await seen((e) => e.name === "track_published", "publication"); member(u, false); await ctl("release"); return {}; });
     for (const u of NAMES) q(`INSERT INTO server_members(server_id,user_id,position) SELECT 's1','${id(u)}',1 WHERE NOT EXISTS (SELECT 1 FROM server_members WHERE server_id='s1' AND user_id='${id(u)}')`);
 
     // The publication is never confirmed.
     await ctl("set", { rules: [{ dir: "in", field: 6, action: "drop" }] });
-    await attempt("publicationNotConfirmed", 10000, 12500);
+    await attempt("publicationNotConfirmed", 10000, 15000);
     // The room is closed while the bot waits for it.
-    await attempt("roomClosedDuringThePublication", 0, 12500, async () => { await seen((e) => e.name === "add_track", "publication"); await sleep(300); return { deleted: (await room("DeleteRoom", {})).status }; });
+    await attempt("roomClosedDuringThePublication", 0, 15000, async () => { await seen((e) => e.name === "add_track", "publication"); await sleep(300); return { deleted: (await room("DeleteRoom", {})).status }; });
     await ctl("set", {});
     // The room is closed after the join, while the check after it waits
     // for the database.
     await ctl("set", { rules: [{ dir: "in", field: 1, action: "hold" }] });
-    await attempt("roomClosedBeforeThePublication", 0, 6000, async () => {
+    // The answer comes when the lock ends, about 5 s after the start and
+    // later when docker is slow; a publication that is waited for would add
+    // its 10 s.
+    await attempt("roomClosedBeforeThePublication", 0, 12000, async () => {
+      const t0 = Date.now();
       await seen((e) => e.name === "join", "join");
       const lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q("SELECT current_database()"), "-c", "BEGIN; LOCK TABLE server_members IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(4); COMMIT"], { stdio: "ignore" });
       await sleep(500);
@@ -353,6 +359,7 @@ try {
       await sleep(2200);
       const deleted = (await room("DeleteRoom", {})).status;
       await new Promise((r) => lock.once("exit", r));
+      raw("roomClosedBeforeThePublication: the lock's end, ms", Date.now() - t0);
       return { deleted };
     });
     // Access is lost at each of the four checks (music_bot_pipeline.go:73,
@@ -374,17 +381,17 @@ try {
        CREATE VIEW server_members AS SELECT * FROM parity_members WHERE (SELECT parity_read('member'));
        ALTER TABLE livekit_instances RENAME TO parity_instances;
        CREATE VIEW livekit_instances AS SELECT * FROM parity_instances WHERE (SELECT parity_read('lookup'))`);
-    await attempt("accessStays", 0, 3000);
+    await attempt("accessStays", 0, 8000);
     await stop();
     for (const n of [1, 2, 3, 4]) {
       q(`TRUNCATE parity_reads; UPDATE parity_refuse SET from_read = ${n}`);
-      await attempt(`accessLostAtCheck${n}`, 0, 3000);
+      await attempt(`accessLostAtCheck${n}`, 0, 8000);
       const r = out[`accessLostAtCheck${n}`];
       r.checks = q(`SELECT count(*) FROM parity_reads WHERE kind = 'member' AND n > (SELECT max(n) FROM parity_reads WHERE kind = 'lookup')`);
       q(`UPDATE parity_refuse SET from_read = NULL`);
     }
     // Nothing of it stays behind: the next Play works.
-    await attempt("worksAfterwards", 0, 3000);
+    await attempt("worksAfterwards", 0, 8000);
     await stop();
   }
 
