@@ -7,16 +7,20 @@ package lksdk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/livekit/protocol/livekit"
+	protoLogger "github.com/livekit/protocol/logger"
 	"github.com/pion/webrtc/v4"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/livekit/server-sdk-go/v2/signalling"
 )
@@ -545,4 +549,181 @@ func ZZTCPPassive(w io.Writer) error {
 	}
 	defer control.Close()
 	return run("control", control)
+}
+
+// zzWorker is the engine's room and its signal transport in one, scripted:
+// the n-th dial, a join or a resume, does what the n-th word says.
+type zzWorker struct {
+	engineHandler
+	e      *RTCEngine
+	mu     sync.Mutex
+	script []string
+	during string // what OnResumed still has to do
+	last   time.Time
+	events []string
+	done   chan struct{}
+}
+
+func (z *zzWorker) note(what string) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	now := time.Now()
+	z.events = append(z.events, fmt.Sprintf("%s+%d", what, now.Sub(z.last).Round(100*time.Millisecond).Milliseconds()))
+	z.last = now
+}
+func (z *zzWorker) OnRestarting() { z.note("restarting") }
+func (z *zzWorker) OnResuming()   { z.note("resuming") }
+func (z *zzWorker) OnResumed() {
+	z.note("resumed")
+	if z.during != "" {
+		z.e.handleDisconnect("script", z.during == "full", nil)
+		z.during = ""
+	}
+}
+func (z *zzWorker) OnDisconnected(r livekit.DisconnectReason) {
+	z.note("disconnected")
+	z.e.Close()
+	select {
+	case z.done <- struct{}{}:
+	default:
+	}
+}
+func (z *zzWorker) SetLogger(protoLogger.Logger)    {}
+func (z *zzWorker) Start()                          {}
+func (z *zzWorker) IsStarted() bool                 { return false }
+func (z *zzWorker) Close()                          {}
+func (z *zzWorker) SendMessage(proto.Message) error { return nil }
+func (z *zzWorker) dial(kind string) error {
+	z.note(kind)
+	word := "fail"
+	if len(z.script) > 0 {
+		word, z.script = z.script[0], z.script[1:]
+	}
+	switch word {
+	case "ok":
+		return nil
+	case "ok/full", "ok/resume":
+		z.during = strings.TrimPrefix(word, "ok/")
+		return nil
+	case "full":
+		// A Leave{RECONNECT} instead of an answer.
+		z.e.handleDisconnect("script", true, nil)
+	case "close":
+		z.e.Close()
+	case "leave":
+		// Leave{DISCONNECT} (engine.go:1628-1630).
+		z.e.Close()
+		z.OnDisconnected(livekit.DisconnectReason_ROOM_DELETED)
+	}
+	return errors.New(word)
+}
+func (z *zzWorker) Join(context.Context, string, string, signalling.ConnectParams, []*livekit.AddTrackRequest, webrtc.SessionDescription) error {
+	err := z.dial("join")
+	if err == nil {
+		z.connect()
+	}
+	return err
+}
+func (z *zzWorker) Reconnect(context.Context, string, string, signalling.ConnectParams, string) error {
+	return z.dial("resume")
+}
+
+// connect gives the engine a transport that is connected to a peer here: as
+// the primary subscriber, so that a resume without a publication sends no
+// offer, which nobody would answer.
+func (z *zzWorker) connect() {
+	fail := func(err error) {
+		if err != nil {
+			panic(err)
+		}
+	}
+	var offers []webrtc.SessionDescription
+	p, err := zzPublisher(&offers)
+	fail(err)
+	fail(p.createAndSendOffer(nil))
+	zzWaitGathered(p.pc)
+	remote, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	fail(err)
+	_, err = zzAnswer(remote, *p.pc.LocalDescription())
+	fail(err)
+	zzWaitGathered(remote)
+	fail(p.SetRemoteDescription(*remote.LocalDescription()))
+	s, err := NewPCTransport(PCTransportParams{OnRTTUpdate: func(uint32) {}})
+	fail(err)
+	s.SetLogger(logger)
+	for !p.IsConnected() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	z.e.pclock.Lock()
+	z.e.publisher, z.e.subscriber, z.e.subscriberPrimary = s, p, true
+	z.e.pclock.Unlock()
+	z.mu.Lock()
+	z.last = time.Now()
+	z.mu.Unlock()
+}
+
+// ZZRecoveryVectors: the recovery worker's loop (engine.go:841-924) with
+// scripted dials. One line each:
+//
+//	rec <script> <event>+<ms since the one before, to 100>...
+//
+// The script starts with what asks for the recovery (resume, full), then a
+// word for each dial; a dial without one fails. The scenarios run side by
+// side: one that gives up takes a minute.
+func ZZRecoveryVectors(w io.Writer) error {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	// validate passes at once.
+	go func() { _ = http.Serve(l, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})) }()
+	scripts := []string{
+		"resume ok",
+		"resume",
+		"full",
+		"full ok",
+		"resume fail ok",
+		"resume full ok",
+		"full fail fail ok",
+		"resume ok/resume ok",
+		"resume ok/full ok",
+		"resume ok/full fail fail ok",
+		"full close",
+		"full fail fail close",
+		"resume close",
+		"full leave",
+		"resume leave",
+		"resume fail leave",
+	}
+	lines := make([]string, len(scripts))
+	var wg sync.WaitGroup
+	for i, script := range scripts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			words := strings.Split(script, " ")
+			z := &zzWorker{script: words[1:], done: make(chan struct{}, 2)}
+			z.e = NewRTCEngine(false, z, func() string { return "PA_1" }, nil)
+			z.e.signalTransport = z
+			region := &livekit.RegionInfo{Region: cOriginalRegion, Url: "ws://" + l.Addr().String()}
+			z.e.connectionManager.setIncomingRequestParams(context.Background(), region.Url, "tok", &signalling.ConnectParams{ConnectTimeout: 10 * time.Second}, true)
+			z.connect()
+			z.e.connectionManager.setConnected(region)
+			z.e.handleDisconnect("script", words[0] == "full", nil)
+			// Until the worker has ended, and whatever comes of it.
+			for z.e.connectionManager.isRecovering() {
+				time.Sleep(20 * time.Millisecond)
+			}
+			time.Sleep(500 * time.Millisecond)
+			z.mu.Lock()
+			lines[i] = fmt.Sprintf("rec\t%s\t%s", script, strings.Join(z.events, " "))
+			z.mu.Unlock()
+			z.e.Close()
+		}()
+	}
+	wg.Wait()
+	for _, line := range lines {
+		fmt.Fprintln(w, line)
+	}
+	return nil
 }

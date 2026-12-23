@@ -16,6 +16,7 @@
 //! - [`MusicVoice`]: the in-memory voice state, read from the voice
 //!   service by [`LiveVoice`] (GetUserVoiceState, GetChannelParticipants).
 
+mod ctx;
 pub mod handlers;
 pub(crate) mod lk;
 mod media;
@@ -345,6 +346,9 @@ pub enum ConnectErr {
     /// A re-check refused the caller while the bot was dialing. The room
     /// is already left.
     Access(MusicErr),
+    /// pkg.ErrNotFound is in the chain: the server has no LiveKit instance.
+    /// The answer is a 404 with this text.
+    NoInstance(MusicErr),
 }
 
 /// The LiveKit side of the bot: join + publish (connectBotToRoom), and

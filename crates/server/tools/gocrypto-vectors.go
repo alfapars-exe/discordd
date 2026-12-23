@@ -31,6 +31,28 @@ func main() {
 	gcm, _ := cipher.NewGCM(block)
 	nonce := []byte("fixed-nonce!")
 	fmt.Printf("aes-seal\t%s\t%s\t%s\t%s\n", keyHex, hex.EncodeToString(nonce), hex.EncodeToString([]byte("hello")), base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, []byte("hello"), nil)))
+	// What Decrypt says of a stored secret it cannot open: the text reaches
+	// app_logs through the music bot and the LiveKit webhook.
+	sealed, _ := hc.Encrypt("livekit-secret", key)
+	bad := []string{"", "AAAA", "AAAAAAAAAAAAAAAA", "not base64", "Şifre", sealed[:len(sealed)-4], "B" + sealed[1:], sealed + "A", "AA\r\n=", "AAAA\nA", "AA=\n", "AA=\r=\n", "A\nA=A", "AAA=\nA", "AA=\n=\nA"}
+	// Every string of up to five of these.
+	var grow func(string)
+	grow = func(s string) {
+		if _, err := base64.StdEncoding.DecodeString(s); err != nil {
+			bad = append(bad, s)
+		}
+		if len(s) < 5 {
+			for _, c := range "A=\n*" {
+				grow(s + string(c))
+			}
+		}
+	}
+	grow("")
+	for _, s := range bad {
+		if _, err := hc.Decrypt(s, key); err != nil {
+			fmt.Printf("aes-bad\t%s\t%s\n", hex.EncodeToString([]byte(s)), err)
+		}
+	}
 	for _, master := range []string{"master-key-material", ""} {
 		hk := hc.DeriveBackupHMACKey([]byte(master))
 		for _, v := range []int{0, 3, -5} {

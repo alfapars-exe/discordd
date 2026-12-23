@@ -20,6 +20,7 @@
 //	echo 'replace github.com/livekit/server-sdk-go/v2 => ../lksdk' >> $W/main/go.mod
 //	cp go.sum $W/main/; cp ../crates/server/tools/lk-engine-vectors.go $W/main/main.go
 //	(cd $W/main && GOFLAGS=-mod=mod GOPROXY=off go run main.go) > ../crates/server/tests/lk_engine_go_vectors.txt
+//	(cd $W/main && GOFLAGS=-mod=mod GOPROXY=off go run main.go recovery) > ../crates/server/tests/lk_recovery_go_vectors.txt
 //
 // Lines are tab separated; hex fields end with a '.' so that an empty one
 // is still a field.
@@ -159,6 +160,10 @@ func toNtp(t time.Time) uint64 {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "recovery" {
+		must(lksdk.ZZRecoveryVectors(os.Stdout))
+		return
+	}
 	lksdk.ZZConnectionManagerVectors(os.Stdout)
 	must(lksdk.ZZNegotiationVectors(os.Stdout))
 	must(lksdk.ZZOffers(os.Stdout))

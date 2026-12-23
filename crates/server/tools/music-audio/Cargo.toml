@@ -21,15 +21,42 @@ path = "yt-dlp.rs"
 name = "ffmpeg"
 path = "ffmpeg.rs"
 
+# The listener's library: the server's LiveKit modules by path and the
+# listener's own parts. Its tests are in tests/ (lib.rs says why).
+[lib]
+name = "hichat_music_audio_tools"
+path = "lib.rs"
+test = false
+doctest = false
+
 [[bin]]
 name = "music-subscriber"
 path = "subscriber.rs"
 
 [dependencies]
-# The listener: the same SDK and libwebrtc the server's bot uses.
-livekit = { version = "0.10.0", default-features = false, features = ["tokio", "rustls-tls-webpki-roots"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync"] }
+# The listener: the server's own stack, the same versions and features as
+# in ../../Cargo.toml.
+webrtc = { version = "=0.21.5", features = ["turn-tls"] }
+rtc = { version = "=0.21.5", default-features = false }
+async-trait = "0.1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+webpki-roots = "1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+socket2 = { version = "0.6", features = ["all"] }
 serde_json = "1"
-# The stand-in ffmpeg encodes Ogg/Opus for the Go server (needs cmake).
+aes-gcm = "0.11"
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+base64 = "0.23"
+flate2 = "1.1"
+subtle = "2"
+getrandom = "0.4"
+idna = "1.1"
+log = { version = "0.4", features = ["std"] }
+# libopus: the stand-in ffmpeg encodes Ogg/Opus, the listener decodes
+# (needs cmake).
 opus2 = "0.4.0"

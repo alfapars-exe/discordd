@@ -15,6 +15,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // `opts.wrap`: a launcher program that starts the server as its child and
 // takes commands on stdin (tools/ctrlrun.rs, for console control events);
 // `h.proc()` is then the launcher's process.
+// `opts.container`: the server is a Linux program in a running container of
+// your own that has the port published (0.0.0.0 inside, 127.0.0.1 here);
+// `exe` is its path in there. `{ name, env }`: `env` is what it gets besides
+// the server's settings. The database's certificates name 127.0.0.1: the
+// container needs their directory mounted at /pg and the database's port
+// relayed to the host on its own 127.0.0.1.
 export async function open(exe, port, opts = {}) {
   const container = process.env.HICHAT_E2E_PG_CONTAINER;
   if (!container) throw new Error("set HICHAT_E2E_PG_CONTAINER");
@@ -28,7 +34,8 @@ export async function open(exe, port, opts = {}) {
   let created = false;
   // A server that already ended on its own (shutdown.mjs) is not killed: its
   // process id may belong to something else by now.
-  const stop = () => { if (server && server.exitCode === null && server.signalCode === null) spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" }); server = null; };
+  const stop = () => { if (server && server.exitCode === null && server.signalCode === null) spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" }); server = null;
+    if (opts.container) spawnSync("docker", ["exec", opts.container.name, "sh", "-c", "kill -9 $(cat /tmp/server.pid)"], { stdio: "ignore" }); };
   process.on("exit", () => { stop(); if (created) spawnSync(fixture, ["drop", runDir, runId], { env: fxEnv, stdio: "ignore" }); rmSync(runDir, { recursive: true, force: true }); });
 
   if (spawnSync("go", ["build", "-o", fixture, join(root, "e2e", "scripts", "pg-fixture.go")], { cwd: join(root, "server"), env: { ...process.env, CGO_ENABLED: "0" } }).status !== 0) throw new Error("fixture build");
@@ -43,10 +50,16 @@ export async function open(exe, port, opts = {}) {
   const base = `http://127.0.0.1:${port}`;
   const launch = async (extraEnv = {}) => {
     const fd = openSync(logFile, "a");
-    const [cmd, args] = opts.wrap ? [resolve(opts.wrap), [resolve(exe)]] : [resolve(exe), []];
-    server = spawn(cmd, args, { cwd: runDir, env: { ...process.env, SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
+    const env = { SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
       JWT_SECRET: "hichat-playwright-e2e-secret-key-not-for-production-use", ENCRYPTION_KEY: "0123456789abcdef".repeat(4),
-      LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development", ...opts.env, ...extraEnv }, stdio: [opts.wrap ? "pipe" : "ignore", fd, fd] });
+      LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development", ...opts.env, ...extraEnv };
+    let [cmd, args] = opts.wrap ? [resolve(opts.wrap), [resolve(exe)]] : [resolve(exe), []];
+    if (opts.container) {
+      const inside = { ...env, SERVER_HOST: "0.0.0.0", DATABASE_URL: url.replace(/(sslrootcert|sslcert|sslkey)=[^&]*(\/|%2F)/g, "$1=/pg/"), ...opts.container.env };
+      [cmd, args] = ["docker", ["exec", ...Object.keys(inside).flatMap((k) => ["-e", k]), ...(opts.container.env?.PATH ? ["-e", `PATH=${opts.container.env.PATH}`] : []), "-w", "/tmp", opts.container.name, "sh", "-c", "echo $$ > /tmp/server.pid; exec \"$0\"", exe]];
+      Object.assign(env, inside);
+    }
+    server = spawn(cmd, args, { cwd: runDir, env: { ...process.env, ...env, ...(opts.container ? { PATH: process.env.PATH } : {}) }, stdio: [opts.wrap ? "pipe" : "ignore", fd, fd] });
     closeSync(fd);
     server.on("error", (e) => { console.error(e); process.exit(2); });
     for (let i = 0; ; i++) {

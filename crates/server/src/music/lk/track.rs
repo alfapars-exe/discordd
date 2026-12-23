@@ -11,6 +11,11 @@
 //! - [`MusicTrack::output`]: the write half of one song. The pump thread
 //!   builds the packet under the bot lock and hands it to the writer task
 //!   after it, through a channel of [`WRITER_SLOTS`] (plan-v2 §10.4);
+//! - [`MusicTrack::local`]: the sending half of one publication. Go publishes
+//!   the same LocalTrack again after a full reconnect (localparticipant.go:
+//!   562-593): its ids and its encryptor stay, its SSRC is the new sender's.
+//!   A webrtc-rs track belongs to one connection and carries its SSRC, so
+//!   each publication has its own inside this one;
 //! - the writer task and the RTCP reader (rtcpWorker, localtrack.go:597-634:
 //!   the bot uses nothing of what it reads; webrtc-rs needs it read).
 
@@ -67,31 +72,44 @@ impl PacketSink for WriterChannel {
     }
 }
 
-pub struct MusicTrack {
-    cid: String,
+/// What one publication sends with.
+#[derive(Clone)]
+struct Sending {
     ssrc: u32,
     rtp: Arc<TrackLocalStaticRTP>,
+}
+
+pub struct MusicTrack {
+    cid: String,
+    stream: String,
+    sending: Arc<Mutex<Sending>>,
     writer: Arc<Mutex<TrackWriter>>,
     packets: mpsc::Sender<RtpPacket>,
     /// The writer task's end until [`MusicTrack::start`].
     waiting: Mutex<Option<mpsc::Receiver<RtpPacket>>>,
-    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    tasks: Mutex<Tasks>,
 }
 
-impl MusicTrack {
-    /// NewLocalSampleTrack with WithFrameEncryptor. The capability is the
-    /// bot's `{audio/opus, 48000, 2}` (music_bot_pipeline.go:91-95); the
-    /// fmtp line is the one both stacks register for Opus.
-    pub fn new(encryptor: Box<dyn FrameEncryptor + Send>) -> Arc<MusicTrack> {
-        let (cid, stream) = (guid("TR_"), guid("ST_"));
+#[derive(Default)]
+struct Tasks {
+    writer: Option<tokio::task::AbortHandle>,
+    /// The current publication's.
+    rtcp: Option<tokio::task::AbortHandle>,
+}
+
+impl Sending {
+    /// The capability is the bot's `{audio/opus, 48000, 2}`
+    /// (music_bot_pipeline.go:91-95); the fmtp line is the one both stacks
+    /// register for Opus.
+    fn new(cid: &str, stream: &str) -> Sending {
         let mut b = [0u8; 4];
         getrandom::fill(&mut b).expect("random");
         // pion's NewRTPSender draws a random SSRC (rtpsender.go:106).
         let ssrc = u32::from_le_bytes(b);
         let rtp = TrackLocalStaticRTP::new(MediaStreamTrack::new(
-            stream,
-            cid.clone(),
-            cid.clone(),
+            stream.to_string(),
+            cid.to_string(),
+            cid.to_string(),
             RtpCodecKind::Audio,
             vec![RTCRtpEncodingParameters {
                 rtp_coding_parameters: RTCRtpCodingParameters {
@@ -108,18 +126,29 @@ impl MusicTrack {
                 ..Default::default()
             }],
         ));
-        let (packets, waiting) = mpsc::channel(WRITER_SLOTS);
-        Arc::new(MusicTrack {
-            cid,
+        Sending {
             ssrc,
             rtp: Arc::new(rtp),
+        }
+    }
+}
+
+impl MusicTrack {
+    /// NewLocalSampleTrack with WithFrameEncryptor.
+    pub fn new(encryptor: Box<dyn FrameEncryptor + Send>) -> Arc<MusicTrack> {
+        let (cid, stream) = (guid("TR_"), guid("ST_"));
+        let (packets, waiting) = mpsc::channel(WRITER_SLOTS);
+        Arc::new(MusicTrack {
+            sending: Arc::new(Mutex::new(Sending::new(&cid, &stream))),
+            cid,
+            stream,
             writer: Arc::new(Mutex::new(TrackWriter {
                 encryptor: Some(encryptor),
                 ..TrackWriter::default()
             })),
             packets,
             waiting: Mutex::new(Some(waiting)),
-            tasks: Mutex::new(Vec::new()),
+            tasks: Mutex::default(),
         })
     }
 
@@ -128,33 +157,46 @@ impl MusicTrack {
         &self.cid
     }
 
+    /// The sending half for the next publication, with an SSRC of its own.
+    /// Packets built for the one before are dropped from here on.
     pub fn local(&self) -> Arc<dyn TrackLocal> {
-        self.rtp.clone()
+        let new = Sending::new(&self.cid, &self.stream);
+        let rtp = new.rtp.clone();
+        *lock(&self.sending) = new;
+        rtp
     }
 
-    /// Starts the writer and the RTCP reader, once the track is on a
-    /// sender. Both end with [`MusicTrack::close`] or with the connection.
+    /// Starts the writer, once, and the publication's RTCP reader, once the
+    /// track is on a sender. Both end with [`MusicTrack::close`]; the reader
+    /// with its connection too.
     pub fn start(&self) {
         let mut tasks = lock(&self.tasks);
         if let Some(mut packets) = lock(&self.waiting).take() {
-            let rtp = self.rtp.clone();
+            let sending = self.sending.clone();
             let writer = tokio::spawn(async move {
                 while let Some(packet) = packets.recv().await {
+                    let now = lock(&sending).clone();
+                    if packet.header.ssrc != now.ssrc {
+                        continue;
+                    }
                     // "track is not binding yet", or a driver that has
                     // ended: there is nobody to tell (plan-v2 §20.1).
-                    let _ = rtp.write_rtp(packet).await;
+                    let _ = now.rtp.write_rtp(packet).await;
                 }
             });
-            tasks.push(writer.abort_handle());
+            tasks.writer = Some(writer.abort_handle());
         }
-        let rtp = self.rtp.clone();
+        let rtp = lock(&self.sending).rtp.clone();
         let rtcp = tokio::spawn(async move { while rtp.poll().await.is_some() {} });
-        tasks.push(rtcp.abort_handle());
+        if let Some(old) = tasks.rtcp.replace(rtcp.abort_handle()) {
+            old.abort();
+        }
     }
 
     /// LocalTrack.Bind, and IsBound from here on.
     pub fn bind(&self, payload_type: u8, gate: &ReadyGate) {
-        lock(&self.writer).packetizer = Some(Packetizer::random(self.ssrc, payload_type));
+        let ssrc = lock(&self.sending).ssrc;
+        lock(&self.writer).packetizer = Some(Packetizer::random(ssrc, payload_type));
         gate.bound.store(true, Ordering::SeqCst);
     }
 
@@ -163,11 +205,23 @@ impl MusicTrack {
         TrackOutput::new(self.writer.clone(), WriterChannel(self.packets.clone()))
     }
 
-    /// The room is left: ends both tasks. A pump thread that waits for a
+    #[cfg(test)]
+    pub fn ssrc(&self) -> u32 {
+        lock(&self.sending).ssrc
+    }
+
+    #[cfg(test)]
+    pub fn is_closed(&self) -> bool {
+        lock(&self.tasks).writer.is_none()
+    }
+
+    /// The room is left, or the server has unpublished the track: ends both
+    /// tasks. A pump thread that waits for a
     /// slot is released at once and its packets go nowhere.
     pub fn close(&self) {
         lock(&self.waiting).take();
-        for t in lock(&self.tasks).drain(..) {
+        let tasks = std::mem::take(&mut *lock(&self.tasks));
+        for t in [tasks.writer, tasks.rtcp].into_iter().flatten() {
             t.abort();
         }
     }
@@ -237,7 +291,7 @@ mod tests {
             };
             let h = packet.header;
             assert_eq!(want[2], "1", "{line}");
-            assert_eq!(h.ssrc, track.ssrc);
+            assert_eq!(h.ssrc, lock(&track.sending).ssrc);
             assert_eq!(h.payload_type.to_string(), want[4], "{line}");
             assert_eq!(h.marker.to_string(), want[5], "{line}");
             let next = last.is_some_and(|(s, t)| {
@@ -266,7 +320,8 @@ mod tests {
     async fn a_track_without_a_sender_swallows_packets() {
         let track = MusicTrack::new(Box::new(Plain));
         track.bind(111, &ReadyGate::default());
-        let refused = track.rtp.write_rtp(RtpPacket::default()).await;
+        let rtp = lock(&track.sending).rtp.clone();
+        let refused = rtp.write_rtp(RtpPacket::default()).await;
         assert!(
             refused.unwrap_err().to_string().contains("not binding yet"),
             "webrtc-rs' text"
@@ -285,6 +340,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         pump.join().unwrap();
+        // Every packet was tried: the writer still waits for the next one.
+        while track.packets.capacity() < WRITER_SLOTS {
+            assert!(Instant::now() < end, "the writer stopped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!lock(&track.tasks).writer.as_ref().unwrap().is_finished());
+        assert!(!track.packets.is_closed());
     }
 
     /// U7, the closed channel: a pump thread blocked on a full channel is

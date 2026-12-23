@@ -672,19 +672,27 @@ impl<P: PacketSink> TrackSink for TrackOutput<P> {
     }
 }
 
-/// Runs the pump on its own OS thread, `music-pump` (plan-v2 §10.1).
+/// What the pump's thread ends with: the result, and the reader.
+pub type Pumped<R> = (Result<(), PumpError>, R);
+
+/// Runs the pump on its own OS thread, `music-pump` (plan-v2 §10.1). The
+/// reader comes back: ffmpeg's output stays open until ffmpeg is collected,
+/// as in Go (exec's Wait closes it), also when the pump failed before its end.
 pub fn spawn_pump<R, W>(
-    reader: R,
+    mut reader: R,
     mut track: W,
     mut on_page: impl FnMut() + Send + 'static,
-) -> std::io::Result<std::thread::JoinHandle<Result<(), PumpError>>>
+) -> std::io::Result<std::thread::JoinHandle<Pumped<R>>>
 where
     R: Read + Send + 'static,
     W: SampleWriter + Send + 'static,
 {
     std::thread::Builder::new()
         .name("music-pump".into())
-        .spawn(move || pump_ogg_to_track(reader, &mut track, &mut on_page, &mut |r| r.emit()))
+        .spawn(move || {
+            let r = pump_ogg_to_track(&mut reader, &mut track, &mut on_page, &mut |r| r.emit());
+            (r, reader)
+        })
 }
 
 // ---------------------------------------------------------------- exit texts
@@ -1505,7 +1513,7 @@ mod tests {
             p.fetch_add(1, Ordering::SeqCst);
         })
         .unwrap();
-        assert_eq!(handle.join().unwrap(), Ok(()));
+        assert_eq!(handle.join().unwrap().0, Ok(()));
         let sent = timed.0.lock().unwrap().clone();
         let got: Vec<String> = sent
             .iter()
@@ -1557,7 +1565,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let at = Instant::now();
         ctx.0.store(1, Ordering::SeqCst);
-        assert_eq!(handle.join().unwrap(), Err(PumpError::Canceled));
+        assert_eq!(handle.join().unwrap().0, Err(PumpError::Canceled));
         assert!(
             at.elapsed() < Duration::from_millis(45),
             "{:?}",

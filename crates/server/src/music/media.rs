@@ -27,6 +27,7 @@ use super::lk::pump::FrameEncryptor;
 use super::lk::track::MusicTrack;
 use super::pipeline::TrackOut;
 use super::{BoxFut, ConnectErr, ConnectRequest, MediaRoom, MusicMedia};
+use crate::goresp::{GoError, Sentinel};
 use std::sync::Arc;
 
 const LOG: &str = "service.musicbot";
@@ -64,10 +65,8 @@ impl EngineEvents for RoomEvents {
     // (AutoSubscribe stays on), and never reads what it gets. What the
     // server is told about it is lk/unread.rs'.
     //
-    // OnMessage: TrackUnpublished (room.go:1309, localparticipant.go
-    // unpublishes the track) and the mute resync of a ParticipantUpdate
-    // (localparticipant.go:748-761) are plan-v2 step 11; until then both are
-    // dropped here.
+    // OnMessage: nothing to do. What the server says of the bot's own track
+    // (its mutes, TrackUnpublished) the engine answers itself.
 }
 
 /// The joined room with its published track.
@@ -131,6 +130,7 @@ pub(super) async fn connect_with(
             r.map_err(|e| (e.to_string(), false))
         }
     };
+    let missing = matches!(looked_up, Ok(None));
     let looked_up = match looked_up {
         Ok(Some(i)) => Ok(i),
         Ok(None) => Err(("not found".to_string(), false)),
@@ -146,9 +146,14 @@ pub(super) async fn connect_with(
                 .str("server_id", &req.server_id)
                 .err("err", &e)
                 .log();
-            return Err(ConnectErr::Failed {
-                text: format!("livekit instance lookup: {e}"),
-                deadline,
+            let text = format!("livekit instance lookup: {e}");
+            return Err(if missing {
+                ConnectErr::NoInstance(super::MusicErr::Go(GoError::chain(
+                    Sentinel::NotFound,
+                    text,
+                )))
+            } else {
+                ConnectErr::Failed { text, deadline }
             });
         }
     };
@@ -205,6 +210,7 @@ pub(super) async fn connect_with(
     // never joined (Go's room.Disconnect() then writes nothing).
     (req.recheck)().await.map_err(ConnectErr::Access)?;
 
+    super::lk::logs::install();
     let engine = Engine::new(
         &instance.url,
         &token,

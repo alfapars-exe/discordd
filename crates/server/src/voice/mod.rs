@@ -16,6 +16,7 @@ pub mod state;
 pub mod stream;
 pub mod token;
 pub mod webhook;
+pub mod wire;
 
 use sqlx::PgPool;
 use std::sync::{Arc, Mutex, OnceLock};

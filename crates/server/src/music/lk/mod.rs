@@ -5,18 +5,22 @@
 //! - `e2ee`: the frame encryption;
 //! - `track`: the published track (binding, writer task);
 //! - `url`, `ws`, `validate`, `proto`, `proto_schema`: signalling;
-//! - `engine`, `pc`, `xr`, `unread`: the RTC engine and its peer connections.
+//! - `engine`, `pc`, `xr`, `unread`: the RTC engine and its peer connections;
+//! - `logs`: where webrtc-rs' log lines go;
+//! - `remotes`: the other participants, for a resume's SyncState.
 //!
 //! media.rs's connectBotToRoom drives them. What the server itself does not
 //! use yet carries an `allow(dead_code)` of its own that names its user.
 
 pub(crate) mod e2ee;
 pub mod engine;
+pub mod logs;
 pub mod ogg;
 pub mod pc;
 pub mod proto;
 mod proto_schema;
 pub mod pump;
+mod remotes;
 pub mod track;
 pub mod unread;
 pub mod url;

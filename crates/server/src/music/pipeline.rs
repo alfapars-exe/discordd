@@ -16,7 +16,7 @@ use super::Track;
 use super::lk::pump::{self, PumpError, TrackSink};
 use super::metadata::{self, Failure, Reason};
 use super::service::PlaybackCtl;
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,10 +84,40 @@ impl Tail {
         }
         b.extend_from_slice(p);
     }
-    fn text(&self) -> String {
-        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        String::from_utf8_lossy(&b).into_owned()
+    /// The bytes as they came: a tool's output need not be UTF-8, and Go
+    /// quotes the byte itself.
+    fn bytes(&self) -> Vec<u8> {
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+}
+
+/// strconv.Quote(truncateRunes(lastYtDlpErrorLine(tail), 300)); None without
+/// such a line (music_bot_errors.go:178-199). Only a line that is cut has
+/// its invalid bytes replaced (string of []rune).
+fn quoted_error_line(tail: &[u8]) -> Option<String> {
+    let line = tail
+        .rsplit(|b| *b == b'\n')
+        .map(trim_space)
+        .find(|l| l.starts_with(b"ERROR:"))?;
+    let runes = crate::gojson::go_lossy(line);
+    Some(if runes.chars().count() > MAX_ERROR_LINE {
+        crate::social::go_quote(&metadata::truncate_runes(&runes, MAX_ERROR_LINE))
+    } else {
+        crate::social::go_quote_bytes(line)
+    })
+}
+
+/// strings.TrimSpace: an invalid byte is no space.
+fn trim_space(mut s: &[u8]) -> &[u8] {
+    if let Some(first) = s.utf8_chunks().next() {
+        s = &s[first.valid().len() - first.valid().trim_start().len()..];
+    }
+    if let Some(last) = s.utf8_chunks().last()
+        && last.invalid().is_empty()
+    {
+        s = &s[..s.len() - (last.valid().len() - last.valid().trim_end().len())];
+    }
+    s
 }
 
 /// The copy of a child's stderr into its tail.
@@ -190,6 +220,66 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// The running pair and what is read from it. Dropped, it is killed and
+/// collected.
+struct Started {
+    procs: KillOnDrop,
+    ff_out: ChildStdout,
+    /// yt-dlp's, ffmpeg's.
+    stderr: [ChildStderr; 2],
+}
+
+/// Which of the two did not start.
+enum StartError {
+    Ffmpeg(std::io::Error),
+    YtDlp(std::io::Error),
+}
+
+/// ff.Start(), then yt.Start() (music_bot_pipeline.go:603-625); both blocking.
+fn start_pair(mut ff_cmd: Command, mut yt_cmd: Command) -> Result<Started, StartError> {
+    let mut ff = ff_cmd.spawn().map_err(StartError::Ffmpeg)?;
+    // ffmpeg holds its own copy of the pipe's read end now. Dropping the
+    // command drops ours, or yt-dlp would never see the pipe break when
+    // ffmpeg dies.
+    drop(ff_cmd);
+    let mut yt = match yt_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ff.kill();
+            let _ = ff.wait();
+            return Err(StartError::YtDlp(e));
+        }
+    };
+    // The same for the write end: ffmpeg must see the end of its input
+    // when yt-dlp exits.
+    drop(yt_cmd);
+    let ff_out = ff.stdout.take().expect("piped stdout");
+    let stderr = [&mut yt, &mut ff].map(|c| c.stderr.take().expect("piped stderr"));
+    Ok(Started {
+        procs: KillOnDrop(Arc::new(Procs {
+            yt: Mutex::new(yt),
+            ff: Mutex::new(ff),
+            reaped: AtomicBool::new(false),
+        })),
+        ff_out,
+        stderr,
+    })
+}
+
+/// Runs the two starts off the async workers. A start that is running goes
+/// on when the caller is dropped; its result is then dropped, which kills
+/// the pair.
+async fn off_worker(
+    start: impl FnOnce() -> Result<Started, StartError> + Send + 'static,
+) -> Result<Started, StartError> {
+    match tokio::task::spawn_blocking(start).await {
+        Ok(r) => r,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // The runtime ends; nothing was started.
+        Err(e) => Err(StartError::Ffmpeg(std::io::Error::other(e))),
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -205,45 +295,69 @@ fn exit_text(status: std::io::Result<ExitStatus>) -> Option<String> {
     pump::exit_text(status)
 }
 
-/// yt.Wait(); ff.Wait() with the reaper's grace: with none the pair is
-/// killed first; otherwise it gets `grace` to exit by itself. A stderr
-/// pipe that stays open after its process exited is given WaitDelay.
-fn reap(procs: &Procs, grace: Duration, tails: [TailCopy; 2]) -> (Option<String>, Option<String>) {
-    if grace.is_zero() {
-        procs.kill();
+/// What exec.Cmd.Wait says of a clean exit when the context ended before it
+/// was collected. The kill counts as delivered on Unix, where the process is
+/// a zombie; Windows refuses it (in the system's language).
+fn canceled_text() -> String {
+    if cfg!(windows) {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let e = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED).to_string();
+        let e = e.split(" (os error").next().unwrap_or_default();
+        format!("exec: canceling Cmd: TerminateProcess: {e}")
+    } else {
+        "context canceled".to_string()
     }
+}
+
+/// yt.Wait(); ff.Wait() with the reaper's grace (music_bot_pipeline.go:
+/// 649-673): with none the pair is killed first; otherwise it gets `grace` to
+/// exit by itself. One after the other: ffmpeg is not collected before
+/// yt-dlp and its stderr are through, so a grace that ends meanwhile is the
+/// end of ffmpeg as well. A stderr pipe that stays open is given WaitDelay
+/// from the process's exit, or from the kill if that was earlier.
+/// `canceled`: the track's context ended by itself (watchdog, Skip, Seek).
+fn reap(
+    procs: &Procs,
+    grace: Duration,
+    canceled: impl Fn() -> bool,
+    tails: [TailCopy; 2],
+) -> (Option<String>, Option<String>) {
     let started = Instant::now();
-    let mut killed = grace.is_zero();
-    let (mut yt, mut ff) = (None, None);
-    loop {
-        if yt.is_none() {
-            yt = Procs::try_wait(&procs.yt);
-        }
-        if ff.is_none() {
-            ff = Procs::try_wait(&procs.ff);
-        }
-        if yt.is_some() && ff.is_some() {
-            break;
-        }
-        if !killed && started.elapsed() >= grace {
+    let mut killed: Option<Instant> = None;
+    let mut poll = |wait: bool| {
+        if killed.is_none() && (canceled() || started.elapsed() >= grace) {
             procs.kill();
-            killed = true;
+            killed = Some(Instant::now());
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    procs.reaped.store(true, Ordering::SeqCst);
-    let exited = Instant::now();
-    let mut texts = [yt, ff].map(|s| exit_text(s.expect("both exited")));
-    for (text, tail) in texts.iter_mut().zip(tails) {
-        while !tail.done() && exited.elapsed() < WAIT_DELAY {
+        if wait {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        killed
+    };
+    let mut tails = tails.into_iter();
+    let mut wait = |child: &Mutex<Child>| {
+        let mut killed = poll(false);
+        let status = loop {
+            if let Some(status) = Procs::try_wait(child) {
+                break status;
+            }
+            killed = poll(true);
+        };
+        let mut text = exit_text(status).or_else(|| killed.map(|_| canceled_text()));
+        let tail = tails.next().expect("one for each");
+        let end = killed.unwrap_or_else(Instant::now) + WAIT_DELAY;
+        while !tail.done() && Instant::now() < end {
+            poll(true);
         }
         if !tail.done() {
             tail.give_up();
             text.get_or_insert_with(|| "exec: WaitDelay expired before I/O complete".to_string());
         }
-    }
-    let [yt, ff] = texts;
+        text
+    };
+    let yt = wait(&procs.yt);
+    let ff = wait(&procs.ff);
+    procs.reaped.store(true, Ordering::SeqCst);
     (yt, ff)
 }
 
@@ -336,74 +450,50 @@ pub async fn play(
         .stdin(Stdio::from(pipe_r))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut ff = match ff_cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            if ended_on_purpose() {
-                eprintln!(
-                    "INFO {LOG} playTrack: ffmpeg start interrupted by skip/stop channel_id={channel_id} err={e}"
-                );
-                return Ok(());
-            }
-            crate::logx::Rec::error(
-                LOG,
-                "playTrack: ffmpeg start failed (binary missing in PATH?)",
-            )
-            .err("err", &e.to_string())
-            .log();
-            return Err(tool_missing(format!("ffmpeg start: {e}")));
-        }
-    };
-    // ffmpeg holds its own copy of the pipe's read end now. Dropping the
-    // command drops ours, or yt-dlp would never see the pipe break when
-    // ffmpeg dies.
-    drop(ff_cmd);
     let mut yt_cmd = Command::new(&yt_bin);
     yt_cmd
         .args(metadata::play_args(&track.url, offset_seconds))
         .stdin(Stdio::null())
         .stdout(Stdio::from(pipe_w))
         .stderr(Stdio::piped());
-    let mut yt = match yt_cmd.spawn() {
-        Ok(c) => c,
+    let started = match off_worker(move || start_pair(ff_cmd, yt_cmd)).await {
+        Ok(s) => s,
         Err(e) => {
-            let _ = ff.kill();
-            let _ = ff.wait();
+            let (tool, e) = match e {
+                StartError::Ffmpeg(e) => ("ffmpeg", e),
+                StartError::YtDlp(e) => ("yt-dlp", e),
+            };
             if ended_on_purpose() {
                 eprintln!(
-                    "INFO {LOG} playTrack: yt-dlp start interrupted by skip/stop channel_id={channel_id} err={e}"
+                    "INFO {LOG} playTrack: {tool} start interrupted by skip/stop channel_id={channel_id} err={e}"
                 );
                 return Ok(());
             }
             crate::logx::Rec::error(
                 LOG,
-                "playTrack: yt-dlp start failed (binary missing in PATH?)",
+                &format!("playTrack: {tool} start failed (binary missing in PATH?)"),
             )
             .err("err", &e.to_string())
             .log();
-            return Err(tool_missing(format!("yt-dlp start: {e}")));
+            return Err(tool_missing(format!("{tool} start: {e}")));
         }
     };
-    // The same for the write end: ffmpeg must see the end of its input
-    // when yt-dlp exits.
-    drop(yt_cmd);
+    let Started {
+        procs: kill_on_drop,
+        ff_out,
+        stderr: [yt_stderr, ff_stderr],
+    } = started;
+    let procs = kill_on_drop.0.clone();
+    let pid = |c: &Mutex<Child>| c.lock().unwrap_or_else(|e| e.into_inner()).id();
     eprintln!(
         "INFO {LOG} playTrack: pipeline started ytdlp_pid={} ffmpeg_pid={}",
-        yt.id(),
-        ff.id()
+        pid(&procs.yt),
+        pid(&procs.ff)
     );
-
-    let ff_out = ff.stdout.take().expect("piped stdout");
     let tails = [
-        copy_tail(yt.stderr.take().expect("piped stderr"), yt_tail.clone()),
-        copy_tail(ff.stderr.take().expect("piped stderr"), ff_tail.clone()),
+        copy_tail(yt_stderr, yt_tail.clone()),
+        copy_tail(ff_stderr, ff_tail.clone()),
     ];
-    let procs = Arc::new(Procs {
-        yt: Mutex::new(yt),
-        ff: Mutex::new(ff),
-        reaped: AtomicBool::new(false),
-    });
-    let _kill_on_drop = KillOnDrop(procs.clone());
 
     // exec.CommandContext: the end of the track's context (Skip, Seek,
     // Stop, the watchdog) kills both children. A Skip or Stop that landed
@@ -428,26 +518,19 @@ pub async fn play(
         let (stall, cancel, probe) = (stall.clone(), cancel.clone(), probe.clone());
         let channel_id = channel_id.clone();
         AbortOnDrop(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(STALL_POLL) => {}
-                }
-                if probe.paused() {
-                    stall.progress();
-                    continue;
-                }
-                if stall.since() < STALL_TIMEOUT {
-                    continue;
-                }
-                stall.fired.store(true, Ordering::SeqCst);
-                crate::logx::Rec::warn(LOG, "stall watchdog: no audio progress, killing pipeline")
-                    .str("timeout", &go_duration(STALL_TIMEOUT))
-                    .str("channel_id", &channel_id)
-                    .log();
-                cancel.cancel();
+            if !stalled(&stall, STALL_TIMEOUT, STALL_POLL, &cancel, || {
+                probe.paused()
+            })
+            .await
+            {
                 return;
             }
+            stall.fired.store(true, Ordering::SeqCst);
+            crate::logx::Rec::warn(LOG, "stall watchdog: no audio progress, killing pipeline")
+                .str("timeout", &go_duration(STALL_TIMEOUT))
+                .str("channel_id", &channel_id)
+                .log();
+            cancel.cancel();
         }))
     };
 
@@ -458,15 +541,18 @@ pub async fn play(
         let stall = stall.clone();
         move || stall.progress()
     };
-    let pump_err = match pump::spawn_pump(ff_out, controller, progress) {
+    // `ff_out` stays open until both tools are collected: ff.Wait closes it
+    // in Go, so a tool that plays on after the pump failed blocks on its
+    // full pipe and is killed when the grace ends.
+    let (pump_err, ff_out) = match pump::spawn_pump(ff_out, controller, progress) {
         Ok(thread) => match tokio::task::spawn_blocking(move || thread.join()).await {
-            Ok(Ok(result)) => result.err(),
+            Ok(Ok((result, ff_out))) => (result.err(), Some(ff_out)),
             Ok(Err(panic)) => std::panic::resume_unwind(panic),
-            Err(e) => Some(PumpError::Failed(e.to_string())),
+            Err(e) => (Some(PumpError::Failed(e.to_string())), None),
         },
-        Err(e) => Some(PumpError::Failed(e.to_string())),
-    }
-    .map(|e| e.to_string());
+        Err(e) => (Some(PumpError::Failed(e.to_string())), None),
+    };
+    let pump_err = pump_err.map(|e| e.to_string());
 
     // Skip/Stop: the exit status is irrelevant, so the next track is not
     // held for the grace period.
@@ -476,13 +562,14 @@ pub async fn play(
         REAP_GRACE
     };
     let reaper = {
-        let procs = procs.clone();
-        tokio::task::spawn_blocking(move || reap(&procs, grace, tails))
+        let (procs, cancel) = (procs.clone(), cancel.clone());
+        tokio::task::spawn_blocking(move || reap(&procs, grace, || cancel.is_cancelled(), tails))
     };
     let (yt_err, ff_err) = match reaper.await {
         Ok(r) => r,
         Err(e) => (Some(e.to_string()), None),
     };
+    drop(ff_out);
     drop(killer);
     drop(watchdog);
 
@@ -491,7 +578,7 @@ pub async fn play(
         return Ok(());
     }
 
-    let yt_stderr = yt_tail.text();
+    let yt_stderr = yt_tail.bytes();
     let failure = if stall.fired.load(Ordering::SeqCst) {
         Failure {
             reason: Reason::Stalled,
@@ -515,13 +602,10 @@ pub async fn play(
             }
             cause.push_str(&format!("ffmpeg exit: {f}"));
         }
-        let reason = metadata::classify(&cause, false, false, false, &yt_stderr);
-        let line = metadata::last_error_line(&yt_stderr);
-        if !line.is_empty() {
-            cause = format!(
-                "yt-dlp: {}: {cause}",
-                crate::social::go_quote(&metadata::truncate_runes(line, MAX_ERROR_LINE))
-            );
+        let text = crate::gojson::go_lossy(&yt_stderr);
+        let reason = metadata::classify(&cause, false, false, false, &text);
+        if let Some(line) = quoted_error_line(&yt_stderr) {
+            cause = format!("yt-dlp: {line}: {cause}");
         }
         Failure {
             reason,
@@ -538,12 +622,44 @@ pub async fn play(
         .str("video_id", &track.video_id)
         .str("reason", failure.reason.as_str())
         .err("err", &failure.message)
-        .str("yt_stderr_tail", &crate::social::go_quote(&yt_stderr))
-        .str("ff_stderr_tail", &crate::social::go_quote(&ff_tail.text()))
+        .str("yt_stderr_tail", &crate::social::go_quote_bytes(&yt_stderr))
+        .str(
+            "ff_stderr_tail",
+            &crate::social::go_quote_bytes(&ff_tail.bytes()),
+        )
         .err("yt_exit", yt_err.as_deref().unwrap_or(""))
         .err("ff_exit", ff_err.as_deref().unwrap_or(""))
         .log();
     Err(failure)
+}
+
+/// The stall watchdog's loop (music_bot_pipeline.go:840-872): true once a
+/// poll finds no progress for `timeout`, false when the track ends first.
+///
+/// The polls keep to their schedule, as time.NewTicker's do: a sleep after
+/// every poll runs late by the timer's grain each time, and nine of them
+/// are enough to end a song at 45 s that Go ends at 50 s (the first page,
+/// at some 0.1 s, is the last progress of a song nobody can hear).
+async fn stalled(
+    stall: &Stall,
+    timeout: Duration,
+    poll: Duration,
+    ended: &super::ctx::CancelToken,
+    paused: impl Fn() -> bool,
+) -> bool {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = ended.cancelled() => return false,
+            _ = ticks.tick() => {}
+        }
+        if paused() {
+            stall.progress();
+        } else if stall.since() >= timeout {
+            return true;
+        }
+    }
 }
 
 /// time.Duration.String for whole seconds below a minute.
@@ -554,6 +670,132 @@ fn go_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// yt-dlp's last ERROR line in the error text: the results of Go's
+    /// lastYtDlpErrorLine, truncateRunes and strconv.Quote
+    /// (tools/yt-error-line-vectors.go).
+    #[test]
+    fn error_lines_match_go() {
+        let vectors = include_str!("../../tests/yt_error_line_go_vectors.txt");
+        for l in vectors.lines() {
+            let (tail, want) = l.split_once('\t').unwrap();
+            let tail = hex::decode(tail).unwrap();
+            assert_eq!(quoted_error_line(&tail).unwrap_or_default(), want);
+        }
+        assert!(vectors.lines().count() > 20);
+    }
+
+    /// The watchdog's polls keep to their schedule: with the last progress
+    /// just after the start, the tenth poll fires, not a ninth that has
+    /// drifted past the timeout.
+    #[tokio::test]
+    async fn the_stall_watchdog_polls_on_schedule() {
+        let ms = Duration::from_millis;
+        let run = async |progress_at: Option<Duration>, paused_polls: usize| {
+            let stall = Stall {
+                last: Mutex::new(Instant::now()),
+                fired: AtomicBool::new(false),
+            };
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let started = Instant::now();
+            let ended = super::super::ctx::CancelToken::default();
+            let watch = stalled(&stall, ms(900), ms(100), &ended, || {
+                polls.fetch_add(1, Ordering::SeqCst) < paused_polls
+            });
+            let page = async {
+                if let Some(at) = progress_at {
+                    tokio::time::sleep(at).await;
+                    stall.progress();
+                }
+            };
+            let (fired, ()) = tokio::join!(watch, page);
+            assert!(fired);
+            (polls.load(Ordering::SeqCst), started.elapsed())
+        };
+        let (polls, after) = run(Some(ms(20)), 0).await;
+        assert_eq!(polls, 10);
+        assert!(after >= ms(990) && after < ms(1090), "{after:?}");
+        // A paused poll is progress: three of them, then the timeout.
+        let (polls, _) = run(None, 3).await;
+        assert!((12..=13).contains(&polls), "{polls}");
+    }
+
+    #[tokio::test]
+    async fn the_stall_watchdog_ends_with_the_track() {
+        let stall = Stall {
+            last: Mutex::new(Instant::now()),
+            fired: AtomicBool::new(false),
+        };
+        let ended = super::super::ctx::CancelToken::default();
+        ended.cancel();
+        let poll = Duration::from_millis(50);
+        assert!(!stalled(&stall, Duration::from_secs(9), poll, &ended, || false).await);
+    }
+
+    /// A child that lives for 30 s unless it is killed. It holds `alive`,
+    /// whose other end is at its end when the child is gone.
+    fn long(alive: std::io::PipeWriter) -> Command {
+        let (bin, args): (_, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "30", "127.0.0.1"])
+        } else {
+            ("sleep", &["30"])
+        };
+        let mut c = Command::new(bin);
+        c.args(args)
+            .stdin(alive)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    /// Reads to the end: true if it came well before the 30 s.
+    async fn gone(mut alive: std::io::PipeReader) -> bool {
+        let read = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            std::io::Read::read(&mut alive, &mut [0]).unwrap();
+            started.elapsed()
+        });
+        read.await.unwrap() < Duration::from_secs(15)
+    }
+
+    /// play() dropped while the two starts run: they run to their end off
+    /// the async worker (this runtime has only one), and neither child
+    /// stays.
+    #[tokio::test]
+    async fn a_play_dropped_while_the_tools_start_leaves_no_child() {
+        use std::sync::mpsc;
+        let ((ff_r, ff_w), (yt_r, yt_w)) = (std::io::pipe().unwrap(), std::io::pipe().unwrap());
+        let (running, is_running) = tokio::sync::oneshot::channel();
+        let (go_on, held) = mpsc::channel::<()>();
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let play = tokio::spawn(off_worker(move || {
+            running.send(()).unwrap();
+            held.recv_timeout(Duration::from_secs(10)).unwrap();
+            let pair = start_pair(long(ff_w), long(yt_w));
+            started.send(pair.is_ok()).unwrap();
+            pair
+        }));
+        is_running.await.unwrap();
+        play.abort();
+        assert!(play.await.err().unwrap().is_cancelled());
+        go_on.send(()).unwrap();
+        assert!(has_started.await.unwrap());
+        assert!(gone(ff_r).await, "ffmpeg stays");
+        assert!(gone(yt_r).await, "yt-dlp stays");
+    }
+
+    /// yt-dlp does not start: ffmpeg is killed and collected, and the error
+    /// names yt-dlp.
+    #[tokio::test]
+    async fn ffmpeg_does_not_outlive_a_failed_yt_dlp_start() {
+        let (alive, held) = std::io::pipe().unwrap();
+        let missing = Command::new("hichat-no-such-tool");
+        let started = Instant::now();
+        let r = off_worker(move || start_pair(long(held), missing)).await;
+        assert!(started.elapsed() < Duration::from_secs(15), "not killed");
+        assert!(matches!(r, Err(StartError::YtDlp(_))));
+        assert!(gone(alive).await);
+    }
 
     /// A process that is gone while its child keeps the stderr pipe: Wait
     /// returns after WaitDelay with its error, and our end of the pipe is
@@ -588,17 +830,86 @@ mod tests {
             reaped: AtomicBool::new(false),
         });
         let started = Instant::now();
-        let r = tokio::task::spawn_blocking(move || reap(&procs, REAP_GRACE, tails))
+        let r = tokio::task::spawn_blocking(move || reap(&procs, REAP_GRACE, || false, tails))
             .await
             .unwrap();
         let took = started.elapsed();
         let want = "exec: WaitDelay expired before I/O complete".to_string();
-        assert_eq!(r, (Some(want), None));
+        // The grace ended before ffmpeg was collected (the_reaper_matches_go).
+        assert_eq!(r, (Some(want), Some("context canceled".to_string())));
         assert!(took >= WAIT_DELAY && took < WAIT_DELAY + Duration::from_secs(1));
-        assert_eq!(tail.text(), "said\n");
+        assert_eq!(tail.bytes(), b"said\n");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(mark.exists(), "the pipe is still open");
         let _ = std::fs::remove_file(&mark);
+    }
+
+    /// Go's reaper over the same scripts (tools/reap-vectors.go): both texts
+    /// and how long it takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_reaper_matches_go() {
+        let vectors = if cfg!(windows) {
+            include_str!("../../tests/reap_go_vectors_windows.txt")
+        } else {
+            include_str!("../../tests/reap_go_vectors_linux.txt")
+        };
+        let mut runs = Vec::new();
+        for line in vectors.lines() {
+            runs.push(tokio::spawn(async move {
+                let f: Vec<&str> = line.split('|').collect();
+                let ms = |s: &str| Duration::from_millis(s.parse().unwrap());
+                let start = |script: &str| {
+                    let (shell, flag) = if cfg!(windows) {
+                        ("cmd", "/C")
+                    } else {
+                        ("sh", "-c")
+                    };
+                    Command::new(shell)
+                        .args([flag, script])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap()
+                };
+                let (mut ff, mut yt) = (start(f[4]), start(f[3]));
+                let tails = [
+                    copy_tail(yt.stderr.take().unwrap(), Tail::new(100)),
+                    copy_tail(ff.stderr.take().unwrap(), Tail::new(100)),
+                ];
+                let procs = Procs {
+                    yt: Mutex::new(yt),
+                    ff: Mutex::new(ff),
+                    reaped: AtomicBool::new(false),
+                };
+                tokio::time::sleep(ms(f[2])).await;
+                let grace = ms(f[1]);
+                let started = Instant::now();
+                let (yt, ff) =
+                    tokio::task::spawn_blocking(move || reap(&procs, grace, || false, tails))
+                        .await
+                        .unwrap();
+                // Windows says why in its own language.
+                let kind = |s: &str| match s.split_once("TerminateProcess: ") {
+                    Some((before, why)) => {
+                        assert!(!why.is_empty() && !why.contains("os error"), "{why}");
+                        before.to_string()
+                    }
+                    None => s.to_string(),
+                };
+                let got = [yt, ff].map(|t| kind(&t.unwrap_or_default()));
+                assert_eq!(got, [kind(f[5]), kind(f[6])], "{line}");
+                let (took, go) = (
+                    started.elapsed().as_secs_f64(),
+                    f[7].parse::<f64>().unwrap(),
+                );
+                assert!((go - 0.1..go + 0.9).contains(&took), "{line}: {took}");
+            }));
+        }
+        assert!(runs.len() >= 4);
+        for run in runs {
+            run.await.unwrap();
+        }
     }
 
     /// What Go prints for a child's end (os.ProcessState.String through
@@ -674,11 +985,11 @@ mod tests {
         let t = Tail::new(4);
         t.write(b"ab");
         t.write(b"cde");
-        assert_eq!(t.text(), "bcde");
+        assert_eq!(t.bytes(), b"bcde");
         t.write(b"0123456789");
-        assert_eq!(t.text(), "6789");
+        assert_eq!(t.bytes(), b"6789");
         t.write(b"");
-        assert_eq!(t.text(), "6789");
+        assert_eq!(t.bytes(), b"6789");
     }
 
     #[test]

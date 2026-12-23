@@ -10,8 +10,25 @@
 //! Ogg/Opus with one 20 ms packet per page (libopus through the opus2
 //! crate, 128 kbit/s, application "audio"). An empty input writes nothing
 //! and exits 1, which is what ffmpeg does with one.
+//!
+//! With `MUSIC_AUDIO_FFMPEG_REAL` naming a real ffmpeg it runs that one
+//! with the same command line instead, passes its output on byte for byte
+//! and ends with its exit code. When the server kills this process the
+//! real ffmpeg's output breaks and it ends at its next page.
+//!
+//! A track may ask it to break (broken.rs, `break_off`).
+//!
+//! Either way every Ogg page is logged on the way out (pagelog.rs).
 
-use std::io::{Read, Write};
+#[allow(dead_code)] // each stand-in uses its half
+#[path = "broken.rs"]
+mod broken;
+#[path = "pagelog.rs"]
+mod pagelog;
+
+use broken::Broken;
+use pagelog::{PageLog, fill, tee};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 const FRAME_BYTES: usize = 960 * 2 * 2;
@@ -53,6 +70,71 @@ fn page(flags: u8, granule: u64, serial: u32, sequence: u32, packet: &[u8]) -> V
     p
 }
 
+/// What a broken ffmpeg does instead of writing `whole`, its next page.
+/// `whole` is the page after `seconds` of audio; with 0 seconds it is the
+/// OpusHead's.
+fn break_off(b: Broken, whole: &[u8], serial: u32, sequence: u32, out: &mut impl Write) -> ! {
+    let mut put = |bytes: &[u8]| {
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
+    };
+    let flipped = |at: usize| {
+        let mut p = whole.to_vec();
+        p[at] ^= 0x20;
+        p
+    };
+    let segments = 27 + usize::from(whole[26]);
+    match b.what {
+        // An exit code or a signal, no word, the page not begun.
+        b'c' => {}
+        b'z' => {
+            broken::flood();
+            std::process::exit(1)
+        }
+        b'w' => std::thread::sleep(std::time::Duration::from_secs(120)),
+        // The first page alone, or the first two.
+        b'h' => put(whole),
+        // A wrong checksum, signature or version; then more pages follow
+        // that nobody reads.
+        b'k' => put(&flipped(22)),
+        b's' => put(&flipped(0)),
+        b'v' => put(&flipped(4)),
+        b'g' => put(&flipped(8)),
+        // A wrong checksum, then good pages without an end: this process
+        // lives until its output is closed or it is killed.
+        b'r' => {
+            put(&flipped(22));
+            loop {
+                if out.write_all(whole).and_then(|()| out.flush()).is_err() {
+                    break;
+                }
+            }
+        }
+        // The output ends inside the header, after it, after the segment
+        // table, and inside the payload.
+        b'i' => put(&whole[..10]),
+        b'a' => put(&whole[..27]),
+        b't' => put(&whole[..segments]),
+        b'p' => put(&whole[..segments + (whole.len() - segments) / 2]),
+        // A packet of the largest size that is sent, and one byte more;
+        // the page of `whole` follows.
+        b'l' | b'x' => {
+            let size = if b.what == b'l' { 1170 } else { 1171 };
+            let packet = vec![0xfc; size];
+            put(&page(
+                0,
+                u64::from(sequence) * 960,
+                serial,
+                sequence,
+                &packet,
+            ));
+            put(whole);
+        }
+        _ => {}
+    }
+    broken::end(b.n)
+}
+
 fn opus_head() -> Vec<u8> {
     let mut h = Vec::new();
     h.extend_from_slice(b"OpusHead");
@@ -75,16 +157,26 @@ fn opus_tags() -> Vec<u8> {
     t
 }
 
-/// Reads up to one frame; the count is short only at the end of input.
-fn read_frame(input: &mut impl Read, buf: &mut [u8]) -> usize {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match input.read(&mut buf[filled..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => filled += n,
-        }
+/// Runs the real ffmpeg behind the page log.
+fn real(ffmpeg: &std::ffi::OsStr, args: &[String]) -> ! {
+    let ogg = args.windows(2).any(|w| w[0] == "-f" && w[1] == "ogg");
+    let mut child = std::process::Command::new(ffmpeg)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("MUSIC_AUDIO_FFMPEG_REAL");
+    let mut input = child.stdout.take().expect("piped");
+    let mut out = std::io::stdout().lock();
+    if ogg {
+        let mut log = PageLog::open();
+        tee(&mut input, &mut out, |granule, p| log.page(granule, p));
+    } else {
+        let _ = std::io::copy(&mut input, &mut out);
     }
-    filled
+    // A closed output must reach the real ffmpeg too.
+    drop(input);
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    std::process::exit(code)
 }
 
 fn main() {
@@ -96,7 +188,11 @@ fn main() {
             .open(path)
     {
         let line: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
-        let _ = writeln!(f, "[\"ffmpeg\",{}]", line.join(","));
+        // One write: both tools append to the log at once.
+        let _ = f.write_all(format!("[\"ffmpeg\",{}]\n", line.join(",")).as_bytes());
+    }
+    if let Some(ffmpeg) = std::env::var_os("MUSIC_AUDIO_FFMPEG_REAL") {
+        real(&ffmpeg, &args);
     }
     if args.iter().any(|a| a == "-version") {
         println!("ffmpeg version stand-in");
@@ -120,13 +216,15 @@ fn main() {
     let mut out = std::io::stdout().lock();
     // The WAV header up to and including the data chunk's size.
     let mut header = [0u8; 44];
-    if read_frame(&mut input, &mut header) < header.len() || &header[..4] != b"RIFF" {
+    if fill(&mut input, &mut header) < header.len() || &header[..4] != b"RIFF" {
         eprintln!(
             "[in#0 @ stand-in] Error opening input: Invalid data found when processing input"
         );
         eprintln!("Error opening input file pipe:0.");
         std::process::exit(1);
     }
+
+    let breaks = Broken::from_riff_size([header[4], header[5], header[6], header[7]]);
 
     let mut encoder = ogg.then(|| {
         let mut e = opus2::Encoder::new(48_000, opus2::Channels::Stereo, opus2::Application::Audio)
@@ -137,17 +235,26 @@ fn main() {
     });
     let serial = 0x4843_4154;
     let mut sequence = 0u32;
-    if ogg {
-        let _ = out.write_all(&page(0x02, 0, serial, 0, &opus_head()));
-        let _ = out.write_all(&page(0, 0, serial, 1, &opus_tags()));
-        sequence = 2;
+    let mut log = ogg.then(PageLog::open);
+    if let Some(log) = log.as_mut() {
+        for (flags, payload) in [(0x02, opus_head()), (0, opus_tags())] {
+            let page = page(flags, 0, serial, sequence, &payload);
+            if let Some(b) = breaks
+                && b.seconds == 0
+            {
+                break_off(b, &page, serial, sequence, &mut out);
+            }
+            log.page(0, &payload);
+            let _ = out.write_all(&page);
+            sequence += 1;
+        }
     }
 
     let started = Instant::now();
     let mut frames = 0u32;
     let mut buf = [0u8; FRAME_BYTES];
     loop {
-        let n = read_frame(&mut input, &mut buf);
+        let n = fill(&mut input, &mut buf);
         if n == 0 {
             break;
         }
@@ -170,7 +277,15 @@ fn main() {
                 let packet = e.encode_vec(&pcm, 4000).expect("opus encode");
                 let granule = u64::from(frames) * 960;
                 let p = page(0, granule, serial, sequence, &packet);
+                if let Some(b) = breaks
+                    && u32::from(b.seconds) * 50 < frames
+                {
+                    break_off(b, &p, serial, sequence, &mut out);
+                }
                 sequence += 1;
+                if let Some(log) = log.as_mut() {
+                    log.page(granule, &packet);
+                }
                 out.write_all(&p)
             }
         };

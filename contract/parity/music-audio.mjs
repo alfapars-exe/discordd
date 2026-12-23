@@ -1,8 +1,16 @@
 // The music bot's audio, end to end, against a real LiveKit server that
 // runs on this machine: the bot joins the voice room, publishes its track
 // and plays a queue while a listener (crates/server/tools/music-audio/
-// subscriber.rs, the LiveKit Rust SDK) joins with the token and the E2EE
-// key the server hands a client and records what a client sees.
+// subscriber.rs, on webrtc-rs) joins with the token and the E2EE key the
+// server hands a client and records what a client sees.
+//
+// First the packets (`packets`, music-packets.mjs): every RTP packet the
+// listener received, decrypted, is the Ogg page ffmpeg wrote, in order, run
+// after run (P1, whose failure stops the script, once early in track A and
+// once at the end); how many there were and that none came while paused
+// (P2); sequence, timestamp, marker and header extensions (P3); the E2EE
+// trailer (P4); the pace (P5) and the bitrate (P6). The numbers P1 to P7
+// are those of the plan (parity-notes/music.md, "The packets").
 //
 // Covers: the bot participant and its track as the room reports them,
 // E2EE with the room key (the listener holds the key only in the slot the
@@ -34,19 +42,35 @@
 //                               `cargo build --release` there (default: its
 //                               target/release)
 //   MUSIC_AUDIO_FFMPEG_DIR      with "real-ffmpeg": the directory of a real ffmpeg,
-//                               used instead of the stand-in
+//                               which the stand-in runs instead of encoding itself,
+//                               so that its pages are logged too
+//   MUSIC_AUDIO_PAGE_LOG        optional: a directory that keeps the page logs
+//                               (emptied first)
+//   MUSIC_AUDIO_KEEP_LINES      optional: a file that keeps the listener's lines
+//   MUSIC_AUDIO_KEEP_LOG        optional: a file that keeps the server's log
+//   MUSIC_AUDIO_CONTAINER       optional: a running Linux container of your own in
+//                               which the server (<server-exe> is its path there),
+//                               the tools and the listener run instead (harness.mjs,
+//                               opts.container). It shares the LiveKit container's
+//                               network, so MUSIC_AUDIO_LIVEKIT_URL is the same
+//                               inside and outside. MUSIC_AUDIO_TOOLS is then the
+//                               directory there with yt-dlp, ffmpeg, music-subscriber
+//                               and an empty `deno`; the logs are written in its own
+//                               /tmp and copied out
 // yt-dlp is always the stand-in (the servers accept only YouTube URLs, and
 // nothing here may fetch from the network). Both servers resolve
 // www.youtube.com through the system resolver before a track plays (their
 // URL guard); that lookup is the only thing that leaves this machine.
-import { spawn } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import dns from "node:dns/promises";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { open } from "./harness.mjs";
+import { listen, silent } from "./music-listener.mjs";
+import { afterLeave, follow, headers, pacing, publications, readRuns, rounded } from "./music-packets.mjs";
 import { wsClients } from "./wsclient.mjs";
 
 const [exe, port, mode] = process.argv.slice(2);
@@ -58,7 +82,8 @@ const LK_KEY = process.env.MUSIC_AUDIO_LIVEKIT_KEY, LK_SECRET = process.env.MUSI
 if (!LK_KEY || !LK_SECRET) throw new Error("set MUSIC_AUDIO_LIVEKIT_KEY and MUSIC_AUDIO_LIVEKIT_SECRET");
 if (!/^ws:\/\/(127\.0\.0\.1|localhost):/.test(LK)) throw new Error("MUSIC_AUDIO_LIVEKIT_URL must be a LiveKit on this machine");
 const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(root, "crates", "server", "tools", "music-audio", "target", "release");
-for (const t of ["yt-dlp.exe", "ffmpeg.exe", "music-subscriber.exe"]) {
+const container = process.env.MUSIC_AUDIO_CONTAINER ?? null;
+if (!container) for (const t of ["yt-dlp.exe", "ffmpeg.exe", "music-subscriber.exe"]) {
   if (!existsSync(join(tools, t))) throw new Error(`${join(tools, t)} is missing: build crates/server/tools/music-audio (crates/server/README.md) or set MUSIC_AUDIO_TOOLS`);
 }
 const raw = (name, v) => process.stderr.write(`${name}: ${typeof v === "string" ? v : JSON.stringify(v)}\n`);
@@ -71,22 +96,34 @@ const bin = join(tmpdir(), `hichat-parity-music-audio-${process.pid}`);
 rmSync(bin, { recursive: true, force: true });
 mkdirSync(bin, { recursive: true });
 process.on("exit", () => rmSync(bin, { recursive: true, force: true }));
-copyFileSync(join(tools, "yt-dlp.exe"), join(bin, "yt-dlp.exe"));
-writeFileSync(join(bin, "deno.cmd"), "@exit /b 1\r\n");
-let path = bin;
-if (realFfmpeg) {
-  const dir = process.env.MUSIC_AUDIO_FFMPEG_DIR;
-  if (!dir || !existsSync(join(dir, "ffmpeg.exe"))) throw new Error("set MUSIC_AUDIO_FFMPEG_DIR to the directory of ffmpeg.exe");
-  path += `;${dir}`;
-} else {
+if (!container) {
+  copyFileSync(join(tools, "yt-dlp.exe"), join(bin, "yt-dlp.exe"));
+  writeFileSync(join(bin, "deno.cmd"), "@exit /b 1\r\n");
   copyFileSync(join(tools, "ffmpeg.exe"), join(bin, "ffmpeg.exe"));
 }
-process.env.PATH = `${path};${process.env.PATH}`;
+delete process.env.MUSIC_AUDIO_FFMPEG_REAL;
+if (realFfmpeg) {
+  const real = join(process.env.MUSIC_AUDIO_FFMPEG_DIR ?? "", "ffmpeg.exe");
+  if (!process.env.MUSIC_AUDIO_FFMPEG_DIR || !existsSync(real)) throw new Error("set MUSIC_AUDIO_FFMPEG_DIR to the directory of ffmpeg.exe");
+  process.env.MUSIC_AUDIO_FFMPEG_REAL = real;
+}
+const pageLog = process.env.MUSIC_AUDIO_PAGE_LOG ?? join(bin, "pages");
+mkdirSync(pageLog, { recursive: true });
+for (const f of readdirSync(pageLog)) if (f.endsWith(".pages")) rmSync(join(pageLog, f));
+process.env.MUSIC_AUDIO_PAGE_LOG = pageLog;
+process.env.PATH = `${bin};${process.env.PATH}`;
 const argvLog = join(bin, "argv.log");
 process.env.MUSIC_AUDIO_ARGV_LOG = argvLog;
 delete process.env.HICHAT_MUSIC_WORKER_TOKEN;
 
-const h = await open(exe, port);
+// The logs of a server in a container: a shared directory would do, but its
+// writes are slow and two programs' lines in one file overwrite each other.
+const INSIDE = "/tmp/music-audio";
+const docker = (...args) => { const r = spawnSync("docker", args, { encoding: "utf8" }); if (r.status !== 0) throw new Error(`docker ${args[0]}: ${r.stderr}`); };
+const fetchLogs = () => { if (container) { docker("cp", `${container}:${INSIDE}/pages/.`, pageLog); docker("cp", `${container}:${INSIDE}/argv.log`, argvLog); } };
+if (container) docker("exec", container, "sh", "-c", `rm -rf ${INSIDE}; mkdir -p ${INSIDE}/pages; : > ${INSIDE}/argv.log`);
+const h = await open(exe, port, container ? { container: { name: container, env: { PATH: `${tools}:/usr/local/bin:/usr/bin:/bin`,
+  MUSIC_AUDIO_ARGV_LOG: `${INSIDE}/argv.log`, MUSIC_AUDIO_PAGE_LOG: `${INSIDE}/pages`, HICHAT_PUMP_LOG: process.env.HICHAT_PUMP_LOG ?? "" } } } : {});
 const { q, call, anon, users, as } = h;
 const ws = wsClients(h, port);
 
@@ -116,68 +153,24 @@ const botView = (p) => (p === null ? null : {
     sid: /^TR_/.test(t.sid ?? "") ? "TR_*" : t.sid, type: t.type ?? "AUDIO", name: t.name ?? "", source: t.source ?? "UNKNOWN", muted: t.muted ?? false,
     mime_type: t.mime_type ?? "", stereo: t.stereo ?? false, disable_dtx: t.disable_dtx ?? false, disable_red: t.disable_red ?? false,
     encryption: t.encryption ?? "NONE", simulcast: t.simulcast ?? false, stream: t.stream ?? "", audio_features: [...(t.audio_features ?? [])].sort(),
-    codecs: (t.codecs ?? []).map((c) => c.mime_type ?? ""), layers: (t.layers ?? []).length, width: t.width ?? 0, height: t.height ?? 0,
+    // The media section and the client's track id of each codec; its fmtp
+    // is in no field of the room service (`received` has it).
+    codecs: (t.codecs ?? []).map((c) => ({ mime_type: c.mime_type ?? "", mid: c.mid === t.mid ? "the track's" : c.mid ?? "", cid: (c.cid ?? "").replace(/^TR_.+/, "TR_*"), sdp_cid: c.sdp_cid ?? "",
+      layers: (c.layers ?? []).length })),
+    layers: (t.layers ?? []).length, width: t.width ?? 0, height: t.height ?? 0,
     backup_codec_policy: t.backup_codec_policy ?? "PREFER_REGRESSION",
   })),
 });
 
 // ---- the listener
-function listener(token, passphrase, index) {
-  const child = spawn(join(tools, "music-subscriber.exe"), [LK, token, passphrase, String(index)], { stdio: ["pipe", "pipe", "inherit"] });
-  const lines = [];
-  let buf = "";
-  child.stdout.on("data", (d) => {
-    buf += d.toString("utf8");
-    for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) {
-      const text = buf.slice(0, i).trim();
-      if (text) lines.push({ ...JSON.parse(text), at: Date.now() });
-    }
-  });
-  const api = {
-    lines,
-    send: (v) => child.stdin.write(`${JSON.stringify(v)}\n`),
-    mark: (label) => api.send({ cmd: "mark", label }),
-    audio: () => lines.filter((l) => l.ev === "audio"),
-    last: () => { const a = api.audio(); return a[a.length - 1] ?? null; },
-    // Waits until the last heard window satisfies `test`.
-    async until(test, what, timeout = 20000) {
-      for (const end = Date.now() + timeout; Date.now() < end; await sleep(20)) {
-        const l = api.last();
-        if (l && test(l)) return l;
-      }
-      throw new Error(`listener: timed out waiting for ${what}`);
-    },
-    async event(test, what, timeout = 15000) {
-      for (const end = Date.now() + timeout; Date.now() < end; await sleep(20)) {
-        const l = lines.find(test);
-        if (l) return l;
-      }
-      throw new Error(`listener: no ${what}`);
-    },
-    // The track went quiet: a second of silence, or no audio at all.
-    async quiet(what, timeout = 20000) {
-      for (const end = Date.now() + timeout; Date.now() < end; await sleep(50)) {
-        const a = api.audio();
-        const tail = a.slice(-10);
-        if (tail.length === 10 && tail.every(silent)) return;
-        if (a.length && Date.now() - a[a.length - 1].at > 1000) return;
-      }
-      throw new Error(`listener: timed out waiting for ${what}`);
-    },
-    async stats(label) {
-      api.send({ cmd: "stats", label });
-      return api.event((l) => l.ev === "stats" && l.label === label, `stats ${label}`);
-    },
-    async quit() { try { api.send({ cmd: "quit" }); } catch {} await sleep(500); child.kill(); },
-  };
-  return api;
-}
+const listener = (...args) => {
+  const all = [LK, args[0], args[1], String(args[2])];
+  return container ? listen("docker", ["exec", "-i", "-e", "MUSIC_AUDIO_LISTENER_RAW", container, `${tools}/music-subscriber`, ...all]) : listen(join(tools, "music-subscriber.exe"), all);
+};
 const tones = (l) => (l.l_hz === null && l.r_hz === null ? null : `${l.l_hz}/${l.r_hz}`);
-const silent = (l) => l.l_db < -60 && l.r_db < -60;
 // Runs of windows that carry the same track without a jump in position.
-// Position slots are 100 ms; a window can straddle two, and the receiver
-// stretches time by a few milliseconds now and then, so neighbours may
-// differ by 0, 1 or 2 slots.
+// Position slots are 100 ms and a window can straddle two, so neighbours
+// may differ by 0, 1 or 2 slots.
 const segments = (audio) => {
   const out = [];
   for (const l of audio) {
@@ -201,6 +194,20 @@ const segments = (audio) => {
 };
 const near = (v, want, tol) => v !== null && Math.abs(v - want) <= tol;
 const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+
+// ---- the packets against ffmpeg's pages
+const heardPackets = () => publications(ear.lines);
+const samePages = (what) => {
+  fetchLogs();
+  const pubs = heardPackets(), runs = readRuns(pageLog);
+  const f = follow(pubs, runs);
+  if (f.problem) {
+    raw("ffmpeg runs, pages", runs.map((x) => x.audio.length));
+    raw("packets followed", f.played.map(({ packets, ...c }) => c));
+    throw new Error(`P1 (${what}): ${f.problem}`);
+  }
+  return { ...f, pubs, runs };
+};
 
 // ---- summaries
 const maskTimes = (s) => s.replace(/(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)/g, (m, _, frac = "", zone) =>
@@ -284,6 +291,8 @@ try {
   const joined = await participants(ROOM);
   raw("bot as ListParticipants returns it", botOf(joined));
   out.bot = botView(botOf(joined));
+  // 1 after the data channels' own offer, 0 when the track is in the first.
+  out.knownDifferences.mid = botOf(joined)?.tracks?.[0]?.mid ?? null;
   out.roomIdentities = joined.map((p) => (p.identity.startsWith("__music_bot__") ? p.identity : anon(p.identity))).sort();
   out.heardBot = ear.lines.filter((l) => ["participant", "track_published", "track_subscribed"].includes(l.ev) && l.identity.startsWith("__music_bot__"))
     // is_encrypted of the participant event depends on whether the track
@@ -293,6 +302,8 @@ try {
   // The steps below are timed so that every elapsed_seconds a frame
   // carries is a few hundred milliseconds away from a half second.
   await ear.until((l) => l.pos >= 8, "0.8 s of track A");
+  // P1 on what came so far: nothing below means anything if it fails.
+  if (samePages("the first second").played.length !== 1) throw new Error("P1: no packet of track A");
   out.playB = sum(await send("POST", M("play"), { url: url(B) }, "bob"));
   out.playF = sum(await send("POST", M("play"), { url: url(F) }, "bob"));
   out.queuedFrames = await frames(300);
@@ -301,12 +312,14 @@ try {
   await ear.until((l) => l.pos >= 30, "3 s of track A");
   ear.mark("pause");
   out.pause = sum(await send("POST", M("pause"), undefined, "alice"));
+  ear.mark("paused");
   await sleep(1000);
   out.statePaused = sum(await send("GET", M("state"), undefined, "alice"));
   await sleep(1000);
   out.pauseFrames = await frames(0);
   ear.mark("resume");
   out.resume = sum(await send("POST", M("resume"), undefined, "alice"));
+  ear.mark("resumed");
   out.resumeFrames = await frames(600);
 
   // ---- the position the state route reports against the position heard
@@ -354,6 +367,7 @@ try {
       const k = await key();
       if (k.e2ee_key_index !== clear) {
         ear.send({ cmd: "key", passphrase: k.e2ee_passphrase, index: k.e2ee_key_index, clear: [clear] });
+        ear.mark(`cleared ${clear}`);
         return { index: k.e2ee_key_index, epoch: k.e2ee_key_epoch };
       }
     }
@@ -423,6 +437,65 @@ try {
   await sleep(800);
   out.stateAfterLeave = sum(await send("GET", M("state"), undefined, "bob"));
 
+  // ---- the packets. The listener ends first: what it could not decrypt
+  // is written then. (The bot is gone, so is its audio.)
+  await ear.quit();
+  const { played: got, pubs, runs } = samePages("the whole run");
+  // What was played, in order, and whether the scenario cut it. The bot
+  // joins for A and again for E, and the listener's subscription follows
+  // the first packets: only those two runs may be joined late.
+  const RUNS = [["A until the seek", "cut", "joined"], ["A from 9 s", "whole"], ["B until the skip", "cut"], ["C", "whole"],
+    ["C again until the skip", "cut"], ["D until the stop", "cut"], ["E until the listener left", "cut", "joined"]];
+  const bytes = (packets) => packets.reduce((a, p) => a + p.plain_len, 0);
+  out.packets = {
+    everyPacketIsItsPage: got.map((g, i) => {
+      const [name, end, start] = RUNS[i] ?? [`run ${i}`, "whole"];
+      return { run: name, publication: g.pub, fromTheFirstPage: start === "joined" ? "not asked" : g.start === 0,
+        ...(end === "whole" ? { toTheLastPage: g.left === 0, packets: g.packets.length, payloadBytes: bytes(g.packets), otherPages: runs[g.run].other } : {}) };
+    }),
+    ...headers(pubs),
+  };
+  out.packets.e2ee.everyKidIsItsEpoch = [out.key0, out.key1, out.key2].every((k) => k.index === k.epoch % 256)
+    && JSON.stringify(out.packets.e2ee.kids) === JSON.stringify([out.key0, out.key1, out.key2].map((k) => k.index));
+  // P4 at the rotations, packet by packet in the order they were sent: the
+  // new key's index stays once it is there, and no packet arrives under a
+  // key whose slot the listener has cleared. (40 ms: two packets that were
+  // on their way when the server changed the key.) That every packet of the
+  // rotated run decrypts, and that none is missing, is P1 above.
+  const cleared = Object.fromEntries(ear.lines.filter((l) => l.ev === "mark" && l.label.startsWith("cleared ")).map((l) => [l.label.slice(8), l.at_us]));
+  const sent = pubs.flat().filter((p) => p.kid !== undefined);
+  const late = sent.filter((p) => p.at_us > (cleared[p.kid] ?? Infinity) + 40000);
+  const used = (kid) => sent.filter((p) => p.kid === kid).map((p) => p.at_us / 1000);
+  out.packets.e2ee.underAClearedKey = late.length;
+  out.packets.e2ee.keySlotsCleared = Object.keys(cleared).length;
+  raw("at the second rotation, ms from the listener's new key: last packet under the old, first under the new",
+    [used(out.key1.index).at(-1), used(out.key2.index)[0]].map((t) => (t - cleared[out.key1.index] / 1000).toFixed(1)));
+  raw("packets under each key", [out.key0, out.key1, out.key2].map((k) => used(k.index).length));
+  raw("packets after the last listener left, with their key index", afterLeave(ear.lines).map((l) => l.kid));
+  raw("packets per run", got.map(({ packets, ...g }, i) => ({ run: RUNS[i]?.[0], ...g, packets: packets.length, bytesPerSecond: Math.round(bytes(packets) / packets.length * 50) })));
+  // The first publication's times around the pause. A packet sent before
+  // Pause was answered may still be under way for a moment.
+  // The marks have the listener's clock, as the packets have.
+  const times = Object.fromEntries(ear.lines.filter((l) => l.ev === "mark").map((l) => [l.label, l.at_us / 1000]));
+  const at = pubs[0].map((p) => p.at_us / 1000);
+  const whilePaused = at.filter((t) => t > times.paused + 40 && t < times.resume);
+  const lastBefore = at.filter((t) => t < times.resume).at(-1), firstAfter = at.find((t) => t >= times.resume);
+  raw("last packet after the pause answer, first after the resume answer, ms", [lastBefore - times.paused, firstAfter - times.resumed].map((x) => x.toFixed(1)));
+  const pace = got.map((g) => pacing(g.packets, [times.resume * 1000]));
+  raw("pace per run, ms", pace.map((p, i) => ({ run: RUNS[i]?.[0], ...rounded(p) })));
+  const overall = pace.reduce((a, p) => ({ n: a.n + p.n, sum: a.sum + p.mean * p.n }), { n: 0, sum: 0 });
+  raw("mean gap over all runs, ms", (overall.sum / overall.n).toFixed(3));
+  out.packets.pace = {
+    nonePaused: whilePaused.length === 0,
+    firstWithin40msOfTheResumeAnswer: firstAfter - times.resumed <= 40,
+    // A run can be 60 packets short, and one stall of the machine then
+    // moves its own mean by more than half a millisecond.
+    meanIs20ms: near(overall.sum / overall.n, 20, 0.5) && pace.every((p) => near(p.mean, 20, 1)),
+    // Six is what the schedule itself can give (a packet that is late by
+    // less than one, then five on time); one more is the network's jitter.
+    atMostSevenIn100ms: pace.every((p) => p.burst <= 7),
+  };
+
   // ---- what was heard
   const audio = ear.audio().filter((l) => l.identity.startsWith("__music_bot__"));
   const segs = segments(audio);
@@ -430,7 +503,7 @@ try {
   raw("marks", ear.lines.filter((l) => l.ev === "mark" || l.ev === "key_set" || l.ev === "e2ee").map((l) => ({ ...l, t: Math.round(l.t / 100) * 100 })));
   raw("elapsed_seconds seen", elapsed);
   if (stats) raw("receiver stats", stats);
-  // The listener's decoder conceals for a moment after packets stop (a
+  // A listener's decoder may conceal for a moment after packets stop (a
   // skip, a stop, the end of a track): it repeats the last sound, fading,
   // so the position does not move and the level is far below the track's.
   // That is not audio the bot sent. A run of such windows is left out;
@@ -442,7 +515,7 @@ try {
   // The listener learns a rotated key by asking the server, a moment
   // after the bot started to use it: the frames in between cannot be
   // decrypted (the listener reports MissingKey for the bot), and in some
-  // runs the listener's jitter buffer then loses a window or two, so track
+  // runs the listener then loses a window or two, so track
   // C is heard in two runs with 0.1 to 0.3 s between them. That is the
   // listener's doing, so the two runs count as one span, only there: the
   // same track, a cut within a second of a MissingKey for the bot, and at
@@ -521,6 +594,7 @@ try {
       || '|' || replace(replace(COALESCE(metadata::json->>'error', metadata::json->>'err', ''), E'\\n', ' '), E'\\r', '') FROM app_logs
     WHERE ${logWhere} ORDER BY id`).split("\n").filter(Boolean);
   out.appLogs = logs.map((l) => anon(l).replace(/\bpid \d+/g, "pid N")).sort();
+  fetchLogs();
   const argv = existsSync(argvLog) ? readFileSync(argvLog, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   const version = (a) => a.length === 2 && /^--?version$/.test(a[1]);
   out.ytDlpCalls = argv.filter((a) => a[0] === "yt-dlp" && !version(a)).map((a) => a.slice(1).join(" "));
@@ -542,5 +616,6 @@ try {
   if (ear) await ear.quit();
   ws.closeAll();
 }
+if (process.env.MUSIC_AUDIO_KEEP_LINES && ear) writeFileSync(process.env.MUSIC_AUDIO_KEEP_LINES, ear.lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
 if (process.env.MUSIC_AUDIO_KEEP_LOG) writeFileSync(process.env.MUSIC_AUDIO_KEEP_LOG, h.log());
 h.done(out);

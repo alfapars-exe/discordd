@@ -20,21 +20,33 @@
 //!   and its binding when an answer accepts it.
 //! - [`ReadyGate`]: kept up to date here, where each of its three
 //!   conditions changes.
+//! - what the server says of our own track (room.go:1144-1149, 1276-1314):
+//!   its mutes, the resync of a mute flag that differs, and
+//!   TrackUnpublished ([`Engine::unpublish_track`]).
 //!
-//! Not here yet (plan-v2 §8.6-8.8, step 12): the recovery worker, once
-//! claimed, ends at once the way Go's ends when it gives up
-//! ([`Engine::recovery_worker`]).
+//! - recovery (engine.go:841-1043): [`recover`] is the worker's loop;
+//!   [`Engine::resume_connection`] keeps both connections and restarts
+//!   their ICE, [`Engine::restart_connection`] joins again, and
+//!   OnRestarted publishes the track on the new publisher.
+//!
+//! webrtc-rs alone: the task that drives a connection can end by itself (an
+//! error it cannot go on from). Nothing reports that and the last ICE state
+//! stays, so the end of a data channel's events is taken for it, and a full
+//! reconnect asked for ([`Engine::keep_channel`]).
 //!
 //! Vectors: the `cm` lines of tests/lk_engine_go_vectors.txt, made by the
-//! SDK's own connectionManager.
+//! SDK's own connectionManager, and tests/lk_recovery_go_vectors.txt, by its
+//! recovery worker.
 
 use super::super::service::CallerCtx;
 use super::pc::{PcEvents, PcParams, PcTransport, RegistryHook};
 use super::proto::{
     self, CandidateInit, ClientConfiguration, IceServer, JoinResponse, LeaveRequest,
-    ReconnectResponse, RegionInfo, Response, SessionDescription, TrackInfo, TrickleRequest,
+    ParticipantInfo, ReconnectResponse, RegionInfo, Response, SessionDescription, TrackInfo,
+    TrickleRequest,
 };
 use super::pump::ReadyGate;
+use super::remotes::Remotes;
 use super::track::MusicTrack;
 use super::{url, validate, ws};
 use std::collections::HashMap;
@@ -58,6 +70,8 @@ pub const ERR_CONNECTION_TIMEOUT: &str = "could not connect after timeout";
 /// ErrNoPeerConnection, ErrTrackPublishTimeout (errors.go).
 pub const ERR_NO_PEER_CONNECTION: &str = "peer connection not established";
 pub const ERR_TRACK_PUBLISH_TIMEOUT: &str = "timed out publishing track";
+/// ErrCannotFindTrack (errors.go).
+const ERR_CANNOT_FIND_TRACK: &str = "could not find the track";
 /// trackPublishTimeout (localparticipant.go).
 const TRACK_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after Close the socket stays open for the server's answer to
@@ -72,6 +86,14 @@ pub const ORIGINAL_REGION: &str = "__original__";
 /// livekit.DisconnectReason SIGNAL_CLOSE: what the engine reports when it
 /// gives recovery up (engine.go:922).
 pub const SIGNAL_CLOSE: i32 = 9;
+
+/// maxReconnectCount, initialReconnectInterval, maxReconnectInterval
+/// (engine.go:94-96).
+const MAX_RECONNECT_COUNT: u32 = 10;
+const INITIAL_RECONNECT_INTERVAL: Duration = Duration::from_millis(300);
+const MAX_RECONNECT_INTERVAL: Duration = Duration::from_secs(60);
+/// ErrInvalidMessageType (signalling/errors.go).
+const ERR_INVALID_MESSAGE_TYPE: &str = "invalid message type";
 
 fn lock<T>(m: &StdMutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -213,7 +235,6 @@ impl ConnectionManager {
     }
 
     /// setResumed (:198-219): nothing unless still Resuming.
-    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn set_resumed(&self, region: &RegionInfo) {
         let mut m = lock(&self.0);
         if m.state != State::Resuming {
@@ -225,7 +246,6 @@ impl ConnectionManager {
         self.publish_state(&m);
     }
 
-    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn set_reconnecting(&self, regions: Option<Vec<RegionInfo>>) {
         let mut m = lock(&self.0);
         m.set_reconnecting(regions);
@@ -254,7 +274,6 @@ impl ConnectionManager {
     }
 
     /// recoveryWorkerShouldContinue (:323-338).
-    #[allow(dead_code)] // recovery (plan-v2 step 12)
     pub fn recovery_worker_should_continue(&self) -> bool {
         let mut m = lock(&self.0);
         if m.needs_recovery() {
@@ -331,6 +350,9 @@ struct SignalState {
     writer: Option<ws::Writer>,
     /// Held here from the dial until the reader starts.
     reader: Option<ws::Reader>,
+    /// pendingResponse: what a resume was answered with instead of a
+    /// ReconnectResponse; the reader starts with it.
+    pending: Option<Response>,
     /// readerClosedCh of the running reader.
     reader_closed: Option<watch::Receiver<bool>>,
 }
@@ -394,16 +416,27 @@ impl Signal {
         self.close().await;
         let mut reader = conn.reader;
         lock(&self.state).writer = Some(conn.writer);
-        let first = read_response(&mut reader).await?;
+        let first = read_response(&mut reader).await.map_err(|e| e.text)?;
         lock(&self.state).reader = Some(reader);
         Ok(first)
     }
 }
 
 /// readResponse: None for a message that is neither text nor binary.
-async fn read_response(reader: &mut ws::Reader) -> Result<Option<Response>, String> {
-    let (op, payload) = reader.read_message().await.map_err(|e| e.text())?;
-    ws::decode(op, &payload).map(Some)
+async fn read_response(reader: &mut ws::Reader) -> Result<Option<Response>, ReadFailed> {
+    let (op, payload) = reader.read_message().await.map_err(|e| ReadFailed {
+        quiet: e.ignored(),
+        text: e.text(),
+    })?;
+    ws::decode(op, &payload)
+        .map(Some)
+        .map_err(|text| ReadFailed { quiet: false, text })
+}
+
+struct ReadFailed {
+    /// isIgnoredWebsocketError: an ordinary end.
+    quiet: bool,
+    text: String,
 }
 
 // ----------------------------------------------------------------- engine
@@ -439,7 +472,8 @@ pub trait EngineEvents: Send + Sync + 'static {
     /// right after (Room.OnDisconnected's cleanup, room.go:1063-1072).
     fn on_disconnected(&self, reason: i32);
     /// Every other message, for the room's own state (participant updates,
-    /// mutes, unpublished tracks, room updates).
+    /// mutes, unpublished tracks, room updates), after the engine has acted
+    /// on what it says of our own track.
     fn on_message(&self, _message: &Response) {}
     /// OnMediaTrack: a remote track of the subscriber connection.
     fn on_media_track(&self, _track: Arc<dyn TrackRemote>) {}
@@ -489,6 +523,7 @@ pub struct Engine {
     pcs: Mutex<Pcs>,
     /// `_lossy` and `_reliable`, the publisher's and the subscriber's.
     channels: StdMutex<Vec<Channel>>,
+    remotes: StdMutex<Remotes>,
     track_published: StdMutex<HashMap<String, oneshot::Sender<Published>>>,
     /// Set when the publisher sends its first offer (engine.go:510-519),
     /// not when a track is published.
@@ -498,16 +533,33 @@ pub struct Engine {
     leave_read: Notify,
     closed: AtomicBool,
     gate: Arc<ReadyGate>,
-    /// Which publisher connection the gate follows: a closed one's late
-    /// states do not count.
+    /// Which pair of connections is the current one (the publisher is made
+    /// first and let go of first): a closed one's late states do not count.
     publisher_generation: StdMutex<u64>,
+    /// The last pair a connection of which stopped by itself. A stop during
+    /// a join finds nothing to recover; `connected` looks here.
+    stopped_generation: StdMutex<Option<u64>>,
     /// The published track and its sender on the current publisher.
     local: StdMutex<Option<LocalTrack>>,
+    /// LocalParticipant's publication, which outlives a publisher
+    /// connection: PublishTrack makes it, TrackUnpublished removes it.
+    publication: StdMutex<Option<Publication>>,
+    /// Our own participant's sid and identity, as last told.
+    own: StdMutex<(String, String)>,
 }
 
 struct LocalTrack {
     track: Arc<MusicTrack>,
     sender: Arc<dyn RtpSender>,
+}
+
+/// LocalTrackPublication, as far as the server's messages reach it.
+struct Publication {
+    sid: String,
+    muted: bool,
+    /// As the server published it; its mutes are not written into it.
+    info: Option<TrackInfo>,
+    track: Arc<MusicTrack>,
 }
 
 impl Engine {
@@ -525,6 +577,7 @@ impl Engine {
             events,
             pcs: Mutex::new(Pcs::default()),
             channels: StdMutex::new(Vec::new()),
+            remotes: StdMutex::default(),
             track_published: StdMutex::new(HashMap::new()),
             leave_sent: AtomicBool::new(false),
             leave_read: Notify::new(),
@@ -532,18 +585,16 @@ impl Engine {
             closed: AtomicBool::new(false),
             gate,
             publisher_generation: StdMutex::new(0),
+            stopped_generation: StdMutex::new(None),
             local: StdMutex::new(None),
+            publication: StdMutex::new(None),
+            own: StdMutex::default(),
         })
     }
 
     /// The three conditions of Go's `ready` (music_bot_pipeline.go:689-700).
     pub fn gate(&self) -> &Arc<ReadyGate> {
         &self.gate
-    }
-
-    #[allow(dead_code)] // recovery (plan-v2 step 12)
-    pub fn manager(&self) -> &ConnectionManager {
-        &self.manager
     }
 
     #[allow(dead_code)] // tests and examples/lk-join.rs
@@ -559,7 +610,7 @@ impl Engine {
         self.pcs.lock().await.subscriber.clone()
     }
 
-    #[allow(dead_code)] // tests and examples/lk-join.rs, and recovery (plan-v2 step 12)
+    #[allow(dead_code)] // tests and examples/lk-join.rs
     pub fn has_publish(&self) -> bool {
         self.has_publish.load(Ordering::SeqCst)
     }
@@ -603,10 +654,102 @@ impl Engine {
         let answer = tokio::time::timeout(TRACK_PUBLISH_TIMEOUT, published).await;
         self.unregister_track_published(track.cid());
         match answer {
-            Ok(Ok(info)) => Ok(info.unwrap_or_default()),
+            Ok(Ok(info)) => {
+                let published = info.clone();
+                let info = info.unwrap_or_default();
+                *lock(&self.publication) = Some(Publication {
+                    sid: info.sid.clone(),
+                    muted: info.muted,
+                    info: published,
+                    track: track.clone(),
+                });
+                Ok(info)
+            }
             // The sender of the listener is dropped with the engine only.
             Ok(Err(_)) | Err(_) => Err(ERR_TRACK_PUBLISH_TIMEOUT.to_string()),
         }
+    }
+
+    /// republishTracks (localparticipant.go:562-593): the publication goes
+    /// first, so one that fails is not tried again by a later reconnect.
+    async fn republish_track(&self) {
+        let Some(p) = lock(&self.publication).take() else {
+            return;
+        };
+        if let Err(e) = self.publish_track(&p.track).await {
+            eprintln!(
+                "WARN {LOG} could not republish track err={e:?} track={}",
+                p.sid
+            );
+        }
+    }
+
+    /// OnTrackRemoteMuted (room.go:1299-1307): only the flag. Sending goes
+    /// on, in Go as well.
+    fn track_remote_muted(&self, sid: &str, muted: bool) {
+        if let Some(p) = lock(&self.publication).as_mut()
+            && p.sid == sid
+        {
+            p.muted = muted;
+        }
+    }
+
+    /// OnParticipantUpdate (room.go:1143-1187).
+    async fn participants_updated(&self, list: &[ParticipantInfo]) {
+        for p in list {
+            let ours = {
+                let own = lock(&self.own);
+                p.sid == own.0 || p.identity == own.1
+            };
+            if ours {
+                self.own_updated(p).await;
+            } else {
+                lock(&self.remotes).update(p);
+            }
+        }
+    }
+
+    /// LocalParticipant.updateInfo (localparticipant.go:748-761): a track
+    /// the server has with another mute flag than ours is told ours. Go
+    /// does it for an outdated update too.
+    async fn own_updated(&self, info: &ParticipantInfo) {
+        *lock(&self.own) = (info.sid.clone(), info.identity.clone());
+        for t in &info.tracks {
+            let muted = match lock(&self.publication).as_ref() {
+                Some(p) if p.sid == t.sid => p.muted,
+                _ => continue,
+            };
+            if muted != t.muted {
+                let _ = self.signal.send(&proto::mute(&t.sid, muted)).await;
+            }
+        }
+    }
+
+    /// UnpublishTrack (localparticipant.go:675-705), which only the
+    /// server's TrackUnpublished calls: the sender is removed, which
+    /// unbinds the track, then a new offer goes out whatever came of that,
+    /// and the track ends. Nothing publishes it again: the gate stays shut
+    /// and the stall watchdog ends the song.
+    async fn unpublish_track(&self, sid: &str) -> Result<(), String> {
+        let publication = {
+            let mut p = lock(&self.publication);
+            if !p.as_ref().is_some_and(|p| p.sid == sid) {
+                return Err(ERR_CANNOT_FIND_TRACK.to_string());
+            }
+            p.take()
+        };
+        let transport = self.publisher().await.ok_or(ERR_NO_PEER_CONNECTION)?;
+        let local = lock(&self.local).take();
+        self.gate.bound.store(false, Ordering::SeqCst);
+        let removed = match &local {
+            Some(l) => transport.remove_track(&l.sender).await,
+            None => Ok(()),
+        };
+        transport.negotiate();
+        if let Some(p) = publication {
+            p.track.close();
+        }
+        removed
     }
 
     /// What pion does inside SetRemoteDescription(answer) for a sender that
@@ -734,10 +877,38 @@ impl Engine {
                 report = Some(plain(e));
                 continue;
             }
-            self.manager.set_connected(&attempt.region);
+            self.connected(&attempt.region);
             return Ok(());
         }
         Err(report.unwrap_or_else(|| plain(validate::ERR_CANNOT_CONNECT_SIGNAL)))
+    }
+
+    /// SignalTransport.Reconnect (signaltransport_websocket.go:111-161): the
+    /// new connection is dialled before the old one is closed. A server that
+    /// does not answer with a ReconnectResponse has resumed all the same,
+    /// unless it says Leave.
+    async fn signal_reconnect(
+        self: &Arc<Self>,
+        ctx: &CallerCtx,
+        attempt: &Attempt,
+    ) -> Result<(), String> {
+        let sid = lock(&self.own).0.clone();
+        let target = url::resume_url(&attempt.region.url, &sid)?;
+        let first = self.signal.connect(ctx, &target, &attempt.token).await?;
+        lock(&self.signal.state).pending = None;
+        match first {
+            None => Err(ERR_INVALID_MESSAGE_TYPE.to_string()),
+            Some(r @ Response::Reconnect(_)) => self.handle_message(r).await,
+            Some(Response::Leave(l)) => {
+                let reason = l.reason_name();
+                self.on_leave(l);
+                Err(format!("reconnect received leave, reason: {reason}"))
+            }
+            Some(other) => {
+                lock(&self.signal.state).pending = Some(other);
+                Ok(())
+            }
+        }
     }
 
     /// SignalTransport.Join: connect, then the first message, whatever it
@@ -768,12 +939,21 @@ impl Engine {
             s.reader_closed = Some(closed_rx);
             s.reader.take()
         };
+        let pending = lock(&self.signal.state).pending.take();
         let e = self.clone();
-        tokio::spawn(async move { e.read_worker(reader, closed_tx).await });
+        tokio::spawn(async move { e.read_worker(reader, pending, closed_tx).await });
     }
 
     /// readWorker (signaltransport_websocket.go:247-277).
-    async fn read_worker(self: Arc<Self>, reader: Option<ws::Reader>, closed: watch::Sender<bool>) {
+    async fn read_worker(
+        self: Arc<Self>,
+        reader: Option<ws::Reader>,
+        pending: Option<Response>,
+        closed: watch::Sender<bool>,
+    ) {
+        if let Some(m) = pending {
+            let _ = self.handle_message(m).await;
+        }
         if let Some(mut reader) = reader {
             loop {
                 match read_response(&mut reader).await {
@@ -781,7 +961,15 @@ impl Engine {
                         let _ = self.handle_message(m).await;
                     }
                     Ok(None) => {}
-                    Err(_) => break,
+                    Err(e) => {
+                        if !e.quiet {
+                            eprintln!(
+                                "INFO {LOG} error while reading from signal client err={:?}",
+                                e.text
+                            );
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -813,11 +1001,29 @@ impl Engine {
             }
             Response::Leave(l) => self.on_leave(l),
             Response::RefreshToken(t) => self.manager.set_token(&t),
-            Response::RoomMoved(m) => {
-                self.manager.set_token(&m.token);
-                self.events.on_message(&Response::RoomMoved(m));
+            other => {
+                match &other {
+                    Response::Update(list) => self.participants_updated(list).await,
+                    Response::Mute(sid, muted) => self.track_remote_muted(sid, *muted),
+                    Response::TrackUnpublished(sid) => {
+                        if let Err(e) = self.unpublish_track(sid).await {
+                            eprintln!(
+                                "ERROR {LOG} could not unpublish track err={e:?} track_id={sid}"
+                            );
+                        }
+                    }
+                    Response::RoomMoved(m) => {
+                        self.manager.set_token(&m.token);
+                        lock(&self.remotes).clear();
+                        if let Some(p) = &m.participant {
+                            self.participants_updated(std::slice::from_ref(p)).await;
+                        }
+                        self.participants_updated(&m.other_participants).await;
+                    }
+                    _ => {}
+                }
+                self.events.on_message(&other);
             }
-            other => self.events.on_message(&other),
         }
         Ok(())
     }
@@ -829,6 +1035,12 @@ impl Engine {
             eprintln!("DEBUG {LOG} could not configure err={e:?}");
             return;
         }
+        if let Some(p) = &join.participant {
+            self.own_updated(p).await;
+        }
+        for p in &join.other_participants {
+            lock(&self.remotes).update(p);
+        }
         self.events.on_room_joined(&join);
         self.start_signal();
         if (!join.subscriber_primary || join.fast_publish)
@@ -837,6 +1049,14 @@ impl Engine {
             p.negotiate();
         }
         if restarting {
+            // OnRestarted (room.go:1085-1108) goes over the participants
+            // once more and publishes the track, while the join waits: the
+            // reader already runs.
+            if let Some(p) = &join.participant {
+                self.own_updated(p).await;
+            }
+            self.participants_updated(&join.other_participants).await;
+            self.republish_track().await;
             self.events.on_restarted(&join);
         }
     }
@@ -950,7 +1170,8 @@ impl Engine {
     }
 
     /// `_lossy`, then `_reliable` (engine.go:543-562).
-    async fn create_data_channels(&self, publisher: &PcTransport) -> Result<(), String> {
+    async fn create_data_channels(self: &Arc<Self>, publisher: &PcTransport) -> Result<(), String> {
+        let generation = *lock(&self.publisher_generation);
         for (label, init) in [
             (
                 "_lossy",
@@ -973,20 +1194,61 @@ impl Engine {
                 .create_data_channel(label, Some(init))
                 .await
                 .map_err(|e| e.to_string())?;
-            self.keep_channel(proto::PUBLISHER, label.to_string(), dc);
+            self.keep_channel(proto::PUBLISHER, generation, label.to_string(), dc);
         }
         Ok(())
     }
 
     /// Keeps a data channel (SyncState lists them) and reads it empty: the
-    /// bot acts on no data packet.
-    fn keep_channel(&self, target: u64, label: String, dc: Arc<dyn DataChannel>) {
-        lock(&self.channels).push((target, label, dc.clone()));
-        tokio::spawn(async move { while dc.poll().await.is_some() {} });
+    /// bot acts on no data packet. Its events end with the task that drives
+    /// the connection. If we have not closed that connection, it is dead and
+    /// says so nowhere else; pion has no such task to lose.
+    fn keep_channel(
+        self: &Arc<Self>,
+        target: u64,
+        generation: u64,
+        label: String,
+        dc: Arc<dyn DataChannel>,
+    ) {
+        {
+            let current = lock(&self.publisher_generation);
+            if *current != generation {
+                return;
+            }
+            lock(&self.channels).push((target, label, dc.clone()));
+        }
+        let engine = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while dc.poll().await.is_some() {}
+            let Some(e) = engine.upgrade() else { return };
+            e.connection_stopped(target, generation);
+        });
+    }
+
+    fn connection_stopped(self: &Arc<Self>, target: u64, generation: u64) {
+        {
+            let current = lock(&self.publisher_generation);
+            if *current != generation || self.is_closed() {
+                return;
+            }
+            *lock(&self.stopped_generation) = Some(generation);
+        }
+        eprintln!("ERROR {LOG} a peer connection has stopped, reconnecting target={target}");
+        self.handle_disconnect(true, None);
+    }
+
+    /// The end of a join. A connection that stopped while the join ran has
+    /// to be replaced all the same: nothing else would say so again.
+    fn connected(self: &Arc<Self>, region: &RegionInfo) {
+        self.manager.set_connected(region);
+        let current = *lock(&self.publisher_generation);
+        if *lock(&self.stopped_generation) == Some(current) {
+            self.handle_disconnect(true, None);
+        }
     }
 
     /// The data channels: (target, label, channel).
-    #[allow(dead_code)] // SyncState after a resume (plan-v2 step 12)
+    #[allow(dead_code)] // examples/lk-join.rs
     pub fn data_channels(&self) -> Vec<Channel> {
         lock(&self.channels).clone()
     }
@@ -1076,13 +1338,110 @@ impl Engine {
         tokio::spawn(async move { e.recovery_worker().await });
     }
 
-    /// The recovery worker. Resume and full reconnect (engine.go:867-917)
-    /// are plan-v2 steps of their own; until then the worker gives up at
-    /// once, exactly as Go's does after its last attempt (engine.go:
-    /// 919-922): the slot is released, then SIGNAL_CLOSE is reported.
     async fn recovery_worker(self: Arc<Self>) {
+        if recover(&self).await {
+            return;
+        }
+        // gave up (or closed): the slot is free before the report, so a
+        // later disconnect can start another worker.
         self.manager.stop_recovery_worker();
         self.disconnected(SIGNAL_CLOSE);
+    }
+
+    /// resumeConnection (engine.go:926-1029).
+    async fn resume_connection(self: &Arc<Self>) -> Result<(), String> {
+        let mut report = None;
+        for attempt in self.manager.plan()? {
+            tokio::time::sleep(attempt.backoff_wait).await;
+            let deadline = Instant::now() + self.params.connect_timeout;
+            let ctx = CallerCtx {
+                deadline: Some(deadline),
+                ..CallerCtx::default()
+            };
+            if let Err(e) = self.signal_reconnect(&ctx, &attempt).await {
+                eprintln!("INFO {LOG} signal transport resume failed err={e:?}");
+                let v = validate::validate(attempt.region.url.clone(), attempt.token.clone()).await;
+                report = Some(validate::attempt_error(v).text);
+                continue;
+            }
+            self.start_signal();
+            let publisher = {
+                let pcs = self.pcs.lock().await;
+                let offers = !pcs.subscriber_primary || self.has_publish();
+                pcs.publisher.clone().filter(|_| offers)
+            };
+            if let Some(p) = publisher {
+                p.create_and_send_offer(true).await?;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            self.wait_until_connected(left).await?;
+            // Nothing if a full reconnect was asked for meanwhile.
+            self.manager.set_resumed(&attempt.region);
+            self.send_sync_state().await;
+            return Ok(());
+        }
+        Err(report.unwrap_or_else(|| validate::ERR_CANNOT_CONNECT_SIGNAL.to_string()))
+    }
+
+    /// restartConnection (engine.go:1040-1043).
+    async fn restart_connection(self: &Arc<Self>) -> Result<(), String> {
+        self.cleanup_connection().await;
+        self.join(&CallerCtx::default()).await.map_err(|e| e.text)
+    }
+
+    /// sendSyncState (room.go:707-782), after a resume.
+    async fn send_sync_state(&self) {
+        let Some(s) = self.subscriber().await else {
+            return;
+        };
+        let (Some(offer), Some(answer)) = (
+            s.pc().remote_description().await,
+            s.pc().local_description().await,
+        ) else {
+            return;
+        };
+        let publisher = match self.publisher().await {
+            Some(p) => p.channel_ids().await,
+            None => Vec::new(),
+        };
+        let subscriber = s.channel_ids().await;
+        let mut data_channels = Vec::new();
+        for (target, ids) in [
+            (proto::PUBLISHER, publisher),
+            (proto::SUBSCRIBER, subscriber),
+        ] {
+            for label in ["_reliable", "_lossy"] {
+                if let Some((_, id)) = ids.iter().rfind(|(l, _)| l == label) {
+                    data_channels.push(proto::DataChannelInfo {
+                        label: label.to_string(),
+                        id: u32::from(*id),
+                        target,
+                    });
+                }
+            }
+        }
+        let publish_tracks = lock(&self.publication)
+            .iter()
+            .map(|p| (p.track.cid().to_string(), p.info.clone()))
+            .collect();
+        let state = proto::SyncState {
+            offer: Some(description(&offer.sdp_type.to_string(), offer.sdp)),
+            answer: Some(description(&answer.sdp_type.to_string(), answer.sdp)),
+            subscription: Some(proto::UpdateSubscription {
+                track_sids: lock(&self.remotes).unsubscribed(),
+                subscribe: false,
+            }),
+            publish_tracks,
+            data_channels,
+            track_sids_disabled: Vec::new(),
+        };
+        let sent = match proto::sync_state(&state) {
+            Ok(m) => self.signal.send(&m).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
+            eprintln!("DEBUG {LOG} could not send sync state err={e:?}");
+        }
     }
 
     /// SendLeaveWithReason.
@@ -1149,6 +1508,89 @@ impl Engine {
             e.signal.close().await;
         });
     }
+}
+
+/// What the recovery worker does with an engine; the tests script it.
+trait Recovery {
+    fn closed(&self) -> bool;
+    fn reconnecting(&self) -> bool;
+    /// OnRestarting. OnResuming has nothing to do.
+    fn restarting(&self);
+    fn resume(&self) -> impl Future<Output = Result<(), String>> + Send;
+    fn restart(&self) -> impl Future<Output = Result<(), String>> + Send;
+    fn should_continue(&self) -> bool;
+    /// setReconnecting(nil).
+    fn escalate(&self);
+}
+
+impl Recovery for Arc<Engine> {
+    fn closed(&self) -> bool {
+        self.is_closed()
+    }
+    fn reconnecting(&self) -> bool {
+        self.manager.is_reconnecting()
+    }
+    fn restarting(&self) {
+        lock(&self.remotes).clear();
+    }
+    fn resume(&self) -> impl Future<Output = Result<(), String>> + Send {
+        self.resume_connection()
+    }
+    fn restart(&self) -> impl Future<Output = Result<(), String>> + Send {
+        self.restart_connection()
+    }
+    fn should_continue(&self) -> bool {
+        self.manager.recovery_worker_should_continue()
+    }
+    fn escalate(&self) {
+        self.manager.set_reconnecting(None);
+    }
+}
+
+/// The worker's loop (engine.go:867-917): true when the connection is back,
+/// false when it gave up or the engine was closed. Go's `reconnectCount = 0;
+/// continue` still runs the loop's increment, so what follows an escalation
+/// or a success that a new disconnect overtook starts at 1: OnRestarting is
+/// not called, and one try less is left. The sleep does not end with Close.
+async fn recover(e: &impl Recovery) -> bool {
+    let mut count = 0;
+    while count < MAX_RECONNECT_COUNT && !e.closed() {
+        if e.reconnecting() {
+            if count == 0 {
+                e.restarting();
+            }
+            eprintln!("INFO {LOG} restarting connection... reconnect_count={count}");
+            match e.restart().await {
+                Ok(()) if e.should_continue() => {
+                    count = 1;
+                    continue;
+                }
+                Ok(()) => return true,
+                Err(err) => eprintln!("ERROR {LOG} restart connection failed err={err:?}"),
+            }
+        } else {
+            eprintln!("INFO {LOG} resuming connection... reconnect_count={count}");
+            match e.resume().await {
+                Ok(()) if !e.should_continue() => return true,
+                Ok(()) => {}
+                Err(err) => {
+                    eprintln!("ERROR {LOG} resume connection failed err={err:?}");
+                    e.escalate();
+                }
+            }
+            count = 1;
+            continue;
+        }
+        let delay = INITIAL_RECONNECT_INTERVAL * (count * count);
+        if delay > MAX_RECONNECT_INTERVAL {
+            break;
+        }
+        if count < MAX_RECONNECT_COUNT - 1 {
+            tokio::time::sleep(delay).await;
+        }
+        count += 1;
+    }
+    false
 }
 
 /// Whether `mid`'s section of an answer accepts what we send: a port, and a
@@ -1227,7 +1669,7 @@ fn rtc_configuration(
 struct Callbacks {
     engine: Weak<Engine>,
     target: u64,
-    /// The publisher's number (Engine::publisher_generation).
+    /// The pair's number (Engine::publisher_generation).
     generation: u64,
     candidates: mpsc::UnboundedSender<CandidateInit>,
 }
@@ -1237,10 +1679,12 @@ impl PcEvents for Callbacks {
         let _ = self.candidates.send(init);
     }
 
-    /// handleICEConnectionStateChange (engine.go:635-668).
+    /// handleICEConnectionStateChange (engine.go:635-668). A connection we
+    /// have let go of has no say (pion reports nothing after its Close).
     fn on_ice_state(&self, state: RTCIceConnectionState) {
         if state == RTCIceConnectionState::Failed
             && let Some(e) = self.engine.upgrade()
+            && *lock(&e.publisher_generation) == self.generation
         {
             e.handle_disconnect(false, None);
         }
@@ -1261,21 +1705,43 @@ impl PcEvents for Callbacks {
         }
     }
 
-    fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        if let Some(e) = self.engine.upgrade() {
-            e.events.on_media_track(track);
+    /// The gate shuts with the restart itself; the state's next Connected
+    /// opens it.
+    fn on_ice_restart(&self, path: bool) {
+        if self.target == proto::PUBLISHER
+            && let Some(e) = self.engine.upgrade()
+        {
+            let current = lock(&e.publisher_generation);
+            if *current == self.generation {
+                e.gate.publisher_connected.store(path, Ordering::SeqCst);
+            }
         }
+    }
+
+    fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        let Some(e) = self.engine.upgrade() else {
+            return;
+        };
+        e.events.on_media_track(track.clone());
+        let generation = self.generation;
+        tokio::spawn(async move {
+            let (stream, id) = (track.stream_id().await, track.track_id().await);
+            let current = lock(&e.publisher_generation);
+            if *current == generation {
+                lock(&e.remotes).media(&stream, &id);
+            }
+        });
     }
 
     fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
         let Some(e) = self.engine.upgrade() else {
             return;
         };
-        let target = self.target;
+        let (target, generation) = (self.target, self.generation);
         tokio::spawn(async move {
             let label = dc.label().await.unwrap_or_default();
             if label == "_reliable" || label == "_lossy" {
-                e.keep_channel(target, label, dc);
+                e.keep_channel(target, generation, label, dc);
             } else {
                 while dc.poll().await.is_some() {}
             }
@@ -1412,6 +1878,123 @@ mod tests {
         assert_eq!(n, 280);
     }
 
+    /// An engine for the recovery worker that does what a script says, on
+    /// the real connection manager: tools/lk-engine-vectors_lksdk.go's
+    /// zzWorker.
+    struct Script {
+        manager: ConnectionManager,
+        closed: AtomicBool,
+        words: StdMutex<std::vec::IntoIter<&'static str>>,
+        events: StdMutex<(Instant, Vec<String>)>,
+    }
+
+    impl Script {
+        fn note(&self, what: &str) {
+            let mut e = lock(&self.events);
+            let ms = e.0.elapsed().as_millis();
+            e.0 = Instant::now();
+            e.1.push(format!("{what}+{ms}"));
+            assert!(e.1.len() < 30, "the worker does not end: {:?}", e.1);
+        }
+        fn close(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+            self.manager.set_closed();
+        }
+        fn disconnected(&self) {
+            self.note("disconnected");
+            self.close();
+        }
+        /// A dial: whether it succeeds, and what a disconnect that comes
+        /// right after its success asks for.
+        fn dial(&self, kind: &str) -> Result<Option<bool>, String> {
+            self.note(kind);
+            let word = lock(&self.words).next().unwrap_or("fail");
+            match word {
+                "ok" => return Ok(None),
+                "ok/full" => return Ok(Some(true)),
+                "ok/resume" => return Ok(Some(false)),
+                "full" => assert!(!self.manager.request_recovery(true, None)),
+                "close" => self.close(),
+                "leave" => {
+                    self.close();
+                    self.disconnected();
+                }
+                _ => {}
+            }
+            Err(word.to_string())
+        }
+    }
+
+    impl Recovery for Script {
+        fn closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
+        }
+        fn reconnecting(&self) -> bool {
+            self.manager.is_reconnecting()
+        }
+        fn restarting(&self) {
+            self.note("restarting");
+        }
+        async fn resume(&self) -> Result<(), String> {
+            let after = self.dial("resume")?;
+            self.manager.set_resumed(&region(ORIGINAL_REGION, URL));
+            self.note("resumed");
+            if let Some(full) = after {
+                // The worker that runs takes it.
+                assert!(!self.manager.request_recovery(full, None));
+            }
+            Ok(())
+        }
+        async fn restart(&self) -> Result<(), String> {
+            let after = self.dial("join")?;
+            self.manager.set_connected(&region(ORIGINAL_REGION, URL));
+            if let Some(full) = after {
+                assert!(!self.manager.request_recovery(full, None));
+            }
+            Ok(())
+        }
+        fn should_continue(&self) -> bool {
+            self.manager.recovery_worker_should_continue()
+        }
+        fn escalate(&self) {
+            self.manager.set_reconnecting(None);
+        }
+    }
+
+    /// The worker's loop against the SDK's (engine.go:867-924): the dials,
+    /// the waits between them and the callbacks. OnResuming is not one of
+    /// ours.
+    #[tokio::test(start_paused = true)]
+    async fn the_recovery_worker_matches_go() {
+        // From the source alone (engine.go:878-884): the SDK calls nobody
+        // between the end of a join and the question whether to go on.
+        const OVERTAKEN: &str = "rec\tfull ok/full fail ok\trestarting+0 join+0 join+0 join+300";
+        let mut n = 0;
+        let vectors = include_str!("../../../tests/lk_recovery_go_vectors.txt").lines();
+        for line in vectors.chain([OVERTAKEN]) {
+            let f: Vec<&'static str> = line.split('\t').collect();
+            let mut words = f[1].split(' ').collect::<Vec<_>>().into_iter();
+            let full = words.next() == Some("full");
+            let s = Script {
+                manager: ConnectionManager::new(URL, "tok", Arc::default()),
+                closed: AtomicBool::new(false),
+                words: StdMutex::new(words),
+                events: StdMutex::new((Instant::now(), Vec::new())),
+            };
+            s.manager.set_connected(&region(ORIGINAL_REGION, URL));
+            assert!(s.manager.request_recovery(full, None));
+            if !recover(&s).await {
+                s.manager.stop_recovery_worker();
+                s.disconnected();
+            }
+            assert!(!s.manager.is_recovering(), "{line}");
+            let want = f[2].strip_prefix("resuming+0 ").unwrap_or(f[2]);
+            assert_eq!(lock(&s.events).1.join(" "), want, "{line}");
+            n += 1;
+        }
+        assert_eq!(n, 17);
+    }
+
     /// buildConnectionPlan (connection_manager.go:531-572): the backoffs,
     /// the 6.4 s cap and the first of two regions with one name.
     #[test]
@@ -1458,6 +2041,10 @@ mod tests {
         /// Our Leave is answered.
         answer_leave: AtomicBool,
         requests: StdMutex<Vec<&'static str>>,
+        /// The track is published muted.
+        muted: AtomicBool,
+        /// The offers and the mutes, as lk_room_go_vectors.txt has them.
+        told: StdMutex<Vec<String>>,
         remote_tracks: Arc<AtomicUsize>,
         gone: Notify,
     }
@@ -1495,6 +2082,24 @@ mod tests {
         String::from_utf8(field(b, n).unwrap_or_default().1).unwrap()
     }
 
+    /// "offer" without an audio section, else its direction and how many
+    /// msid and ssrc lines it has (tools/lk-room-vectors.go).
+    fn audio_section(sdp: &str) -> String {
+        let Some((_, audio)) = sdp.split_once("m=audio") else {
+            return "offer".to_string();
+        };
+        let audio = audio.split("\r\nm=").next().unwrap();
+        let dirs = ["a=sendrecv", "a=recvonly", "a=sendonly", "a=inactive"];
+        let dir = audio.lines().find(|l| dirs.contains(l)).unwrap_or("a=");
+        let count = |p: &str| audio.lines().filter(|l| l.starts_with(p)).count();
+        format!(
+            "offer:{}:{}:{}",
+            &dir[2..],
+            count("a=msid:"),
+            count("a=ssrc:")
+        )
+    }
+
     /// The server's end of one connection: candidates go to the client.
     struct ServerPc {
         target: &'static str,
@@ -1521,107 +2126,118 @@ mod tests {
         format!(r#"{{"{kind}":{{"type":"{kind}","sdp":{sdp}}}}}"#)
     }
 
-    const JOIN: &str = r#"{"join":{"room":{"name":"r"},"participant":{"sid":"PA_x"},"subscriberPrimary":true,"fastPublish":true}}"#;
+    const JOIN: &str = r#"{"join":{"room":{"name":"r"},"participant":{"sid":"PA_x","identity":"bot"},"subscriberPrimary":true,"fastPublish":true}}"#;
 
-    /// Serves one signal connection as LiveKit does: Join, the subscriber's
-    /// offer with a data channel (unless `silent`), answers, trickle.
+    /// Serves signal connections as LiveKit does, one after the other:
+    /// Join, the subscriber's offer with a data channel (unless `silent`),
+    /// answers, trickle.
     async fn fake(silent: bool) -> (Arc<Fake>, String, mpsc::UnboundedSender<String>) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", l.local_addr().unwrap());
         let f = Arc::new(Fake::default());
-        let (out, mut frames) = mpsc::unbounded_channel::<String>();
-        let (fake, tx) = (f.clone(), out.clone());
+        let (out, frames) = mpsc::unbounded_channel::<String>();
+        let (fake, tx, frames) = (f.clone(), out.clone(), Arc::new(Mutex::new(frames)));
         tokio::spawn(async move {
-            let (s, _) = l.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(s).await.unwrap();
-            let (mut sink, mut source) = ws.split();
-            sink.send(Message::text(JOIN)).await.unwrap();
-            tokio::spawn(async move {
-                while let Some(m) = frames.recv().await {
-                    if sink.send(Message::text(m)).await.is_err() {
-                        return;
-                    }
-                }
-            });
-            let pc = async |target| {
-                PcTransport::new(PcParams {
-                    configuration: RTCConfigurationBuilder::new().build(),
-                    on_rtt: Arc::new(|_| {}),
-                    extra_interceptors: None,
-                    events: Arc::new(ServerPc {
-                        target,
-                        out: tx.clone(),
-                        tracks: fake.remote_tracks.clone(),
-                    }),
-                })
-                .await
-                .unwrap()
-            };
-            let (publisher, subscriber) = (pc("PUBLISHER").await, pc("SUBSCRIBER").await);
-            if !silent {
-                let offers = tx.clone();
-                subscriber.on_offer(Box::new(move |sd| {
-                    let _ = offers.send(sdp_frame("offer", &sd.sdp));
-                    Box::pin(async {})
-                }));
-                let pc = subscriber.pc();
-                pc.create_data_channel("_reliable", None).await.unwrap();
-                subscriber.create_and_send_offer(false).await.unwrap();
-            }
-            let say = |name| lock(&fake.requests).push(name);
-            while let Some(Ok(m)) = source.next().await {
-                let Message::Binary(m) = m else { continue };
-                if let Some((_, sd)) = field(&m, 1) {
-                    let audio = string(&sd, 2).contains("m=audio");
-                    say(if audio { "audio-offer" } else { "offer" });
-                    let sd = RTCSessionDescription::offer(string(&sd, 2)).unwrap();
-                    if silent {
-                        continue;
-                    }
-                    publisher.set_remote_description(sd).await.unwrap();
-                    let mut sdp = publisher.create_answer().await.unwrap().sdp;
-                    if audio && fake.refuse.load(Ordering::SeqCst) {
-                        sdp = sdp.replace("a=recvonly", "a=inactive");
-                    }
-                    while audio && fake.hold.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    let _ = tx.send(sdp_frame("answer", &sdp));
-                } else if let Some((_, sd)) = field(&m, 2) {
-                    say("answer");
-                    let sd = RTCSessionDescription::answer(string(&sd, 2)).unwrap();
-                    subscriber.set_remote_description(sd).await.unwrap();
-                } else if let Some((_, t)) = field(&m, 3) {
-                    let init = CandidateInit::parse(&string(&t, 1)).unwrap();
-                    let to = match field(&t, 2).map_or(0, |f| f.0) {
-                        proto::PUBLISHER => &publisher,
-                        _ => &subscriber,
-                    };
-                    let _ = to.add_ice_candidate(init).await;
-                } else if let Some((_, a)) = field(&m, 4) {
-                    say("add-track");
-                    let cid = string(&a, 1);
-                    let _ = tx.send(format!(
-                        r#"{{"trackPublished":{{"cid":"{cid}","track":{{"sid":"TR_srv"}}}}}}"#
-                    ));
-                } else if field(&m, 8).is_some() {
-                    say("leave");
-                    if fake.answer_leave.load(Ordering::SeqCst) {
-                        // As near as LiveKit on this machine: 2 ms, which
-                        // the runtime's timer is too coarse for.
-                        let t = Instant::now();
-                        while t.elapsed() < Duration::from_millis(2) {
-                            std::hint::spin_loop();
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                let (mut sink, mut source) = ws.split();
+                sink.send(Message::text(JOIN)).await.unwrap();
+                let frames = frames.clone();
+                let writer = tokio::spawn(async move {
+                    let mut frames = frames.lock().await;
+                    while let Some(m) = frames.recv().await {
+                        if sink.send(Message::text(m)).await.is_err() {
+                            return;
                         }
-                        let _ = tx.send(r#"{"leave":{"action":"DISCONNECT"}}"#.into());
+                    }
+                });
+                let pc = async |target| {
+                    PcTransport::new(PcParams {
+                        configuration: RTCConfigurationBuilder::new().build(),
+                        on_rtt: Arc::new(|_| {}),
+                        extra_interceptors: None,
+                        events: Arc::new(ServerPc {
+                            target,
+                            out: tx.clone(),
+                            tracks: fake.remote_tracks.clone(),
+                        }),
+                    })
+                    .await
+                    .unwrap()
+                };
+                let (publisher, subscriber) = (pc("PUBLISHER").await, pc("SUBSCRIBER").await);
+                if !silent {
+                    let offers = tx.clone();
+                    subscriber.on_offer(Box::new(move |sd| {
+                        let _ = offers.send(sdp_frame("offer", &sd.sdp));
+                        Box::pin(async {})
+                    }));
+                    let pc = subscriber.pc();
+                    pc.create_data_channel("_reliable", None).await.unwrap();
+                    subscriber.create_and_send_offer(false).await.unwrap();
+                }
+                let say = |name| lock(&fake.requests).push(name);
+                while let Some(Ok(m)) = source.next().await {
+                    let Message::Binary(m) = m else { continue };
+                    if let Some((_, sd)) = field(&m, 1) {
+                        let audio = string(&sd, 2).contains("m=audio");
+                        say(if audio { "audio-offer" } else { "offer" });
+                        lock(&fake.told).push(audio_section(&string(&sd, 2)));
+                        let sd = RTCSessionDescription::offer(string(&sd, 2)).unwrap();
+                        if silent {
+                            continue;
+                        }
+                        publisher.set_remote_description(sd).await.unwrap();
+                        let mut sdp = publisher.create_answer().await.unwrap().sdp;
+                        if audio && fake.refuse.load(Ordering::SeqCst) {
+                            sdp = sdp.replace("a=recvonly", "a=inactive");
+                        }
+                        while audio && fake.hold.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let _ = tx.send(sdp_frame("answer", &sdp));
+                    } else if let Some((_, sd)) = field(&m, 2) {
+                        say("answer");
+                        let sd = RTCSessionDescription::answer(string(&sd, 2)).unwrap();
+                        subscriber.set_remote_description(sd).await.unwrap();
+                    } else if let Some((_, t)) = field(&m, 3) {
+                        let init = CandidateInit::parse(&string(&t, 1)).unwrap();
+                        let to = match field(&t, 2).map_or(0, |f| f.0) {
+                            proto::PUBLISHER => &publisher,
+                            _ => &subscriber,
+                        };
+                        let _ = to.add_ice_candidate(init).await;
+                    } else if let Some((_, a)) = field(&m, 4) {
+                        say("add-track");
+                        let cid = string(&a, 1);
+                        let muted = fake.muted.load(Ordering::SeqCst);
+                        let _ = tx.send(format!(
+                        r#"{{"trackPublished":{{"cid":"{cid}","track":{{"sid":"TR_srv","muted":{muted}}}}}}}"#
+                    ));
+                    } else if let Some((_, m)) = field(&m, 5) {
+                        let muted = field(&m, 2).is_some_and(|f| f.0 == 1);
+                        lock(&fake.told).push(format!("mute:{}:{muted}", string(&m, 1)));
+                    } else if field(&m, 8).is_some() {
+                        say("leave");
+                        if fake.answer_leave.load(Ordering::SeqCst) {
+                            // As near as LiveKit on this machine: 2 ms, which
+                            // the runtime's timer is too coarse for.
+                            let t = Instant::now();
+                            while t.elapsed() < Duration::from_millis(2) {
+                                std::hint::spin_loop();
+                            }
+                            let _ = tx.send(r#"{"leave":{"action":"DISCONNECT"}}"#.into());
+                        }
                     }
                 }
+                fake.gone.notify_one();
+                writer.abort();
+                publisher.close().await;
+                subscriber.close().await;
             }
-            fake.gone.notify_one();
-            publisher.close().await;
-            subscriber.close().await;
         });
         (f, url, out)
     }
@@ -1719,6 +2335,158 @@ mod tests {
         until("the gate shuts", || gate(&e) == (false, false, false)).await;
         assert_eq!(room.0.load(Ordering::SeqCst), 0);
         track.close();
+    }
+
+    /// An ICE restart shuts the gate before it takes the path away, not when
+    /// the driver reports it: a page written in between would be lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ice_restart_shuts_the_gate_at_once() {
+        let (f, url, _) = fake(false).await;
+        let (e, _room) = engine(&url, TEN);
+        e.join(&CallerCtx::default()).await.unwrap();
+        let track = MusicTrack::new(Box::new(Plain));
+        e.publish_track(&track).await.unwrap();
+        until("the gate opens", || gate(&e) == (true, true, true)).await;
+        let p = e.publisher().await.unwrap();
+        // No answer, so no new path, until it is allowed.
+        f.hold.store(true, Ordering::SeqCst);
+        // A restart during a gathering waits for its end.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        p.create_and_send_offer(true).await.unwrap();
+        assert_eq!(gate(&e), (true, false, true));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(gate(&e), (true, false, true));
+        f.hold.store(false, Ordering::SeqCst);
+        until("the gate opens again", || gate(&e) == (true, true, true)).await;
+        e.disconnect().await;
+        track.close();
+    }
+
+    /// A connection that stops while its join still runs is replaced when the
+    /// join ends; one of an earlier pair is not.
+    #[tokio::test]
+    async fn a_connection_that_stopped_during_the_join_is_replaced() {
+        let region = RegionInfo {
+            region: ORIGINAL_REGION.to_string(),
+            url: "ws://127.0.0.1:1".to_string(),
+            distance: -1,
+        };
+        for (stopped, state) in [(3, State::Reconnecting), (2, State::Connected)] {
+            let (e, _room) = engine("ws://127.0.0.1:1", TEN);
+            *lock(&e.publisher_generation) = stopped;
+            e.connection_stopped(proto::PUBLISHER, stopped);
+            assert_eq!(e.manager.state(), State::Initial);
+            *lock(&e.publisher_generation) = 3;
+            e.connected(&region);
+            assert_eq!(e.manager.state(), state);
+            e.close();
+        }
+    }
+
+    /// The publisher's driver ends by itself while a song plays: webrtc-rs
+    /// reports nothing, so the end of its data channels asks for a full
+    /// reconnect, and the track is published again. It keeps its id and
+    /// its encryptor; its SSRC is new (localparticipant.go:562-593), and
+    /// its frames arrive on the new connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dead_connection_is_replaced_and_the_track_published_again() {
+        use super::super::pump::{FRAME, TrackSink};
+        let (f, url, _) = fake(false).await;
+        let (e, room) = engine(&url, TEN);
+        e.join(&CallerCtx::default()).await.unwrap();
+        let track = MusicTrack::new(Box::new(Plain));
+        e.publish_track(&track).await.unwrap();
+        until("the gate opens", || gate(&e) == (true, true, true)).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut song, ends) = (track.output(), stop.clone());
+        let pump = std::thread::spawn(move || {
+            while !ends.load(Ordering::SeqCst) {
+                song.write_sample(&[0xf8, 0xff, 0xfe], FRAME).unwrap();
+                song.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let tracks = |n| {
+            let f = f.clone();
+            move || f.remote_tracks.load(Ordering::SeqCst) == n
+        };
+        until("the first track", tracks(1)).await;
+        let (cid, ssrc) = (track.cid().to_string(), track.ssrc());
+
+        e.publisher().await.unwrap().pc().close().await.unwrap();
+        until("the second publication", || {
+            lock(&f.requests)
+                .iter()
+                .filter(|r| **r == "add-track")
+                .count()
+                == 2
+        })
+        .await;
+        until("the gate opens again", || gate(&e) == (true, true, true)).await;
+        until("the second track", tracks(2)).await;
+        assert_eq!(track.cid(), cid);
+        assert_ne!(track.ssrc(), ssrc);
+        assert_eq!(room.0.load(Ordering::SeqCst), 0, "nobody is told");
+        until("the worker ends", || !e.manager.is_recovering()).await;
+        stop.store(true, Ordering::SeqCst);
+        pump.join().unwrap();
+        // Closing them ourselves asks for nothing.
+        e.close_peer_connections().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(e.publisher().await.is_none(), "nobody made another");
+        e.disconnect().await;
+        track.close();
+    }
+
+    /// The server's messages about our own track, frame by frame against
+    /// the SDK (tools/lk-room-vectors.go): what each makes us send, and
+    /// whether the track is bound, published and muted after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_servers_word_on_our_track_matches_go() {
+        let vectors = include_str!("../../../tests/lk_room_go_vectors.txt");
+        let mut steps = 0;
+        for scenario in vectors.split("scenario\t").skip(1) {
+            let mut lines = scenario.lines();
+            let head: Vec<&str> = lines.next().unwrap().split('\t').collect();
+            let (f, url, out) = fake(false).await;
+            f.muted.store(head[1] == "true", Ordering::SeqCst);
+            f.hold.store(head[2] == "true", Ordering::SeqCst);
+            let (e, _) = engine(&url, TEN);
+            e.join(&CallerCtx::default()).await.unwrap();
+            let track = MusicTrack::new(Box::new(Plain));
+            e.publish_track(&track).await.unwrap();
+            until("the audio offer", || {
+                lock(&f.requests).contains(&"audio-offer")
+            })
+            .await;
+            if head[2] == "false" {
+                until("the binding", || gate(&e).2).await;
+            }
+            lock(&f.told).clear();
+            for line in lines {
+                let want: Vec<&str> = line.split('\t').collect();
+                match want[1] {
+                    "release" => f.hold.store(false, Ordering::SeqCst),
+                    frame => out.send(frame.to_string()).unwrap(),
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let told = std::mem::take(&mut *lock(&f.told)).join(",");
+                let state = lock(&e.publication)
+                    .as_ref()
+                    .map_or("-".to_string(), |p| p.muted.to_string());
+                let got = [&told, &gate(&e).2.to_string(), &state].map(|s| s.to_string());
+                assert_eq!(got, want[2..], "{}: {line}", head[0]);
+                steps += 1;
+            }
+            // Its writer has ended with it.
+            assert_eq!(track.is_closed(), scenario.contains("trackUnpublished"));
+            if scenario.contains("tok2") {
+                assert_eq!(lock(&e.manager.0).token, "tok2");
+            }
+            e.disconnect().await;
+            track.close();
+        }
+        assert_eq!(steps, 21);
     }
 
     /// An answer that refuses the track binds nothing (rtpsender.go:301-375
