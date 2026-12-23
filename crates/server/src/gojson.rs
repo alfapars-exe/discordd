@@ -209,25 +209,29 @@ pub struct Place {
 }
 
 impl Place {
-    /// Goes over what the container holds; how many that is.
-    fn each<T: Part>(&self, keep: bool, mut got: impl FnMut(T)) -> usize {
+    /// What the container holds at the offset `at` (0: its first), and the
+    /// offset after it; None at the end.
+    fn part<T: Part>(&self, at: usize, keep: bool) -> Option<(T, usize)> {
         let mut p = Parser {
             b: &self.doc.text,
-            i: self.at as usize + 1,
+            i: at.max(self.at as usize + 1),
         };
         p.ws();
         if matches!(p.b[p.i], b'}' | b']') {
-            return 0;
+            return None;
         }
-        let mut n = 0;
-        loop {
-            got(T::read(&mut p, self, keep));
-            n += 1;
-            p.ws();
-            if !p.eat(b',') {
-                return n;
-            }
-        }
+        // Not before the first; the text was checked.
+        p.eat(b',');
+        Some((T::read(&mut p, self, keep), p.i))
+    }
+
+    fn parts<T: Part>(&self, keep: bool) -> impl Iterator<Item = T> {
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            let (part, next) = self.part(at, keep)?;
+            at = next;
+            Some(part)
+        })
     }
 }
 
@@ -239,14 +243,23 @@ impl<T: Part> Nested<T> {
         }
     }
 
+    /// Without reading the list for it.
+    pub fn is_empty(&self) -> bool {
+        match (self.list.get(), &self.place) {
+            (Some(list), _) => list.is_empty(),
+            (None, Some(place)) => place.part::<T>(0, false).is_none(),
+            (None, None) => true,
+        }
+    }
+
     fn list(&self) -> &Vec<T> {
         self.list.get_or_init(|| {
             let mut list = Vec::new();
             if let Some(place) = &self.place {
                 // Counted first: a list that grows holds up to three times
                 // its size.
-                list.reserve_exact(place.each::<T>(false, drop));
-                place.each(true, |part| list.push(part));
+                list.reserve_exact(place.parts::<T>(false).count());
+                list.extend(place.parts(true));
             }
             Box::new(list)
         })
@@ -325,11 +338,38 @@ impl<T: Part> std::ops::DerefMut for Nested<T> {
     }
 }
 
+/// The parts of a container one by one, straight from the text if no one
+/// asked for the list before.
+pub struct Parts<T> {
+    list: std::vec::IntoIter<T>,
+    unread: Option<(Place, usize)>,
+}
+
+impl<T: Part> Iterator for Parts<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        let Some((place, at)) = &mut self.unread else {
+            return self.list.next();
+        };
+        let (part, next) = place.part(*at, true)?;
+        *at = next;
+        Some(part)
+    }
+}
+
 impl<T: Part> IntoIterator for Nested<T> {
     type Item = T;
-    type IntoIter = std::vec::IntoIter<T>;
-    fn into_iter(mut self) -> Self::IntoIter {
-        std::mem::take(&mut *self).into_iter()
+    type IntoIter = Parts<T>;
+    fn into_iter(mut self) -> Parts<T> {
+        let list = self.list.get_mut().map(|list| std::mem::take(&mut **list));
+        let unread = match list {
+            Some(_) => None,
+            None => self.place.take().map(|place| (place, 0)),
+        };
+        Parts {
+            list: list.unwrap_or_default().into_iter(),
+            unread,
+        }
     }
 }
 
@@ -1426,6 +1466,14 @@ pub(crate) mod tests {
             }
         }
         assert!(size_of::<Value>() <= 40);
+        // One by one, a list is never there as a whole either.
+        let v = parse_document(heavy()[1].as_bytes()).unwrap();
+        let Value::Array(items) = v else {
+            unreachable!()
+        };
+        let (n, bytes) = peak::of(|| (!items.is_empty()).then(|| items.into_iter().count()));
+        assert_eq!(n, Some((1 << 20) / 4));
+        assert!(bytes < 1 << 10, "one by one: {bytes}");
     }
 
     /// The values a text is read as, level by level, against a reader that
@@ -1510,6 +1558,18 @@ pub(crate) mod tests {
             // The copy is a reader of its own, then one of a changed value.
             assert!(v.clone() == whole, "{text}");
             assert!(v == whole, "{text}");
+            // Taken apart unread.
+            let parts = |v: Value| match v {
+                Value::Array(items) => {
+                    let none = items.is_empty();
+                    let all: Vec<Value> = items.into_iter().collect();
+                    assert_eq!(all.is_empty(), none, "{text}");
+                    all
+                }
+                Value::Object(members) => members.into_iter().map(|m| m.1).collect(),
+                v => vec![v],
+            };
+            assert!(parts(parse_document(text.as_bytes()).unwrap()) == parts(whole.clone()));
             assert_eq!(v.to_text(|n| Some(n.into())).unwrap(), text);
             assert!(v.clone().into_any() == whole.into_any().clone(), "{text}");
         }
