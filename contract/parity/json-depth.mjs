@@ -7,7 +7,8 @@
 //   that fills it) and verify-email (4 KiB);
 // - with one: preferences (64 KiB + 1 KiB), showcase (64 KiB), the music
 //   play body (64 KiB), client-log (16 KiB), logout-all (8 KiB);
-// - access tokens with a deep header or claims;
+// - access tokens with a deep header or claims, wrongly and rightly signed,
+//   and LiveKit's webhook with either deep or a deep body, rightly signed;
 // - text frames to the hub (32 KiB), as `d` of a heartbeat and of p2p_signal;
 // - a stored preferences document, read back, merged into and read by the
 //   profile of another user, and a stored notification payload: no request
@@ -20,15 +21,28 @@
 // JSON_DEPTH_SAMPLE: a command run with the pid around the parallel part, for
 // memory figures (stderr, not compared).
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { open } from "./harness.mjs";
 import { wsClients } from "./wsclient.mjs";
 
 const [exe, port] = process.argv.slice(2);
-const h = await open(exe, port);
+// A LiveKit that nothing listens for: only its key and secret are used.
+const LK_KEY = "APIdepth", LK_SECRET = "depth-secret-0123456789abcdef0123456789";
+const h = await open(exe, port, { env: { LIVEKIT_URL: "ws://127.0.0.1:9", LIVEKIT_API_KEY: LK_KEY, LIVEKIT_API_SECRET: LK_SECRET } });
 const { q, users, as } = h;
 const pid = h.proc().pid;
-const alive = () => (h.proc().pid === pid && h.proc().exitCode === null && h.proc().signalCode === null);
+// Whether the server is the process it was. When it is not: how it ended and
+// what it said last, once, on stderr.
+let told = false;
+const alive = () => {
+  const p = h.proc();
+  const same = p.pid === pid && p.exitCode === null && p.signalCode === null;
+  if (!same && !told) {
+    told = true;
+    process.stderr.write(`THE SERVER IS GONE at ${new Date().toISOString()}: pid ${pid}, exit code ${p.exitCode}, signal ${p.signalCode}. The end of its log:\n${h.log().split("\n").slice(-60).join("\n")}\n`);
+  }
+  return same;
+};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const out = {};
 let dead = false;
@@ -57,7 +71,10 @@ const send = async (method, path, body, headers = {}) => {
   try {
     const res = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { "content-type": "application/json", "X-Forwarded-For": from, ...headers }, body });
     r = [res.status, show(await res.text())];
-  } catch (e) { r = ["no answer", String(e.cause?.code ?? e.message)]; }
+  } catch (e) {
+    r = ["no answer", String(e.cause?.code ?? e.message)];
+    await sleep(500); // the exit is reported after the connection's end
+  }
   if (!alive() && !dead) { dead = true; r.push("THE SERVER IS GONE"); }
   return r;
 };
@@ -102,9 +119,7 @@ try {
     }
   }
 
-  // A token's header and claims, which are read before its signature is. In
-  // Rust serde_json refuses them past 128 levels and Go does not, but only a
-  // holder of the key can sign one: without it both answer 401.
+  // A token's header and claims, which are read before its signature is.
   const b64 = (t) => Buffer.from(t).toString("base64url");
   for (const depth of [100, 200, 5000]) {
     const deep = shapes.arrays(depth);
@@ -114,10 +129,35 @@ try {
     }
   }
 
+  // The same signed with the key.
+  const signed = (head, claims, key) => {
+    const input = `${b64(head)}.${b64(claims)}`;
+    return `${input}.${createHmac("sha256", key).update(input).digest("base64url")}`;
+  };
+  const HS256 = '{"alg":"HS256"}', DEEP = [126, 127, 128, 200, 9999, 10000, 10001];
+  const mine = Buffer.from(users.alice.token.split(".")[1], "base64url").toString().slice(0, -1);
+  const jwtKey = "hichat-playwright-e2e-secret-key-not-for-production-use"; // harness.mjs
+  const hookBody = (more = "") => `{"event":"room_started","room":{"name":"s1:v1"}${more}}`;
+  const hook = (body, head = HS256, more = "") => {
+    const claims = `{"iss":"${LK_KEY}","exp":4000000000,"sha256":"${createHash("sha256").update(body).digest("base64")}"${more}}`;
+    return send("POST", "/api/livekit/webhook", body, { authorization: signed(head, claims, LK_SECRET) });
+  };
+  for (const depth of DEEP) {
+    const zz = `,"zz":${shapes.arrays(depth - 1)}`, head = `{"alg":"HS256"${zz}}`;
+    out[`signed bearer claims ${depth}`] = await send("GET", "/api/users/me/preferences", undefined, { authorization: `Bearer ${signed(HS256, `${mine}${zz}}`, jwtKey)}` });
+    out[`signed bearer header ${depth}`] = await send("GET", "/api/users/me/preferences", undefined, { authorization: `Bearer ${signed(head, `${mine}}`, jwtKey)}` });
+    out[`webhook claims ${depth}`] = await hook(hookBody(), HS256, zz);
+    out[`webhook header ${depth}`] = await hook(hookBody(), head);
+    out[`webhook body ${depth}`] = await hook(hookBody(zz));
+  }
+
   // The largest class filled: many values at the limit side by side, and
   // nothing but brackets.
   const wide = `{"zz":[${Array(Math.floor((8 << 20) / 20000) - 1).fill(shapes.arrays(9998)).join(",")}]}`;
   out["8 MiB of values at the limit"] = await send("POST", "/api/auth/login", wide);
+  out["8 MiB of values at the limit, known field"] = await send("POST", "/api/auth/login", wide.replace("zz", "username"));
+  out["8 MiB of values at the limit, top"] = await send("POST", "/api/auth/login", wide.slice(6, -1));
+  out["8 MiB of small arrays"] = await send("POST", "/api/auth/login", `{"zz":[${"[1],".repeat((8 << 20) / 4 - 10)}[]]}`);
   out["8 MiB of brackets"] = await send("POST", "/api/auth/login", "[".repeat(8 << 20));
   out["over 8 MiB"] = await send("POST", "/api/auth/login", `${wide.slice(0, -2)},"${"x".repeat(200000)}"]}`);
 
@@ -198,6 +238,7 @@ try {
     if (round === 0) out.parallel = got;
   }
   sample("after the parallel part");
+  alive();
   await sleep(3000);
   sample("3 s later");
   out.after = await send("POST", "/api/auth/login", '{"username":"nobody"}');

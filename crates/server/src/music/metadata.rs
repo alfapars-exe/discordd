@@ -1098,9 +1098,16 @@ mod tests {
         let plain = dir.join("plain");
         let tool = dir.join("tool");
         std::fs::write(&plain, b"#!/bin/sh\n").expect("plain");
-        std::fs::write(&tool, b"#!/bin/sh\nkill -USR1 $$\n").expect("tool");
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // Written by another process. Were it open for writing here, a child
+        // that another test starts at that moment would hold it open too
+        // until its exec, and running it would be "text file busy".
+        let script = r#"printf '#!/bin/sh\nkill -USR1 $$\n' > "$0" && chmod 755 "$0""#;
+        let written = std::process::Command::new("sh")
+            .args(["-c", script])
+            .arg(&tool)
+            .status();
+        assert!(written.expect("sh").success());
         let p = |p: &std::path::Path| p.to_str().expect("utf-8").to_string();
         assert_eq!(look_path(&p(&plain)), None);
         assert_eq!(look_path(&p(&dir.join("sub"))), None);

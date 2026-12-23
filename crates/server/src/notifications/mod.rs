@@ -39,6 +39,21 @@ fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
     GoError::bare(Sentinel::Internal)
 }
 
+/// models.NotificationPage. A payload is a json.RawMessage: pkg.JSON answers
+/// 500 for one too deep to write inside the response, the page and its array.
+fn page_json(items: &[String], has_more: bool) -> Result<String, GoError> {
+    if !items
+        .iter()
+        .all(|n| crate::gojson::marshals_within(n.as_bytes(), 3))
+    {
+        return Err(internal("write notifications", "exceeded max depth"));
+    }
+    Ok(Obj::new()
+        .raw("notifications", &format!("[{}]", items.join(",")))
+        .bool("has_more", has_more)
+        .finish())
+}
+
 impl Notifications {
     pub fn new(pool: PgPool) -> Notifications {
         Notifications { pool }
@@ -98,18 +113,7 @@ impl Notifications {
         for row in rows.iter().take(limit as usize) {
             items.push(scan_row(row).map_err(|e| internal("failed to scan notification", e))?);
         }
-        // A payload is a json.RawMessage: pkg.JSON answers 500 for one too deep
-        // to write inside the response, the page and its array.
-        if !items
-            .iter()
-            .all(|n| crate::gojson::marshals_within(n.as_bytes(), 3))
-        {
-            return Err(internal("write notifications", "exceeded max depth"));
-        }
-        Ok(Obj::new()
-            .raw("notifications", &format!("[{}]", items.join(",")))
-            .bool("has_more", has_more)
-            .finish())
+        page_json(&items, has_more)
     }
 
     /// CountUnreadSummary: both aggregates from one snapshot.
@@ -255,4 +259,23 @@ pub(crate) fn scan_row(row: &sqlx::postgres::PgRow) -> Result<String, sqlx::Erro
         .opt_str("read_at", read_at.map(rfc3339_nano).as_deref())
         .str("created_at", &rfc3339_nano(created_at))
         .finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The payload stands in its notification, the list, the page and the
+    /// response; Go's encoder follows 10000 in all.
+    #[test]
+    fn a_payload_too_deep_to_write_is_an_error() {
+        let item = |depth: usize| {
+            let payload = "[".repeat(depth) + &"]".repeat(depth);
+            Obj::new().raw("payload", &payload).finish()
+        };
+        let page = page_json(&[item(1), item(9996)], true).unwrap();
+        assert!(page.starts_with(r#"{"notifications":[{"payload":[]},{"payload":[["#));
+        assert!(page.ends_with(r#"]]}],"has_more":true}"#));
+        assert!(page_json(&[item(1), item(9997)], false).is_err());
+    }
 }

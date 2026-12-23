@@ -202,7 +202,9 @@ impl Users {
         let (data, updated) = Self::upsert_preferences(&mut conn, user, partial).await?;
         // Go's transaction has given its connection back here. PolicyChanged
         // takes one of its own: as many updates as the pool has connections
-        // would each hold one and wait for another.
+        // would each hold one and wait for another. Only
+        // contract/parity/json-depth.mjs ("parallel") notices when this is
+        // gone.
         drop(conn);
         // GameActivityService.PolicyChanged, before the broadcasts.
         crate::game::policy_changed(user, crate::game::Cx::request()).await;
@@ -273,6 +275,19 @@ impl Users {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two objects of the response are around the document; Go's encoder
+    /// follows 10000 in all.
+    #[test]
+    fn preferences_too_deep_to_write_are_an_error() {
+        let doc = |depth: usize| {
+            let arrays = depth - 1;
+            format!("{{\"a\":{}{}}}", "[".repeat(arrays), "]".repeat(arrays))
+        };
+        assert!(prefs_json("u", &doc(9998), None).is_ok());
+        let e = prefs_json("u", &doc(9999), None).unwrap_err();
+        assert_eq!(e.message(), internal().message());
+    }
 
     #[test]
     fn notes_normalize_like_go() {
