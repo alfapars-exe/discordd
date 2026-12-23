@@ -449,9 +449,9 @@ The script stops the server while a bot plays (Windows: Ctrl+Break and Ctrl+C by
 
 With two bots Go's own queue moves on: the second bot can lose the interrupted song from its saved queue (`repeat off`, Go: 5 of 6 rounds on Windows, 6 of 6 on Linux; Rust: 2 and 6 of 6). How far it gets is a race in both servers; the script checks that every outcome is one that main.go's order allows. The first bot kept its queue in all rounds.
 
-**A Go defect that is kept.** A LiveKit that accepts the signal socket and then never sends its join answer holds the stop of either server, with no end that was seen: the join does not look at the end of the bot's lifetime while it waits.
+**A Go defect that is kept.** A LiveKit that accepts the signal socket and then never sends its join answer holds the stop of either server, with no end that was seen. The context and its 10 s cover the dial; the first message is then read without either (server-sdk-go signaltransport_websocket.go:213, 237, 286).
 
-Differences: `music playback failed` is on stderr too in Rust, in app_logs only in Go; on Windows one tool was still seen for a moment when the server had gone, in either server (the console event reaches the tools by themselves).
+Differences: `music playback failed` is on stderr too in Rust, in app_logs only in Go; a failed Play writes a second stderr line there (`ERROR handler.music ...`), as other music errors do, next to the one `server error` record that both have; on Windows one tool was still seen for a moment when the server had gone, in either server (the console event reaches the tools by themselves).
 
 ## Linux (w13 step 15)
 
