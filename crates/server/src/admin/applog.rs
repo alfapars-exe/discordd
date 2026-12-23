@@ -87,6 +87,8 @@ struct Inner {
     errors: mpsc::Sender<Pending>,
     stopped: AtomicBool,
     stop: Notify,
+    /// stopDeadline: `DRAIN` after the stop was asked for.
+    deadline: std::sync::OnceLock<tokio::time::Instant>,
     counters: Counters,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
@@ -157,6 +159,7 @@ impl AppLog {
             errors,
             stopped: AtomicBool::new(false),
             stop: Notify::new(),
+            deadline: std::sync::OnceLock::new(),
             counters: Counters::default(),
             writer: Mutex::new(None),
         });
@@ -284,6 +287,9 @@ impl AppLog {
 
     /// Stop: no new entries, then the writer drains within five seconds.
     pub async fn stop(&self) {
+        self.inner
+            .deadline
+            .get_or_init(|| tokio::time::Instant::now() + DRAIN);
         self.inner.stopped.store(true, Ordering::SeqCst);
         self.inner.stop.notify_one();
         let handle = self.inner.writer.lock().await.take();
@@ -310,12 +316,14 @@ async fn writer(
     let start = tokio::time::Instant::now();
     let mut ticker =
         tokio::time::interval_at(start + Duration::from_secs(1), Duration::from_secs(1));
-    let mut purge =
+    let mut hourly =
         tokio::time::interval_at(start + Duration::from_secs(3600), Duration::from_secs(3600));
     let mut watchdog =
         tokio::time::interval_at(start + Duration::from_secs(60), Duration::from_secs(60));
     let mut batch: Vec<Pending> = Vec::with_capacity(BATCH);
-    purge_expired(&inner.pool).await;
+    // time.Ticker keeps one missed tick, not all of them.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    purge(&inner).await;
     loop {
         if inner.stopped.load(Ordering::SeqCst) {
             drain(&inner, batch, &mut normal, &mut errors).await;
@@ -335,7 +343,7 @@ async fn writer(
                         }
                         None
                     }
-                    _ = purge.tick() => { purge_expired(&inner.pool).await; None }
+                    _ = hourly.tick() => { purge(&inner).await; None }
                     _ = watchdog.tick() => {
                         let n = inner.counters.dropped.swap(0, Ordering::SeqCst);
                         if n > 0 {
@@ -363,7 +371,8 @@ async fn drain(
     normal: &mut mpsc::Receiver<Pending>,
     errors: &mut mpsc::Receiver<Pending>,
 ) {
-    let deadline = tokio::time::Instant::now() + DRAIN;
+    let now = tokio::time::Instant::now();
+    let deadline = *inner.deadline.get_or_init(|| now + DRAIN);
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
@@ -379,7 +388,7 @@ async fn drain(
             return;
         }
         if batch.len() >= BATCH {
-            flush(inner, std::mem::take(&mut batch), left).await;
+            flush(inner, std::mem::take(&mut batch), left.min(WRITE_TIMEOUT)).await;
         }
         if let Ok(e) = errors.try_recv() {
             batch.push(e);
@@ -388,7 +397,7 @@ async fn drain(
         match normal.try_recv() {
             Ok(e) => batch.push(e),
             Err(_) => {
-                flush(inner, batch, left).await;
+                flush(inner, batch, left.min(WRITE_TIMEOUT)).await;
                 return;
             }
         }
@@ -548,7 +557,16 @@ fn purge_cutoff(now_nanos: i128) -> String {
 }
 
 /// purgeExpired: up to 1000 rows a statement until fewer come back, within
-/// two seconds.
+/// two seconds. The stop cuts it off, silently.
+async fn purge(inner: &Inner) {
+    tokio::select! {
+        biased;
+        // The writer looks at `stopped` next.
+        () = inner.stop.notified() => {}
+        () = purge_expired(&inner.pool) => {}
+    }
+}
+
 async fn purge_expired(pool: &PgPool) {
     let cutoff = purge_cutoff(gotime::now_nanos());
     let work = async {
@@ -571,7 +589,11 @@ async fn purge_expired(pool: &PgPool) {
             }
         }
     };
-    let _ = tokio::time::timeout(WRITE_TIMEOUT, work).await;
+    if tokio::time::timeout(WRITE_TIMEOUT, work).await.is_err() {
+        eprintln!(
+            "WARN app log purge failed component=service.applog err=delete old app logs: context deadline exceeded"
+        );
+    }
 }
 
 // ---------------------------------------------------------------- reads
@@ -745,6 +767,35 @@ pub async fn clear(pool: &PgPool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stop cuts a purge off, and a write of the drain has no more time
+    /// than any other.
+    #[tokio::test]
+    async fn the_stop_ends_with_a_silent_database() {
+        let ((), took) = crate::db::tests::unanswered(async |pool: PgPool| {
+            let log = AppLog::start(pool);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            log.stop().await;
+        })
+        .await;
+        assert!(took < Duration::from_secs(1), "purge: {took:?}");
+        tokio::time::resume();
+        let ((), took) = crate::db::tests::unanswered(async |pool: PgPool| {
+            let log = AppLog::start(pool);
+            log.log(
+                Level::Error,
+                "general",
+                None,
+                None,
+                "m",
+                &BTreeMap::new(),
+                "",
+            );
+            log.stop().await;
+        })
+        .await;
+        assert!(took < Duration::from_secs(4), "write: {took:?}");
+    }
 
     #[test]
     fn secret_keys() {
