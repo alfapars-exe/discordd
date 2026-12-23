@@ -68,6 +68,10 @@ hex = "0.4"
 # The paused clock (tokio::time::pause) for tests that measure deadlines.
 tokio = { version = "1.54", features = ["test-util"] }
 
+# Upstream's source plus a few marked lines: vendor/README.md.
+[patch.crates-io]
+sqlx-core = { path = "vendor/sqlx-core" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

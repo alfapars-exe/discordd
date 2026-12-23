@@ -18,7 +18,12 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A connection outside the pool, within the connect timeout.
 pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, sqlx::Error> {
-    match tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect_with(options)).await {
+    let connected = async {
+        let mut conn = PgConnection::connect_with(options).await?;
+        crate::pgconn::validate(options, &mut conn).await?;
+        Ok(conn)
+    };
+    match tokio::time::timeout(CONNECT_TIMEOUT, connected).await {
         Ok(result) => result,
         Err(_) => Err(sqlx::Error::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -27,24 +32,29 @@ pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, sqlx::E
     }
 }
 
+/// `work` under Go's context.WithTimeout: the pool itself waits for a free
+/// connection without a limit. `late` is the deadline's error.
+pub async fn within<T, E>(
+    limit: Duration,
+    late: E,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::time::timeout(limit, work).await.unwrap_or(Err(late))
+}
+
 /// pingPostgresWithRetry (postgres_connect_error.go:32-52) before the pool
-/// exists: the error is openPostgres's. (The pool would not say why it
-/// failed: it retries a refused connection until its own timeout.) What it
-/// returns is what every later connection uses.
+/// exists: the error is openPostgres's. What it returns is what every later
+/// connection uses.
 pub async fn ping_with_retry(target: Target) -> Result<PgConnectOptions, String> {
     let Target {
         options,
-        without_certificate,
         no_statements,
-        unwanted,
     } = target;
-    let options = retry(|| attempt(&options, without_certificate.as_ref(), unwanted))
-        .await
-        .map_err(|category| {
-            format!(
-                "PostgreSQL connection failed ({category}); check TLS, credentials and reachability"
-            )
-        })?;
+    retry(|| attempt(&options)).await.map_err(|category| {
+        format!(
+            "PostgreSQL connection failed ({category}); check TLS, credentials and reachability"
+        )
+    })?;
     if no_statements {
         return Err("expected PostgreSQL 18, got server_version_num 0".into());
     }
@@ -84,55 +94,12 @@ where
     }
 }
 
-/// One attempt: the options that connected, or the failure's category.
-async fn attempt(
-    options: &PgConnectOptions,
-    without_certificate: Option<&PgConnectOptions>,
-    unwanted: Option<(&'static str, &'static str)>,
-) -> Result<PgConnectOptions, &'static str> {
-    let mut used = options;
-    let mut result = ping(options, unwanted).await;
-    // The server may have refused a client certificate that Go would not
-    // have sent. Asked without one it says itself whether it needs one;
-    // it is verified as before.
-    if result == Err(HUNG_UP)
-        && let Some(other) = without_certificate
-    {
-        result = ping(other, unwanted).await;
-        if result.is_ok() {
-            used = other;
-        }
-    }
-    match result {
-        Ok(()) => Ok(used.clone()),
-        Err(HUNG_UP) => Err("network_connection"),
-        Err(category) => Err(category),
-    }
-}
-
-/// A "network_connection" where the server was there and ended it: a TLS
-/// alert, or the reset that can overtake it. Not a refused connection.
-const HUNG_UP: &str = "hung_up";
-
-async fn ping(
-    options: &PgConnectOptions,
-    unwanted: Option<(&'static str, &'static str)>,
-) -> Result<(), &'static str> {
+/// One attempt; the error is the failure's category.
+async fn attempt(options: &PgConnectOptions) -> Result<(), &'static str> {
     look_up(options).await.map_err(|e| failure_code(&e))?;
-    let mut conn = connect(options).await.map_err(|e| failure_code(&e))?;
-    // pgconn's ValidateConnect. Its refusal is an error of no category.
-    let mut wanted = Ok(());
-    if let Some((question, bad)) = unwanted {
-        let answer: String = sqlx::query_scalar(question)
-            .fetch_one(&mut conn)
-            .await
-            .map_err(|e| failure_code(&e))?;
-        if answer == bad {
-            wanted = Err("connection_unknown");
-        }
-    }
+    let conn = connect(options).await.map_err(|e| failure_code(&e))?;
     let _ = conn.close().await;
-    wanted
+    Ok(())
 }
 
 /// A host name that did not resolve (*net.DNSError), inside an io::Error.
@@ -179,7 +146,7 @@ fn failure_code(err: &sqlx::Error) -> &'static str {
                     rustls::Error::InvalidCertificate(_) => "tls_certificate",
                     // crypto/tls wraps the server's alert in a net.OpError
                     // ("remote error", crypto/tls/conn.go).
-                    rustls::Error::AlertReceived(_) => HUNG_UP,
+                    rustls::Error::AlertReceived(_) => "network_connection",
                     // Every other handshake failure is a plain error.
                     _ => "connection_unknown",
                 };
@@ -191,7 +158,7 @@ fn failure_code(err: &sqlx::Error) -> &'static str {
                 ErrorKind::TimedOut => "network_timeout",
                 ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted
-                | ErrorKind::BrokenPipe => HUNG_UP,
+                | ErrorKind::BrokenPipe => "network_connection",
                 // io.EOF is not a *net.OpError.
                 ErrorKind::UnexpectedEof => "connection_unknown",
                 // Any other dial or read failure is one.
@@ -250,7 +217,7 @@ fn new_pool(
     idle_timeout: Duration,
 ) -> PgPool {
     capped_pool(
-        pool_options(max_open, idle_timeout),
+        crate::pgconn::validated(pool_options(max_open, idle_timeout), &options),
         options,
         max_open,
         max_idle,
@@ -477,9 +444,55 @@ pub async fn probe_foreign_keys(pool: &PgPool) -> Result<bool, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sqlx::postgres::PgSslMode;
+
+    /// A pool on a database that lets clients log in and then never answers
+    /// a statement. `refuse_first` closes the first connection at once.
+    pub(crate) async fn silent_postgres(refuse_first: bool) -> PgPool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut first = refuse_first;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if first {
+                    first = false;
+                    drop(stream);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    // The startup message, then AuthenticationOk,
+                    // BackendKeyData and ReadyForQuery; after that, silence.
+                    let mut len = [0u8; 4];
+                    if stream.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut rest = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+                    if stream.read_exact(&mut rest).await.is_err() {
+                        return;
+                    }
+                    let mut hello = vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0];
+                    hello.extend_from_slice(&[b'K', 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 2]);
+                    hello.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                    if stream.write_all(&hello).await.is_err() {
+                        return;
+                    }
+                    let mut sink = [0u8; 1024];
+                    while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(port)
+            .username("u")
+            .ssl_mode(PgSslMode::Disable);
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_lazy_with(options)
+    }
 
     /// A PostgreSQL that accepts every session and answers Sync, which is
     /// all the pool itself asks for. Counts the sessions opened.
@@ -644,7 +657,7 @@ mod tests {
         }
         assert_eq!(
             tls(Tls::AlertReceived(AlertDescription::UnknownCA)),
-            HUNG_UP
+            "network_connection"
         );
         assert_eq!(tls(Tls::DecryptError), "connection_unknown");
         assert_eq!(
@@ -748,11 +761,11 @@ mod tests {
             tls(rustls::Error::AlertReceived(
                 rustls::AlertDescription::UnknownCA
             )),
-            HUNG_UP
+            "network_connection"
         );
         assert_eq!(tls(rustls::Error::DecryptError), "connection_unknown");
         assert_eq!(io(ErrorKind::TimedOut.into()), "network_timeout");
-        assert_eq!(io(ErrorKind::ConnectionReset.into()), HUNG_UP);
+        assert_eq!(io(ErrorKind::ConnectionReset.into()), "network_connection");
         assert_eq!(io(Error::from_raw_os_error(1)), "network_connection");
         assert_eq!(io(ErrorKind::UnexpectedEof.into()), "connection_unknown");
         assert_eq!(

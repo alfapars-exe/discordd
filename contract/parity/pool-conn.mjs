@@ -13,7 +13,10 @@
 // gate on a cold cache (allowed and refused), a stranger at the membership
 // gate, sends (plain, replayed, reply), the same through a bot token, a
 // refused and an accepted send whose body arrives late while another request
-// runs, and a burst of all of them at once.
+// runs, and a burst of all of them at once. Last, with no connection free at
+// all: a read and a send wait for one and are answered after 12 s; a read
+// that waits past the 15 s write deadline gets no answer. (A send that waits
+// that long is not here: parity-notes/w13-pg-pem.md.)
 //
 // Both servers keep their ownership session inside the pool (db.Conn), so
 // POOL_OPEN=3 leaves two connections for requests:
@@ -160,6 +163,30 @@ INSERT INTO messages(id,channel_id,user_id,content,created_at) SELECT 'h'||g,'t1
   await new Promise((r) => lock.on("close", r));
   lock = null;
   out.parkedAnswer = await parked;
+
+  // No connection left: two requests on the lock, and a third that waits.
+  const wait = async (seconds, send) => {
+    const holder = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-v", "ON_ERROR_STOP=1"], { stdio: ["pipe", "ignore", "inherit"] });
+    lock = holder;
+    holder.stdin.write("BEGIN;\nLOCK TABLE server_stickers IN ACCESS EXCLUSIVE MODE;\n");
+    for (let i = 0; i < 100 && q(locked) !== "1"; i++) await sleep(100);
+    const park = () => fetch(`${base}/api/servers/s1/stickers`, { headers: as("owner") }).then((r) => r.status, () => "no answer");
+    const both = [park(), park()];
+    for (let i = 0; i < 100 && q(waiting) !== "2"; i++) await sleep(100);
+    const parkedNow = q(waiting);
+    const start = Date.now();
+    const until = (request) => request.then((r) => r.status, () => "no answer").then((status) => ({ status, waited: Date.now() - start > (seconds - 1) * 1000 }));
+    const read = until(fetch(base + history, { headers: as("bob") }));
+    const sent = send && until(fetch(base + history, { method: "POST", headers: { "Content-Type": "application/json", ...as("alice") }, body: JSON.stringify({ content: "waited" }) }));
+    await sleep(seconds * 1000);
+    holder.stdin.end("ROLLBACK;\n");
+    await new Promise((r) => holder.on("close", r));
+    lock = null;
+    return { parkedNow, read: await read, sent: await sent, parked: await Promise.all(both) };
+  };
+  out.waits12 = await wait(12, true);
+  out.waits18 = await wait(18, false);
+  await sleep(1000);
   out.messages = anon(q("SELECT string_agg(content, '|' ORDER BY created_at, id) FROM messages WHERE id NOT LIKE 'h%'"));
   out.tables = h.tables();
 

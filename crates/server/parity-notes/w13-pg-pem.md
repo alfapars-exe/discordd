@@ -4,6 +4,11 @@ Branch `server/w13-pg-pem`, from `871a3ae0`. The Space gives the server its
 database certificates as three secrets, not as files. Rust did not read them
 and refused to start (found in `w13-image.md`). It reads them now.
 
+Branch `server/w13-pg-trust`, from `01fcffc5`, then closed most of what was
+left: the trust in public authorities first. It carries a patched copy of
+sqlx-core for that; `vendor/README.md` has the patch, how to redo it and what
+it costs.
+
 ## What Go does (`server/database/postgres.go`, `openPostgres`)
 
 1. Parse `DATABASE_URL`; anything but a `postgres`/`postgresql` URL is refused.
@@ -30,6 +35,9 @@ Every line is `failed to initialize database` with the reason.
 - There is one `PgConnectOptions`. The pool, the ownership connection
   (`src/owner.rs`) and the private pool of the LISTEN connection
   (`src/hub/waker.rs`) are all opened from it. Nothing else connects.
+- `src/pgconn.rs` is what pgx does for one connection and sqlx has no option
+  for: the dial, when to send the client certificate, `target_session_attrs`.
+  `vendor/sqlx-core` calls it.
 - `src/db.rs`: the ping, its categories and its retries; the ten second
   connect timeout, also for the ownership and LISTEN connections.
 - `src/main.rs`: Go's `failed to initialize database:` before every reason;
@@ -49,21 +57,68 @@ Meant:
   silence would be worse. The live `DATABASE_URL` must have none of them; its
   owner should look once.
 
-Left, because sqlx 0.9 has no option for them:
+Left:
 
-- **sqlx trusts the public (Mozilla) authorities besides the given CA**
-  (sqlx-core `src/net/tls/tls_rustls.rs:140,212`, from the Cargo feature
-  `tls-rustls-ring-webpki`; the other ring feature takes the system's
-  authorities instead, neither takes none). Go trusts the given CA only. A
-  certificate from a public authority for the same host name would be
-  accepted, so "a wrong CA is refused" holds only while the database server
-  has no such certificate. This was so before with file paths too. The host
-  name is still checked. **The owner decides before the cutover**: accept it
-  in writing, or carry a patched sqlx-core that skips the built-in
-  authorities when a CA is given (`w13-image.md`, cutover list).
-- No SCRAM channel binding. pgx uses it when the server offers it.
-- No TCP keepalive on the connections; Go's dialer sets it.
-- The statement cache holds 100 statements per connection, pgx's 512.
+- **No SCRAM channel binding.** pgx answers `SCRAM-SHA-256-PLUS` when the
+  server offers it over TLS (pgconn `auth_scram.go`). PostgreSQL offers both
+  and takes the plain one with the flag `n`, so both servers log in. What
+  shows: `channel_binding=require` is refused here, and a server or proxy that
+  offers PLUS only would be. It would need the server's certificate from
+  sqlx-core's `Socket` trait and changes to `sasl.rs` of a second patched
+  crate, sqlx-postgres (about 20 000 lines to carry). Not worth it while the
+  server certificate is checked against a private CA and the host name.
+- **Several addresses for one host name.** Go gives each address its own ten
+  seconds, TLS and login included (pgconn.go:257 `connectPreferred`). Here
+  `connect_timeout` limits each dial, but one ten second limit covers them
+  all, and an address that takes the connection and then says nothing is not
+  given up for the next one. Measured with `localhost`, silent on `::1`: Go
+  serves after 42 seconds, Rust ends with
+  `(network_timeout)`. A database host with one address is not affected.
+- **A request with a body that waits over 15 s for a pool connection** before
+  its body is read: Rust closes the connection at the 15 s read deadline and
+  does not carry the request out. Go waits on, carries it out and cannot
+  answer any more. The client sees a closed connection in both, three seconds
+  apart in the test; a message sent so is stored by Go only. It is the HTTP
+  side (`src/linger.rs` and the rate limiter's look at the database), not the
+  pool. The trigger inside hyper was not found, and `pool-conn.mjs` leaves this
+  case out.
+- **A request without a limit of its own** waits 30 seconds for a connection
+  and then fails; in Go it waits until its client goes away ("The wait for a
+  connection" below).
+- The check of a connection that was idle for over a second has ten seconds;
+  in Go the request's context ends it.
+
+### Trust
+
+Go gives the TLS configuration one root store, made from `sslrootcert`
+(pgconn `config.go`, `configTLS`). sqlx-core 0.9.0 added the given CA to the
+built-in public authorities (`src/net/tls/tls_rustls.rs:140,212`), so a
+certificate from any of them for the same host name was accepted. The other
+ring feature takes the system's authorities instead; none takes none, and
+`PgConnectOptions` takes no TLS configuration. The patched copy starts from an
+empty store when a CA is given; `verify-full` always gives one here. Secrets
+and file paths go the same way.
+
+Checked:
+
+- `pgconfig::tls_tests::only_the_given_authorities_are_trusted`: the store the
+  handshake uses holds exactly the given CAs. With upstream's rule it fails.
+- With upstream's rule and a private CA B put into the built-in set (a scratch
+  build, not in the repository), a server with a certificate from B is served
+  although the configuration names CA A. With the patch the same build ends
+  with `(tls_certificate)`. Secrets and file paths alike.
+- PostgreSQL 18 with a certificate from A or B, both servers: the right CA
+  serves, the other one is `(tls_certificate)`.
+- Without the patch the server does not compile (`src/pgconfig.rs` names a
+  function that only the patch has).
+
+`sslrootcert=system` is refused as before. pgx takes the system's authorities
+for it, which cannot verify a private CA: Go ended with `(tls_certificate)`.
+
+Nothing else uses this store. The other TLS clients keep theirs: `gohttp`
+(Resend, link previews, LiveKit) `src/gohttp/roots.rs`; the LiveKit exchange in
+`src/email/resend.rs` webpki-roots; Klipy `src/uploads/klipy_net.rs`, the
+system's.
 
 ### Certificates and keys
 
@@ -91,25 +146,52 @@ every connection.
 | server key P-521 | serves | `(network_connection)` |
 | CA with a P-521 key | serves | `(tls_certificate)` |
 
+**The authorities themselves.** crypto/x509 checks a CA from `sslrootcert` as
+it checks any certificate of the chain; webpki takes a name and a key from it
+and looks at nothing else. Not from this branch: sqlx has always done so.
+Measured by the review with both binaries, the CA and a server certificate it
+signed; every other pair it tried ended alike:
+
+| The CA, or the pair | Go | Rust |
+| --- | --- | --- |
+| expired; also next to a good one in the bundle | `(tls_certificate)` | **serves** |
+| not valid yet | `(tls_certificate)` | **serves** |
+| `CA:FALSE`; a client certificate that signed the server's, alone or next to a good CA in the bundle | `(tls_certificate)` | **serves** |
+| no basicConstraints (X.509 v3) | `(tls_certificate)` | **serves** |
+| `CA:TRUE` with a keyUsage that lacks keyCertSign | `(tls_certificate)` | **serves** |
+| extendedKeyUsage `clientAuth` only | `(tls_certificate)` | **serves** |
+| `pathlen:0` with an intermediate below it | `(tls_certificate)` | **serves** |
+| the server's certificate is itself a CA, self-signed or signed by the CA | serves | `(tls_certificate)` |
+
+In every case where Rust serves, the operator has named that very certificate
+as trusted, and the server must hold a key it signed for. The risk is a CA
+that should no longer count: one that ran out, or an end certificate put into
+the file by mistake, whose holder could then sign for the server. The
+certificates of `bootstrap-postgres.sh` are none of these.
+
+A small fix, not made: `root_store()` in `vendor/sqlx-core`, already patched
+and called at every handshake, could leave out each CA that Go would refuse:
+outside its validity, X.509 v3 without `CA:TRUE`, a keyUsage without
+keyCertSign, an extendedKeyUsage without serverAuth. It can only narrow the
+trust, and the handshake then ends as in Go. It needs a certificate parser
+there (`x509-parser` is in `Cargo.lock`). `pathlen` and the last row stay: the
+first needs the chain, the second a verifier of our own.
+
 The certificates of `deploy/infra/bootstrap-postgres.sh` (CA RSA 4096, server
 and client RSA 3072, X.509 v3) are inside the limits.
 
 A client certificate **from another authority**: crypto/tls does not send one
-when no certificate of its chain names an issuer the server accepts, and the
-server then says `(authentication)`, or serves if it needs none. rustls sends
-it and the server ends the handshake. So when the server hangs up and the
-chain names none of the given CAs as issuer, `db::ping_with_retry` asks again
-without the client certificate, and every later connection does as that one
-did. The server is verified in both. A certificate with the issuer's *name*
-but another key, as after a second run of the bootstrap script with a new CA,
-is sent by both servers and ends as `(network_connection)` after two retries;
-so does an expired one. Left: "accepted by the server" is taken from the given
-CA, not from the server's own list, which only matters if the server uses one
-authority for itself and another for its clients: a connection reset at the
-very first ping would then end the start with `(authentication)`, where Go
-tries again. And sqlx takes `PGSSLCERT` and `PGSSLKEY` from the environment
-where it is given no client certificate (here, and with
-`sslcertmode=disable`), which pgx would not; it has no way to clear them.
+when no certificate of its chain names an issuer the server accepts
+(`crypto/tls/common.go:1571`, `SupportsCertificate`), and the server then says
+`(authentication)`, or serves if it needs none. rustls always sends it and the
+server ends the handshake. `src/pgconn.rs` now decides as Go does, from the
+server's own list, at every handshake. So a server that uses one CA for itself
+and another for its clients is right too, and a reset at the first ping is
+tried again as in Go. A certificate with the issuer's *name* but another key,
+as after a second run of the bootstrap script with a new CA, is sent by both
+servers and ends as `(network_connection)` after two retries; so does an
+expired one. With no client certificate (`sslcertmode=disable`), `PGSSLCERT`
+and `PGSSLKEY` are no longer read.
 
 ### Every DSN setting
 
@@ -120,11 +202,11 @@ where it is given no client certificate (here, and with
 | `host`, `port`, `dbname`, `user`, `password`, `options`, `sslcertmode=allow/disable` | applied |
 | `sslmode`, `sslrootcert`, `sslcert`, `sslkey` | applied, or replaced by the secrets |
 | `passfile`, `PGPASSFILE` and the default file | applied as pgx does: one file, no look at its permissions. sqlx's own lookup (more files, permissions, malformed lines logged) is off |
-| `statement_cache_capacity` | applied; zero or less ends the start with `expected PostgreSQL 18, got server_version_num 0`, as every query of pgx fails then |
+| `statement_cache_capacity` | applied, 512 without it (pgx `conn.go:172`; sqlx has 100); zero or less ends the start with `expected PostgreSQL 18, got server_version_num 0`, as every query of pgx fails then |
 | any other name | sent to the server |
 | `application_name`, `timezone` | overwritten, as Go overwrites them |
-| `connect_timeout` | checked, not applied: the limit is ten seconds. In Go a shorter one still limits the dial |
-| `target_session_attrs` | `any`, `prefer-standby` (one host: no choice); `read-write` and `primary` are checked at the start, `(connection_unknown)` as in Go, which checks every connection; `standby` and `read-only` **refused**: the server could not write |
+| `connect_timeout` | limits the dial to each address, as pgx's DialFunc does (pgconn `config.go:1190`); the ten seconds of openPostgres cover the whole connection besides |
+| `target_session_attrs` | `any`, `prefer-standby` (one host: no choice); `read-write` and `primary` are asked of every new connection, as in Go: `(connection_unknown)` at the start, later the request's error; `standby` and `read-only` **refused**: the server could not write |
 | `default_query_exec_mode` | `cache_statement`; the other four **refused** (Go serves with them): they keep prepared statements off the server, sqlx always names them |
 | `sslnegotiation=direct`, `PGSSLNEGOTIATION` | **refused** (Go serves): sqlx always begins with an SSLRequest. Any other value means the default in both |
 | `require_auth`, `channel_binding=require`, `sslcertmode=require`, `min_protocol_version` above 3.0, `service` | **refused** |
@@ -132,7 +214,7 @@ where it is given no client certificate (here, and with
 | `max_protocol_version` | checked; sqlx speaks 3.0 |
 | `description_cache_capacity`, `sslsni`, `sslpassword` with a plain key, `krbspn`, `krbsrvname`, `servicefile` without `service`, `channel_binding=prefer/disable` | without effect in Go too (`prefer`: see above) |
 | an empty `PGSSLCERTMODE` | refused, in both |
-| a fragment (`#x`) next to the secrets | refused, or part of the value that sorts last, in both. (A fragment that itself sets the three paths, such as `#a&sslrootcert=pem`, is not always refused here; the secrets are used all the same) |
+| a fragment (`#x`) next to the secrets | refused, or part of the value that sorts last, in both. A fragment that sets the three paths itself (`#a&sslrootcert=pem`) names files, never the secrets, in both |
 
 Outside openPostgres, but on the way to it: **`HICHAT_MAINTENANCE=1`
 (`server/main.go:53`) is not ported.** Go then serves a maintenance page and
@@ -141,10 +223,87 @@ never opens the database; Rust ignores the variable and starts in full.
 Left, small:
 
 - The first look-up of the host name (`src/db.rs`, `ping`) is outside the ten
-  second connect limit.
-- `POSTGRES_MAX_IDLE_CONNS` is checked but not applied (PARITY.md).
-- A request waits ten seconds at most for a pool connection; in Go as long
-  as its context.
+  second connect limit. So it is in Go (pgconn.go:217); 90 seconds limit both.
+
+## The connections
+
+- **Dial**: `TCP_NODELAY` and a keep-alive of 15 s idle, then 9 probes 15 s
+  apart, which is Go's `net.Dialer` left at zero (pgconn `config.go:1181`;
+  `net/dial.go:18`, the same in Go 1.26 and 1.27). sqlx set none. It keeps the
+  LISTEN and ownership connections alive behind a NAT and finds a dead peer in
+  about two and a half minutes.
+- **Pool exhausted**: see "The wait for a connection".
+- **Database refuses or is gone**: the request gets its error at once, as in
+  database/sql. sqlx tried a refused connection again for ten seconds.
+
+## The wait for a connection
+
+database/sql has no limit there: the caller's context ends the wait, and a
+request's context ends when its client goes away. **Rust waits 30 seconds at
+most** (`WAIT_LIMIT` in `vendor/sqlx-core/src/pool/inner.rs`) and then fails
+the read as Go does when a context ends.
+
+- **Why a limit.** Without one, tasks that hold connections and wait for more
+  stop the server for good: no request ends, `/api/health` still answers, and
+  the stop waits for a callback that never returns. That is what this branch
+  did before.
+- **Why not the client's leaving, as in Go.** Handlers run to their end in a
+  task of their own (`src/web.rs`, `detached`; `w6-conn.md`). The pool cannot
+  tell a read Go does with `r.Context()` from one it does with
+  `context.Background()` or `WithoutCancel`, and many follow a commit
+  (`services/message.go:330,352`, `services/dm_upload_service.go:148`,
+  `services/friendship_service.go:239`, `services/voice_lifecycle.go:286`).
+  Ending them all with the client would drop work that Go does. To do it right
+  every call needs its own context, as in Go.
+- **Why 30 seconds.** The server's write deadline is 15 s
+  (`server/main.go:464`): nobody can still be answered then. The limits in the
+  table below are all shorter, so it does not decide in their place; a worker
+  with minutes for one pass fails that pass and has its next one.
+- **A stop** closes the pool last, which fails every wait that is left; what
+  it waits for before that ends with its own limit. Measured with every
+  connection held by a table lock and more requests waiting: Rust is gone
+  after 14 seconds, Go after 9, both with exit 0 (`late stop` in
+  `hold-and-wait.mjs`).
+
+**Nothing holds a connection while it asks for another.** Where Go runs
+separate statements on its `*sql.DB`, Rust gives the connection back first
+or passes it down. These asked for a second one: DM read, accept and decline;
+group send, read, leave, member removal and message deletion (the unread
+count, `messages/hubcast.rs`); device deletion; voice game joins
+(`game/join.rs`); every private file (`uploads/access.rs`); emoji and sticker
+clones; preferences. `contract/parity/hold-and-wait.mjs` runs each of them:
+many at once on the usual pool, and alone with one free connection.
+
+**Go's own limits.** Here Go gives work a context of its own, and Rust has
+the same limit; passing it takes Go's path. Go's `context.WithTimeout` calls
+and Rust's limits were listed side by side for this table, not read pair by
+pair: another place that lacks its limit is possible.
+
+| Work | Limit | Go |
+| --- | --- | --- |
+| game activity: connection events, updates, snapshots, presence, the worker; every read shares one deadline, and an update that cannot be checked still withdraws the game | 5 s | `server/game_activity_callback_wiring.go:38` |
+| game join offers: `denied` | 5 s | `server/game_join_offer_adapter.go:29` |
+| music: requester names after a write; the state of a broadcast; its channel and listeners | 5 s each | `services/music_requester_privacy.go:84,130`, `services/music_audience.go:77` |
+| voice access recheck, per channel: logged, the sessions stay | 5 s | `services/voice_state.go:1023` |
+| the unread-DM email after a send | 3 s | `services/dm_message.go:394` |
+| end of a channel send, its attachment slots | 5 s | `server/handlers/message.go:330,352` |
+| a DM file that is thrown away | 5 s | `services/dm_upload_service.go:148` |
+| voice moderation events; each read here, the whole event in Go | 5 s | `server/voice_callback_wiring.go:44` |
+
+Left without Go's limit, because Rust does them on a connection it already
+holds, so none waits for the pool: the listeners of a cosmetics change and of
+a pin (5 s, `services/cosmetic_service.go:222,285`, `services/pin_service.go:56`)
+and the email of a friend request (3 s, `services/friendship_service.go:239`).
+Only a statement that itself hangs would show it.
+
+Where the limit cuts off a statement on a connection that is used again (the
+unread-DM email; the recheck on a caller's connection), the next statement on
+it still waits for the answer of the first. Go drops the connection and takes
+another. It shows only when the database itself does not answer.
+
+A DM send's `FinalizeDMCreate` has none in either server: the handler calls it
+with the request's context (`handlers/dm_send_files.go:22`), and the five
+seconds of `BroadcastCreate` (`services/dm_message.go:450`) then find it done.
 
 ## Secrets
 
@@ -179,6 +338,11 @@ log for the marker password and for the key and certificate text.
 | not PEM, cut, bad base64 or DER, swapped, key of another certificate, `\n` written out | `invalid PostgreSQL connection configuration` |
 | another CA, another host name | `PostgreSQL connection failed (tls_certificate); ...` |
 | client certificate of another authority; of one with the same name | `(authentication)` at once; `(network_connection)` after two retries |
+| client certificate of another authority, `PGSSLCERT`/`PGSSLKEY` set to good files | not used: `(authentication)` |
+| `sslcertmode=disable` with the same variables | `(authentication)` |
+| a reset at the first ping | tried again, then serves or as above |
+| `connect_timeout` 2 on a silent server, 0, and one that overflows | as in the table above |
+| the database turns read-only under `target_session_attrs=read-write` | 500 at once; no session kept |
 | password file in the DSN, in the variable, by default, missing, without a match | the password that reached the server: the file's or none |
 | statement cache 0 or -1; a fragment; empty `PGSSLCERTMODE` | as in the table above |
 | `sslmode` missing or weaker | `PostgreSQL requires sslmode=verify-full, sslrootcert, sslcert and sslkey` |
@@ -192,7 +356,7 @@ record which of the secrets they find, by name.
 
 The output of Go and Rust is identical in both scenarios, and
 `startup`, `config-strict`, `ownership`, `shutdown` and `pool-conn` (three
-connections for Go, two for Rust, as its header says) are still identical.
+connections) are still identical.
 `lock-handover` (all chains and single cases) reports no differences.
 
 **The image** (`Dockerfile.rust`), built from `42548383`'s server code, against a PostgreSQL 18.6 set up like
@@ -202,6 +366,17 @@ three secrets as variables and `?sslmode=verify-full` only: healthy,
 no key file in the container, exit 0 on stop. One secret missing, no secrets,
 a wrong password and a wrong CA each end with exit 1 and Go's reason.
 
+Built again from `f2d58cb8` (patched sqlx-core included) and run the same way:
+healthy, `"database":true`, nine sessions all TLS 1.3 with the client
+certificate, each with its keep-alive timer running (`/proc/net/tcp`), a CA
+that is not the server's ends with exit 1 and `(tls_certificate)`, exit 0 on
+stop. The tests of `pgconfig.rs` and `pgconn.rs` also pass in its build stage
+without a network; on Linux they read 15 s, 15 s and 9 back from the socket.
+
+`lock-handover`'s orphan case can report a difference on the shared cluster:
+its look-up names other databases' owners (its header says so). On a
+PostgreSQL of its own it reports none.
+
 Both servers also ran against that database with certificates made as
 `deploy/infra/bootstrap-postgres.sh` makes them (CA RSA 4096, server and client
 RSA 3072).
@@ -209,29 +384,6 @@ RSA 3072).
 The settings Rust refuses and Go does not are not in the script; they are unit
 tests of `src/pgconfig.rs`. The certificate tables were measured by hand.
 
-Not checked: the image with the later changes (password files, client
-certificates of another authority, `target_session_attrs`), which ran on
-Windows only; the real Space, its `DATABASE_URL` and its certificates; a
-certificate from a public authority against the Rust server; `ffmpeg`'s
-environment was only read in the code.
-
-## Merging with `server/w13-startup`
-
-Conflicts in `db.rs`, `main.rs`, `migrate.rs` and `owner.rs` (tried with
-`git merge-tree` at `b9b29085`): both branches wrote the ping with its
-retries, the categories and the 90 seconds. No other open branch conflicts.
-Not merged here. Take
-
-- from this branch: `pgconfig.rs` whole, `pgconfig::connect_options` in place
-  of its `db::connect_options` (which knows no PEMs), `db::connect`,
-  `CONNECT_TIMEOUT`, and `ping_with_retry(target)`, which returns the options
-  that every later connection must use: call it in its `db::open` before
-  `new_pool`, and give the returned options to the pool and to
-  `queue_waker.start`;
-- from that branch: `new_pool` with the idle cap, the owner on a pool
-  connection, the log records (the retry warning too), maintenance mode, and
-  the `LookupFailed` marker, which can replace the separate look-up here.
-  Since `415cec9e` its `failure_category` also knows `tls_certificate`; it has
-  no `HUNG_UP`, which the client certificate rule needs.
-
-Then run `pg-pem.mjs` in both forms again.
+Not checked: the real Space, its `DATABASE_URL` and its certificates; a
+certificate from a real public authority (a private one stood in for it);
+`ffmpeg`'s environment was only read in the code.

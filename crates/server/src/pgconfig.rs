@@ -23,6 +23,11 @@ use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+// Only the CA given here is trusted for the database: the patched sqlx-core
+// (vendor/README.md) sees to that. With the registry's, which adds the public
+// authorities, this line does not compile.
+const _: fn() = || _ = sqlx::__rt::root_store;
+
 #[derive(Debug)]
 pub struct ConfigError(pub &'static str);
 
@@ -47,17 +52,8 @@ type Settings = BTreeMap<String, String>;
 /// What the server connects with. No Debug, like the options it holds.
 pub struct Target {
     pub options: PgConnectOptions,
-    /// The same without the client certificate, when no certificate of its
-    /// chain names one of the given CAs as its issuer. crypto/tls does not
-    /// send such a certificate to a server that does not accept its issuer
-    /// (CertificateRequestInfo.SupportsCertificate); rustls always sends it,
-    /// and the server ends the handshake. See `db::ping_with_retry`.
-    pub without_certificate: Option<PgConnectOptions>,
     /// statement_cache_capacity of zero or less: every query of pgx fails.
     pub no_statements: bool,
-    /// target_session_attrs=read-write or primary: a question to the server,
-    /// and the answer that ends the start.
-    pub unwanted: Option<(&'static str, &'static str)>,
 }
 
 /// openPostgres up to the pool: Go's checks in Go's order. An empty variable
@@ -81,11 +77,13 @@ pub fn connect_options(
         _ => return Err(PEMS_INCOMPLETE),
     };
     let mut dsn = dsn.to_string();
-    if pems.is_some() {
-        // q.Set for the three paths, then the URL written out again. The
-        // values only have to be there: the files are never opened.
-        url.raw_query = with_pem_paths(&url.raw_query);
+    let mut secrets = None;
+    if let Some(pems) = pems {
+        // q.Set for the three paths, then the URL written out again.
+        let path = pem_path().ok_or(INVALID)?;
+        url.raw_query = with_pem_paths(&url.raw_query, &path);
         dsn = String::from_utf8(url.string()).map_err(|_| INVALID)?;
+        secrets = Some((path, pems));
     }
     // url.Values.Get: the first value of a repeated key. pgx uses the last.
     let query = String::from_utf8(url.raw_query).map_err(|_| INVALID)?;
@@ -101,7 +99,7 @@ pub fn connect_options(
     let from_dsn = url_settings(&dsn).ok_or(INVALID)?;
     let mut settings = env_settings(&raw_env);
     settings.extend(from_dsn.clone());
-    let config = parse_config(&settings, pems).ok_or(INVALID)?;
+    let config = parse_config(&settings, secrets).ok_or(INVALID)?;
     let [(host, port)] = config.hosts.as_slice() else {
         return Err(FALLBACK);
     };
@@ -154,9 +152,9 @@ pub fn connect_options(
     };
     options = options.password(&password);
     let no_statements = config.statement_cache.is_some_and(|n| n <= 0);
-    if let Some(capacity) = config.statement_cache.filter(|n| *n > 0) {
-        options = options.statement_cache_capacity(capacity as usize);
-    }
+    // pgx's default (pgx v5.12.0 conn.go:172); sqlx's is 100.
+    let capacity = config.statement_cache.filter(|n| *n > 0).unwrap_or(512);
+    options = options.statement_cache_capacity(capacity as usize);
     // Every parameter pgx does not know is one for the server.
     options = options.options(
         config
@@ -165,24 +163,24 @@ pub fn connect_options(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .chain([("timezone", "UTC")]),
     );
-    let mut without_certificate = None;
-    if let Some(client) = tls.client {
-        if !client.issuer_is_a_root {
-            without_certificate = Some(options.clone());
-        }
-        options = options
-            .ssl_client_cert_from_pem(client.chain)
-            .ssl_client_key_from_pem(client.key);
-    }
-    Ok(Target {
-        options,
-        without_certificate,
-        no_statements,
+    // Without one, both are set all the same, and empty: sqlx would take
+    // PGSSLCERT and PGSSLKEY instead (vendor/README.md).
+    let client = tls.client.unwrap_or_default();
+    options = options
+        .ssl_client_cert_from_pem(client.chain)
+        .ssl_client_key_from_pem(client.key);
+    let settings_besides = crate::pgconn::Settings {
+        dial_timeout: config.dial_timeout,
         unwanted: match settings.get("target_session_attrs").map(String::as_str) {
             Some("read-write") => Some(("SHOW transaction_read_only", "on")),
             Some("primary") => Some(("SELECT pg_is_in_recovery()::text", "true")),
             _ => None,
         },
+    };
+    crate::pgconn::install(&options, settings_besides);
+    Ok(Target {
+        options,
+        no_statements,
     })
 }
 
@@ -219,11 +217,16 @@ fn find_password(file: &str, wanted: [&str; 4]) -> Option<String> {
     })
 }
 
-/// Stands for the path of a temporary file, which only Go has.
-const PEM_PATH: &str = "pem";
+/// Stands for the path of Go's temporary files. Theirs cannot be guessed
+/// either (os.MkdirTemp), so no DSN can name one.
+fn pem_path() -> Option<String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).ok()?;
+    Some(format!("pem-{:032x}", u128::from_ne_bytes(random)))
+}
 
 /// url.Values.Set of the three paths and Encode: sorted by key.
-fn with_pem_paths(raw: &[u8]) -> Vec<u8> {
+fn with_pem_paths(raw: &[u8], path: &str) -> Vec<u8> {
     let raw = String::from_utf8_lossy(raw);
     let mut values: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     for pair in raw.split('&') {
@@ -236,7 +239,7 @@ fn with_pem_paths(raw: &[u8]) -> Vec<u8> {
         }
     }
     for name in ["sslrootcert", "sslcert", "sslkey"] {
-        values.insert(name.into(), vec![PEM_PATH.into()]);
+        values.insert(name.into(), vec![path.into()]);
     }
     let mut out = Vec::new();
     for (k, list) in &values {
@@ -391,6 +394,7 @@ struct Config {
     /// None when the last sslmode is one without full verification.
     tls: Option<Material>,
     statement_cache: Option<i32>,
+    dial_timeout: Option<std::time::Duration>,
     runtime: Vec<(String, String)>,
 }
 
@@ -413,7 +417,7 @@ fn default_host() -> String {
 /// pgx.ParseConfig: None for everything it refuses, and for the settings
 /// that ask for something sqlx cannot do and that must not be ignored
 /// silently (parity-notes/w13-pg-pem.md).
-fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Config> {
+fn parse_config(settings: &Settings, secrets: Option<(String, [Vec<u8>; 3])>) -> Option<Config> {
     let get = |key: &str| settings.get(key).map(String::as_str).unwrap_or("");
     // sqlx has no service files, no channel binding, no choice of
     // authentication method, no protocol above 3.0, and always asks for TLS
@@ -433,7 +437,7 @@ fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Confi
         return None;
     }
     // A single host: a standby could not serve anyway, and a preference has
-    // nothing to choose from. `Target::unwanted` checks the other two.
+    // nothing to choose from. `pgconn::validate` checks the other two.
     if let Some(attrs) = settings.get("target_session_attrs")
         && !matches!(
             attrs.as_str(),
@@ -450,8 +454,10 @@ fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Confi
     {
         return None;
     }
+    let mut dial_timeout = None;
     if let Some(timeout) = settings.get("connect_timeout") {
-        timeout.parse::<i64>().ok().filter(|t| *t >= 0)?;
+        let seconds = timeout.parse().ok().filter(|t| *t >= 0)?;
+        dial_timeout = crate::pgconn::dial_timeout(seconds);
     }
     let hosts: Vec<String> = get("host")
         .split(',')
@@ -487,30 +493,22 @@ fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Confi
         ) {
             return None;
         }
-        let [ca, cert, key] = match pems {
-            // The DSN's fragment is part of the last value to pgx, which
-            // then looks for a file of another name.
-            Some(pems) => {
-                let moved = |name: &str| get(name) != PEM_PATH;
-                if moved("sslrootcert")
-                    || certmode != "disable" && (moved("sslcert") || moved("sslkey"))
-                {
-                    return None;
-                }
-                pems
-            }
-            None => {
-                let read = |name: &str| std::fs::read(get(name)).ok();
-                // "system" is a file name to std::fs, so it is refused unless
-                // there is such a file: sqlx cannot use the system's roots.
-                let client = |name: &str| match certmode {
-                    "disable" => Some(Vec::new()),
-                    _ => read(name),
-                };
-                [read("sslrootcert")?, client("sslcert")?, client("sslkey")?]
-            }
+        // A secret where its path still stands. The DSN's fragment is part
+        // of the last value to pgx, or sets the paths anew: then it is a
+        // file like any other, there or not. "system" is a file name to
+        // std::fs, so it is refused unless there is such a file: sqlx cannot
+        // use the system's roots.
+        let read = |i: usize, name: &str| match &secrets {
+            Some((path, pems)) if get(name) == path => Some(pems[i].clone()),
+            _ => std::fs::read(get(name)).ok(),
         };
-        let material = Material::new(&ca, (certmode != "disable").then_some((&cert, &key)))?;
+        let ca = read(0, "sslrootcert")?;
+        let client = match certmode {
+            "disable" => None,
+            _ => Some((read(1, "sslcert")?, read(2, "sslkey")?)),
+        };
+        let client = client.as_ref().map(|(cert, key)| (&cert[..], &key[..]));
+        let material = Material::new(&ca, client)?;
         tls = (sslmode == "verify-full").then_some(material);
     }
     let int32 = |key: &str| match settings.get(key) {
@@ -521,6 +519,7 @@ fn parse_config(settings: &Settings, pems: Option<[Vec<u8>; 3]>) -> Option<Confi
     Some(Config {
         hosts,
         tls,
+        dial_timeout,
         statement_cache: int32("statement_cache_capacity")?,
         runtime: settings
             .iter()
@@ -575,10 +574,10 @@ struct Material {
     client: Option<Client>,
 }
 
+#[derive(Default)]
 struct Client {
     chain: Vec<u8>,
     key: Vec<u8>,
-    issuer_is_a_root: bool,
 }
 
 impl Material {
@@ -602,7 +601,7 @@ impl Material {
         }
         let client = match client {
             None => None,
-            Some((cert, key)) => Some(client_pair(cert, key, &store)?),
+            Some((cert, key)) => Some(client_pair(cert, key)?),
         };
         Some(Material { roots, client })
     }
@@ -612,7 +611,7 @@ impl Material {
 /// with RSA keys of 2048, 3072 and 4096 bits, P-256, P-384 and Ed25519, and
 /// webpki takes X.509 v3 only; Go takes more (parity-notes/w13-pg-pem.md).
 /// sqlx would refuse the rest at every connection, so it is refused here.
-fn client_pair(cert: &[u8], key: &[u8], roots: &rustls::RootCertStore) -> Option<Client> {
+fn client_pair(cert: &[u8], key: &[u8]) -> Option<Client> {
     // pgx takes the first block of the key file and nothing after it, so an
     // "EC PARAMETERS" block in front makes the key unusable.
     let block = pem_blocks(key).next()?;
@@ -635,11 +634,6 @@ fn client_pair(cert: &[u8], key: &[u8], roots: &rustls::RootCertStore) -> Option
         .iter()
         .flat_map(|c| pem_encode("CERTIFICATE", c))
         .collect();
-    let subjects = roots.subjects();
-    let issuer_is_a_root = chain
-        .iter()
-        .filter_map(|c| issuer(c))
-        .any(|issuer| subjects.iter().any(|s| s.as_ref() == issuer));
     // Refuses an empty chain, a leaf that does not parse, and a key that is
     // not the leaf's.
     #[allow(deprecated)] // the provider sqlx itself uses
@@ -648,38 +642,7 @@ fn client_pair(cert: &[u8], key: &[u8], roots: &rustls::RootCertStore) -> Option
     Some(Client {
         chain: chain_pem,
         key: key_pem,
-        issuer_is_a_root,
     })
-}
-
-/// The issuer name of a certificate, as DER.
-fn issuer(cert: &[u8]) -> Option<&[u8]> {
-    const VERSION: u8 = 0xa0;
-    let (_, certificate, _) = der_element(cert)?;
-    let (_, mut fields, _) = der_element(certificate)?;
-    if fields.first() == Some(&VERSION) {
-        fields = der_element(fields)?.2;
-    }
-    let after_serial = der_element(fields)?.2;
-    let after_algorithm = der_element(after_serial)?.2;
-    Some(der_element(after_algorithm)?.0)
-}
-
-/// The first element of `der` whole, its contents, and what follows it.
-fn der_element(der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
-    let first = usize::from(*der.get(1)?);
-    let (length, header) = if first < 0x80 {
-        (first, 2)
-    } else {
-        let header = 2 + (first & 0x7f);
-        let bytes = der.get(2..header).filter(|b| b.len() <= 4)?;
-        (
-            bytes.iter().fold(0, |n, &b| n << 8 | usize::from(b)),
-            header,
-        )
-    };
-    let end = header.checked_add(length)?;
-    Some((der.get(..end)?, &der[header..end], &der[end..]))
 }
 
 fn pem_encode(label: &str, der: &[u8]) -> Vec<u8> {
@@ -818,6 +781,10 @@ fn pem_decode(data: &[u8]) -> Option<(Block, &[u8])> {
 }
 
 #[cfg(test)]
+#[path = "pgconfig_tls_tests.rs"]
+mod tls_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -906,24 +873,6 @@ mod tests {
             find_password(r"a\:b:1:*:*:p", ["a:b", "1", "", "u"]),
             some("p")
         );
-    }
-
-    #[test]
-    fn the_issuer_of_a_certificate() {
-        // SEQUENCE { SEQUENCE { [0] version, serial, algorithm, issuer, .. } }
-        let v3 = [
-            0x30, 17, 0x30, 15, 0xa0, 3, 2, 1, 2, 2, 1, 9, 0x30, 0, 0x30, 1, 7, 0x30, 0,
-        ];
-        assert_eq!(issuer(&v3), Some(&[0x30, 1, 7][..]));
-        let v1 = [0x30, 10, 0x30, 8, 2, 1, 9, 0x30, 0, 0x30, 1, 7];
-        assert_eq!(issuer(&v1), Some(&[0x30, 1, 7][..]));
-        assert_eq!(issuer(&v1[..11]), None);
-        assert_eq!(issuer(&[]), None);
-        // The long forms of a length.
-        let long = [&[4, 0x82, 1, 0][..], &[5; 256], &[6]].concat();
-        let (whole, contents, rest) = der_element(&long).unwrap();
-        assert_eq!((whole.len(), contents.len(), rest), (260, 256, &[6][..]));
-        assert_eq!(der_element(&[4, 0x89, 1, 1, 1, 1, 1, 1, 1, 1, 1]), None);
     }
 
     fn pems(set: &[&str]) -> impl Fn(&str) -> Option<String> {
@@ -1031,7 +980,10 @@ mod tests {
     #[test]
     fn secrets_rewrite_the_query_as_go_encodes_it() {
         assert_eq!(
-            with_pem_paths(b"sslmode=verify-full&sslkey=/x&ssl=true&o=a%20b&bad=%zz&x;y=1"),
+            with_pem_paths(
+                b"sslmode=verify-full&sslkey=/x&ssl=true&o=a%20b&bad=%zz&x;y=1",
+                "pem"
+            ),
             b"o=a+b&ssl=true&sslcert=pem&sslkey=pem&sslmode=verify-full&sslrootcert=pem"
         );
     }

@@ -22,6 +22,7 @@ pub mod privacy;
 pub mod recipe;
 pub mod wire;
 
+use crate::goresp::{GoError, Sentinel};
 use crate::web::App;
 use sqlx::PgPool;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -94,6 +95,18 @@ impl Cx {
     fn err(&self) -> bool {
         self.until.is_some_and(|u| tokio::time::Instant::now() >= u)
     }
+    /// A database read under the context: past the deadline it fails, the
+    /// wait for a pool connection included. The caller goes on as Go does
+    /// after such a failure (an update still withdraws what was published).
+    async fn read<T>(&self, work: impl Future<Output = Result<T, GoError>>) -> Result<T, GoError> {
+        match self.until {
+            None => work.await,
+            Some(_) if self.err() => Err(GoError::bare(Sentinel::Internal)),
+            Some(until) => tokio::time::timeout_at(until, work)
+                .await
+                .unwrap_or_else(|_| Err(GoError::bare(Sentinel::Internal))),
+        }
+    }
 }
 
 /// targetLocks: 64 FNV-32a stripes that serialize one target's updates,
@@ -108,6 +121,18 @@ async fn lock_target(user: &str) -> tokio::sync::MutexGuard<'static, ()> {
         h = h.wrapping_mul(0x0100_0193);
     }
     TARGET_LOCKS[(h % 64) as usize].lock().await
+}
+
+/// lockTargetContext: None once the context has ended. Only the worker's
+/// pass gives up on a lock; Go's other callers wait for it as `lock_target`.
+async fn lock_target_until(cx: Cx, user: &str) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    let guard = match cx.until {
+        None => lock_target(user).await,
+        Some(until) => tokio::time::timeout_at(until, lock_target(user))
+            .await
+            .ok()?,
+    };
+    (!cx.err()).then_some(guard)
 }
 
 fn now() -> i128 {
@@ -215,5 +240,30 @@ pub async fn server_deleted(server: String) {
 pub fn spawn(job: impl std::future::Future<Output = ()> + Send + 'static) {
     if GAME.get().is_some() && tokio::runtime::Handle::try_current().is_ok() {
         tokio::spawn(job);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One deadline for every read of a callback, and for the worker's wait
+    /// for a target; a request has none of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_callback_has_one_deadline() {
+        let start = tokio::time::Instant::now();
+        let cx = Cx::callback();
+        let never = || std::future::pending::<Result<(), GoError>>();
+        assert!(cx.read(never()).await.is_err());
+        assert!(cx.read(never()).await.is_err());
+        assert!(cx.read(async { Ok(()) }).await.is_err());
+        let _held = lock_target("deadline-test").await;
+        assert!(lock_target_until(cx, "deadline-test").await.is_none());
+        assert!(start.elapsed() < Duration::from_millis(5050));
+
+        let free = Cx::request();
+        let request = free.read(never());
+        let hour = Duration::from_secs(3600);
+        assert!(tokio::time::timeout(hour, request).await.is_err());
     }
 }

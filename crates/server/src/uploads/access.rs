@@ -7,6 +7,7 @@
 //! attachments, then the public asset columns and the public path prefixes.
 //! The caller is resolved only once an attachment row is found.
 
+use crate::db::Conn;
 use crate::web::{App, Ctx};
 use sqlx::Row;
 
@@ -89,11 +90,15 @@ fn cookie(creds: &Creds, name: &str) -> Option<String> {
 /// header (never in the cookie), resolves to the bot's own user id through
 /// BotService.ValidateBotToken, and a refused one does not fall back to the
 /// cookie. The bot then passes the same access rules as any other caller.
+///
+/// The connection goes in and comes back with the user: the session check
+/// reads on one of its own, and a caller that kept this one meanwhile would
+/// hang the pool once as many files are asked for as it has connections.
 async fn resolve_user(
     app: &App,
-    conn: &mut sqlx::PgConnection,
+    mut conn: Conn,
     creds: &Creds,
-) -> Result<Option<String>, Failure> {
+) -> Result<Option<(String, Conn)>, Failure> {
     let (token, from_bearer) = match creds.authorization.strip_prefix("Bearer ") {
         Some(t) => (t.to_string(), true),
         None => (cookie(creds, MEDIA_COOKIE).unwrap_or_default(), false),
@@ -107,9 +112,10 @@ async fn resolve_user(
         }
         // A failed lookup is "no caller", as Go drops ValidateBotToken's
         // error. An empty id cannot come back from the join.
-        return Ok(crate::admin::bots::validate_bot_token_on(conn, &token)
+        return Ok(crate::admin::bots::validate_bot_token_on(&mut conn, &token)
             .await
-            .filter(|id| !id.is_empty()));
+            .filter(|id| !id.is_empty())
+            .map(|id| (id, conn)));
     }
     let Some(claims) = app.auth.parse_access_token(&token) else {
         return Ok(None);
@@ -117,15 +123,12 @@ async fn resolve_user(
     if !claims.scope.is_empty() && claims.scope != "media" {
         return Ok(None);
     }
-    if app
+    drop(conn);
+    let checked = app
         .auth
-        .validate_session(&claims.user_id, &claims.session_id)
-        .await
-        .is_err()
-    {
-        return Ok(None);
-    }
-    Ok(Some(claims.user_id))
+        .validate_session_conn(&claims.user_id, &claims.session_id)
+        .await;
+    Ok(checked.ok().map(|conn| (claims.user_id, conn)))
 }
 
 /// A one-column lookup: Some(value) for the first row.
@@ -161,21 +164,20 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
         .acquire()
         .await
         .map_err(|e| Failure::Db(e.to_string()))?;
-    let conn = &mut *conn;
 
     // Channel attachments: READ_MESSAGES in the message's channel.
     if let Some(message) = first(
-        conn,
+        &mut conn,
         "SELECT message_id FROM attachments WHERE file_url = $1 LIMIT 1",
         file_url,
     )
     .await?
     {
-        let Some(user) = resolve_user(app, conn, creds).await? else {
+        let Some((user, mut conn)) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let channel = first(
-            conn,
+            &mut conn,
             "SELECT channel_id FROM messages WHERE id = $1",
             &message.unwrap_or_default(),
         )
@@ -186,7 +188,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
         let Some(channel) = channel else {
             return Ok(Decision::NotFound);
         };
-        let Ok(perms) = crate::permcache::channel(conn, &user, &channel).await else {
+        let Ok(perms) = crate::permcache::channel(&mut conn, &user, &channel).await else {
             return Ok(Decision::NotFound);
         };
         return Ok(if crate::servers::perm::has(perms, READ_MESSAGES) {
@@ -198,17 +200,17 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
 
     // Group DM attachments: group membership.
     if let Some(message) = first(
-        conn,
+        &mut conn,
         "SELECT group_message_id FROM group_dm_attachments WHERE file_url = $1",
         file_url,
     )
     .await?
     {
-        let Some(user) = resolve_user(app, conn, creds).await? else {
+        let Some((user, mut conn)) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let group = first(
-            conn,
+            &mut conn,
             "SELECT group_id FROM group_dm_messages WHERE id = $1",
             &message.unwrap_or_default(),
         )
@@ -236,17 +238,17 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
 
     // DM attachments: one of the two participants.
     if let Some(message) = first(
-        conn,
+        &mut conn,
         "SELECT dm_message_id FROM dm_attachments WHERE file_url = $1 LIMIT 1",
         file_url,
     )
     .await?
     {
-        let Some(user) = resolve_user(app, conn, creds).await? else {
+        let Some((user, mut conn)) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let channel = first(
-            conn,
+            &mut conn,
             "SELECT dm_channel_id FROM dm_messages WHERE id = $1",
             &message.unwrap_or_default(),
         )
@@ -277,17 +279,17 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
 
     // Report attachments: the reporter or a platform admin.
     if let Some(report) = first(
-        conn,
+        &mut conn,
         "SELECT report_id FROM report_attachments WHERE file_url = $1 LIMIT 1",
         file_url,
     )
     .await?
     {
-        let Some(user) = resolve_user(app, conn, creds).await? else {
+        let Some((user, mut conn)) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let Some(reporter) = first(
-            conn,
+            &mut conn,
             "SELECT reporter_id FROM reports WHERE id = $1",
             &report.unwrap_or_default(),
         )
@@ -298,7 +300,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
         if reporter.as_deref() == Some(user.as_str()) {
             return Ok(Decision::Allowed);
         }
-        return Ok(if is_platform_admin(conn, &user).await {
+        return Ok(if is_platform_admin(&mut conn, &user).await {
             Decision::Allowed
         } else {
             Decision::Forbidden
@@ -307,17 +309,17 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
 
     // Feedback attachments: the ticket owner or a platform admin.
     if let Some(ticket) = first(
-        conn,
+        &mut conn,
         "SELECT ticket_id FROM feedback_attachments WHERE file_url = $1 LIMIT 1",
         file_url,
     )
     .await?
     {
-        let Some(user) = resolve_user(app, conn, creds).await? else {
+        let Some((user, mut conn)) = resolve_user(app, conn, creds).await? else {
             return Ok(Decision::RequiresAuth);
         };
         let owner = first(
-            conn,
+            &mut conn,
             "SELECT t.user_id FROM feedback_tickets t JOIN users u ON u.id = t.user_id WHERE t.id = $1",
             &ticket.unwrap_or_default(),
         )
@@ -330,7 +332,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
         if owner.as_deref() == Some(user.as_str()) {
             return Ok(Decision::Allowed);
         }
-        return Ok(if is_platform_admin(conn, &user).await {
+        return Ok(if is_platform_admin(&mut conn, &user).await {
             Decision::Allowed
         } else {
             Decision::Forbidden

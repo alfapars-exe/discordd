@@ -202,9 +202,8 @@ impl Users {
         let (data, updated) = Self::upsert_preferences(&mut conn, user, partial).await?;
         // Go's transaction has given its connection back here. PolicyChanged
         // takes one of its own: as many updates as the pool has connections
-        // would each hold one and wait for another. Only
-        // contract/parity/json-depth.mjs ("parallel") notices when this is
-        // gone.
+        // would each hold one and wait for another
+        // (contract/parity/hold-and-wait.mjs).
         drop(conn);
         // GameActivityService.PolicyChanged, before the broadcasts.
         crate::game::policy_changed(user, crate::game::Cx::request()).await;

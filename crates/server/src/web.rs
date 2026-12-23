@@ -1047,8 +1047,9 @@ fn permission_check(
 /// five-second permission cache (`permcache::SERVER_PERMS`). A miss reads
 /// on `conn`, the gates' connection. Checking another one out while that
 /// one is held would be a nested acquire: with every pooled connection
-/// parked in such a request, none of them could go on before the acquire
-/// timeout. Only a request without a gate connection (a bot token) checks
+/// parked in such a request, they and everybody else would wait until the
+/// pool's limit on the wait (30 s, `vendor/sqlx-core`) fails them. Only a
+/// request without a gate connection (a bot token) checks
 /// out here.
 async fn check_permission(
     app: &App,

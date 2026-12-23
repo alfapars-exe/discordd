@@ -68,6 +68,7 @@ mod ownership;
 mod p2p;
 mod permcache;
 mod pgconfig;
+mod pgconn;
 mod pprof;
 mod ratelimit;
 mod redact;

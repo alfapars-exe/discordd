@@ -216,9 +216,9 @@ both images. For the Rust image the path is now
      P-256, P-384 or Ed25519; neither the server's key nor the CA's is P-521.
      What `deploy/infra/bootstrap-postgres.sh` makes is right:
      `openssl x509 -in client.crt -noout -text | grep -E 'Version|Public-Key'`.
-   - **Decision:** the Rust server also trusts the public authorities for the
-     database connection, Go only the given CA. Accept it in writing, or carry
-     a patched sqlx-core.
+   - Done: the database connection trusts the given CA only, as Go's does. It
+     takes a patched copy of sqlx-core (`crates/server/vendor/README.md` says
+     what that costs).
 2. Set `HICHAT_RUN_UID=0` as a Space **Variable** (not a Secret) before the
    build, and see in the build log that it was used.
 3. The Space builds a file named `Dockerfile`. If `Dockerfile.rust` is renamed

@@ -84,6 +84,8 @@ WORKDIR /app/crates/server
 # of updating it), for the platform being built only. The stub main.rs only
 # lets cargo read the package; the real sources replace it below.
 COPY crates/server/Cargo.toml crates/server/Cargo.lock ./
+# The patched copy that Cargo.toml puts in place of a registry crate.
+COPY crates/server/vendor ./vendor
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" && \
     rm -rf src

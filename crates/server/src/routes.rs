@@ -48,8 +48,8 @@ pub struct Route {
 /// pool first. A route may be listed only if its handler
 /// - takes `ctx.conn` before its first await and passes it down,
 /// - never checks out a second connection while it holds this one (as many
-///   such requests as the pool has connections would all wait for the
-///   acquire timeout), and
+///   such requests as the pool has connections would wait for each other,
+///   and the server with them, until the pool gives up after 30 s), and
 /// - waits on nothing but the database until the connection is dropped: no
 ///   request body, no file, no outbound call, no WebSocket.
 pub const GATE_CONN: &[(&str, &str)] = &[

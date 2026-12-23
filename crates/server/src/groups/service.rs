@@ -406,7 +406,7 @@ impl Groups {
                     .forward();
             }
         }
-        hubcast::refresh_inbox(&self.pool, &m.user_id).await;
+        hubcast::refresh_inbox(c, &m.user_id).await;
         Self::broadcast_read_states(c, &m.group_id, &ids).await;
         Ok(())
     }
@@ -535,7 +535,7 @@ impl Groups {
         let epoch = repo::change_member(c, group, user, None).await?;
         let remaining: Vec<String> = ids.into_iter().filter(|id| id != user).collect();
         group_deleted(user, group);
-        hubcast::refresh_inbox(&self.pool, user).await;
+        hubcast::refresh_inbox(c, user).await;
         let g = Self::broadcast_group(c, group, Some(actor)).await?;
         rekey(&remaining, group, epoch);
         Ok(g)
@@ -552,7 +552,7 @@ impl Groups {
             repo::delete_group(c, group).await?;
             crate::uploads::remove_files_by_url(&self.upload_dir, &urls).await;
             group_deleted(user, group);
-            hubcast::refresh_inbox(&self.pool, user).await;
+            hubcast::refresh_inbox(c, user).await;
             return Ok(());
         }
         if g.owner_id == user
@@ -563,7 +563,7 @@ impl Groups {
         let epoch = repo::change_member(c, group, user, None).await?;
         let remaining: Vec<String> = ids.into_iter().filter(|id| id != user).collect();
         group_deleted(user, group);
-        hubcast::refresh_inbox(&self.pool, user).await;
+        hubcast::refresh_inbox(c, user).await;
         Self::broadcast_group(c, group, None).await?;
         rekey(&remaining, group, epoch);
         Ok(())
@@ -793,7 +793,7 @@ impl Groups {
                 .finish(),
         );
         for id in &ids {
-            hubcast::refresh_inbox(&self.pool, id).await;
+            hubcast::refresh_inbox(c, id).await;
         }
         Self::broadcast_read_states(c, group, &ids).await;
         Ok(())
@@ -859,7 +859,7 @@ impl Groups {
         repo::set_read_cursor(c, group, user, message, false, expected).await?;
         let state = repo::read_state(c, group, user).await?;
         hubcast::to_user(user, "group_dm_read", &state.to_json());
-        hubcast::refresh_inbox(&self.pool, user).await;
+        hubcast::refresh_inbox(c, user).await;
         Ok(state)
     }
 

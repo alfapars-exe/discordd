@@ -259,10 +259,10 @@ pub async fn set_offer(cx: Cx, user: &str, connection: u64, input: OfferInput) -
     let Some(source) = source_locked(user, connection, &input.source_game_id, "") else {
         return answer(false, input.offer_revision, None, "stale");
     };
-    if !matches!(privacy::can_publish(&pool, user).await, Ok(true)) {
+    if !matches!(cx.read(privacy::can_publish(&pool, user)).await, Ok(true)) {
         return answer(false, input.offer_revision, None, "denied");
     }
-    if validate_host(user, connection).await.is_err() {
+    if cx.read(validate_host(user, connection)).await.is_err() {
         return answer(false, input.offer_revision, None, "denied");
     }
     if source_locked(user, connection, &input.source_game_id, &source.incarnation).is_none() {
@@ -726,11 +726,12 @@ pub async fn authorize(viewer: &str, c: &JoinContext) -> Result<Admission, JoinE
         Some(1) => return deny(),
         Some(_) => {}
     }
+    // Given back before each of the reads below, which take their own: as
+    // many joins as the pool has connections would wait for each other.
     let mut conn = pool.acquire().await.map_err(internal)?;
-    let Some(channel) = crate::servers::repo::channel_by_id(&mut conn, &c.channel_id)
-        .await
-        .map_err(internal)?
-    else {
+    let channel = crate::servers::repo::channel_by_id(&mut conn, &c.channel_id).await;
+    drop(conn);
+    let Some(channel) = channel.map_err(internal)? else {
         return Err(sentinel(Sentinel::NotFound));
     };
     if channel.server_id != c.server_id || channel.kind != "voice" {
@@ -744,6 +745,7 @@ pub async fn authorize(viewer: &str, c: &JoinContext) -> Result<Admission, JoinE
             return deny();
         }
     }
+    let mut conn = pool.acquire().await.map_err(internal)?;
     use crate::servers::perm;
     let connect = perm::bit("PermConnectVoice").unwrap_or(0);
     for id in [viewer, target] {
