@@ -3,8 +3,8 @@
 The Go server's port to Rust. It runs the same migrations on the same database,
 takes the single-backend ownership lock exactly as Go does and has a handler for
 every route of Go's route table. `server/` (Go) stays the server that is
-deployed; what still differs is listed in `PARITY.md`, with the details in
-`parity-notes/`.
+deployed; what still differs is listed in `PARITY.md` (as of 2026-12-22), with the
+details and what came later in `parity-notes/`.
 
 ```sh
 cargo build --offline        # every dependency is already in the local cargo cache
@@ -85,6 +85,9 @@ of libwebrtc is built or linked, and no C or C++ is compiled for it.
    "another backend owns this database: ... held by pid N (application "hichat" ...)".
 3. Go stopped: Rust takes the lock within ~4 s and serves health.
 4. Rust's lock session terminated: Rust exits 1 with "backend ownership lost".
+5. Since then `contract/parity/lock-handover.mjs` runs the hand-over in both directions
+   (Go > Rust > Go and Rust > Go > Rust) and the reclaim of an orphaned idle owner session;
+   no difference on 2026-12-22 (`parity-notes/w13-startup.md`).
 
-Not yet verified: Rust -> Go handoff, reclaim of a really frozen owner, and any of
-this in the separate test environment the plan requires before cutover.
+Not yet verified: a server process that is really frozen while it owns the database,
+and any of this in the separate test environment the plan requires before cutover.

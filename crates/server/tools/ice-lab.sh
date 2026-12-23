@@ -40,8 +40,10 @@ key="APIlab$(openssl rand -hex 4)" secret="$(openssl rand -hex 24)"
   openssl ecparam -name prime256v1 -genkey -noout -out ca.key; openssl ecparam -name prime256v1 -genkey -noout -out leaf.key
   openssl req -new -key ca.key -subj "/CN=ice-lab test CA" -out ca.csr; openssl req -new -key leaf.key -subj "/CN=turn.test" -out leaf.csr
   openssl x509 -req -in ca.csr -signkey ca.key -days 2 -extfile ca.ext -out ca.pem
+  openssl ecparam -name prime256v1 -genkey -noout -out other.key; openssl req -new -key other.key -subj "/CN=ice-lab other CA" -out other.csr
+  openssl x509 -req -in other.csr -signkey other.key -days 2 -extfile ca.ext -out other.pem
   openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile leaf.ext -out leaf.pem ) >/dev/null 2>&1
-mkdir "$tmp/tls" "$tmp/ca"; mv "$tmp/leaf.pem" "$tmp/leaf.key" "$tmp/tls/"; mv "$tmp/ca.pem" "$tmp/ca/"; rm "$tmp"/ca.* "$tmp"/leaf.*
+mkdir "$tmp/tls" "$tmp/ca"; mv "$tmp/leaf.pem" "$tmp/leaf.key" "$tmp/tls/"; mv "$tmp/ca.pem" "$tmp/other.pem" "$tmp/ca/"; rm "$tmp"/ca.* "$tmp"/other.* "$tmp"/leaf.*
 chmod 644 "$tmp/tls/leaf.key"
 
 node_ip=$far.10 tcp="" lite=true tls="tls_port: 443
@@ -107,7 +109,7 @@ async def main():
     async with await asyncio.start_server(on, '127.0.0.1', $pgport) as s: await s.serve_forever()
 asyncio.run(main())" >/dev/null
 for i in $(seq 1 30); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19880/)" = 200 ] && break; sleep 1; done
-export MUSIC_AUDIO_LIVEKIT_KEY=$key MUSIC_AUDIO_LIVEKIT_SECRET=$secret MUSIC_ICE_CONTAINER=$N-bot MUSIC_ICE_EAR=$N-ear MUSIC_ICE_CA=/ca/ca.pem
+export MUSIC_AUDIO_LIVEKIT_KEY=$key MUSIC_AUDIO_LIVEKIT_SECRET=$secret MUSIC_ICE_CONTAINER=$N-bot MUSIC_ICE_EAR=$N-ear MUSIC_ICE_CA=/ca/ca.pem MUSIC_ICE_OTHER_CA=/ca/other.pem
 export MUSIC_ICE_LIVEKIT_API=http://127.0.0.1:19880 MUSIC_ICE_LIVEKIT_EAR=$ear_url MUSIC_PROXY_CONTROL=http://127.0.0.1:19831 MUSIC_PROXY_SIGNAL=ws://$near.10:19830
 tag="$layout${ICE_LAB_TAG:-}"
 failed=

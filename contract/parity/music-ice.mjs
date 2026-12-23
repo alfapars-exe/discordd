@@ -26,6 +26,7 @@
 //   MUSIC_PROXY_SIGNAL        the proxy's signal URL for the server
 //   MUSIC_ICE_CA              the test CA in the server's container; only its
 //                             process gets it (SSL_CERT_FILE)
+//   MUSIC_ICE_OTHER_CA        a CA that signed nothing here
 //   MUSIC_ICE_LONG            seconds that the scenario `long` plays (720)
 import { createHmac } from "node:crypto";
 import { open } from "./harness.mjs";
@@ -47,9 +48,11 @@ const WAYS = {
   turnUdp: { join: { ice: [url(`turn:${T}:19478?transport=udp`)] } },
   turnTcp: { join: { ice: [url(`turn:${T}:5349?transport=tcp`)] } },
   turnTls: { join: { ice: [url(`turns:${T}:443?transport=tcp`)] } },
-  // The same with nothing that trusts the certificate, and by a name that it
+  // The same with only another CA trusted, and by a name that the certificate
   // does not have.
-  turnTlsUntrusted: { join: { ice: [url(`turns:${T}:443?transport=tcp`)] }, env: { SSL_CERT_FILE: "" } },
+  turnTlsUntrusted: { join: { ice: [url(`turns:${T}:443?transport=tcp`)] }, env: { SSL_CERT_FILE: E.MUSIC_ICE_OTHER_CA ?? "" } },
+  // No trust anchor at all: the server has nothing to check with.
+  turnTlsNoRoots: { join: { ice: [url(`turns:${T}:443?transport=tcp`)] }, env: { SSL_CERT_FILE: "" } },
   turnTlsOtherName: { join: { ice: [url("turns:other.test:443?transport=tcp")] } },
   noServers: { join: { ice: [] } },
   // LiveKit never names one; next to one that works it must do no harm.
@@ -58,7 +61,7 @@ const WAYS = {
   long: { join: { ice: [url(`turn:${T}:19478?transport=udp`)] } },
   iceTcpOnly: {},
 };
-const NOTHING = ["noServers", "turnTlsUntrusted", "turnTlsOtherName", "iceTcpOnly"];
+const NOTHING = ["noServers", "turnTlsUntrusted", "turnTlsNoRoots", "turnTlsOtherName", "iceTcpOnly"];
 for (const s of scenarios) if (!WAYS[s]) throw new Error(`no scenario ${s}`);
 
 const h = await open(exe, port, { container: { name: E.MUSIC_ICE_CONTAINER, env: { PATH: "/w:/usr/local/bin:/usr/bin:/bin", TRUSTED_PROXIES: "172.16.0.0/12" } } });

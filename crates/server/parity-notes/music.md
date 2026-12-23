@@ -455,7 +455,7 @@ Server, tools and listener built in rust:1.99.1-bookworm, offline, and run in a 
 | Script | Result |
 | --- | --- |
 | `music-failures.mjs`, `tools` and `connect` | no difference |
-| the same, `room` | no difference in two pairs with the script as it is now. In one of the earlier Rust runs the frame of the next song came more than 0.7 s after the `stalled` error and so missed its step. It did not come back in five other Rust runs; the cause was not found |
+| the same, `room` | no difference in three pairs with the script as it is now. In one Rust run before that, the `music_bot_state` frame of the next song was not seen in the step after the `stalled` error; the script could not tell late from lost, and the cause is not known. The other Rust runs had it |
 | the same, `recovery` | no difference |
 | the same, `cycles` | no difference |
 | `music-audio.mjs` | two pairs, one line of 1,578 each: a rounded `elapsed_seconds` of a queue frame, 1 or 2 (1.74 and 1.42 s with Go, 1.46 and 1.66 with Rust), the known one |
