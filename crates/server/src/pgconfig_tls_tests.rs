@@ -323,6 +323,23 @@ async fn the_pool_waits_for_a_connection_and_not_for_the_server() {
     assert!(start.elapsed() < limit);
 }
 
+/// A connection that never comes back does not hold its waiter for good.
+#[tokio::test]
+async fn the_wait_for_a_connection_ends() {
+    let ca = Identity::new("ca", None);
+    let (port, _) = server(&Identity::new("pg", Some(&ca)), &ca).await;
+    let client = Identity::new("u", Some(&ca));
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(target(port, &ca.cert_pem(), &client).options);
+    let _held = pool.acquire().await.unwrap();
+    // The clock then moves by itself to whatever limit there is.
+    tokio::time::pause();
+    let hour = std::time::Duration::from_secs(3600);
+    let late = tokio::time::timeout(hour, pool.acquire()).await;
+    assert!(matches!(late, Ok(Err(sqlx::Error::PoolTimedOut))));
+}
+
 /// The refusal of `after_connect` (target_session_attrs) reaches the caller
 /// at once, and the server gets its connection back.
 #[tokio::test]

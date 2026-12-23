@@ -35,6 +35,12 @@ pub(crate) struct PoolInner<DB: Database> {
     pub(crate) acquire_slow_level: Option<Level>,
 }
 
+/// HiChat: how long a caller waits for a connection to come free. Go has no
+/// such limit but gives up with its client; the handlers here run on without
+/// one. Without a limit, tasks that wait for each other's connections would
+/// stop the server for good. It is above every limit of the callers.
+const WAIT_LIMIT: Duration = Duration::from_secs(30);
+
 impl<DB: Database> PoolInner<DB> {
     pub(super) fn new_arc(
         options: PoolOptions<DB>,
@@ -250,12 +256,16 @@ impl<DB: Database> PoolInner<DB> {
 
         let acquire_started_at = Instant::now();
 
-        // HiChat: the wait for a connection to come free has no limit, as in
-        // Go's database/sql; the caller's context ends it. acquire_timeout
-        // is for what follows: the check of an idle connection, or a new one.
+        // HiChat: acquire_timeout is only for the check of an idle connection
+        // or for a new one. The wait for one to come free has none in Go's
+        // database/sql, where the request's context ends it; WAIT_LIMIT
+        // stands in for that context.
         let acquired = loop {
             // Handles the close-event internally
-            let permit = self.acquire_permit().await?;
+            let left = WAIT_LIMIT.saturating_sub(acquire_started_at.elapsed());
+            let permit = crate::rt::timeout(left, self.acquire_permit())
+                .await
+                .map_err(|_| Error::PoolTimedOut)??;
             let deadline = Instant::now() + self.options.acquire_timeout;
 
             let usable = crate::rt::timeout(

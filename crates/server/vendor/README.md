@@ -9,7 +9,7 @@ file plus the lines marked `HiChat:`; its licence files stay with it.
 - Upstream checksum (`Cargo.lock` before the change):
   `05b44e85bf579a8eeb4ceaa77a3a523baf2bf0e9bac7e40f405d537b5d2d5ccb`
 - Licence: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`)
-- Size of the patch: 6 files, +110 -50 (`git diff --stat`); the trust rule
+- Size of the patch: 6 files, +121 -51 (`git diff --stat`); the trust rule
   alone 3 files, +36 -13
 
 ### Why
@@ -27,7 +27,7 @@ changed in sqlx-core.
 | **Client certificate.** Whether to send it is decided by a function of the server's (`CLIENT_AUTH`), which knows the authorities the PostgreSQL server accepts, as crypto/tls does. | the same three |
 | **No client certificate.** An empty certificate with an empty key is none. Upstream takes `PGSSLCERT` and `PGSSLKEY` where it is given none, and has no way to clear them. | `src/net/tls/tls_rustls.rs` |
 | **Dial.** `connect_tcp` calls a function of the server's (`DIAL`), which applies the DSN's `connect_timeout`, `TCP_NODELAY` and Go's keep-alive. | `src/net/socket/mod.rs`, `src/net/mod.rs`, `src/rt/mod.rs` |
-| **Pool.** The wait for a connection to come free has no limit; `acquire_timeout` is for the check of an idle connection and for opening one. Opening is one attempt, whose error goes to the caller, also that of `after_connect`; upstream retries a refused connection until the limit. Both as Go's database/sql. | `src/pool/inner.rs` |
+| **Pool.** `acquire_timeout` is for the check of an idle connection and for opening one. The wait for a connection to come free has its own limit, `WAIT_LIMIT`, 30 seconds; Go has none there but the request's context (`parity-notes/w13-pg-pem.md`, "The wait for a connection"). Opening is one attempt, whose error goes to the caller, also that of `after_connect`; upstream retries a refused connection until the limit. That is as in Go's database/sql. | `src/pool/inner.rs` |
 
 The server's side is `src/pgconn.rs`. `src/pgconfig_tls_tests.rs` fails
 without them. The trust rule is the first commit on `server/w13-pg-trust`
