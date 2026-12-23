@@ -320,11 +320,11 @@ In Rust a track without a sender and a closed track swallow their packets and re
 
 ### Results
 
-2026-12-23, on the merged branch, Go against Rust: `tools` (59 steps, 145 app_logs records), `connect` (14 steps, 11 records) and `room` (10 steps, 6 records) on Windows against LiveKit v1.9.12 and v1.13.11, and `tools` in a Debian container against v1.13.11: no difference in any of the seven pairs. Not compared: whether the bot's first offer falls before, after or together with the track's request. `tools` on Linux was not run against v1.9.12.
+2026-12-23, on the merged branch, Go against Rust: `tools` (59 steps, 145 app_logs records), `connect` (14 steps, 11 records) and `room` (10 steps, 6 records) on Windows against LiveKit v1.9.12 and v1.13.11, and `tools` in a Debian container against v1.13.11: no difference in any of the seven pairs. Not compared, and a difference (below): whether the bot's first offer falls before, after or together with the track's request. `tools` on Linux was not run against v1.9.12.
 
 ### Differences for plan section 20
 
-The bot's first offer leaves 20 ms after the subscriber's answer. When the Rust bot is connected sooner than that, its track is in the first offer: the track's section is mid 0, the data channels' mid 1. In the `music-audio.mjs` runs of 2026-12-23 that was so in 4 of 7 Rust runs and in none of 7 of Go, whose track had an offer of its own and mid 1 every time. LiveKit takes both, and Go's own merged offer (after a full reconnect) has the same mids. The script reports the mid among its known differences.
+The bot's first offer leaves 20 ms after the subscriber's answer. A track that is published before that offer is made is in it (inferred from the offers; the times were not measured without the proxy): the track's section is mid 0, the data channels' mid 1. In the `music-audio.mjs` runs of 2026-12-23 that was so in 4 of 7 Rust runs and in none of 7 of Go, whose track had an offer of its own and mid 1 every time. LiveKit takes both, and Go's own merged offer (after a full reconnect) has the same mids. The script reports the mid among its known differences.
 
 Beyond that none new that shows. An offer falls 20 ms after what asks for it, and a refused bot leaves at about that time: before the offer or after it, in either server, so the script does not compare offers there.
 
@@ -381,13 +381,14 @@ Thirty faults in one process, resumes and full reconnects in turn (threads, hand
 | Rust, v1.9.12 | 43, 291, 12.1 | 41, 304, 13.0 | 37, 273, 11.7 |
 | Rust, v1.13.11 | 43, 291, 11.8 | 41, 301, 13.0 | 37, 270, 10.8 |
 
-No page was lost in these four runs, nor in 120 more faults of the Rust server and 60 of Go with a release build running beside them. Two earlier Rust runs, also beside builds, each missed one 20 ms page: one between the publications of `leaveAfterTheResume`, one inside a publication of `cycles`. Neither came back, and those runs did not record the sequence numbers that would tell a packet lost on the way from one never sent; `cycles` prints them now. The cause is open.
+No page was lost in these four runs, nor in 120 more faults of the Rust server and 60 of Go with a release build running beside them. Two earlier Rust runs, also beside builds, each missed one 20 ms page: one between the publications of `leaveAfterTheResume`, one inside a publication of `cycles`. Neither came back, and no Go run missed one. The one in `cycles` was the 52nd packet of its publication, which is about where the script starts the next fault, a resume. An ICE restart takes the selected pair away; until the gate has heard of it, a packet is dropped (rtc handler/ice.rs, `write`; pion returns ErrNoCandidatePairs, ice transport.go:175). That fits and is not proven: those runs did not record the sequence numbers, `cycles` prints them now.
 
 ### Differences for plan section 20
 
 - The gate shuts up to 2 s sooner when the media is cut: 9.0 s after the cut, Go 11.0 s. Both ask every 2 s whether the peer was silent for 10 s. pion counts every packet (ice candidate_base.go:337); rtc 0.21.5 hands only STUN to its agent (rtc handler/ice.rs:182-233), and LiveKit's answers to it come every 2 s, its RTCP reports every second. The resume starts at 15 s in both.
 - The recovery's own log lines are ours, not the SDK's (`INFO service.musicbot resuming connection... reconnect_count=0`). They are on stderr only, as Go's are.
 - A song that waits behind a shut gate has 188 pages in ffmpeg's pipe on Windows, 13 in Go: the size of the pipe. Nothing is heard of it.
+- One 20 ms page can be missing at a fault: seen in two Rust runs, in none of Go (Result, above).
 - The end of the driver task, above.
 
 ## Binary size

@@ -1860,6 +1860,7 @@ mod tests {
             let ms = e.0.elapsed().as_millis();
             e.0 = Instant::now();
             e.1.push(format!("{what}+{ms}"));
+            assert!(e.1.len() < 30, "the worker does not end: {:?}", e.1);
         }
         fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);
