@@ -414,6 +414,7 @@ try {
       const k = await key();
       if (k.e2ee_key_index !== clear) {
         ear.send({ cmd: "key", passphrase: k.e2ee_passphrase, index: k.e2ee_key_index, clear: [clear] });
+        ear.mark(`cleared ${clear}`);
         return { index: k.e2ee_key_index, epoch: k.e2ee_key_epoch };
       }
     }
@@ -503,6 +504,20 @@ try {
   };
   out.packets.e2ee.everyKidIsItsEpoch = [out.key0, out.key1, out.key2].every((k) => k.index === k.epoch % 256)
     && JSON.stringify(out.packets.e2ee.kids) === JSON.stringify([out.key0, out.key1, out.key2].map((k) => k.index));
+  // P4 at the rotations, packet by packet in the order they were sent: the
+  // new key's index stays once it is there, and no packet arrives under a
+  // key whose slot the listener has cleared. (40 ms: two packets that were
+  // on their way when the server changed the key.) That every packet of the
+  // rotated run decrypts, and that none is missing, is P1 above.
+  const cleared = Object.fromEntries(ear.lines.filter((l) => l.ev === "mark" && l.label.startsWith("cleared ")).map((l) => [l.label.slice(8), l.at_us]));
+  const sent = pubs.flat().filter((p) => p.kid !== undefined);
+  const late = sent.filter((p) => p.at_us > (cleared[p.kid] ?? Infinity) + 40000);
+  const used = (kid) => sent.filter((p) => p.kid === kid).map((p) => p.at_us / 1000);
+  out.packets.e2ee.underAClearedKey = late.length;
+  out.packets.e2ee.keySlotsCleared = Object.keys(cleared).length;
+  raw("at the second rotation, ms from the listener's new key: last packet under the old, first under the new",
+    [used(out.key1.index).at(-1), used(out.key2.index)[0]].map((t) => (t - cleared[out.key1.index] / 1000).toFixed(1)));
+  raw("packets under each key", [out.key0, out.key1, out.key2].map((k) => used(k.index).length));
   raw("packets after the last listener left, with their key index", afterLeave(ear.lines).map((l) => l.kid));
   raw("packets per run", got.map(({ packets, ...g }, i) => ({ run: RUNS[i]?.[0], ...g, packets: packets.length, bytesPerSecond: Math.round(bytes(packets) / packets.length * 50) })));
   // The first publication's times around the pause. A packet sent before

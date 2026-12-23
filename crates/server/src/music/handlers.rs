@@ -964,6 +964,9 @@ mod tests {
                 "forbidden" => MusicErr::bare(Sentinel::Forbidden),
                 "unauthorized" => MusicErr::bare(Sentinel::Unauthorized),
                 "not found" => MusicErr::bare(Sentinel::NotFound),
+                "livekit instance lookup: not found" => {
+                    MusicErr::bare(Sentinel::NotFound).wrap("livekit instance lookup")
+                }
                 _ => MusicErr::Connect {
                     text: inner.to_string(),
                     deadline: kind == "deadline",
@@ -989,7 +992,7 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&got).trim(), body, "{name}");
             compared += 1;
         }
-        assert_eq!(compared, 13);
+        assert_eq!(compared, 14);
     }
 
     #[test]

@@ -8,6 +8,7 @@ join-refused	-	false	livekit connect failed: livekit connect: unauthorized: inva
 publish-timeout	-	false	livekit connect failed: publish track: timed out publishing track	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
 publish-no-connection	-	false	livekit connect failed: publish track: peer connection not established	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
 lookup-deadline	deadline	false	livekit connect failed: livekit instance lookup: failed to get livekit instance by server: context deadline exceeded	504	{"success":false,"error":"YouTube request timed out","code":"MUSIC_NETWORK"}
+lookup-not-found	-	false	livekit connect failed: livekit instance lookup: not found	404	{"success":false,"error":"livekit connect failed: livekit instance lookup: not found","code":"NOT_FOUND"}
 no-key-source	-	false	livekit connect failed: music room E2EE key source is unavailable	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
 access-forbidden	-	false	livekit connect failed: forbidden	403	{"success":false,"error":"livekit connect failed: forbidden","code":"FORBIDDEN"}
 access-unauthorized	-	false	livekit connect failed: unauthorized	401	{"success":false,"error":"livekit connect failed: unauthorized","code":"UNAUTHORIZED"}

@@ -27,6 +27,7 @@ use super::lk::pump::FrameEncryptor;
 use super::lk::track::MusicTrack;
 use super::pipeline::TrackOut;
 use super::{BoxFut, ConnectErr, ConnectRequest, MediaRoom, MusicMedia};
+use crate::goresp::{GoError, Sentinel};
 use std::sync::Arc;
 
 const LOG: &str = "service.musicbot";
@@ -131,6 +132,7 @@ pub(super) async fn connect_with(
             r.map_err(|e| (e.to_string(), false))
         }
     };
+    let missing = matches!(looked_up, Ok(None));
     let looked_up = match looked_up {
         Ok(Some(i)) => Ok(i),
         Ok(None) => Err(("not found".to_string(), false)),
@@ -146,9 +148,14 @@ pub(super) async fn connect_with(
                 .str("server_id", &req.server_id)
                 .err("err", &e)
                 .log();
-            return Err(ConnectErr::Failed {
-                text: format!("livekit instance lookup: {e}"),
-                deadline,
+            let text = format!("livekit instance lookup: {e}");
+            return Err(if missing {
+                ConnectErr::NoInstance(super::MusicErr::Go(GoError::chain(
+                    Sentinel::NotFound,
+                    text,
+                )))
+            } else {
+                ConnectErr::Failed { text, deadline }
             });
         }
     };

@@ -9,11 +9,17 @@
 //!
 //! Video ids: see signal.rs for tones. An id starting with `fail` has
 //! metadata but fails to play the way yt-dlp reports a removed video.
+//! An id starting with `x` breaks as broken.rs says.
 //! With MUSIC_AUDIO_ARGV_LOG set, every invocation's arguments are
 //! appended to that file as one JSON array per line.
 
+#[allow(dead_code)] // each stand-in uses its half
+#[path = "broken.rs"]
+mod broken;
 #[path = "signal.rs"]
 mod signal;
+
+use broken::Broken;
 
 use std::io::Write;
 
@@ -44,6 +50,8 @@ fn metadata(id: &str) -> Option<String> {
         )
     } else if id.starts_with("fail") && id.len() == 11 {
         ("Removed video".to_string(), 30)
+    } else if Broken::parse(id).is_some() {
+        ("Broken track".to_string(), 40)
     } else {
         return None;
     };
@@ -54,11 +62,12 @@ fn metadata(id: &str) -> Option<String> {
     ))
 }
 
-fn wav_header() -> Vec<u8> {
+fn wav_header(broken: Option<Broken>) -> Vec<u8> {
     // A streamed WAV: the sizes are unknown.
+    let size = broken.map_or([0xff; 4], Broken::riff_size);
     let mut h = Vec::with_capacity(44);
     h.extend_from_slice(b"RIFF");
-    h.extend_from_slice(&u32::MAX.to_le_bytes());
+    h.extend_from_slice(&size);
     h.extend_from_slice(b"WAVEfmt ");
     h.extend_from_slice(&16u32.to_le_bytes());
     h.extend_from_slice(&1u16.to_le_bytes());
@@ -70,6 +79,47 @@ fn wav_header() -> Vec<u8> {
     h.extend_from_slice(b"data");
     h.extend_from_slice(&u32::MAX.to_le_bytes());
     h
+}
+
+/// The end of a yt-dlp that breaks, after its audio.
+fn break_off(b: Broken) -> ! {
+    let line = |text: &str| eprintln!("ERROR: {text}");
+    match b.what {
+        // An exit code or a signal without a word.
+        b'c' => {}
+        // What yt-dlp says, one of each kind the servers tell apart, with
+        // a warning of another kind before it.
+        b'e' => {
+            eprintln!("WARNING: [youtube] Private video, retrying (1/3)...");
+            if b.n == 8 {
+                // Bytes that are no UTF-8, in a line short enough to stay whole.
+                let _ = std::io::stderr().write_all(b"ERROR: \xff\xe2\x82 ");
+            }
+            line(
+                [
+                    "unable to download video data: HTTP Error 403: Forbidden",
+                    "[youtube] x: Sign in to confirm you\u{2019}re not a bot. Use --cookies",
+                    "[youtube] x: Sign in to confirm your age. This video may be inappropriate for some users.",
+                    "[youtube] x: The uploader has not made this video available in your country",
+                    "[youtube] x: Unable to download webpage: HTTP Error 429: Too Many Requests",
+                    "[download] Got error: The read operation timed out",
+                    "HICHAT_MUSIC_ERROR:rate_limited",
+                    "HICHAT_MUSIC_ERROR:nonsense",
+                    "something nobody has a rule for",
+                    "",
+                ][usize::from(b.n)],
+            );
+            std::process::exit(1)
+        }
+        b'z' => {
+            broken::flood();
+            std::process::exit(1)
+        }
+        // Alive and silent, for the stall watchdog.
+        b'w' => std::thread::sleep(std::time::Duration::from_secs(120)),
+        _ => {}
+    }
+    broken::end(b.n)
 }
 
 fn main() {
@@ -109,6 +159,8 @@ fn main() {
         }
         return;
     }
+    let breaks = Broken::parse(id);
+    let id = breaks.map_or(id, |_| broken::TONE);
     let Some(tone) = signal::parse(id) else {
         eprintln!("WARNING: [youtube] {id}: stand-in has no formats for this id");
         eprintln!(
@@ -127,9 +179,16 @@ fn main() {
         })
         .unwrap_or(0);
     let rate = signal::RATE as usize;
-    let end = tone.seconds as usize * rate;
+    let ours = breaks.filter(|b| b.who == b'y');
+    let seconds = ours.map_or(tone.seconds, |b| u32::from(b.seconds));
+    let end = seconds as usize * rate;
+    if let Some(b) = ours
+        && b.seconds == 0
+    {
+        break_off(b);
+    }
     let mut out = std::io::stdout().lock();
-    if out.write_all(&wav_header()).is_err() {
+    if out.write_all(&wav_header(breaks)).is_err() {
         return;
     }
     // One second at a time: the reader (ffmpeg -re) sets the pace.
@@ -147,4 +206,7 @@ fn main() {
         at = to;
     }
     let _ = out.flush();
+    if let Some(b) = ours {
+        break_off(b);
+    }
 }

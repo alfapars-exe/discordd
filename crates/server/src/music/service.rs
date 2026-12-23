@@ -2360,7 +2360,7 @@ impl Service {
                 Ok(Err(ConnectErr::Failed { text, deadline })) => {
                     return Err(MusicErr::Connect { text, deadline });
                 }
-                Ok(Err(ConnectErr::Access(e))) => return Err(e),
+                Ok(Err(ConnectErr::Access(e) | ConnectErr::NoInstance(e))) => return Err(e),
                 // connectBot's recover (music_bot_service.go:1318-1323).
                 Err(e) => {
                     let text = match e.try_into_panic() {

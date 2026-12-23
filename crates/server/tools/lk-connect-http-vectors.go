@@ -85,6 +85,7 @@ func main() {
 		{"publish-no-connection", false, publish(lksdk.ErrNoPeerConnection)},
 		{"lookup-deadline", false, fmt.Errorf("livekit connect failed: %w", fmt.Errorf("livekit instance lookup: %w",
 			fmt.Errorf("failed to get livekit instance by server: %w", context.DeadlineExceeded)))},
+		{"lookup-not-found", false, fmt.Errorf("livekit connect failed: %w", fmt.Errorf("livekit instance lookup: %w", pkg.ErrNotFound))},
 		{"no-key-source", false, fmt.Errorf("livekit connect failed: %w", errors.New("music room E2EE key source is unavailable"))},
 		{"access-forbidden", false, fmt.Errorf("livekit connect failed: %w", pkg.ErrForbidden)},
 		{"access-unauthorized", false, fmt.Errorf("livekit connect failed: %w", pkg.ErrUnauthorized)},

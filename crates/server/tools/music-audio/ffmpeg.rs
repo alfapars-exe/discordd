@@ -16,11 +16,17 @@
 //! and ends with its exit code. When the server kills this process the
 //! real ffmpeg's output breaks and it ends at its next page.
 //!
+//! A track may ask it to break (broken.rs, `break_off`).
+//!
 //! Either way every Ogg page is logged on the way out (pagelog.rs).
 
+#[allow(dead_code)] // each stand-in uses its half
+#[path = "broken.rs"]
+mod broken;
 #[path = "pagelog.rs"]
 mod pagelog;
 
+use broken::Broken;
 use pagelog::{PageLog, fill, tee};
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -62,6 +68,61 @@ fn page(flags: u8, granule: u64, serial: u32, sequence: u32, packet: &[u8]) -> V
     let sum = crc(&p);
     p[22..26].copy_from_slice(&sum.to_le_bytes());
     p
+}
+
+/// What a broken ffmpeg does instead of writing `whole`, its next page.
+/// `whole` is the page after `seconds` of audio; with 0 seconds it is the
+/// OpusHead's.
+fn break_off(b: Broken, whole: &[u8], serial: u32, sequence: u32, out: &mut impl Write) -> ! {
+    let mut put = |bytes: &[u8]| {
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
+    };
+    let flipped = |at: usize| {
+        let mut p = whole.to_vec();
+        p[at] ^= 0x20;
+        p
+    };
+    let segments = 27 + usize::from(whole[26]);
+    match b.what {
+        // An exit code or a signal, no word, the page not begun.
+        b'c' => {}
+        b'z' => {
+            broken::flood();
+            std::process::exit(1)
+        }
+        b'w' => std::thread::sleep(std::time::Duration::from_secs(120)),
+        // The first page alone, or the first two.
+        b'h' => put(whole),
+        // A wrong checksum, signature or version; then more pages follow
+        // that nobody reads.
+        b'k' => put(&flipped(22)),
+        b's' => put(&flipped(0)),
+        b'v' => put(&flipped(4)),
+        b'g' => put(&flipped(8)),
+        // The output ends inside the header, after it, after the segment
+        // table, and inside the payload.
+        b'i' => put(&whole[..10]),
+        b'a' => put(&whole[..27]),
+        b't' => put(&whole[..segments]),
+        b'p' => put(&whole[..segments + (whole.len() - segments) / 2]),
+        // A packet of the largest size that is sent, and one byte more;
+        // the page of `whole` follows.
+        b'l' | b'x' => {
+            let size = if b.what == b'l' { 1170 } else { 1171 };
+            let packet = vec![0xfc; size];
+            put(&page(
+                0,
+                u64::from(sequence) * 960,
+                serial,
+                sequence,
+                &packet,
+            ));
+            put(whole);
+        }
+        _ => {}
+    }
+    broken::end(b.n)
 }
 
 fn opus_head() -> Vec<u8> {
@@ -153,6 +214,8 @@ fn main() {
         std::process::exit(1);
     }
 
+    let breaks = Broken::from_riff_size([header[4], header[5], header[6], header[7]]);
+
     let mut encoder = ogg.then(|| {
         let mut e = opus2::Encoder::new(48_000, opus2::Channels::Stereo, opus2::Application::Audio)
             .expect("opus encoder");
@@ -165,8 +228,14 @@ fn main() {
     let mut log = ogg.then(PageLog::open);
     if let Some(log) = log.as_mut() {
         for (flags, payload) in [(0x02, opus_head()), (0, opus_tags())] {
+            let page = page(flags, 0, serial, sequence, &payload);
+            if let Some(b) = breaks
+                && b.seconds == 0
+            {
+                break_off(b, &page, serial, sequence, &mut out);
+            }
             log.page(0, &payload);
-            let _ = out.write_all(&page(flags, 0, serial, sequence, &payload));
+            let _ = out.write_all(&page);
             sequence += 1;
         }
     }
@@ -198,6 +267,11 @@ fn main() {
                 let packet = e.encode_vec(&pcm, 4000).expect("opus encode");
                 let granule = u64::from(frames) * 960;
                 let p = page(0, granule, serial, sequence, &packet);
+                if let Some(b) = breaks
+                    && u32::from(b.seconds) * 50 < frames
+                {
+                    break_off(b, &p, serial, sequence, &mut out);
+                }
                 sequence += 1;
                 if let Some(log) = log.as_mut() {
                     log.page(granule, &packet);

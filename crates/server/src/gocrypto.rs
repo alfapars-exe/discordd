@@ -34,6 +34,38 @@ fn go_b64_decode(s: &str) -> Option<Vec<u8>> {
     std_b64().decode(cleaned).ok()
 }
 
+/// The offset in base64.CorruptInputError for an input that
+/// [`go_b64_decode`] refuses (Encoding.decodeQuantum, base64.go:307-398).
+fn go_b64_corrupt_at(src: &[u8]) -> usize {
+    let newlines = |mut si: usize| {
+        while matches!(src.get(si), Some(b'\n' | b'\r')) {
+            si += 1;
+        }
+        si
+    };
+    let (mut si, mut j) = (0, 0);
+    loop {
+        let Some(c) = src.get(si) else {
+            return si - j;
+        };
+        si += 1;
+        match c {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => j = (j + 1) % 4,
+            b'\n' | b'\r' => {}
+            b'=' if j == 2 => {
+                si = newlines(si);
+                return match src.get(si) {
+                    None => src.len(),
+                    Some(b'=') => newlines(si + 1),
+                    Some(_) => si - 1,
+                };
+            }
+            b'=' if j == 3 => return newlines(si),
+            _ => return si - 1,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct CryptoError(pub &'static str);
 
@@ -73,17 +105,27 @@ pub fn encrypt(plaintext: &str, key: &[u8; 32]) -> String {
     seal_with_nonce(plaintext.as_bytes(), key, nonce)
 }
 
-/// crypto.Decrypt. Go returns the bytes as a string without UTF-8 checks.
-pub fn decrypt(encoded: &str, key: &[u8; 32]) -> Result<Vec<u8>, CryptoError> {
-    let data = go_b64_decode(encoded).ok_or(CryptoError("base64 decode"))?;
+/// crypto.Decrypt, with its error texts. Go returns the bytes as a string
+/// without UTF-8 checks.
+pub fn decrypt(encoded: &str, key: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let data = go_b64_decode(encoded).ok_or_else(|| {
+        format!(
+            "base64 decode: illegal base64 data at input byte {}",
+            go_b64_corrupt_at(encoded.as_bytes())
+        )
+    })?;
     if data.len() < 12 {
-        return Err(CryptoError("ciphertext too short"));
+        return Err("ciphertext too short".to_string());
     }
     let (nonce, sealed) = data.split_at(12);
     let nonce: [u8; 12] = nonce.try_into().expect("12 bytes");
     Aes256Gcm::new(key.into())
         .decrypt(&Nonce::from(nonce), sealed)
-        .map_err(|_| CryptoError("gcm.Open (decryption failed — wrong key or corrupted data)"))
+        .map_err(|_| {
+            "gcm.Open (decryption failed — wrong key or corrupted data): \
+             cipher: message authentication failed"
+                .to_string()
+        })
 }
 
 /// crypto.DeriveBackupHMACKey.
@@ -244,6 +286,11 @@ mod tests {
                         seal_with_nonce(&hex::decode(f[3]).unwrap(), &key, nonce),
                         f[4]
                     );
+                }
+                "aes-bad" => {
+                    let input = String::from_utf8(hex::decode(f[1]).unwrap()).unwrap();
+                    let key = std::array::from_fn(|i| i as u8);
+                    assert_eq!(decrypt(&input, &key).unwrap_err(), f[2], "{input:?}");
                 }
                 "hmac" => {
                     let key = derive_backup_hmac_key(&hex::decode(f[1]).unwrap());

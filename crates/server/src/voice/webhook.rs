@@ -92,7 +92,7 @@ async fn key_provider(v: &Voice) -> Result<Provider, String> {
                     "failed to decrypt key for instance",
                 )
                 .str("instance_id", &id)
-                .err("err", e.0)
+                .err("err", &e)
                 .forward();
                 continue;
             }
@@ -114,7 +114,7 @@ async fn key_provider(v: &Voice) -> Result<Provider, String> {
                     "failed to decrypt secret for instance",
                 )
                 .str("instance_id", &id)
-                .err("err", e.0)
+                .err("err", &e)
                 .forward();
                 continue;
             }

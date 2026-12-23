@@ -84,10 +84,40 @@ impl Tail {
         }
         b.extend_from_slice(p);
     }
-    fn text(&self) -> String {
-        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        String::from_utf8_lossy(&b).into_owned()
+    /// The bytes as they came: a tool's output need not be UTF-8, and Go
+    /// quotes the byte itself.
+    fn bytes(&self) -> Vec<u8> {
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+}
+
+/// strconv.Quote(truncateRunes(lastYtDlpErrorLine(tail), 300)); None without
+/// such a line (music_bot_errors.go:178-199). Only a line that is cut has
+/// its invalid bytes replaced (string of []rune).
+fn quoted_error_line(tail: &[u8]) -> Option<String> {
+    let line = tail
+        .rsplit(|b| *b == b'\n')
+        .map(trim_space)
+        .find(|l| l.starts_with(b"ERROR:"))?;
+    let runes = crate::gojson::go_lossy(line);
+    Some(if runes.chars().count() > MAX_ERROR_LINE {
+        crate::social::go_quote(&metadata::truncate_runes(&runes, MAX_ERROR_LINE))
+    } else {
+        crate::social::go_quote_bytes(line)
+    })
+}
+
+/// strings.TrimSpace: an invalid byte is no space.
+fn trim_space(mut s: &[u8]) -> &[u8] {
+    if let Some(first) = s.utf8_chunks().next() {
+        s = &s[first.valid().len() - first.valid().trim_start().len()..];
+    }
+    if let Some(last) = s.utf8_chunks().last()
+        && last.invalid().is_empty()
+    {
+        s = &s[..s.len() - (last.valid().len() - last.valid().trim_end().len())];
+    }
+    s
 }
 
 /// The copy of a child's stderr into its tail.
@@ -428,26 +458,19 @@ pub async fn play(
         let (stall, cancel, probe) = (stall.clone(), cancel.clone(), probe.clone());
         let channel_id = channel_id.clone();
         AbortOnDrop(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(STALL_POLL) => {}
-                }
-                if probe.paused() {
-                    stall.progress();
-                    continue;
-                }
-                if stall.since() < STALL_TIMEOUT {
-                    continue;
-                }
-                stall.fired.store(true, Ordering::SeqCst);
-                crate::logx::Rec::warn(LOG, "stall watchdog: no audio progress, killing pipeline")
-                    .str("timeout", &go_duration(STALL_TIMEOUT))
-                    .str("channel_id", &channel_id)
-                    .log();
-                cancel.cancel();
+            if !stalled(&stall, STALL_TIMEOUT, STALL_POLL, &cancel, || {
+                probe.paused()
+            })
+            .await
+            {
                 return;
             }
+            stall.fired.store(true, Ordering::SeqCst);
+            crate::logx::Rec::warn(LOG, "stall watchdog: no audio progress, killing pipeline")
+                .str("timeout", &go_duration(STALL_TIMEOUT))
+                .str("channel_id", &channel_id)
+                .log();
+            cancel.cancel();
         }))
     };
 
@@ -491,7 +514,7 @@ pub async fn play(
         return Ok(());
     }
 
-    let yt_stderr = yt_tail.text();
+    let yt_stderr = yt_tail.bytes();
     let failure = if stall.fired.load(Ordering::SeqCst) {
         Failure {
             reason: Reason::Stalled,
@@ -515,13 +538,10 @@ pub async fn play(
             }
             cause.push_str(&format!("ffmpeg exit: {f}"));
         }
-        let reason = metadata::classify(&cause, false, false, false, &yt_stderr);
-        let line = metadata::last_error_line(&yt_stderr);
-        if !line.is_empty() {
-            cause = format!(
-                "yt-dlp: {}: {cause}",
-                crate::social::go_quote(&metadata::truncate_runes(line, MAX_ERROR_LINE))
-            );
+        let text = crate::gojson::go_lossy(&yt_stderr);
+        let reason = metadata::classify(&cause, false, false, false, &text);
+        if let Some(line) = quoted_error_line(&yt_stderr) {
+            cause = format!("yt-dlp: {line}: {cause}");
         }
         Failure {
             reason,
@@ -538,12 +558,44 @@ pub async fn play(
         .str("video_id", &track.video_id)
         .str("reason", failure.reason.as_str())
         .err("err", &failure.message)
-        .str("yt_stderr_tail", &crate::social::go_quote(&yt_stderr))
-        .str("ff_stderr_tail", &crate::social::go_quote(&ff_tail.text()))
+        .str("yt_stderr_tail", &crate::social::go_quote_bytes(&yt_stderr))
+        .str(
+            "ff_stderr_tail",
+            &crate::social::go_quote_bytes(&ff_tail.bytes()),
+        )
         .err("yt_exit", yt_err.as_deref().unwrap_or(""))
         .err("ff_exit", ff_err.as_deref().unwrap_or(""))
         .log();
     Err(failure)
+}
+
+/// The stall watchdog's loop (music_bot_pipeline.go:840-872): true once a
+/// poll finds no progress for `timeout`, false when the track ends first.
+///
+/// The polls keep to their schedule, as time.NewTicker's do: a sleep after
+/// every poll runs late by the timer's grain each time, and nine of them
+/// are enough to end a song at 45 s that Go ends at 50 s (the first page,
+/// at some 0.1 s, is the last progress of a song nobody can hear).
+async fn stalled(
+    stall: &Stall,
+    timeout: Duration,
+    poll: Duration,
+    ended: &super::ctx::CancelToken,
+    paused: impl Fn() -> bool,
+) -> bool {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = ended.cancelled() => return false,
+            _ = ticks.tick() => {}
+        }
+        if paused() {
+            stall.progress();
+        } else if stall.since() >= timeout {
+            return true;
+        }
+    }
 }
 
 /// time.Duration.String for whole seconds below a minute.
@@ -554,6 +606,67 @@ fn go_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// yt-dlp's last ERROR line in the error text: the results of Go's
+    /// lastYtDlpErrorLine, truncateRunes and strconv.Quote
+    /// (tools/yt-error-line-vectors.go).
+    #[test]
+    fn error_lines_match_go() {
+        let vectors = include_str!("../../tests/yt_error_line_go_vectors.txt");
+        for l in vectors.lines() {
+            let (tail, want) = l.split_once('\t').unwrap();
+            let tail = hex::decode(tail).unwrap();
+            assert_eq!(quoted_error_line(&tail).unwrap_or_default(), want);
+        }
+        assert!(vectors.lines().count() > 20);
+    }
+
+    /// The watchdog's polls keep to their schedule: with the last progress
+    /// just after the start, the tenth poll fires, not a ninth that has
+    /// drifted past the timeout.
+    #[tokio::test]
+    async fn the_stall_watchdog_polls_on_schedule() {
+        let ms = Duration::from_millis;
+        let run = async |progress_at: Option<Duration>, paused_polls: usize| {
+            let stall = Stall {
+                last: Mutex::new(Instant::now()),
+                fired: AtomicBool::new(false),
+            };
+            let polls = std::sync::atomic::AtomicUsize::new(0);
+            let started = Instant::now();
+            let ended = super::super::ctx::CancelToken::default();
+            let watch = stalled(&stall, ms(900), ms(100), &ended, || {
+                polls.fetch_add(1, Ordering::SeqCst) < paused_polls
+            });
+            let page = async {
+                if let Some(at) = progress_at {
+                    tokio::time::sleep(at).await;
+                    stall.progress();
+                }
+            };
+            let (fired, ()) = tokio::join!(watch, page);
+            assert!(fired);
+            (polls.load(Ordering::SeqCst), started.elapsed())
+        };
+        let (polls, after) = run(Some(ms(20)), 0).await;
+        assert_eq!(polls, 10);
+        assert!(after >= ms(990) && after < ms(1090), "{after:?}");
+        // A paused poll is progress: three of them, then the timeout.
+        let (polls, _) = run(None, 3).await;
+        assert!((12..=13).contains(&polls), "{polls}");
+    }
+
+    #[tokio::test]
+    async fn the_stall_watchdog_ends_with_the_track() {
+        let stall = Stall {
+            last: Mutex::new(Instant::now()),
+            fired: AtomicBool::new(false),
+        };
+        let ended = super::super::ctx::CancelToken::default();
+        ended.cancel();
+        let poll = Duration::from_millis(50);
+        assert!(!stalled(&stall, Duration::from_secs(9), poll, &ended, || false).await);
+    }
 
     /// A process that is gone while its child keeps the stderr pipe: Wait
     /// returns after WaitDelay with its error, and our end of the pipe is
@@ -595,7 +708,7 @@ mod tests {
         let want = "exec: WaitDelay expired before I/O complete".to_string();
         assert_eq!(r, (Some(want), None));
         assert!(took >= WAIT_DELAY && took < WAIT_DELAY + Duration::from_secs(1));
-        assert_eq!(tail.text(), "said\n");
+        assert_eq!(tail.bytes(), b"said\n");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(mark.exists(), "the pipe is still open");
         let _ = std::fs::remove_file(&mark);
@@ -674,11 +787,11 @@ mod tests {
         let t = Tail::new(4);
         t.write(b"ab");
         t.write(b"cde");
-        assert_eq!(t.text(), "bcde");
+        assert_eq!(t.bytes(), b"bcde");
         t.write(b"0123456789");
-        assert_eq!(t.text(), "6789");
+        assert_eq!(t.bytes(), b"6789");
         t.write(b"");
-        assert_eq!(t.text(), "6789");
+        assert_eq!(t.bytes(), b"6789");
     }
 
     #[test]
