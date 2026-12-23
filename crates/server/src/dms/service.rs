@@ -16,7 +16,7 @@ use crate::messages::hubcast;
 use crate::social;
 use sha2::{Digest, Sha256};
 use sqlx::pool::PoolConnection;
-use sqlx::{Connection, PgConnection, Postgres};
+use sqlx::{Connection, PgConnection, PgPool, Postgres};
 use std::collections::HashMap;
 
 const MAX_MESSAGE_LENGTH: usize = 999;
@@ -770,12 +770,29 @@ impl Dms {
         };
         msg.author = Some(PublicUser::from_user(&author));
 
-        if !is_self && !became_pending && channel.status == "accepted" {
-            enqueue_unread_dm_email(&mut c, &other, &msg.id).await;
+        drop(c);
+        let mail = !is_self && !became_pending && channel.status == "accepted";
+        let other = (!is_self).then_some(other.as_str());
+        self.sent(&mut msg, user, other, mail).await;
+        Ok(msg)
+    }
+
+    /// What follows a stored message whose author was read
+    /// (dm_message.go:394-442): nothing in it can fail the send any more, a
+    /// missing connection neither. `other` is None for a DM with oneself.
+    async fn sent(&self, msg: &mut DmMessage, user: &str, other: Option<&str>, mail: bool) {
+        if let Some(other) = other.filter(|_| mail) {
+            // On a connection of its own: a statement it gives up on holds
+            // nobody else up.
+            enqueue_unread_dm_email(&self.pool, other, &msg.id).await;
         }
         // The dm_request / incoming-message notification_create events go
         // through the outbox (deliveryDB is set), as do message events.
-
+        msg.attachments.get_or_insert_with(Vec::new);
+        msg.reactions = Some(Vec::new());
+        let Ok(mut c) = self.pool.acquire().await else {
+            return;
+        };
         if let Some(reply) = msg.reply_to_id.as_deref().filter(|r| !r.is_empty())
             && let Ok(Some(r)) = repo::message_by_id(&mut c, reply).await
         {
@@ -785,14 +802,10 @@ impl Dms {
                 content: r.content,
             });
         }
-        msg.attachments.get_or_insert_with(Vec::new);
-        msg.reactions = Some(Vec::new());
-
-        if !is_self {
-            Self::unhide_for_new_message(&mut c, &other, channel_id).await;
+        if let Some(other) = other {
+            Self::unhide_for_new_message(&mut c, other, &msg.dm_channel_id).await;
         }
-        Self::unhide_for_new_message(&mut c, user, channel_id).await;
-        Ok(msg)
+        Self::unhide_for_new_message(&mut c, user, &msg.dm_channel_id).await;
     }
 
     /// UnhideForNewMessage (best-effort).
@@ -1256,7 +1269,7 @@ const UNREAD_EMAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// EmailDeliveryService.EnqueueWithOptions for the unread-DM notice;
 /// failures are logged only. Go gives it 3 s (dm_message.go:394).
-async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &str) {
+async fn enqueue_unread_dm_email(pool: &PgPool, user: &str, message: &str) {
     let work = async {
         let row: Option<(Option<String>, bool, Option<String>)> = sqlx::query_as(
             "SELECT u.email,u.email_verified_at IS NOT NULL,p.data FROM users u LEFT JOIN user_preferences p ON p.user_id=u.id \
@@ -1264,7 +1277,7 @@ async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &st
              AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=u.id AND l.disabled_at IS NOT NULL)",
         )
         .bind(user)
-        .fetch_optional(&mut *db)
+        .fetch_optional(pool)
         .await?;
         let Some((address, verified, raw)) = row else {
             return Ok(());
@@ -1291,7 +1304,7 @@ async fn enqueue_unread_dm_email(db: &mut PgConnection, user: &str, message: &st
         .bind(at(24 * 3600))
         .bind(message)
         .bind(at(600))
-        .execute(db)
+        .execute(pool)
         .await?;
         Ok(())
     };
@@ -1312,11 +1325,28 @@ mod tests {
     #[tokio::test]
     async fn the_unread_email_has_its_own_time_limit() {
         let pool = crate::db::tests::silent_postgres(false).await;
-        let mut conn = pool.acquire().await.unwrap();
+        drop(pool.acquire().await.unwrap());
         tokio::time::pause();
-        let work = enqueue_unread_dm_email(&mut conn, "u", "m");
+        let work = enqueue_unread_dm_email(&pool, "u", "m");
         let guard = std::time::Duration::from_secs(20);
         tokio::time::timeout(guard, work).await.expect("bounded");
+    }
+
+    /// A stored message is answered also when the pool has no connection
+    /// left for what follows it.
+    #[tokio::test]
+    async fn a_stored_message_needs_no_further_connection() {
+        let (pool, _held) = crate::db::tests::exhausted().await;
+        let mut msg = DmMessage {
+            reply_to_id: Some("r".into()),
+            ..Default::default()
+        };
+        Dms::new(pool, String::new())
+            .sent(&mut msg, "u", Some("v"), true)
+            .await;
+        assert!(msg.attachments.is_some_and(|a| a.is_empty()));
+        assert!(msg.reactions.is_some_and(|r| r.is_empty()));
+        assert!(msg.referenced_message.is_none());
     }
 
     #[test]

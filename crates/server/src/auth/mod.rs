@@ -12,6 +12,7 @@ pub mod anonymize;
 pub mod handlers;
 pub mod music_retirement;
 pub mod repo;
+pub mod touch;
 pub mod user;
 pub mod validate;
 pub mod verification;

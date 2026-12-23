@@ -43,6 +43,8 @@ hkdf = "0.13"
 sha1 = "0.11"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 webpki-roots = "1"
+# Already in the tree through webrtc; named for the CAs of sslrootcert.
+x509-parser = "0.18"
 regex = { version = "1.13", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 flate2 = "1.1"
 idna = "1.1"

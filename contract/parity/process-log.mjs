@@ -184,7 +184,10 @@ try {
       during: async (_p, _text, healthy) => {
         for (let i = 0; i < 600 && !healthy(); i++) await sleep(100);
         await sleep(1500);
-        q(`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND classid=7341982 AND objid=30 AND objsubid=2 AND granted`);
+        // This database's owner only: every other server in the cluster holds
+        // the same key in its own database.
+        q(`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND classid=7341982 AND objid=30 AND objsubid=2 AND granted
+          AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`);
       },
     });
   }

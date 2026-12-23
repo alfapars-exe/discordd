@@ -136,7 +136,7 @@ pub async fn wait_for(
         }
         let holder = lookup_holder(pool, deadline).await;
         on_busy(holder.as_ref());
-        if reclaim_stale(pool, holder.as_ref()).await {
+        if reclaim_stale(pool, holder.as_ref(), deadline).await {
             if let Some(h) = &holder {
                 on_reclaim(h);
             }
@@ -185,7 +185,11 @@ async fn lookup_holder(pool: &PgPool, deadline: tokio::time::Instant) -> Option<
     })
 }
 
-async fn reclaim_stale(pool: &PgPool, holder: Option<&Holder>) -> bool {
+async fn reclaim_stale(
+    pool: &PgPool,
+    holder: Option<&Holder>,
+    deadline: tokio::time::Instant,
+) -> bool {
     let Some(h) = holder else { return false };
     if h.pid == 0 || h.application_name != crate::db::APPLICATION_NAME || h.state != "idle" {
         return false;
@@ -200,10 +204,9 @@ async fn reclaim_stale(pool: &PgPool, holder: Option<&Holder>) -> bool {
     .bind(h.pid)
     .bind(STALE_AFTER_SECS)
     .fetch_one(pool);
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), query).await,
-        Ok(Ok(true))
-    )
+    // A 5 s budget inside the acquire context.
+    let limit = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+    matches!(tokio::time::timeout_at(limit, query).await, Ok(Ok(true)))
 }
 
 /// Does this session still hold the lock? Any error counts as "no".
@@ -239,6 +242,19 @@ const _: () = assert!(KEY_CLASS == 7_341_982 && KEY_OBJ == 30);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// pg_terminate_backend gets what is left of the acquire context.
+    #[tokio::test]
+    async fn a_reclaim_ends_with_the_wait() {
+        let left = Duration::from_secs(1);
+        let (reclaimed, took) = crate::db::tests::unanswered(async |pool: PgPool| {
+            let deadline = tokio::time::Instant::now() + left;
+            reclaim_stale(&pool, Some(&holder()), deadline).await
+        })
+        .await;
+        assert!(!reclaimed);
+        assert!(took < left * 2, "{took:?}");
+    }
 
     fn holder() -> Holder {
         Holder {

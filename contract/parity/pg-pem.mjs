@@ -55,6 +55,45 @@ const selfSigned = (subject) => {
 };
 const OTHER_CA = selfSigned(`/CN=${decodeURIComponent(full.username)}`);
 const SAME_NAME_CA = selfSigned(`/${new X509Certificate(CA).subject.split("\n").join("/")}`);
+// The fixture's authority once more, with the same name and key but other
+// terms, so that only the terms can make a server refuse it. Its signature is
+// not one: nobody checks that of a certificate he was given to trust.
+const der = (tag, ...parts) => {
+  const body = Buffer.concat(parts.map((p) => Buffer.from(p)));
+  const n = body.length;
+  return Buffer.concat([Buffer.from(n < 128 ? [tag, n] : n < 256 ? [tag, 0x81, n] : [tag, 0x82, n >> 8, n & 255]), body]);
+};
+// The parts of a certificate's body: version, serial, algorithm, issuer, ...
+const elements = (b) => {
+  const found = [];
+  for (let i = 0; i < b.length;) {
+    let [n, head] = [b[i + 1], 2];
+    if (n > 127) { head += n & 127; n = b.readUIntBE(i + 2, n & 127); }
+    found.push({ whole: b.subarray(i, i + head + n), body: b.subarray(i + head, i + head + n) });
+    i += head + n;
+  }
+  return found;
+};
+const time = (days) => der(0x17, new Date(Date.now() + days * 86_400_000).toISOString().replace(/\.\d+|^20|[-:T]/g, ""));
+const IS_CA = [[0x55, 0x1d, 0x13], der(0x30, [1, 1, 0xff])];
+const NOT_CA = [[0x55, 0x1d, 0x13], der(0x30)];
+const usage = (bits) => [[0x55, 0x1d, 0x0f], der(3, bits)];
+const purpose = (last) => [[0x55, 0x1d, 0x25], der(0x30, der(6, [0x2b, 6, 1, 5, 5, 7, 3, last]))];
+const caWith = (extensions, from = -1, to = 1) => {
+  const [version, serial, algorithm, issuer, , subject, key] = elements(elements(elements(new X509Certificate(CA).raw)[0].body)[0].body).map((e) => e.whole);
+  const list = extensions.map(([id, value]) => der(0x30, der(6, id), der(4, value)));
+  const body = der(0x30, version, serial, algorithm, issuer, der(0x30, time(from), time(to)), subject, key, ...(list.length ? [der(0xa3, der(0x30, ...list))] : []));
+  const text = der(0x30, body, algorithm, der(3, [0], Buffer.alloc(64, 1))).toString("base64").match(/.{1,64}/g).join("\n");
+  return `-----BEGIN CERTIFICATE-----\n${text}\n-----END CERTIFICATE-----\n`;
+};
+const GOOD_TERMS = [IS_CA, usage([1, 6]), purpose(1)];
+const REISSUED = {
+  served: { caReissued: caWith(GOOD_TERMS), caUsageOfNothing: caWith([IS_CA, usage([0])]) },
+  refused: {
+    caExpired: caWith(GOOD_TERMS, -2, -1), caNotYetValid: caWith(GOOD_TERMS, 1, 2), caWithoutConstraints: caWith([]), caSaysItIsNone: caWith([NOT_CA]),
+    caMayNotSign: caWith([IS_CA, usage([7, 0x80])]), caForClientsOnly: caWith([IS_CA, purpose(2)]),
+  },
+};
 const FILE_PASSWORD = "never-print:this\\either";
 const pems = (ca = CA, cert = CERT, key = KEY) => ({ HICHAT_PG_CA_PEM: ca, HICHAT_PG_CERT_PEM: cert, HICHAT_PG_KEY_PEM: key });
 // The fixture's DSN with another query string (and other parts, if given).
@@ -72,7 +111,7 @@ const PLAIN = dsn();
 // base64 of every certificate and key, and the start of a PEM as the
 // decimal bytes a derived Debug would show.
 const secrets = [full.password, "never-print", full.host + full.pathname + "?", "-----BEGIN", "45, 45, 45, 45, 45, 66",
-  ...[CA, CERT, KEY, OTHER_KEY, ...OTHER_CA, ...SAME_NAME_CA].flatMap((p) => p.split(/\r?\n/).filter((l) => l.length > 20 && !l.startsWith("-----")))];
+  ...[CA, CERT, KEY, OTHER_KEY, ...OTHER_CA, ...SAME_NAME_CA, ...Object.values(REISSUED).flatMap(Object.values)].flatMap((p) => p.split(/\r?\n/).filter((l) => l.length > 20 && !l.startsWith("-----")))];
 const leaks = [];
 const watch = (name, text) => { for (const s of secrets) if (text.includes(s)) { leaks.push(name); return; } };
 
@@ -232,6 +271,11 @@ try {
   await fails("literalBackslashN", { DATABASE_URL: PLAIN, ...pems(oneLine(CA), oneLine(CERT), oneLine(KEY)) });
   await fails("spacesForNewlines", { DATABASE_URL: PLAIN, ...pems(spaces(CA), spaces(CERT), spaces(KEY)) });
   await fails("wrongCa", { DATABASE_URL: PLAIN, ...pems(CERT) });
+  // Terms of the authority crypto/x509 looks at (parent.isValid): a bad one
+  // is no authority, and does not spoil a good one next to it.
+  for (const [name, ca] of Object.entries(REISSUED.served)) await serves(name, { DATABASE_URL: PLAIN, ...pems(ca) });
+  for (const [name, ca] of Object.entries(REISSUED.refused)) await fails(name, { DATABASE_URL: PLAIN, ...pems(ca) });
+  await serves("caExpiredNextToAGoodOne", { DATABASE_URL: PLAIN, ...pems(`${REISSUED.refused.caExpired}\n${CA}`) });
   // A client certificate from another authority. Go does not send one whose
   // issuer the server does not name, so the server misses it. One with the
   // issuer's name but another key (an authority made anew) it sends.

@@ -69,6 +69,7 @@ mod p2p;
 mod permcache;
 mod pgconfig;
 mod pgconn;
+mod pgroots;
 mod pprof;
 mod ratelimit;
 mod redact;
@@ -349,7 +350,7 @@ async fn run() {
     let (max_open, max_idle) = db::pool_limits(env).unwrap_or_else(|e| db_fatal(&e));
     let idle_timeout = db::max_idle_time(env).unwrap_or_else(|e| db_fatal(&e));
     // The options the ping settled on are what every later connection uses.
-    let (pool, options) = db::open(target, max_open, max_idle, idle_timeout)
+    let (pool, options) = db::open(target, max_open, max_idle, idle_timeout, deadline)
         .await
         .unwrap_or_else(|e| db_fatal(&e));
     // The migration takes its own transaction lock, so two starting servers
@@ -438,6 +439,8 @@ async fn run() {
     // 6. crypto.DeriveKey.
     let encryption_key =
         derive_key(&encryption_hex).unwrap_or_else(|e| fatal("invalid ENCRYPTION_KEY", &e));
+    // installAuthSessionTouchWriter.
+    auth::touch::start(pool.clone());
     let state = state::State::new(pool.clone(), livekit_configured);
     let social = social::Social::new(pool.clone());
     let users = users::Users::new(pool.clone());
@@ -809,8 +812,8 @@ async fn run() {
     channel_delivery.stop().await;
     dm_delivery.stop().await;
     dm_upload_cleanup.stop().await;
-    // stopSessionTouches: nothing is queued here. A session's last-active
-    // time is written inside its request (auth/repo.rs), before the answer.
+    // stopSessionTouches.
+    auth::touch::stop().await;
     voice::shutdown_usage_producers().await;
     // stopVoiceSessions.
     voice::shutdown().await;
@@ -877,17 +880,19 @@ mod tests {
         let mut busy = pool.acquire().await.unwrap();
         let idle = pool.acquire().await.unwrap();
         drop(idle);
+        // Its return is a task with a ping.
+        while pool.num_idle() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let running = tokio::spawn(async move {
-            sqlx::query("SELECT pg_sleep(3)")
+            sqlx::query("SELECT pg_sleep(5)")
                 .execute(&mut *busy)
                 .await
                 .is_ok()
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let began = std::time::Instant::now();
         close_pool(&pool).await;
-        let took = began.elapsed();
-        assert!(took < Duration::from_secs(1), "closed after {took:?}");
+        assert!(!running.is_finished(), "waited for the statement");
         assert!(pool.is_closed());
         assert_eq!((pool.size(), pool.num_idle()), (1, 0));
         assert!(running.await.unwrap(), "the statement in use was cut");

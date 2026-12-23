@@ -365,9 +365,11 @@ impl<DB: Database> PoolInner<DB> {
                 // successfully established connection
                 Ok(Ok(mut raw)) => {
                     // See comment on `PoolOptions::after_connect`
+                    let tag = Arc::default(); // HiChat: see `metadata()`
                     let meta = PoolConnectionMetadata {
                         age: Duration::ZERO,
                         idle_for: Duration::ZERO,
+                        tag: Arc::clone(&tag),
                     };
 
                     let res = if let Some(callback) = &self.options.after_connect {
@@ -377,7 +379,7 @@ impl<DB: Database> PoolInner<DB> {
                     };
 
                     match res {
-                        Ok(()) => Ok(Floating::new_live(raw, guard)),
+                        Ok(()) => Ok(Floating::new_live(raw, guard, tag)),
                         Err(error) => {
                             tracing::error!(%error, "error returned from after_connect");
                             // HiChat: close(), which says Terminate. After

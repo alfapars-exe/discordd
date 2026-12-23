@@ -466,10 +466,12 @@ fn decode_frames(data: &[u8]) -> Result<Vec<(RgbaImage, u32)>, ImageError> {
 /// How the first frame becomes the still: PNG or JPEG, or always PNG.
 type Poster = fn(&RgbaImage) -> Result<(Vec<u8>, &'static str), ImageError>;
 
-/// The shared animated path: budgets, the single slot with its timeout,
-/// decode, then the poster and the re-encoded GIF.
+/// The shared animated path: budgets, the single slot, decode, then the
+/// poster and the re-encoded GIF. `deadline` covers the wait for the slot and
+/// the work: it is looked at before each frame.
 #[allow(clippy::too_many_arguments)]
 async fn animated(
+    deadline: tokio::time::Instant,
     data: Vec<u8>,
     scan: Scan,
     crop: impl Fn(u32, u32) -> Rect + Send + 'static,
@@ -500,7 +502,7 @@ async fn animated(
             )
         }));
     }
-    let slot = tokio::time::timeout(ANIMATED_TIMEOUT, ANIMATED_SLOTS.acquire())
+    let slot = tokio::time::timeout_at(deadline, ANIMATED_SLOTS.acquire())
         .await
         .map_err(|_| ImageError::Busy)?
         .map_err(|_| ImageError::Busy)?;
@@ -533,6 +535,9 @@ async fn animated(
                 enc.set_repeat(r).map_err(|_| ImageError::Invalid)?;
             }
             for (i, (canvas, delay)) in frames.into_iter().enumerate() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ImageError::Busy);
+                }
                 if i == 0 {
                     poster_out =
                         poster(&crop_scale(&canvas, r, poster_max, FilterType::CatmullRom))?;
@@ -605,6 +610,7 @@ pub async fn resize_avatar_bytes(data: Vec<u8>) -> Result<(Vec<u8>, &'static str
 pub async fn process_avatar(data: Vec<u8>) -> Result<AvatarResult, ImageError> {
     if let Some(scan) = animated_scan(&data)? {
         let (s, ext, a) = animated(
+            tokio::time::Instant::now() + ANIMATED_TIMEOUT,
             data,
             scan,
             |w, h| center_crop(w, h, 1, 1),
@@ -633,6 +639,7 @@ pub async fn process_avatar(data: Vec<u8>) -> Result<AvatarResult, ImageError> {
 pub async fn process_banner(data: Vec<u8>) -> Result<AvatarResult, ImageError> {
     if let Some(scan) = animated_scan(&data)? {
         let (s, ext, a) = animated(
+            tokio::time::Instant::now() + ANIMATED_TIMEOUT,
             data,
             scan,
             |w, h| center_crop(w, h, 5, 2),
@@ -673,6 +680,7 @@ pub async fn process_expression(data: Vec<u8>, p: Profile) -> Result<ExpressionI
     if let Some(scan) = animated_scan(&data)? {
         let dim = p.dim();
         let (s, _, a) = animated(
+            tokio::time::Instant::now() + ANIMATED_TIMEOUT,
             data,
             scan,
             |w, h| Rect { x: 0, y: 0, w, h },
@@ -722,9 +730,8 @@ mod tests {
         assert_eq!((r.x, r.y, r.w, r.h), (100, 0, 100, 100));
     }
 
-    #[test]
-    fn scans_gifs() {
-        // A 2x2 GIF89a, global table of 2 colours, two 1-pixel frames.
+    /// A 2x2 GIF89a, global table of 2 colours, two 1-pixel frames.
+    fn two_frames() -> Vec<u8> {
         let mut g = b"GIF89a\x02\x00\x02\x00\x80\x00\x00".to_vec();
         g.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
         g.extend_from_slice(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x05\x00\x00");
@@ -733,6 +740,26 @@ mod tests {
             g.extend_from_slice(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00");
         }
         g.push(0x3b);
+        g
+    }
+
+    /// The ten seconds cover the frames, not only the wait for the slot.
+    #[tokio::test]
+    async fn the_frames_are_under_the_deadline() {
+        let run = |deadline| {
+            let g = two_frames();
+            let scan = scan_gif(&g, 100).ok().unwrap();
+            let crop = |w, h| Rect { x: 0, y: 0, w, h };
+            animated(deadline, g, scan, crop, 2, 2, 10_000, poster_png, false)
+        };
+        let now = tokio::time::Instant::now();
+        assert!(run(now + ANIMATED_TIMEOUT).await.is_ok());
+        assert!(matches!(run(now).await, Err(ImageError::Busy)));
+    }
+
+    #[test]
+    fn scans_gifs() {
+        let g = two_frames();
         let s = scan_gif(&g, 100).ok().unwrap();
         assert_eq!((s.frames, s.w, s.h, s.loop_count), (2, 2, 2, 5));
         assert!(matches!(scan_gif(&g, 1), Err(ImageError::TooManyFrames(_))));

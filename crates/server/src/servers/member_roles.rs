@@ -135,7 +135,7 @@ impl Servers {
         role_ids: &[String],
     ) -> ServersResult<String> {
         let mut conn = self.pool.acquire().await.map_err(internal)?;
-        let (mut member, changes) = loop {
+        let (member, changes) = loop {
             match self
                 .modify_roles_attempt(&mut conn, server, &actor.id, target, role_ids)
                 .await?
@@ -152,9 +152,26 @@ impl Servers {
                 }
             }
         };
+        drop(conn);
+        Ok(self
+            .roles_modified(server, actor, target, member, changes)
+            .await)
+    }
+
+    /// What follows the stored change: the recheck, the audit rows, the
+    /// event and the answer. Nothing in it can fail the request any more, a
+    /// missing connection neither.
+    async fn roles_modified(
+        &self,
+        server: &str,
+        actor: &User,
+        target: &str,
+        mut member: Member,
+        changes: Changes,
+    ) -> String {
         if !changes.add.is_empty() || !changes.remove.is_empty() {
             // invalidateUserPerms: the voice access recheck.
-            crate::voice::permissions_invalidated_on(&mut conn, target).await;
+            crate::voice::permissions_invalidated(target).await;
             let events = changes
                 .add
                 .iter()
@@ -175,9 +192,15 @@ impl Servers {
             self.hub
                 .to_server(server, "member_update", || public.to_json());
         }
-        self.redact_unless_visible(&mut conn, actor, target, server, &mut member)
-            .await;
-        Ok(member.to_json())
+        // A check that cannot run redacts.
+        match self.pool.acquire().await {
+            Ok(mut conn) => {
+                self.redact_unless_visible(&mut conn, actor, target, server, &mut member)
+                    .await;
+            }
+            Err(_) => member.redact(),
+        }
+        member.to_json()
     }
 
     /// One pass of WithServerRoles.
@@ -281,5 +304,38 @@ impl Servers {
             .await
             .map_err(|e| fail(format!("failed to commit transaction: {e}")))?;
         Ok(Attempt::Done(Box::new((member, changes))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stored role change is answered also when the pool has no connection
+    /// left to see whether the actor may read the profile: without it.
+    #[tokio::test]
+    async fn an_answer_without_a_connection_is_redacted() {
+        let (pool, _held) = crate::db::tests::exhausted().await;
+        let audit = crate::audit::Audit::start(pool.clone());
+        let servers = Servers::new(pool, audit, String::new(), [0; 32]);
+        let actor = User {
+            id: "actor".into(),
+            ..Default::default()
+        };
+        let member = Member {
+            id: "target".into(),
+            bio: Some("private".into()),
+            ..Default::default()
+        };
+        assert!(member.to_json().contains("private"));
+        let answer = servers
+            .roles_modified("s", &actor, "target", member, Changes::default())
+            .await;
+        assert!(answer.contains(r#""id":"target""#), "{answer}");
+        assert!(!answer.contains("private"), "{answer}");
+        assert!(
+            answer.contains(r#""profile_fields_redacted":true"#),
+            "{answer}"
+        );
     }
 }

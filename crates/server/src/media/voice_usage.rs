@@ -15,6 +15,8 @@ const TICK_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn start(pool: PgPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
+        // time.Ticker keeps one missed tick, not all of them.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
             let _ = tokio::time::timeout(TICK_TIMEOUT, async {

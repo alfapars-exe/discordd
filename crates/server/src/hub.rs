@@ -1454,8 +1454,25 @@ impl Serial {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A connection of `user` in the hub, and the frames it is sent.
+    pub(crate) fn listen(user: &str) -> mpsc::Receiver<Arc<str>> {
+        let (client, frames) = Client::new(user.into(), String::new(), false);
+        let slot = Slot {
+            client: client.clone(),
+            server_ids: vec![],
+            pref_status: String::new(),
+            status: "online".into(),
+        };
+        let mut st = lock();
+        st.clients
+            .entry(user.into())
+            .or_default()
+            .insert(client.id, slot);
+        frames
+    }
 
     /// Go's Hub.Shutdown joins the presence callbacks before main closes
     /// the database (hub.go:270-275, hub_presence_callbacks.go:279-305): a

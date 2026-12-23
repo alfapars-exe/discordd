@@ -368,40 +368,33 @@ pub struct Departure {
     pub channel_empty: bool,
 }
 
-/// services.BroadcastContext, which the hub gives the moderation callbacks
-/// (server/voice_callback_wiring.go:44-68). Here it limits each read.
-const MODERATION_TIMEOUT: Duration = Duration::from_secs(5);
-
+/// One permission read of a moderation event. The deadline is that of the
+/// services.BroadcastContext the hub gives the whole callback
+/// (server/voice_callback_wiring.go:44-68).
 pub(crate) async fn bounded_perms(
     pool: &sqlx::PgPool,
+    deadline: tokio::time::Instant,
     user: &str,
     channel: &str,
 ) -> Result<i64, String> {
     let read = super::repo::channel_perms(pool, user, channel);
-    crate::db::within(MODERATION_TIMEOUT, "context deadline exceeded".into(), read).await
+    crate::db::by(deadline, "context deadline exceeded".into(), read).await
 }
 
-/// The current permissions of a channel's sessions for a recheck, under one
-/// BroadcastContext (voice_state.go:1023), on the caller's connection if it
-/// has one.
+/// currentVoiceBulkPermissions: the current permissions of a channel's
+/// sessions for a recheck, read together whatever their number, under one
+/// BroadcastContext (voice_state.go:1023).
 pub(crate) async fn bulk_perms(
     pool: &sqlx::PgPool,
-    mut conn: Option<&mut sqlx::PgConnection>,
-    users: impl Iterator<Item = &str>,
+    users: &[String],
     channel: &str,
 ) -> Result<HashMap<String, i64>, String> {
     let read = async {
-        let mut perms = HashMap::new();
-        for id in users {
-            let p = match conn.as_deref_mut() {
-                Some(c) => crate::servers::overrides::resolve_channel(c, id, channel).await?,
-                None => super::repo::channel_perms(pool, id, channel).await?,
-            };
-            perms.insert(id.to_string(), p);
-        }
-        Ok(perms)
+        let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+        crate::servers::overrides::resolve_channel_bulk(&mut conn, channel, users).await
     };
-    crate::db::within(MODERATION_TIMEOUT, "context deadline exceeded".into(), read).await
+    let deadline = crate::db::broadcast_deadline();
+    crate::db::by(deadline, "context deadline exceeded".into(), read).await
 }
 
 impl Voice {
@@ -1048,6 +1041,46 @@ impl Voice {
         late
     }
 
+    /// The lock, with `target` in the voice session `actor` was found to have
+    /// the permissions for. Go resolves them holding s.mu (voice_admin.go:51,
+    /// 831), so a target that switches channels meanwhile switches before or
+    /// after; here such a target is looked up and checked again.
+    pub(super) async fn lock_permitted(
+        &self,
+        actor: &str,
+        target: &str,
+        failure: &str,
+        allowed: impl Fn(i64) -> Result<(), &'static str>,
+    ) -> Result<Locked<'_>, GoError> {
+        let deadline = crate::db::broadcast_deadline();
+        loop {
+            let Some(seen) = self.user_state(target) else {
+                return Err(GoError::new(
+                    Sentinel::BadRequest,
+                    "target user is not in a voice channel",
+                ));
+            };
+            let channel = &seen.channel_id;
+            let perms = bounded_perms(&self.pool, deadline, actor, channel)
+                .await
+                .map_err(|e| {
+                    self.perm_resolve_failed(actor, failure, target, channel, &e);
+                    GoError::chain(
+                        Sentinel::Internal,
+                        format!("failed to resolve permissions: {e}"),
+                    )
+                })?;
+            allowed(perms).map_err(|e| GoError::new(Sentinel::Forbidden, e))?;
+            let l = self.lock();
+            if l.st.states.get(target).is_some_and(|s| {
+                (s.session, s.channel_generation, &s.channel_id)
+                    == (seen.session, seen.channel_generation, channel)
+            }) {
+                return Ok(l);
+            }
+        }
+    }
+
     /// AdminUpdateState.
     pub async fn admin_update_state(
         self: &Arc<Self>,
@@ -1063,47 +1096,19 @@ impl Voice {
                 crate::export::pgcancel::CANCELED,
             ));
         };
-        let Some(channel) = self.user_state(target).map(|s| s.channel_id) else {
-            return Err(GoError::new(
-                Sentinel::BadRequest,
-                "target user is not in a voice channel",
-            ));
+        let allowed = |perms| {
+            if server_muted.is_some() && !perm::has(perms, MUTE_MEMBERS) {
+                return Err("mute members permission required");
+            }
+            if server_deafened.is_some() && !perm::has(perms, DEAFEN_MEMBERS) {
+                return Err("deafen members permission required");
+            }
+            Ok(())
         };
-        let perms = bounded_perms(&self.pool, admin, &channel)
-            .await
-            .map_err(|e| {
-                self.perm_resolve_failed(
-                    admin,
-                    "AdminUpdateState: permission resolve failed",
-                    target,
-                    &channel,
-                    &e,
-                );
-                GoError::chain(
-                    Sentinel::Internal,
-                    format!("failed to resolve permissions: {e}"),
-                )
-            })?;
-        if server_muted.is_some() && !perm::has(perms, MUTE_MEMBERS) {
-            return Err(GoError::new(
-                Sentinel::Forbidden,
-                "mute members permission required",
-            ));
-        }
-        if server_deafened.is_some() && !perm::has(perms, DEAFEN_MEMBERS) {
-            return Err(GoError::new(
-                Sentinel::Forbidden,
-                "deafen members permission required",
-            ));
-        }
         let (s, mute_changed, deafen_changed, rev) = {
-            let mut l = self.lock();
-            let Some(s) = l.st.states.get_mut(target) else {
-                return Err(GoError::new(
-                    Sentinel::BadRequest,
-                    "target user is not in a voice channel",
-                ));
-            };
+            let what = "AdminUpdateState: permission resolve failed";
+            let mut l = self.lock_permitted(admin, target, what, allowed).await?;
+            let s = l.st.states.get_mut(target).expect("checked");
             let (prev_muted, prev_deafened) = (s.is_server_muted, s.is_server_deafened);
             if let Some(m) = server_muted {
                 s.is_server_muted = m;
@@ -1172,43 +1177,16 @@ impl Voice {
                 crate::export::pgcancel::CANCELED,
             ));
         };
-        let Some(s) = self.user_state(target) else {
-            return Err(GoError::new(
-                Sentinel::BadRequest,
-                "target user is not in a voice channel",
-            ));
+        let allowed = |perms| match perm::has(perms, MOVE_MEMBERS) {
+            true => Ok(()),
+            false => Err("move members permission required"),
         };
-        let perms = bounded_perms(&self.pool, actor, &s.channel_id)
-            .await
-            .map_err(|e| {
-                self.perm_resolve_failed(
-                    actor,
-                    "AdminDisconnectUser: permission resolve failed",
-                    target,
-                    &s.channel_id,
-                    &e,
-                );
-                GoError::chain(
-                    Sentinel::Internal,
-                    format!("failed to resolve permissions: {e}"),
-                )
-            })?;
-        if !perm::has(perms, MOVE_MEMBERS) {
-            return Err(GoError::new(
-                Sentinel::Forbidden,
-                "move members permission required",
-            ));
-        }
         // The lock ends inside the block: a guard must not live across an
         // await.
         let (late, channel, server) = {
-            let l = self.lock();
-            let Some(cur) = l.st.states.get(target) else {
-                return Err(GoError::new(
-                    Sentinel::BadRequest,
-                    "target user is not in a voice channel",
-                ));
-            };
+            let what = "AdminDisconnectUser: permission resolve failed";
+            let l = self.lock_permitted(actor, target, what, allowed).await?;
+            let cur = l.st.states.get(target).expect("checked");
             let (channel, server) = (cur.channel_id.clone(), cur.server_id.clone());
             (self.disconnect_locked(l, target), channel, server)
         };
@@ -1241,6 +1219,7 @@ impl Voice {
                 crate::export::pgcancel::CANCELED,
             ));
         };
+        let deadline = crate::db::broadcast_deadline();
         let self_move = mover == target;
         // startMoveReads.
         let source_channel = if self_move {
@@ -1250,7 +1229,7 @@ impl Voice {
         };
         let read_at = Instant::now();
         let read = super::repo::token_access(&self.pool, target, target_channel);
-        let access = crate::db::within(MODERATION_TIMEOUT, sqlx::Error::PoolTimedOut, read)
+        let access = crate::db::by(deadline, sqlx::Error::PoolTimedOut, read)
             .await
             .map_err(|e| {
                 GoError::chain(Sentinel::Internal, format!("load voice move access: {e}"))
@@ -1258,8 +1237,8 @@ impl Voice {
         let (admission, instance, used) = match access {
             Some((a, i, u)) => (Some(a), Some(i), u),
             None => (
-                crate::db::within(
-                    MODERATION_TIMEOUT,
+                crate::db::by(
+                    deadline,
                     sqlx::Error::PoolTimedOut,
                     super::repo::admission(&self.pool, target, target_channel),
                 )
@@ -1316,7 +1295,7 @@ impl Voice {
             let resolve = |channel: String| {
                 let pool = self.pool.clone();
                 let mover = mover.to_string();
-                async move { bounded_perms(&pool, &mover, &channel).await }
+                async move { bounded_perms(&pool, deadline, &mover, &channel).await }
             };
             let _ = source_channel;
             let source_perms = resolve(source.clone()).await.map_err(|e| {
@@ -1442,8 +1421,8 @@ impl Voice {
             let mut used = used;
             let mut ok = true;
             if snapshot_at.elapsed() > Duration::from_millis(150) {
-                match tokio::time::timeout(
-                    Duration::from_millis(750),
+                match tokio::time::timeout_at(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(750)),
                     super::repo::token_access(&self.pool, target, target_channel),
                 )
                 .await
@@ -1595,26 +1574,6 @@ impl Voice {
 
     /// recheckVoiceAccess: sessions that lost ConnectVoice are dropped.
     pub async fn recheck_access(self: &Arc<Self>, user: &str, channel: &str) {
-        self.recheck(None, user, channel).await;
-    }
-
-    /// recheckVoiceAccess reading on the caller's connection (see
-    /// `voice::permissions_invalidated_on`).
-    pub async fn recheck_access_on(
-        self: &Arc<Self>,
-        conn: &mut sqlx::PgConnection,
-        user: &str,
-        channel: &str,
-    ) {
-        self.recheck(Some(conn), user, channel).await;
-    }
-
-    async fn recheck(
-        self: &Arc<Self>,
-        mut conn: Option<&mut sqlx::PgConnection>,
-        user: &str,
-        channel: &str,
-    ) {
         // voice_state.go:999-1003: tracked when admitted; a late revocation
         // goes on unadmitted.
         let _operation = lifecycle::begin();
@@ -1635,9 +1594,8 @@ impl Voice {
             }
         }
         for (ch, sessions) in by_channel {
-            let users = sessions.iter().map(|(id, _, _)| id.as_str());
-            let read = bulk_perms(&self.pool, conn.as_deref_mut(), users, &ch);
-            let perms = match read.await {
+            let users: Vec<String> = sessions.iter().map(|(id, _, _)| id.clone()).collect();
+            let perms = match bulk_perms(&self.pool, &users, &ch).await {
                 Ok(p) => p,
                 Err(e) => {
                     crate::logx::Rec::error("voice", "voice permission recheck failed")
@@ -1757,8 +1715,17 @@ impl Voice {
         super::music_stop_all_for_channel(channel);
         for s in removed {
             for identity in [s.user_id.clone(), format!("{}_ss", s.user_id)] {
-                lifecycle::remove_in_server(self, &s.server_id, &s.channel_id, &identity, None)
-                    .await;
+                // removeDeletedChannelParticipant: ten seconds each.
+                let deadline = lifecycle::removal_deadline();
+                lifecycle::remove_in_server(
+                    self,
+                    deadline,
+                    &s.server_id,
+                    &s.channel_id,
+                    &identity,
+                    None,
+                )
+                .await;
             }
         }
     }

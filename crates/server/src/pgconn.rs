@@ -4,6 +4,7 @@
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
+use sqlx::Row;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use std::collections::HashMap;
 use std::future::Future;
@@ -32,6 +33,7 @@ static SETTINGS: LazyLock<Mutex<HashMap<(String, u16), Settings>>> = LazyLock::n
 /// all.)
 pub fn install(options: &PgConnectOptions, settings: Settings) {
     let _ = sqlx::__rt::CLIENT_AUTH.set(client_auth);
+    let _ = sqlx::__rt::SERVER_AUTH.set(crate::pgroots::server_auth);
     let _ = sqlx::__rt::DIAL.set(dial);
     let server = (options.get_host().to_string(), options.get_port());
     let mut all = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
@@ -55,13 +57,46 @@ pub async fn validate(
     ask(settings(options.get_host(), options.get_port()), conn).await
 }
 
-/// The same for every connection of a pool with `options`.
+/// A backend: its process id, and when it started in microseconds. The id
+/// alone may be another's after a restart of the server.
+pub type Backend = (i32, i64);
+
+/// The connection's own `Backend`.
+pub const BACKEND: &str = "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint \
+     FROM pg_stat_activity WHERE pid = pg_backend_pid()";
+
+/// The same for every connection of a pool with `options`. Each also learns
+/// its backend (its tag), and one that comes back to the pool with a
+/// statement still running is closed as pgx closes it (`export/pgcancel.rs`).
+///
+/// The backend is kept, so the backend must be the connection's own: a pooler
+/// that lends one per transaction could cancel somebody else's statement. No
+/// server runs behind one, its ownership is a lock of the session
+/// (`owner.rs`).
 pub fn validated(pool: PgPoolOptions, options: &PgConnectOptions) -> PgPoolOptions {
     let settings = settings(options.get_host(), options.get_port());
-    match settings.unwanted {
-        None => pool,
-        Some(_) => pool.after_connect(move |conn, _| Box::pin(ask(settings, conn))),
-    }
+    let options = Arc::new(options.clone());
+    pool.after_connect(move |conn, meta| {
+        Box::pin(async move {
+            ask(settings, conn).await?;
+            let row = sqlx::raw_sql(BACKEND).fetch_one(conn).await;
+            match row.and_then(|row| Ok((row.try_get(0)?, row.try_get(1)?))) {
+                Ok(backend) => {
+                    let _ = meta.tag.set(backend);
+                    Ok(())
+                }
+                // A server that will not say: a statement cut off is then
+                // abandoned without a cancel.
+                Err(sqlx::Error::Database(_)) => Ok(()),
+                // The connection is of no use.
+                Err(e) => Err(e),
+            }
+        })
+    })
+    .on_abandoned(move |conn, meta| {
+        let backend = meta.tag.get().copied();
+        crate::export::pgcancel::close_in_background(options.clone(), conn, backend);
+    })
 }
 
 async fn ask(settings: Settings, conn: &mut PgConnection) -> Result<(), sqlx::Error> {

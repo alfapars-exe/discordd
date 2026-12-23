@@ -224,9 +224,10 @@ impl Servers {
                 }
             }
         };
+        drop(conn);
         if permissions_changed {
             // invalidatePerms (InvalidateAll): the voice access recheck.
-            crate::voice::permissions_invalidated_on(&mut conn, "").await;
+            crate::voice::permissions_invalidated("").await;
         }
         let json = updated.to_json();
         self.hub
@@ -351,7 +352,8 @@ impl Servers {
             ));
         }
         // invalidatePerms (InvalidateAll): the voice access recheck.
-        crate::voice::permissions_invalidated_on(&mut conn, "").await;
+        drop(conn);
+        crate::voice::permissions_invalidated("").await;
         self.hub.to_server(server_id, "role_delete", || {
             Obj::new().str("id", role_id).finish()
         });

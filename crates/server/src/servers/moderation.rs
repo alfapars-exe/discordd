@@ -190,7 +190,8 @@ impl Servers {
             Err(e) => return Err(fail(format!("failed to kick user: {e}"))),
         }
         // invalidateUserPerms: the voice access recheck.
-        crate::voice::permissions_invalidated_on(&mut conn, target).await;
+        drop(conn);
+        crate::voice::permissions_invalidated(target).await;
         self.removed_from_server(server, target);
         self.moderation_audit(server, actor, target, "member_kick", String::new());
         Ok(())
@@ -251,7 +252,8 @@ impl Servers {
             }
         }
         // invalidateUserPerms: the voice access recheck.
-        crate::voice::permissions_invalidated_on(&mut conn, target).await;
+        drop(conn);
+        crate::voice::permissions_invalidated(target).await;
         self.removed_from_server(server, target);
         self.moderation_audit(
             server,

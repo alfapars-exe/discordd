@@ -42,6 +42,23 @@ pub async fn within<T, E>(
     tokio::time::timeout(limit, work).await.unwrap_or(Err(late))
 }
 
+/// `within` for one step of work that shares a deadline with others. Once it
+/// has passed, the next step ends too, as with a Go context.
+pub async fn by<T, E>(
+    deadline: tokio::time::Instant,
+    late: E,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .unwrap_or(Err(late))
+}
+
+/// services.BroadcastContext: what follows a commit has five seconds in all.
+pub fn broadcast_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(5)
+}
+
 /// pingPostgresWithRetry (postgres_connect_error.go:32-52) before the pool
 /// exists: the error is openPostgres's. What it returns is what every later
 /// connection uses.
@@ -50,15 +67,19 @@ pub async fn ping_with_retry(target: Target) -> Result<PgConnectOptions, String>
         options,
         no_statements,
     } = target;
-    retry(|| attempt(&options)).await.map_err(|category| {
-        format!(
-            "PostgreSQL connection failed ({category}); check TLS, credentials and reachability"
-        )
-    })?;
+    retry(|| attempt(&options)).await.map_err(ping_failed)?;
     if no_statements {
-        return Err("expected PostgreSQL 18, got server_version_num 0".into());
+        return Err(version_failed(0));
     }
     Ok(options)
+}
+
+fn ping_failed(category: &str) -> String {
+    format!("PostgreSQL connection failed ({category}); check TLS, credentials and reachability")
+}
+
+fn version_failed(version: i64) -> String {
+    format!("expected PostgreSQL 18, got server_version_num {version}")
 }
 
 /// Three attempts; only the network and server-unavailable categories are
@@ -126,7 +147,7 @@ async fn look_up(options: &PgConnectOptions) -> Result<(), sqlx::Error> {
 
 /// postgresConnectFailureCode (postgres_connect_error.go:56-89): a fixed
 /// category for a connection failure, never the driver's text.
-fn failure_code(err: &sqlx::Error) -> &'static str {
+pub(crate) fn failure_code(err: &sqlx::Error) -> &'static str {
     use std::io::ErrorKind;
     match err {
         sqlx::Error::Database(e) => match e.code().as_deref() {
@@ -357,12 +378,10 @@ pub async fn check_version(pool: &PgPool) -> Result<(), String> {
     let raw: String = sqlx::query_scalar("SHOW server_version_num")
         .fetch_one(pool)
         .await
-        .map_err(|_| "expected PostgreSQL 18, got server_version_num 0".to_string())?;
+        .map_err(|_| version_failed(0))?;
     let version: i64 = raw.trim().parse().unwrap_or(0);
     if !(180000..190000).contains(&version) {
-        return Err(format!(
-            "expected PostgreSQL 18, got server_version_num {version}"
-        ));
+        return Err(version_failed(version));
     }
     Ok(())
 }
@@ -370,17 +389,25 @@ pub async fn check_version(pool: &PgPool) -> Result<(), String> {
 /// openPostgres (postgres.go:62-97) from the pool settings on: the startup
 /// ping with its retries, the pool, and the version check. The error is
 /// the one database.New returns. With the pool come the options the ping
-/// settled on, for the connections outside it.
+/// settled on, for the connections outside it. `deadline` is that of
+/// database.New, which the migrations share.
 pub async fn open(
     target: Target,
     max_open: u32,
     max_idle: u32,
     idle_timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<(PgPool, PgConnectOptions), String> {
-    let options = ping_with_retry(target).await?;
+    let options = by(
+        deadline,
+        ping_failed("network_timeout"),
+        ping_with_retry(target),
+    )
+    .await?;
     let pool = new_pool(options.clone(), max_open, max_idle, idle_timeout);
-    if let Err(e) = check_version(&pool).await {
-        pool.close().await;
+    if let Err(e) = by(deadline, version_failed(0), check_version(&pool)).await {
+        // Not for good: the connection may still wait for its answer.
+        let _ = tokio::time::timeout(Duration::from_secs(1), pool.close()).await;
         return Err(e);
     }
     Ok((pool, options))
@@ -494,11 +521,168 @@ pub(crate) mod tests {
             .connect_lazy_with(options)
     }
 
-    /// A PostgreSQL that accepts every session and answers Sync, which is
-    /// all the pool itself asks for. Counts the sessions opened.
+    /// The server's own pool on a new schema of the test database, holding
+    /// what `tables` makes, or None when HICHAT_E2E_POSTGRES_DSN is not set.
+    /// The connection beside it stays outside the pool; `drop_schema` ends
+    /// the test.
+    pub(crate) async fn schema(
+        max_open: u32,
+        tables: &'static str,
+    ) -> Option<(PgPool, sqlx::PgConnection)> {
+        let dsn = std::env::var("HICHAT_E2E_POSTGRES_DSN").ok()?;
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let name = format!("unit_{}_{nanos}", std::process::id());
+        let options: PgConnectOptions = dsn.parse().unwrap();
+        let options = options.options([("search_path", &name)]);
+        let mut beside = sqlx::PgConnection::connect_with(&options).await.unwrap();
+        let sql = format!("CREATE SCHEMA {name}; {tables}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut beside)
+            .await
+            .unwrap();
+        let pool = new_pool(options, max_open, max_open, Duration::from_secs(60));
+        Some((pool, beside))
+    }
+
+    pub(crate) async fn drop_schema(mut beside: sqlx::PgConnection) {
+        let sql = "DO $$ BEGIN EXECUTE 'DROP SCHEMA ' || current_schema() || ' CASCADE'; END $$";
+        sqlx::raw_sql(sql).execute(&mut beside).await.unwrap();
+    }
+
+    /// Waits until the count `sql` asks for is `want`.
+    pub(crate) async fn until(conn: &mut sqlx::PgConnection, sql: &str, want: i64) {
+        let began = std::time::Instant::now();
+        loop {
+            let sql = sqlx::AssertSqlSafe(sql.to_string());
+            let got: i64 = sqlx::query_scalar(sql).fetch_one(&mut *conn).await.unwrap();
+            if got == want {
+                return;
+            }
+            let waited = began.elapsed();
+            assert!(waited < Duration::from_secs(30), "{got}, not {want}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Both places of a pool of two, which a lost place never gives.
+    pub(crate) async fn both(pool: &PgPool) -> (Conn, Conn) {
+        let both = async { tokio::join!(pool.acquire(), pool.acquire()) };
+        let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+        let (one, two) = both.expect("both places");
+        (one.unwrap(), two.unwrap())
+    }
+
+    /// Statements cut off by a plain time limit while a table is locked: none
+    /// keeps its place in the pool, and none stays on the server. A
+    /// transaction cut off lets go of its locks too.
+    #[tokio::test]
+    async fn a_cut_statement_gives_its_place_back() {
+        let tables = "CREATE TABLE a (n int); CREATE TABLE b (n int)";
+        let Some((pool, mut beside)) = schema(2, tables).await else {
+            return;
+        };
+        let mut lock = beside.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE a")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        // The second pool closes every connection that comes back, as the
+        // first does after 30 minutes.
+        let options = (*pool.connect_options()).clone();
+        let old = pool_options(2, Duration::from_secs(60)).max_lifetime(Duration::ZERO);
+        let old = crate::pgconn::validated(old, &options).connect_lazy_with(options);
+        for pool in [pool, old] {
+            // Open already: the limit is for the statement.
+            drop(both(&pool).await);
+            for _ in 0..4 {
+                let cut = within(Duration::from_millis(500), "late".to_string(), async {
+                    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+                    for sql in ["INSERT INTO b VALUES (1)", "INSERT INTO a VALUES (1)"] {
+                        let done = sqlx::query(sql).execute(&mut *tx).await;
+                        done.map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                });
+                assert_eq!(cut.await, Err("late".to_string()));
+            }
+            // The return takes a second at most, the cancel follows it. The
+            // table stays locked: nothing ends by itself.
+            let held = "SELECT count(*) FROM pg_locks
+                 WHERE relation IN ('a'::regclass, 'b'::regclass) AND pid <> pg_backend_pid()";
+            until(&mut lock, held, 0).await;
+            let (one, two) = both(&pool).await;
+            assert!(one.tag().is_some() && two.tag().is_some());
+        }
+        lock.rollback().await.unwrap();
+        drop_schema(beside).await;
+    }
+
+    /// A pool with every connection taken, on a clock that moves by itself:
+    /// whoever asks for one waits the whole WAIT_LIMIT for nothing.
+    pub(crate) async fn exhausted() -> (PgPool, Vec<Conn>) {
+        let pool = silent_postgres(false).await;
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        tokio::time::pause();
+        (pool, held)
+    }
+
+    /// How long `work` takes on a database that never answers, by a clock
+    /// that moves by itself. Half an hour stands for "for good".
+    pub(crate) async fn unanswered<T>(work: impl AsyncFnOnce(PgPool) -> T) -> (T, Duration) {
+        let pool = silent_postgres(false).await;
+        drop(pool.acquire().await.unwrap());
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let done = tokio::time::timeout(Duration::from_secs(1800), work(pool)).await;
+        (done.expect("a limit"), start.elapsed())
+    }
+
+    /// Steps that share a deadline end with it together.
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_deadline_is_not_per_step() {
+        let start = tokio::time::Instant::now();
+        let deadline = broadcast_deadline();
+        let slow = |secs| async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            Ok(())
+        };
+        assert_eq!(by(deadline, "late", slow(3)).await, Ok(()));
+        assert_eq!(by(deadline, "late", slow(3)).await, Err("late"));
+        assert_eq!(by(deadline, "late", slow(3)).await, Err("late"));
+        assert_eq!(start.elapsed().as_secs(), 5);
+    }
+
+    /// database.New's 90 seconds hold for the ping and the version too.
+    #[tokio::test]
+    async fn opening_ends_with_the_deadline() {
+        let limit = Duration::from_secs(90);
+        let (opened, took) = unanswered(async |pool: PgPool| {
+            let target = Target {
+                options: (*pool.connect_options()).clone(),
+                no_statements: false,
+            };
+            let deadline = tokio::time::Instant::now() + limit;
+            open(target, 2, 2, limit, deadline).await.map(drop)
+        })
+        .await;
+        assert!(opened.is_err());
+        assert!(took <= limit + Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A PostgreSQL that accepts every session, answers Sync, and every
+    /// query with a row of two numbers (`pgconn::BACKEND`), which is all the
+    /// pool itself asks for. Counts the sessions opened.
     async fn fake_postgres() -> (PgConnectOptions, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         const READY: &[u8] = b"Z\0\0\0\x05I";
+        // RowDescription (int4, int8), DataRow, CommandComplete.
+        const ROW: &[u8] = b"T\0\0\0\x2e\0\x02\
+            a\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\0\
+            b\0\0\0\0\0\0\0\0\0\0\x14\0\x08\xff\xff\xff\xff\0\0\
+            D\0\0\0\x10\0\x02\0\0\0\x011\0\0\0\x011C\0\0\0\x0dSELECT 1\0";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -511,9 +695,16 @@ pub(crate) mod tests {
                     s.read_exact(&mut vec![0; n as usize - 4]).await?;
                     s.write_all(b"R\0\0\0\x08\0\0\0\0").await?;
                     s.write_all(READY).await?;
-                    while s.read_u8().await? != b'X' {
+                    loop {
+                        let kind = s.read_u8().await?;
+                        if kind == b'X' {
+                            break;
+                        }
                         let n = s.read_u32().await?;
                         s.read_exact(&mut vec![0; n as usize - 4]).await?;
+                        if kind == b'Q' {
+                            s.write_all(ROW).await?;
+                        }
                         s.write_all(READY).await?;
                     }
                     std::io::Result::Ok(())

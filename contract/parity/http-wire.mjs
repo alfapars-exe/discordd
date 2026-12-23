@@ -48,7 +48,18 @@ const exchange = (parts, { gap = 0, quiet = 1500, limit = 20000, halfClose = fal
   });
   sock.on("end", () => finish("closed"));
   sock.on("close", () => finish("closed"));
-  sock.on("error", (e) => finish(`error ${e.code}`));
+  sock.on("error", (e) => {
+    // No local port was free: nothing reached the server, ask again.
+    if (e.code === "EADDRINUSE" && e.syscall === "connect" && !done) {
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(hard);
+      sock.destroy();
+      setTimeout(() => resolve(exchange(parts, { gap, quiet, limit, halfClose })), 200);
+      return;
+    }
+    finish(`error ${e.code}`);
+  });
   sock.on("connect", async () => {
     for (const [i, p] of parts.entries()) {
       if (i > 0 && gap) await sleep(gap);

@@ -85,7 +85,16 @@ const send = (method, target, headers = {}, body, raw) => new Promise((resolve) 
   };
   sock.on("data", (c) => { buf = Buffer.concat([buf, c]); finish(false); });
   sock.on("close", () => finish(true));
-  sock.on("error", () => finish(true));
+  sock.on("error", (e) => {
+    // No local port was free: nothing reached the server, ask again.
+    if (e.code === "EADDRINUSE" && e.syscall === "connect" && !done) {
+      done = true;
+      sock.destroy();
+      setTimeout(() => resolve(send(method, target, headers, body, raw)), 200);
+      return;
+    }
+    finish(true);
+  });
   // A body without framing on a connection the server keeps open.
   sock.setTimeout(10000, () => { buf = Buffer.concat([buf, Buffer.from(" [no close within 10 s]")]); finish(true); });
   let head = `${method} ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n`;

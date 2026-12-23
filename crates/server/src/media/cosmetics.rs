@@ -16,7 +16,7 @@ use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
 use regex::Regex;
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
@@ -734,10 +734,12 @@ impl Media {
         let changed = apply_equip(&mut conn, user, &scope, &set, &unset)
             .await
             .map_err(db("apply equip"))?;
-        if changed {
-            broadcast_equip(&mut conn, user, &scope).await;
-        }
+        // The broadcast reads under a limit of its own, on connections of its
+        // own: a statement it gives up on holds nobody else up.
         drop(conn);
+        if changed {
+            broadcast_equip(&self.pool, user, &scope).await;
+        }
         Ok(self.cosmetics_mine(user).await?)
     }
 
@@ -834,8 +836,9 @@ impl Media {
             .await
         }
         .map_err(db("set plain server"))?;
+        drop(conn);
         if done.rows_affected() > 0 {
-            broadcast_server(&mut conn, user, server).await;
+            broadcast_server(&self.pool, crate::db::broadcast_deadline(), user, server).await;
         }
         Ok(())
     }
@@ -920,13 +923,20 @@ fn update_event(user: &str, server: Option<&str>, slots: &Slots, plain: bool) ->
 }
 
 /// cosmeticService.broadcastEquip: a server scope goes to that server; a
-/// global change to the user, then to each of their servers.
-async fn broadcast_equip(conn: &mut PgConnection, user: &str, scope: &str) {
+/// global change to the user, then to each of their servers. One
+/// BroadcastContext for all of it.
+async fn broadcast_equip(pool: &PgPool, user: &str, scope: &str) {
+    let deadline = crate::db::broadcast_deadline();
     if !scope.is_empty() {
-        broadcast_server(conn, user, scope).await;
+        broadcast_server(pool, deadline, user, scope).await;
         return;
     }
-    let rows = match list_equipped(conn, user).await {
+    let read = async {
+        let mut conn = pool.acquire().await.map_err(db("conn"))?;
+        list_equipped(&mut conn, user).await
+    };
+    let late = GoError::bare(crate::goresp::Sentinel::Internal);
+    let rows = match crate::db::by(deadline, late, read).await {
         Ok(rows) => rows,
         Err(e) => {
             eprintln!(
@@ -950,14 +960,14 @@ async fn broadcast_equip(conn: &mut PgConnection, user: &str, scope: &str) {
             ..crate::hub::Frame::default()
         },
     );
-    let servers: Result<Vec<String>, _> = sqlx::query_scalar(
+    let read = sqlx::query_scalar(
         "SELECT s.id FROM servers s INNER JOIN server_members sm ON s.id = sm.server_id \
          WHERE sm.user_id = $1 ORDER BY sm.position ASC, sm.joined_at ASC",
     )
     .bind(user)
-    .fetch_all(&mut *conn)
-    .await;
-    let servers = match servers {
+    .fetch_all(pool);
+    let servers: Vec<String> = match crate::db::by(deadline, sqlx::Error::PoolTimedOut, read).await
+    {
         Ok(servers) => servers,
         Err(e) => {
             eprintln!(
@@ -974,23 +984,25 @@ async fn broadcast_equip(conn: &mut PgConnection, user: &str, scope: &str) {
         }
     };
     for server in servers {
-        broadcast_server(conn, user, &server).await;
+        broadcast_server(pool, deadline, user, &server).await;
     }
 }
 
 /// cosmeticService.broadcastServer: the user's slots resolved for the
 /// server (none when plain there), to the server.
-async fn broadcast_server(conn: &mut PgConnection, user: &str, server: &str) {
-    let plain: Result<bool, _> = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM user_cosmetic_plain_servers WHERE user_id = $1 AND server_id = $2)",
-    )
-    .bind(user)
-    .bind(server)
-    .fetch_one(&mut *conn)
-    .await;
-    let slots = match plain {
-        Ok(true) => Ok((Slots::new(), true)),
-        Ok(false) => sqlx::query(sqlx::AssertSqlSafe(format!(
+async fn broadcast_server(pool: &PgPool, deadline: tokio::time::Instant, user: &str, server: &str) {
+    let read = async {
+        let plain: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM user_cosmetic_plain_servers WHERE user_id = $1 AND server_id = $2)",
+        )
+        .bind(user)
+        .bind(server)
+        .fetch_one(pool)
+        .await?;
+        if plain {
+            return Ok((Slots::new(), true));
+        }
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {EQUIPPED_COLUMNS} FROM user_equipped ue JOIN cosmetic_items ci ON ci.id = ue.item_id \
              WHERE ue.user_id = $1 AND ue.scope_server_id IN ('', $2) \
                AND (ci.server_id IS NULL OR ci.server_id = $3) \
@@ -999,13 +1011,15 @@ async fn broadcast_server(conn: &mut PgConnection, user: &str, server: &str) {
         .bind(user)
         .bind(server)
         .bind(server)
-        .fetch_all(&mut *conn)
-        .await
-        .and_then(|rows| rows.iter().map(scan_equipped).collect::<Result<Vec<_>, _>>())
-        .map(|rows| (resolve_slots(&rows, server), false)),
-        Err(e) => Err(e),
+        .fetch_all(pool)
+        .await?;
+        let rows = rows
+            .iter()
+            .map(scan_equipped)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((resolve_slots(&rows, server), false))
     };
-    let (slots, plain) = match slots {
+    let (slots, plain) = match crate::db::by(deadline, sqlx::Error::PoolTimedOut, read).await {
         Ok(v) => v,
         Err(e) => {
             eprintln!(
@@ -1353,6 +1367,19 @@ pub fn server_cosmetics(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A broadcast has one BroadcastContext, whatever it reads.
+    #[tokio::test]
+    async fn a_broadcast_has_a_limit() {
+        for scope in ["", "s"] {
+            let ((), took) = crate::db::tests::unanswered(async |pool: PgPool| {
+                broadcast_equip(&pool, "u", scope).await
+            })
+            .await;
+            assert!(took.as_secs() <= 6, "{took:?}");
+            tokio::time::resume();
+        }
+    }
 
     #[test]
     fn assets_canonicalize_like_go() {
