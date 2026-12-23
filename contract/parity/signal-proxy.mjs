@@ -225,6 +225,9 @@ function main() {
     if (refuse) { note({ name: "refused" }); client.destroy(); return; }
     if (silent) { note({ name: "accepted, not answered" }); return; }
     const server = net.connect(upstream, host);
+    // As the programs at both ends do: held back, a small message would wait
+    // for the acknowledgement of the one before it (40 ms on Linux).
+    client.setNoDelay(true); server.setNoDelay(true);
     server.on("error", () => client.destroy());
     client.on("error", () => server.destroy());
     client.on("close", () => server.destroy());
