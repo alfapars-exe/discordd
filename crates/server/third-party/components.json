@@ -1,0 +1,26 @@
+[
+  {
+    "name": "Rust standard library 1.99.1",
+    "licence": "Apache-2.0 OR MIT, with parts under Unicode-3.0 and BSD-2-Clause",
+    "source": "https://github.com/rust-lang/rust",
+    "texts": "third-party/rust-std"
+  },
+  {
+    "name": "pion/webrtc 4.2.26, pkg/media/oggreader (ported in src/music/lk/ogg.rs)",
+    "licence": "MIT",
+    "source": "https://github.com/pion/webrtc",
+    "texts": "third-party/pion-webrtc"
+  },
+  {
+    "name": "livekit/mediatransportutil, pkg/interceptor (ported and changed in src/music/lk/xr.rs)",
+    "licence": "Apache-2.0",
+    "source": "https://github.com/livekit/mediatransportutil",
+    "texts": "third-party/mediatransportutil"
+  },
+  {
+    "name": "golang.org/x/crypto 0.60.0, bcrypt and blowfish (ported in src/bcrypt.rs and src/blowfish_tables.rs)",
+    "licence": "BSD-3-Clause",
+    "source": "https://go.googlesource.com/crypto",
+    "texts": "LICENSE-GO-CRYPTO"
+  }
+]

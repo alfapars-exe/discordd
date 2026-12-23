@@ -105,13 +105,10 @@ RUN HICHAT_EMBED_FRONTEND_DIR=/app/client/dist \
     install -D -m 0755 target/release/hichat-server /out/hichat-server && \
     rm -rf target
 
-# ─── Music bot audio (NOT INCLUDED YET) ───
-# The Rust music bot's LiveKit audio publishing (libwebrtc, about 500 MB
-# downloaded at build time) is on a branch that is not merged. Until it is,
-# this image answers music playback the way crates/server/parity-notes/music.md
-# describes for a build without WebRTC publishing. When that branch merges,
-# its libwebrtc download and build flags belong in Stage 3 above, and any
-# shared library it needs at run time in Stage 4 below (marked there).
+# The music bot's audio is part of the server: a LiveKit client in Rust on
+# webrtc-rs (crates/server/README.md). It needs no library at build or run
+# time beyond what the runtime stage has; ca-certificates there is also what
+# the bot checks a TURN server's certificate with.
 
 # YouTube challenge solving requires a JS runtime. Use the official Deno
 # binary image, pinned to a multiarch manifest (amd64 + arm64).
@@ -160,8 +157,6 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 # curl stays: the HEALTHCHECK below calls it.
 
-# ─── Music bot audio runtime libraries: none yet (see the note above Stage 4).
-
 # Fail the build if any required CLI is not executable.
 RUN yt-dlp --version && deno --version && ffmpeg -version | head -1 && python3 --version && \
     sqlite3 --version && hf --version
@@ -175,6 +170,9 @@ RUN ffmpeg -hide_banner -loglevel error -f lavfi -i anullsrc=r=48000:cl=stereo \
 # leave a file there that root executes after a restart.
 WORKDIR /app
 COPY --from=backend /out/hichat-server /usr/local/bin/hichat-server
+# The licences of everything linked into it (tools/licence-gate.mjs keeps the
+# file current and CI checks it).
+COPY crates/server/THIRD-PARTY-NOTICES /usr/share/doc/hichat-server/THIRD-PARTY-NOTICES
 COPY --from=go-helpers /out/hichat-pgprobe /usr/local/bin/hichat-pgprobe
 COPY --from=go-helpers /out/hichat-media-exec /usr/local/bin/hichat-media-exec
 COPY --from=go-helpers /out/hichat-music-worker /usr/local/bin/hichat-music-worker

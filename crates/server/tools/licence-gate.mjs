@@ -7,9 +7,11 @@
  *   node tools/licence-gate.mjs --list           # also print every licence expression and its verdict
  *   node tools/licence-gate.mjs --self-test      # rules against fake metadata; runs no cargo
  *   node tools/licence-gate.mjs --metadata-dir D # read D/<triple>.json instead of running cargo
- *   node tools/licence-gate.mjs --offline --notices OUT
- *                                                # write the notice file, or list the crates whose
- *                                                # licence texts are missing and write nothing
+ *   node tools/licence-gate.mjs --offline --notices [OUT]
+ *                                                # write the notice file (THIRD-PARTY-NOTICES), or list the
+ *                                                # crates whose licence texts are missing and write nothing
+ *   node tools/licence-gate.mjs --offline --check
+ *                                                # only rule 4
  *
  * For each shipped triple it runs
  *   cargo metadata --locked [--offline] --format-version 1 --filter-platform <triple>
@@ -32,11 +34,14 @@
  *     REVIEWED_LINKS, anywhere in the normal or build graph of a shipped
  *     triple. Build edges count here, which is stricter than "shipped": a
  *     build-only aws-lc-sys would still compile C on the build machine.
+ *  4. a THIRD-PARTY-NOTICES that is not what --notices writes now: a crate
+ *     was added, removed or updated, or a text is missing. (Not checked with
+ *     --metadata-dir, whose paths may be another machine's.)
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -283,47 +288,135 @@ function loadOverrides() {
 
 // ------------------------------------------------------------- notices ----
 
-const LICENCE_FILE = /^(licen[cs]e|copying|notice|copyright)([-._].*)?$/i;
+const LICENCE_FILE = /^((un)?licen[cs]e|copying|notice|copyright|authors)([-._].*)?$/i;
+const NOTICES = join(crateDir, "THIRD-PARTY-NOTICES");
+const byCode = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-/** Licence and notice files of a crate: from its source, else from third-party/<name>-<version>/ or third-party/<name>/. */
-function licenceFiles(p) {
-  const dirs = [dirname(p.manifest_path), join(crateDir, "third-party", `${p.name}-${p.version}`), join(crateDir, "third-party", p.name)];
-  for (const d of dirs) {
-    if (!existsSync(d)) continue;
-    const files = readdirSync(d, { withFileTypes: true }).filter((e) => e.isFile() && LICENCE_FILE.test(e.name)).map((e) => join(d, e.name));
-    // REUSE layout (crc-catalog): one text per licence under LICENSES/.
-    const reuse = join(d, "LICENSES");
-    if (existsSync(reuse)) {
-      for (const e of readdirSync(reuse, { withFileTypes: true })) if (e.isFile()) files.push(join(reuse, e.name));
+// Crates that ship no licence text and are parts of a repository whose main
+// crate does. sameVersion: released together with it.
+export const PARENTS = new Map([
+  ...["crypto", "datachannel", "dtls", "ice", "interceptor", "mdns", "media", "rtcp", "rtp", "sctp", "sdp", "shared", "srtp", "stun", "turn"].map((n) => [`rtc-${n}`, { parent: "rtc", sameVersion: true }]),
+  // A proc-macro: it runs at compile time and is not in the binary.
+  ["asn1-rs-impl", { parent: "asn1-rs", sameVersion: false }],
+]);
+
+/** Licence and notice files below a directory, those of code vendored inside a crate included, as sorted paths. */
+function textsIn(dir) {
+  if (!existsSync(dir)) return [];
+  const files = [];
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) {
+        if (e.name !== "target" && e.name !== ".git") walk(join(d, e.name));
+        // REUSE layout (crc-catalog): one text per licence under LICENSES/.
+      } else if (e.isFile() && (/[\\/]LICENSES$/.test(d) || (LICENCE_FILE.test(e.name) && !/\.(rs|go|js|py|sh)$/i.test(e.name)))) files.push(relative(dir, join(d, e.name)).replace(/\\/g, "/"));
     }
-    if (files.length) return files.sort();
-  }
-  return [];
+  };
+  walk(dir);
+  return files.sort(byCode);
 }
 
-function writeNotices(out, metas, overrides) {
+/** {dir, files} of a crate: from its source, else from third-party/<name>-<version>/ or third-party/<name>/. */
+function licenceFiles(p) {
+  for (const dir of [dirname(p.manifest_path), join(crateDir, "third-party", `${p.name}-${p.version}`), join(crateDir, "third-party", p.name)]) {
+    const files = textsIn(dir);
+    // AUTHORS alone is not a licence text.
+    if (files.some((f) => !/^authors/i.test(f))) return { dir, files };
+  }
+  return null;
+}
+
+/** The crate whose texts cover `p` by PARENTS, or null. Throws when the pairing no longer holds. */
+export function parentOf(p, shipped) {
+  const rule = PARENTS.get(p.name);
+  if (!rule) return null;
+  const repo = (x) => (x.repository || "").replace(/(\.git)?\/*$/, "");
+  const of = shipped.filter((x) => x.name === rule.parent && repo(x) && repo(x) === repo(p) && (!rule.sameVersion || x.version === p.version));
+  const ids = (x) => (x.license || "").split(/\s+OR\s+|\//).sort().join();
+  if (of.length !== 1 || ids(of[0]) !== ids(p)) throw new Error(`${p.name} ${p.version}: its parent crate ${rule.parent} has another repository, version or licence now`);
+  return of[0];
+}
+
+/** The text of the notice file, or null when a crate has no licence text. */
+export function noticesText(metas, overrides, components = []) {
   const all = new Map();
   for (const meta of metas) {
     const pkgs = new Map(meta.packages.map((p) => [p.id, p]));
     for (const id of shippedIds(meta)) all.set(id, pkgs.get(id));
   }
-  const list = [...all.values()].sort((a, b) => (a.name === b.name ? a.version.localeCompare(b.version) : a.name.localeCompare(b.name)));
-  const missing = list.filter((p) => licenceFiles(p).length === 0);
+  const list = [...all.values()].sort((a, b) => byCode(a.name, b.name) || byCode(a.version, b.version));
+  const own = new Map(list.map((p) => [p, licenceFiles(p)]));
+  const parents = new Map(list.filter((p) => !own.get(p)).map((p) => [p, parentOf(p, list)]));
+  const missing = [...parents].filter(([, parent]) => !parent || !own.get(parent)).map(([p]) => p);
   if (missing.length) {
     console.error(`licence-gate: no licence text for ${missing.length} shipped crate(s); put the upstream texts in crates/server/third-party/<name>/ and run again:`);
     for (const p of missing) console.error(`  ${p.name} ${p.version} (${p.license}) ${p.repository || ""}`);
-    return false;
+    return null;
   }
-  let s = "# Third-party notices\n\nCrates linked into hichat-server for " + TRIPLES.join(" and ") + ".\nGenerated by crates/server/tools/licence-gate.mjs --notices; do not edit.\n";
+  // Many crates ship the same text to the letter: each is printed once.
+  const texts = new Map();
+  const number = (file) => {
+    const t = readFileSync(file, "utf8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").replace(/[ \t]+$/gm, "").replace(/^\n+|\n+$/g, "");
+    if (!texts.has(t)) texts.set(t, texts.size + 1);
+    return texts.get(t);
+  };
+  const entry = (title, licence, source, dir, files, note) => {
+    let e = `\n${title}\n  Licence: ${licence}\n`;
+    if (source) e += `  Source: ${source}\n`;
+    if (note) e += `  ${note}\n`;
+    for (const f of files) e += `  ${f}: text ${number(dir ? join(dir, f) : f)}\n`;
+    return e;
+  };
+  let s = `THIRD-PARTY NOTICES
+
+hichat-server is linked from the software below, for ${TRIPLES.join(" and ")}.
+Each entry names its licence files; their texts follow the list, each once.
+Crates that only run while the server is compiled (procedural macros) are
+listed as well. Generated by crates/server/tools/licence-gate.mjs --notices
+and checked by it in CI; do not edit.
+
+==== Not crates ====
+`;
+  for (const c of components) {
+    const at = join(crateDir, c.texts);
+    const isDir = statSync(at).isDirectory();
+    s += entry(c.name, c.licence, c.source, isDir ? at : dirname(at), isDir ? textsIn(at) : [relative(dirname(at), at)]);
+  }
+  s += "\n==== Crates ====\n";
   for (const p of list) {
-    const expr = p.license || overrides.get(p.name)?.licence;
-    s += `\n## ${p.name} ${p.version}\n\nLicence: ${expr}\n`;
-    for (const f of licenceFiles(p)) {
-      s += `\n### ${f.split(/[\\/]/).pop()}\n\n\`\`\`text\n${readFileSync(f, "utf8").replace(/\r\n/g, "\n").replace(/\n*$/, "\n")}\`\`\`\n`;
-    }
+    const parent = own.get(p) ? null : parents.get(p);
+    const { dir, files } = own.get(parent || p);
+    s += entry(`${p.name} ${p.version}`, p.license || overrides.get(p.name)?.licence, p.repository, dir, files, parent && `The crate ships no licence file: these are ${parent.name} ${parent.version}'s, of the same repository.`);
   }
-  writeFileSync(out, s);
+  s += "\n==== Texts ====\n";
+  for (const [t, n] of texts) s += `\n---- text ${n} ----\n\n${t}\n`;
+  return s;
+}
+
+function writeNotices(out, metas, overrides, components) {
+  const text = noticesText(metas, overrides, components);
+  if (text === null) return false;
+  writeFileSync(out, text);
   return true;
+}
+
+/** Rule 4. Returns the failure, or null. */
+export function checkNotices(file, metas, overrides, components) {
+  const text = noticesText(metas, overrides, components);
+  if (text === null) return "a licence text is missing";
+  const have = existsSync(file) ? readFileSync(file, "utf8").replace(/\r\n/g, "\n") : null;
+  if (have === text) return null;
+  if (have === null) return `${file} does not exist`;
+  const [a, b] = [have.split("\n"), text.split("\n")];
+  const i = b.findIndex((l, n) => l !== a[n]);
+  return `THIRD-PARTY-NOTICES is out of date (line ${i + 1}: ${JSON.stringify(a[i] ?? null)}, now ${JSON.stringify(b[i] ?? null)}); run node tools/licence-gate.mjs --offline --notices`;
+}
+
+/** The recorded standard library texts are those of the toolchain that builds the image. */
+export function stdVersionFailure(dockerfile, copyright) {
+  const image = /^FROM (?:--\S+ )*rust:(\d+\.\d+\.\d+)-/m.exec(dockerfile)?.[1];
+  const texts = /rustc (\d+\.\d+\.\d+) /.exec(copyright)?.[1];
+  return image && image === texts ? null : `Dockerfile.rust builds with Rust ${image}, third-party/rust-std has the texts of ${texts}`;
 }
 
 // ----------------------------------------------------------- self-test ----
@@ -481,7 +574,21 @@ function selfTest() {
       eq(existsSync(out), false);
       writeFileSync(join(dir, "b", "LICENSE"), "b text");
       eq(writeNotices(out, [meta], new Map()), true);
-      eq(readFileSync(out, "utf8").includes("## b 1.0.0"), true);
+      eq(readFileSync(out, "utf8").includes("\nb 1.0.0\n"), true);
+      // The check accepts what was written, with either line ending, and
+      // refuses a missing, changed or outdated file.
+      eq(checkNotices(out, [meta], new Map()), null);
+      writeFileSync(out, readFileSync(out, "utf8").replace(/\n/g, "\r\n"));
+      eq(checkNotices(out, [meta], new Map()), null);
+      eq(checkNotices(join(dir, "none"), [meta], new Map()).includes("does not exist"), true);
+      writeFileSync(join(dir, "b", "LICENSE"), "another text");
+      eq(checkNotices(out, [meta], new Map()).includes("out of date"), true);
+      // Code vendored inside a crate brings its own text; equal texts are printed once.
+      mkdirSync(join(dir, "b", "src", "inner"), { recursive: true });
+      writeFileSync(join(dir, "b", "src", "inner", "LICENSE"), "MIT text\r\n");
+      const both = noticesText([meta], new Map());
+      eq(both.includes("src/inner/LICENSE: text 1"), true);
+      eq(both.split("MIT text").length, 2);
       // A crate with only a REUSE LICENSES/ directory (crc-catalog) has its texts.
       mkdirSync(join(dir, "c", "LICENSES"), { recursive: true });
       writeFileSync(join(dir, "c", "LICENSES", "MIT.txt"), "c mit text");
@@ -491,6 +598,23 @@ function selfTest() {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  t("a crate of PARENTS takes the parent's texts only while both match", () => {
+    const x = (name, version, repository, license = "MIT/Apache-2.0") => ({ name, version, repository, license });
+    const rtc = x("rtc", "0.21.5", "https://github.com/webrtc-rs/rtc");
+    const ice = x("rtc-ice", "0.21.5", "https://github.com/webrtc-rs/rtc.git", "Apache-2.0 OR MIT");
+    eq(parentOf(ice, [ice, rtc]), rtc);
+    eq(parentOf(x("other", "1.0.0", "r"), [rtc]), null);
+    throws(() => parentOf({ ...ice, version: "0.22.0" }, [rtc]));
+    throws(() => parentOf({ ...ice, repository: "https://github.com/a/fork" }, [rtc]));
+    throws(() => parentOf({ ...ice, license: "ISC" }, [rtc]));
+    throws(() => parentOf(ice, [ice]));
+  });
+  t("the standard library's texts must be the image toolchain's", () => {
+    eq(stdVersionFailure("FROM node:26\nFROM rust:1.99.1-bookworm AS backend\n", "of rustc 1.99.1 (abc)"), null);
+    eq(stdVersionFailure("FROM rust:2.0.0-bookworm\n", "of rustc 1.99.1 (abc)") !== null, true);
+    eq(stdVersionFailure("", "") !== null, true);
   });
 
   let failed = 0;
@@ -511,13 +635,15 @@ function main(argv) {
   const mdIdx = argv.indexOf("--metadata-dir");
   const metaDir = mdIdx >= 0 ? resolve(argv[mdIdx + 1]) : null;
   const nIdx = argv.indexOf("--notices");
-  const noticesOut = nIdx >= 0 ? resolve(argv[nIdx + 1]) : null;
+  const noticesOut = nIdx < 0 ? null : argv[nIdx + 1] && !argv[nIdx + 1].startsWith("--") ? resolve(argv[nIdx + 1]) : NOTICES;
+  const checkOnly = argv.includes("--check");
   const overrides = loadOverrides();
   let failed = false;
   const metas = [];
   for (const triple of TRIPLES) {
     const meta = metaDir ? JSON.parse(readFileSync(join(metaDir, `${triple}.json`), "utf8")) : cargoMetadata(triple, offline);
     metas.push(meta);
+    if (checkOnly) continue;
     const r = checkMetadata(meta, overrides);
     console.log(`licence-gate: ${triple}: ${r.shipped.length} shipped crates, ${r.expressions.size} distinct licence expressions, ${r.failures.length} failure(s)`);
     if (list) {
@@ -528,7 +654,17 @@ function main(argv) {
     for (const f of r.failures) console.log(`  FAIL ${f}`);
     if (r.failures.length) failed = true;
   }
-  if (noticesOut && !failed && !writeNotices(noticesOut, metas, overrides)) failed = true;
+  if (!failed && !metaDir) {
+    const components = JSON.parse(readFileSync(join(crateDir, "third-party", "components.json"), "utf8"));
+    if (noticesOut && !writeNotices(noticesOut, metas, overrides, components)) failed = true;
+    const std = stdVersionFailure(readFileSync(join(crateDir, "..", "..", "Dockerfile.rust"), "utf8"), readFileSync(join(crateDir, "third-party", "rust-std", "COPYRIGHT.txt"), "utf8"));
+    for (const f of [std, noticesOut ? null : checkNotices(NOTICES, metas, overrides, components)]) {
+      if (!f) continue;
+      console.log(`  FAIL ${f}`);
+      failed = true;
+    }
+    if (!failed) console.log(`licence-gate: THIRD-PARTY-NOTICES ${noticesOut ? "written" : "is current"}`);
+  }
   console.log(failed ? "licence-gate: FAILED" : "licence-gate: passed");
   return failed ? 1 : 0;
 }
