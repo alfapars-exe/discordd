@@ -42,8 +42,9 @@ of libwebrtc is built or linked, and no C or C++ is compiled for it.
   listener --test pagelog --test stretch` (`--all-targets` would compile the
   server's unit tests into it).
 - `contract/parity/music-audio.mjs` runs the bot against a LiveKit server of
-  your own and `contract/parity/music-join.mjs` its join when the media
-  cannot connect; `parity-notes/music.md` says what they cover.
+  your own, `contract/parity/music-join.mjs` its join when the media
+  cannot connect, and `contract/parity/music-failures.mjs` everything else
+  that fails; `parity-notes/music.md` says what they cover.
 
 ## Kept identical to Go
 

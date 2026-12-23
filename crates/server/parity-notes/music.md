@@ -1,7 +1,7 @@
 # Music bot (wave 2; audio in wave 7)
 
 Module: `crates/server/src/music/` (`mod.rs`, `handlers.rs`, `service.rs`, `repo.rs`, `metadata.rs`, and for the audio `media.rs`, `pipeline.rs` and `lk/`).
-Parity scripts: `contract/parity/music.mjs` (routes and stored state), `contract/parity/music-audio.mjs` (the audio, end to end), `contract/parity/music-join.mjs` (joins that fail).
+Parity scripts: `contract/parity/music.mjs` (routes and stored state), `contract/parity/music-audio.mjs` (the audio, end to end), `contract/parity/music-join.mjs` (joins that fail), `contract/parity/music-failures.mjs` (everything else that fails).
 
 ## What is ported
 
@@ -132,8 +132,6 @@ Not run: a TURN or TURN/TLS relay (the settings are built, no relay was at hand)
 
 ### Left for later steps
 
-TrackUnpublished for our own track (room.go:1309) and the resync of a remote mute from a ParticipantUpdate (localparticipant.go:748-761) are dropped for now; they belong to the room's callbacks, plan step 11.
-
 Recovery (plan 8.6-8.8, step 12), and with it the end of the driver task above. Until it is built, a lost connection ends the way Go's ends when it gives up: OnDisconnected(SIGNAL_CLOSE), then Close.
 
 ## The publication (w13 step 8: lk/track.rs, lk/engine.rs, media.rs)
@@ -180,7 +178,7 @@ LiveKit sends silence frames of its own to a subscriber while a published track 
 
 ### Differences for plan section 20
 
-- A write error of the connection does not fail the track. Go's WriteSample returns it (`io: read/write on closed pipe` in the bind vectors) and the track ends with the Error record `pumpOggToTrack: WriteSample failed`, which reaches app_logs; here the packet is dropped and nothing is logged there. Go's side was shown with a fake writer only; how often a real transport failure gets there before the readiness gate closes is to be measured in step 12.
+- A write error of the connection does not fail the track. Go's WriteSample returns it (`io: read/write on closed pipe` in the bind vectors) and the track ends with the Error record `pumpOggToTrack: WriteSample failed`, which reaches app_logs; here the packet is dropped and nothing is logged there. Go's side was shown with a fake writer only: with a real connection that was closed in five ways it never came (74,086 writes, "Write errors on the track" below). A connection that breaks by itself is step 12's.
 - Up to 8 packets wait between the pump and the socket. A pause that falls between the write and the hand-over lets one packet out after Pause was answered (`pause_between_write_and_hand_off_lets_one_packet_out`).
 - On Windows, the thread that copies a child's stderr stays while a grandchild holds the pipe. Go closes the pipe 5 s after the exit (WaitDelay, music_bot_pipeline.go:587-588), and so do we on unix (`a_held_stderr_pipe_is_given_up`). The error text and its time are Go's on both.
 - The SSRC is drawn with the track, not with the sender. One track has one sender, so nothing shows.
@@ -256,6 +254,82 @@ On Linux the server, LiveKit and the listener share one network namespace, so "a
 - A queued Play is answered later in Rust, see "Linux" above.
 - On Windows ffmpeg runs further ahead of the bot. Its pipe takes less in Go than in Rust: when A was cut by the seek the test's ffmpeg was 13 to 14 pages ahead of the bot with Go (about 5 KB) and 147 with Rust, which is as far as its own pace lets it. On Linux both are at 148. Nothing outside shows it: a seek, skip or stop throws the pages away.
 
+## The key rotation (w13 step 10)
+
+Go reads the key index for every frame (`EncryptFrame`: CurrentKeyIndex, then GetKey when it changed), under `bot.mu`, right before the packet is built. So:
+
+- a frame carries the index the voice service has at that moment. The last frame under the old key and the first under the new are neighbours, 20 ms apart; there is no overlap and no frame is sent twice;
+- a frame between the two reads of a rotation (the index says 2, GetKey already sees 3) fails: `write sample: frame encryption: get key for index 2: music room key index 2 is stale (current 3)`. It ends the song, with that text in `playTrack failed`. The cached key stays, and the next frame works;
+- a frame that fails so uses neither a sequence number nor a timestamp, because Go encrypts before it packetizes (localtrack.go:405-560).
+
+| Check | What it compares | Without the code |
+| --- | --- | --- |
+| `scripts_match_go`, script `encrypt-rotation`; `stale_race_text` | the stale race, from `tools/music-e2ee-vectors_test.go` | without the stale check, or without the new key, both fail |
+| `rtp_write_matches_go_local_track`, case `encrypted` | the numbers after a failed encryption, from `tools/lk-pump-vectors.go` | packetizing first fails it |
+| `music-audio.mjs`, P4 | live, below | a server that keeps its first key fails at the first rotation |
+
+`music-audio.mjs` rotates twice, once while C plays. It has the listener clear the old slot, and asserts for every packet that its key index is its epoch, that the order is 0, 1, 2 without a return, that all decrypt and none is missing (P1), and now that no packet arrives under a cleared key (`underAClearedKey`; 40 ms are allowed for two packets already on their way). Go and Rust agree on v1.9.12 and v1.13.11: 0 in all four runs. The listener learns the new key by asking the server and sets it 12 to 24 ms after the first packet under it; the last packet under the old key arrives 28 to 35 ms before that one. The stale race itself did not happen live; it needs a rotation between two reads of one frame.
+
+## The failure paths (w13 step 11)
+
+`contract/parity/music-failures.mjs <server-exe> <port> <proxy port> [tools] [connect] [room]` runs 83 steps through a real server and a real LiveKit. The bot reaches LiveKit's signalling through `contract/parity/signal-proxy.mjs`, which logs the messages both ways and can hold, drop or add one; the media goes directly. Each step gives the HTTP answer, the WebSocket frames of a client, the app_logs records with all their metadata, and what the bot asked LiveKit for. LiveKit needs `room.enable_remote_unmute: true`; without it an unmute is answered 412.
+
+### The tools (group `tools`)
+
+`tools/music-audio/broken.rs` describes the video ids: `x`, who breaks (`y` yt-dlp, `f` ffmpeg), how, after how many seconds, and with which exit code. ffmpeg gets its instruction in the size field of the WAV header.
+
+- Broken Ogg, on the first page and after 2 s: nothing at all, checksum, signature, version, type, the end inside the header, after the header, after the segment table, inside the payload. Two of these are no parse error in Go: an end after the header or after the segment table is EOF, a clean end of the song. The song fails only by the tools' exit codes (`yt-dlp exit: exit status 1`, broken pipe).
+- The largest packet: 1170 bytes and the 30 of the encryption make the 1200 that pass; 1171 ends the song with `write sample: packetization payload size should not greater than 1200 bytes`.
+- Exit codes 1, 2, 187, 255 and, on Windows, four NTSTATUS codes and -1; on Linux the signals KILL, SEGV, ABRT, TERM and PIPE, KILL with a child left behind that holds stderr, so that the 5 s of WaitDelay pass.
+- Every kind of yt-dlp error line, 400 lines of stderr with bytes that are no UTF-8, no output for 45 s from either tool, three failures in a row (the bot gives up at the third and leaves).
+
+### The connect (group `connect`, and `music-join.mjs`)
+
+| Step (music_bot_pipeline.go) | Answer | Go | Rust |
+| --- | --- | --- | --- |
+| no LiveKit instance (:45) | 404 `livekit connect failed: livekit instance lookup: not found` | 0.11-0.13 s | 0.13-0.18 s |
+| credentials that do not decrypt (:53) | 500; `api key decrypt: base64 decode: illegal base64 data at input byte 3` | 0.07-0.11 s | 0.09-0.10 s |
+| access lost at check 1 (:73) | 403 `livekit connect failed: forbidden`; LiveKit is not dialled | 0.11-0.13 s | 0.10-0.11 s |
+| refused port, wrong secret (:78) | 500 | 0.10-0.14 s | 0.09-0.13 s |
+| a server that accepts and is silent (:78) | 504 `MUSIC_NETWORK` | 13.08-13.11 s | 13.13-13.14 s |
+| media ports out of reach (:78) | 500 `could not connect after timeout` | 10.09-10.15 s | 10.08-10.15 s |
+| access lost at check 2, 3 or 4 (:85, :102, :119) | 403; Leave is sent, no bot stays | 0.28-0.33 s | 0.15-0.17 s |
+| the room closed between join and publication (:107) | 500 `publish track: InvalidStateError: connection closed` | 3.46-3.50 s, 3 of them the test's own | 3.47-3.54 s |
+| the room closed while the publication waits (:107) | 500 `timed out publishing track` | 10.32-10.37 s | 10.15-10.16 s |
+| the publication is never confirmed (:107) | 500 `timed out publishing track` | 10.36-10.37 s | 10.14-10.17 s |
+
+The times are of one pair on each version. Nothing can happen on the wire between the instance's lookup and check 1, nor between checks 2 and 3. The script therefore counts in the database: views stand for `server_members` and `livekit_instances`, and the caller's membership is gone from the n-th read after the lookup on. Both servers make exactly one read for each check.
+
+### The server's word on the bot's track (group `room`)
+
+- *Mute.* LiveKit mutes or unmutes the bot's track: the SDK keeps the flag and tells nobody, and samples go on (room.go:1298-1307 looks for the publication and sets it). The bot asks for nothing in return.
+- *The resync.* An update of the bot's own participant whose track flag differs from ours is answered with our flag, both ways (localparticipant.go, updateInfo).
+- *TrackUnpublished* (room.go:1309-1314, localparticipant.go:675-705), provoked by taking `can_publish` from the bot while it plays. The track is taken from its sender and one offer follows (`recvonly`, no msid, no ssrc), 20 to 35 ms after the message. The bot stays in the room, active and without a track. Its gate is shut (`IsBound` is false), so the song stops where it is and fails as `stalled` 46 to 47 s later, with the queue going on to the next song, which stalls too, after another 49 s. Clients see `music_bot_error` with reason `stalled`. After Stop, Play makes a new bot that is heard again. The same in both servers.
+
+Engine tests: `the_servers_word_on_our_track_matches_go` replays 21 steps the SDK went through against a fake signalling server (`tools/lk-room-vectors.go`); ten mutations of the engine fail it. The Rust build from before this step fails the group at the resync and plays on without a track after the revocation.
+
+### Write errors on the track
+
+`tools/lk-write-errors.go` writes with Go's LocalTrack while the connection goes away under it: our own Disconnect, the publisher closed under the room, UnpublishTrack, RemoveParticipant, DeleteRoom; with the bot's `ready` in front of every write and without it; a write every 20 ms and every 1 ms; ten rounds of each on both LiveKit versions. 74,086 writes, no error. pion takes the binding away before it closes the transport, and a track without a binding accepts a sample silently (localtrack.go:405-409). So "every error of the write itself is no error" (plan 10.4) is what Go's bot shows in these cases. The text `io: read/write on closed pipe` exists only for a transport that is closed while the track is still bound; the bind vectors reach it with a fake. The two errors a write can give, the encryption's and the size limit's, are errors in both servers.
+
+In Rust a track without a sender and a closed track swallow their packets and release a waiting pump (`a_track_without_a_sender_swallows_packets`, `leaving_releases_a_blocked_pump`).
+
+### What the runs found, fixed in this step
+
+- The stall watchdog slept 5 s after every poll, so its polls drifted; a song that nobody could hear ended at the ninth poll (45 s) or the tenth (50 s) by chance. Go's ticker keeps its schedule: 50.1 s from the start. Now both (`the_stall_watchdog_polls_on_schedule`).
+- A server without a LiveKit instance was a 500 `failed to queue track`; Go's chain holds ErrNotFound and answers 404 with the text.
+- `crypto.Decrypt`'s texts had neither the offset of a base64 error nor `cipher: message authentication failed`. They reach app_logs from the music bot and from the LiveKit webhook. 1,356 refused inputs from Go (`tools/gocrypto-vectors.go`).
+- stderr that is no UTF-8 was replaced before it was quoted; Go quotes the byte (`\xff`). The error line too (`tools/yt-error-line-vectors.go`).
+- The reaper waited for both tools at once. Go waits for yt-dlp, with its stderr, and then for ffmpeg (music_bot_pipeline.go:655-658). When yt-dlp takes longer than the 3 s of grace, the grace's end cancels the context while ffmpeg, long finished, is not collected yet, and Go reports it as `ffmpeg exit: context canceled` (on Windows `exec: canceling Cmd: TerminateProcess: <access denied>`), with the pipes' 5 s counted from the cancel. The same for a tool that ended by itself before the watchdog fired. Now ported; `the_reaper_matches_go` replays 13 Linux and 4 Windows cases from `tools/reap-vectors.go`, texts and seconds.
+
+### Results
+
+Pending: the last pairs of the finished script are run again on the merged branch.
+
+### Differences for plan section 20
+
+None new that shows. An offer falls 20 ms after what asks for it, and a refused bot leaves at about that time: before the offer or after it, in either server, so the script does not compare offers there.
+
 ## Binary size
 
 Windows, `cargo build --release --offline`, `hichat-server.exe`:
@@ -319,7 +393,7 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 - **A browser client.** The listener is webrtc-rs (the LiveKit Rust SDK on libwebrtc until w13 step 9), not HiChat's client. It uses the same key derivation and frame format as livekit-client's E2EE worker, and it decrypts Go's frames and Rust's frames alike, but no browser was run.
 - **Linux.** `music-audio.mjs` with the stand-in ffmpeg ("The packets") and the unit tests of the music client and pipeline; not `music-join.mjs`, and no real ffmpeg.
 - **Reconnect and an ICE drop.** Not built for webrtc-rs yet (plan-v2 step 12).
-- **A room close against a LiveKit that has gone away**, the stall watchdog, the idle leave after 5 minutes, StopAll at shutdown with a live bot, three failures in a row. By reading only; the scenario has one failing track.
+- **A room close against a LiveKit that has gone away**, the idle leave after 5 minutes, StopAll at shutdown with a live bot. By reading only.
 - **wss:// and LiveKit Cloud.** All runs used ws:// on 127.0.0.1.
 - **Real yt-dlp.** Both servers accept only YouTube URLs and the tests may not reach YouTube.
 - **Volume.** Neither server has a server-side volume; it is a client setting.
