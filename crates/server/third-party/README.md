@@ -17,7 +17,12 @@ crate of its lock file:
   `src/music/lk/proto_schema.rs` is generated from. Whether each file is a
   derived work is not decided here; the texts are given either way. Copied from
   the Go module cache in the versions of `server/go.mod`.
-- `../LICENSE-GO-CRYPTO`: the same for `src/bcrypt.rs`.
+- `jackc-pgx/`, `jackc-pgpassfile/`, `rs-cors/`, `golang-jwt/`, `google-uuid/`,
+  `hcloud-go/`, `resend-go/`, `twirp/`, `google-protobuf/`: the same for Go
+  modules whose functions the files named in `components.json` follow. A module
+  that is only matched in what it does, not in how, is not listed.
+- `../LICENSE-GO-CRYPTO`: the same for `src/bcrypt.rs`. The Go standard library
+  and golang.org/x/net have that very text.
 
 A crate that ships no licence text can get one in `<name>-<version>/` or
 `<name>/` here. The 15 `rtc-*` crates and `asn1-rs-impl` need none: they are

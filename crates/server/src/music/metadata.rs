@@ -460,10 +460,13 @@ enum Event {
 /// (music_bot_metadata.go:181-186).
 async fn run_command(bin: PathBuf, args: Vec<String>, ctx: &CallerCtx) -> Run {
     let (tx, rx) = std::sync::mpsc::channel();
+    // A context keeps its first reason: a stop while the outputs of a tool
+    // killed at its deadline are awaited changes nothing.
+    let reason = Arc::new(OnceLock::new());
     let watch = {
-        let (ctx, tx) = (ctx.clone(), tx.clone());
+        let (ctx, tx, reason) = (ctx.clone(), tx.clone(), reason.clone());
         tokio::spawn(async move {
-            ctx.done().await;
+            let _ = reason.set(ctx.done().await);
             let _ = tx.send(Event::Ended);
         })
     };
@@ -474,7 +477,7 @@ async fn run_command(bin: PathBuf, args: Vec<String>, ctx: &CallerCtx) -> Run {
         run_err: Some(e.to_string()),
         ..Run::default()
     });
-    run.ended = ctx.err();
+    run.ended = reason.get().copied().or_else(|| ctx.err());
     run
 }
 
@@ -575,7 +578,12 @@ fn run_blocking(
     if given_up {
         copies.iter().for_each(|c| c.give_up());
     }
-    let out = std::mem::take(&mut *lock(&out));
+    // A reader that goes on after this (`give_up` on Windows) keeps nothing.
+    let deaf = Stdout {
+        overflow: true,
+        ..Stdout::default()
+    };
+    let out = std::mem::replace(&mut *lock(&out), deaf);
     let err = std::mem::take(&mut *lock(&err));
     let run_err = match status {
         // *exec.ExitError: the ProcessState's text, a signal by its name.
@@ -1311,6 +1319,23 @@ mod tests {
             let want = format!("music {operation} interrupted: context deadline exceeded");
             assert_eq!(message, want);
         }
+    }
+
+    /// The first reason counts, as in Go: a stop that comes while the
+    /// outputs of a tool killed at its deadline are awaited is not it.
+    #[tokio::test]
+    async fn a_stop_after_the_deadline_is_not_the_reason() {
+        let tool = Tool::new("late-stop");
+        let ctx = CallerCtx::with_timeout(Duration::from_secs(1));
+        let started = Instant::now();
+        let stop = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            ctx.cancel.cancel();
+        };
+        let (run, ()) = tokio::join!(run_command(tool.0.clone(), tool.args(true), &ctx), stop);
+        near(started, 6);
+        assert_eq!(ctx.err(), Some(CtxErr::Canceled));
+        assert_eq!(run.ended, Some(CtxErr::DeadlineExceeded));
     }
 
     /// The end of the call kills the tool, as exec.CommandContext does; a
