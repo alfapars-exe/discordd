@@ -465,6 +465,8 @@ Server, tools and listener built in rust:1.99.1-bookworm, offline, and run in a 
 
 Three differences of the first runs on Linux were the scripts': equal app_logs records of one second are one row with a count, so `logs` counts by `occurrence_count` now; and `signal-proxy.mjs` held small messages back (Nagle, 40 ms), which delayed the answer to Go's offers and not to Rust's; and a step queued its second song without waiting for the first to start.
 
+On Windows, `roomClosedBeforeThePublication` once took Go 10.1 s (`could not connect after timeout`) and Rust 3.8 s (`connection closed`). The script closed the room 1.2 s after the join, which is less than ICE's second round needs, so Go's transport was probably not up yet (from the times). It waits 2.2 s now, and two pairs of `connect` are equal.
+
 First audio after the first Play's answer was 0.12 s twice with Go, 0.14 and 1.09 s with Rust. Both servers show both times elsewhere (a resume in an earlier round of the `near` layout: 1078, 60, 1020 ms with Go, 11, 1024, 1024 with Rust): whether the first ICE checks meet or the next round a second later does is chance (from the times, not from a trace).
 
 Thirty faults in one process (threads, descriptors, anonymous MB): Go 20, 53, 18.4 before, 22, 51, 24.0 at 20 s after, 22, 29, 24.0 with the bot gone; Rust 38, 40, 7.7, then 36, 42, 11.8, then 34, 30, 11.8. No page was lost in either.
