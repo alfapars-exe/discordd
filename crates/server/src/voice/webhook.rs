@@ -9,19 +9,18 @@ use crate::admin::applog::Level;
 use crate::auth::handlers::read_body;
 use crate::gojson::{self, Members, Value};
 use crate::goresp::error_message;
+use crate::jwt::{self, Token};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use hmac::{Hmac, KeyInit, Mac};
+use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BODY: usize = 64 * 1024;
-const LEEWAY: f64 = 60.0;
+const LEEWAY: i64 = 60;
 
 const DISCONNECT_REASONS: [&str; 17] = [
     "UNKNOWN_REASON",
@@ -128,103 +127,38 @@ async fn key_provider(v: &Voice) -> Result<Provider, String> {
     Ok(p)
 }
 
-/// The parts of a JWT: (signing input, header, claims, signature).
-struct Token {
-    signing: String,
-    alg: String,
-    claims: serde_json::Map<String, serde_json::Value>,
-    signature: Vec<u8>,
-}
-
-/// jwt.Parser.ParseUnverified into RegisteredClaims.
-fn parse_unverified(raw: &str) -> Option<Token> {
-    let parts: Vec<&str> = raw.split('.').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let header: serde_json::Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).ok()?).ok()?;
-    let alg = header.get("alg")?.as_str()?.to_string();
-    if !matches!(
-        alg.as_str(),
-        "HS256"
-            | "HS384"
-            | "HS512"
-            | "RS256"
-            | "RS384"
-            | "RS512"
-            | "ES256"
-            | "ES384"
-            | "ES512"
-            | "PS256"
-            | "PS384"
-            | "PS512"
-            | "EdDSA"
-            | "none"
-    ) {
-        return None;
-    }
-    let claims: serde_json::Value =
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).ok()?).ok()?;
-    let claims = claims.as_object()?.clone();
-    for k in ["iss", "sub", "jti"] {
-        if let Some(v) = claims.get(k)
-            && !(v.is_string() || v.is_null())
-        {
-            return None;
-        }
-    }
-    for k in ["exp", "nbf", "iat"] {
-        if let Some(v) = claims.get(k)
-            && !(v.is_number() || v.is_null())
-        {
-            return None;
-        }
-    }
-    let signature = URL_SAFE_NO_PAD.decode(parts[2]).ok()?;
-    Some(Token {
-        signing: format!("{}.{}", parts[0], parts[1]),
-        alg,
-        claims,
-        signature,
-    })
-}
-
-fn claim_str(t: &Token, k: &str) -> String {
-    t.claims
-        .get(k)
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string()
+/// auth.ParseAPIToken: the token and its issuer, neither of them verified.
+fn parse_unverified(raw: &str) -> Option<(Token, String)> {
+    let token = jwt::read(raw)?;
+    let issuer = jwt::registered(&token.claims)?.iss;
+    Some((token, issuer))
 }
 
 /// APIKeyTokenVerifier.Verify: HS256, the issuer, a required exp, with a
 /// minute's leeway; the sha256 grant.
-fn verify(t: &Token, secret: &str) -> Option<String> {
-    if t.alg != "HS256" {
+fn verify(t: &Token, secret: &str, now: i64) -> Option<String> {
+    if t.alg != "HS256" || !t.signed_with(secret.as_bytes()) {
         return None;
     }
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).ok()?;
-    mac.update(t.signing.as_bytes());
-    mac.verify_slice(&t.signature).ok()?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    let exp = t.claims.get("exp").and_then(|v| v.as_f64())?;
-    if now > exp + LEEWAY {
+    let claims = jwt::registered(&t.claims)?;
+    if claims.iss.is_empty() || !claims.in_time(now, LEEWAY) {
         return None;
     }
-    if let Some(nbf) = t.claims.get("nbf").and_then(|v| v.as_f64())
-        && now + LEEWAY < nbf
-    {
-        return None;
+    claims.exp?;
+    // ClaimGrants' strings. A grant that is an object (video, sip, ...) is
+    // not looked into: LiveKit signs a webhook with sha256 alone.
+    let mut sha256 = String::new();
+    for name in [
+        "identity",
+        "name",
+        "kind",
+        "roomPreset",
+        "metadata",
+        "sha256",
+    ] {
+        sha256 = jwt::string(&t.claims, name)?;
     }
-    match t.claims.get("sha256") {
-        None | Some(serde_json::Value::Null) => Some(String::new()),
-        Some(serde_json::Value::String(s)) => Some(s.clone()),
-        _ => None,
-    }
+    Some(sha256)
 }
 
 /// The WebhookEvent fields this handler reads.
@@ -393,10 +327,9 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .forward();
             unauthorized()
         };
-        let Some(token) = parse_unverified(&auth) else {
+        let Some((token, api_key)) = parse_unverified(&auth) else {
             return invalid_issuer();
         };
-        let api_key = claim_str(&token, "iss");
         if api_key.is_empty() {
             return invalid_issuer();
         }
@@ -424,7 +357,7 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         }
         let secret = provider.secret(&api_key);
         let checksum = (!secret.is_empty())
-            .then(|| verify(&token, &secret))
+            .then(|| verify(&token, &secret, crate::auth::now_unix()))
             .flatten();
         let digest = STANDARD.encode(Sha256::digest(&body));
         let Some(event) = checksum
@@ -595,6 +528,30 @@ mod tests {
         assert_eq!(e.created_at, 1_700_000_000);
         assert!(parse_event(b"[]").is_none());
         assert!(parse_event(br#"{"event":5}"#).is_none());
+    }
+
+    /// auth.ParseAPIToken and Verify of livekit/protocol
+    /// (tools/jwt-claims-vectors.go).
+    #[test]
+    fn tokens_are_read_like_livekits() {
+        let mut n = 0;
+        for f in crate::jwt::tests::claims_vectors("livekit") {
+            let token = crate::jwt::tests::signed(&f[1], &f[2]);
+            let got = parse_unverified(&token);
+            let quoted = |s: Option<String>| s.map_or("refused".into(), |s| format!("{s:?}"));
+            let sha256 = got.as_ref().and_then(|(t, iss)| {
+                (!iss.is_empty())
+                    .then(|| verify(t, "k", 1_900_000_000))
+                    .flatten()
+            });
+            assert_eq!(quoted(got.map(|g| g.1)), f[3], "{f:?}");
+            // The handler ends before Verify when there is no issuer.
+            if f[3] != "\"\"" {
+                assert_eq!(quoted(sha256), f[4], "{f:?}");
+            }
+            n += 1;
+        }
+        assert_eq!(n, 62);
     }
 
     #[test]
