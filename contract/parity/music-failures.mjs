@@ -15,33 +15,48 @@
 //            second, a publication that is never confirmed
 //   room     LiveKit mutes the bot's track; a mute flag that differs, both
 //            ways; the bot's right to publish is taken away while it plays
+//   recovery the connection breaks while a song plays: the signal socket is
+//            cut, LiveKit's Leave with each action, a Leave while the bot
+//            resumes, no dial answered, a refreshed token, the media cut for
+//            3, 8 and 40 s, LiveKit paused for 21 s. The packets are followed
+//            along ffmpeg's pages (music-packets.mjs)
+//   cycles   thirty of these in one process, with its threads, handles and
+//            memory
 // (A refused port, a wrong secret and media ports that cannot be reached:
 // music-join.mjs.)
 //
 // The bot reaches LiveKit through signal-proxy.mjs, which this script
 // starts: it logs the signal messages and holds or drops some of them. The
-// media goes directly.
+// media passes there too when MUSIC_AUDIO_LIVEKIT_UDP names LiveKit's port
+// (groups recovery and cycles need it).
 //
 // Run once per server and diff the two outputs. Times go to stderr; the
 // output says only whether they are in the range named there.
 //
 // Usage: node contract/parity/music-failures.mjs <server-exe> <port> <proxy port> [group...]
-// The proxy takes <proxy port> and the one after it. Needs
+// The proxy takes <proxy port> and the two after it. Needs
 // HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and:
 //   MUSIC_AUDIO_LIVEKIT_URL, _KEY, _SECRET, MUSIC_AUDIO_TOOLS   as music-audio.mjs;
 //                               the LiveKit has room.enable_remote_unmute set
 //   MUSIC_FAILURES_ONLY         optional: only the tracks whose id starts so, or
-//                               "three": only the three failures in a row
+//                               "three": only the three failures in a row; in recovery,
+//                               names of steps with commas
+//   MUSIC_AUDIO_LIVEKIT_UDP     <address>:<port>, LiveKit's rtc.node_ip and
+//                               rtc.udp_port (five digits); the address as
+//                               signal-proxy.mjs says
+//   MUSIC_FAILURES_LIVEKIT_CONTAINER   optional: LiveKit's container, to pause it
 //   MUSIC_AUDIO_KEEP_LOG        optional: a file that keeps the server's log
 //   MUSIC_AUDIO_CONTAINER       optional, as music-audio.mjs (group tools):
 //                               exit codes 5 to 9 are then signals
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { open } from "./harness.mjs";
+import { listen } from "./music-listener.mjs";
+import { follow, headers, publications, readRuns } from "./music-packets.mjs";
 import { bytes, number } from "./signal-proxy.mjs";
 import { wsClients } from "./wsclient.mjs";
 
@@ -53,6 +68,7 @@ const LK = process.env.MUSIC_AUDIO_LIVEKIT_URL;
 const LK_KEY = process.env.MUSIC_AUDIO_LIVEKIT_KEY, LK_SECRET = process.env.MUSIC_AUDIO_LIVEKIT_SECRET;
 if (!LK_KEY || !LK_SECRET) throw new Error("set MUSIC_AUDIO_LIVEKIT_KEY and MUSIC_AUDIO_LIVEKIT_SECRET");
 if (!/^ws:\/\/(127\.0\.0\.1|localhost):/.test(LK ?? "")) throw new Error("MUSIC_AUDIO_LIVEKIT_URL must be a LiveKit on this machine");
+const LK_UDP = /^(.+):(\d{5})$/.exec(process.env.MUSIC_AUDIO_LIVEKIT_UDP ?? "");
 const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(here, "..", "..", "crates", "server", "tools", "music-audio", "target", "release");
 const container = process.env.MUSIC_AUDIO_CONTAINER ?? null;
 if (container && (groups.length !== 1 || groups[0] !== "tools")) throw new Error("in a container only the group tools runs");
@@ -76,15 +92,18 @@ let proxy = null;
 const PROXY = `ws://127.0.0.1:${proxyPort}`;
 const ctl = async (path, body = {}) => (await (await fetch(`http://127.0.0.1:${Number(proxyPort) + 1}/${path}`, { method: "POST", body: JSON.stringify(body) })).json());
 if (!container) {
-  proxy = spawn(process.execPath, [join(here, "signal-proxy.mjs"), proxyPort, String(Number(proxyPort) + 1), new URL(LK).port], { stdio: ["ignore", "pipe", "inherit"] });
+  proxy = spawn(process.execPath, [join(here, "signal-proxy.mjs"), proxyPort, String(Number(proxyPort) + 1), new URL(LK).port, ...(LK_UDP ? [LK_UDP[2], String(Number(proxyPort) + 2), LK_UDP[1]] : [])], { stdio: ["ignore", "pipe", "inherit"] });
   process.on("exit", () => proxy.kill());
   await new Promise((ok, no) => { proxy.stdout.once("data", ok); proxy.once("exit", () => no(new Error("the proxy ended"))); });
 }
 // What the bot asked for, in order: offers with their audio section, mutes,
 // leaves; its answers and candidates are left out.
-// The first offer, 20 ms after the subscriber's answer, and the track's
-// request leave in either order, with Go as well: the offer goes first here.
-const firstOffer = (list) => { const i = list.indexOf("add_track"); return i > 0 && list[i + 1] === "offer" ? [...list.slice(0, i), "offer", "add_track", ...list.slice(i + 2)] : list; };
+// The first offer leaves 20 ms after the subscriber's answer, and the
+// track's request at about that time: before it, after it, or so early that
+// one offer has both the data channels and the track. A race in both servers
+// (the group recovery compares the merged offer: the same media sections and
+// mids). So the offer without audio next to the request is left out here.
+const firstOffer = (list) => { const i = list.indexOf("add_track"); return i < 0 ? list : list.filter((x, n) => x !== "offer" || Math.abs(n - i) !== 1); };
 const asked = (log) => firstOffer(log.filter((e) => (e.dir === "out" && ["offer", "add_track", "mute", "leave"].includes(e.name)) || e.name === "dial")
   .map((e) => {
     if (e.name === "offer") return e.audio ? `offer ${e.audio.direction} msid=${e.audio.msid} ssrc=${e.audio.ssrc}` : "offer";
@@ -389,6 +408,253 @@ try {
     await stop();
     await step("aNewBotPlays", async () => ({ answer: sum(await play("t02L066R088")), end: Boolean(await waitFor(idle, "end")), bot: botView(await bot()) }));
     await stop();
+  }
+
+  if (wanted("recovery") || wanted("cycles")) {
+    if (!LK_UDP) throw new Error("set MUSIC_AUDIO_LIVEKIT_UDP");
+    // A listener in the room, from here to the end.
+    const pages = join(bin, "pages");
+    const token = await call("POST", "/api/servers/s1/voice/token", JSON.stringify({ channel_id: "v1" }), as("alice"));
+    const key = token.json.data;
+    const joined = async () => { const l = listen(join(tools, "music-subscriber.exe"), [LK, key.token, key.e2ee_passphrase, String(key.e2ee_key_index)]); await l.event((x) => x.ev === "connected", "connection"); return l; };
+    let ear = await joined();
+    const packets = (from) => ear.lines.slice(from).filter((l) => l.ev === "packet" && !l.sif);
+    const until = async (test, what, timeout = 30000) => {
+      for (const end = Date.now() + timeout; Date.now() < end; await sleep(20)) { const v = await test(); if (v) return v; }
+      throw new Error(`no ${what}`);
+    };
+    const signals = async () => (await ctl("log")).log;
+    const signal = (test, what, timeout) => until(async () => (await signals()).find(test), what, timeout);
+    // The audio is back: a second of packets after `at`.
+    const heardAfter = (at, timeout = 30000) => until(() => packets(0).filter((l) => l.at > at).length > 50, "audio after the fault", timeout);
+    // A bot that has played `track` for six seconds: pion has given up a STUN
+    // server that does not answer by then (it restarts ICE only after that).
+    let from = 0;
+    const playing = async (track = "t60L044R088") => {
+      for (const f of readdirSync(pages)) if (f.endsWith(".pages")) rmSync(join(pages, f));
+      from = ear.lines.length;
+      const r = await play(track);
+      if (r.status !== 200) throw new Error(`play: ${r.status} ${r.text}`);
+      await until(() => packets(from).length > 300, "audio");
+      logs();
+    };
+    const inject = (message) => ctl("inject", { b64: message.toString("base64") });
+    const leave = (action, reason = 0) => bytes(8, Buffer.concat([...(reason ? [number(2, reason)] : []), ...(action ? [number(3, action)] : [])]));
+    // What was dialled and sent, and what came, each in its order. Tokens
+    // and sids by what they are the same as.
+    const told = (log, before) => {
+      const sids = new Map([[before.sid, "the bot"], [before.track, "the track"], ["", ""]]), tokens = new Map([[before.token, "first"]]);
+      const name = (map, v, kind) => { if (v === null || v === undefined) return null; if (!map.has(v)) map.set(v, `${kind} ${map.size}`); return map.get(v); };
+      const line = (e) => {
+        if (e.name === "dial") return `dial${e.resume ? ` resume=${e.resume} sid=${name(sids, e.sid, "sid")}` : ""} token=${name(tokens, e.token, "token")}`;
+        if (e.name === "http") return `${e.path} token=${name(tokens, e.token, "token")}`;
+        if (e.name === "refresh_token" || e.name === "room_moved") return `${e.name} ${name(tokens, e.token, "token")}`;
+        if (e.name === "offer" || e.name === "answer") return `${e.name} ${(e.sections ?? []).join(", ")}${e.audio ? ` (${e.audio.direction})` : ""}`;
+        if (e.name === "leave") return `leave reason=${e.reason} action=${e.action}`;
+        if (e.name === "track_published") return `track_published ${name(sids, e.sid, "track")}`;
+        if (e.name === "sync_state") {
+          const sd = (d) => (d ? `${d.type} ${d.sdp.split("\r\nm=").slice(1).map((s) => `${s.split(" ")[0]} ${s.match(/\r\na=mid:(\S+)/)?.[1]}`).join(", ")}` : null);
+          return { sync_state: e.fields, offer: sd(e.offer), answer: sd(e.answer), subscription: { sids: e.subscription.sids.length, subscribe: e.subscription.subscribe }, channels: e.channels, disabled: e.disabled.length,
+            tracks: e.tracks.map((t) => ({ cid: t.cid ? "set" : "", sid: name(sids, t.sid, "track"), info: t.info })) };
+        }
+        return e.name;
+      };
+      // LiveKit sends its own refresh_token before its offer or after it.
+      const skip = ["trickle", "update", "speakers", "quality", "room_update", "track_subscribed", "close", "ping"];
+      // The subscriber's answer is made beside the publisher's messages, in
+      // both servers: before them, between them or after them. LiveKit gives
+      // a bot up at about the time the bot does.
+      const beside = (e) => e.dir === "out" && e.name === "answer";
+      const rows = log.filter((e) => !skip.includes(e.name) && (e.name !== "refresh_token" || e.injected) && !/^field/.test(e.name)).map((e) => ({ ...e, line: line(e) }));
+      return { out: rows.filter((e) => e.dir !== "in" && e.name !== "cut" && !beside(e)).map((e) => e.line), answers: rows.filter(beside).map((e) => e.line),
+        in: rows.filter((e) => e.dir === "in" && (e.injected || e.name !== "leave" || e.reason !== 14)).map((e) => (e.injected ? `(injected) ${e.line}` : e.line)) };
+    };
+    // One fault while a song plays. `fault` breaks something and waits for
+    // what has to come of it; then the audio is followed for two seconds.
+    const recovery = async (name, fault, { gaps = false, heard = true, lost = [0, 100], silence = [0, 2500], next = null } = {}) => {
+      await playing();
+      if (next) await play(next);
+      const p = await bot();
+      const first = (await signals()).filter((e) => e.name === "dial").pop();
+      const before = { sid: p.sid, track: p.tracks[0].sid, token: first.token };
+      const offset = h.log().length;
+      const ended = () => h.log().slice(offset).split("\n").filter((l) => l.includes("bot disconnected")).length;
+      await step(name, async () => {
+        const t0 = Date.now();
+        const extra = (await fault({ p, before, t0, ended })) ?? {};
+        if (heard) await heardAfter(Date.now());
+        await sleep(1000);
+        const { log } = await ctl("log"), { media } = await ctl("media");
+        raw(`${name}: from the fault, ms`, log.filter((e) => !["trickle", "speakers", "quality", "ping"].includes(e.name)).map((e) => `${e.t - t0} ${e.dir ?? ""} ${e.name}`));
+        // Not the few packets that were on their way.
+        const streams = Object.values(media).filter((s) => s.n > 5).sort((a, b) => a.first - b.first);
+        raw(`${name}: the bot's RTP, from the fault`, streams.map((s) => ({ n: s.n, first: s.first - t0, last: s.last - t0, gap: s.gap, gapFrom: s.before - t0 })));
+        const pubs = publications(ear.lines.slice(from)), runs = readRuns(pages);
+        // The song that nobody heard before it was started again; how much of
+        // it ffmpeg wrote is what the pipe takes.
+        const unheard = next ? runs.findIndex((r, i) => i > 0 && runs[i + 1] && r.audio.every((x, k) => (runs[i + 1].audio[k]?.sha ?? x.sha) === x.sha)) : -1;
+        const f = follow(pubs, runs.filter((r, i) => i !== unheard), gaps);
+        const holes = pubs.flat().sort((a, b) => a.at_us - b.at_us).map((x, i, all) => (i ? (x.at_us - all[i - 1].at_us) / 1000 : 0));
+        const missing = f.played.reduce((a, c) => a + (c.lost ?? 0), 0);
+        const lines = h.log().slice(offset);
+        raw(`${name}: pages lost`, missing);
+        raw(`${name}: server log`, lines.split("\n").filter((l) => /lksdk|resum|restart|reconnect|disconnect|via_stdlog|musicbot/i.test(l)).map((l) => mask(l).slice(0, 400)).slice(0, 80));
+        const hd = headers(pubs);
+        return { ...extra, signal: told(log, before), problem: f.problem, publications: pubs.length, runs: new Set(f.played.map((c) => c.run)).size, streams: streams.length,
+          kids: hd.e2ee.kids, everyIvNew: hd.e2ee.everyIvNew, streamsPerPublication: hd.streamsPerPublication,
+          pagesLost: missing >= lost[0] && missing <= lost[1] ? lost.join(" to ") : missing, silence: between(`${name}: the longest silence heard`, Math.round(Math.max(...holes)), ...silence),
+          botDisconnected: ended(), bot: botView(await bot()) };
+      }, 300);
+      // Whether Resume's own frame shows the song still queued or already
+      // taken is a race with the play loop, in both servers.
+      out[name].frames = out[name].frames.filter((f) => !/^state active.* waiting /.test(f));
+      await ctl("set", {});
+      await stop();
+      // LiveKit has forgotten the bot before the next one joins.
+      await until(async () => (await bot()) === null, "end of the bot", 40000);
+    };
+    // A token for the same participant, as LiveKit hands one out.
+    const renewed = (p) => {
+      const now = Math.floor(Date.now() / 1000);
+      const claims = `${b64url({ alg: "HS256", typ: "JWT" })}.${b64url({ iss: LK_KEY, sub: p.identity, name: p.name, nbf: now - 5, exp: now + 900, video: { roomJoin: true, room: "s1:v1", canPublish: true, canSubscribe: true, canPublishData: true } })}`;
+      return `${claims}.${createHmac("sha256", LK_SECRET).update(claims).digest("base64url")}`;
+    };
+    const cut = async () => { await ctl("cut"); await signal((e) => e.dir === "out" && e.name === "sync_state", "SyncState"); };
+
+    if (wanted("recovery")) {
+      const only = process.env.MUSIC_FAILURES_ONLY;
+      const run = async (name, ...rest) => { if (!only || only.split(",").includes(name)) await recovery(name, ...rest); };
+      await run("socketCut", cut);
+      await run("leaveResume", async () => { await inject(leave(1)); await signal((e) => e.dir === "out" && e.name === "sync_state", "SyncState"); });
+      const republished = () => signal((e) => e.name === "track_published", "publication", 60000);
+      await run("leaveReconnect", async () => { await inject(leave(2)); await republished(); });
+      // The resume is answered with a Leave, before anything else: the full
+      // reconnect follows. Then the same after another first message, with
+      // which the bot has resumed.
+      await run("leaveAnswersTheResume", async () => {
+        await ctl("set", { rules: [{ dir: "in", field: 19, action: "hold" }] });
+        await ctl("cut");
+        await signal((e) => e.dir === "in" && e.name === "reconnect", "reconnect answer");
+        await inject(leave(2));
+        await ctl("release");
+        await republished();
+      });
+      await run("leaveAfterTheResume", async () => {
+        await ctl("set", { rules: [{ dir: "in", field: 19, action: "drop" }] });
+        await ctl("cut");
+        await signal((e) => e.dir === "in" && e.name === "reconnect", "reconnect answer");
+        await inject(leave(2));
+        await republished();
+      });
+      // DISCONNECT: the bot is gone, the service brings a paused one back,
+      // and the song goes on when somebody asks for it.
+      const resumes = async () => {
+        await until(() => take().some((f) => state(f)?.is_paused), "paused bot", 30000);
+        await until(async () => (await signals()).filter((e) => e.name === "track_published").length, "publication", 30000);
+        await sleep(1000);
+        const waits = botView(await bot())?.tracks ?? null;
+        const r = await send("POST", "resume", undefined, "alice"), answer = [r.status, r.json?.error ?? null];
+        await heardAfter(Date.now());
+        return { waits, answer };
+      };
+      const newRun = { gaps: true, lost: [0, 200], silence: [1000, 12000] };
+      await run("leaveDisconnect", async () => { await inject(leave(0, 5)); return resumes(); }, newRun);
+      // A resume is over at once (the connections still count as connected),
+      // so the bot waits here for the offer of a full reconnect. The Leave
+      // reports the end, and so does the recovery worker when it gives up.
+      await run("leaveDisconnectWhileRestarting", async ({ ended }) => {
+        await ctl("set", { rules: [{ dir: "in", field: 3, action: "hold" }] });
+        await inject(leave(2));
+        await signal((e) => e.dir === "in" && e.name === "offer", "offer");
+        await sleep(300);
+        await inject(leave(0, 5));
+        await ctl("set", {});
+        const r = await resumes();
+        for (const end = Date.now() + 12000; Date.now() < end && ended() < 2; await sleep(100));
+        return r;
+      }, newRun);
+      // The 45 s watchdog ends the song before the recovery gives up; the
+      // next one is what is brought back.
+      await run("everyDialRefused", async ({ t0, ended }) => {
+        await ctl("set", { refuse: true });
+        await ctl("cut");
+        await until(ended, "end", 120000);
+        const at = (await signals()).filter((e) => e.name === "refused").map((e) => e.t);
+        raw("everyDialRefused: dials, ms", at.map((t) => t - t0));
+        raw("everyDialRefused: gave up after, ms", Date.now() - t0);
+        await ctl("set", {});
+        return { gaveUpAfter: between("everyDialRefused: gave up", Date.now() - t0, 60000, 64000), ...(await resumes()) };
+      }, { ...newRun, silence: [55000, 80000], next: "t60L066R088" });
+      await run("refreshedToken", async ({ p }) => { await inject(bytes(16, renewed(p))); await sleep(200); await cut(); });
+      await run("movedRoomsToken", async ({ p }) => {
+        const info = Buffer.concat([bytes(1, p.sid), bytes(2, p.identity), number(3, 2), bytes(4, Buffer.concat([bytes(1, p.tracks[0].sid), bytes(3, "music")]))]);
+        await inject(bytes(24, Buffer.concat([bytes(1, bytes(2, "s1:v1")), bytes(2, renewed(p)), bytes(3, info)])));
+        await sleep(200);
+        await cut();
+      });
+      // The media is cut and the signal stays: shorter than ICE takes to
+      // notice, until it has noticed, until it has failed.
+      for (const [name, ms, lost, silence, back] of [["mediaCutFor3s", 3000, [100, 250], [2800, 4500], false], ["mediaCutFor8s", 8000, [100, 500], [7500, 12000], false], ["mediaCutFor40s", 40000, [100, 800], [39000, 60000], true]]) {
+        await run(name, async () => {
+          await ctl("set", { deaf: true });
+          await sleep(ms);
+          await ctl("set", {});
+          if (back) await republished();
+        }, { gaps: true, lost, silence });
+      }
+      // Everything stands still: LiveKit's process is paused. The listener
+      // loses its connection too, so the bot's RTP is watched, and a new
+      // listener has the last word.
+      const pausable = process.env.MUSIC_FAILURES_LIVEKIT_CONTAINER;
+      if (pausable) await run("serverPausedFor21s", async () => {
+        spawnSync("docker", ["pause", pausable]);
+        await sleep(21000);
+        spawnSync("docker", ["unpause", pausable]);
+        const t1 = Date.now(), sent = async () => Object.values((await ctl("media")).media).reduce((a, s) => a + s.n, 0), before = await sent();
+        await until(async () => (await sent()) > before + 50, "RTP after the pause", 60000);
+        const backAfter = between("serverPausedFor21s: a second of RTP after", Date.now() - t1, 0, 20000);
+        await ear.quit();
+        ear = await joined();
+        from = 0;
+        return { backAfter };
+      }, { gaps: true, lost: [0, 1500], silence: [0, 200] });
+    }
+
+    if (wanted("cycles")) {
+      // Thirty faults in one process: what stays behind.
+      const count = () => JSON.parse(spawnSync("powershell", ["-NoProfile", "-Command", `$p = Get-Process -Id ${h.proc().pid}; @{ threads = $p.Threads.Count; handles = $p.HandleCount; mb = [math]::Round($p.PrivateMemorySize64 / 1MB, 1) } | ConvertTo-Json -Compress`], { encoding: "utf8" }).stdout);
+      const n = Number(process.env.MUSIC_FAILURES_CYCLES ?? 30);
+      await playing("t60L044R088");
+      for (const t of ["t60L066R088", "t60L088R132", "t60L044R132"]) await play(t);
+      await sleep(3000);
+      const counts = [count()];
+      let resumed = 0, republished = 0;
+      const faults = [];
+      for (let i = 0; i < n; i++) {
+        await ctl("clear");
+        faults.push({ at: Date.now(), kind: i % 2 ? "reconnect" : "resume" });
+        if (i % 2) { await inject(leave(2)); await signal((e) => e.name === "track_published", `publication ${i}`); republished++; }
+        else { await cut(); resumed++; }
+        await heardAfter(Date.now());
+        if (i % 10 === 9) { await sleep(3000); counts.push(count()); }
+      }
+      await sleep(20000);
+      counts.push(count());
+      raw("cycles: before, every ten, 20 s after", counts);
+      const f = follow(publications(ear.lines.slice(from)), readRuns(pages), true);
+      // Pages nobody heard: within one publication (`seqStep` over 1: sent
+      // and lost on the way; 1: never sent) or between two.
+      raw("cycles: pages lost", f.played.flatMap((c, i) => {
+        if (!c.lost) return [];
+        const before = f.played[i - 1], last = before.packets.at(-1), first = c.packets[0], fault = faults.findLast((x) => x.at <= first.at);
+        return [{ lost: c.lost, samePublication: before.pub === c.pub, seqStep: (first.seq - last.seq) & 0xffff, kind: fault?.kind, afterFault: first.at - (fault?.at ?? 0), silence: first.at - last.at }];
+      }));
+      out.cycles = { resumed, republished, problem: f.problem, publications: new Set(f.played.map((c) => c.pub)).size };
+      await stop();
+      await sleep(15000);
+      raw("cycles: after the bot has left", count());
+    }
+    await ear.quit();
   }
 } catch (e) {
   out.failed = String(e?.stack ?? e);

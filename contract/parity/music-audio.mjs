@@ -61,7 +61,7 @@
 // nothing here may fetch from the network). Both servers resolve
 // www.youtube.com through the system resolver before a track plays (their
 // URL guard); that lookup is the only thing that leaves this machine.
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import dns from "node:dns/promises";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -69,6 +69,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { open } from "./harness.mjs";
+import { listen, silent } from "./music-listener.mjs";
 import { afterLeave, follow, headers, pacing, publications, readRuns, rounded } from "./music-packets.mjs";
 import { wsClients } from "./wsclient.mjs";
 
@@ -162,61 +163,11 @@ const botView = (p) => (p === null ? null : {
 });
 
 // ---- the listener
-function listener(token, passphrase, index) {
-  const args = [LK, token, passphrase, String(index)], stdio = ["pipe", "pipe", "inherit"];
-  const child = container
-    ? spawn("docker", ["exec", "-i", "-e", "MUSIC_AUDIO_LISTENER_RAW", container, `${tools}/music-subscriber`, ...args], { stdio })
-    : spawn(join(tools, "music-subscriber.exe"), args, { stdio });
-  const lines = [];
-  let buf = "";
-  child.stdout.on("data", (d) => {
-    buf += d.toString("utf8");
-    for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) {
-      const text = buf.slice(0, i).trim();
-      if (text) lines.push({ ...JSON.parse(text), at: Date.now() });
-    }
-  });
-  const api = {
-    lines,
-    send: (v) => child.stdin.write(`${JSON.stringify(v)}\n`),
-    mark: (label) => api.send({ cmd: "mark", label }),
-    audio: () => lines.filter((l) => l.ev === "audio"),
-    last: () => { const a = api.audio(); return a[a.length - 1] ?? null; },
-    // Waits until the last heard window satisfies `test`.
-    async until(test, what, timeout = 20000) {
-      for (const end = Date.now() + timeout; Date.now() < end; await sleep(20)) {
-        const l = api.last();
-        if (l && test(l)) return l;
-      }
-      throw new Error(`listener: timed out waiting for ${what}`);
-    },
-    async event(test, what, timeout = 15000) {
-      for (const end = Date.now() + timeout; Date.now() < end; await sleep(20)) {
-        const l = lines.find(test);
-        if (l) return l;
-      }
-      throw new Error(`listener: no ${what}`);
-    },
-    // The track went quiet: a second of silence, or no audio at all.
-    async quiet(what, timeout = 20000) {
-      for (const end = Date.now() + timeout; Date.now() < end; await sleep(50)) {
-        const a = api.audio();
-        const tail = a.slice(-10);
-        if (tail.length === 10 && tail.every(silent)) return;
-        if (a.length && Date.now() - a[a.length - 1].at > 1000) return;
-      }
-      throw new Error(`listener: timed out waiting for ${what}`);
-    },
-    async stats(label) {
-      api.send({ cmd: "stats", label });
-      return api.event((l) => l.ev === "stats" && l.label === label, `stats ${label}`);
-    },
-    async quit() { if (child.exitCode !== null) return; try { api.send({ cmd: "quit" }); } catch {} await sleep(500); child.kill(); },
-  };
-  return api;
-}
+const listener = (...args) => {
+  const all = [LK, args[0], args[1], String(args[2])];
+  return container ? listen("docker", ["exec", "-i", "-e", "MUSIC_AUDIO_LISTENER_RAW", container, `${tools}/music-subscriber`, ...all]) : listen(join(tools, "music-subscriber.exe"), all);
+};
 const tones = (l) => (l.l_hz === null && l.r_hz === null ? null : `${l.l_hz}/${l.r_hz}`);
-const silent = (l) => l.l_db < -60 && l.r_db < -60;
 // Runs of windows that carry the same track without a jump in position.
 // Position slots are 100 ms and a window can straddle two, so neighbours
 // may differ by 0, 1 or 2 slots.

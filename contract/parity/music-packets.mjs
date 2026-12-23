@@ -53,7 +53,13 @@ export function publications(lines) {
 // every other run begins at its first page, and no page is missing,
 // repeated or changed. A run may end before its last page only by what the
 // caller did (skip, seek, stop), which is the caller's to check (`left`).
-export function follow(pubs, runs) {
+//
+// A bot that lost its connection publishes a new track and goes on in the
+// same run: a publication that begins with a later page of the run before it
+// continues it, and `lost` counts the pages in between. With `gaps`, pages
+// may be missing inside a publication as well (its media was cut). An
+// earlier page is never taken: nothing is played twice.
+export function follow(pubs, runs, gaps = false) {
   const played = [];
   let r = -1;
   for (const [pub, packets] of pubs.entries()) {
@@ -61,6 +67,15 @@ export function follow(pubs, runs) {
     for (const [i, p] of packets.entries()) {
       if (p.sha === null || p.sha === undefined) return { played, problem: `packet ${i} of publication ${pub} was never decrypted (kid ${p.kid})` };
       if (cur && runs[cur.run].audio[cur.end]?.sha === p.sha) { cur.end++; cur.packets.push(p); continue; }
+      const before = played[played.length - 1];
+      if (before && before.run === r && (cur === null || gaps)) {
+        const next = runs[r].audio.findIndex((x, n) => n >= before.end && x.sha === p.sha);
+        if (next >= 0) {
+          cur = { run: r, pub, start: next, end: next + 1, lost: next - before.end, packets: [p] };
+          played.push(cur);
+          continue;
+        }
+      }
       r++;
       const pages = runs[r]?.audio ?? [];
       const start = cur === null ? pages.findIndex((x) => x.sha === p.sha) : pages[0]?.sha === p.sha ? 0 : -1;
@@ -72,7 +87,7 @@ export function follow(pubs, runs) {
       played.push(cur);
     }
   }
-  for (const c of played) c.left = runs[c.run].audio.length - c.end;
+  for (const [i, c] of played.entries()) c.left = played[i + 1]?.run === c.run ? 0 : runs[c.run].audio.length - c.end;
   if (r + 1 < runs.length) return { played, problem: `run ${r + 1} never reached the listener` };
   return { played, problem: null };
 }
