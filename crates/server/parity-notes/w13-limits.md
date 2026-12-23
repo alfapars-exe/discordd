@@ -54,6 +54,7 @@ A pool wait that ran out is now logged as `context deadline exceeded`
 | the 5 s of presence and typing callbacks (`init_callbacks.go`): the read in flight is logged as failed | the callback ends without a record (`hub/presence.rs`, `hub/inbound.rs`) | log only |
 | the AFK sweep's 10 s (`voice_lifecycle.go:856`): the read in flight fails, the users found so far are still removed | the pass is dropped (`voice/lifecycle.rs`) | they are removed by the next pass, 30 s later |
 | the 10 s of a server mute attempt (`voice_lifecycle.go:597`) are logged by the call in flight | dropped silently when muting; retried alike when unmuting | log only |
+| pgx cancels a statement on the server when its limit passes | where the limit is a plain timeout, the statement is only abandoned: the two mails, `audit.rs`, `admin/applog.rs`, the channel recovery at the start. The session writer and the workers cancel it (`export/pgcancel.rs`) | once the lock clears, a mail, an audit entry or a log row that was reported as failed is written after all; the recovery is a transaction and rolls back |
 | the voice access recheck (`voice_state.go:1023`) takes a connection of its own | it can run on its caller's (`bulk_perms`) | past the limit, the caller's next statement waits for the old answer |
 | `queue_wake.go`: a lost LISTEN connection is opened again after the back-off, 1 s doubling to 32 s | sqlx opens it at once, then the same back-off (`hub/waker.rs`) | a little sooner |
 | the pool wait: the request's context | 30 s (`WAIT_LIMIT`; `w13-pg-pem.md`) | |

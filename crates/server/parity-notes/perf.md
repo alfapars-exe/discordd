@@ -98,7 +98,7 @@ One statement is left out of the comparison. `ValidateSession` writes
 `last_active_at` at most once a minute per session. Go queues that write
 for a background writer (`auth_session_touch_writer.go`), and Rust sends it
 from the gate, after the session read and before the user read. This
-predates the branch.
+predates the branch. (Since `w13-limits.md` Rust queues it too.)
 
 ### Measured
 

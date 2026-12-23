@@ -69,7 +69,7 @@ drives `linger::Handle`, which is `http.Server.Shutdown` / `Close`. The
 | `hub.Shutdown()` and its "hub shut down" line | `hub::shutdown()`; the line carries `connections_closed` |
 | `srv.Shutdown(5 s)`; on error the "HTTP shutdown deadline exceeded" warning and `srv.Close()` | `http.shutdown(5 s)`, the same warning (it reaches app_logs), `http.close()` |
 | `stopChannelDelivery`, `stopDMDelivery`, `stopDMUploadCleanup` | the three tasks, in order |
-| `stopSessionTouches()` | nothing is queued. A session's last-active time is written inside its request, before the answer (`auth/repo.rs`). |
+| `stopSessionTouches()` | `auth::touch::stop`: the queued last-active times are written, five seconds at most (`w13-limits.md`). |
 | `stopVoiceUsageProducers()` | `voice::shutdown_usage_producers()` waits for the usage credits still being written |
 | `stopVoiceSessions()` | `voice::shutdown()`: every remaining session is credited and evicted (LiveKit `RemoveParticipant`, one "removeParticipant: …" line each) |
 | `stopVoiceUsageDelivery()` | its task |
