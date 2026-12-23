@@ -1217,7 +1217,7 @@ impl Service {
                 "music extraction is busy, try again shortly",
             ));
         }
-        let extracted = metadata::extract(url, user_id, &requester).await;
+        let extracted = metadata::extract(&call.ctx, url, user_id, &requester).await;
         self.extract_slots.fetch_sub(1, Ordering::SeqCst);
         let parsed = extracted.map_err(|e| e.wrap("yt-dlp extraction failed"))?;
         let (tracks, skipped) = (parsed.tracks, parsed.saw_skipped);
@@ -2765,10 +2765,11 @@ impl Service {
         let guard_started = std::time::Instant::now();
         // The guard's context ends with the music lifetime, whose end is
         // looked at below, whatever the guard said.
-        let guard = tokio::select! {
-            r = metadata::validate_url_network(&track.url, GUARD_TIMEOUT) => r,
-            _ = self.lifetime.cancelled() => Ok(()),
+        let ctx = CallerCtx {
+            cancel: self.lifetime.clone(),
+            deadline: None,
         };
+        let guard = metadata::validate_url_network(&ctx.within(GUARD_TIMEOUT), &track.url).await;
         let guard_timed_out = guard_started.elapsed() >= GUARD_TIMEOUT;
         let picked = {
             let st = bot.st();

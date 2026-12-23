@@ -79,6 +79,15 @@ impl CallerCtx {
         }
     }
 
+    /// context.WithTimeout(ctx, d).
+    pub(super) fn within(&self, d: Duration) -> CallerCtx {
+        let end = tokio::time::Instant::now() + d;
+        CallerCtx {
+            cancel: self.cancel.clone(),
+            deadline: Some(self.deadline.map_or(end, |have| have.min(end))),
+        }
+    }
+
     /// ctx.Err(): None while the context is live.
     pub fn err(&self) -> Option<CtxErr> {
         if self.cancel.is_cancelled() {

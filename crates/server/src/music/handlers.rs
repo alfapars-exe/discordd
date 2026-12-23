@@ -573,7 +573,7 @@ pub fn search(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             );
         }
         crate::linger::set_write_deadline(&ctx.request, SEARCH_WRITE_DEADLINE);
-        match metadata::search(query).await {
+        match metadata::search(&Default::default(), query).await {
             Ok(tracks) => goresp::success(
                 StatusCode::OK,
                 &format!("{{\"results\":{}}}", tracks_json(&tracks, false)),
