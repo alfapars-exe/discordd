@@ -22,10 +22,11 @@
 //! server: its statement is cancelled and its connection closed, as pgx
 //! does when a context ends.
 
-use super::pgcancel::{Session, settle};
+use super::pgcancel::{Session, ended, settle};
 use crate::gojson::{Value, field_index, parse_document};
 use crate::goresp::json_string;
 use crate::gotime::{now_nanos, rfc3339_nanos};
+use crate::shutdown::Cancel;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use std::collections::{HashMap, HashSet};
@@ -109,11 +110,26 @@ pub fn ensure_storage(upload_dir: &str, archive_dir: &str) -> R<()> {
     if upload_dir.trim().is_empty() || archive_dir.trim().is_empty() {
         return Err("upload and export directories are required".into());
     }
-    std::fs::create_dir_all(archive_dir).map_err(|e| format!("create export directory: {e}"))?;
+    // The *PathError text of os.MkdirAll, with its modes.
+    crate::ops::backup::mkdir_all(Path::new(archive_dir), 0o700)
+        .map_err(|e| format!("create export directory: {e}"))?;
     let info = std::fs::symlink_metadata(archive_dir)
         .map_err(|e| format!("stat export directory: {e}"))?;
     if !info.is_dir() || info.file_type().is_symlink() {
         return Err("export directory must be a real directory".into());
+    }
+    // One that was there before is closed to others too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(archive_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| {
+                format!(
+                    "restrict export directory permissions: chmod {archive_dir}: {}",
+                    crate::ops::backup::os_text(&e)
+                )
+            },
+        )?;
     }
     let abs = |p: &str| -> PathBuf {
         let p = std::path::absolute(p).unwrap_or_else(|_| PathBuf::from(p));
@@ -629,25 +645,57 @@ impl Archive {
         !self.upload_dir.is_empty() && !self.archive_dir.is_empty()
     }
 
-    /// StartPendingArchives.
-    pub async fn start_pending(self: &Arc<Self>) -> R<()> {
+    /// StartPendingArchives. The lease recovery has five seconds of the
+    /// caller's context, whose own `deadline` may come first.
+    pub async fn start_pending(self: &Arc<Self>, deadline: Option<tokio::time::Instant>) -> R<()> {
         if !self.configured() {
             return Ok(());
         }
         ensure_storage(&self.upload_dir, &self.archive_dir)?;
-        let mut sess = Session::new(&self.pool);
-        let recovered = tokio::time::timeout(
-            Duration::from_secs(5),
-            self.recover_expired_leases(&mut sess),
-        )
-        .await
-        .ok();
-        match settle(recovered, sess) {
-            Some(r) => r?,
-            None => return Err("context deadline exceeded".into()),
-        }
+        let five = tokio::time::Instant::now() + Duration::from_secs(5);
+        let bound = deadline.map_or(five, |d| d.min(five));
+        self.bounded(Some(bound), async |sess| {
+            self.recover_expired_leases(sess).await
+        })
+        .await?;
         self.kick();
         Ok(())
+    }
+
+    /// A step on a session of its own under a context that ends at
+    /// `deadline` (never, without one). When that comes first, the statement
+    /// in flight is cancelled on the server and the error is Go's: the
+    /// driver's text, or, when the step had no connection yet, that of the
+    /// transaction every step here begins with (database/tx.go:55-58).
+    async fn bounded(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        step: impl AsyncFnOnce(&mut Session) -> R<()>,
+    ) -> R<()> {
+        let mut sess = Session::new(&self.pool);
+        let mut background = Cancel::never();
+        let out = tokio::select! {
+            biased;
+            ended = ended(&mut background, deadline) => Err(ended),
+            done = step(&mut sess) => Ok(done),
+        };
+        match out {
+            // It ran to its end, an error included: the connection is fine.
+            Ok(done) => {
+                sess.finish();
+                done
+            }
+            Err(ended) => {
+                let in_flight = sess.holds();
+                sess.abort();
+                let text = ended.text(in_flight);
+                Err(if in_flight || !self.configured() {
+                    text
+                } else {
+                    format!("failed to begin transaction: {text}")
+                })
+            }
+        }
     }
 
     /// kickArchiveWorker: at most one worker; a pending job committed while
@@ -1143,8 +1191,7 @@ impl Archive {
             ".tmp-{job_id}-{generation}-{}.zip",
             u32::from_str_radix(&crate::auth::repo::random_hex(4), 16).unwrap_or(0)
         ));
-        let file = std::fs::OpenOptions::new()
-            .write(true)
+        let file = crate::gofs::private_file()
             .create_new(true)
             .open(&tmp)
             .map_err(|e| format!("create export archive: {e}"))?;
@@ -1412,11 +1459,15 @@ impl Archive {
         self.remove_stale(sess).await
     }
 
-    /// PurgeExpired. Its callers give it no bound (the start, and the
-    /// hourly sweep under the process's context), so nothing aborts it.
-    pub async fn purge_expired(&self) -> R<()> {
-        let mut sess = Session::new(&self.pool);
-        let sess = &mut sess;
+    /// PurgeExpired. The start gives it no bound; the hourly sweep gives it
+    /// what is left of its minute, and past that the statement in flight is
+    /// cancelled on the server. A stop does not end it (maintenance.rs).
+    pub async fn purge_expired(&self, deadline: Option<tokio::time::Instant>) -> R<()> {
+        self.bounded(deadline, async |sess| self.purge_expired_on(sess).await)
+            .await
+    }
+
+    async fn purge_expired_on(&self, sess: &mut Session) -> R<()> {
         if self.configured() {
             ensure_storage(&self.upload_dir, &self.archive_dir)?;
             self.recover_expired_leases(sess).await?;
@@ -2064,6 +2115,17 @@ mod tests {
         assert!(ensure_storage(up.to_str().unwrap(), ex.to_str().unwrap()).is_err());
         assert!(ensure_storage(up.to_str().unwrap(), base.join("ex").to_str().unwrap()).is_ok());
         assert!(ensure_storage("", "x").is_err());
+        // Owner only, also when it was there with wider bits
+        // (sqlite_data_export_archive.go:149-163).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let made = base.join("ex");
+            assert_eq!(crate::gofs::mode_of(&made), 0o700);
+            std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(ensure_storage(up.to_str().unwrap(), made.to_str().unwrap()).is_ok());
+            assert_eq!(crate::gofs::mode_of(&made), 0o700);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

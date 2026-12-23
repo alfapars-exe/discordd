@@ -2,9 +2,10 @@
 //
 // The harness ends servers with taskkill /F, which is no stop at all. Here
 // the server runs under tools/ctrlrun.rs, which gives it a console of its
-// own and raises a console control event at that console only: CTRL_BREAK
-// or CTRL_C. Go's runtime turns both into os.Interrupt, the signal main.go
-// waits for; the unix signals (SIGINT, SIGTERM) cannot be raised here.
+// own and raises a console control event at that console only: CTRL_BREAK,
+// CTRL_C, or CTRL_CLOSE (by closing it). Go's runtime turns the first two
+// into os.Interrupt and the third into SIGTERM, the signals main.go waits
+// for; the unix signals themselves cannot be raised here.
 //
 // Each scenario starts the server, sets a situation up, raises the event
 // and records what the stop does:
@@ -44,6 +45,34 @@
 //   collector   a metrics collection hanging on its first Hetzner request
 //               (through a proxy that never answers): the stop does not
 //               wait for it, and the worker ends without its "stopped" line
+//   collectorStatements  the first collection's insert, then its purge,
+//               held on a lock when the stop comes: the record Go logs for
+//               the cancelled statement and its app_logs row, and whether
+//               the statement still lands once the lock is released
+//   workerBatches  a message reminder's claim and a channel notification
+//               batch's commit, held on locks: once until their own bounds
+//               end (10 s and 15 s), and then again when the stop comes.
+//               The records the workers log for the batch cut by each (the
+//               driver's text, failBatch's "(also failed to schedule retry:
+//               ...)"), their app_logs rows, and the rows once released
+//   deliveries  the channel and the DM outbox workers, each cut between an
+//               event's claim and its acknowledgement: once by the tick's
+//               ten seconds, then by the stop. The records each logs, their
+//               app_logs rows and the outbox rows
+//   emailBatch  an e-mail batch of two jobs, cut by the stop inside the
+//               first job's eligibility read: the "batch incomplete" record
+//               with one joined text per job, and the job rows
+//   maintenanceSweep  the hourly sweep, held in its expired-export purge.
+//               "held": the stop comes and the process exits while the
+//               purge still waits; the DELETE is not cancelled and lands
+//               once the lock is released. "released": the lock goes during
+//               the drain, and the sweep goes on to its next steps while the
+//               server stops. "bound": the sweep's own minute ends first:
+//               the records of the statement it cut and of every later step
+//   close       CTRL_CLOSE_EVENT (the console closed), raised by closing
+//               the server's own pseudoconsole (ctrlrun with CTRLRUN_PTY=1)
+// CTRL_LOGOFF_EVENT and CTRL_SHUTDOWN_EVENT are not raised: Windows sends
+// them only on a real logoff or shutdown, to every process of the session.
 // Run once per server and diff.
 // Usage: node contract/parity/shutdown.mjs <server-exe> <port>
 //   The fakes listen on <port>+2 (LiveKit) and <port>+3 (proxy).
@@ -253,7 +282,7 @@ try {
     for (let i = 0; i < 100 && !lockOut.includes("locked"); i++) await sleep(100);
     alice.send({ op: "voice_join", d: { channel_id: "v1", is_muted: false, is_deafened: false } });
     await sleep(1000);
-    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
+    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
     alice.take();
     const fresh = async (path, headers = {}) => {
       const extra = Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join("");
@@ -296,13 +325,13 @@ try {
     for (let i = 0; i < 100 && !lockOut.includes("locked"); i++) await sleep(100);
     alice.send({ op: "voice_join", d: { channel_id: "v1", is_muted: false, is_deafened: false } });
     await sleep(1000);
-    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
+    const held = q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
     alice.take();
     const r = await stopWith("break", async (t0) => {
       // The write started about a second before the event; its five
       // seconds end about four seconds into the stop.
       await sleep(8000);
-      const waitingAt8s = q(`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
+      const waitingAt8s = q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'UPDATE servers SET last_voice_activity%'`);
       return { waitingAt8s, releasedAt: Date.now() - t0 };
     });
     locker.stdin.end("ROLLBACK;\n\\q\n");
@@ -471,6 +500,268 @@ try {
     const rows = JSON.parse(anon(q(`SELECT coalesce(json_agg(t), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE message = 'hetzner API error') t`) || "[]"));
     out.collector = { exit: r.exit, records: r.records, connectInFlight: inFlight, quick: r.end.ms < 4000,
       proxyConnectionsClosed: proxied.filter((p) => p.line).every((p) => p.closedAt !== null), appLogRows: rows };
+  }
+
+  // ================= the collector's statements cut off by the stop =================
+  // The first collection's insert, then (in a second run) its purge, waits
+  // for a lock another session holds; the stop cancels the collector. Go
+  // logs the failed statement ("insert failed" / "purge failed", with the
+  // driver's "context canceled"), and the statement is cancelled on the
+  // server: once the lock is released it has not landed.
+  {
+    const LKENV = { LIVEKIT_URL: LK, LIVEKIT_API_KEY: "devkey", LIVEKIT_API_SECRET: "devsecret-0123456789abcdef0123456789", ALLOW_LIVEKIT_INSTANCE_CREATION: "true" };
+    q(`UPDATE livekit_instances SET hetzner_server_id=''`);
+    const db = q(`SELECT current_database()`);
+    const locker = (sql) => {
+      const p = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", db, "-At"], { stdio: ["pipe", "pipe", "ignore"] });
+      const closed = new Promise((res) => p.on("close", res));
+      let outText = "";
+      p.stdout.on("data", (d) => { outText += d; });
+      p.stdin.write(`${sql}\nSELECT 'locked';\n`);
+      return { ready: async () => { for (let i = 0; i < 100 && !outText.includes("locked"); i++) await sleep(100); return outText.includes("locked"); },
+        release: async () => { p.stdin.end("ROLLBACK;\n\\q\n"); await closed; } };
+    };
+    const waitingFor = (prefix) => q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND regexp_replace(query, '\\s+', ' ', 'g') ILIKE '%${prefix}%'`);
+    const untilWaiting = async (prefix) => { let n = "0"; for (let i = 0; i < 100 && n === "0"; i++) { n = waitingFor(prefix); if (n === "0") await sleep(100); } return n; };
+    const appRows = (msg) => JSON.parse(anon(q(`SELECT coalesce(json_agg(t), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE message = '${msg}') t`) || "[]"))
+      .map((x) => ({ ...x, metadata: typeof x.metadata === "string" ? JSON.parse(x.metadata) : x.metadata }));
+    out.collectorStatements = {};
+    for (const step of ["insert", "purge"]) {
+      // A plain start first, so the instance row exists; then the stop.
+      await h.restart(LKENV);
+      await stopWith("break");
+      const inst = q(`SELECT id FROM livekit_instances ORDER BY created_at LIMIT 1`);
+      q(`DELETE FROM livekit_metrics_history`);
+      q(`DELETE FROM app_logs WHERE message IN ('insert failed', 'insert unavailable snapshot failed', 'purge failed')`);
+      let lock;
+      let prefix;
+      if (step === "insert") {
+        lock = locker("BEGIN;\nLOCK TABLE livekit_metrics_history IN SHARE MODE;");
+        prefix = "INSERT INTO livekit_metrics_history";
+      } else {
+        q(`INSERT INTO livekit_metrics_history(instance_id, collected_at) VALUES ('${inst}', now() - interval '40 days')`);
+        lock = locker("BEGIN;\nSELECT id FROM livekit_metrics_history FOR UPDATE;");
+        prefix = "DELETE FROM livekit_metrics_history";
+      }
+      const locked = await lock.ready();
+      await h.restart(LKENV);
+      const waiting = await untilWaiting(prefix);
+      const r = await stopWith("break");
+      const waitingAfterStop = waitingFor(prefix);
+      await lock.release();
+      await sleep(1500);
+      out.collectorStatements[step] = { locked, waiting, exit: r.exit, records: r.records, quick: r.end.ms < 4000, waitingAfterStop,
+        appLogs: [...appRows("insert failed"), ...appRows("insert unavailable snapshot failed"), ...appRows("purge failed")],
+        rows: q(`SELECT count(*)||' rows, '||count(*) FILTER (WHERE collected_at < now() - interval '30 days')||' old' FROM livekit_metrics_history`) };
+    }
+  }
+
+  // ================= worker batches cut by their bound and by the stop =================
+  // The reminder worker runs at once and every 15 s, each run within 10 s;
+  // the notification worker polls (200 ms, doubling while idle), each batch
+  // within 15 s. A due reminder is held FOR UPDATE, so its claim waits; the
+  // server's fence CommitBatch takes (pg_advisory_xact_lock on the server
+  // id) is held, so the commit of a due job waits. (The global write
+  // barrier cannot be held instead: every ordinary write joins it.) At 17 s the reminder's
+  // first run has ended on its bound and its second is waiting, and the
+  // notification's first batch has ended on its bound and its next is
+  // waiting; then the stop. Go: the driver's text for a statement in flight
+  // ("timeout: context deadline exceeded" / "context canceled"), and
+  // failBatch's retry under the ended context fails with ctx.Err().
+  // Whether the statements cut by the stop still wait once the process has
+  // exited is not compared: pgx cancels them from a goroutine the exit can
+  // beat (Go's run showed them still waiting), and so can Rust's task. What
+  // is compared is that neither lands once the locks are released.
+  {
+    const db = q(`SELECT current_database()`);
+    q(`INSERT INTO messages(id,channel_id,user_id,content,created_at) VALUES ('wb1','c0','${id("alice")}','x',${T})`);
+    q(`INSERT INTO channel_message_notification_jobs(message_id,server_id,channel_id,actor_id) VALUES ('wb1','s0','c0','${id("alice")}')`);
+    q(`INSERT INTO message_reminders(id,user_id,source_kind,server_id,channel_id,message_id,due_at,status) VALUES ('wbr1','${id("alice")}','channel','s0','c0','wb1',now() - interval '1 minute','scheduled')`);
+    q(`DELETE FROM app_logs WHERE message IN ('reminder delivery failed', 'channel notification batch failed')`);
+    const p = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", db, "-At"], { stdio: ["pipe", "pipe", "ignore"] });
+    const closed = new Promise((res) => p.on("close", res));
+    let lockOut = "";
+    p.stdout.on("data", (d) => { lockOut += d; });
+    p.stdin.write("SELECT pg_advisory_lock(hashtextextended('s0',0));\nBEGIN;\nSELECT id FROM message_reminders WHERE id = 'wbr1' FOR UPDATE;\nSELECT 'locked';\n");
+    for (let i = 0; i < 100 && !lockOut.includes("locked"); i++) await sleep(100);
+    const waitingFor = (re) => q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND regexp_replace(query, '\\s+', ' ', 'g') ~* '${re}'`);
+    const CLAIM = "UPDATE message_reminders SET status=.delivered.";
+    const FENCE = "pg_advisory_xact_lock\\(hashtextextended";
+    const mark = h.log().length;
+    await h.restart();
+    await sleep(3000);
+    const waitingAt3s = { claim: waitingFor(CLAIM), commit: waitingFor(FENCE) };
+    await sleep(14000);
+    const waitingAt17s = { claim: waitingFor(CLAIM), commit: waitingFor(FENCE) };
+    const beforeStop = stopRecords(h.log().slice(mark));
+    const r = await stopWith("break");
+    p.stdin.end("ROLLBACK;\n\\q\n");
+    await closed;
+    await sleep(1500);
+    const mine = (recs) => recs.filter((x) => /reminder delivery failed|channel notification batch failed/.test(x)).sort();
+    const appRows = JSON.parse(anon(q(`SELECT coalesce(json_agg(t ORDER BY t.message, t.metadata::text), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE message IN ('reminder delivery failed', 'channel notification batch failed')) t`) || "[]"))
+      .map((x) => ({ ...x, metadata: typeof x.metadata === "string" ? JSON.parse(x.metadata) : x.metadata }));
+    out.workerBatches = { locked: lockOut.includes("locked"), waitingAt3s, waitingAt17s, onTheirBound: mine(beforeStop), exit: r.exit, onTheStop: mine(r.records),
+      quick: r.end.ms < 4000, appLogs: appRows,
+      reminder: q(`SELECT status||'|'||(notification_id IS NULL) FROM message_reminders WHERE id='wbr1'`),
+      job: q(`SELECT attempt_count||'|'||cursor_user_id FROM channel_message_notification_jobs WHERE message_id='wb1'`),
+      notifications: q(`SELECT count(*) FROM notifications`) };
+    q(`DELETE FROM message_reminders WHERE id='wbr1'`);
+    q(`DELETE FROM channel_message_notification_jobs WHERE message_id='wb1'`);
+    q(`DELETE FROM messages WHERE id='wb1'`);
+  }
+
+  // ================= outbox events cut between claim and acknowledgement =================
+  // Publishing reads the event's channel row first (channel_delivery.go:
+  // 292, dm_delivery.go:170): both tables are locked, so a claimed event
+  // waits there. The first event of each outbox is cut by the tick's ten
+  // seconds: the retry under the ended context fails and is logged, and so
+  // is the tick's next claim. The second is cut by the stop: the retry's
+  // failure is logged, the next claim is silent.
+  const deliveryLocker = (sql) => {
+    const p = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q(`SELECT current_database()`), "-At"], { stdio: ["pipe", "pipe", "ignore"] });
+    const closed = new Promise((res) => p.on("close", res));
+    let text = "";
+    p.stdout.on("data", (d) => { text += d; });
+    p.stdin.write(`BEGIN;\n${sql}\nSELECT 'locked';\n`);
+    return { ready: async () => { for (let i = 0; i < 100 && !text.includes("locked"); i++) await sleep(100); return text.includes("locked"); },
+      release: async () => { p.stdin.end("ROLLBACK;\n\\q\n"); await closed; } };
+  };
+  const logRows = (where) => JSON.parse(anon(q(`SELECT coalesce(json_agg(t ORDER BY t.message, t.metadata::text), '[]') FROM (SELECT level, category, message, component, metadata FROM app_logs WHERE ${where}) t`) || "[]"))
+    .map((x) => ({ ...x, metadata: typeof x.metadata === "string" ? JSON.parse(x.metadata) : x.metadata }));
+  {
+    await h.restart();
+    q(`DELETE FROM app_logs WHERE message LIKE '%outbox%'`);
+    q(`INSERT INTO dm_channels(id,user1_id,user2_id,created_at) VALUES ('dl1','${id("alice")}','${id("bob")}',${T}), ('dl2','${id("alice")}','${id("carol")}',${T})`);
+    q(`DELETE FROM dm_delivery_outbox`);
+    q(`INSERT INTO channel_delivery_outbox(channel_id,channel_sequence,message_id,op,payload,available_at) VALUES
+       ('dc1',1,'dm1','message_delete','{}',now() + interval '1 hour'), ('dc2',1,'dm2','message_delete','{}',now() + interval '1 hour')`);
+    q(`INSERT INTO dm_delivery_outbox(dm_channel_id,dm_sequence,message_id,op,payload,available_at) VALUES
+       ('dl1',1000,'dx1','dm_message_delete','{}',now() + interval '1 hour'), ('dl2',1000,'dx2','dm_message_delete','{}',now() + interval '1 hour')`);
+    const lock = deliveryLocker("LOCK TABLE channels, dm_channels IN ACCESS EXCLUSIVE MODE;");
+    const locked = await lock.ready();
+    const due = (n) => q(`UPDATE channel_delivery_outbox SET available_at=now() WHERE channel_id='dc${n}'; UPDATE dm_delivery_outbox SET available_at=now() WHERE dm_channel_id='dl${n}'`);
+    const claimed = () => [q(`SELECT string_agg(channel_id||' '||attempts||' '||(lease_until IS NOT NULL), ', ' ORDER BY channel_id) FROM channel_delivery_outbox WHERE channel_id LIKE 'dc%'`),
+      q(`SELECT string_agg(dm_channel_id||' '||attempts||' '||(lease_until IS NOT NULL), ', ' ORDER BY dm_channel_id) FROM dm_delivery_outbox WHERE dm_channel_id LIKE 'dl%'`)];
+    const mine = (recs) => recs.filter((x) => /outbox/.test(x)).sort();
+    const mark = h.log().length;
+    due(1);
+    await sleep(4000);
+    const first = claimed();
+    await sleep(10000);
+    const onTheTick = mine(stopRecords(h.log().slice(mark)));
+    due(2);
+    await sleep(4000);
+    const second = claimed();
+    const r = await stopWith("break");
+    await lock.release();
+    await sleep(1500);
+    out.deliveries = { locked, first, onTheTick, second, exit: r.exit, onTheStop: mine(r.records), quick: r.end.ms < 4000, appLogs: logRows("message LIKE '%outbox%'"), after: claimed(),
+      outcome: [q(`SELECT string_agg((published_at IS NULL)||' '||coalesce(last_error,'-'), ', ' ORDER BY channel_id) FROM channel_delivery_outbox WHERE channel_id LIKE 'dc%'`),
+        q(`SELECT string_agg((published_at IS NULL)||' '||coalesce(last_error,'-'), ', ' ORDER BY dm_channel_id) FROM dm_delivery_outbox WHERE dm_channel_id LIKE 'dl%'`)] };
+    q(`DELETE FROM channel_delivery_outbox WHERE channel_id LIKE 'dc%'`);
+    q(`DELETE FROM dm_channels WHERE id IN ('dl1','dl2')`);
+  }
+
+  // ================= an e-mail batch cut by the stop =================
+  // The batch runs at start. Its claim commits; CanDeliver then reads the
+  // recipient's preferences, whose table is locked. The stop fails that
+  // read and every later call: "email delivery retry persistence failed"
+  // for each of the two jobs (email_delivery.go:113-119). Nothing is sent.
+  {
+    q(`UPDATE users SET email_verified_at=1700000000 WHERE id IN ('${id("alice")}','${id("bob")}')`);
+    q(`INSERT INTO email_delivery_jobs(id,user_id,category,dedupe_key,subject,body_html) VALUES
+       ('ej1','${id("alice")}','announcements','ek1','One','<p>1</p>'), ('ej2','${id("bob")}','announcements','ek2','Two','<p>2</p>')`);
+    q(`DELETE FROM app_logs WHERE message LIKE 'email delivery%'`);
+    const lock = deliveryLocker("LOCK TABLE user_preferences IN ACCESS EXCLUSIVE MODE;");
+    const locked = await lock.ready();
+    proxied.length = 0;
+    await h.restart({ RESEND_API_KEY: "re_test_key", RESEND_FROM: "noreply@hichat.test", RESEND_BASE_URL: `http://127.0.0.1:${P + 3}/` });
+    const jobs = () => q(`SELECT string_agg(id||' '||status||' '||attempts||' '||coalesce(last_error,'-'), ', ' ORDER BY id) FROM email_delivery_jobs WHERE id LIKE 'ej%'`);
+    for (let i = 0; i < 100 && !/ej1 delivering/.test(jobs()); i++) await sleep(100);
+    await sleep(500);
+    const claimed = jobs();
+    const r = await stopWith("break");
+    await lock.release();
+    await sleep(1500);
+    out.emailBatch = { locked, claimed, exit: r.exit, records: r.records.filter((x) => /email/.test(x)), quick: r.end.ms < 4000, appLogs: logRows("message LIKE 'email delivery%'"),
+      after: jobs(), providerConnections: proxied.length };
+    q(`DELETE FROM email_delivery_jobs WHERE id LIKE 'ej%'`);
+  }
+
+  // ================= the maintenance sweep and the stop =================
+  // stopMaintenance only closes a channel the loop reads between sweeps
+  // (maintenance.go:216-227), and a sweep runs under context.Background()
+  // with a minute's timeout (:172). The boot sweep is caught in its export
+  // purge like this: its first statement, the expired sessions' DELETE, is
+  // held on a locked row; the expired export is inserted and locked only
+  // then (the start purges exports too, without a bound, and would hang on
+  // it); then the first lock is released. A login whose body is late holds
+  // the drain open.
+  {
+    out.maintenanceSweep = {};
+    const waitingFor = (prefix) => q(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '${prefix}%'`);
+    const untilWaiting = async (prefix) => { let n = "0"; for (let i = 0; i < 100 && n === "0"; i++) { n = waitingFor(prefix); if (n === "0") await sleep(100); } return n; };
+    const PURGE = "DELETE FROM data_exports WHERE expires_at";
+    const rows = () => ({ exports: q(`SELECT count(*) FROM data_exports WHERE id='mx1'`), oldPreviews: q(`SELECT count(*) FROM link_previews WHERE url='https://a.example/sweep'`) });
+    const heldInPurge = async () => {
+      q(`DELETE FROM data_exports WHERE user_id='${id("carol")}'; DELETE FROM sessions WHERE id='msx1'; DELETE FROM link_previews WHERE url='https://a.example/sweep'`);
+      q(`INSERT INTO sessions(id,user_id,refresh_token,expires_at) VALUES ('msx1','${id("carol")}','rt-msx1',now() - interval '1 hour')`);
+      q(`INSERT INTO link_previews(url,fetched_at) VALUES ('https://a.example/sweep', now() - interval '8 days')`);
+      const gate = deliveryLocker("SELECT id FROM sessions WHERE id='msx1' FOR UPDATE;");
+      const gated = await gate.ready();
+      await h.restart();
+      const atGate = await untilWaiting("DELETE FROM sessions WHERE expires_at");
+      q(`INSERT INTO data_exports(id,user_id,status,payload,expires_at) VALUES ('mx1','${id("carol")}','ready','{}',now() - interval '1 hour')`);
+      const lock = deliveryLocker("SELECT id FROM data_exports WHERE id='mx1' FOR UPDATE;");
+      const locked = await lock.ready();
+      await gate.release();
+      return { lock, seen: { gated, atGate, locked, inPurge: await untilWaiting(PURGE) } };
+    };
+    for (const [step, n] of [["held", 11], ["released", 12]]) {
+      const { lock, seen } = await heldInPurge();
+      const slow = await rawConn(loginHead(n) + LOGIN_BODY.slice(0, 5));
+      await sleep(500);
+      const r = await stopWith("break", async (t0) => {
+        await sleep(1000);
+        if (step === "released") await lock.release();
+        await sleep(Math.max(0, 2500 - (Date.now() - t0)));
+        slow.sock.write(LOGIN_BODY.slice(5));
+        return { sentAt: Date.now() - t0 };
+      });
+      const waitingAfterExit = waitingFor(PURGE);
+      if (step === "held") { await lock.release(); await sleep(1500); }
+      out.maintenanceSweep[step] = { ...seen, exit: r.exit, records: r.records, answer: answerOf(slow), exitedAfterAnswer: between(r.end.ms - r.sentAt, 0, 2500), waitingAfterExit, after: rows() };
+    }
+    {
+      q(`DELETE FROM app_logs WHERE component='maintenance'`);
+      const mark = h.log().length;
+      const { lock, seen } = await heldInPurge();
+      const mine = () => stopRecords(h.log().slice(mark)).filter((x) => / maintenance /.test(x));
+      for (let i = 0; i < 160 && !mine().some((x) => /orphan census failed/.test(x)); i++) await sleep(500);
+      await sleep(1000);
+      const waitingAfterBound = waitingFor(PURGE);
+      await lock.release();
+      await sleep(1000);
+      const records = mine();
+      const r = await stopWith("break");
+      out.maintenanceSweep.bound = { ...seen, records, waitingAfterBound, after: rows(), exit: r.exit, appLogs: logRows("component='maintenance'") };
+    }
+    q(`DELETE FROM data_exports WHERE id='mx1'; DELETE FROM link_previews WHERE url='https://a.example/sweep'`);
+  }
+
+  // ================= CTRL_CLOSE_EVENT (the console closed) =================
+  // ctrlrun starts the server on a pseudoconsole of its own and closes it.
+  // Go's runtime maps the event to SIGTERM and blocks the handler, so the
+  // stop runs until Windows ends the process (about five seconds); an idle
+  // stop finishes well before that and exits 0.
+  {
+    await h.restart({ CTRLRUN_PTY: "1" });
+    const before = h.tables();
+    const r = await stopWith("close");
+    let health = "answered";
+    try { await fetch(`${h.base}/api/health`); } catch { health = "refused"; }
+    out.close = { exit: r.exit, records: r.records, quick: r.end.ms < 4000, tablesUnchanged: h.tables() === before, healthAfter: health };
   }
 } catch (e) {
   out.error = String(e?.stack ?? e);

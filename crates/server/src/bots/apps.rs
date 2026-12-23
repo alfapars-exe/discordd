@@ -13,7 +13,7 @@
 use super::{go_err, human, internal, no_content};
 use crate::auth::repo::random_hex;
 use crate::auth::user::User;
-use crate::gojson::{self, Field, Kind, Value};
+use crate::gojson::{self, Field, Kind, Members, Value};
 use crate::goresp::{GoError, Obj, Sentinel, error_message, json_string, success};
 use crate::gotime::{now_nanos, rfc3339_nano, rfc3339_nanos};
 use crate::hub::{Frame, publish};
@@ -56,19 +56,21 @@ fn micros_time(nanos: i128) -> String {
     rfc3339_nanos(nanos - nanos.rem_euclid(1000))
 }
 
-/// The body read through http.MaxBytesReader(limit): None past the limit.
+/// The body read through http.MaxBytesReader(limit): None past the limit,
+/// and for a body whose read failed (decodeApplicationBody's second Decode
+/// reads on to io.EOF).
 async fn limited_body(ctx: &mut Ctx, limit: usize) -> Option<Vec<u8>> {
     let body = crate::auth::handlers::read_body(ctx, limit + 1).await;
-    (body.len() <= limit).then_some(body)
+    (body.len() <= limit && !crate::linger::body_failed(&ctx.request)).then_some(body)
 }
 
 // ---------------------------------------------------------------- strict decoding
 
 /// The object members of a strictly decoded document (DisallowUnknownFields,
 /// then io.EOF): None for any decode error, Some(empty) for `null`.
-fn strict_members(body: &[u8]) -> Option<Vec<(String, Value)>> {
+fn strict_members(body: &[u8]) -> Option<Members> {
     match gojson::parse_document(body)? {
-        Value::Null => Some(Vec::new()),
+        Value::Null => Some(Members::default()),
         Value::Object(m) => Some(m),
         _ => None,
     }

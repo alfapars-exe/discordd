@@ -20,6 +20,7 @@ use crate::gotime::rfc3339_nano;
 use futures_util::FutureExt;
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
@@ -190,7 +191,15 @@ pub struct LinkPreviews {
     oembed_base: Vec<u8>,
     pending: Mutex<Pending>,
     sem: Arc<Semaphore>,
+    /// Tests run without the database: no cache, and the request id of
+    /// each cache write is recorded instead.
+    #[cfg(test)]
+    no_db: Option<CacheWrites>,
 }
+
+/// The request id of each cache write a test service made.
+#[cfg(test)]
+type CacheWrites = Arc<Mutex<Vec<Option<String>>>>;
 
 /// isYouTubeHost.
 fn is_youtube_host(host: &[u8]) -> bool {
@@ -262,35 +271,27 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// The worker's frame around loadPreview: a cancellation ends it with
-/// context.Canceled, the flight's deadline with the timeout answer, and a
-/// panic with what Go's recover records and answers.
-async fn guarded(
-    work: impl Future<Output = Outcome>,
-    ctx: &FlightCtx,
-    deadline: Instant,
-) -> Outcome {
-    let work = std::panic::AssertUnwindSafe(work).catch_unwind();
-    tokio::select! {
-        biased;
-        () = ctx.done() => Err(PreviewErr::Canceled),
-        r = tokio::time::timeout_at(deadline.into(), work) => match r {
-            Err(_) => Err(timed_out()),
-            Ok(Ok(out)) => out,
-            Ok(Err(payload)) => {
-                let text = panic_text(payload.as_ref());
-                crate::logx::Rec::error("service.link_preview", "preview worker panic")
-                    .str("event_code", "PREVIEW_PANIC")
-                    .str("panic", &text)
-                    .log();
-                Err(failure(
-                    500,
-                    "PREVIEW_INTERNAL",
-                    "internal",
-                    "preview worker panic",
-                ))
-            }
-        },
+/// The worker's frame around loadPreview: a panic is what Go's recover
+/// records and answers. Nothing else ends it early: loadPreview watches the
+/// flight's cancellation and deadline itself, and returns only once its
+/// fetch has ended, so the flight keeps its place among the pending ones
+/// and its semaphore slot until then, as Go's worker does.
+async fn guarded(work: impl Future<Output = Outcome>) -> Outcome {
+    match std::panic::AssertUnwindSafe(work).catch_unwind().await {
+        Ok(out) => out,
+        Err(payload) => {
+            let text = panic_text(payload.as_ref());
+            crate::logx::Rec::error("service.link_preview", "preview worker panic")
+                .str("event_code", "PREVIEW_PANIC")
+                .str("panic", &text)
+                .log();
+            Err(failure(
+                500,
+                "PREVIEW_INTERNAL",
+                "internal",
+                "preview worker panic",
+            ))
+        }
     }
 }
 
@@ -302,6 +303,8 @@ impl LinkPreviews {
             oembed_base: DEFAULT_OEMBED_BASE.to_vec(),
             pending: Mutex::new(Pending::default()),
             sem: Arc::new(Semaphore::new(4)),
+            #[cfg(test)]
+            no_db: None,
         }
     }
 
@@ -360,7 +363,17 @@ impl LinkPreviews {
                         ctx: ctx.clone(),
                     }));
                     pending.flights.insert(key.clone(), flight.clone());
-                    tokio::spawn(self.clone().run(key, parsed, flight.clone(), ctx, tx));
+                    // The flight's context carries the first requester's
+                    // request id (pkg.WithRequestID), and nothing else of
+                    // its request.
+                    let rid = crate::logx::current()
+                        .map(|r| r.request_id.clone())
+                        .unwrap_or_default();
+                    let worker = self.clone().run(key, parsed, flight.clone(), ctx, tx);
+                    tokio::spawn(crate::logx::scope(
+                        crate::logx::Request::new(rid, "", ""),
+                        worker,
+                    ));
                     flight
                 }
             };
@@ -378,9 +391,9 @@ impl LinkPreviews {
         }
     }
 
-    /// runPreview: the flight's worker. A cancellation ends it at once (the
-    /// blocking fetch notices through its sockets), ten seconds are its
-    /// deadline, and a panic is the 500 Go's recover answers.
+    /// runPreview: the flight's worker, under a ten-second deadline; a
+    /// panic is the 500 Go's recover answers. The flight leaves `pending`
+    /// once loadPreview has returned, its fetch included.
     async fn run(
         self: Arc<Self>,
         key: Vec<u8>,
@@ -390,7 +403,7 @@ impl LinkPreviews {
         tx: watch::Sender<Option<Outcome>>,
     ) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let out = guarded(self.load(&key, &parsed, deadline, &ctx), &ctx, deadline).await;
+        let out = guarded(self.load(&key, &parsed, deadline, &ctx)).await;
         // f.cancel(): whatever the fetch still holds is torn down.
         ctx.cancel();
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -406,6 +419,10 @@ impl LinkPreviews {
 
     /// GetByURL: Ok(None) when absent.
     async fn cached(&self, url: &[u8]) -> Result<Option<(Preview, i64)>, String> {
+        #[cfg(test)]
+        if self.no_db.is_some() {
+            return Ok(None);
+        }
         // PostgreSQL refuses a parameter that is not UTF-8, as it does Go's.
         let url = std::str::from_utf8(url).map_err(|e| e.to_string())?;
         let row = sqlx::query(concat!(
@@ -444,10 +461,18 @@ impl LinkPreviews {
         )))
     }
 
-    /// Upsert; a failure is logged, as Go only logs it.
-    async fn store(&self, p: &Preview, host: &[u8], deadline: Instant) {
-        if Instant::now() >= deadline {
-            // Go's write runs under the flight's expired context and fails.
+    /// storePreview: the upsert under the flight's context and a second of
+    /// its own. A failure is logged with the flight's request id, unless the
+    /// flight's context has ended by then (cancelled or past its deadline:
+    /// the write fails and Go stays silent).
+    async fn store(&self, p: &Preview, host: &[u8], deadline: Instant, ctx: &FlightCtx) {
+        if Instant::now() >= deadline || ctx.cancel.is_canceled() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(seen) = &self.no_db {
+            let rid = crate::logx::current().map(|r| r.request_id.clone());
+            seen.lock().unwrap_or_else(|e| e.into_inner()).push(rid);
             return;
         }
         let text = |b: &Option<Vec<u8>>| -> Result<Option<String>, ()> {
@@ -496,12 +521,20 @@ impl LinkPreviews {
         .bind(fav)
         .bind(i64::from(p.error))
         .execute(&self.pool);
-        let res = tokio::time::timeout(Duration::from_secs(1), write).await;
+        let limit = (Instant::now() + Duration::from_secs(1)).min(deadline);
+        let res = tokio::select! {
+            biased;
+            () = ctx.done() => return,
+            r = tokio::time::timeout_at(limit.into(), write) => r,
+        };
         let err = match res {
             Ok(Ok(_)) => return,
             Ok(Err(e)) => e.to_string(),
             Err(_) => "context deadline exceeded".to_string(),
         };
+        if Instant::now() >= deadline || ctx.cancel.is_canceled() {
+            return;
+        }
         eprintln!(
             "WARN service.link_preview preview cache write failed event_code=PREVIEW_CACHE_WRITE error_kind=database host={} err={err}",
             String::from_utf8_lossy(host)
@@ -517,7 +550,14 @@ impl LinkPreviews {
 
     /// loadPreview.
     async fn load(&self, key: &[u8], parsed: &Url, deadline: Instant, ctx: &FlightCtx) -> Outcome {
-        let lookup = tokio::time::timeout(Duration::from_secs(1), self.cached(key)).await;
+        // The cache read under the flight's context: its cancellation is
+        // the read's (a context.Canceled under the failure, 503 at the
+        // handler, as Canceled is).
+        let lookup = tokio::select! {
+            biased;
+            () = ctx.done() => return Err(PreviewErr::Canceled),
+            r = tokio::time::timeout(Duration::from_secs(1), self.cached(key)) => r,
+        };
         let cached = match lookup {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
@@ -552,9 +592,20 @@ impl LinkPreviews {
                 return Ok(p);
             }
         }
-        let Ok(_permit) = self.sem.clone().acquire_owned().await else {
-            return Err(PreviewErr::Canceled);
+        // The semaphore, or the flight's end: classifyPreviewFetch of its
+        // context's error (Canceled, or 504 at the deadline).
+        let _permit = tokio::select! {
+            biased;
+            () = ctx.done() => return Err(PreviewErr::Canceled),
+            () = tokio::time::sleep_until(deadline.into()) => return Err(timed_out()),
+            p = self.sem.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return Err(PreviewErr::Canceled),
+            },
         };
+        if ctx.cancel.is_canceled() {
+            return Err(PreviewErr::Canceled);
+        }
         let client = self.client.clone();
         let host = parsed.hostname();
         let youtube = is_youtube_host(&parsed.host);
@@ -565,39 +616,64 @@ impl LinkPreviews {
             deadline: Some(deadline),
             cancel: ctx.cancel.clone(),
         };
-        let fetched = tokio::task::spawn_blocking(move || {
-            if youtube {
-                fetch_youtube_oembed(&client, &oembed, &k, &fetch_ctx)
-            } else {
-                fetch_and_parse(&client, &k, &p, &fetch_ctx)
+        // Go's worker calls Do at once. A fetch still queued for the
+        // blocking pool when the flight is cancelled or its time is up
+        // never runs; one that runs ends through its own context, and its
+        // slot is held until it has.
+        let start = Instant::now();
+        let limit = (start + client.timeout()).min(deadline);
+        // Taken once: by the pool's thread as it starts, or by the flight
+        // that gives up first. Aborting is not enough: the handle of an
+        // aborted task resolves only when a thread takes it off the queue.
+        let taken = Arc::new(AtomicBool::new(false));
+        let mine = taken.clone();
+        let mut job = tokio::task::spawn_blocking(move || {
+            if mine.swap(true, Ordering::AcqRel) {
+                return Err(FetchErr::Timeout); // nobody waits for this
             }
-        })
-        .await;
+            if youtube {
+                fetch_youtube_oembed(&client, &oembed, &k, &fetch_ctx, start)
+            } else {
+                fetch_and_parse(&client, &k, &p, &fetch_ctx, start)
+            }
+        });
+        let early = tokio::select! {
+            r = &mut job => Some(r),
+            () = ctx.done() => None,
+            () = tokio::time::sleep_until(limit.into()) => None,
+        };
+        let fetched = match early {
+            Some(r) => r,
+            // Never started; a cancelled flight is told apart below.
+            None if !taken.swap(true, Ordering::AcqRel) => Ok(Err(FetchErr::Timeout)),
+            None => job.await,
+        };
         let fetched = match fetched {
             Ok(r) => r,
             // The worker's panic is the flight's.
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => Err(FetchErr::Upstream(e.to_string())),
         };
+        // A flight cancelled meanwhile is cancelled, whatever the fetch
+        // brought back; nothing is cached.
+        if ctx.cancel.is_canceled() {
+            return Err(PreviewErr::Canceled);
+        }
         match fetched {
             Ok(preview) => {
-                self.store(&preview, &host, deadline).await;
+                self.store(&preview, &host, deadline, ctx).await;
                 Ok(preview)
             }
             Err(FetchErr::Canceled) => Err(PreviewErr::Canceled),
             Err(e) => {
-                let classified = if Instant::now() >= deadline {
-                    timed_out()
-                } else {
-                    classify(&e)
-                };
+                let classified = classify(&e);
                 if !matches!(e, FetchErr::Blocked(_)) {
                     let failed = Preview {
                         url: key.to_vec(),
                         error: true,
                         ..Default::default()
                     };
-                    self.store(&failed, &host, deadline).await;
+                    self.store(&failed, &host, deadline, ctx).await;
                 }
                 Err(classified)
             }
@@ -611,13 +687,14 @@ fn fetch_youtube_oembed(
     base: &[u8],
     original: &[u8],
     ctx: &gohttp::Ctx,
+    start: Instant,
 ) -> fetch::FetchResult<Preview> {
     let mut endpoint = base.to_vec();
     endpoint.extend(b"?url=");
     endpoint.extend(gourl::query_escape(original));
     endpoint.extend(b"&format=json");
     let url = fetch::request_url(&endpoint)?;
-    let resp = client.get(&url, &[("Accept", b"application/json")], ctx)?;
+    let resp = client.get(&url, &[("Accept", b"application/json")], ctx, start)?;
     if resp.status != 200 {
         return Err(FetchErr::Upstream(format!("oembed HTTP {}", resp.status)));
     }
@@ -667,6 +744,7 @@ fn fetch_and_parse(
     normalized: &[u8],
     parsed: &Url,
     ctx: &gohttp::Ctx,
+    start: Instant,
 ) -> fetch::FetchResult<Preview> {
     let url = fetch::request_url(normalized)?;
     let resp = client.get(
@@ -680,6 +758,7 @@ fn fetch_and_parse(
             ("Accept-Language", b"en-US,en;q=0.9"),
         ],
         ctx,
+        start,
     )?;
     if resp.status != 200 {
         return Err(FetchErr::Upstream(format!("HTTP {}", resp.status)));
@@ -772,7 +851,13 @@ mod tests {
     fn run(url: &str) -> fetch::FetchResult<Preview> {
         let parsed = gourl::parse(url.as_bytes()).unwrap();
         let key = parsed.string();
-        fetch_and_parse(&Client::for_test(), &key, &parsed, &within(8000))
+        fetch_and_parse(
+            &Client::for_test(),
+            &key,
+            &parsed,
+            &within(8000),
+            Instant::now(),
+        )
     }
 
     fn within(ms: u64) -> gohttp::Ctx {
@@ -780,16 +865,14 @@ mod tests {
     }
 
     /// runPreview's recover: a panic in the worker is 500 PREVIEW_INTERNAL
-    /// with the cause Go gives it, and the flight's other outcomes.
+    /// with the cause Go gives it; any other outcome is loadPreview's own.
     #[tokio::test]
     async fn worker_frame() {
-        let far = Instant::now() + Duration::from_secs(10);
-        let ctx = FlightCtx::new();
         async fn boom() -> Outcome {
             panic!("boom")
         }
         assert_eq!(
-            guarded(boom(), &ctx, far).await,
+            guarded(boom()).await,
             Err(failure(
                 500,
                 "PREVIEW_INTERNAL",
@@ -797,24 +880,119 @@ mod tests {
                 "preview worker panic"
             ))
         );
-        // The flight's deadline is the timeout answer.
-        let soon = Instant::now() + Duration::from_millis(30);
-        assert_eq!(
-            guarded(std::future::pending(), &ctx, soon).await,
-            Err(timed_out())
-        );
-        // A cancellation ends the worker at once.
-        let waker = ctx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            waker.cancel();
+        assert_eq!(guarded(async { Err(timed_out()) }).await, Err(timed_out()));
+    }
+
+    /// A service without the database whose client dials through `dial`.
+    fn without_db(dial: Arc<gohttp::DialFn>) -> (Arc<LinkPreviews>, CacheWrites) {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .unwrap();
+        let mut svc = LinkPreviews::new(pool);
+        svc.client = Client::with_dial(dial, Duration::from_secs(8));
+        let writes: CacheWrites = Arc::default();
+        svc.no_db = Some(writes.clone());
+        (Arc::new(svc), writes)
+    }
+
+    /// A flight whose last waiter left keeps its place among the pending
+    /// flights and its semaphore slot until its fetch has really ended, as
+    /// Go's worker holds both until loadPreview returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_flight_holds_its_slot_until_the_fetch_ends() {
+        // A dial that does not notice the cancellation for 600 ms.
+        let dial: Arc<gohttp::DialFn> = Arc::new(|_: &[u8], _: &[u8], _: &gohttp::Ctx| {
+            std::thread::sleep(Duration::from_millis(600));
+            Err(gohttp::Cause::new("dial tcp: refused"))
         });
-        let started = Instant::now();
+        let (svc, writes) = without_db(dial);
+        let waiter = {
+            let svc = svc.clone();
+            tokio::spawn(async move { svc.get(b"http://example.test/slow").await })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        waiter.abort();
+        let _ = waiter.await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let pending = || svc.pending.lock().unwrap().flights.len();
+        assert_eq!(pending(), 1, "the flight left before its fetch ended");
         assert_eq!(
-            guarded(std::future::pending(), &ctx, far).await,
-            Err(PreviewErr::Canceled)
+            svc.sem.available_permits(),
+            3,
+            "the slot was given back early"
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (pending() != 0 || svc.sem.available_permits() != 4) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((pending(), svc.sem.available_permits()), (0, 4));
+        // Cancelled: nothing was cached.
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    /// The client's timeout counts from the flight's own call: a fetch the
+    /// blocking pool has no thread for times out as Go's would, is cached
+    /// as a failure and never dials.
+    #[test]
+    fn a_full_blocking_pool_does_not_stretch_the_timeout() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = dials.clone();
+            let dial: Arc<gohttp::DialFn> = Arc::new(move |_: &[u8], _: &[u8], _: &gohttp::Ctx| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(gohttp::Cause::new("dial tcp: refused"))
+            });
+            let (mut svc, writes) = without_db(dial.clone());
+            Arc::get_mut(&mut svc).unwrap().client =
+                Client::with_dial(dial, Duration::from_millis(300));
+            // The one blocking thread is taken for two seconds.
+            let busy = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(2)));
+            let start = Instant::now();
+            let out = svc.get(b"http://example.test/queued").await;
+            let took = start.elapsed();
+            assert_eq!(out, Err(timed_out()), "after {took:?}");
+            assert!(
+                took >= Duration::from_millis(300) && took < Duration::from_millis(1500),
+                "{took:?}"
+            );
+            assert_eq!(writes.lock().unwrap().len(), 1, "the failure is cached");
+            assert_eq!(svc.sem.available_permits(), 4);
+            // The pool runs in order: the abandoned fetch has had its turn.
+            busy.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0);
+            // With the pool free the same service dials.
+            let out = svc.get(b"http://example.test/free").await;
+            assert!(
+                matches!(out, Err(PreviewErr::Failure { status: 502, .. })),
+                "{out:?}"
+            );
+            assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
+    }
+
+    /// The worker's records carry the first requester's request id
+    /// (pkg.WithRequestID on the flight's context).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_logs_with_the_first_requests_id() {
+        let dial: Arc<gohttp::DialFn> = Arc::new(|_: &[u8], _: &[u8], _: &gohttp::Ctx| {
+            Err(gohttp::Cause::new("dial tcp: refused"))
+        });
+        let (svc, writes) = without_db(dial);
+        let req = crate::logx::Request::new("rid-77".into(), "GET", "/api/link-preview");
+        let out = crate::logx::scope(req, svc.get(b"http://example.test/x")).await;
+        assert!(
+            matches!(out, Err(PreviewErr::Failure { status: 502, .. })),
+            "{out:?}"
+        );
+        // The failed fetch is cached under the flight's context.
+        assert_eq!(*writes.lock().unwrap(), vec![Some("rid-77".to_string())]);
     }
 
     /// Stop: the running flight is cancelled and joined, its waiter and
@@ -944,6 +1122,7 @@ mod tests {
             &gourl::parse(url.as_bytes()).unwrap(),
             &[],
             &within(8000),
+            Instant::now(),
         ) {
             Err(FetchErr::Blocked(m)) => m,
             Err(other) => panic!("{url}: {other:?}"),
@@ -972,6 +1151,7 @@ mod tests {
             base.as_bytes(),
             b"https://youtu.be/x?a=1&b=2",
             &within(8000),
+            Instant::now(),
         )
     }
 
@@ -1016,7 +1196,13 @@ mod tests {
             std::thread::sleep(Duration::from_secs(3));
         });
         let parsed = gourl::parse(format!("http://127.0.0.1:{port}/").as_bytes()).unwrap();
-        let r = fetch_and_parse(&Client::for_test(), &parsed.string(), &parsed, &within(500));
+        let r = fetch_and_parse(
+            &Client::for_test(),
+            &parsed.string(),
+            &parsed,
+            &within(500),
+            Instant::now(),
+        );
         assert_eq!(r, Err(FetchErr::Timeout));
     }
 

@@ -43,6 +43,42 @@ fn slot() -> &'static AtomicIsize {
     &LIVE[index].0
 }
 
+fn count(by: isize) {
+    slot().fetch_add(by, Ordering::Relaxed);
+    #[cfg(test)]
+    peak::count(by);
+}
+
+/// How much one thread has allocated at once, for tests of what an input may
+/// cost.
+#[cfg(test)]
+pub(crate) mod peak {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE_AND_PEAK: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn count(by: isize) {
+        let _ = LIVE_AND_PEAK.try_with(|c| {
+            let (live, peak) = c.get();
+            c.set((live + by, peak.max(live + by)));
+        });
+    }
+
+    /// Runs `f`: its result, and the most bytes this thread held during it
+    /// beyond what it held before.
+    pub(crate) fn of<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = LIVE_AND_PEAK.with(|c| {
+            let live = c.get().0;
+            c.set((live, live));
+            live
+        });
+        let out = f();
+        (out, (LIVE_AND_PEAK.with(|c| c.get().1) - before) as usize)
+    }
+}
+
 /// The system allocator with the live-bytes count.
 pub struct Counting;
 
@@ -54,7 +90,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller upholds GlobalAlloc::alloc's contract.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            slot().fetch_add(layout.size() as isize, Ordering::Relaxed);
+            count(layout.size() as isize);
         }
         p
     }
@@ -63,7 +99,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller upholds GlobalAlloc::alloc_zeroed's contract.
         let p = unsafe { System.alloc_zeroed(layout) };
         if !p.is_null() {
-            slot().fetch_add(layout.size() as isize, Ordering::Relaxed);
+            count(layout.size() as isize);
         }
         p
     }
@@ -71,17 +107,14 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: the caller upholds GlobalAlloc::dealloc's contract.
         unsafe { System.dealloc(ptr, layout) };
-        slot().fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        count(-(layout.size() as isize));
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: the caller upholds GlobalAlloc::realloc's contract.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
-            slot().fetch_add(
-                new_size as isize - layout.size() as isize,
-                Ordering::Relaxed,
-            );
+            count(new_size as isize - layout.size() as isize);
         }
         p
     }

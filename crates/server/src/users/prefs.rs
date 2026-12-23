@@ -11,78 +11,16 @@
 //!
 //! Vectors from Go itself: tools/preferences-vectors.go.
 
-use crate::gojson::{self, Value};
+use crate::gojson::{self, Members, Step, Value};
 use crate::goresp::json_string;
 use std::collections::BTreeMap;
 
 pub const MAX_PATCH_BYTES: usize = 64 * 1024;
 pub const MAX_STORED_BYTES: usize = 256 * 1024;
 
-/// A value decoded into Go's `any`: maps keep the last of duplicate keys.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Any {
-    Null,
-    Bool(bool),
-    Num(String),
-    Str(String),
-    Arr(Vec<Any>),
-    Obj(BTreeMap<String, Any>),
-}
-
-impl From<Value> for Any {
-    fn from(v: Value) -> Any {
-        match v {
-            Value::Null => Any::Null,
-            Value::Bool(b) => Any::Bool(b),
-            Value::Num(n) => Any::Num(n),
-            Value::Str(s) => Any::Str(s),
-            Value::Array(items) => Any::Arr(items.into_iter().map(Any::from).collect()),
-            Value::Object(members) => Any::Obj(
-                members
-                    .into_iter()
-                    .map(|(k, v)| (k, Any::from(v)))
-                    .collect(),
-            ),
-        }
-    }
-}
-
-/// json.Marshal of a decoded `any`.
-pub fn marshal(a: &Any) -> String {
-    let mut out = String::new();
-    write_any(a, &mut out);
-    out
-}
-
-fn write_any(a: &Any, out: &mut String) {
-    match a {
-        Any::Null => out.push_str("null"),
-        Any::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Any::Num(n) => out.push_str(n),
-        Any::Str(s) => out.push_str(&json_string(s)),
-        Any::Arr(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_any(item, out);
-            }
-            out.push(']');
-        }
-        Any::Obj(map) => {
-            out.push('{');
-            for (i, (k, v)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&json_string(k));
-                out.push(':');
-                write_any(v, out);
-            }
-            out.push('}');
-        }
-    }
+/// json.Marshal of a value decoded with UseNumber: literals as they were.
+pub fn marshal(v: &Value) -> String {
+    v.to_text(|n| Some(n.to_string())).unwrap_or_default()
 }
 
 /// A map of already encoded values, written with sorted keys.
@@ -140,33 +78,50 @@ pub fn filter(data: &[u8]) -> Option<String> {
 
 /// decodePreferenceObject: the first value of `raw` (json.Decoder with
 /// UseNumber), which must be an object.
-pub fn decode_object(raw: &[u8]) -> Option<BTreeMap<String, Any>> {
+pub fn decode_object(raw: &[u8]) -> Option<Members> {
     let gojson::Scan::Complete(end) = gojson::scan_first(raw) else {
         return None;
     };
-    match gojson::parse_document(&raw[..end]).map(Any::from)? {
-        Any::Obj(map) => Some(map),
+    match gojson::parse_document(&raw[..end])?.into_any() {
+        Value::Object(members) => Some(members),
         _ => None,
     }
 }
 
-/// mergePreferenceObject: null deletes, objects merge, anything else replaces.
-pub fn merge(dst: &mut BTreeMap<String, Any>, patch: BTreeMap<String, Any>) {
-    for (key, value) in patch {
-        match value {
-            Any::Null => {
-                dst.remove(&key);
+/// mergePreferenceObject: null deletes, objects merge, anything else
+/// replaces. Both are what `decode_object` gives (sorted, no key twice), and
+/// so is the result.
+pub fn merge(dst: &mut Members, patch: Members) {
+    let mut rest = vec![(dst, patch)];
+    while let Some((dst, patch)) = rest.pop() {
+        let mut old = std::mem::take(dst).into_iter().peekable();
+        // The objects of the patch, with their places in `dst`.
+        let mut nested = Vec::new();
+        for (key, value) in patch {
+            while let Some(before) = old.next_if(|(k, _)| *k < key) {
+                dst.push(before);
             }
-            Any::Obj(object) => {
-                let mut current = match dst.remove(&key) {
-                    Some(Any::Obj(m)) => m,
-                    _ => BTreeMap::new(),
-                };
-                merge(&mut current, object);
-                dst.insert(key, Any::Obj(current));
+            let had = old.next_if(|(k, _)| *k == key).map(|(_, v)| v);
+            match value {
+                Value::Null => {}
+                Value::Object(object) => {
+                    nested.push((dst.len(), object));
+                    let current = match had {
+                        Some(Value::Object(m)) => m,
+                        _ => Members::default(),
+                    };
+                    dst.push((key, Value::Object(current)));
+                }
+                other => dst.push((key, other)),
             }
-            other => {
-                dst.insert(key, other);
+        }
+        dst.extend(old);
+        let mut nested = nested.into_iter().peekable();
+        for (i, (_, value)) in dst.iter_mut().enumerate() {
+            if let Value::Object(current) = value
+                && let Some((_, object)) = nested.next_if(|(at, _)| *at == i)
+            {
+                rest.push((current, object));
             }
         }
     }
@@ -543,20 +498,22 @@ fn float(n: &str) -> Option<f64> {
     n.parse::<f64>().ok().filter(|f| f.is_finite())
 }
 
-fn valid(v: &V, a: &Any) -> bool {
+/// Goes no deeper than the schema `v` does (NAMESPACES: four levels), however
+/// deep `a` is.
+fn valid(v: &V, a: &Value) -> bool {
     match (v, a) {
-        (V::Bool, Any::Bool(_)) => true,
-        (V::Str(max), Any::Str(s)) => s.chars().count() <= *max,
-        (V::Num(min, max), Any::Num(n)) => float(n).is_some_and(|f| f >= *min && f <= *max),
-        (V::Enum(values), Any::Str(s)) => values.contains(&s.as_str()),
-        (V::Nums(values), Any::Num(n)) => float(n).is_some_and(|f| values.contains(&f)),
-        (V::Obj(fields), Any::Obj(map)) => map.iter().all(|(k, value)| {
+        (V::Bool, Value::Bool(_)) => true,
+        (V::Str(max), Value::Str(s)) => s.chars().count() <= *max,
+        (V::Num(min, max), Value::Num(n)) => float(n).is_some_and(|f| f >= *min && f <= *max),
+        (V::Enum(values), Value::Str(s)) => values.contains(&s.as_str()),
+        (V::Nums(values), Value::Num(n)) => float(n).is_some_and(|f| values.contains(&f)),
+        (V::Obj(fields), Value::Object(map)) => map.iter().all(|(k, value)| {
             fields
                 .iter()
                 .find(|(name, _)| *name == k)
                 .is_some_and(|(_, field)| valid(field, value))
         }),
-        (V::Map(max, inner), Any::Obj(map)) => {
+        (V::Map(max, inner), Value::Object(map)) => {
             map.len() <= *max
                 && map.iter().all(|(k, value)| {
                     !k.is_empty()
@@ -565,20 +522,20 @@ fn valid(v: &V, a: &Any) -> bool {
                         && valid(inner, value)
                 })
         }
-        (V::Gifs, Any::Arr(items)) => items.len() <= 50 && items.iter().all(valid_gif),
+        (V::Gifs, Value::Array(items)) => items.len() <= 50 && items.iter().all(valid_gif),
         _ => false,
     }
 }
 
-fn valid_gif(item: &Any) -> bool {
-    let Any::Obj(map) = item else {
+fn valid_gif(item: &Value) -> bool {
+    let Value::Object(map) = item else {
         return false;
     };
-    let field = |key: &str, a: Option<&Any>| -> bool {
+    let field = |key: &str, a: Option<&Value>| -> bool {
         match (key, a) {
-            ("id", Some(Any::Str(s))) => !s.is_empty() && s.chars().count() <= 128,
+            ("id", Some(Value::Str(s))) => !s.is_empty() && s.chars().count() <= 128,
             ("title", Some(a)) => valid(&V::Str(200), a),
-            ("url" | "preview_url", Some(Any::Str(s))) => gif_url(s),
+            ("url" | "preview_url", Some(Value::Str(s))) => gif_url(s),
             ("width" | "height", Some(a)) => valid(&V::Num(0.0, 16384.0), a),
             _ => false,
         }
@@ -586,7 +543,9 @@ fn valid_gif(item: &Any) -> bool {
     const FIELDS: [&str; 6] = ["id", "title", "url", "preview_url", "width", "height"];
     map.iter()
         .all(|(k, v)| FIELDS.contains(&k.as_str()) && field(k, Some(v)))
-        && FIELDS.iter().all(|k| field(k, map.get(*k)))
+        && FIELDS
+            .iter()
+            .all(|k| field(k, map.iter().find(|(name, _)| name == k).map(|(_, v)| v)))
 }
 
 /// %XX escapes as net/url's unescape accepts them; the decoded byte count.
@@ -654,18 +613,13 @@ pub fn validate(data: &[u8]) -> bool {
         return false;
     };
     // Every number must fit a float64, or the whole Unmarshal fails.
-    fn numbers_fit(v: &Value) -> bool {
-        match v {
-            Value::Num(n) => float(n).is_some(),
-            Value::Array(items) => items.iter().all(numbers_fit),
-            Value::Object(members) => members.iter().all(|(_, v)| numbers_fit(v)),
-            _ => true,
-        }
-    }
-    if !numbers_fit(&doc) {
+    if doc
+        .steps()
+        .any(|s| matches!(s, Step::Num(n) if float(n).is_none()))
+    {
         return false;
     }
-    let Any::Obj(map) = Any::from(doc) else {
+    let Value::Object(map) = doc.into_any() else {
         return false;
     };
     map.iter().all(|(key, value)| {
@@ -707,7 +661,7 @@ mod tests {
                     match (decode_object(a.as_bytes()), decode_object(b.as_bytes())) {
                         (Some(mut dst), Some(patch)) => {
                             merge(&mut dst, patch);
-                            marshal(&Any::Obj(dst))
+                            marshal(&Value::Object(dst))
                         }
                         _ => "ERR".into(),
                     }
@@ -718,6 +672,41 @@ mod tests {
             n += 1;
         }
         assert!(n > 50, "{n} vectors");
+    }
+
+    /// A patch, a stored document and what they merge to, each as deep as
+    /// encoding/json reads, on a small stack.
+    #[test]
+    fn deep_documents_need_no_stack() {
+        use crate::gojson::MAX_DEPTH;
+        use crate::gojson::tests::{SHAPES, nested, on_small_stack};
+        for shape in SHAPES {
+            let deep = nested(shape, MAX_DEPTH - 1);
+            on_small_stack(move || {
+                // Refused by its shape, once it is parsed and its numbers read.
+                assert!(!validate(format!("{{\"theme\":{deep}}}").as_bytes()));
+                assert!(!validate(
+                    format!("{{\"gif_favorites\":[{deep}]}}").as_bytes()
+                ));
+                let doc = format!("{{\"b\":{deep},\"theme\":\"x\",\"voice_settings\":{deep}}}");
+                let stored = filter(doc.as_bytes()).unwrap();
+                let mut dst = decode_object(stored.as_bytes()).unwrap();
+                merge(&mut dst, decode_object(br#"{"theme":"y"}"#).unwrap());
+                let text = marshal(&Value::Object(dst));
+                assert_eq!(gojson::nesting(text.as_bytes()), MAX_DEPTH);
+                assert!(filter(text.as_bytes()).is_some());
+                // The merge itself down to the bottom, over itself and alone.
+                let mut dst = decode_object(text.as_bytes()).unwrap();
+                merge(&mut dst, decode_object(text.as_bytes()).unwrap());
+                let mut empty = Members::default();
+                merge(&mut empty, dst);
+                assert!(profile_audience(text.as_bytes()).is_some());
+                assert!(game_activity_audience(text.as_bytes()).is_some());
+            });
+        }
+        let past = format!("{{\"b\":{}}}", nested("arrays", MAX_DEPTH));
+        assert!(filter(past.as_bytes()).is_none());
+        assert!(decode_object(past.as_bytes()).is_none());
     }
 }
 

@@ -41,10 +41,12 @@ pub fn decode_end(normalized: &str) -> Option<String> {
     match gojson::parse_document(normalized.as_bytes())? {
         Value::Null => Some(String::new()),
         Value::Object(members) if members.is_empty() => Some(String::new()),
-        Value::Object(members) => match members.into_iter().rfind(|(k, _)| k == "call_id") {
-            Some((_, Value::Str(id))) if !id.is_empty() => Some(id),
-            _ => None,
-        },
+        Value::Object(members) => {
+            match members.into_iter().filter(|(k, _)| k == "call_id").last() {
+                Some((_, Value::Str(id))) if !id.is_empty() => Some(id),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }

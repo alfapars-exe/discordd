@@ -26,17 +26,17 @@ const seed = (sql) => q(`SET session_replication_role = replica;\n${sql}`);
 // A dead port: never the developer's LiveKit on 7880.
 const LK = { LIVEKIT_URL: "ws://127.0.0.1:1", LIVEKIT_API_KEY: "key-one", LIVEKIT_API_SECRET: "secret-one" };
 
-// The startup warnings and errors of the server's latest run, as
-// level|message|table: a statement that fails leaves the rows as they
-// were, which the row comparison alone cannot tell from "nothing to do".
+// The startup records of the server's latest run, whole and in order (times
+// and ids masked): a statement that fails leaves the rows as they were,
+// which the row comparison alone cannot tell from "nothing to do", and its
+// error text is the driver's.
 let logMark = 0;
 const mark = () => { logMark = h.log().length; };
 const problems = () => h.log().slice(logMark).split(/\r?\n/).map((l) => {
-  let m = l.match(/level=(WARN|ERROR) msg="([^"]*)" component=startup(?:.*? table=(\S+))?/);
-  if (m) return `${m[1]}|${m[2]}|${m[3] ?? ""}`;
-  m = l.match(/^(WARN|ERROR) startup (.*?)(?= (?:table|id|err|username|user_id)=|$)(?:.*? table=(\S+))?/);
-  return m ? `${m[1]}|${m[2]}|${m[3] ?? ""}` : null;
-}).filter(Boolean).sort();
+  const m = l.match(/^time=\S+ (level=\w+ msg=(?:"(?:[^"\\]|\\.)*"|\S+) component=startup\b.*)$/);
+  return m ? h.anon(m[1].replace(/run-\d+-\d+-[0-9a-f]+/g, "<RUN>"))
+    .replace(/created_at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}(Z|[+-]\d\d:\d\d)$/, "created_at=<T>") : null;
+}).filter(Boolean);
 
 const out = {};
 try {
@@ -77,14 +77,17 @@ try {
   seed(`INSERT INTO soundboard_sounds(id,server_id,name,file_url,file_size,duration_ms,uploaded_by) VALUES
     ('sb1','gone','a','/api/uploads/soundboard/a.mp3',1,1,'${id("owner")}'),
     ('sb2','gone','b','/api/uploads/other/b.mp3',1,1,'${id("owner")}'),
-    ('sb3','gone','c','/api/uploads/soundboard/../keep.txt',1,1,'${id("owner")}');`);
+    ('sb3','gone','c','/api/uploads/soundboard/../keep.txt',1,1,'${id("owner")}'),
+    ('sb4','gone','d','/api/uploads/soundboard/../../../out.txt',1,1,'${id("owner")}');`);
   for (const f of ["soundboard/a.mp3", "other/b.mp3", "keep.txt"]) put(f);
   // Entrance clips of a deleted user, one with the generated shape.
   seed(`INSERT INTO user_entrance_sounds(id,user_id,name,file_url,duration_ms,size) VALUES
     ('es1','ghost','a','/api/uploads/entrance/0123456789abcdef.wav',1,1),
-    ('es2','ghost','b','/api/uploads/entrance/x.wav',1,1);
+    ('es2','ghost','b','/api/uploads/entrance/x.wav',1,1),
+    ('123456','ghost','c','/api/uploads/entrance/fedcba9876543210.wav',1,1);
     INSERT INTO user_entrance_selection(user_id,scope_server_id,kind,sound_id) VALUES ('${id("owner")}','','clip','es1');`);
-  for (const f of ["entrance/0123456789abcdef.wav", "entrance/x.wav"]) put(f);
+  // The third is a directory with a file in it, which os.Remove refuses.
+  for (const f of ["entrance/0123456789abcdef.wav", "entrance/x.wav", "entrance/fedcba9876543210.wav/f"]) put(f);
   // Cosmetics of a deleted server, with a slot and a grant on one.
   seed(`INSERT INTO cosmetic_items(id,server_id,type,format,name,file_url,animated_url,availability) VALUES
     ('ci1','gone','avatar_frame','raster','f','/api/uploads/cosmetics/00112233445566aa.png','/api/uploads/cosmetics/00112233445566aa.gif','granted'),

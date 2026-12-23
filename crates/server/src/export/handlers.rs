@@ -120,6 +120,11 @@ pub fn download_attachments(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             }
         };
         let (file, size) = file;
+        // Go copies the archive to a HEAD request too; hyper never reads
+        // the stream for one.
+        if ctx.request.method() == "HEAD" {
+            crate::logx::handler_wrote(size as usize);
+        }
         let stream = futures_util::stream::unfold(Some(file), |state| async move {
             let mut f = state?;
             let read = tokio::task::spawn_blocking(move || {

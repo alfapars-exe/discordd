@@ -11,7 +11,7 @@
 //! - repository/sqlite_email_delivery.go emailCategoryAllowed for the social
 //!   category: plain maps, so exact keys only.
 
-use crate::gojson::{Value, fold, parse_document};
+use crate::gojson::{Items, Members, Value, fold, parse_document};
 use std::collections::{BTreeMap, HashMap};
 
 /// A type error or a document that is not a JSON object: Go's ErrInternal.
@@ -31,7 +31,7 @@ fn top_members(raw: &str) -> Result<BTreeMap<String, Value>, Invalid> {
 }
 
 /// Each `privacy` object of the document, in decoding order.
-fn privacy_objects(raw: &str) -> Result<Vec<Vec<(String, Value)>>, Invalid> {
+fn privacy_objects(raw: &str) -> Result<Vec<Members>, Invalid> {
     let mut out = Vec::new();
     for (key, value) in top_members(raw)? {
         if !named(&key, "privacy") {
@@ -175,7 +175,7 @@ impl Value {
             Value::Bool(b) => Value::Bool(*b),
             Value::Str(s) => Value::Str(s.clone()),
             Value::Num(n) => Value::Num(n.clone()),
-            Value::Array(_) | Value::Object(_) => Value::Array(Vec::new()),
+            Value::Array(_) | Value::Object(_) => Value::Array(Items::default()),
         }
     }
 }

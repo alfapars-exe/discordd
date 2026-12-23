@@ -2,6 +2,7 @@
 //! proxy, SOCKS5), the dial and its TLS layers, the idle pool, the request
 //! bytes and the response framing.
 
+use super::net::os_text;
 use super::proxy::{self, canonical_addr};
 use super::{Cancel, Cause, Ctx, Header, Request, Response, header_get, idna};
 use crate::gojson::go_lossy;
@@ -34,6 +35,7 @@ const DEFAULT_USER_AGENT: &str = "Go-http-client/1.1";
 const MAX_IDLE_PER_HOST: usize = 2;
 /// DefaultTransport's MaxIdleConns and IdleConnTimeout.
 const MAX_IDLE: usize = 100;
+/// DefaultTransport's IdleConnTimeout.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Transport's read buffer (bufio.NewReaderSize(pconn, 4096)).
 const READ_BUFFER: usize = 4096;
@@ -47,6 +49,9 @@ pub struct Transport {
     pub disable_keep_alives: bool,
     /// TLSHandshakeTimeout.
     pub tls_handshake_timeout: Option<Duration>,
+    /// IdleConnTimeout: how long a kept connection may wait for its next
+    /// request (None: no limit, a zero http.Transport's).
+    pub idle_timeout: Option<Duration>,
     /// The origin's TLS configuration, and the one for the hop to an HTTPS
     /// proxy (Go clears NextProtos there).
     tls: Arc<rustls::ClientConfig>,
@@ -68,12 +73,81 @@ fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
+/// x509.Certificate.Verify's order over webpki's: a certificate that is
+/// both untrusted and issued for other names is refused for its names, as
+/// Go checks the validity period and the host name before it builds a
+/// chain (webpki builds the chain first and reports the unknown issuer).
+#[derive(Debug)]
+struct GoOrder(Arc<rustls::client::WebPkiServerVerifier>);
+
+impl rustls::client::danger::ServerCertVerifier for GoOrder {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self
+            .0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+        {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) => {
+                let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
+                rustls::client::verify_server_name(&parsed, server_name)?;
+                Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::UnknownIssuer,
+                ))
+            }
+            other => other,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.0.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
 fn tls_config(roots: &Arc<rustls::RootCertStore>, alpn: bool) -> Arc<rustls::ClientConfig> {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+    let provider = Arc::new(ring_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .expect("TLS 1.2 and 1.3")
-        .with_root_certificates(roots.clone())
-        .with_no_client_auth();
+        .expect("TLS 1.2 and 1.3");
+    let mut config =
+        match rustls::client::WebPkiServerVerifier::builder_with_provider(roots.clone(), provider)
+            .build()
+        {
+            Ok(v) => builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(GoOrder(v)))
+                .with_no_client_auth(),
+            // An empty root store: webpki's own verifier refuses everything.
+            Err(_) => builder
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth(),
+        };
+    // crypto/tls resumes only with a ClientSessionCache, which net/http
+    // never sets: every connection is a full handshake.
+    config.resumption = rustls::client::Resumption::disabled();
     if alpn {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
     }
@@ -95,6 +169,7 @@ impl Transport {
             proxy,
             disable_keep_alives: false,
             tls_handshake_timeout: None,
+            idle_timeout: Some(IDLE_TIMEOUT),
             tls: tls_config(&roots, alpn),
             tls_proxy: tls_config(&roots, false),
             idle: Mutex::new(Idle::default()),
@@ -131,20 +206,240 @@ fn bufio_writes(parts: &[&[u8]]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Strips " (os error N)"; on Unix the first letter is lower-cased, since Go
-/// prints an errno as its lower-case description.
-pub(crate) fn os_text(e: &io::Error) -> String {
-    let mut text = e.to_string();
-    if let Some(i) = text.rfind(" (os error ") {
-        text.truncate(i);
+/// The writes of a request with a declared length: the head into pc.bw
+/// (bufio.Writer), then io.Copy of an io.LimitReader over the body into
+/// it. bufio.Writer.ReadFrom fills what is left of its buffer, writes it
+/// out when full, and once empty hands the rest to the connection's own
+/// io.Copy, whose buffer is 32 KiB (or the body's length, if smaller).
+fn known_length_writes(head: &[u8], body: &[u8]) -> Vec<Vec<u8>> {
+    const SIZE: usize = 4096;
+    let mut out = bufio_writes(&[head]);
+    // What bufio_writes left in the buffer is the last piece, if it is
+    // not full.
+    let mut buf = match out.last() {
+        Some(last) if last.len() < SIZE => out.pop().unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let mut rest = body;
+    while !rest.is_empty() {
+        if buf.len() == SIZE {
+            out.push(std::mem::take(&mut buf));
+        }
+        if buf.is_empty() {
+            let chunk = (32 << 10).min(rest.len());
+            out.extend(rest.chunks(chunk).map(<[u8]>::to_vec));
+            break;
+        }
+        let n = (SIZE - buf.len()).min(rest.len());
+        buf.extend_from_slice(&rest[..n]);
+        rest = &rest[n..];
     }
-    if cfg!(unix)
-        && let Some(first) = text.get(..1)
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
+/// net.Resolver.LookupIPAddr for a name that is not an IP literal (the
+/// caller has tried that), as `port`'s socket addresses. The error is the
+/// text of Go's net.DNSError.
+///
+/// - An empty name is refused on every platform before any lookup
+///   (net/lookup.go:313-315).
+/// - On Unix Go's own resolver refuses a name that is not a domain name
+///   (`is_domain_name`) without asking a server, so its error names none:
+///   `lookup a..b: no such host` (net/dnsclient_unix.go:657-660). glibc's
+///   getaddrinfo is not asked either: it would take `2130706433` or `127.1`
+///   as an IPv4 address (inet_aton) where Go finds no such host. An IPv6
+///   literal with a zone is an address to Go (netip.ParseAddr,
+///   net/lookup.go:316) and stays with getaddrinfo, which parses it.
+/// - On Windows Go asks GetAddrInfoW for any name (net/lookup_windows.go:93-
+///   118, hostLookupCgo unless netdns=go), as Rust does.
+///
+/// Not followed: a non-domain name listed in /etc/hosts, which Go's
+/// resolver finds before the check, and an nsswitch.conf of `hosts: files`
+/// alone, where Go asks no server for any name (dnsclient_unix.go:639-655).
+pub(crate) fn lookup_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    if host.is_empty() || (cfg!(unix) && refused_before_dns(host)) {
+        return Err(format!("lookup {host}: no such host"));
+    }
+    match (host, port).to_socket_addrs().map(Iterator::collect) {
+        Ok(addrs) if !Vec::is_empty(&addrs) => Ok(addrs),
+        // An answer without addresses: not found on either system.
+        Ok(_) => Err(no_such_host(host)),
+        Err(e) if cfg!(unix) && lookup_failed(&e) => Err(server_misbehaving(host)),
+        // Not found, or on Windows whatever winError makes of the code
+        // (net::dns_error_text).
+        Err(e) => {
+            let servers = if cfg!(unix) {
+                system_nameservers()
+            } else {
+                Vec::new()
+            };
+            Err(super::net::dns_error_text(
+                host,
+                &e.to_string(),
+                e.raw_os_error(),
+                cfg!(unix),
+                servers.first().map(String::as_str),
+            ))
+        }
+    }
+}
+
+/// Whether getaddrinfo says that the lookup failed, not that the name does
+/// not exist: EAI_AGAIN (the servers answered SERVFAIL, NOTIMP or REFUSED,
+/// or not at all) or EAI_FAIL. std keeps only gai_strerror's text; the
+/// server never calls setlocale, so glibc's is the English one. EAI_NONAME
+/// (NXDOMAIN) and EAI_NODATA (no address) are "no such host" to Go too.
+/// glibc also gives EAI_NONAME for a FORMERR answer, which Go calls
+/// "server misbehaving": that one cannot be told from NXDOMAIN here.
+fn lookup_failed(e: &io::Error) -> bool {
+    let text = e.to_string();
+    text.ends_with("Temporary failure in name resolution")
+        || text.ends_with("Non-recoverable failure in name resolution")
+}
+
+/// Whether Go's Unix resolver refuses `host` without asking a server: not a
+/// domain name, and not an IPv6 address with a zone (the only literal that
+/// reaches a lookup here; Rust's IpAddr parser does not take zones).
+fn refused_before_dns(host: &str) -> bool {
+    if let Some((ip, zone)) = host.split_once('%')
+        && !zone.is_empty()
+        && ip.parse::<std::net::Ipv6Addr>().is_ok()
     {
-        let lower = first.to_ascii_lowercase();
-        text.replace_range(..1, &lower);
+        return false;
     }
-    text
+    !is_domain_name(host.as_bytes())
+}
+
+/// Go's isDomainName (net/dnsclient.go:89-146), byte for byte: RFC 1035
+/// labels of letters, digits, '_' and '-' (no '-' after a dot or before
+/// one), no empty label, labels of 63 bytes at most, 253 bytes in all (254
+/// with a final dot), and not all digits. "." is the root and valid. Any
+/// byte outside ASCII refuses the name.
+fn is_domain_name(s: &[u8]) -> bool {
+    if s == b"." {
+        return true;
+    }
+    let l = s.len();
+    if l == 0 || l > 254 || (l == 254 && s[l - 1] != b'.') {
+        return false;
+    }
+    let mut last = b'.';
+    let mut non_numeric = false;
+    let mut partlen = 0usize;
+    for &c in s {
+        match c {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                non_numeric = true;
+                partlen += 1;
+            }
+            b'0'..=b'9' => partlen += 1,
+            b'-' => {
+                if last == b'.' {
+                    return false;
+                }
+                partlen += 1;
+                non_numeric = true;
+            }
+            b'.' => {
+                if last == b'.' || last == b'-' || partlen > 63 || partlen == 0 {
+                    return false;
+                }
+                partlen = 0;
+            }
+            _ => return false,
+        }
+        last = c;
+    }
+    if last == b'-' || partlen > 63 {
+        return false;
+    }
+    non_numeric
+}
+
+/// The text of Go's net.DNSError for a name the resolver says does not
+/// exist: `lookup HOST: no such host`. On Linux Go's own resolver also
+/// names the server that said so (DNSError.Error, net.go): the first
+/// nameserver of /etc/resolv.conf, as host:53. Without a usable one it is
+/// defaultNS's first, 127.0.0.1:53 (dnsconfig_unix.go dnsReadConfig,
+/// dnsconfig.go defaultNS). With
+/// `options rotate` Go moves through the servers from query to query; that
+/// is not followed. Go uses its own resolver there with or without cgo for
+/// the usual `hosts: files dns` and resolv.conf (net/conf.go
+/// hostLookupOrder); the image's cgo build prints the same text
+/// (parity-notes/w13-linux-run.md).
+///
+/// Only for a name Go sends to a server: `lookup_host` answers the others.
+fn no_such_host(host: &str) -> String {
+    if cfg!(unix)
+        && let Some(server) = system_nameservers().first()
+    {
+        return format!("lookup {host} on {server}: no such host");
+    }
+    format!("lookup {host}: no such host")
+}
+
+/// The text of Go's net.DNSError when every server answered with a code
+/// that is neither success nor NXDOMAIN (checkHeader, dnsclient_unix.go:
+/// 222-252). tryOneName (:297-352) goes on to the next server after such an
+/// answer and keeps the last error, so the server named is the last one,
+/// where an NXDOMAIN ends the lookup at the server that sent it.
+///
+/// A resolver that does not answer at all ends here too: getaddrinfo gives
+/// the same EAI_AGAIN for it, while Go prints the socket's error.
+fn server_misbehaving(host: &str) -> String {
+    let servers = system_nameservers();
+    let server = servers.last().map_or("", String::as_str);
+    format!("lookup {host} on {server}: server misbehaving")
+}
+
+/// The servers Go's resolver asks, in order: those of /etc/resolv.conf, or
+/// defaultNS without a usable one (dnsconfig_unix.go:138-140,
+/// dnsconfig.go). Never empty.
+fn system_nameservers() -> Vec<String> {
+    let servers = nameservers(&std::fs::read("/etc/resolv.conf").unwrap_or_default());
+    if servers.is_empty() {
+        return vec!["127.0.0.1:53".to_string(), "[::1]:53".to_string()];
+    }
+    servers
+}
+
+/// dnsReadConfig's servers: the first three `nameserver` lines whose address
+/// netip.ParseAddr takes, joined with port 53 (JoinHostPort brackets an
+/// IPv6 address). Lines starting with ';' or '#' are comments; fields are
+/// split on space, tab, CR and LF (getFields).
+fn nameservers(text: &[u8]) -> Vec<String> {
+    let mut servers = Vec::new();
+    for line in text.split(|b| *b == b'\n') {
+        if matches!(line.first(), Some(b';' | b'#')) {
+            continue;
+        }
+        let mut fields = line
+            .split(|b| matches!(b, b' ' | b'\r' | b'\t'))
+            .filter(|f| !f.is_empty());
+        if fields.next() != Some(b"nameserver".as_slice()) {
+            continue;
+        }
+        let Some(addr) = fields.next().and_then(|f| std::str::from_utf8(f).ok()) else {
+            continue;
+        };
+        // netip.ParseAddr: an IPv6 address may carry a non-empty zone, an
+        // IPv4 address may not.
+        let valid = match addr.split_once('%') {
+            Some((ip, zone)) => !zone.is_empty() && ip.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => addr.parse::<IpAddr>().is_ok(),
+        };
+        if valid && servers.len() < 3 {
+            servers.push(if addr.contains(':') {
+                format!("[{addr}]:53")
+            } else {
+                format!("{addr}:53")
+            });
+        }
+    }
+    servers
 }
 
 fn is_timeout(e: &io::Error) -> bool {
@@ -213,26 +508,11 @@ pub fn fail_fast_on_loopback(s: &impl std::os::windows::io::AsRawSocket, addr: &
     }
 }
 
-/// TcpStream::connect_timeout, with Go's loopback rule on Windows.
-fn connect(addr: &SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
-    #[cfg(windows)]
-    {
-        let s = socket2::Socket::new(
-            socket2::Domain::for_address(*addr),
-            socket2::Type::STREAM,
-            Some(socket2::Protocol::TCP),
-        )?;
-        fail_fast_on_loopback(&s, addr);
-        s.connect_timeout(&(*addr).into(), timeout)?;
-        Ok(s.into())
-    }
-    #[cfg(not(windows))]
-    TcpStream::connect_timeout(addr, timeout)
-}
-
-/// net.Dialer{Timeout, KeepAlive}: resolve, then each address in turn; the
-/// connection gets TCP keep-alive probes after `keep_alive` idle, fifteen
-/// seconds apart (Go's default interval).
+/// net.Dialer{Timeout, KeepAlive}: the name resolved under the dial's
+/// deadline, the addresses dialled as dialParallel does (Happy Eyeballs
+/// between the families, each family in turn with partial deadlines, the
+/// first error kept); the connection gets TCP keep-alive probes after
+/// `keep_alive` idle, fifteen seconds apart (Go's default interval).
 pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
     Arc::new(move |host: &[u8], port: &[u8], ctx: &Ctx| {
         let host = String::from_utf8_lossy(host).into_owned();
@@ -242,62 +522,29 @@ pub fn default_dial(timeout: Duration, keep_alive: Duration) -> Arc<DialFn> {
                 "dial tcp: lookup tcp/{port_text}: unknown port"
             )));
         };
+        // Dialer.deadline: its Timeout, or the context's earlier deadline.
         let mut end = Instant::now() + timeout;
         if let Some(d) = ctx.deadline {
             end = end.min(d);
         }
-        let addrs: Vec<SocketAddr> = match host.parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_) => (host.as_str(), port)
-                .to_socket_addrs()
-                .map(Iterator::collect)
-                .unwrap_or_default(),
+        let dial_ctx = Ctx {
+            deadline: Some(end),
+            cancel: ctx.cancel.clone(),
         };
-        if addrs.is_empty() {
-            return Err(Cause::new(format!("dial tcp: lookup {host}: no such host")));
-        }
-        // "The error from the first address is most relevant" (net/dial.go
-        // dialSerial; dialParallel returns the first family's).
-        let mut first: Option<Cause> = None;
-        for (i, addr) in addrs.iter().enumerate() {
-            if let Some(e) = ctx.err() {
-                return Err(e);
-            }
-            // partialDeadline: the time left, shared among the addresses
-            // still to try, two seconds at least.
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                first
-                    .get_or_insert_with(|| Cause::timeout(format!("dial tcp {addr}: i/o timeout")));
-                break;
-            }
-            let share = (left / (addrs.len() - i) as u32).max(Duration::from_secs(2).min(left));
-            match connect(addr, share) {
-                Ok(s) => {
-                    let probes = socket2::TcpKeepalive::new()
-                        .with_time(keep_alive)
-                        .with_interval(Duration::from_secs(15));
-                    let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&probes);
-                    return Ok(s);
-                }
-                Err(e) if is_timeout(&e) => {
-                    first.get_or_insert_with(|| {
-                        Cause::timeout(format!("dial tcp {addr}: i/o timeout"))
-                    });
-                }
-                Err(e) => {
-                    let call = if cfg!(windows) {
-                        "connectex"
-                    } else {
-                        "connect"
-                    };
-                    first.get_or_insert_with(|| {
-                        Cause::new(format!("dial tcp {addr}: {call}: {}", os_text(&e)))
-                    });
-                }
-            }
-        }
-        Err(first.unwrap_or_else(|| Cause::new("dial tcp: missing address")))
+        let ips = super::net::lookup_ip(&host, &dial_ctx).map_err(|c| Cause {
+            text: format!("dial tcp: {}", c.text),
+            ..c
+        })?;
+        let addrs: Vec<SocketAddr> = ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        let s = super::net::dial_parallel(&addrs, end, &dial_ctx)?;
+        let probes = socket2::TcpKeepalive::new()
+            .with_time(keep_alive)
+            .with_interval(Duration::from_secs(15));
+        let _ = socket2::SockRef::from(&s).set_tcp_keepalive(&probes);
+        Ok(s)
     })
 }
 
@@ -343,16 +590,55 @@ struct Timed {
     ctl: Arc<Ctl>,
 }
 
+/// How long one wait for incoming bytes lasts while a cancel can come: the
+/// shutdown a cancel sends does not end a blocked receive on Windows (it
+/// does only once the peer answers it), so the wait is cut into slices and
+/// the cancel is looked at between them. Writes keep one timeout, the
+/// deadline: a send that timed out part way is not tried again.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+impl Timed {
+    /// One read under the deadline and the cancel.
+    fn wait<T>(
+        &mut self,
+        set: fn(&TcpStream, Option<Duration>) -> io::Result<()>,
+        mut op: impl FnMut(&mut TcpStream) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let polled = self
+            .ctl
+            .cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        loop {
+            if self.ctl.canceled() {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "canceled"));
+            }
+            let left = self.ctl.left()?;
+            let slice = if polled {
+                Some(left.map_or(CANCEL_POLL, |l| l.min(CANCEL_POLL)))
+            } else {
+                left
+            };
+            set(&self.sock, slice)?;
+            match op(&mut self.sock) {
+                Err(e) if is_timeout(&e) => {
+                    if slice == left {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline"));
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.ctl.probing.load(Ordering::SeqCst) {
             return self.sock.read(buf);
         }
-        self.sock.set_read_timeout(self.ctl.left()?)?;
-        match self.sock.read(buf) {
-            Err(e) if is_timeout(&e) => Err(io::Error::new(io::ErrorKind::TimedOut, "deadline")),
-            r => r,
-        }
+        self.wait(TcpStream::set_read_timeout, |s| s.read(buf))
     }
 }
 
@@ -509,6 +795,10 @@ struct Conn {
     reused: bool,
     idle_at: Instant,
     registration: Option<(Cancel, u64)>,
+    /// The local and remote address as the dial left them (netFD's laddr
+    /// and raddr): on Linux a socket the peer reset no longer has a peer
+    /// name (getpeername gives ENOTCONN), but Go prints the one it kept.
+    addrs: Option<(SocketAddr, SocketAddr)>,
 }
 
 impl Conn {
@@ -555,7 +845,7 @@ impl Conn {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             return Cause::new("unexpected EOF");
         }
-        let (Ok(local), Ok(peer)) = (self.sock.local_addr(), self.sock.peer_addr()) else {
+        let Some((local, peer)) = self.addrs else {
             return Cause::new(format!("{op}: {}", os_text(e)));
         };
         let call = match (cfg!(windows), op) {
@@ -760,10 +1050,15 @@ fn request_head(req: &Request, conn: &Conn, close: bool) -> Result<(Vec<u8>, boo
         out.extend(b"\r\n");
     }
     // The transfer writer's header.
-    if req.body.is_some() {
-        out.extend(b"Transfer-Encoding: chunked\r\n");
-    } else if matches!(req.method, "POST" | "PUT" | "PATCH") {
-        out.extend(b"Content-Length: 0\r\n");
+    match &req.body {
+        Some(body) if req.known_length && !body.is_empty() => {
+            out.extend(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        Some(_) if !req.known_length => out.extend(b"Transfer-Encoding: chunked\r\n"),
+        _ if matches!(req.method, "POST" | "PUT" | "PATCH") => {
+            out.extend(b"Content-Length: 0\r\n");
+        }
+        _ => {}
     }
     let mut fields: Vec<(String, Vec<u8>)> = req
         .header
@@ -1076,7 +1371,43 @@ impl RawBody {
 }
 
 impl Read for RawBody {
+    /// A failed read as Go's body returns it: the request's cancellation
+    /// (`context canceled`, also for a connection that ended because it was
+    /// shut down), the `read tcp local->peer: …` of the socket, `unexpected
+    /// EOF` for a body cut short; a deadline is left to `Body`.
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let Some(conn) = self.conn.as_ref() else {
+            return self.read_inner(out);
+        };
+        let ctl = conn.ctl.clone();
+        let addrs = (conn.sock.local_addr().ok(), conn.sock.peer_addr().ok());
+        let canceled = || io::Error::other("context canceled");
+        match self.read_inner(out) {
+            Ok(0) if !out.is_empty() && ctl.canceled() => Err(canceled()),
+            Ok(n) => Ok(n),
+            Err(_) if ctl.canceled() => Err(canceled()),
+            Err(e) => Err(match e.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::InvalidData => e,
+                io::ErrorKind::UnexpectedEof => {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF")
+                }
+                kind => {
+                    let text = match addrs {
+                        (Some(local), Some(peer)) => {
+                            let call = if cfg!(windows) { "wsarecv" } else { "read" };
+                            format!("read tcp {local}->{peer}: {call}: {}", os_text(&e))
+                        }
+                        _ => format!("read: {}", os_text(&e)),
+                    };
+                    io::Error::new(kind, text)
+                }
+            }),
+        }
+    }
+}
+
+impl RawBody {
+    fn read_inner(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
@@ -1228,7 +1559,11 @@ impl Transport {
                 let i = idle.conns.iter().rposition(|c| c.key == key)?;
                 idle.conns.remove(i)
             };
-            if conn.idle_at.elapsed() >= IDLE_TIMEOUT || !conn.alive() {
+            if self
+                .idle_timeout
+                .is_some_and(|d| conn.idle_at.elapsed() >= d)
+                || !conn.alive()
+            {
                 continue;
             }
             conn.reused = true;
@@ -1269,7 +1604,17 @@ impl Transport {
             };
             let mut conn = match idle {
                 Some(c) => c,
-                None => self.dial_conn(&cm, key, ctx)?,
+                // getConn (transport.go:1634-1655): when the request's
+                // context is done, its error is the answer, bare (no
+                // proxyconnect prefix), whatever the dial itself says; the
+                // dial's own text only while the context is live.
+                None => self.dial_conn(&cm, key, ctx).map_err(|e| match ctx.err() {
+                    Some(done) => Cause {
+                        at_ctx_end: true,
+                        ..done
+                    },
+                    None => e,
+                })?,
             };
             conn.attach(ctx);
             let reused = conn.reused;
@@ -1279,7 +1624,7 @@ impl Transport {
                     // shouldRetryRequest: only on a connection that served a
                     // request before, for a request that can be sent again,
                     // and only when the failure came before any answer.
-                    let replayable = req.body.is_none()
+                    let replayable = (req.body.is_none() || req.known_length)
                         && (matches!(req.method, "GET" | "HEAD" | "OPTIONS" | "TRACE")
                             || header_get(&req.header, "Idempotency-Key").is_some()
                             || header_get(&req.header, "X-Idempotency-Key").is_some());
@@ -1305,16 +1650,21 @@ impl Transport {
         // then one chunk for the whole body and the last chunk.
         let size_line;
         let mut parts: Vec<&[u8]> = vec![&head];
-        if let Some(body) = &req.body {
-            if !body.is_empty() {
-                size_line = format!("{:x}\r\n", body.len());
-                parts.extend([size_line.as_bytes(), body.as_slice(), b"\r\n"]);
+        let writes = match &req.body {
+            Some(body) if req.known_length => known_length_writes(&head, body),
+            Some(body) => {
+                if !body.is_empty() {
+                    size_line = format!("{:x}\r\n", body.len());
+                    parts.extend([size_line.as_bytes(), body.as_slice(), b"\r\n"]);
+                }
+                parts.push(b"0\r\n\r\n");
+                bufio_writes(&parts)
             }
-            parts.push(b"0\r\n\r\n");
-        }
+            None => bufio_writes(&parts),
+        };
         let mut wrote = Ok(());
         let mut wrote_any = false;
-        for piece in bufio_writes(&parts) {
+        for piece in writes {
             wrote = conn.br.stream.write_all(&piece);
             if wrote.is_err() {
                 break;
@@ -1560,6 +1910,7 @@ impl Transport {
         };
         let sock = (self.dial)(&host, &port, ctx).map_err(wrap)?;
         let _ = sock.set_nodelay(true);
+        let addrs = sock.local_addr().ok().zip(sock.peer_addr().ok());
         let ctl = Arc::new(Ctl::default());
         ctl.set_deadline(ctx.deadline);
         *ctl.cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.cancel.clone());
@@ -1583,6 +1934,7 @@ impl Transport {
             reused: false,
             idle_at: Instant::now(),
             registration: None,
+            addrs,
         })
     }
 
@@ -1682,19 +2034,138 @@ impl Transport {
     }
 }
 
-/// crypto/tls's text for the failure an unknown issuer causes; anything
-/// else keeps the TLS library's own words.
+/// crypto/tls's text for a failed handshake: a certificate the verifier
+/// refused is `tls: failed to verify certificate: ` and x509's own words
+/// (unknown authority, validity period, names), an alert from the peer is
+/// `remote error: tls: ` and Go's name for it; anything else keeps the TLS
+/// library's words.
 fn tls_error_text(e: &io::Error) -> String {
     let inner = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>());
     match inner {
-        Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) => {
-            "tls: failed to verify certificate: x509: certificate signed by unknown authority"
-                .into()
-        }
+        Some(rustls::Error::InvalidCertificate(c)) => match x509_text(c) {
+            Some(t) => format!("tls: failed to verify certificate: {t}"),
+            None => format!("tls: {}", rustls::Error::InvalidCertificate(c.clone())),
+        },
+        Some(rustls::Error::AlertReceived(a)) => match alert_text(*a) {
+            Some(t) => format!("remote error: tls: {t}"),
+            None => format!("remote error: tls: alert({})", u8::from(*a)),
+        },
         Some(other) => format!("tls: {other}"),
         None if e.kind() == io::ErrorKind::UnexpectedEof => "EOF".into(),
         None => os_text(e),
     }
+}
+
+/// time.Time.Format(time.RFC3339) of a Unix time: in the local zone for
+/// the verifier's current time, in UTC for a certificate's bound.
+fn rfc3339(secs: u64, local: bool) -> String {
+    let nanos = i128::from(secs) * 1_000_000_000;
+    if local {
+        crate::localtime::rfc3339_nano(nanos)
+    } else {
+        crate::gotime::rfc3339_nanos(nanos)
+    }
+}
+
+/// x509's error text for a certificate rustls refused, where Go has one.
+fn x509_text(c: &rustls::CertificateError) -> Option<String> {
+    use rustls::CertificateError as E;
+    Some(match c {
+        E::UnknownIssuer => "x509: certificate signed by unknown authority".into(),
+        E::ExpiredContext { time, not_after } => format!(
+            "x509: certificate has expired or is not yet valid: current time {} is after {}",
+            rfc3339(time.as_secs(), true),
+            rfc3339(not_after.as_secs(), false)
+        ),
+        E::NotValidYetContext { time, not_before } => format!(
+            "x509: certificate has expired or is not yet valid: current time {} is before {}",
+            rfc3339(time.as_secs(), true),
+            rfc3339(not_before.as_secs(), false)
+        ),
+        E::NotValidForNameContext {
+            expected,
+            presented,
+        } => hostname_error(&expected.to_str(), presented),
+        _ => return None,
+    })
+}
+
+/// x509.HostnameError.Error() from the names the certificate presented
+/// (webpki lists them as `DnsName("…")` and `IpAddress(…)`).
+fn hostname_error(host: &str, presented: &[String]) -> String {
+    let (mut dns, mut ips): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for p in presented {
+        if let Some(n) = p
+            .strip_prefix("DnsName(\"")
+            .and_then(|r| r.strip_suffix("\")"))
+        {
+            dns.push(n.to_string());
+        } else if let Some(n) = p
+            .strip_prefix("IpAddress(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            ips.push(
+                n.parse::<IpAddr>()
+                    .map_or_else(|_| n.to_string(), |ip| ip.to_string()),
+            );
+        }
+    }
+    let valid = if host.parse::<IpAddr>().is_ok() {
+        if ips.is_empty() {
+            return format!(
+                "x509: cannot validate certificate for {host} because it doesn't contain any IP SANs"
+            );
+        }
+        ips.join(", ")
+    } else {
+        dns.join(", ")
+    };
+    if valid.is_empty() {
+        return format!("x509: certificate is not valid for any names, but wanted to match {host}");
+    }
+    format!("x509: certificate is valid for {valid}, not {host}")
+}
+
+/// crypto/tls's alertText.
+fn alert_text(a: rustls::AlertDescription) -> Option<&'static str> {
+    use rustls::AlertDescription as A;
+    Some(match a {
+        A::CloseNotify => "close notify",
+        A::UnexpectedMessage => "unexpected message",
+        A::BadRecordMac => "bad record MAC",
+        A::DecryptionFailed => "decryption failed",
+        A::RecordOverflow => "record overflow",
+        A::DecompressionFailure => "decompression failure",
+        A::HandshakeFailure => "handshake failure",
+        A::BadCertificate => "bad certificate",
+        A::UnsupportedCertificate => "unsupported certificate",
+        A::CertificateRevoked => "revoked certificate",
+        A::CertificateExpired => "expired certificate",
+        A::CertificateUnknown => "unknown certificate",
+        A::IllegalParameter => "illegal parameter",
+        A::UnknownCA => "unknown certificate authority",
+        A::AccessDenied => "access denied",
+        A::DecodeError => "error decoding message",
+        A::DecryptError => "error decrypting message",
+        A::ExportRestriction => "export restriction",
+        A::ProtocolVersion => "protocol version not supported",
+        A::InsufficientSecurity => "insufficient security level",
+        A::InternalError => "internal error",
+        A::InappropriateFallback => "inappropriate fallback",
+        A::UserCanceled => "user canceled",
+        A::NoRenegotiation => "no renegotiation",
+        A::MissingExtension => "missing extension",
+        A::UnsupportedExtension => "unsupported extension",
+        A::CertificateUnobtainable => "certificate unobtainable",
+        A::UnrecognisedName => "unrecognized name",
+        A::BadCertificateStatusResponse => "bad certificate status response",
+        A::BadCertificateHashValue => "bad certificate hash value",
+        A::UnknownPSKIdentity => "unknown PSK identity",
+        A::CertificateRequired => "certificate required",
+        A::NoApplicationProtocol => "no application protocol",
+        A::EncryptedClientHelloRequired => "encrypted client hello required",
+        _ => return None,
+    })
 }
 
 enum SocksErr {
@@ -1836,8 +2307,9 @@ fn reap(transport: Weak<Transport>) {
             return;
         };
         let mut idle = t.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = t.idle_timeout;
         idle.conns
-            .retain_mut(|c| c.idle_at.elapsed() < IDLE_TIMEOUT && c.alive());
+            .retain_mut(|c| limit.is_none_or(|d| c.idle_at.elapsed() < d) && c.alive());
         if idle.conns.is_empty() {
             idle.reaper = false;
             return;
@@ -1848,6 +2320,220 @@ fn reap(transport: Weak<Transport>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TLS server on 127.0.0.1 for `cert`: each connection's handshake
+    /// kind is recorded and every request gets an empty 200 that closes.
+    fn tls_server(
+        cert: rustls::pki_types::CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let server = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .expect("server config"),
+        );
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = seen.clone();
+        std::thread::spawn(move || {
+            for tcp in l.incoming().flatten() {
+                let (server, record) = (server.clone(), record.clone());
+                std::thread::spawn(move || {
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                    let conn = rustls::ServerConnection::new(server).expect("conn");
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match tls.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => {
+                                record.lock().unwrap().push("failed".into());
+                                return;
+                            }
+                        }
+                    }
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(format!("{:?}", tls.conn.handshake_kind()));
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn tls_client(roots: rustls::RootCertStore) -> crate::gohttp::Client {
+        let dial: Arc<DialFn> = Arc::new(|_: &[u8], port: &[u8], _: &Ctx| {
+            let port: u16 = String::from_utf8_lossy(port).parse().expect("port");
+            TcpStream::connect(("127.0.0.1", port)).map_err(|e| Cause::new(e.to_string()))
+        });
+        crate::gohttp::Client {
+            transport: Arc::new(Transport::new(
+                dial,
+                ProxySource::None,
+                Arc::new(roots),
+                true,
+            )),
+            timeout: Some(Duration::from_secs(10)),
+            check_redirect: None,
+            wrapped_transport: false,
+        }
+    }
+
+    fn get(client: &crate::gohttp::Client, url: &str) -> Result<u16, String> {
+        let url = crate::msgextras::gourl::parse(url.as_bytes()).expect("url");
+        client
+            .do_(crate::gohttp::Request::get(url, &[]), &Ctx::default())
+            .map(|r| r.status)
+            .map_err(|e| e.cause.text)
+    }
+
+    /// net/http's TLS config has no ClientSessionCache: a second
+    /// connection to the same server is a full handshake again, where
+    /// rustls left to itself resumes the first one's session.
+    #[test]
+    fn tls_sessions_are_not_resumed() {
+        let (cert, key) =
+            crate::gohttp::testwire::identity(&["localhost"], "200101000000Z", "491231235959Z");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).expect("root");
+        let (port, seen) = tls_server(cert, key);
+        let client = tls_client(roots);
+        let url = format!("https://localhost:{port}/");
+        for _ in 0..3 {
+            assert_eq!(get(&client, &url), Ok(200));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*seen.lock().unwrap(), vec!["Some(Full)"; 3]);
+    }
+
+    /// crypto/x509's words for the certificates rustls refuses, in Go's
+    /// order: the validity period, then the names, then the issuer.
+    #[test]
+    fn certificate_errors_read_as_go() {
+        let prefix = "tls: failed to verify certificate: x509: ";
+        // Trusted, but for other names.
+        let (cert, key) = crate::gohttp::testwire::identity(
+            &["a.test", "b.test"],
+            "200101000000Z",
+            "491231235959Z",
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).expect("root");
+        let (port, _) = tls_server(cert, key);
+        assert_eq!(
+            get(&tls_client(roots), &format!("https://localhost:{port}/")),
+            Err(format!(
+                "{prefix}certificate is valid for a.test, b.test, not localhost"
+            ))
+        );
+        // Untrusted and for other names: the names come first.
+        let (cert, key) =
+            crate::gohttp::testwire::identity(&["a.test"], "200101000000Z", "491231235959Z");
+        let (port, _) = tls_server(cert, key);
+        // Roots that do not include the server's certificate.
+        let other =
+            crate::gohttp::testwire::identity(&["other.test"], "200101000000Z", "491231235959Z").0;
+        let empty = || {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(other.clone()).expect("root");
+            roots
+        };
+        assert_eq!(
+            get(&tls_client(empty()), &format!("https://localhost:{port}/")),
+            Err(format!(
+                "{prefix}certificate is valid for a.test, not localhost"
+            ))
+        );
+        assert_eq!(
+            get(&tls_client(empty()), &format!("https://127.0.0.1:{port}/")),
+            Err(format!(
+                "{prefix}cannot validate certificate for 127.0.0.1 because it doesn't contain any IP SANs"
+            ))
+        );
+        // Untrusted, right name.
+        let (cert, key) =
+            crate::gohttp::testwire::identity(&["localhost"], "200101000000Z", "491231235959Z");
+        let (port, _) = tls_server(cert, key);
+        assert_eq!(
+            get(&tls_client(empty()), &format!("https://localhost:{port}/")),
+            Err(format!("{prefix}certificate signed by unknown authority"))
+        );
+        // Expired, whatever else is wrong with it.
+        let (cert, key) =
+            crate::gohttp::testwire::identity(&["a.test"], "000101000000Z", "011231235959Z");
+        let (port, _) = tls_server(cert, key);
+        let err = get(&tls_client(empty()), &format!("https://localhost:{port}/")).unwrap_err();
+        let expired = format!("{prefix}certificate has expired or is not yet valid: current time ");
+        let when = err
+            .strip_prefix(&expired)
+            .and_then(|r| r.strip_suffix(" is after 2001-12-31T23:59:59Z"))
+            .unwrap_or_else(|| panic!("{err}"));
+        // time.Now() in the local zone, as RFC 3339 prints it: whole seconds.
+        assert!(!when.contains('.'), "{when}");
+        let at = crate::gotime::parse_rfc3339(when).expect("rfc3339");
+        assert!(
+            (crate::gotime::now_nanos() - at).abs() < 60_000_000_000,
+            "{when}"
+        );
+        let local = crate::localtime::rfc3339_nano(at);
+        assert_eq!(local, when);
+    }
+
+    #[test]
+    fn alert_names_are_go_names() {
+        assert_eq!(
+            alert_text(rustls::AlertDescription::HandshakeFailure),
+            Some("handshake failure")
+        );
+        assert_eq!(
+            alert_text(rustls::AlertDescription::UnrecognisedName),
+            Some("unrecognized name")
+        );
+        assert_eq!(
+            alert_text(rustls::AlertDescription::UnknownCA),
+            Some("unknown certificate authority")
+        );
+        let e = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(rustls::AlertDescription::ProtocolVersion),
+        );
+        assert_eq!(
+            tls_error_text(&e),
+            "remote error: tls: protocol version not supported"
+        );
+    }
+
+    /// A body of declared length: in the buffer with the head while it
+    /// fits, then 4 KiB, then the connection's own 32 KiB copies.
+    #[test]
+    fn known_length_write_pattern() {
+        let lens = |h: usize, b: usize| -> Vec<usize> {
+            known_length_writes(&vec![b'h'; h], &vec![b'b'; b])
+                .iter()
+                .map(Vec::len)
+                .collect()
+        };
+        assert_eq!(lens(300, 0), vec![300]);
+        assert_eq!(lens(300, 100), vec![400]);
+        assert_eq!(lens(300, 3796), vec![4096]);
+        assert_eq!(lens(300, 3797), vec![4096, 1]);
+        assert_eq!(lens(300, 3796 + 70_000), vec![4096, 32768, 32768, 4464]);
+        assert_eq!(lens(5000, 10), vec![5000, 10]);
+    }
 
     /// bufio.Writer's writes for a request of each size class.
     #[test]
@@ -1876,6 +2562,229 @@ mod tests {
         assert_eq!(lens(&[]), Vec::<usize>::new());
     }
 
+    /// isDomainName as Go 1.27.5 answers it (net.isDomainName through
+    /// go:linkname; parity-notes/w13-linux-run.md says how the table was
+    /// made). The long names are labels of 50 'b's joined by dots, cut to
+    /// the length.
+    #[test]
+    fn is_domain_name_matches_go() {
+        let long = |n: usize| {
+            let mut s = String::new();
+            while s.len() < n {
+                if !s.is_empty() {
+                    s.push('.');
+                }
+                let r = (n - s.len()).min(50);
+                s.push_str(&"b".repeat(r));
+            }
+            s
+        };
+        let (n253, n254, n255) = (long(253), long(254), long(255));
+        let l63 = "a".repeat(63);
+        let l64 = "a".repeat(64);
+        let owned: Vec<(String, bool)> = vec![
+            (format!("{l63}.example"), true),
+            (format!("{l64}.example"), false),
+            (l63.clone(), true),
+            (l64.clone(), false),
+            (n253.clone(), true),
+            (format!("{n253}."), true),
+            (n254.clone(), false),
+            (format!("{}.", &n254[..253]), true),
+            (n255, false),
+        ];
+        let fixed: &[(&str, bool)] = &[
+            (".", true),
+            ("", false),
+            ("a..b", false),
+            ("foo-.example", false),
+            ("-x.example", false),
+            ("x-.y", false),
+            ("x.-y", false),
+            ("çiçek.example", false),
+            ("1234567", false),
+            ("127.1", false),
+            ("2130706433", false),
+            ("0x7f.1", true),
+            ("x_y.example", true),
+            ("_srv.example", true),
+            ("nosuch.hichat.test", true),
+            ("nosuch.hichat.test.", true),
+            ("a.b..", false),
+            ("..", false),
+            (".a", false),
+            ("a.", true),
+            ("A-B.Example", true),
+            ("1.2.3.4.5", false),
+            ("123.example", true),
+            ("example.123", true),
+            ("a b.example", false),
+            ("a%b", false),
+            ("foo.onion", true),
+            ("x:y", false),
+            ("a\0b", false),
+            ("a/b", false),
+            ("xn--iek-nla.example", true),
+            ("localhost", true),
+            ("-", false),
+            ("a-", false),
+            ("0", false),
+            ("0.", false),
+        ];
+        let all = fixed
+            .iter()
+            .map(|(n, w)| ((*n).to_string(), *w))
+            .chain(owned);
+        for (name, want) in all {
+            assert_eq!(is_domain_name(name.as_bytes()), want, "{name:?}");
+        }
+        // An IPv6 literal with a zone is an address, not a refused name.
+        assert!(!refused_before_dns("fe80::1%eth0"));
+        assert!(refused_before_dns("fe80::1%"));
+        assert!(refused_before_dns("a..b"));
+    }
+
+    /// An empty name: Go's text on every platform, no lookup.
+    #[test]
+    fn an_empty_name_is_no_such_host() {
+        assert_eq!(
+            lookup_host("", 80).expect_err("empty"),
+            "lookup : no such host"
+        );
+    }
+
+    /// The names Go's Unix resolver refuses before asking a server, with
+    /// the texts Go 1.27.4 printed on Linux (net.DefaultResolver
+    /// .LookupIPAddr, no network): no server in them. glibc would take the
+    /// numeric ones as 127.0.0.1.
+    #[cfg(unix)]
+    #[test]
+    fn names_go_refuses_name_no_server() {
+        for name in [
+            "a..b",
+            "foo-.example",
+            "-x.example",
+            "çiçek.example",
+            "1234567",
+            "127.1",
+            "2130706433",
+            "1.2.3.4.5",
+            "a%b",
+            "0",
+        ] {
+            assert_eq!(
+                lookup_host(name, 80).expect_err(name),
+                format!("lookup {name}: no such host")
+            );
+        }
+    }
+
+    /// dnsReadConfig's first server, for the lines Go's parser treats
+    /// specially (dnsconfig_unix.go): comments, an address ParseAddr
+    /// refuses, IPv6 with and without a zone, a file without any. Go 1.27.4
+    /// on Linux named these servers in its lookup error with each text as
+    /// /etc/resolv.conf (`lookup x on S: dial udp S: ...`). For the three
+    /// without a server Go tries defaultNS, 127.0.0.1:53 then [::1]:53;
+    /// an NXDOMAIN from the first names 127.0.0.1:53, the fallback here.
+    #[test]
+    fn nameservers_follow_dns_read_config() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "nameserver 127.0.0.11\noptions ndots:0\n",
+                &["127.0.0.11:53"],
+            ),
+            (
+                "# nameserver 1.1.1.1\n; nameserver 2.2.2.2\nnameserver 10.0.0.2\n",
+                &["10.0.0.2:53"],
+            ),
+            (
+                "nameserver not-an-ip\nnameserver 01.2.3.4\nnameserver 192.168.65.7 # dns\r\n",
+                &["192.168.65.7:53"],
+            ),
+            ("search x.test\n\tnameserver\tfd00::1\n", &["[fd00::1]:53"]),
+            ("nameserver fe80::1%eth0\n", &["[fe80::1%eth0]:53"]),
+            ("nameserver 10.0.0.1%eth0\nnameserver fe80::1%\n", &[]),
+            ("nameserver\ndomain x.test\n", &[]),
+            ("", &[]),
+            // All that are usable, three at most.
+            (
+                "nameserver 10.0.0.1\nnameserver bad\nnameserver fd00::1\n",
+                &["10.0.0.1:53", "[fd00::1]:53"],
+            ),
+            (
+                "nameserver 10.0.0.1\nnameserver 10.0.0.2\nnameserver 10.0.0.3\nnameserver 10.0.0.4\n",
+                &["10.0.0.1:53", "10.0.0.2:53", "10.0.0.3:53"],
+            ),
+        ];
+        for (text, want) in cases {
+            assert_eq!(nameservers(text.as_bytes()), *want, "{text:?}");
+        }
+    }
+
+    /// std's error for each getaddrinfo code, with glibc's gai_strerror
+    /// texts: a failed lookup is not a missing name.
+    #[test]
+    fn a_failed_lookup_is_not_a_missing_name() {
+        for (detail, want) in [
+            ("Temporary failure in name resolution", true),
+            ("Non-recoverable failure in name resolution", true),
+            ("Name or service not known", false),
+            ("No address associated with hostname", false),
+        ] {
+            let e = io::Error::other(format!("failed to lookup address information: {detail}"));
+            assert_eq!(lookup_failed(&e), want, "{detail}");
+        }
+    }
+
+    /// A connection the peer resets: Go prints the addresses the dial
+    /// left in the netFD (`read tcp L->R: read: ...`). On Linux the socket
+    /// has no peer name any more after the reset, so they are taken at the
+    /// dial.
+    #[test]
+    fn a_reset_names_both_ends() {
+        use std::io::Read as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            // SO_LINGER 0: the close sends RST.
+            socket2::SockRef::from(&sock)
+                .set_linger(Some(Duration::ZERO))
+                .expect("linger");
+            drop(sock);
+        });
+        let transport = Arc::new(Transport::new(
+            default_dial(Duration::from_secs(5), Duration::from_secs(30)),
+            ProxySource::None,
+            Arc::new(rustls::RootCertStore::empty()),
+            false,
+        ));
+        let client = super::super::Client {
+            transport,
+            timeout: Some(Duration::from_secs(10)),
+            check_redirect: None,
+            wrapped_transport: false,
+        };
+        let url =
+            crate::msgextras::gourl::parse(format!("http://{addr}/x").as_bytes()).expect("url");
+        let err = client
+            .do_(super::super::Request::get(url, &[]), &Ctx::default())
+            .err()
+            .expect("reset");
+        server.join().expect("server");
+        let text = err.text();
+        let head = format!("Get \"http://{addr}/x\": read tcp 127.0.0.1:");
+        assert!(text.starts_with(&head), "{text}");
+        assert!(text.contains(&format!("->{addr}: ")), "{text}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            text.ends_with(&format!("->{addr}: read: connection reset by peer")),
+            "{text}"
+        );
+    }
+
     /// The errno text Go prints: on Linux the C library's description with
     /// its first letter lower-cased (Go's table), never Rust's
     /// " (os error N)" tail.
@@ -1895,5 +2804,201 @@ mod tests {
                 "no route to host"
             );
         }
+    }
+
+    /// tools/outbound-vectors.go ctxVectors: a request whose context ends
+    /// while its connection is being made (a lookup that stalls, and comes
+    /// back with the resolver's own words only after the end) or while its
+    /// body is read. Go answers the context's error (getConn), and adds the
+    /// Client.Timeout suffix only when the client's own deadline is the one
+    /// that ended it, even when the failure is looked at later.
+    #[test]
+    fn a_context_that_ends_first_is_the_answer() {
+        // Go races itself in this case: both of its suffixed answers are
+        // lines, the rare one without the suffix is not (the generator
+        // says why).
+        const HEAD: &str =
+            "ctxend\thead outlives the context, the client a moment later, wrapped\t";
+        let head: Vec<(String, bool)> = crate::gohttp::testwire::VECTORS
+            .lines()
+            .filter(|l| l.starts_with(HEAD))
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                let text = crate::gohttp::testwire::unhex(f[2]);
+                (String::from_utf8(text).expect("utf8"), f[3] == "true")
+            })
+            .collect();
+        assert!(!head.is_empty());
+        let want: std::collections::HashMap<String, (String, bool)> =
+            crate::gohttp::testwire::VECTORS
+                .lines()
+                .filter(|l| l.starts_with("ctxend\t") && !l.starts_with(HEAD))
+                .map(|l| {
+                    let f: Vec<&str> = l.split('\t').collect();
+                    let text = crate::gohttp::testwire::unhex(f[2]);
+                    (
+                        f[1].to_string(),
+                        (String::from_utf8(text).expect("utf8"), f[3] == "true"),
+                    )
+                })
+                .collect();
+        assert_eq!(want.len(), 5);
+        // The system lookup runs until the context ends, and its answer
+        // (the resolver's text) arrives a little after that.
+        let stall: Arc<DialFn> = Arc::new(|host: &[u8], _: &[u8], ctx: &Ctx| {
+            let host = String::from_utf8_lossy(host).into_owned();
+            while ctx.err().is_none() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            Err(if ctx.cancel.is_canceled() {
+                Cause {
+                    canceled: true,
+                    ..Cause::new(format!("dial tcp: lookup {host}: operation was canceled"))
+                }
+            } else {
+                Cause::timeout(format!("dial tcp: lookup {host}: i/o timeout"))
+            })
+        });
+        let plain: Arc<DialFn> = Arc::new(|_: &[u8], port: &[u8], _: &Ctx| {
+            let port: u16 = String::from_utf8_lossy(port).parse().expect("port");
+            TcpStream::connect(("127.0.0.1", port)).map_err(|e| Cause::new(e.to_string()))
+        });
+        let client = |dial: &Arc<DialFn>, timeout: u64, wrapped: bool| {
+            let mut t = Transport::new(
+                dial.clone(),
+                ProxySource::None,
+                Arc::new(rustls::RootCertStore::empty()),
+                false,
+            );
+            t.disable_keep_alives = true;
+            crate::gohttp::Client {
+                transport: Arc::new(t),
+                timeout: Some(Duration::from_millis(timeout)),
+                check_redirect: None,
+                wrapped_transport: wrapped,
+            }
+        };
+        let run = |c: &crate::gohttp::Client, ctx: Ctx, method: &'static str, url: &str| {
+            let url = crate::msgextras::gourl::parse(url.as_bytes()).expect("url");
+            let req = Request {
+                method,
+                url,
+                header: Vec::new(),
+                body: None,
+                known_length: false,
+            };
+            match c.do_(req, &ctx) {
+                Err(e) => (e.text(), e.cause.timeout),
+                Ok(mut resp) => {
+                    let mut out = Vec::new();
+                    match resp.body.read_to_end(&mut out) {
+                        Err(e) => (e.to_string(), e.kind() == io::ErrorKind::TimedOut),
+                        Ok(_) => (String::new(), false),
+                    }
+                }
+            }
+        };
+        let after = |ms: u64| Ctx::with_deadline(Instant::now() + Duration::from_millis(ms));
+        let check = |name: &str, got: (String, bool)| {
+            assert_eq!(Some(&got), want.get(name), "{name}");
+        };
+        check(
+            "lookup outlives the client timeout",
+            run(
+                &client(&stall, 150, false),
+                Ctx::default(),
+                "GET",
+                "http://stall.test/",
+            ),
+        );
+        let cancelled = Ctx::default();
+        let cancel = cancelled.cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.cancel();
+        });
+        check(
+            "lookup outlives a cancel",
+            run(
+                &client(&stall, 5000, false),
+                cancelled,
+                "GET",
+                "http://stall.test/",
+            ),
+        );
+        check(
+            "lookup outlives the context, wrapped",
+            run(
+                &client(&stall, 5000, true),
+                after(150),
+                "POST",
+                "http://stall.test/emails",
+            ),
+        );
+        check(
+            "lookup outlives the context just before the client, wrapped",
+            run(
+                &client(&stall, 151, true),
+                after(150),
+                "POST",
+                "http://stall.test/emails",
+            ),
+        );
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && c.read(&mut byte).is_ok_and(|n| n == 1) {
+                        head.push(byte[0]);
+                    }
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"id\"");
+                    std::thread::sleep(Duration::from_secs(1));
+                });
+            }
+        });
+        check(
+            "body outlives the context just before the client, wrapped",
+            run(
+                &client(&plain, 301, true),
+                after(300),
+                "POST",
+                &format!("http://127.0.0.1:{port}/emails"),
+            ),
+        );
+        let h = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let hport = h.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for mut c in h.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && c.read(&mut byte).is_ok_and(|n| n == 1) {
+                        head.push(byte[0]);
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                });
+            }
+        });
+        // The context first, then Do's own timer of the same length.
+        let ctx = after(300);
+        let (text, timeout) = run(
+            &client(&plain, 300, true),
+            ctx,
+            "POST",
+            &format!("http://127.0.0.1:{hport}/emails"),
+        );
+        let got = (
+            text.replace(&format!("127.0.0.1:{hport}"), "127.0.0.1:PORT"),
+            timeout,
+        );
+        assert!(head.contains(&got), "{got:?} not in {head:?}");
+        assert!(
+            got.0
+                .ends_with(" (Client.Timeout exceeded while awaiting headers)")
+        );
     }
 }

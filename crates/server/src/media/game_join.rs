@@ -4,7 +4,7 @@
 
 use crate::auth::handlers::read_body;
 use crate::game::join::{self, JoinContext, JoinError};
-use crate::gojson::{self, Value};
+use crate::gojson::{self, Members, Value};
 use crate::goresp::{self, GoError, Sentinel};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
@@ -92,7 +92,7 @@ fn limited(app: &App, user: &str) -> Option<Response<Body>> {
 
 /// decodeGameJoin: at most 16 KiB, one strictly decoded value, then io.EOF.
 /// The members of the top-level object (none for null).
-async fn decode(ctx: &mut Ctx) -> Option<Vec<(String, Value)>> {
+async fn decode(ctx: &mut Ctx) -> Option<Members> {
     let body = read_body(ctx, 16_385).await;
     if body.len() > 16_384 || crate::linger::body_failed(&ctx.request) {
         return None;
@@ -107,7 +107,7 @@ async fn decode(ctx: &mut Ctx) -> Option<Vec<(String, Value)>> {
         return None;
     }
     match gojson::first_value(&body).ok()? {
-        Value::Null => Some(Vec::new()),
+        Value::Null => Some(Members::default()),
         Value::Object(m) => Some(m),
         _ => None,
     }

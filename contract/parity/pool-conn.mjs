@@ -18,11 +18,27 @@
 // that waits past the 15 s write deadline gets no answer. (A send that waits
 // that long is not here: parity-notes/w13-pg-pem.md.)
 //
-// Go keeps its ownership session inside the pool and Rust keeps it outside
-// (owner.rs), so the pool size that leaves two connections differs:
-//   POOL_OPEN=3 node contract/parity/pool-conn.mjs <go-exe> <port>
-//   POOL_OPEN=2 node contract/parity/pool-conn.mjs <rust-exe> <port>
+// Both servers keep their ownership session inside the pool (db.Conn), so
+// POOL_OPEN=3 leaves two connections for requests:
+//   POOL_OPEN=3 node contract/parity/pool-conn.mjs <exe> <port>
 // Run once per server and diff.
+//
+// Then `idle`: POSTGRES_MAX_OPEN_CONNS=8, POSTGRES_MAX_IDLE_CONNS=2,
+// POSTGRES_CONN_MAX_IDLE_SECONDS=3. Six requests are parked on a table lock
+// (six pool connections busy), the lock goes, and the server's sessions in
+// pg_stat_activity are counted every 500 ms for 7 s. Compared: every sample
+// at most 1 + POSTGRES_MAX_IDLE_CONNS sessions (the owner and two idle; the
+// cap closes what comes back beyond two) and the owner still held. The raw
+// series depends on the pool's queue order and goes to stderr.
+//
+// Then `waiters`: POSTGRES_MAX_OPEN_CONNS=4 with POSTGRES_MAX_IDLE_CONNS 1 and
+// 0, 300 requests from 30 clients. A returned connection goes to a waiting
+// request before the idle cap is looked at (database/sql putConnDBLocked), so
+// few sessions are opened (pg_stat_database.sessions). Compared: at most
+// WAITERS_MAX of them; a cap applied first opens one per returned connection
+// (51 and 309 measured). The counts go to stderr, with those of 60 requests
+// made one after the other (not compared: a session per checkout is what
+// either server opens at 0, but the workers' own checkouts are in the count).
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -173,6 +189,61 @@ INSERT INTO messages(id,channel_id,user_id,content,created_at) SELECT 'h'||g,'t1
   await sleep(1000);
   out.messages = anon(q("SELECT string_agg(content, '|' ORDER BY created_at, id) FROM messages WHERE id NOT LIKE 'h%'"));
   out.tables = h.tables();
+
+  // The idle cap and idle time, over time.
+  await h.restart({ POSTGRES_MAX_OPEN_CONNS: "8", POSTGRES_MAX_IDLE_CONNS: "2", POSTGRES_CONN_MAX_IDLE_SECONDS: "3" });
+  const sessions = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='hichat' AND query NOT ILIKE 'LISTEN%'";
+  const ownerPid = "SELECT l.pid FROM pg_locks l WHERE l.locktype='advisory' AND l.classid=7341982 AND l.objid=30 AND l.granted AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())";
+  await sleep(4000); // the startup connections age out first
+  console.error(`idle before: ${q(sessions)}`);
+  out.idle = {};
+  lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", dbName, "-At", "-v", "ON_ERROR_STOP=1"], { stdio: ["pipe", "ignore", "inherit"] });
+  lock.stdin.write("BEGIN;\nLOCK TABLE server_stickers IN ACCESS EXCLUSIVE MODE;\n");
+  for (let i = 0; i < 100 && q(locked) !== "1"; i++) await sleep(100);
+  const six = Array.from({ length: 6 }, () => fetch(`${base}/api/servers/s1/stickers`, { headers: as("owner") }).then((r) => r.status, (e) => `error ${e.cause?.code ?? e.message}`));
+  for (let i = 0; i < 100 && q(waiting) !== "6"; i++) await sleep(100);
+  out.idle.parked = q(waiting);
+  // The six, the owner, and an idle one that has not aged out yet or has.
+  const busy = Number(q(sessions));
+  console.error(`idle busy: ${busy}`);
+  out.idle.busy = busy >= 7 && busy <= 8 ? "7 or 8" : busy;
+  lock.stdin.end("ROLLBACK;\n");
+  await new Promise((r) => lock.on("close", r));
+  lock = null;
+  out.idle.answers = await Promise.all(six);
+  const series = [];
+  for (let i = 0; i <= 14; i++) { series.push(q(sessions)); await sleep(500); }
+  console.error(`idle series: ${series.join(" ")}`);
+  out.idle.capped = series.every((n) => Number(n) <= 3) ? "at most 3 sessions after the burst" : `over 3: ${series.join(" ")}`;
+  out.idle.owner = q(ownerPid) ? "held" : "none";
+
+  // Requests that wait for a connection.
+  const WAITERS_MAX = 40;
+  const opened = "SELECT sessions FROM pg_stat_database WHERE datname=current_database()";
+  // Sessions opened while `work` runs; each reading is a session of its own.
+  const during = async (work) => {
+    await sleep(2500);
+    const before = Number(q(opened));
+    const r = await work();
+    await sleep(2500);
+    return [r, Number(q(opened)) - before - 1];
+  };
+  const me = () => fetch(`${base}/api/users/me`, { headers: as("bob") }).then(async (r) => { await r.arrayBuffer(); return r.status; }, (e) => `error ${e.cause?.code ?? e.message}`);
+  const many = (clients, each) => async () => {
+    const answers = {};
+    await Promise.all(Array.from({ length: clients }, async () => {
+      for (let i = 0; i < each; i++) { const s = await me(); answers[s] = (answers[s] ?? 0) + 1; }
+    }));
+    return answers;
+  };
+  out.waiters = {};
+  for (const idle of ["1", "0"]) {
+    await h.restart({ POSTGRES_MAX_OPEN_CONNS: "4", POSTGRES_MAX_IDLE_CONNS: idle });
+    const [answers, sessionsOpened] = await during(many(30, 10));
+    const [, alone] = await during(many(1, 60));
+    console.error(`waiters idle=${idle}: ${sessionsOpened} sessions for 300 requests, ${alone} for 60 one by one`);
+    out.waiters[`idle${idle}`] = { answers, sessions: sessionsOpened <= WAITERS_MAX ? `at most ${WAITERS_MAX}` : `${sessionsOpened}, over ${WAITERS_MAX}` };
+  }
 } catch (e) {
   out.error = String(e.stack || e);
 }

@@ -12,16 +12,28 @@
 
 use crate::auth::repo::random_hex;
 use crate::auth::user::go_bool;
+use crate::logx::{Rec, Sev, db_err_text};
+use crate::social::go_quote;
 use crate::{gocrypto, gotime, uploads};
 use regex::Regex;
 use sqlx::{PgPool, Row};
 use std::path::Path;
 
-/// Logs one line in the server's plain format, tagged `startup`.
-macro_rules! log {
-    ($level:literal, $($arg:tt)*) => {
-        eprintln!(concat!($level, " startup {}"), format!($($arg)*))
-    };
+/// startupLogger's records (startup_repair.go:28). These run before
+/// logx.SetAppSink, so nothing reaches app_logs.
+fn rec(level: Sev, message: &str) -> Rec {
+    Rec::new(level, "startup", message)
+}
+
+/// `"err", pkg.ErrText(err)` of a database error.
+trait DbErr {
+    fn db_err(self, e: &sqlx::Error) -> Rec;
+}
+
+impl DbErr for Rec {
+    fn db_err(self, e: &sqlx::Error) -> Rec {
+        self.err("err", &db_err_text(e))
+    }
 }
 
 /// The LiveKit and admin settings the seed steps read.
@@ -45,8 +57,17 @@ pub async fn run(pool: &PgPool, cfg: &Config) {
     repair_orphaned_cosmetics(pool, &cfg.upload_dir).await;
     reset_stale_presence(pool).await;
     purge_expired_notifications(pool, gotime::now_nanos()).await;
-    if let Err(e) = crate::export::purge_expired(pool).await {
-        log!("WARN", "expired data export cleanup failed err={e}");
+    // main.go:190-195, the boot logger's.
+    let (purged, restarted) = crate::export::purge_expired(pool, None).await;
+    if let Err(e) = purged {
+        crate::logx::Rec::warn("boot", "expired data export cleanup failed")
+            .err("err", &e)
+            .log();
+    }
+    if let Err(e) = restarted {
+        crate::logx::Rec::warn("boot", "data export archive recovery failed")
+            .err("err", &e)
+            .log();
     }
     seed_platform_livekit(pool, cfg).await;
     bootstrap_platform_admin(pool, &cfg.admin_username).await;
@@ -69,10 +90,9 @@ async fn repair_corrupt_ids(pool: &PgPool) {
         {
             Ok(n) => n,
             Err(e) => {
-                log!(
-                    "ERROR",
-                    "failed to check empty-ID livekit instances err={e}"
-                );
+                rec(Sev::Error, "failed to check empty-ID livekit instances")
+                    .db_err(&e)
+                    .log();
                 0
             }
         };
@@ -83,10 +103,9 @@ async fn repair_corrupt_ids(pool: &PgPool) {
             .execute(pool)
             .await
         {
-            log!(
-                "ERROR",
-                "failed to update empty-ID livekit instance err={e}"
-            );
+            rec(Sev::Error, "failed to update empty-ID livekit instance")
+                .db_err(&e)
+                .log();
         }
         match sqlx::query(
             "UPDATE servers SET livekit_instance_id = $1 WHERE livekit_instance_id = ''",
@@ -95,12 +114,13 @@ async fn repair_corrupt_ids(pool: &PgPool) {
         .execute(pool)
         .await
         {
-            Err(e) => log!("ERROR", "failed to update server livekit refs err={e}"),
-            Ok(r) if r.rows_affected() > 0 => log!(
-                "INFO",
-                "fixed empty-ID livekit instance new_livekit_id={new_id} server_refs_updated={}",
-                r.rows_affected()
-            ),
+            Err(e) => rec(Sev::Error, "failed to update server livekit refs")
+                .db_err(&e)
+                .log(),
+            Ok(r) if r.rows_affected() > 0 => rec(Sev::Info, "fixed empty-ID livekit instance")
+                .str("new_livekit_id", &new_id)
+                .raw("server_refs_updated", r.rows_affected())
+                .log(),
             Ok(_) => {}
         }
     }
@@ -111,7 +131,9 @@ async fn repair_corrupt_ids(pool: &PgPool) {
     {
         Ok(n) => n,
         Err(e) => {
-            log!("ERROR", "failed to check empty-ID servers err={e}");
+            rec(Sev::Error, "failed to check empty-ID servers")
+                .db_err(&e)
+                .log();
             0
         }
     };
@@ -130,19 +152,20 @@ async fn repair_corrupt_ids(pool: &PgPool) {
         ];
         for (table, sql) in CLEANUP {
             if let Err(e) = exec(pool, sql).await {
-                log!(
-                    "ERROR",
-                    "failed to clean empty-ID rows table={table} err={e}"
-                );
+                rec(Sev::Error, "failed to clean empty-ID rows")
+                    .str("table", table)
+                    .db_err(&e)
+                    .log();
             }
         }
         if let Err(e) = exec(pool, "DELETE FROM servers WHERE id = ''").await {
-            log!("ERROR", "failed to delete empty-ID servers err={e}");
+            rec(Sev::Error, "failed to delete empty-ID servers")
+                .db_err(&e)
+                .log();
         }
-        log!(
-            "INFO",
-            "cleaned up empty-ID server(s) and related data count={empty_srv}"
-        );
+        rec(Sev::Info, "cleaned up empty-ID server(s) and related data")
+            .raw("count", empty_srv)
+            .log();
     }
 }
 
@@ -329,38 +352,51 @@ async fn repair_orphaned_server_data(pool: &PgPool) {
     let mut total = 0;
     for (table, sql) in ORPHANED_SERVER_DATA {
         match exec(pool, sql).await {
-            Err(e) => log!(
-                "WARN",
-                "orphaned-server-data repair failed table={table} err={e}"
-            ),
+            Err(e) => rec(Sev::Warn, "orphaned-server-data repair failed")
+                .str("table", table)
+                .db_err(&e)
+                .log(),
             Ok(0) => {}
             Ok(n) => {
-                log!(
-                    "INFO",
-                    "repaired orphaned row(s) (deleted server, pre-cascade-fix) table={table} rows={n}"
-                );
+                rec(
+                    Sev::Info,
+                    "repaired orphaned row(s) (deleted server, pre-cascade-fix)",
+                )
+                .str("table", table)
+                .raw("rows", n)
+                .log();
                 total += n;
             }
         }
     }
     if total > 0 {
-        log!(
-            "INFO",
-            "orphaned-server-data repair complete rows_removed={total}"
-        );
+        rec(Sev::Info, "orphaned-server-data repair complete")
+            .raw("rows_removed", total)
+            .log();
     }
 }
 
 /// os.Remove: a file, or an empty directory; a missing path is no error.
-fn go_remove(path: &Path) -> std::io::Result<()> {
+/// The error is the *PathError's text; a directory's is RemoveDirectory's
+/// (file_windows.go:226-261, file_unix.go:357-388).
+fn go_remove(path: &Path) -> Result<(), String> {
     let result = match std::fs::remove_file(path) {
-        Err(e) if path.is_dir() => std::fs::remove_dir(path).map_err(|_| e),
+        Err(_) if path.is_dir() => std::fs::remove_dir(path),
         other => other,
     };
     match result {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!(
+            "remove {}: {}",
+            path.display(),
+            crate::ops::backup::os_text(&e)
+        )),
+        _ => Ok(()),
     }
+}
+
+/// pkg.SafeJoin's error for a path that leaves the base (safepath.go:43).
+fn escapes(base: &str, child: &str) -> String {
+    format!("safejoin: {} escapes {}", go_quote(child), go_quote(base))
 }
 
 /// The id and file_url of each orphaned clip, or None when the scan failed.
@@ -372,7 +408,9 @@ async fn scan_orphans(
     let rows = match sqlx::query(sql).fetch_all(pool).await {
         Ok(rows) => rows,
         Err(e) => {
-            log!("WARN", "orphaned-{what} scan failed err={e}");
+            rec(Sev::Warn, &format!("orphaned-{what} scan failed"))
+                .db_err(&e)
+                .log();
             return None;
         }
     };
@@ -380,7 +418,11 @@ async fn scan_orphans(
     for row in rows {
         match (row.try_get::<String, _>(0), row.try_get::<String, _>(1)) {
             (Ok(id), Ok(url)) => out.push((id, url)),
-            (Err(e), _) | (_, Err(e)) => log!("WARN", "orphaned-{what} scan row failed err={e}"),
+            (Err(e), _) | (_, Err(e)) => {
+                rec(Sev::Warn, &format!("orphaned-{what} scan row failed"))
+                    .db_err(&e)
+                    .log()
+            }
         }
     }
     Some(out)
@@ -409,42 +451,49 @@ async fn repair_orphaned_soundboard(pool: &PgPool, upload_dir: &str) {
             .execute(pool)
             .await
         {
-            log!(
-                "WARN",
-                "orphaned-soundboard row delete failed id={id} err={e}"
-            );
+            rec(Sev::Warn, "orphaned-soundboard row delete failed")
+                .str("id", &id)
+                .db_err(&e)
+                .log();
             continue;
         }
         removed += 1;
         let rel = match file_url.strip_prefix("/api/uploads/") {
             Some(rel) if file_url.starts_with("/api/uploads/soundboard/") => rel,
             _ => {
-                log!(
-                    "WARN",
-                    "orphaned-soundboard file_url has an unexpected shape, file left id={id}"
-                );
+                rec(
+                    Sev::Warn,
+                    "orphaned-soundboard file_url has an unexpected shape, file left",
+                )
+                .str("id", &id)
+                .log();
                 continue;
             }
         };
         let Some(full) = uploads::safe_join(upload_dir, rel) else {
-            log!(
-                "WARN",
-                "refusing to remove soundboard file outside upload dir id={id}"
-            );
+            rec(
+                Sev::Warn,
+                "refusing to remove soundboard file outside upload dir",
+            )
+            .str("id", &id)
+            .err("err", &escapes(upload_dir, rel))
+            .log();
             continue;
         };
         if let Err(e) = go_remove(&full) {
-            log!(
-                "WARN",
-                "failed to remove orphaned soundboard file id={id} err={e}"
-            );
+            rec(Sev::Warn, "failed to remove orphaned soundboard file")
+                .str("id", &id)
+                .err("err", &e)
+                .log();
         }
     }
     if removed > 0 {
-        log!(
-            "INFO",
-            "repaired orphaned soundboard clip(s) (deleted server, pre-cascade-fix) rows={removed}"
-        );
+        rec(
+            Sev::Info,
+            "repaired orphaned soundboard clip(s) (deleted server, pre-cascade-fix)",
+        )
+        .raw("rows", removed)
+        .log();
     }
 }
 
@@ -472,10 +521,10 @@ async fn repair_orphaned_entrance_sounds(pool: &PgPool, upload_dir: &str) {
             .execute(pool)
             .await
         {
-            log!(
-                "WARN",
-                "orphaned-entrance-sound selection delete failed id={id} err={e}"
-            );
+            rec(Sev::Warn, "orphaned-entrance-sound selection delete failed")
+                .str("id", &id)
+                .db_err(&e)
+                .log();
             continue;
         }
         if let Err(e) = sqlx::query("DELETE FROM user_entrance_sounds WHERE id = $1")
@@ -483,10 +532,10 @@ async fn repair_orphaned_entrance_sounds(pool: &PgPool, upload_dir: &str) {
             .execute(pool)
             .await
         {
-            log!(
-                "WARN",
-                "orphaned-entrance-sound row delete failed id={id} err={e}"
-            );
+            rec(Sev::Warn, "orphaned-entrance-sound row delete failed")
+                .str("id", &id)
+                .db_err(&e)
+                .log();
             continue;
         }
         removed += 1;
@@ -500,10 +549,12 @@ async fn repair_orphaned_entrance_sounds(pool: &PgPool, upload_dir: &str) {
         );
     }
     if removed > 0 {
-        log!(
-            "INFO",
-            "repaired orphaned entrance clip(s) (deleted user) rows={removed}"
-        );
+        rec(
+            Sev::Info,
+            "repaired orphaned entrance clip(s) (deleted user)",
+        )
+        .raw("rows", removed)
+        .log();
     }
 }
 
@@ -518,25 +569,30 @@ fn remove_generated_file(
     kind: &str,
 ) {
     if !shape.is_match(file_url) {
-        log!(
-            "WARN",
-            "orphaned-{what} file_url has an unexpected shape, file left id={id}"
-        );
+        rec(
+            Sev::Warn,
+            &format!("orphaned-{what} file_url has an unexpected shape, file left"),
+        )
+        .str("id", id)
+        .log();
         return;
     }
     let rel = file_url.strip_prefix("/api/uploads/").unwrap_or(file_url);
     let Some(full) = uploads::safe_join(upload_dir, rel) else {
-        log!(
-            "WARN",
-            "refusing to remove {kind} file outside upload dir id={id}"
-        );
+        rec(
+            Sev::Warn,
+            &format!("refusing to remove {kind} file outside upload dir"),
+        )
+        .str("id", id)
+        .err("err", &escapes(upload_dir, rel))
+        .log();
         return;
     };
     if let Err(e) = go_remove(&full) {
-        log!(
-            "WARN",
-            "failed to remove orphaned {kind} file id={id} err={e}"
-        );
+        rec(Sev::Warn, &format!("failed to remove orphaned {kind} file"))
+            .str("id", id)
+            .err("err", &e)
+            .log();
     }
 }
 
@@ -554,7 +610,9 @@ async fn repair_orphaned_cosmetics(pool: &PgPool, upload_dir: &str) {
     {
         Ok(rows) => rows,
         Err(e) => {
-            log!("WARN", "orphaned-cosmetic scan failed err={e}");
+            rec(Sev::Warn, "orphaned-cosmetic scan failed")
+                .db_err(&e)
+                .log();
             return;
         }
     };
@@ -576,7 +634,9 @@ async fn repair_orphaned_cosmetics(pool: &PgPool, upload_dir: &str) {
                     .collect();
                 orphans.push((id, files));
             }
-            Err(e) => log!("WARN", "orphaned-cosmetic scan row failed err={e}"),
+            Err(e) => rec(Sev::Warn, "orphaned-cosmetic scan row failed")
+                .db_err(&e)
+                .log(),
         }
     }
 
@@ -593,10 +653,10 @@ async fn repair_orphaned_cosmetics(pool: &PgPool, upload_dir: &str) {
             "DELETE FROM cosmetic_items WHERE id = $1",
         ] {
             if let Err(e) = sqlx::query(sql).bind(&id).execute(pool).await {
-                log!(
-                    "WARN",
-                    "orphaned-cosmetic row delete failed id={id} err={e}"
-                );
+                rec(Sev::Warn, "orphaned-cosmetic row delete failed")
+                    .str("id", &id)
+                    .db_err(&e)
+                    .log();
                 continue 'items;
             }
         }
@@ -606,10 +666,12 @@ async fn repair_orphaned_cosmetics(pool: &PgPool, upload_dir: &str) {
         }
     }
     if removed > 0 {
-        log!(
-            "INFO",
-            "repaired orphaned cosmetic item(s) (deleted server) rows={removed}"
-        );
+        rec(
+            Sev::Info,
+            "repaired orphaned cosmetic item(s) (deleted server)",
+        )
+        .raw("rows", removed)
+        .log();
     }
 
     const PURGES: [(&str, &str); 3] = [
@@ -637,15 +699,15 @@ async fn repair_orphaned_cosmetics(pool: &PgPool, upload_dir: &str) {
     ];
     for (what, sql) in PURGES {
         match exec(pool, sql).await {
-            Err(e) => log!(
-                "WARN",
-                "orphaned-cosmetic row purge failed table={what} err={e}"
-            ),
+            Err(e) => rec(Sev::Warn, "orphaned-cosmetic row purge failed")
+                .str("table", what)
+                .db_err(&e)
+                .log(),
             Ok(0) => {}
-            Ok(n) => log!(
-                "INFO",
-                "repaired orphaned cosmetic row(s) table={what} rows={n}"
-            ),
+            Ok(n) => rec(Sev::Info, "repaired orphaned cosmetic row(s)")
+                .str("table", what)
+                .raw("rows", n)
+                .log(),
         }
     }
 }
@@ -658,9 +720,9 @@ async fn reset_stale_presence(pool: &PgPool) {
     )
     .await
     {
-        Err(e) => log!("ERROR", "failed to reset stale presence err={e}"),
+        Err(e) => rec(Sev::Error, "failed to reset stale presence").db_err(&e).log(),
         Ok(0) => {}
-        Ok(n) => log!("INFO", "reset stale user status(es) to offline count={n}"),
+        Ok(n) => rec(Sev::Info, "reset stale user status(es) to offline").raw("count", n).log(),
     }
 }
 
@@ -684,15 +746,17 @@ async fn purge_expired_notifications(pool: &PgPool, now_nanos: i128) {
     .execute(pool)
     .await
     {
-        Err(e) => log!(
-            "ERROR",
-            "failed to purge expired channel notification job(s) err={e}"
-        ),
-        Ok(r) if r.rows_affected() > 0 => log!(
-            "INFO",
-            "purged expired channel notification job(s) count={}",
-            r.rows_affected()
-        ),
+        Err(e) => rec(
+            Sev::Error,
+            "failed to purge expired channel notification job(s)",
+        )
+        .db_err(&e)
+        .log(),
+        Ok(r) if r.rows_affected() > 0 => {
+            rec(Sev::Info, "purged expired channel notification job(s)")
+                .raw("count", r.rows_affected())
+                .log()
+        }
         Ok(_) => {}
     }
     match sqlx::query("DELETE FROM notifications WHERE created_at < $1::timestamptz")
@@ -700,14 +764,12 @@ async fn purge_expired_notifications(pool: &PgPool, now_nanos: i128) {
         .execute(pool)
         .await
     {
-        Err(e) => log!("ERROR", "failed to purge expired notifications err={e}"),
-        Ok(r) if r.rows_affected() > 0 => {
-            log!(
-                "INFO",
-                "purged expired notification(s) count={}",
-                r.rows_affected()
-            )
-        }
+        Err(e) => rec(Sev::Error, "failed to purge expired notifications")
+            .db_err(&e)
+            .log(),
+        Ok(r) if r.rows_affected() > 0 => rec(Sev::Info, "purged expired notification(s)")
+            .raw("count", r.rows_affected())
+            .log(),
         Ok(_) => {}
     }
 }
@@ -803,13 +865,16 @@ async fn seed_platform_livekit(pool: &PgPool, cfg: &Config) {
                 Err(e) => Err(e),
             };
             if let Err(e) = read_back {
-                crate::fatal(&format!("failed to seed platform livekit instance: {e}"));
+                crate::logx::fatal(
+                    "startup",
+                    "failed to seed platform livekit instance",
+                    Some(&crate::logx::db_err_text(&e)),
+                );
             }
-            log!(
-                "INFO",
-                "seeded platform LiveKit instance url={} livekit_instance_id={id}",
-                cfg.livekit_url
-            );
+            rec(Sev::Info, "seeded platform LiveKit instance")
+                .str("url", &cfg.livekit_url)
+                .str("livekit_instance_id", &id)
+                .log();
             id
         }
         Some(mut inst) => {
@@ -853,19 +918,24 @@ async fn seed_platform_livekit(pool: &PgPool, cfg: &Config) {
                 .execute(pool)
                 .await;
                 match updated {
-                    Err(e) => log!(
-                        "ERROR",
-                        "failed to sync platform livekit credentials from env err=failed to update livekit instance: {e}"
-                    ),
-                    Ok(r) if r.rows_affected() == 0 => log!(
-                        "ERROR",
-                        "failed to sync platform livekit credentials from env err=not found"
-                    ),
-                    Ok(_) => log!(
-                        "INFO",
-                        "synced platform LiveKit credentials from env livekit_instance_id={}",
-                        inst.id
-                    ),
+                    Err(e) => rec(
+                        Sev::Error,
+                        "failed to sync platform livekit credentials from env",
+                    )
+                    .err(
+                        "err",
+                        &format!("failed to update livekit instance: {}", db_err_text(&e)),
+                    )
+                    .log(),
+                    Ok(r) if r.rows_affected() == 0 => rec(
+                        Sev::Error,
+                        "failed to sync platform livekit credentials from env",
+                    )
+                    .err("err", "not found")
+                    .log(),
+                    Ok(_) => rec(Sev::Info, "synced platform LiveKit credentials from env")
+                        .str("livekit_instance_id", &inst.id)
+                        .log(),
                 }
             }
             inst.id
@@ -879,15 +949,18 @@ async fn seed_platform_livekit(pool: &PgPool, cfg: &Config) {
     .execute(pool)
     .await
     {
-        Err(e) => log!(
-            "ERROR",
-            "failed to link orphan servers to platform livekit err={e}"
-        ),
-        Ok(r) if r.rows_affected() > 0 => log!(
-            "INFO",
-            "linked orphan server(s) to platform LiveKit instance count={}",
-            r.rows_affected()
-        ),
+        Err(e) => rec(
+            Sev::Error,
+            "failed to link orphan servers to platform livekit",
+        )
+        .db_err(&e)
+        .log(),
+        Ok(r) if r.rows_affected() > 0 => rec(
+            Sev::Info,
+            "linked orphan server(s) to platform LiveKit instance",
+        )
+        .raw("count", r.rows_affected())
+        .log(),
         Ok(_) => {}
     }
 }
@@ -899,7 +972,8 @@ async fn bootstrap_platform_admin(pool: &PgPool, username: &str) {
     if username.is_empty() {
         return;
     }
-    let quoted = format!("{username:?}");
+    // strconv.Quote, although the handler quotes the value again.
+    let quoted = go_quote(username);
     let promoted = match sqlx::query(
         "UPDATE users SET is_platform_admin = 1
 		 WHERE username = $1
@@ -913,10 +987,10 @@ async fn bootstrap_platform_admin(pool: &PgPool, username: &str) {
     {
         Ok(r) => r.rows_affected(),
         Err(e) => {
-            log!(
-                "ERROR",
-                "bootstrap platform admin failed username={quoted} err={e}"
-            );
+            rec(Sev::Error, "bootstrap platform admin failed")
+                .str("username", &quoted)
+                .db_err(&e)
+                .log();
             return;
         }
     };
@@ -924,22 +998,26 @@ async fn bootstrap_platform_admin(pool: &PgPool, username: &str) {
         return;
     }
     let row = sqlx::query(
-        "SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+        "SELECT id, (extract(epoch FROM created_at) * 1000000)::bigint \
          FROM users WHERE username = $1 AND is_platform_admin = 1",
     )
     .bind(username)
     .fetch_one(pool)
     .await
-    .and_then(|r| Ok((r.try_get::<String, _>(0)?, r.try_get::<String, _>(1)?)));
+    .and_then(|r| Ok((r.try_get::<String, _>(0)?, r.try_get::<i64, _>(1)?)));
     match row {
-        Ok((id, created_at)) => log!(
-            "WARN",
-            "bootstrapped platform admin username={quoted} user_id={id:?} created_at={created_at}"
-        ),
-        Err(e) => log!(
-            "WARN",
-            "bootstrapped platform admin (id/created_at lookup failed) username={quoted} err={e}"
-        ),
+        Ok((id, micros)) => rec(Sev::Warn, "bootstrapped platform admin")
+            .str("username", &quoted)
+            .str("user_id", &go_quote(&id))
+            .time("created_at", i128::from(micros) * 1000)
+            .log(),
+        Err(e) => rec(
+            Sev::Warn,
+            "bootstrapped platform admin (id/created_at lookup failed)",
+        )
+        .str("username", &quoted)
+        .db_err(&e)
+        .log(),
     }
 }
 
@@ -967,6 +1045,28 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    // pkg.SafeJoin's and os.Remove's error texts.
+    #[test]
+    fn file_errors_read_like_go() {
+        assert_eq!(
+            escapes("data/uploads", "../a \"b\""),
+            r#"safejoin: "../a \"b\"" escapes "data/uploads""#
+        );
+        let base = std::env::temp_dir().join(format!("hichat-startup-{}", random_hex(4)));
+        std::fs::create_dir_all(base.join("d")).unwrap();
+        // RemoveDirectory's error (rmdir's on Unix), not the file call's.
+        let not_empty = if cfg!(windows) {
+            crate::ops::backup::os_text(&std::io::Error::from_raw_os_error(145))
+        } else {
+            "directory not empty".to_string()
+        };
+        assert_eq!(
+            go_remove(&base).unwrap_err(),
+            format!("remove {}: {not_empty}", base.display())
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

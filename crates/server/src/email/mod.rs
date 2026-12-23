@@ -115,13 +115,17 @@ impl Sender {
         let from = env("RESEND_FROM").unwrap_or_default();
         let app = env("APP_URL").unwrap_or_default();
         if key.is_empty() || from.is_empty() || app.is_empty() {
-            eprintln!(
-                "INFO email service disabled (RESEND_API_KEY, RESEND_FROM or APP_URL not set)"
-            );
+            crate::logx::Rec::info(
+                "boot",
+                "email service disabled (RESEND_API_KEY, RESEND_FROM or APP_URL not set)",
+            )
+            .log();
             return None;
         }
         let base = env("RESEND_BASE_URL").unwrap_or_else(|| "https://api.resend.com/".into());
-        eprintln!("INFO email service enabled from={from}");
+        crate::logx::Rec::info("boot", "email service enabled")
+            .str("from", &from)
+            .log();
         Some(Sender {
             client: resend::Client::new(&key, &base),
             from_email: from,
@@ -267,9 +271,6 @@ impl Sender {
             .map_err(|e| wrap("failed to send server delete notification", e))
     }
 
-    /// SendDiagnosticsReport (for the diagnostics domain): a text body and
-    /// the bundle as resend-go writes an attachment (a JSON array of bytes).
-    #[allow(dead_code)]
     /// SendDiagnosticsReport's error when the caller's context was
     /// cancelled under the send (DiagnosticsHandler.Stop).
     pub fn diagnostics_canceled_text(&self) -> String {
@@ -279,6 +280,9 @@ impl Sender {
         )
     }
 
+    /// SendDiagnosticsReport (for the diagnostics domain): a text body and
+    /// the bundle as resend-go writes an attachment (a JSON array of bytes).
+    #[allow(dead_code)]
     pub async fn send_diagnostics(
         &self,
         to: &str,

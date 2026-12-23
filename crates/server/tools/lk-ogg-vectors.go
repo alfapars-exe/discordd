@@ -380,6 +380,21 @@ func main() {
 		pipeCases()
 		return
 	}
+	// The child of pipeCases: the file to stdout, then, with "wait", a read
+	// of stdin that lasts until the parent kills this process.
+	if len(os.Args) >= 3 && os.Args[1] == "child" {
+		data, err := os.ReadFile(os.Args[2])
+		if err != nil {
+			panic(err)
+		}
+		if _, err := os.Stdout.Write(data); err != nil {
+			os.Exit(1)
+		}
+		if len(os.Args) == 4 && os.Args[3] == "wait" {
+			_, _ = os.Stdin.Read(make([]byte, 1))
+		}
+		return
+	}
 	sample, err := os.ReadFile(samplePath)
 	if err != nil {
 		panic(err)
@@ -631,11 +646,11 @@ func pipeCases() {
 			panic(err)
 		}
 		fmt.Fprintf(&out, "case %s\nsource ffmpeg %d -1\nchild %s %d\n", name, cut, mode, pages)
-		line := "type " + path
+		args := []string{"child", path}
 		if mode == "kill" {
-			line += " & set /p x="
+			args = append(args, "wait")
 		}
-		cmd := exec.Command("cmd", "/C", line)
+		cmd := exec.Command(os.Args[0], args...)
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			panic(err)

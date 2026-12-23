@@ -117,14 +117,9 @@ and logged like any other lookup failure.
   frame nested 10,000 deep.
 - `handle`: the nesting of a frame is counted first (brackets outside
   strings, one pass). Past encoding/json's 10,000 levels it is refused
-  with Go's `exceeded max depth` text before anything parses it. Up to 128
-  levels it is handled on the connection task. Between the two it is
-  handled on a thread with a 32 MiB stack, because gojson's parser and the
-  walks over its values recurse per level and 10,000 levels overflow a
-  2 MiB worker stack (which ended the process before this change). If no
-  such thread can be started, the frame is dropped with a WARN
-  `deeply nested message dropped` of this server's own; Go has no such
-  case.
+  with Go's `exceeded max depth` text before anything parses it. Every
+  other frame is handled on the connection task: since wave 13 nothing
+  uses the stack per level (`json-depth.md`).
 - `game_join_offer` (wave 13): Go decodes `d` inside the queued callback
   (`gameJoinOfferCallback`, `server/game_join_offer_adapter.go:17-31`).
   That decode walks the whole client-supplied value, and the queued
@@ -132,8 +127,8 @@ and logged like any other lookup failure.
   thousands of levels deep ended the Rust process there (reproduced: the
   server log ends with `thread 'tokio-rt-worker' has overflowed its
   stack`). The decode (`game::decode_offer_data`: re-marshal, the 2048-byte
-  bound, the strict decode) now runs in the handler, on the thread that
-  read the frame, and only the decoded `OfferInput` goes into the queue;
+  bound, the strict decode) now runs in the handler, where
+  the frame was read, and only the decoded `OfferInput` goes into the queue;
   `game::hub_offer` takes that input. The decode has no side effects, so
   running it earlier changes nothing outside; one that fails gives no
   answer, as Go's callback returns nil.
@@ -365,14 +360,7 @@ and `cargo fmt --check`, all `--release --offline`, are clean.
   that comes before the 10,001st bracket gives its own text in Go. Rust
   writes its own text for syntax errors anyway (`logging.md`, "invalid
   message from client"); only the text of that WARN differs.
-- **Deeply nested HTTP bodies (not P2P, not fixed here).** The crash that
-  the deep-frame thread prevents for WebSocket frames still happens for
-  HTTP bodies: `POST /api/auth/login` with `{"email":` and 9,998 nested
-  arrays (no account needed) ends the Rust process (the connection is
-  reset, then refused), where Go answers 400 `bad request: username is
-  required`; `/api/auth/register` likewise (Go: 400 `invalid request
-  body`). gojson's parser recurses per level on a 2 MiB worker. The fix
-  belongs in `gojson.rs` or the body readers, outside this branch's files.
+- **Deeply nested HTTP bodies.** Fixed in wave 13 (`json-depth.md`).
 - **`runtime_telemetry`.** `p2p.mjs` removes that table from its row
   counts: Go's runtime stats logger writes a row on its own clock. It is an
   open difference of its own, not a P2P one.

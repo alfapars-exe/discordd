@@ -1269,7 +1269,7 @@ pub async fn hydrate_one_payload(
     };
     let members = match gojson::parse_document(snapshot.as_bytes()) {
         Some(Value::Object(members)) => members,
-        Some(Value::Null) => Vec::new(),
+        Some(Value::Null) => Default::default(),
         _ => return Err("message snapshot".into()),
     };
     let field = |key: &str| -> Result<Option<String>, String> {

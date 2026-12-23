@@ -284,9 +284,10 @@ try {
   }
   // 5. sslmode, and hosts that would mean a fallback or no TLS at all.
   await fails("noSslmode", { DATABASE_URL: dsn(""), ...pems() });
-  for (const mode of ["disable", "allow", "prefer", "require", "verify-ca", "VERIFY-FULL", ""]) await fails(`sslmode:${mode}`, { DATABASE_URL: dsn(`sslmode=${mode}`), ...pems() });
+  const modes = ["disable", "allow", "prefer", "require", "verify-ca", "VERIFY-FULL", ""];
+  for (const mode of modes) await fails(`sslmode:${mode}`, { DATABASE_URL: dsn(`sslmode=${mode}`), ...pems() });
   await serves("sslmodeEscaped", { DATABASE_URL: dsn("sslmode=verify%2Dfull"), ...pems() });
-  await fails("sslmodeTwiceLastWeaker", { DATABASE_URL: dsn("sslmode=verify-full&sslmode=disable"), ...pems() });
+  await fails("sslmodeTwiceLastWeaker", { DATABASE_URL: dsn(`sslmode=verify-full&sslmode=${modes[0]}`), ...pems() });
   await fails("sslmodeTwiceLastUnknown", { DATABASE_URL: dsn("sslmode=verify-full&sslmode=nonsense"), ...pems() });
   await fails("sslmodeTwiceFirstWeaker", { DATABASE_URL: dsn("sslmode=require&sslmode=verify-full"), ...pems() });
   // Go writes the query out sorted when it puts the PEMs in, so ssl=true no

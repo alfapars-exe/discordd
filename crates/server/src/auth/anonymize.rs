@@ -3,6 +3,7 @@
 //! history but retires the identity, in one transaction.
 
 use super::repo::{DbResult, random_hex};
+use crate::gojson::{Value, parse_document};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
 /// Why Anonymize refused.
@@ -289,14 +290,15 @@ const DELETED_NAME: &str = "Deleted User";
 /// renamed. Entries are re-encoded as json.Marshal does with RawMessage:
 /// compacted, HTML-escaped, and a changed entry's keys sorted.
 fn strip_music_requester(raw: &str, owner: &str) -> Result<Option<String>, AnonymizeError> {
-    let bad = |_| AnonymizeError::BadMusicQueue;
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(bad)?;
-    let serde_json::Value::Array(_) = value else {
-        return if value.is_null() {
-            Ok(None)
-        } else {
-            Err(AnonymizeError::BadMusicQueue)
-        };
+    match parse_document(raw.as_bytes()) {
+        Some(Value::Array(_)) => {}
+        Some(Value::Null) => return Ok(None),
+        _ => return Err(AnonymizeError::BadMusicQueue),
+    }
+    // A JSON string's value; None for anything else.
+    let text = |v: &str| match parse_document(v.as_bytes()) {
+        Some(Value::Str(s)) => Some(s),
+        _ => None,
     };
     let compacted = compact(raw);
     let entries = split_top(&compacted);
@@ -314,19 +316,17 @@ fn strip_music_requester(raw: &str, owner: &str) -> Result<Option<String>, Anony
         let mut fields: std::collections::BTreeMap<String, String> = Default::default();
         for member in split_top(entry) {
             let (k, v) = split_member(member);
-            let key: String = serde_json::from_str(k).map_err(bad)?;
+            let key = text(k).ok_or(AnonymizeError::BadMusicQueue)?;
             fields.insert(key, v.to_string());
         }
-        let id = fields
-            .get("requested_by_user_id")
-            .and_then(|v| serde_json::from_str::<String>(v).ok());
+        let id = fields.get("requested_by_user_id").and_then(|v| text(v));
         if id.as_deref() != Some(owner) {
             out.push(entry.to_string());
             continue;
         }
         let name = fields
             .get("requested_by_name")
-            .and_then(|v| serde_json::from_str::<String>(v).ok())
+            .and_then(|v| text(v))
             .unwrap_or_default();
         if name == DELETED_NAME {
             out.push(entry.to_string());
@@ -450,5 +450,20 @@ mod tests {
         );
         let done = r#"[{"requested_by_user_id":"u1","requested_by_name":"Deleted User"}]"#;
         assert!(strip_music_requester(done, "u1").unwrap().is_none());
+    }
+
+    /// A stored queue as deep as encoding/json reads (serde_json stops at
+    /// 128), and one level deeper.
+    #[test]
+    fn a_deep_music_queue_is_retired_like_go() {
+        use crate::gojson::tests::{nested, on_small_stack};
+        for (levels, ok) in [(200, true), (9_998, true), (9_999, false)] {
+            let raw = format!(
+                r#"[{{"requested_by_user_id":"u1","x":{}}}]"#,
+                nested("arrays", levels)
+            );
+            let got = on_small_stack(move || strip_music_requester(&raw, "u1"));
+            assert_eq!(matches!(got, Ok(Some(_))), ok, "{levels}");
+        }
     }
 }

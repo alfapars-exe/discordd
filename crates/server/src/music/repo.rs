@@ -104,7 +104,14 @@ pub async fn sanitize(conn: &mut PgConnection, tracks: &[Track]) -> Result<Vec<T
     Ok(result)
 }
 
+/// SanitizeMusicTracks on the raw *sql.DB: database/sql takes a connection
+/// only for the query, and sanitizeMusicTracks makes none when no track
+/// names a requester (repository/music_requester_privacy.go:69-71), so then
+/// no connection is taken either.
 pub async fn sanitize_pool(pool: &PgPool, tracks: &[Track]) -> Result<Vec<Track>, MusicErr> {
+    if tracks.iter().all(|t| t.requested_by_user_id.is_empty()) {
+        return Ok(tracks.to_vec());
+    }
     let mut conn = pool.acquire().await.map_err(db)?;
     sanitize(&mut conn, tracks).await
 }
@@ -474,10 +481,66 @@ pub async fn save_transition(
     tx.commit().await.map_err(db)
 }
 
-/// equalMusicQueueJSON: equal values with object keys in any order.
+/// equalMusicQueueJSON: equal values with object keys in any order, the last
+/// of equal keys, and numbers by their literals (UseNumber).
 fn equal_queue_json(left: &str, right: &str) -> Result<bool, MusicErr> {
     let parse = |s: &str| {
-        serde_json::from_str::<serde_json::Value>(s).map_err(|e| MusicErr::Internal(e.to_string()))
+        crate::gojson::parse_document(s.as_bytes())
+            .map(crate::gojson::Value::into_any)
+            .ok_or_else(|| MusicErr::Internal("invalid music queue JSON".into()))
     };
     Ok(parse(left)? == parse(right)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// sanitizeMusicTracks returns its copy before any query when no track
+    /// names a requester (repository/music_requester_privacy.go:69-71), so
+    /// a dead database is never asked; a track that names one is.
+    #[tokio::test]
+    async fn no_requester_needs_no_database() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+            .expect("lazy pool");
+        let anonymous = vec![
+            Track {
+                queue_item_id: "a".into(),
+                requested_by_name: "Name".into(),
+                ..Track::default()
+            },
+            Track {
+                queue_item_id: "b".into(),
+                ..Track::default()
+            },
+        ];
+        let cleaned = sanitize_pool(&pool, &anonymous).await.expect("no query");
+        assert_eq!(cleaned.len(), 2);
+        assert_eq!(cleaned[0].queue_item_id, "a");
+        assert_eq!(cleaned[0].requested_by_name, "Name");
+        assert!(sanitize_pool(&pool, &[]).await.is_ok());
+        let named = vec![Track {
+            requested_by_user_id: "u".into(),
+            ..Track::default()
+        }];
+        assert!(sanitize_pool(&pool, &named).await.is_err());
+    }
+
+    #[test]
+    fn queues_are_equal_as_gos_any_is() {
+        let eq = |a: &str, b: &str| equal_queue_json(a, b).ok();
+        assert_eq!(
+            eq(r#"[{"a":1,"b":[2]}]"#, r#"[ {"b":[2], "a":1} ]"#),
+            Some(true)
+        );
+        assert_eq!(eq(r#"[{"a":1,"a":2}]"#, r#"[{"a":2}]"#), Some(true));
+        assert_eq!(eq("[1]", "[1.0]"), Some(false));
+        assert_eq!(eq("[1]", "[1] x"), None);
+        let deep = |n| crate::gojson::tests::nested("mixed", n);
+        let (at, past) = (deep(10_000), deep(10_001));
+        assert_eq!(eq(&at, &at), Some(true));
+        assert_eq!(eq(&at, &past), None);
+    }
 }

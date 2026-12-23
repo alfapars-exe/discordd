@@ -54,8 +54,18 @@ Who is told (`notify_online`, `list_candidates`, `guarded_insert`):
   function (a stored `null` flag is "off" there though the first read takes
   it as unset), then the insert and `SELECT CAST(created_at AS TEXT)`. A
   refusal writes nothing and sends nothing.
-- A run is bounded to 5 seconds and is cut off by `online_friends::stop()`,
-  which `main.rs` calls when shutdown begins (Go's `Stop`, `main.go:484`).
+- A run has 5 seconds and is cut off by `online_friends::stop()`, which
+  `main.rs` calls when shutdown begins (Go's `Stop`, `main.go:484`). Since
+  `server/w12-misc` the deadline is accounted for as Go's context does it
+  (see "Follow-ups" below), not by dropping the run.
+- Every statement takes its own pooled connection, as `database/sql` gives
+  Go one per call: the actor, the actor's preferences, the candidates, and
+  one per guarded write. A connection that breaks fails only its own step.
+- Visibility is the hub's client map and invisible set looked up for the one
+  user (`hub/presence.rs` `visibly_online`, passed to the notifier), the set
+  `GetVisibleOnlineUserIDs` lists, without copying and sorting every online
+  user for each recipient. Like Go's list, and unlike `IsVisibleOnline`, it
+  does not look at the hub's shutting-down flag.
 
 What is written and sent, and nothing else (no e-mail, no counter push):
 
@@ -129,6 +139,174 @@ The error this function returns is only logged, so it now carries the
 driver's text (`ERROR: … (SQLSTATE …)`) as Go's does, also for the lock
 statement.
 
+## Follow-ups (`server/w12-misc`)
+
+From the review of this wave (`review-notifier.json`), all matched to Go:
+
+- **NULL `updated_at` on the actor's preferences row.** Go's `prefs.Get`
+  scans `updated_at` into a string (`repository/sqlite_preferences.go:27-33`)
+  and fails; Rust now reads the column too and fails the run with Go's text:
+  `online friend notifier: load actor preferences: read preferences: sql:
+  Scan error on column index 2, name "updated_at": converting NULL to string
+  is unsupported` (error, internal).
+- **The deadline.** `NOTIFY_TIMEOUT` is a deadline every step looks at
+  (`bounded`): a step that would start after it never runs and fails with
+  `context deadline exceeded` (database/sql checks the context first); a
+  wait for a pooled connection that it ends is the same text; a statement
+  it cuts in flight is pgx's `timeout: context deadline exceeded`. Each
+  keeps its step's prefix and still counts as the deadline (`errors.Is`), so
+  the record is a warning of kind `timeout`. The loop looks at the deadline
+  before each recipient and before each guarded write
+  (`online_friend_notifier.go:196-198, 276-278`) and then returns
+  `errors.Join(firstErr, ctx.Err())`: an earlier failure keeps its line
+  above `context deadline exceeded`. The counters stop where Go's do.
+- **Pool texts.** A failed wait for the actor's connection reads
+  `online friend notifier: load actor: failed to get user by id: …`
+  (`sqlite_user_lookup.go:40`), for the preferences `… load actor
+  preferences: read preferences: …`, for the candidates `online friend
+  candidates: …`, for a guarded write `… failed to begin transaction: …`.
+- **Invalid JSON in stored preferences** now gets `json.Unmarshal`'s own
+  text (`unmarshal_syntax`): Go 1.27.5's encoding/json runs on json/v2 with
+  the v1 options, which checks the whole value before decoding and words
+  the error as v1 did (`invalid character 'x' looking for beginning of
+  value`, `unexpected end of JSON input`, `invalid escape sequence `\x` in
+  string`, `exceeded max depth`, …). Checked against 6,131 documents Go
+  answered (`tools/unmarshal-syntax-vectors.go`,
+  `tests/unmarshal_syntax_go_vectors.txt`: hand-picked cases, random token
+  strings and mutations of valid documents).
+- **`failed to create notification: `.** Go's `notificationRepo.Create`
+  wraps its insert error (`sqlite_notification.go:41`); the friend request
+  record (`social/mod.rs`) and the profile update record (`users/profile.rs`,
+  one line per refused recipient) now carry the prefix.
+- **Stream start read-back.** A failed statement in `deliver_tx` is worded
+  by `db_err_text` (`sql: no rows in result set`), not sqlx's text
+  (`voice/stream.rs`).
+
+## Wave 13 (`server/w12-misc` on 8bd70514)
+
+- **A statement the deadline cuts is cancelled on the server.** pgx closes
+  a connection whose context ends during a read in the background
+  (`asyncClose`, pgconn/pgconn.go:830-866 of pgx v5.12.0): a cancel request
+  for that backend, then Terminate. PostgreSQL ends the statement with
+  "canceling statement due to user request" and rolls its transaction
+  back, so the guarded write's `SHARE` locks on `account_lifecycle`,
+  `friendships` and `user_preferences` go at the deadline. Rust kept them
+  until the lock its insert waited behind was released. Every step of the
+  run (`online_friends.rs`: the actor, his preferences, the candidates,
+  each guarded write) now takes its connection as a
+  `crate::export::pgcancel::Session` (`session`), and a step whose
+  statement the deadline cut in flight (`timeout: context deadline
+  exceeded`) aborts it (`settle`): `pg_cancel_backend` on another pooled
+  connection, then the connection is closed, as the export and upload
+  cleanup code do. The texts, prefixes and the warn/timeout record are
+  unchanged. Check: `notifier.mjs` deadline case, keys
+  `deadlineGuardLocksTaken` / `deadlineGuardLocksGoneBeforeHolderEnds`:
+  it polls `pg_locks` for those `ShareLock`s and for an ungranted lock on
+  `notifications` while the `ACCESS EXCLUSIVE` holder still runs. Go:
+  true/true. Rust before the change: true/false (the only key of that
+  case that differed); after it: true/true.
+- **`notifier.mjs` log rows.** The rows were ordered by the database on
+  their raw metadata, whose first differing field is `duration_ms` and
+  whose ids differ per run, so two equal sets could come out in different
+  orders (seen on the pre-change run). They are now sorted after masking.
+  The two lock holders now hold for 6 s (`friendships`, was 4 s) and 10 s
+  (`notifications`, was 8 s): on a busy machine the script's own guards
+  ("the lock ended before …") fired once each with the shorter times,
+  for Go as well as for Rust. The compared output does not depend on how
+  long they hold.
+- **Runs** (Go on 9780, Rust on 9800, each alone): `notifier` identical
+  twice on the final build (after the holder change). Before that, two
+  failed runs, not counted as results: once the Rust server stopped
+  answering about 70 s in (`ECONNREFUSED`; cause unknown, no fault in the
+  Windows Application log), and once Go's run hit the script's guard on
+  the 8 s holder. The `ECONNREFUSED` loss was not seen again in six more
+  Rust runs, but only five of them completed: the debug run `dbg-rs-3`
+  (`$SP/misc/dbg-rs-3.err`, a copy of the script as `zz-dbg-notifier.mjs`)
+  failed on the script's own guard ("the friendships lock ended before
+  the run was seen", a timing failure of the script on the 4 s holder of
+  that time), and its output is empty. It is a failed run, not a result.
+  `friends`, `profile`, `notifications`, `ws`, `hub-rest`, `voice-gaps`, `messages-core2`: identical.
+
+## Wave 13b (`server/w12-misc`, verifier's points)
+
+- **Stop cancels the statement in flight.** Go's run context derives from
+  the notifier's lifecycle (`services/online_friend_notifier.go:110`,
+  `:123`), `Stop` cancels it (`:118`, called at `main.go:484-486` right
+  after the signal), and pgx's context watcher closes the connection with
+  a CancelRequest (`asyncClose`, pgconn/pgconn.go:830-866), so the
+  guarded write's `SHARE` locks go. Rust's `select!` on `STOPPED` dropped
+  the run, and the step's `Session` went back to the pool through a ping
+  that waits for the blocked statement, so the locks stayed until the
+  lock it waited behind was released, and the final `pool.close()` waited
+  for it too. Each step's session is now held in a `Live` guard
+  (`online_friends.rs`): dropped before `settle` (a stop) it aborts the
+  session as the deadline path does; `settle` takes it out first, so
+  nothing else changes. Check: `notifier.mjs` section 5 (`stopDuringRun`):
+  a request whose body never completes keeps the stop in its HTTP drain,
+  `notifications` is locked `ACCESS EXCLUSIVE` for 15 s, a new epoch of
+  alice's waits on it, CTRL_BREAK (tools/ctrlrun.rs) is raised, and the
+  script polls `pg_locks`. Go: `guardLocksGoneBeforeHolderEnds`,
+  `guardLocksGoneBeforeRunDeadline` and `exitedBeforeHolderEnds` all
+  true. The same build without the abort (the guard's drop returning the
+  session): all three false. With it: identical to Go. The script now
+  runs its server under `ctrlrun` for this; nothing before section 5
+  changes. Timing probes of the quick-exit case (no request in the drain)
+  are in `$SP/misc/w13b-dbgstop-*.json`; see "What still differs".
+- **`dbg-rs-3`** is now listed as a failed run (see "Wave 13", Runs).
+- **Cross-reference**: "What still differs" pointed to "Wave 13" as below;
+  it is above.
+- **Runs on the final build** (Go on 9780, Rust on 9800, each alone):
+  `notifier`, `shutdown`, `messages-core2`, `friends`, `profile`,
+  `notifications`, `hub-rest`, `voice-gaps`: identical. `ws`: the first
+  run differed in 40 lines, all one thing: Go's automatic `idle` presence
+  frame of carol reached the four sockets after the script's `autoIdle`
+  window and was recorded in the next one (`ownerInvisible`). Rust's
+  output was byte-equal to Go's earlier one, and two reruns of both
+  servers were identical, so it is read as timing on Go's side. An earlier
+  `shutdown` run for Rust was cut off by the machine restart (empty
+  output): a failed run, replaced by the one above.
+
+## Wave 13c (`server/w12-misc`, merge of 8b5372e7)
+
+- **The merge** (530feaf8) had one conflict, `first_connect` in
+  `hub/presence.rs`. Kept from this branch: the notifier's visibility
+  argument. Kept from the base: `visible` (the status was persisted and
+  broadcast) as the condition and `announced` (the status itself) for the
+  closing line. Go: the run at `init_callbacks.go:191-198`, then `user
+  connected with status from pref_status` at `:199`, which is also logged
+  when a reconnect skips the run; the invisible and the failed paths
+  return before both. No other file was changed on both sides.
+- **Check**: `notifier.mjs`, keys `firstConnectLines`,
+  `reconnectInGraceLines`, `connectAsDndLines`, `connectInvisibleLines`
+  (the process log of alice's first connects, in order). Two mutants of
+  `first_connect` were built and fail it: the closing line before the run
+  (the first key's order turns round), and no closing line (three keys
+  differ). Before, no script checked the visible line.
+- **Runs on the merged build** (Go on 9780, Rust on 9800, each alone):
+  `notifier`, `ws`, `friends`, `profile`, `notifications`, `hub-rest`,
+  `game`, `p2p`: identical. `shutdown`, two runs of each: the first
+  differed in one line that only Go logged, the second was identical;
+  Rust's two outputs are the same. 528 unit tests pass, 2 ignored.
+- **`shutdown.mjs` can differ from run to run: worker errors at the stop
+  that only Go logs.** Seen, not changed here (the shutdown and worker
+  files are not this branch's):
+  - `orphan census failed` (`messages: sql: database is closed`, after
+    "server stopped gracefully", section `collector`; the first run
+    above). Go's `stopMaintenance` only closes a channel
+    (`maintenance.go:227`) and the sweep has its own context
+    (`:175`), so a sweep in progress runs on into the closed database and
+    logs (`:206`). Rust cancels the sweeper's task and joins it.
+  - `channel notification batch failed` with `context canceled` or
+    `timeout: context already done: context canceled` (in the verifier's
+    runs, two of three). Go's stop cancels the batch's context and waits;
+    `ProcessNextBatch` returns the error and the loop logs it without
+    looking at the cause (`services/channel_message_notification_worker.go:131-135`,
+    `:140`). Rust's `shutdown::Worker::stop` aborts the task, so
+    `messages/notify_worker.rs` can never log it.
+  In both servers it depends on whether work is in progress at the
+  signal, but the Rust server is silent in either case. That is a
+  difference, not only a race of Go's.
+
 ## How it was verified
 
 `contract/parity/notifier.mjs` (new), Go on 9940 and Rust on 9941:
@@ -147,7 +325,17 @@ identical. It covers:
   the epoch (not told), a recipient with no socket (row only), a held
   `friendships` lock (every write fails with 55P03, nobody is remembered,
   the same epoch delivers after the lock is released), the inbox list and
-  unread counts, read-all, and the two `app_logs` records.
+  unread counts, read-all, and the two `app_logs` records. Since w12 the
+  lock scenario checks the lock was granted before the run and still held
+  after it (the script throws otherwise), and three more cases run on a
+  fourth user with two opted-in friends: a NULL `updated_at` on his
+  preferences row, a run whose insert waits behind an `ACCESS EXCLUSIVE`
+  lock on `notifications` for 10 s (8 s before wave 13; one recipient fails with `timeout:
+  context deadline exceeded`, the next meets the deadline, joined under it,
+  warn/timeout, processed=1 failed=1), and an inbox insert a trigger
+  refuses for a friend request and a profile update (the two records carry
+  `failed to create notification: `). Go on 9581 and Rust on 9581, one
+  after the other: identical.
 - Frames as sent, with only ids and the digits of times hidden (layout,
   zone and precision kept): friend online, profile update, friend request,
   channel reaction, group reaction, group message.
@@ -171,22 +359,25 @@ encoding/json's rules and error texts, the epoch gate, its TTL and cap,
 
 ## What still differs, and why
 
-- **Invalid JSON in stored preferences.** If a recipient's
-  `user_preferences.data` is not valid JSON, Go's log record names the
-  offending byte (`invalid character 'x' looking for …`); Rust's says
-  `invalid character in preferences JSON`. The counters, level and every
-  other field match. The API never stores such a value; only a row edited
-  by hand reaches this.
-- **A run that hits its 5 s bound.** Go's queries fail one by one with the
-  context's error, so the remaining candidates are counted as failed and
-  the cause carries the failing step's prefix. Rust drops the run at the
-  bound: the counters stop where they were and the cause is `context
-  deadline exceeded`. Level (`warn`), `error_kind=timeout` and the event
-  code match. Not reachable by a script without stalling the database for
-  five seconds.
-- **Shutdown.** Go cancels the notifier's context; Rust drops the run at
-  its next await. Neither logs it, and a write in flight is rolled back in
-  both.
+- **How a cut statement is cancelled.** Since wave 13 a statement the
+  deadline cuts is cancelled on the server as Go's is (see "Wave 13"
+  above), but by `SELECT pg_cancel_backend(pid)` on another pooled
+  connection, not by a CancelRequest packet: sqlx keeps the backend's
+  cancel key to itself. Each step also sends one `SELECT pg_backend_pid()`
+  when it takes its connection, which Go does not send. Neither shows in
+  rows, answers or logs.
+- **Shutdown, a quick one.** Go cancels the notifier's context; Rust
+  drops the run at its next await, and since wave 13b the statement in
+  flight is cancelled on the server either way (see "Wave 13b"). Go's
+  cancel is asynchronous (asyncClose dials a new TLS connection for the
+  CancelRequest), and an idle Go server exits about 0.2 s after the
+  signal, before it lands: measured three times out of three, the
+  statement then stays until the lock it waits behind is released. Rust's
+  `pg_cancel_backend` goes over an open pooled connection and lands
+  before its exit (about 0.2 s as well). With any work in the stop (here
+  a request in the HTTP drain) Go's lands at once, as Rust's does, and
+  that is the case `notifier.mjs` compares. A race of Go's own, not
+  copied.
 - **Anniversary and stream-start actor time.** Go parses
   `CAST(users.created_at AS TEXT)` and keeps the zero time when it does not
   parse; Rust reads the column as microseconds. PostgreSQL's cast of a
@@ -206,7 +397,10 @@ encoding/json's rules and error texts, the epoch gate, its TTL and cap,
   (`notifications::online_friends::stop()` after the signal).
 - `crates/server/src/hub/presence.rs`: the three callbacks call the
   notifier (see the table above).
-- `crates/server/src/voice/stream.rs`: the last statement of `deliver_tx`.
+- `crates/server/src/voice/stream.rs`: the last statement of `deliver_tx`;
+  in w12 the text of a `deliver_tx` failure.
+- w12: `crates/server/src/social/mod.rs` and `crates/server/src/users/profile.rs`,
+  the `failed to create notification: ` prefix on a logged insert error.
 
 ## Lines that are now false
 

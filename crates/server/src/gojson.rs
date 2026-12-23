@@ -16,6 +16,9 @@
 //! Vectors from Go itself: tools/gojson-vectors.go and, for the nesting
 //! limit, tools/gojson-depth-vectors.go.
 
+use crate::goresp::json_string;
+use std::sync::{Arc, OnceLock};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
     Eof,
@@ -66,14 +69,528 @@ impl Field {
 
 /// A parsed JSON value. Object members keep their order and duplicates, as
 /// Go's decoder walks them; numbers keep their literal text (json.Number).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Only what is looked at is built. Parsing checks the whole text and keeps
+/// it; a container reads its own members from there the first time it is
+/// asked for them, and those that are containers wait in turn. So a field no
+/// caller knows, and a container where a caller wants a scalar, costs its
+/// text, as in Go, which steps over both.
+///
+/// A value may be [`MAX_DEPTH`] containers deep, where Go's stacks grow and
+/// a thread's here does not. Nothing in this module uses a stack frame per
+/// level: the containers take themselves apart from a list when dropped,
+/// and a copy, a comparison and the debug form go over [`Value::steps`].
+/// Code that follows a value down does the same; a function that calls
+/// itself for a member needs a bound of its own.
 pub enum Value {
     Null,
     Bool(bool),
     Str(String),
     Num(String),
-    Array(Vec<Value>),
-    Object(Vec<(String, Value)>),
+    Array(Items),
+    Object(Members),
+}
+
+/// The elements of an array, as a `Vec`.
+pub type Items = Nested<Value>;
+
+/// The members of an object in document order, as a `Vec`.
+pub type Members = Nested<(String, Value)>;
+
+/// What a container holds: a `Vec` once it is used as one, until then the
+/// place in the text to read it from.
+pub struct Nested<T: Part> {
+    /// Boxed, so that a value that is not a container stays small.
+    #[expect(clippy::box_collection)]
+    list: OnceLock<Box<Vec<T>>>,
+    /// None when the list did not come from a text, or was changed.
+    place: Option<Place>,
+}
+
+/// An element of an array or a member of an object.
+pub trait Part: Sized {
+    /// Reads one from checked text; without `keep` the result is empty.
+    fn read(p: &mut Parser, within: &Place, keep: bool) -> Self;
+    fn into_value(self) -> Value;
+}
+
+impl Part for Value {
+    fn read(p: &mut Parser, within: &Place, keep: bool) -> Value {
+        p.ws();
+        let at = p.i;
+        let place = || Place {
+            doc: within.doc.clone(),
+            at: at as u32,
+            depth: within.depth + 1,
+        };
+        let open = p.b[at];
+        if !matches!(open, b'{' | b'[') {
+            return p.scalar(keep).expect(CHECKED);
+        }
+        p.i = within.doc.end(at, within.depth + 1);
+        match open {
+            _ if !keep => Value::Null,
+            b'{' => Value::Object(Nested::unread(place())),
+            _ => Value::Array(Nested::unread(place())),
+        }
+    }
+    fn into_value(self) -> Value {
+        self
+    }
+}
+
+impl Part for (String, Value) {
+    fn read(p: &mut Parser, within: &Place, keep: bool) -> (String, Value) {
+        let mut key = String::new();
+        p.key(keep.then_some(&mut key)).expect(CHECKED);
+        (key, Value::read(p, within, keep))
+    }
+    fn into_value(self) -> Value {
+        self.1
+    }
+}
+
+const CHECKED: &str = "a value whose text was checked";
+
+/// The text of a parsed document.
+struct Document {
+    text: Box<[u8]>,
+    /// Start and end of the containers whose depth is a multiple of
+    /// [`MARKED`], but for short ones, in the order they start. Without them
+    /// a walk down n levels would read the text of the last n times.
+    marks: Vec<(u32, u32)>,
+}
+
+const MARKED: usize = 16;
+/// A container shorter than this holds no marked one.
+const SHORT: u32 = 2 * MARKED as u32;
+
+impl Document {
+    /// Where the container that starts at `at` ends; `depth` counts it.
+    fn end(&self, at: usize, depth: u16) -> usize {
+        let (mut i, mut open) = (at, 0);
+        loop {
+            match self.text[i] {
+                b'"' => {
+                    i += 1;
+                    while self.text[i] != b'"' {
+                        i += if self.text[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'{' | b'[' => {
+                    let marked = (depth as usize + open)
+                        .is_multiple_of(MARKED)
+                        .then(|| self.marks.binary_search_by_key(&(i as u32), |m| m.0))
+                        .and_then(Result::ok);
+                    if let Some(m) = marked {
+                        i = self.marks[m].1 as usize - 1;
+                    } else {
+                        open += 1;
+                    }
+                }
+                b'}' | b']' => open -= 1,
+                _ => {}
+            }
+            i += 1;
+            if open == 0 {
+                return i;
+            }
+        }
+    }
+}
+
+/// Where in a document a container starts, and how many are open there with
+/// it.
+#[derive(Clone)]
+pub struct Place {
+    doc: Arc<Document>,
+    at: u32,
+    depth: u16,
+}
+
+impl Place {
+    /// What the container holds at the offset `at` (0: its first), and the
+    /// offset after it; None at the end.
+    fn part<T: Part>(&self, at: usize, keep: bool) -> Option<(T, usize)> {
+        let mut p = Parser {
+            b: &self.doc.text,
+            i: at.max(self.at as usize + 1),
+        };
+        p.ws();
+        if matches!(p.b[p.i], b'}' | b']') {
+            return None;
+        }
+        // Not before the first; the text was checked.
+        p.eat(b',');
+        Some((T::read(&mut p, self, keep), p.i))
+    }
+
+    fn parts<T: Part>(&self, keep: bool) -> impl Iterator<Item = T> {
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            let (part, next) = self.part(at, keep)?;
+            at = next;
+            Some(part)
+        })
+    }
+}
+
+impl<T: Part> Nested<T> {
+    fn unread(place: Place) -> Self {
+        Nested {
+            list: OnceLock::new(),
+            place: Some(place),
+        }
+    }
+
+    /// Without reading the list for it.
+    pub fn is_empty(&self) -> bool {
+        match (self.list.get(), &self.place) {
+            (Some(list), _) => list.is_empty(),
+            (None, Some(place)) => place.part::<T>(0, false).is_none(),
+            (None, None) => true,
+        }
+    }
+
+    fn list(&self) -> &Vec<T> {
+        self.list.get_or_init(|| {
+            let mut list = Vec::new();
+            if let Some(place) = &self.place {
+                // Counted first: a list that grows holds up to three times
+                // its size.
+                list.reserve_exact(place.parts::<T>(false).count());
+                list.extend(place.parts(true));
+            }
+            Box::new(list)
+        })
+    }
+
+    /// The list if it was read and is not empty: what a drop has to visit.
+    fn held(&mut self) -> Option<&mut Vec<T>> {
+        let list = self.list.get_mut()?;
+        (!list.is_empty()).then_some(&mut **list)
+    }
+}
+
+/// Drops values with what is nested in them, the containers from a list.
+fn dismantle(values: impl Iterator<Item = Value>) {
+    let holds = |v: &mut Value| match v {
+        Value::Array(items) => items.held().is_some(),
+        Value::Object(members) => members.held().is_some(),
+        _ => false,
+    };
+    // What is left out has nothing nested and is dropped there.
+    let keep = |mut v: Value| holds(&mut v).then_some(v);
+    let mut rest: Vec<Value> = values.filter_map(keep).collect();
+    while let Some(mut v) = rest.pop() {
+        match &mut v {
+            Value::Array(items) => {
+                if let Some(list) = items.held() {
+                    rest.extend(list.drain(..).filter_map(keep));
+                }
+            }
+            Value::Object(members) => {
+                if let Some(list) = members.held() {
+                    rest.extend(list.drain(..).map(|(_, v)| v).filter_map(keep));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<T: Part> Drop for Nested<T> {
+    fn drop(&mut self) {
+        if let Some(list) = self.held() {
+            dismantle(list.drain(..).map(T::into_value));
+        }
+    }
+}
+
+impl<T: Part> Default for Nested<T> {
+    fn default() -> Self {
+        Vec::new().into()
+    }
+}
+
+impl<T: Part> From<Vec<T>> for Nested<T> {
+    fn from(v: Vec<T>) -> Self {
+        Nested {
+            list: OnceLock::from(Box::new(v)),
+            place: None,
+        }
+    }
+}
+
+impl<T: Part> std::ops::Deref for Nested<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> {
+        self.list()
+    }
+}
+
+impl<T: Part> std::ops::DerefMut for Nested<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        self.list();
+        // From here on the text may say something else.
+        self.place = None;
+        self.list.get_mut().expect("just read")
+    }
+}
+
+/// The parts of a container one by one, straight from the text if no one
+/// asked for the list before.
+pub struct Parts<T> {
+    list: std::vec::IntoIter<T>,
+    unread: Option<(Place, usize)>,
+}
+
+impl<T: Part> Iterator for Parts<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        let Some((place, at)) = &mut self.unread else {
+            return self.list.next();
+        };
+        let (part, next) = place.part(*at, true)?;
+        *at = next;
+        Some(part)
+    }
+}
+
+impl<T: Part> IntoIterator for Nested<T> {
+    type Item = T;
+    type IntoIter = Parts<T>;
+    fn into_iter(mut self) -> Parts<T> {
+        let list = self.list.get_mut().map(|list| std::mem::take(&mut **list));
+        let unread = match list {
+            Some(_) => None,
+            None => self.place.take().map(|place| (place, 0)),
+        };
+        Parts {
+            list: list.unwrap_or_default().into_iter(),
+            unread,
+        }
+    }
+}
+
+impl<'a, T: Part> IntoIterator for &'a Nested<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: Part + Clone> Clone for Nested<T> {
+    fn clone(&self) -> Self {
+        match &self.place {
+            Some(place) => Nested::unread(place.clone()),
+            None => self.list().clone().into(),
+        }
+    }
+}
+
+impl<T: Part + PartialEq> PartialEq for Nested<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.list() == other.list()
+    }
+}
+
+impl<T: Part + std::fmt::Debug> std::fmt::Debug for Nested<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.list().fmt(f)
+    }
+}
+
+/// One step of [`Value::steps`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step<'a> {
+    Null,
+    Bool(bool),
+    Str(&'a str),
+    Num(&'a str),
+    Array,
+    EndArray,
+    Object,
+    /// A member's name; its value follows.
+    Key(&'a str),
+    EndObject,
+}
+
+enum Level<'a> {
+    Array(std::slice::Iter<'a, Value>),
+    Object(std::slice::Iter<'a, (String, Value)>),
+}
+
+/// See [`Value::steps`].
+pub struct Steps<'a> {
+    value: Option<&'a Value>,
+    open: Vec<Level<'a>>,
+}
+
+impl<'a> Iterator for Steps<'a> {
+    type Item = Step<'a>;
+
+    fn next(&mut self) -> Option<Step<'a>> {
+        loop {
+            if let Some(v) = self.value.take() {
+                return Some(match v {
+                    Value::Null => Step::Null,
+                    Value::Bool(b) => Step::Bool(*b),
+                    Value::Str(s) => Step::Str(s),
+                    Value::Num(n) => Step::Num(n),
+                    Value::Array(items) => {
+                        self.open.push(Level::Array(items.iter()));
+                        Step::Array
+                    }
+                    Value::Object(members) => {
+                        self.open.push(Level::Object(members.iter()));
+                        Step::Object
+                    }
+                });
+            }
+            let end = match self.open.last_mut()? {
+                Level::Array(rest) => {
+                    self.value = rest.next();
+                    Step::EndArray
+                }
+                Level::Object(rest) => {
+                    if let Some((key, v)) = rest.next() {
+                        self.value = Some(v);
+                        return Some(Step::Key(key));
+                    }
+                    Step::EndObject
+                }
+            };
+            if self.value.is_none() {
+                self.open.pop();
+                return Some(end);
+            }
+        }
+    }
+}
+
+impl Value {
+    /// The value and all that is in it, in document order: a scalar is one
+    /// step, a container opens, gives its content and ends.
+    pub fn steps(&self) -> Steps<'_> {
+        Steps {
+            value: Some(self),
+            open: Vec::new(),
+        }
+    }
+
+    /// The value as Go's `any` holds it: a map per object, so the last of
+    /// equal keys stays, and the keys sorted, as json.Marshal writes them.
+    pub fn into_any(mut self) -> Value {
+        let mut rest = vec![&mut self];
+        while let Some(v) = rest.pop() {
+            match v {
+                Value::Array(items) => rest.extend(items.iter_mut()),
+                Value::Object(members) => {
+                    members.sort_by(|a, b| a.0.cmp(&b.0));
+                    members.dedup_by(|later, kept| {
+                        let same = later.0 == kept.0;
+                        if same {
+                            std::mem::swap(later, kept);
+                        }
+                        same
+                    });
+                    rest.extend(members.iter_mut().map(|(_, v)| v));
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
+    /// json.Marshal's text of the value, its keys in the order they have.
+    /// `number` writes a literal; None from it is the result.
+    pub fn to_text(&self, number: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let mut out = String::new();
+        // Whether what comes next in its container follows something.
+        let mut after = false;
+        for step in self.steps() {
+            if after && !matches!(step, Step::EndArray | Step::EndObject) {
+                out.push(',');
+            }
+            after = !matches!(step, Step::Array | Step::Object | Step::Key(_));
+            match step {
+                Step::Null => out.push_str("null"),
+                Step::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                Step::Str(s) => out.push_str(&json_string(s)),
+                Step::Num(n) => out.push_str(&number(n)?),
+                Step::Array => out.push('['),
+                Step::EndArray => out.push(']'),
+                Step::Object => out.push('{'),
+                Step::Key(k) => {
+                    out.push_str(&json_string(k));
+                    out.push(':');
+                }
+                Step::EndObject => out.push('}'),
+            }
+        }
+        Some(out)
+    }
+}
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.steps()).finish()
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Value) -> bool {
+        self.steps().eq(other.steps())
+    }
+}
+
+impl Clone for Value {
+    fn clone(&self) -> Value {
+        // Unchanged since it was parsed: a second reader of the same text.
+        match self {
+            Value::Array(items) if items.place.is_some() => return Value::Array(items.clone()),
+            Value::Object(members) if members.place.is_some() => {
+                return Value::Object(members.clone());
+            }
+            _ => {}
+        }
+        let mut open: Vec<Open> = Vec::new();
+        for step in self.steps() {
+            let done = match step {
+                Step::Null => Value::Null,
+                Step::Bool(b) => Value::Bool(b),
+                Step::Str(s) => Value::Str(s.to_string()),
+                Step::Num(n) => Value::Num(n.to_string()),
+                Step::Array => {
+                    open.push(Open::Array(Vec::new()));
+                    continue;
+                }
+                Step::Object => {
+                    open.push(Open::Object(Vec::new(), String::new()));
+                    continue;
+                }
+                Step::Key(k) => {
+                    if let Some(Open::Object(_, key)) = open.last_mut() {
+                        *key = k.to_string();
+                    }
+                    continue;
+                }
+                Step::EndArray | Step::EndObject => match open.pop() {
+                    Some(Open::Array(items)) => Value::Array(items.into()),
+                    Some(Open::Object(members, _)) => Value::Object(members.into()),
+                    None => break,
+                },
+            };
+            match open.last_mut() {
+                None => return done,
+                Some(Open::Array(items)) => items.push(done),
+                Some(Open::Object(members, key)) => members.push((std::mem::take(key), done)),
+            }
+        }
+        unreachable!("the steps of a value end with it")
+    }
 }
 
 /// The first JSON value of `body` as json.Decoder.Decode reads it: io.EOF for
@@ -85,7 +602,7 @@ pub fn first_value(body: &[u8]) -> Result<Value, DecodeError> {
     if p.i >= body.len() {
         return Err(DecodeError::Eof);
     }
-    p.value(0).ok_or(DecodeError::Syntax)
+    p.value().ok_or(DecodeError::Syntax)
 }
 
 /// The struct field a JSON key fills: the exact name first, then the first
@@ -126,7 +643,7 @@ pub fn decode_single(body: &[u8], spec: &[(&str, Kind)], strict: bool) -> (Vec<F
 /// whitespace after it, else None.
 pub fn parse_document(body: &[u8]) -> Option<Value> {
     let mut p = Parser { b: body, i: 0 };
-    let value = p.value(0)?;
+    let value = p.value()?;
     p.ws();
     (p.i == body.len()).then_some(value)
 }
@@ -153,8 +670,8 @@ pub fn scan_first(body: &[u8]) -> Scan {
     if p.i >= body.len() {
         return Scan::Empty;
     }
-    match p.value(0) {
-        Some(_) => Scan::Complete(p.i),
+    match p.skip(0, None) {
+        Some(()) => Scan::Complete(p.i),
         None if p.i >= body.len() => Scan::Incomplete,
         None => Scan::Syntax,
     }
@@ -165,8 +682,13 @@ pub fn scan_first(body: &[u8]) -> Scan {
 /// unquoted, in document order, duplicates kept). None unless the whole
 /// document is one object (`null` included: the map stays nil).
 pub fn object_spans(body: &[u8]) -> Option<Vec<(String, std::ops::Range<usize>)>> {
-    parse_document(body)?;
     let mut p = Parser { b: body, i: 0 };
+    p.skip(0, None)?;
+    p.ws();
+    if p.i != body.len() {
+        return None;
+    }
+    p.i = 0;
     p.ws();
     if !p.eat(b'{') {
         return None;
@@ -177,13 +699,11 @@ pub fn object_spans(body: &[u8]) -> Option<Vec<(String, std::ops::Range<usize>)>
         return Some(out);
     }
     loop {
-        p.ws();
-        let key = p.string()?;
-        p.ws();
-        p.eat(b':');
+        let mut key = String::new();
+        p.key(Some(&mut key))?;
         p.ws();
         let start = p.i;
-        p.value(1)?;
+        p.skip(1, None)?;
         out.push((key, start..p.i));
         p.ws();
         if p.eat(b',') {
@@ -264,52 +784,68 @@ fn decode_full(body: &[u8], spec: &[(&str, Kind)]) -> Decoded {
         d.result = Err(DecodeError::Eof);
         return d;
     }
-    let value = match p.value(0) {
-        Some(v) => v,
-        None => {
-            d.result = Err(DecodeError::Syntax);
-            return d;
-        }
-    };
+    // Go too reads the value to its end before it fills anything.
+    let start = p.i;
+    if p.skip(0, None).is_none() {
+        d.result = Err(DecodeError::Syntax);
+        return d;
+    }
     d.end = p.i;
-    let members = match value {
-        Value::Null => return d,
-        Value::Object(m) => m,
+    p.i = start;
+    match body[start] {
+        b'n' => return d,
+        b'{' => p.i += 1,
         _ => {
             d.result = Err(DecodeError::Type);
             return d;
         }
-    };
-    for (key, value) in members {
-        let names: Vec<&str> = spec.iter().map(|(name, _)| *name).collect();
+    }
+    p.ws();
+    if p.eat(b'}') {
+        return d;
+    }
+    let names: Vec<&str> = spec.iter().map(|(name, _)| *name).collect();
+    loop {
+        let mut key = String::new();
+        p.key(Some(&mut key)).expect(CHECKED);
+        p.ws();
         let index = field_index(&names, &key);
-        let Some(index) = index else {
-            d.unknown = true;
-            continue;
-        };
-        match (spec[index].1, value) {
-            (Kind::OptInt | Kind::OptStr | Kind::OptBool, Value::Null) => {
-                d.fields[index] = Field::Unset
-            }
-            (_, Value::Null) => {}
-            (Kind::OptInt | Kind::Int, Value::Num(n)) => match n.parse::<i64>() {
-                Ok(v) => d.fields[index] = Field::Int(v),
-                Err(_) => {
-                    if d.result.is_ok() {
-                        d.result = Err(DecodeError::Type);
-                    }
+        d.unknown |= index.is_none();
+        match index {
+            // Every kind is a scalar: a container has no use but as an error.
+            Some(index) if !matches!(p.b[p.i], b'{' | b'[') => {
+                let value = p.scalar(true).expect(CHECKED);
+                match fill(&mut d.fields[index], spec[index].1, value) {
+                    Err(e) if d.result.is_ok() => d.result = Err(e),
+                    _ => {}
                 }
-            },
-            (Kind::Str | Kind::OptStr, Value::Str(s)) => d.fields[index] = Field::Str(s),
-            (Kind::Bool | Kind::OptBool, Value::Bool(b)) => d.fields[index] = Field::Bool(b),
+            }
             _ => {
-                if d.result.is_ok() {
+                p.skip(1, None).expect(CHECKED);
+                if index.is_some() && d.result.is_ok() {
                     d.result = Err(DecodeError::Type);
                 }
             }
         }
+        p.ws();
+        if !p.eat(b',') {
+            return d;
+        }
     }
-    d
+}
+
+fn fill(field: &mut Field, kind: Kind, value: Value) -> Result<(), DecodeError> {
+    match (kind, value) {
+        (Kind::OptInt | Kind::OptStr | Kind::OptBool, Value::Null) => *field = Field::Unset,
+        (_, Value::Null) => {}
+        (Kind::OptInt | Kind::Int, Value::Num(n)) => {
+            *field = Field::Int(go_int(&n).ok_or(DecodeError::Type)?)
+        }
+        (Kind::Str | Kind::OptStr, Value::Str(s)) => *field = Field::Str(s),
+        (Kind::Bool | Kind::OptBool, Value::Bool(b)) => *field = Field::Bool(b),
+        _ => return Err(DecodeError::Type),
+    }
+    Ok(())
 }
 
 /// A key for strings.EqualFold against ASCII field names: ASCII lower case,
@@ -325,7 +861,7 @@ pub fn fold(s: &str) -> String {
         .collect()
 }
 
-struct Parser<'a> {
+pub struct Parser<'a> {
     b: &'a [u8],
     i: usize,
 }
@@ -333,13 +869,39 @@ struct Parser<'a> {
 /// encoding/json maxNestingDepth: containers open at once.
 pub const MAX_DEPTH: usize = 10_000;
 
-/// The stack of the server's worker threads. A [`Value`] this deep is
-/// dropped, copied and walked by recursion (one frame a level, about 1 KiB
-/// at most: `deep_values_fit_the_worker_stack`), where Go's stacks grow.
-pub const WORKER_STACK: usize = 32 << 20;
+/// How many containers `raw` has open at its deepest point, as the scanner
+/// counts them: brackets outside strings. One pass, no allocation.
+pub fn nesting(raw: &[u8]) -> usize {
+    let (mut depth, mut deepest, mut i) = (0usize, 0usize, 0usize);
+    while i < raw.len() {
+        match raw[i] {
+            b'"' => {
+                i += 1;
+                while i < raw.len() && raw[i] != b'"' {
+                    i += if raw[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    deepest
+}
 
-/// A container that has not ended: an object with the key its next value
-/// belongs to.
+/// Whether json.Marshal writes the RawMessage `raw` inside `open` containers
+/// of its own: the encoder counts both against the limit ("exceeded max
+/// depth", encoding/json/jsontext/encode.go reformatObject, reformatArray).
+pub fn marshals_within(raw: &[u8], open: usize) -> bool {
+    open + nesting(raw) <= MAX_DEPTH
+}
+
+/// A container that has not ended, as [`Value::clone`] rebuilds it: an object
+/// with the key its next value belongs to.
 enum Open {
     Array(Vec<Value>),
     Object(Vec<(String, Value)>, String),
@@ -361,94 +923,139 @@ impl Parser<'_> {
         }
     }
 
-    /// One value, inside `depth` open containers. The containers opened here
-    /// are kept on a list of their own, not on the stack: encoding/json
-    /// follows 10000 of them, more than a thread's stack holds.
-    fn value(&mut self, depth: usize) -> Option<Value> {
-        let mut open: Vec<Open> = Vec::new();
+    /// The value here, all of it checked and what it holds left unread.
+    /// Nothing but whitespace may stand before it.
+    fn value(&mut self) -> Option<Value> {
+        self.ws();
+        let start = self.i;
+        let mut marks = Vec::new();
+        self.skip(0, Some(&mut marks))?;
+        let open = self.b[start];
+        if !matches!(open, b'{' | b'[') {
+            self.i = start;
+            return self.scalar(true);
+        }
+        marks.shrink_to_fit();
+        let place = Place {
+            doc: Arc::new(Document {
+                text: self.b[start..self.i].into(),
+                marks,
+            }),
+            at: 0,
+            depth: 1,
+        };
+        Some(if open == b'{' {
+            Value::Object(Nested::unread(place))
+        } else {
+            Value::Array(Nested::unread(place))
+        })
+    }
+
+    /// Goes over one value, inside `depth` open containers, and builds
+    /// nothing. The one reader of the grammar: whatever else reads a
+    /// container reads what passed here. The containers opened are kept on a
+    /// list, a byte each, not on the stack: encoding/json follows 10000 of
+    /// them, more than a thread's stack holds. `marks` is filled as
+    /// [`Document`] has it, from the start of the value.
+    fn skip(&mut self, depth: usize, mut marks: Option<&mut Vec<(u32, u32)>>) -> Option<()> {
+        self.ws();
+        let start = self.i;
+        // The offsets of a Document.
+        if marks.is_some() && u32::try_from(self.b.len()).is_err() {
+            return None;
+        }
+        let mut open: Vec<u8> = Vec::new();
+        // The marks whose containers are open.
+        let mut marked: Vec<usize> = Vec::new();
         loop {
             self.ws();
-            let mut done = match *self.b.get(self.i)? {
+            match *self.b.get(self.i)? {
                 c @ (b'{' | b'[') => {
                     // scanner.pushParseState: the 10001st is refused, empty
                     // or not.
                     if depth + open.len() >= MAX_DEPTH {
                         return None;
                     }
+                    let end = c + 2;
+                    open.push(end);
+                    if let Some(marks) = &mut marks
+                        && open.len().is_multiple_of(MARKED)
+                    {
+                        marked.push(marks.len());
+                        marks.push(((self.i - start) as u32, 0));
+                    }
                     self.i += 1;
                     self.ws();
-                    if c == b'{' {
-                        if !self.eat(b'}') {
-                            open.push(Open::Object(Vec::new(), self.key()?));
-                            continue;
+                    if self.b.get(self.i) != Some(&end) {
+                        if c == b'{' {
+                            self.key(None)?;
                         }
-                        Value::Object(Vec::new())
-                    } else {
-                        if !self.eat(b']') {
-                            open.push(Open::Array(Vec::new()));
-                            continue;
-                        }
-                        Value::Array(Vec::new())
+                        continue;
                     }
                 }
-                _ => self.scalar()?,
-            };
+                _ => {
+                    self.scalar(false)?;
+                }
+            }
             // The value ends its container as often as the text says so.
             loop {
-                let Some(top) = open.pop() else {
-                    return Some(done);
+                let Some(&end) = open.last() else {
+                    return Some(());
                 };
                 self.ws();
-                let more = self.eat(b',');
-                done = match top {
-                    Open::Array(mut items) => {
-                        items.push(done);
-                        if more {
-                            open.push(Open::Array(items));
-                            break;
+                if self.eat(end) {
+                    if let Some(marks) = &mut marks
+                        && open.len().is_multiple_of(MARKED)
+                    {
+                        let m = marked.pop()?;
+                        marks[m].1 = (self.i - start) as u32;
+                        if marks[m].1 - marks[m].0 < SHORT {
+                            marks.truncate(m);
                         }
-                        if !self.eat(b']') {
-                            return None;
-                        }
-                        Value::Array(items)
                     }
-                    Open::Object(mut members, key) => {
-                        members.push((key, done));
-                        if more {
-                            open.push(Open::Object(members, self.key()?));
-                            break;
-                        }
-                        if !self.eat(b'}') {
-                            return None;
-                        }
-                        Value::Object(members)
-                    }
-                };
+                    open.pop();
+                    continue;
+                }
+                if !self.eat(b',') {
+                    return None;
+                }
+                if end == b'}' {
+                    self.key(None)?;
+                }
+                break;
             }
         }
     }
 
     /// An object member's key and its colon.
-    fn key(&mut self) -> Option<String> {
+    fn key(&mut self, out: Option<&mut String>) -> Option<()> {
         self.ws();
         if self.b.get(self.i) != Some(&b'"') {
             return None;
         }
-        let key = self.string()?;
+        self.string(out)?;
         self.ws();
-        self.eat(b':').then_some(key)
+        self.eat(b':').then_some(())
     }
 
-    fn scalar(&mut self) -> Option<Value> {
+    /// A value that is no container; Null for all of them without `keep`.
+    fn scalar(&mut self, keep: bool) -> Option<Value> {
         match *self.b.get(self.i)? {
-            b'"' => self.string().map(Value::Str),
+            b'"' => {
+                let mut s = String::new();
+                self.string(keep.then_some(&mut s))?;
+                Some(if keep { Value::Str(s) } else { Value::Null })
+            }
             b't' => self.literal(b"true").then_some(Value::Bool(true)),
             b'f' => self.literal(b"false").then_some(Value::Bool(false)),
             b'n' => self.literal(b"null").then_some(Value::Null),
             b'-' | b'0'..=b'9' => {
                 let start = self.i;
-                self.number().then(|| {
-                    Value::Num(String::from_utf8_lossy(&self.b[start..self.i]).into_owned())
+                self.number().then(|| match keep {
+                    true => {
+                        Value::Num(String::from_utf8_lossy(&self.b[start..self.i]).into_owned())
+                    }
+                    false => Value::Null,
                 })
             }
             _ => None,
@@ -460,7 +1067,17 @@ impl Parser<'_> {
             self.i += word.len();
             true
         } else {
+            self.cut_inside(|rest| word.starts_with(rest));
             false
+        }
+    }
+
+    /// Moves to the end of the input when all that is left there passes: it is
+    /// then the start of a token the input stops inside of, and a decoder
+    /// would read on rather than report a syntax error.
+    fn cut_inside(&mut self, starts: impl Fn(&[u8]) -> bool) {
+        if starts(&self.b[self.i.min(self.b.len())..]) {
+            self.i = self.b.len();
         }
     }
 
@@ -507,68 +1124,72 @@ impl Parser<'_> {
         Some(v)
     }
 
-    /// A string at self.i (an opening quote), unquoted like encoding/json.
-    fn string(&mut self) -> Option<String> {
+    /// A string at self.i (an opening quote), unquoted like encoding/json
+    /// into `out` if there is one.
+    fn string(&mut self, mut out: Option<&mut String>) -> Option<()> {
         self.i += 1;
-        let mut out = String::new();
-        let mut raw: Vec<u8> = Vec::new();
+        // Where the bytes begin that stand for themselves.
+        let mut plain = self.i;
         loop {
             let c = *self.b.get(self.i)?;
             match c {
-                b'"' => {
-                    self.i += 1;
-                    push_lossy(&mut out, &raw);
-                    return Some(out);
-                }
-                b'\\' => {
-                    push_lossy(&mut out, &raw);
-                    raw.clear();
-                    let e = *self.b.get(self.i + 1)?;
-                    self.i += 2;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let r = self.hex4(self.i)?;
-                            self.i += 4;
-                            if (0xD800..0xE000).contains(&r) {
-                                // utf16.DecodeRune with the next \u escape, if any.
-                                let pair = if self.b.get(self.i..self.i + 2) == Some(b"\\u") {
-                                    self.hex4(self.i + 2)
-                                } else {
-                                    None
-                                };
-                                match pair {
-                                    Some(lo)
-                                        if (0xD800..0xDC00).contains(&r)
-                                            && (0xDC00..0xE000).contains(&lo) =>
-                                    {
-                                        let c = 0x10000 + ((r - 0xD800) << 10) + (lo - 0xDC00);
-                                        out.push(char::from_u32(c)?);
-                                        self.i += 6;
-                                    }
-                                    _ => out.push('\u{FFFD}'),
-                                }
-                            } else {
-                                out.push(char::from_u32(r)?);
-                            }
-                        }
-                        _ => return None,
+                b'"' | b'\\' => {
+                    if let Some(out) = &mut out {
+                        push_lossy(out, &self.b[plain..self.i]);
                     }
+                    self.i += 1;
+                    if c == b'"' {
+                        return Some(());
+                    }
+                    let c = self.escape()?;
+                    if let Some(out) = &mut out {
+                        out.push(c);
+                    }
+                    plain = self.i;
                 }
                 0..=0x1F => return None,
-                _ => {
-                    raw.push(c);
-                    self.i += 1;
-                }
+                _ => self.i += 1,
             }
         }
+    }
+
+    /// The rest of an escape after its backslash.
+    fn escape(&mut self) -> Option<char> {
+        let e = *self.b.get(self.i)?;
+        self.i += 1;
+        Some(match e {
+            b'"' | b'\\' | b'/' => e as char,
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let Some(r) = self.hex4(self.i) else {
+                    self.cut_inside(|rest| {
+                        rest.len() < 4 && rest.iter().all(u8::is_ascii_hexdigit)
+                    });
+                    return None;
+                };
+                self.i += 4;
+                if !(0xD800..0xE000).contains(&r) {
+                    return char::from_u32(r);
+                }
+                // utf16.DecodeRune with the next \u escape, if any.
+                let next = self.b.get(self.i..self.i + 2) == Some(b"\\u");
+                match next.then(|| self.hex4(self.i + 2)).flatten() {
+                    Some(lo) if r < 0xDC00 && (0xDC00..0xE000).contains(&lo) => {
+                        self.i += 6;
+                        char::from_u32(0x10000 + ((r - 0xD800) << 10) + (lo - 0xDC00))?
+                    }
+                    _ => '\u{FFFD}',
+                }
+            }
+            _ => {
+                self.i -= 1;
+                return None;
+            }
+        })
     }
 }
 
@@ -601,7 +1222,7 @@ pub fn go_lossy(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const GO_VECTORS: &str = include_str!("../tests/gojson_go_vectors.txt");
@@ -658,92 +1279,370 @@ mod tests {
         assert_eq!(n, 96);
     }
 
-    fn on_stack<T: Send + 'static>(size: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+    /// A stack no function that calls itself once a level gets 10000 levels
+    /// out of, optimized or not: an eighth of a runtime worker's.
+    pub(crate) const SMALL: usize = 256 << 10;
+
+    pub(crate) fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         std::thread::Builder::new()
-            .stack_size(size)
+            .stack_size(SMALL)
             .spawn(f)
             .unwrap()
             .join()
             .expect("the thread")
     }
 
-    /// 10000 open containers and not one more, as encoding/json has it, on
-    /// a stack no recursive parser could do it with.
+    pub(crate) const SHAPES: [&str; 6] = [
+        "arrays",
+        "arrays-scalar",
+        "objects",
+        "objects-scalar",
+        "mixed",
+        "escapes",
+    ];
+
+    /// `depth` containers in each other: nest() in
+    /// tools/gojson-depth-vectors.go.
+    pub(crate) fn nested(shape: &str, depth: usize) -> String {
+        let around = |open: &str, inner: &str, end: &str, n: usize| {
+            format!("{}{inner}{}", open.repeat(n), end.repeat(n))
+        };
+        match shape {
+            "arrays" => around("[", "", "]", depth),
+            "arrays-scalar" => around("[", "1", "]", depth),
+            "objects" => around("{\"a\":", "{}", "}", depth - 1),
+            "objects-scalar" => around("{\"a\":", "1", "}", depth),
+            "mixed" => {
+                let level = |i: usize, array: &'static str, object: &'static str| {
+                    if i.is_multiple_of(2) { array } else { object }
+                };
+                let open = (0..depth).map(|i| level(i, "[0,\"]\",", "{\"b\":\"[\",\"a\":"));
+                let end = (0..depth).rev().map(|i| level(i, "]", "}"));
+                open.chain(["null"]).chain(end).collect()
+            }
+            "escapes" => {
+                let odd = around("[", r#""\ud83d\ude00\n{""#, "]", depth % 2);
+                around(r#"{"\u005b\"[":["\\\"]}","#, &odd, "]}", depth / 2)
+            }
+            "unclosed" => "[".repeat(depth),
+            other => panic!("{other}"),
+        }
+    }
+
+    /// 10000 open containers and not one more, as encoding/json has it, for
+    /// every reader here; what they parsed is dropped on the same stack.
     #[test]
     fn nesting_ends_where_gos_does() {
         const VECTORS: &str = include_str!("../tests/gojson_depth_go_vectors.txt");
-        let mut n = 0;
+        let (mut read, mut written) = (0, 0);
         for line in VECTORS.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             let depth: usize = f[2].parse().unwrap();
-            let (open, inner, end, levels) = match f[0] {
-                "arrays" => ("[", "", "]", depth),
-                "arrays-scalar" => ("[", "1", "]", depth),
-                "objects" => ("{\"a\":", "{}", "}", depth - 1),
-                "objects-scalar" => ("{\"a\":", "1", "}", depth),
-                "unclosed" => ("[", "", "", depth),
+            if f[0] == "marshal" {
+                let raw = nested("mixed", depth);
+                let fits = marshals_within(raw.as_bytes(), f[1].parse().unwrap());
+                assert_eq!(fits, f[3] == "ok", "{line}");
+                written += 1;
+                continue;
+            }
+            // "login" and "within" put one level less inside the request's
+            // own object.
+            let body = match f[1] {
+                "top" => nested(f[0], depth),
+                "login" => format!("{{\"username\":\"u\",\"zz\":{}}}", nested(f[0], depth - 1)),
+                "within" => format!(
+                    "{{\"username\":\"u\",\"p\":[1,{{\"k\":[\"v\"]}}],\"zz\":{},\"password\":\"p\",\"q\":{{\"b\":[true]}}}} ",
+                    nested(f[0], depth - 1)
+                ),
                 other => panic!("{other}"),
             };
-            // "login" puts one level less inside the request's own object.
-            let nested = |n: usize| format!("{}{inner}{}", open.repeat(n), end.repeat(n));
-            let body = match f[1] {
-                "top" => nested(levels),
-                _ => format!("{{\"username\":\"u\",\"zz\":{}}}", nested(levels - 1)),
-            };
-            let deep = depth > MAX_DEPTH;
-            let got = on_stack(256 << 10, move || {
+            assert_eq!(nesting(body.as_bytes()), depth, "{line}");
+            let end = body.trim_end().len();
+            let (first, whole, spans, scan, login) = on_small_stack(move || {
                 let b = body.as_bytes();
-                // Dropping what was parsed is not this test's.
-                let keep = std::mem::forget::<Option<Value>>;
-                let first = first_value(b).ok();
-                let whole = parse_document(b);
-                let class = |ok: bool| if ok { "ok" } else { "refused" };
-                let (first_ok, whole_ok) = (class(first.is_some()), class(whole.is_some()));
-                keep(first);
-                keep(whole);
-                (first_ok, whole_ok)
+                (
+                    first_value(b).is_ok(),
+                    parse_document(b).is_some(),
+                    object_spans(b).is_some(),
+                    scan_first(b) == Scan::Complete(end),
+                    decode(b, &[("username", Kind::Str), ("password", Kind::Str)]),
+                )
             });
-            assert_eq!((got.0, got.1), (f[3], f[4]), "{}: {depth}", f[0]);
-            n += 1;
-            if f[1] == "login" {
-                let body = format!("{{\"username\":\"u\",\"zz\":{}}}", nested(levels - 1));
-                let (fields, spans, scan) = on_stack(WORKER_STACK, move || {
-                    let b = body.as_bytes();
-                    let d = decode(b, &[("username", Kind::Str)]);
-                    let end = b.len();
-                    (
-                        d,
-                        object_spans(b).is_some(),
-                        scan_first(b) == Scan::Complete(end),
-                    )
-                });
-                assert_eq!(fields.1.is_ok(), f[3] == "ok");
-                assert_eq!(spans, f[5] == "ok");
-                assert_eq!(scan, !deep);
+            assert_eq!((first, whole), (f[3] == "ok", f[4] == "ok"), "{line}");
+            assert_eq!((spans, scan), (f[5] == "ok", f[3] == "ok"), "{line}");
+            if f[1] != "top" {
+                assert_eq!(login.1.is_ok(), f[3] == "ok", "{line}");
+                let user = if f[3] == "ok" { "u" } else { "" };
+                assert_eq!(login.0[0].string(), user, "{line}");
             }
+            read += 1;
         }
-        assert_eq!(n, 72);
+        assert_eq!((read, written), (152, 24));
     }
 
-    /// What is left to recursion fits [`WORKER_STACK`] with room to spare:
-    /// the drop, a copy, a comparison and the largest walker's frames.
+    /// Whatever is done with a value as deep as Go takes one, on a small
+    /// stack: a function here or in the callers that used a frame a level
+    /// would end the test process.
     #[test]
-    fn deep_values_fit_the_worker_stack() {
-        let shapes = [("[", "]"), ("{\"a\":", "}"), ("[{\"a\":", "}]")];
-        for (open, end) in shapes {
-            let n = if open.len() > 5 {
-                MAX_DEPTH / 2
-            } else {
-                MAX_DEPTH
-            };
-            let body = format!("{}1{}", open.repeat(n), end.repeat(n));
-            on_stack(WORKER_STACK / 2, move || {
+    fn deep_values_need_no_stack() {
+        for shape in SHAPES {
+            let body = nested(shape, MAX_DEPTH);
+            on_small_stack(move || {
                 let v = parse_document(body.as_bytes()).unwrap();
-                assert!(v == v.clone());
-                let a = crate::users::prefs::Any::from(v);
-                assert!(!crate::users::prefs::marshal(&a).is_empty());
-                assert!(crate::game::wire::remarshal(Some(&body)).is_some());
+                let copy = v.clone();
+                assert!(v == copy);
+                assert!(!format!("{v:?}").is_empty());
+                let mut other = parse_document(body.as_bytes()).unwrap();
+                match &mut other {
+                    Value::Array(items) => items.push(Value::Null),
+                    Value::Object(members) => members.push(("z".into(), Value::Null)),
+                    _ => unreachable!(),
+                }
+                assert!(v != other);
+                drop(copy);
+                // Members taken out, the rest left to the iterator.
+                if let Value::Array(items) = other {
+                    let mut items = items.into_iter();
+                    drop(items.next());
+                }
+                let plain = |n: &str| Some(n.to_string());
+                let text = v.clone().into_any().to_text(plain).unwrap();
+                let any = v.into_any();
+                // Changed, so the copy is built and not read again.
+                assert!(any.clone() == any);
+                assert!(parse_document(text.as_bytes()).unwrap() == any);
+                assert_eq!(crate::game::wire::remarshal(Some(&body)), Some(text));
             });
+        }
+    }
+
+    /// An eighth of the bodies of 8 MiB that cost a login up to 600 MiB when
+    /// all of a body was built: values at the nesting limit, and as many containers as fit.
+    fn heavy() -> [String; 3] {
+        const LIMIT: usize = 1 << 20;
+        let filled = |item: &str| {
+            let n = LIMIT / (item.len() + 1);
+            format!("[{}]", vec![item; n].join(","))
+        };
+        [
+            filled(&nested("arrays", MAX_DEPTH - 2)),
+            filled("[1]"),
+            filled("[]"),
+        ]
+    }
+
+    /// What no field takes is not built, wherever it stands: Go steps over
+    /// it.
+    #[test]
+    fn a_body_costs_no_more_than_its_text() {
+        use crate::ops::heap::peak;
+        let spec = [("username", Kind::Str), ("password", Kind::Str)];
+        for value in heavy() {
+            let near = format!(r#"{{"zz":{value},"password":"p"}}"#);
+            let known = format!(r#"{{"username":{value},"password":"p"}}"#);
+            for (body, want) in [
+                (&near, Ok(())),
+                (&known, Err(DecodeError::Type)),
+                (&value, Err(DecodeError::Type)),
+            ] {
+                let b = body.as_bytes();
+                let small = |what: &str, bytes: usize| {
+                    assert!(bytes < 64 << 10, "{what} {}...: {bytes}", &body[..20]);
+                };
+                let ((fields, got), bytes) = peak::of(|| decode(b, &spec));
+                assert_eq!(got, want);
+                let object = b[0] == b'{';
+                assert_eq!(fields[1].string(), if object { "p" } else { "" });
+                small("decode", bytes);
+                small("scan", peak::of(|| scan_first(b)).1);
+                small("spans", peak::of(|| object_spans(b)).1);
+                // A parsed value holds the text, and what a caller looks at.
+                let (v, bytes) = peak::of(|| {
+                    let v = parse_document(b).unwrap();
+                    if let Value::Object(members) = &v {
+                        assert!(matches!(&members[0].1, Value::Array(_)));
+                    }
+                    v
+                });
+                assert!(bytes < b.len() * 3 / 2, "parsed: {bytes}");
+                assert!(peak::of(|| v.clone()).1 < 1 << 10);
+            }
+        }
+        assert!(size_of::<Value>() <= 40);
+        // One by one, a list is never there as a whole either.
+        let v = parse_document(heavy()[1].as_bytes()).unwrap();
+        let Value::Array(items) = v else {
+            unreachable!()
+        };
+        let (n, bytes) = peak::of(|| (!items.is_empty()).then(|| items.into_iter().count()));
+        assert_eq!(n, Some((1 << 20) / 4));
+        assert!(bytes < 1 << 10, "one by one: {bytes}");
+    }
+
+    /// The values a text is read as, level by level, against a reader that
+    /// builds them at once.
+    #[test]
+    fn a_value_is_what_its_text_says() {
+        // Whole documents of one-letter tokens; None at its end.
+        fn read(b: &[u8], i: &mut usize) -> Value {
+            let c = b[*i];
+            *i += 1;
+            match c {
+                b'[' => {
+                    let mut items = Vec::new();
+                    while b[*i] != b']' {
+                        items.push(read(b, i));
+                        *i += (b[*i] == b',') as usize;
+                    }
+                    *i += 1;
+                    Value::Array(items.into())
+                }
+                b'{' => {
+                    let mut members = Vec::new();
+                    while b[*i] != b'}' {
+                        let key = b[*i + 1] as char;
+                        *i += 4;
+                        members.push((key.to_string(), read(b, i)));
+                        *i += (b[*i] == b',') as usize;
+                    }
+                    *i += 1;
+                    Value::Object(members.into())
+                }
+                b'"' => {
+                    *i += 2;
+                    Value::Str((b[*i - 2] as char).into())
+                }
+                digit => Value::Num((digit as char).into()),
+            }
+        }
+        // Random trees about as deep as the marks are apart, a few times.
+        let mut seed = 7u32;
+        let mut rand = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let mut deepest = 0;
+        for _ in 0..300 {
+            let mut text = String::new();
+            let mut open: Vec<char> = Vec::new();
+            loop {
+                if open.last() == Some(&'}') {
+                    text.push_str(["\"[\":", "\"}\":", "\"a\":"][rand(3) as usize]);
+                }
+                match rand(12) {
+                    0..7 if open.len() < 70 => {
+                        let end = [']', '}'][rand(2) as usize];
+                        text.push(if end == ']' { '[' } else { '{' });
+                        if rand(5) == 0 {
+                            text.push(end);
+                        } else {
+                            open.push(end);
+                            continue;
+                        }
+                    }
+                    7..10 => text.push_str(["\"]\"", "\"{\"", "\"b\""][rand(3) as usize]),
+                    _ => text.push('5'),
+                }
+                deepest = deepest.max(open.len());
+                while let Some(end) = open.last() {
+                    if rand(5) < 3 && text.len() < 3000 {
+                        text.push(',');
+                        break;
+                    }
+                    text.push(*end);
+                    open.pop();
+                }
+                if open.is_empty() {
+                    break;
+                }
+            }
+            let whole = read(text.as_bytes(), &mut 0);
+            let v = parse_document(text.as_bytes()).unwrap();
+            // The copy is a reader of its own, then one of a changed value.
+            assert!(v.clone() == whole, "{text}");
+            assert!(v == whole, "{text}");
+            // Taken apart unread.
+            let parts = |v: Value| match v {
+                Value::Array(items) => {
+                    let none = items.is_empty();
+                    let all: Vec<Value> = items.into_iter().collect();
+                    assert_eq!(all.is_empty(), none, "{text}");
+                    all
+                }
+                Value::Object(members) => members.into_iter().map(|m| m.1).collect(),
+                v => vec![v],
+            };
+            assert!(parts(parse_document(text.as_bytes()).unwrap()) == parts(whole.clone()));
+            assert_eq!(v.to_text(|n| Some(n.into())).unwrap(), text);
+            assert!(v.clone().into_any() == whole.into_any().clone(), "{text}");
+        }
+        assert!(deepest > 3 * MARKED, "{deepest}");
+    }
+
+    /// The marks that keep a walk down from reading the text once a level:
+    /// every sixteenth level has one, and short containers have none.
+    #[test]
+    fn deep_values_are_marked_and_short_ones_not() {
+        let marks = |body: &str| match parse_document(body.as_bytes()).unwrap() {
+            Value::Array(items) => {
+                let doc = items.place.as_ref().unwrap().doc.clone();
+                assert!(doc.marks.iter().all(|m| m.1 - m.0 >= SHORT));
+                doc.marks.len()
+            }
+            _ => unreachable!(),
+        };
+        // The one at 10000 is empty, so short.
+        assert_eq!(marks(&nested("arrays", MAX_DEPTH)), MAX_DEPTH / MARKED - 1);
+        let siblings = format!(
+            "{}{}[]{}",
+            "[".repeat(15),
+            "[],".repeat(999),
+            "]".repeat(15)
+        );
+        assert_eq!(marks(&siblings), 0);
+    }
+
+    /// Input that stops inside a token is unfinished, not wrong: a body past
+    /// its limit is then a 413 (jsontext/decode.go: io.ErrUnexpectedEOF).
+    #[test]
+    fn input_cut_anywhere_is_incomplete() {
+        let whole = br#"{"a\u00e9\n":[true,false,null,-1.5e+3,"\ud83d\ude00\\\"x"],"b":{}}"#;
+        assert_eq!(scan_first(whole), Scan::Complete(whole.len()));
+        for n in 1..whole.len() {
+            let cut = String::from_utf8_lossy(&whole[..n]);
+            assert_eq!(scan_first(&whole[..n]), Scan::Incomplete, "{cut}");
+        }
+        for wrong in [
+            r#"["\u00g"#,
+            r#"["\u00g0"]"#,
+            r#"["\x"#,
+            "[tru]",
+            "[trx",
+            "[nul ",
+        ] {
+            assert_eq!(scan_first(wrong.as_bytes()), Scan::Syntax, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn any_keeps_the_last_of_equal_keys_and_sorts() {
+        let v =
+            parse_document(br#"{"b":1,"a":{"y":[],"x":2,"y":[{"k":1,"k":2}]},"b":[3,{}],"":null}"#)
+                .unwrap()
+                .into_any();
+        assert_eq!(
+            v.to_text(|n| Some(n.into())).unwrap(),
+            r#"{"":null,"a":{"x":2,"y":[{"k":2}]},"b":[3,{}]}"#
+        );
+        assert_eq!(v.to_text(|n| (n != "2").then(|| n.into())), None);
+        assert!(v == v.clone());
+        for (a, b) in [
+            ("[]", "{}"),
+            ("[1]", "[1.0]"),
+            ("[[],1]", "[[1]]"),
+            ("\"1\"", "1"),
+        ] {
+            assert!(parse_document(a.as_bytes()) != parse_document(b.as_bytes()));
         }
     }
 

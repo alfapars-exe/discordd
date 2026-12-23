@@ -152,7 +152,14 @@ async fn store_usage(
     tx.commit().await.map_err(e)
 }
 
-/// dispatchUsageCredit: in the background.
+/// dispatchUsageCredit (voice_usage_operations.go:68-78): in the
+/// background, as a tracked child of the voice operations. Refused once
+/// ShutdownUsageProducers has closed admission and nothing admitted runs
+/// any more: Go then credits in the late caller itself, and so does Rust
+/// with the returned `LateCredit`, which an async caller awaits in place.
+/// A late caller is never an admitted root operation (a child of one is
+/// always admitted), so neither server waits for that credit elsewhere.
+#[must_use = "a refused credit is the caller's own: await it or spawn it"]
 pub fn dispatch_credit(
     v: &Arc<Voice>,
     session: &str,
@@ -160,52 +167,174 @@ pub fn dispatch_credit(
     cloud: bool,
     joined: SystemTime,
     ended: SystemTime,
-) {
+) -> Option<LateCredit> {
     if !cloud || instance.is_empty() {
-        return;
+        return None;
     }
-    let (v, s, i) = (v.clone(), session.to_string(), instance.to_string());
-    let running = Producer::begin();
+    let credit_of = LateCredit {
+        v: v.clone(),
+        session: session.to_string(),
+        instance: instance.to_string(),
+        joined,
+        ended,
+    };
+    let Some(running) = OPERATIONS.child() else {
+        return Some(credit_of);
+    };
     tokio::spawn(async move {
         let _running = running;
-        credit(&v, &s, &i, cloud, joined, ended).await
+        credit_of.run().await
+    });
+    None
+}
+
+/// A usage credit refused admission: it belongs to the late caller, as Go
+/// runs it in the caller's goroutine (voice_usage_operations.go:71-77).
+pub struct LateCredit {
+    v: Arc<Voice>,
+    session: String,
+    instance: String,
+    joined: SystemTime,
+    ended: SystemTime,
+}
+
+impl LateCredit {
+    /// The credit, in the caller.
+    pub async fn run(self) {
+        credit(
+            &self.v,
+            &self.session,
+            &self.instance,
+            true,
+            self.joined,
+            self.ended,
+        )
+        .await
+    }
+
+    /// For a caller that is a synchronous function (DisconnectServerMember
+    /// and DeleteVoiceChannel through `disconnect_locked` and the channel
+    /// detach): the credit runs in a task of its own, not counted, as the
+    /// late caller's goroutine is not in Go. It goes on before the credit
+    /// is written, where Go's caller waits for it.
+    pub fn spawn(self) {
+        tokio::spawn(self.run());
+    }
+}
+
+/// voiceOperations.child for work Go runs as a child or through
+/// dispatchDisconnectCleanup (LiveKit removals, deleted-channel cleanup):
+/// a tracked task while admission takes it; once refused, the work is the
+/// caller's (dispatchDisconnectCleanup runs it inline), and here, as the
+/// callers are synchronous, a task that is not counted.
+pub fn spawn_child(work: impl Future<Output = ()> + Send + 'static) {
+    let running = OPERATIONS.child();
+    tokio::spawn(async move {
+        let _running = running;
+        work.await
     });
 }
 
-/// voiceOperations: the usage credits still being written in the
-/// background. ShutdownUsageProducers waits for them.
-static PRODUCERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PRODUCERS_IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// voiceOperations.begin (voice_usage_operations.go:19-30): a root voice
+/// operation (JoinChannel, leaveChannel, AdminUpdateState, MoveUser,
+/// AdminDisconnectUser, sweepOrphanStates, and the revocations that go on
+/// unadmitted) is admitted until ShutdownUsageProducers closes admission;
+/// while it runs, its children are admitted and closeAndWait waits for it.
+/// The guard's drop is `finish`.
+pub fn begin() -> Option<Operation> {
+    OPERATIONS.begin()
+}
 
-struct Producer;
+/// voiceOperations: the root voice operations running, the children
+/// (credits and LiveKit cleanup) still running in the background, and
+/// whether ShutdownUsageProducers has closed admission.
+struct Operations {
+    state: std::sync::Mutex<OpsState>,
+    idle: tokio::sync::Notify,
+}
 
-impl Producer {
-    fn begin() -> Producer {
-        PRODUCERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Producer
+struct OpsState {
+    closing: bool,
+    active: usize,
+}
+
+static OPERATIONS: Operations = Operations::new();
+
+/// One admitted operation, root or child; its drop is `finish`.
+pub struct Operation(&'static Operations);
+
+impl Operations {
+    const fn new() -> Operations {
+        Operations {
+            state: std::sync::Mutex::new(OpsState {
+                closing: false,
+                active: 0,
+            }),
+            idle: tokio::sync::Notify::const_new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, OpsState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// begin: refused once admission is closed.
+    fn begin(&'static self) -> Option<Operation> {
+        let mut st = self.state();
+        if st.closing {
+            return None;
+        }
+        st.active = st.active.saturating_add(1);
+        Some(Operation(self))
+    }
+
+    /// child: admitted unless admission is closed and nothing is running.
+    fn child(&'static self) -> Option<Operation> {
+        let mut st = self.state();
+        if st.closing && st.active == 0 {
+            return None;
+        }
+        st.active = st.active.saturating_add(1);
+        Some(Operation(self))
+    }
+
+    fn finish(&self) {
+        let mut st = self.state();
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0 {
+            self.idle.notify_waiters();
+        }
+    }
+
+    /// closeAndWait: admission closes for good, then the wait for every
+    /// admitted operation.
+    async fn close_and_wait(&self) {
+        loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            {
+                let mut st = self.state();
+                st.closing = true;
+                if st.active == 0 {
+                    return;
+                }
+            }
+            idle.await;
+        }
     }
 }
 
-impl Drop for Producer {
+impl Drop for Operation {
     fn drop(&mut self) {
-        if PRODUCERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            PRODUCERS_IDLE.notify_waiters();
-        }
+        self.0.finish();
     }
 }
 
-/// ShutdownUsageProducers (voiceOperations.closeAndWait): returns when no
-/// background credit is in flight.
+/// ShutdownUsageProducers (voiceOperations.closeAndWait): admission closes
+/// and the call returns when no root operation and no child is running.
 pub async fn usage_producers_wait() {
-    loop {
-        let idle = PRODUCERS_IDLE.notified();
-        tokio::pin!(idle);
-        idle.as_mut().enable();
-        if PRODUCERS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            return;
-        }
-        idle.await;
-    }
+    OPERATIONS.close_and_wait().await;
 }
 
 // ---------------------------------------------------------------- LiveKit
@@ -590,6 +719,10 @@ async fn attempt_mute(
 
 /// EnforceModerationOnJoin (the webhook's participant_joined).
 pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: &str) {
+    // voice_lifecycle.go:762-766: tracked when admitted; a late webhook
+    // still enforces, unadmitted. Its LiveKit cleanup is a child
+    // (dispatchDisconnectCleanup).
+    let _operation = begin();
     let ch = tokio::time::timeout(
         Duration::from_secs(3),
         super::repo::channel(&v.pool, channel),
@@ -614,7 +747,7 @@ pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: 
         .log();
         for identity in [user.to_string(), format!("{user}_ss")] {
             let (v, s, c) = (v.clone(), server.to_string(), channel.to_string());
-            tokio::spawn(async move {
+            spawn_child(async move {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(10),
                     remove_in_server(&v, &s, &c, &identity, None),
@@ -655,12 +788,12 @@ pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: 
     }
     if moderated {
         let (v, c, u) = (v.clone(), channel.to_string(), user.to_string());
-        tokio::spawn(async move { remove_with_screen_share(&v, &c, &u).await });
+        spawn_child(async move { remove_with_screen_share(&v, &c, &u).await });
         return;
     }
     if v.current_server_mute(user, server) {
         let (v, c, u) = (v.clone(), channel.to_string(), user.to_string());
-        tokio::spawn(async move { apply_server_mute(&v, &c, &u).await });
+        spawn_child(async move { apply_server_mute(&v, &c, &u).await });
     }
 }
 
@@ -682,6 +815,11 @@ pub fn start_orphan_sweep(v: Arc<Voice>) -> tokio::task::JoinHandle<()> {
 }
 
 async fn sweep_orphans(v: &Arc<Voice>) {
+    // voice_lifecycle.go:76-80: a root operation; none once admission is
+    // closed.
+    let Some(_operation) = begin() else {
+        return;
+    };
     let online: HashSet<String> = crate::hub::publish::online_user_ids().into_iter().collect();
     let ended = SystemTime::now();
     let orphans = v.sweep_orphans_locked(&online);
@@ -792,5 +930,174 @@ async fn sweep_afk(v: &Arc<Voice>) {
             },
         );
         v.leave(&user, false).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn operations() -> &'static Operations {
+        Box::leak(Box::new(Operations::new()))
+    }
+
+    /// voice_usage_operations.go:31-43 and 52-66: closeAndWait closes
+    /// admission and waits for what was admitted; while something admitted
+    /// is still running a child is still taken in (and waited for), and
+    /// once nothing is, a child is refused, so its credit runs in the
+    /// caller instead of in a task the exit could cut.
+    #[tokio::test]
+    async fn closing_admission_refuses_late_credits_once_idle() {
+        let ops = operations();
+        let first = ops.child().expect("open admission");
+        let closer = tokio::spawn(ops.close_and_wait());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!closer.is_finished(), "waits for the running credit");
+        // Closing, one still running: a child joins it.
+        let second = ops.child().expect("joins a running operation");
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!closer.is_finished(), "waits for the child too");
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(2), closer)
+            .await
+            .expect("returns once idle")
+            .expect("join");
+        // Closed and idle: refused, for good.
+        assert!(ops.child().is_none());
+        ops.close_and_wait().await;
+        assert!(ops.child().is_none());
+    }
+
+    /// voice_usage_operations.go:19-30, 52-66: closeAndWait waits for a
+    /// root operation that is running (a leave, say), a credit the root
+    /// dispatches after admission closed is admitted as its child and
+    /// waited for too, and a new root is refused at once.
+    #[tokio::test]
+    async fn closing_waits_for_a_running_root_and_its_late_child() {
+        let ops = operations();
+        let root = ops.begin().expect("open admission");
+        let closer = tokio::spawn(ops.close_and_wait());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!closer.is_finished(), "waits for the running root");
+        assert!(ops.begin().is_none(), "a new root is refused once closing");
+        let credit = ops.child().expect("the root's credit is its child");
+        drop(root);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!closer.is_finished(), "waits for the root's child");
+        drop(credit);
+        tokio::time::timeout(Duration::from_secs(2), closer)
+            .await
+            .expect("returns once idle")
+            .expect("join");
+        assert!(ops.begin().is_none());
+        assert!(ops.child().is_none());
+    }
+
+    /// The voice service's operations are the counted ones: each root
+    /// (voice_state.go:167, voice_admin.go:44, 202, 822) is running while it
+    /// waits for the database, here one that never answers, and is finished
+    /// once it ends; what a leave leaves running in the background
+    /// (voice_state.go:721-730) is counted after the leave itself returned.
+    #[tokio::test]
+    async fn the_voice_operations_are_tracked() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("an ephemeral port");
+        let port = listener.local_addr().expect("address").port();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(60))
+            .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/d"))
+            .expect("lazy pool");
+        let audit = crate::audit::Audit::start(pool.clone());
+        let app_log = crate::admin::applog::AppLog::start(pool.clone());
+        let voice = Arc::new(Voice::new(
+            pool,
+            [0; 32],
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            audit,
+            app_log,
+        ));
+        voice.lock().st.states.insert(
+            "target".into(),
+            super::super::state::VoiceState {
+                user_id: "target".into(),
+                channel_id: "c".into(),
+                server_id: "s".into(),
+                username: String::new(),
+                display_name: String::new(),
+                avatar_url: String::new(),
+                is_muted: false,
+                is_deafened: false,
+                is_streaming: false,
+                is_server_muted: false,
+                is_server_deafened: false,
+                last_activity: Instant::now(),
+                joined_at: SystemTime::now() - Duration::from_secs(120),
+                usage_session_id: "session".into(),
+                channel_generation: 0,
+                livekit_instance_id: "i".into(),
+                livekit_is_cloud: true,
+                force_moved: false,
+                session: 1,
+            },
+        );
+        let active = || OPERATIONS.state().active;
+        let until = async |want: usize| {
+            for _ in 0..200 {
+                if active() == want {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        assert_eq!(active(), 0);
+        let v = voice.clone();
+        let join = async move { drop(v.join("u", "u", "", "", "c", false, false).await) };
+        let v = voice.clone();
+        let mute = async move { drop(v.admin_update_state("a", "target", Some(true), None).await) };
+        let v = voice.clone();
+        let moved = async move { drop(v.move_user("a", "target", "c2").await) };
+        let v = voice.clone();
+        let kick = async move { drop(v.admin_disconnect("a", "target").await) };
+        type Root = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+        let roots: [(&str, Root); 4] = [
+            ("JoinChannel", Box::pin(join)),
+            ("AdminUpdateState", Box::pin(mute)),
+            ("MoveUser", Box::pin(moved)),
+            ("AdminDisconnectUser", Box::pin(kick)),
+        ];
+        for (name, root) in roots {
+            let task = tokio::spawn(root);
+            assert!(until(1).await, "{name} is not counted while it runs");
+            task.abort();
+            assert!(until(0).await, "{name} is still counted after its end");
+        }
+        voice.leave("target", true).await;
+        // The LiveKit removal and the usage credit.
+        assert_eq!(active(), 2);
+    }
+
+    /// Before the stop nothing is refused, and the wait returns at once
+    /// when nothing runs.
+    #[tokio::test]
+    async fn open_admission_takes_every_credit() {
+        let ops = operations();
+        for _ in 0..3 {
+            drop(ops.child().expect("open"));
+        }
+        tokio::time::timeout(Duration::from_secs(1), ops.close_and_wait())
+            .await
+            .expect("nothing to wait for");
     }
 }

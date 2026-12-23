@@ -175,14 +175,3 @@ pub async fn permissions_invalidated_on(conn: &mut sqlx::PgConnection, user: &st
 pub fn get() -> Option<Arc<Voice>> {
     VOICE.get().cloned()
 }
-
-/// strconv.ParseBool after TrimSpace, with the fallback for an empty or
-/// invalid value (getBoolEnv).
-pub fn env_bool(raw: Option<String>, fallback: bool) -> bool {
-    let Some(raw) = raw else { return fallback };
-    match raw.trim() {
-        "1" | "t" | "T" | "TRUE" | "true" | "True" => true,
-        "0" | "f" | "F" | "FALSE" | "false" | "False" => false,
-        _ => fallback,
-    }
-}

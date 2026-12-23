@@ -8,6 +8,7 @@
 use crate::pgconfig::Target;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::{Connection, PgPool};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const APPLICATION_NAME: &str = "hichat";
@@ -41,57 +42,90 @@ pub async fn within<T, E>(
     tokio::time::timeout(limit, work).await.unwrap_or(Err(late))
 }
 
-/// pingPostgresWithRetry: three attempts, the last two only after a failure
-/// that can pass by itself. The error is openPostgres's. (The pool would not
-/// say why it failed: it retries a refused connection until its own timeout.)
+/// pingPostgresWithRetry (postgres_connect_error.go:32-52) before the pool
+/// exists: the error is openPostgres's. What it returns is what every later
+/// connection uses.
 pub async fn ping_with_retry(target: Target) -> Result<PgConnectOptions, String> {
     let Target {
         options,
         no_statements,
     } = target;
-    let mut attempt = 1;
+    retry(|| attempt(&options)).await.map_err(|category| {
+        format!(
+            "PostgreSQL connection failed ({category}); check TLS, credentials and reachability"
+        )
+    })?;
+    if no_statements {
+        return Err("expected PostgreSQL 18, got server_version_num 0".into());
+    }
+    Ok(options)
+}
+
+/// Three attempts; only the network and server-unavailable categories are
+/// retried, after a warning, 500 ms then 1 s apart.
+async fn retry<T, F, Fut>(mut attempt: F) -> Result<T, &'static str>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, &'static str>>,
+{
+    let mut n = 1u32;
     loop {
-        let category = match ping(&options).await {
-            Ok(()) if no_statements => {
-                return Err("expected PostgreSQL 18, got server_version_num 0".into());
-            }
-            Ok(()) => return Ok(options),
+        let category = match attempt().await {
+            Ok(value) => return Ok(value),
             Err(category) => category,
         };
-        if attempt == 3
+        if n == 3
             || !matches!(
                 category,
                 "network_timeout" | "network_connection" | "server_unavailable"
             )
         {
-            return Err(format!(
-                "PostgreSQL connection failed ({category}); check TLS, credentials and reachability"
-            ));
+            return Err(category);
         }
-        eprintln!(
-            "WARN PostgreSQL startup connection retry attempt={} category={category}",
-            attempt + 1
-        );
-        tokio::time::sleep(Duration::from_millis(500) * attempt).await;
-        attempt += 1;
+        crate::logx::Rec::bare(
+            crate::logx::Sev::Warn,
+            "PostgreSQL startup connection retry",
+        )
+        .raw("attempt", n + 1)
+        .str("category", category)
+        .log();
+        tokio::time::sleep(Duration::from_millis(500) * n).await;
+        n += 1;
     }
 }
 
-async fn ping(options: &PgConnectOptions) -> Result<(), &'static str> {
-    // Looked up on its own first: the resolver's error is an io::Error like
-    // any other once it comes out of sqlx.
-    if tokio::net::lookup_host((options.get_host(), options.get_port()))
-        .await
-        .is_err()
-    {
-        return Err("dns_lookup");
-    }
+/// One attempt; the error is the failure's category.
+async fn attempt(options: &PgConnectOptions) -> Result<(), &'static str> {
+    look_up(options).await.map_err(|e| failure_code(&e))?;
     let conn = connect(options).await.map_err(|e| failure_code(&e))?;
     let _ = conn.close().await;
     Ok(())
 }
 
-/// postgresConnectFailureCode: a fixed category, never the driver's text.
+/// A host name that did not resolve (*net.DNSError), inside an io::Error.
+/// The system's own error cannot be told from any other once it comes out
+/// of a connect: its text is in the system's language.
+#[derive(Debug)]
+struct LookupFailed(std::io::Error);
+
+impl std::fmt::Display for LookupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "lookup: {}", self.0)
+    }
+}
+
+impl std::error::Error for LookupFailed {}
+
+/// Resolves the database host by itself, as pgconn does before it dials.
+async fn look_up(options: &PgConnectOptions) -> Result<(), sqlx::Error> {
+    match tokio::net::lookup_host((options.get_host(), options.get_port())).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(sqlx::Error::Io(std::io::Error::other(LookupFailed(e)))),
+    }
+}
+
+/// postgresConnectFailureCode (postgres_connect_error.go:56-89): a fixed
+/// category for a connection failure, never the driver's text.
 fn failure_code(err: &sqlx::Error) -> &'static str {
     use std::io::ErrorKind;
     match err {
@@ -101,21 +135,38 @@ fn failure_code(err: &sqlx::Error) -> &'static str {
             Some("53300" | "57P03") => "server_unavailable",
             _ => "server_rejected",
         },
-        sqlx::Error::Io(e) => match e.get_ref().and_then(|e| e.downcast_ref()) {
-            Some(rustls::Error::InvalidCertificate(_)) => "tls_certificate",
-            // crypto/tls wraps the server's alert in a net.OpError.
-            Some(rustls::Error::AlertReceived(_)) => "network_connection",
-            Some(_) => "connection_unknown",
-            None => match e.kind() {
+        // context.DeadlineExceeded / a net.Error that timed out.
+        sqlx::Error::PoolTimedOut => "network_timeout",
+        sqlx::Error::Io(e) => {
+            // The handshake's own errors arrive inside an io::Error.
+            if let Some(tls) = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+                return match tls {
+                    // tls.CertificateVerificationError: an unknown authority,
+                    // a host name the certificate does not cover, a date.
+                    rustls::Error::InvalidCertificate(_) => "tls_certificate",
+                    // crypto/tls wraps the server's alert in a net.OpError
+                    // ("remote error", crypto/tls/conn.go).
+                    rustls::Error::AlertReceived(_) => "network_connection",
+                    // Every other handshake failure is a plain error.
+                    _ => "connection_unknown",
+                };
+            }
+            if e.get_ref().is_some_and(|e| e.is::<LookupFailed>()) {
+                return "dns_lookup";
+            }
+            match e.kind() {
                 ErrorKind::TimedOut => "network_timeout",
                 ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted
                 | ErrorKind::BrokenPipe => "network_connection",
-                // Anything else the system reports is a net.OpError in Go.
-                _ if e.raw_os_error().is_some() => "network_connection",
-                _ => "connection_unknown",
-            },
-        },
+                // io.EOF is not a *net.OpError.
+                ErrorKind::UnexpectedEof => "connection_unknown",
+                // Any other dial or read failure is one.
+                _ => "network_connection",
+            }
+        }
+        // Error::Tls is "server does not support TLS" (pgconn: "server
+        // refused TLS connection") or unusable client material.
         _ => "connection_unknown",
     }
 }
@@ -156,9 +207,25 @@ pub fn max_idle_time(env: impl Fn(&str) -> Option<String>) -> Result<Duration, S
     }
 }
 
-/// The pool. Its first connection is opened by its first query.
-pub fn pool(options: PgConnectOptions, max_open: u32, idle_timeout: Duration) -> PgPool {
-    crate::pgconn::validated(PgPoolOptions::new(), &options)
+/// The pool database/sql keeps (postgres.go:84-87): at most `max_open`
+/// connections, each closed 30 minutes after it opened or after
+/// `idle_timeout` unused, at most `max_idle` of them kept idle.
+fn new_pool(
+    options: PgConnectOptions,
+    max_open: u32,
+    max_idle: u32,
+    idle_timeout: Duration,
+) -> PgPool {
+    capped_pool(
+        crate::pgconn::validated(pool_options(max_open, idle_timeout), &options),
+        options,
+        max_open,
+        max_idle,
+    )
+}
+
+fn pool_options(max_open: u32, idle_timeout: Duration) -> PgPoolOptions {
+    PgPoolOptions::new()
         .max_connections(max_open)
         .max_lifetime(Duration::from_secs(30 * 60))
         .idle_timeout(idle_timeout)
@@ -176,7 +243,91 @@ pub fn pool(options: PgConnectOptions, max_open: u32, idle_timeout: Duration) ->
                 Ok(true)
             })
         })
-        .connect_lazy_with(options)
+}
+
+/// SetMaxIdleConns. putConnDBLocked (database/sql/sql.go:1547-1576) hands a
+/// returned connection to a waiting request first; only when nobody waits
+/// is it kept, or closed when `max_idle` are idle already. sqlx keeps every
+/// returned connection and tells its hooks nothing about waiting requests,
+/// so every connection goes back and [`close_excess`] then closes the ones
+/// too many: a released permit goes to the longest waiting request, so
+/// `try_acquire` finds nothing to close while anyone waits.
+///
+/// With `max_idle` equal to `max_open` (the default) there is never one too
+/// many, and none of this is installed.
+fn capped_pool(
+    pool_options: PgPoolOptions,
+    options: PgConnectOptions,
+    max_open: u32,
+    max_idle: u32,
+) -> PgPool {
+    if max_idle >= max_open {
+        return pool_options.connect_lazy_with(options);
+    }
+    let returned = Arc::new(tokio::sync::Notify::new());
+    let this = Arc::new(OnceLock::<PgPool>::new());
+    let (signal, pool_of_hook) = (returned.clone(), this.clone());
+    let pool = pool_options
+        .after_release(move |_conn, _meta| {
+            // SetMaxIdleConns(0) while a connection could still be opened:
+            // nobody waits, so this one closes now, as in Go, and not only
+            // after the next request took it.
+            let room = pool_of_hook.get().is_some_and(|p| p.size() < max_open);
+            let keep = max_idle > 0 || !room;
+            if keep {
+                signal.notify_one();
+            }
+            Box::pin(async move { Ok(keep) })
+        })
+        .connect_lazy_with(options);
+    // The hook's own handle: the pool lives as long as the process.
+    let _ = this.set(pool.clone());
+    tokio::spawn(close_excess(
+        pool.clone(),
+        max_open as usize,
+        max_idle as usize,
+        returned,
+    ));
+    pool
+}
+
+/// Closes idle connections beyond `max_idle` whenever connections came
+/// back. The count is the pool's own, so a connection the reaper or a
+/// failed ping closed is never counted. sqlx pings a returned connection
+/// and queues it only then, which no hook reports: after each return the
+/// count is looked at again for about two seconds, at growing intervals.
+async fn close_excess(
+    pool: PgPool,
+    max_open: usize,
+    max_idle: usize,
+    returned: Arc<tokio::sync::Notify>,
+) {
+    const FIRST: Duration = Duration::from_millis(1);
+    let watch = async {
+        loop {
+            returned.notified().await;
+            let mut wait = FIRST;
+            while wait <= Duration::from_secs(1) {
+                // A return ends the wait: the next look is soon after it.
+                match tokio::time::timeout(wait, returned.notified()).await {
+                    Ok(()) => {
+                        tokio::time::sleep(FIRST).await;
+                        wait = FIRST;
+                    }
+                    Err(_) => wait *= 2,
+                }
+                // sqlx counts a connection only after it can be taken again:
+                // for that instant the count may be below zero (wrapped).
+                while (max_idle + 1..=max_open).contains(&pool.num_idle()) {
+                    let Some(conn) = pool.try_acquire() else {
+                        break;
+                    };
+                    tokio::spawn(conn.close());
+                }
+            }
+        }
+    };
+    let _: Result<(), _> = pool.close_event().do_until(watch).await;
 }
 
 /// A connection checked out of the pool.
@@ -216,9 +367,315 @@ pub async fn check_version(pool: &PgPool) -> Result<(), String> {
     Ok(())
 }
 
+/// openPostgres (postgres.go:62-97) from the pool settings on: the startup
+/// ping with its retries, the pool, and the version check. The error is
+/// the one database.New returns. With the pool come the options the ping
+/// settled on, for the connections outside it.
+pub async fn open(
+    target: Target,
+    max_open: u32,
+    max_idle: u32,
+    idle_timeout: Duration,
+) -> Result<(PgPool, PgConnectOptions), String> {
+    let options = ping_with_retry(target).await?;
+    let pool = new_pool(options.clone(), max_open, max_idle, idle_timeout);
+    if let Err(e) = check_version(&pool).await {
+        pool.close().await;
+        return Err(e);
+    }
+    Ok((pool, options))
+}
+
+/// The sentinel values of integrity.go:26-29.
+const PROBE_USER_ID: &str = "__fk_probe_nonexistent_user__";
+const PROBE_SESSION_ID: &str = "__fk_probe_session__";
+const PROBE_SESSION_FILLER: &str = "__fk_probe_placeholder_value__";
+const PROBE_EXPIRES_AT: &str = "1970-01-01 00:00:00";
+
+/// ProbeForeignKeys (integrity.go:61-100): does the database refuse a
+/// session row whose user does not exist? Always rolled back.
+pub async fn probe_foreign_keys(pool: &PgPool) -> Result<bool, String> {
+    use crate::logx::db_err_text;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("foreign key probe: begin transaction: {}", db_err_text(&e)))?;
+    let collisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = $1")
+        .bind(PROBE_USER_ID)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            format!(
+                "foreign key probe: cannot read users table: {}",
+                db_err_text(&e)
+            )
+        })?;
+    if collisions > 0 {
+        return Err(format!(
+            "foreign key probe: sentinel user {} unexpectedly exists; probe is not conclusive",
+            crate::social::go_quote(PROBE_USER_ID)
+        ));
+    }
+    let inserted = sqlx::query(
+        // pgx sends the Go string as text for the timestamptz column; sqlx
+        // binds text, so the cast says what pgx's prepare inferred.
+        "INSERT INTO sessions (id, user_id, refresh_token, expires_at) VALUES ($1, $2, $3, $4::timestamptz)",
+    )
+    .bind(PROBE_SESSION_ID)
+    .bind(PROBE_USER_ID)
+    .bind(PROBE_SESSION_FILLER)
+    .bind(PROBE_EXPIRES_AT)
+    .execute(&mut *tx)
+    .await;
+    let _ = tx.rollback().await;
+    match inserted {
+        Ok(_) => Ok(false),
+        Err(e) => {
+            let text = db_err_text(&e);
+            if text.to_lowercase().contains("foreign key") {
+                Ok(true)
+            } else {
+                Err(format!(
+                    "foreign key probe: inconclusive, probe insert failed for an unrelated reason: {text}"
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::postgres::PgSslMode;
+
+    /// A PostgreSQL that accepts every session and answers Sync, which is
+    /// all the pool itself asks for. Counts the sessions opened.
+    async fn fake_postgres() -> (PgConnectOptions, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const READY: &[u8] = b"Z\0\0\0\x05I";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = opened.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let n = s.read_u32().await?;
+                    s.read_exact(&mut vec![0; n as usize - 4]).await?;
+                    s.write_all(b"R\0\0\0\x08\0\0\0\0").await?;
+                    s.write_all(READY).await?;
+                    while s.read_u8().await? != b'X' {
+                        let n = s.read_u32().await?;
+                        s.read_exact(&mut vec![0; n as usize - 4]).await?;
+                        s.write_all(READY).await?;
+                    }
+                    std::io::Result::Ok(())
+                });
+            }
+        });
+        let options = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port)
+            .username("u")
+            .ssl_mode(PgSslMode::Disable);
+        (options, opened)
+    }
+
+    /// `clients` tasks that check a connection out `times` times each.
+    async fn load(pool: &PgPool, clients: usize, times: usize) {
+        let tasks: Vec<_> = (0..clients)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    for _ in 0..times {
+                        let conn = pool.acquire().await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        drop(conn);
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+    }
+
+    async fn settles_at(pool: &PgPool, size: u32) {
+        for _ in 0..300 {
+            if pool.size() == size && pool.num_idle() == size as usize {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("size {} idle {}", pool.size(), pool.num_idle());
+    }
+
+    // putConnDBLocked: a returned connection goes to a waiting request before
+    // the idle limit is looked at. 30 clients on 4 connections always leave
+    // someone waiting until the last ones finish, so nearly every checkout
+    // reuses one of the four; a cap applied first opens one per release.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_requests_get_a_returned_connection_before_the_idle_cap() {
+        for max_idle in [0, 1] {
+            let (options, opened) = fake_postgres().await;
+            let pool = new_pool(options, 4, max_idle, Duration::from_secs(300));
+            load(&pool, 30, 10).await;
+            let n = opened.load(std::sync::atomic::Ordering::SeqCst);
+            assert!((4..=20).contains(&n), "idle {max_idle}: {n} sessions");
+            settles_at(&pool, max_idle).await;
+            pool.close().await;
+        }
+    }
+
+    // Six connections coming back at once with SetMaxIdleConns(2): two stay.
+    #[tokio::test]
+    async fn at_most_max_idle_connections_stay_after_a_burst() {
+        let (options, _) = fake_postgres().await;
+        let pool = new_pool(options, 8, 2, Duration::from_secs(300));
+        let mut held = Vec::new();
+        for _ in 0..6 {
+            held.push(pool.acquire().await.unwrap());
+        }
+        assert_eq!(pool.size(), 6);
+        drop(held);
+        settles_at(&pool, 2).await;
+        pool.close().await;
+    }
+
+    // Connections that come back a while after an earlier one are closed as
+    // soon as after a quiet time.
+    #[tokio::test]
+    async fn an_earlier_return_does_not_delay_the_idle_cap() {
+        let (options, _) = fake_postgres().await;
+        let pool = new_pool(options, 8, 2, Duration::from_secs(300));
+        let mut held = Vec::new();
+        for _ in 0..7 {
+            held.push(pool.acquire().await.unwrap());
+        }
+        drop(held.pop());
+        // Looks at 1, 3, 7 ... 511 and 1023 ms after it.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(held);
+        let start = std::time::Instant::now();
+        settles_at(&pool, 2).await;
+        assert!(start.elapsed() < Duration::from_millis(200));
+        pool.close().await;
+    }
+
+    // Connections the reaper closed for their age take no place: later ones
+    // are kept up to the cap again.
+    #[tokio::test]
+    async fn a_reaped_connection_frees_its_idle_place() {
+        let (options, opened) = fake_postgres().await;
+        let short =
+            pool_options(4, Duration::from_millis(300)).max_lifetime(Duration::from_millis(100));
+        let pool = capped_pool(short, options, 4, 2);
+        for round in 1..=2 {
+            let held = (pool.acquire().await.unwrap(), pool.acquire().await.unwrap());
+            drop(held);
+            settles_at(&pool, 2).await;
+            assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 2 * round);
+            settles_at(&pool, 0).await;
+        }
+        pool.close().await;
+    }
+
+    // SetMaxIdleConns(0) without a waiting request: every checkout opens its
+    // own connection.
+    #[tokio::test]
+    async fn no_idle_connection_is_reused_with_a_cap_of_zero() {
+        let (options, opened) = fake_postgres().await;
+        let pool = new_pool(options, 4, 0, Duration::from_secs(300));
+        for _ in 0..5 {
+            drop(pool.acquire().await.unwrap());
+            settles_at(&pool, 0).await;
+        }
+        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 5);
+        pool.close().await;
+    }
+
+    // postgresConnectFailureCode for TLS failures as the handshake reports
+    // them (inside an io::Error), and for a failed name lookup.
+    #[tokio::test]
+    async fn tls_and_lookup_failures_have_gos_categories() {
+        use rustls::{AlertDescription, CertificateError, Error as Tls};
+        use std::io::{Error, ErrorKind};
+        let tls = |e: Tls| failure_code(&sqlx::Error::Io(Error::new(ErrorKind::InvalidData, e)));
+        for e in [
+            CertificateError::UnknownIssuer,
+            CertificateError::NotValidForName,
+            CertificateError::Expired,
+        ] {
+            assert_eq!(tls(Tls::InvalidCertificate(e)), "tls_certificate");
+        }
+        assert_eq!(
+            tls(Tls::AlertReceived(AlertDescription::UnknownCA)),
+            "network_connection"
+        );
+        assert_eq!(tls(Tls::DecryptError), "connection_unknown");
+        assert_eq!(
+            failure_code(&sqlx::Error::Io(ErrorKind::UnexpectedEof.into())),
+            "connection_unknown"
+        );
+        assert_eq!(
+            failure_code(&sqlx::Error::Tls("server does not support TLS".into())),
+            "connection_unknown"
+        );
+        // A label over 63 bytes is no host name: refused without a query.
+        let options = PgConnectOptions::new().host(&"x".repeat(70)).port(1);
+        let err = look_up(&options).await.unwrap_err();
+        assert_eq!(failure_code(&err), "dns_lookup", "{err:?}");
+        let options = PgConnectOptions::new().host("127.0.0.1").port(1);
+        look_up(&options).await.unwrap();
+    }
+
+    // postgresConnectFailureCode for what a dial returns, and
+    // pingPostgresWithRetry's attempts: a refused dial is retried twice, an
+    // authentication failure never.
+    #[tokio::test]
+    async fn ping_retries_only_transient_failures() {
+        use std::io::{Error, ErrorKind};
+        let refused = || sqlx::Error::Io(Error::from(ErrorKind::ConnectionRefused));
+        assert_eq!(failure_code(&refused()), "network_connection");
+        assert_eq!(
+            failure_code(&sqlx::Error::Io(Error::from(ErrorKind::TimedOut))),
+            "network_timeout"
+        );
+        assert_eq!(failure_code(&sqlx::Error::PoolTimedOut), "network_timeout");
+        assert_eq!(
+            failure_code(&sqlx::Error::Protocol("x".into())),
+            "connection_unknown"
+        );
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        let r: Result<(), _> = retry(|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err(failure_code(&refused())) }
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(started.elapsed() >= Duration::from_millis(1500));
+        calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        let r: Result<(), _> = retry(|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Err(failure_code(&sqlx::Error::Protocol("x".into()))) }
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // A real dial to a closed loopback port is a refused connection.
+    #[tokio::test]
+    async fn a_dead_port_reads_as_network_connection() {
+        let options = PgConnectOptions::new().host("127.0.0.1").port(1);
+        let err = <PgConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .unwrap_err();
+        assert_eq!(failure_code(&err), "network_connection", "{err:?}");
+    }
 
     #[test]
     fn pings_only_after_a_second_idle() {
