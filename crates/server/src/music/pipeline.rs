@@ -16,7 +16,7 @@ use super::Track;
 use super::lk::pump::{self, PumpError, TrackSink};
 use super::metadata::{self, Failure, Reason};
 use super::service::PlaybackCtl;
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -220,6 +220,66 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// The running pair and what is read from it. Dropped, it is killed and
+/// collected.
+struct Started {
+    procs: KillOnDrop,
+    ff_out: ChildStdout,
+    /// yt-dlp's, ffmpeg's.
+    stderr: [ChildStderr; 2],
+}
+
+/// Which of the two did not start.
+enum StartError {
+    Ffmpeg(std::io::Error),
+    YtDlp(std::io::Error),
+}
+
+/// ff.Start(), then yt.Start() (music_bot_pipeline.go:603-625); both blocking.
+fn start_pair(mut ff_cmd: Command, mut yt_cmd: Command) -> Result<Started, StartError> {
+    let mut ff = ff_cmd.spawn().map_err(StartError::Ffmpeg)?;
+    // ffmpeg holds its own copy of the pipe's read end now. Dropping the
+    // command drops ours, or yt-dlp would never see the pipe break when
+    // ffmpeg dies.
+    drop(ff_cmd);
+    let mut yt = match yt_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ff.kill();
+            let _ = ff.wait();
+            return Err(StartError::YtDlp(e));
+        }
+    };
+    // The same for the write end: ffmpeg must see the end of its input
+    // when yt-dlp exits.
+    drop(yt_cmd);
+    let ff_out = ff.stdout.take().expect("piped stdout");
+    let stderr = [&mut yt, &mut ff].map(|c| c.stderr.take().expect("piped stderr"));
+    Ok(Started {
+        procs: KillOnDrop(Arc::new(Procs {
+            yt: Mutex::new(yt),
+            ff: Mutex::new(ff),
+            reaped: AtomicBool::new(false),
+        })),
+        ff_out,
+        stderr,
+    })
+}
+
+/// Runs the two starts off the async workers. A start that is running goes
+/// on when the caller is dropped; its result is then dropped, which kills
+/// the pair.
+async fn off_worker(
+    start: impl FnOnce() -> Result<Started, StartError> + Send + 'static,
+) -> Result<Started, StartError> {
+    match tokio::task::spawn_blocking(start).await {
+        Ok(r) => r,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // The runtime ends; nothing was started.
+        Err(e) => Err(StartError::Ffmpeg(std::io::Error::other(e))),
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -390,74 +450,50 @@ pub async fn play(
         .stdin(Stdio::from(pipe_r))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut ff = match ff_cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            if ended_on_purpose() {
-                eprintln!(
-                    "INFO {LOG} playTrack: ffmpeg start interrupted by skip/stop channel_id={channel_id} err={e}"
-                );
-                return Ok(());
-            }
-            crate::logx::Rec::error(
-                LOG,
-                "playTrack: ffmpeg start failed (binary missing in PATH?)",
-            )
-            .err("err", &e.to_string())
-            .log();
-            return Err(tool_missing(format!("ffmpeg start: {e}")));
-        }
-    };
-    // ffmpeg holds its own copy of the pipe's read end now. Dropping the
-    // command drops ours, or yt-dlp would never see the pipe break when
-    // ffmpeg dies.
-    drop(ff_cmd);
     let mut yt_cmd = Command::new(&yt_bin);
     yt_cmd
         .args(metadata::play_args(&track.url, offset_seconds))
         .stdin(Stdio::null())
         .stdout(Stdio::from(pipe_w))
         .stderr(Stdio::piped());
-    let mut yt = match yt_cmd.spawn() {
-        Ok(c) => c,
+    let started = match off_worker(move || start_pair(ff_cmd, yt_cmd)).await {
+        Ok(s) => s,
         Err(e) => {
-            let _ = ff.kill();
-            let _ = ff.wait();
+            let (tool, e) = match e {
+                StartError::Ffmpeg(e) => ("ffmpeg", e),
+                StartError::YtDlp(e) => ("yt-dlp", e),
+            };
             if ended_on_purpose() {
                 eprintln!(
-                    "INFO {LOG} playTrack: yt-dlp start interrupted by skip/stop channel_id={channel_id} err={e}"
+                    "INFO {LOG} playTrack: {tool} start interrupted by skip/stop channel_id={channel_id} err={e}"
                 );
                 return Ok(());
             }
             crate::logx::Rec::error(
                 LOG,
-                "playTrack: yt-dlp start failed (binary missing in PATH?)",
+                &format!("playTrack: {tool} start failed (binary missing in PATH?)"),
             )
             .err("err", &e.to_string())
             .log();
-            return Err(tool_missing(format!("yt-dlp start: {e}")));
+            return Err(tool_missing(format!("{tool} start: {e}")));
         }
     };
-    // The same for the write end: ffmpeg must see the end of its input
-    // when yt-dlp exits.
-    drop(yt_cmd);
+    let Started {
+        procs: kill_on_drop,
+        ff_out,
+        stderr: [yt_stderr, ff_stderr],
+    } = started;
+    let procs = kill_on_drop.0.clone();
+    let pid = |c: &Mutex<Child>| c.lock().unwrap_or_else(|e| e.into_inner()).id();
     eprintln!(
         "INFO {LOG} playTrack: pipeline started ytdlp_pid={} ffmpeg_pid={}",
-        yt.id(),
-        ff.id()
+        pid(&procs.yt),
+        pid(&procs.ff)
     );
-
-    let ff_out = ff.stdout.take().expect("piped stdout");
     let tails = [
-        copy_tail(yt.stderr.take().expect("piped stderr"), yt_tail.clone()),
-        copy_tail(ff.stderr.take().expect("piped stderr"), ff_tail.clone()),
+        copy_tail(yt_stderr, yt_tail.clone()),
+        copy_tail(ff_stderr, ff_tail.clone()),
     ];
-    let procs = Arc::new(Procs {
-        yt: Mutex::new(yt),
-        ff: Mutex::new(ff),
-        reaped: AtomicBool::new(false),
-    });
-    let _kill_on_drop = KillOnDrop(procs.clone());
 
     // exec.CommandContext: the end of the track's context (Skip, Seek,
     // Stop, the watchdog) kills both children. A Skip or Stop that landed
@@ -690,6 +726,71 @@ mod tests {
         ended.cancel();
         let poll = Duration::from_millis(50);
         assert!(!stalled(&stall, Duration::from_secs(9), poll, &ended, || false).await);
+    }
+
+    /// A child that lives for 30 s unless it is killed. It holds `alive`,
+    /// whose other end is at its end when the child is gone.
+    fn long(alive: std::io::PipeWriter) -> Command {
+        let (bin, args): (_, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "30", "127.0.0.1"])
+        } else {
+            ("sleep", &["30"])
+        };
+        let mut c = Command::new(bin);
+        c.args(args)
+            .stdin(alive)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    /// Reads to the end: true if it came well before the 30 s.
+    async fn gone(mut alive: std::io::PipeReader) -> bool {
+        let read = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            std::io::Read::read(&mut alive, &mut [0]).unwrap();
+            started.elapsed()
+        });
+        read.await.unwrap() < Duration::from_secs(15)
+    }
+
+    /// play() dropped while the two starts run: they run to their end off
+    /// the async worker (this runtime has only one), and neither child
+    /// stays.
+    #[tokio::test]
+    async fn a_play_dropped_while_the_tools_start_leaves_no_child() {
+        use std::sync::mpsc;
+        let ((ff_r, ff_w), (yt_r, yt_w)) = (std::io::pipe().unwrap(), std::io::pipe().unwrap());
+        let (running, is_running) = tokio::sync::oneshot::channel();
+        let (go_on, held) = mpsc::channel::<()>();
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let play = tokio::spawn(off_worker(move || {
+            running.send(()).unwrap();
+            held.recv_timeout(Duration::from_secs(10)).unwrap();
+            let pair = start_pair(long(ff_w), long(yt_w));
+            started.send(pair.is_ok()).unwrap();
+            pair
+        }));
+        is_running.await.unwrap();
+        play.abort();
+        assert!(play.await.err().unwrap().is_cancelled());
+        go_on.send(()).unwrap();
+        assert!(has_started.await.unwrap());
+        assert!(gone(ff_r).await, "ffmpeg stays");
+        assert!(gone(yt_r).await, "yt-dlp stays");
+    }
+
+    /// yt-dlp does not start: ffmpeg is killed and collected, and the error
+    /// names yt-dlp.
+    #[tokio::test]
+    async fn ffmpeg_does_not_outlive_a_failed_yt_dlp_start() {
+        let (alive, held) = std::io::pipe().unwrap();
+        let missing = Command::new("hichat-no-such-tool");
+        let started = Instant::now();
+        let r = off_worker(move || start_pair(long(held), missing)).await;
+        assert!(started.elapsed() < Duration::from_secs(15), "not killed");
+        assert!(matches!(r, Err(StartError::YtDlp(_))));
+        assert!(gone(alive).await);
     }
 
     /// A process that is gone while its child keeps the stderr pipe: Wait
