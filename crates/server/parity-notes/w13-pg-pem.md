@@ -192,7 +192,8 @@ Compared on 23.12.2026 with real authorities: 338 different certificates from
 the CA files on the development machine (Windows' stores, Debian's
 `ca-certificates`, Mozilla's list as Git and Python's certifi ship it, those of
 other programs), read by Go 1.27.5 and by `src/pgroots.rs`. Go reads 337 and
-lets 242 sign for a server. Rust agrees on every one that Go reads; the last
+lets 242 sign for a server (by the rules above, written out in a helper around
+`x509.ParseCertificate`). Rust agrees on every one that Go reads; the last
 one, an RSA key with a negative modulus, it reads too but does not let sign.
 No bundle of a database provider (Amazon RDS, Azure, Cloud SQL) was on the
 machine; none was downloaded.

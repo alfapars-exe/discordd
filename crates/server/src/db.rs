@@ -563,34 +563,53 @@ pub(crate) mod tests {
             .execute(&mut *lock)
             .await
             .unwrap();
-        for _ in 0..4 {
-            let cut = within(Duration::from_millis(300), "late".to_string(), async {
-                let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
-                for sql in ["INSERT INTO b VALUES (1)", "INSERT INTO a VALUES (1)"] {
-                    let done = sqlx::query(sql).execute(&mut *tx).await;
-                    done.map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            });
-            assert_eq!(cut.await, Err("late".to_string()));
-        }
-        // The return takes a second at most, the cancel follows it.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let held: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_locks WHERE relation IN ('a'::regclass, 'b'::regclass)
-             AND pid <> pg_backend_pid()",
-        )
-        .fetch_one(&mut *lock)
-        .await
-        .unwrap();
-        assert_eq!(held, 0, "still on the server");
-        let both = async { tokio::join!(pool.acquire(), pool.acquire()) };
-        let (one, two) = tokio::time::timeout(Duration::from_secs(1), both)
+        // The second pool closes every connection that comes back, as the
+        // first does after 30 minutes.
+        let options = (*pool.connect_options()).clone();
+        let old = pool_options(2, Duration::from_secs(60)).max_lifetime(Duration::ZERO);
+        let old = crate::pgconn::validated(old, &options).connect_lazy_with(options);
+        for pool in [pool, old] {
+            for _ in 0..4 {
+                let cut = within(Duration::from_millis(300), "late".to_string(), async {
+                    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+                    for sql in ["INSERT INTO b VALUES (1)", "INSERT INTO a VALUES (1)"] {
+                        let done = sqlx::query(sql).execute(&mut *tx).await;
+                        done.map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                });
+                assert_eq!(cut.await, Err("late".to_string()));
+            }
+            // The return takes a second at most, the cancel follows it.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let held: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE relation IN ('a'::regclass, 'b'::regclass)
+                 AND pid <> pg_backend_pid()",
+            )
+            .fetch_one(&mut *lock)
             .await
-            .expect("both places");
-        assert!(one.unwrap().tag() != 0 && two.unwrap().tag() != 0);
+            .unwrap();
+            assert_eq!(held, 0, "still on the server");
+            let both = async { tokio::join!(pool.acquire(), pool.acquire()) };
+            let (one, two) = tokio::time::timeout(Duration::from_secs(1), both)
+                .await
+                .expect("both places");
+            assert!(one.unwrap().tag() != 0 && two.unwrap().tag() != 0);
+        }
         lock.rollback().await.unwrap();
         drop_schema(beside).await;
+    }
+
+    /// A pool with every connection taken, on a clock that moves by itself:
+    /// whoever asks for one waits the whole WAIT_LIMIT for nothing.
+    pub(crate) async fn exhausted() -> (PgPool, Vec<Conn>) {
+        let pool = silent_postgres(false).await;
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        tokio::time::pause();
+        (pool, held)
     }
 
     /// How long `work` takes on a database that never answers, by a clock

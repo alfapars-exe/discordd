@@ -648,8 +648,7 @@ mod tests {
     /// connection left for what follows it.
     #[tokio::test]
     async fn a_stored_request_needs_no_further_connection() {
-        let pool = crate::db::tests::silent_postgres(false).await;
-        pool.close().await;
+        let (pool, _held) = crate::db::tests::exhausted().await;
         let user = |id: &str| User {
             id: id.into(),
             username: id.into(),

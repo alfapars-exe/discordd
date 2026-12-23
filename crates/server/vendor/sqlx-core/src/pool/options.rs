@@ -100,7 +100,7 @@ impl<DB: Database> Clone for PoolOptions<DB> {
             after_connect: self.after_connect.clone(),
             before_acquire: self.before_acquire.clone(),
             after_release: self.after_release.clone(),
-            on_abandoned: self.on_abandoned.clone(), // HiChat
+            on_abandoned: self.on_abandoned.clone(), // HiChat:
             max_connections: self.max_connections,
             acquire_time_level: self.acquire_time_level,
             acquire_slow_threshold: self.acquire_slow_threshold,
@@ -153,7 +153,7 @@ impl<DB: Database> PoolOptions<DB> {
             after_connect: None,
             before_acquire: None,
             after_release: None,
-            on_abandoned: None, // HiChat
+            on_abandoned: None, // HiChat:
             test_before_acquire: true,
             // A production application will want to set a higher limit than this.
             max_connections: 10,

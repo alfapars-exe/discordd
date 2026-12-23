@@ -1336,8 +1336,7 @@ mod tests {
     /// left for what follows it.
     #[tokio::test]
     async fn a_stored_message_needs_no_further_connection() {
-        let pool = crate::db::tests::silent_postgres(false).await;
-        pool.close().await;
+        let (pool, _held) = crate::db::tests::exhausted().await;
         let mut msg = DmMessage {
             reply_to_id: Some("r".into()),
             ..Default::default()

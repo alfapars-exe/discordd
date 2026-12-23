@@ -365,7 +365,7 @@ impl<DB: Database> PoolInner<DB> {
                 // successfully established connection
                 Ok(Ok(mut raw)) => {
                     // See comment on `PoolOptions::after_connect`
-                    let tag = Arc::default(); // HiChat
+                    let tag = Arc::default(); // HiChat: see `metadata()`
                     let meta = PoolConnectionMetadata {
                         age: Duration::ZERO,
                         idle_for: Duration::ZERO,

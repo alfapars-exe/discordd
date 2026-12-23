@@ -48,9 +48,7 @@ took a place in the pool until the lock was gone. The patched pool now waits
 one second (`RETURN_LIMIT`, `vendor/README.md`), gives the place up and hands
 the connection to `export/pgcancel.rs`, which cancels the statement on the
 server and closes it, as pgx's asyncClose does. This is in the pool and not at
-the call sites, so no place can be forgotten. One case is left out: a
-connection older than 30 minutes is closed without the cancel, and the server
-finds out when the statement ends.
+the call sites, so no place can be forgotten.
 
 The voice access recheck reads the permissions of a channel in three
 statements whatever the number of its sessions (`bulk_perms`, Go's

@@ -1,7 +1,7 @@
 use std::fmt::{self, Debug, Formatter};
 use std::future::{self, Future};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicI32, Ordering}; // HiChat
+use std::sync::atomic::{AtomicI32, Ordering}; // HiChat: for `tag`
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -297,6 +297,19 @@ impl<DB: Database> Floating<DB, Live<DB>> {
             return false;
         }
 
+        // HiChat: the test further down, but within RETURN_LIMIT, and before
+        // anything that closes: that could wait for a busy connection too.
+        let Ok(answer) = crate::rt::timeout(RETURN_LIMIT, self.raw.ping()).await else {
+            let meta = self.metadata();
+            let Floating { inner, guard } = self;
+            let abandoned = guard.pool.options.on_abandoned.clone();
+            drop(guard);
+            if let Some(callback) = abandoned {
+                callback(inner.raw, meta);
+            }
+            return false;
+        };
+
         // If the connection is beyond max lifetime, close the connection and
         // immediately create a new connection
         if is_beyond_max_lifetime(&self.inner, &self.guard.pool.options) {
@@ -329,17 +342,6 @@ impl<DB: Database> Floating<DB, Live<DB>> {
         // returned to the pool; also of course, if it was dropped due to an error
         // this is simply a band-aid as SQLx-next connections should be able
         // to recover from cancellations
-        // HiChat: within RETURN_LIMIT.
-        let Ok(answer) = crate::rt::timeout(RETURN_LIMIT, self.raw.ping()).await else {
-            let meta = self.metadata();
-            let Floating { inner, guard } = self;
-            let abandoned = guard.pool.options.on_abandoned.clone();
-            drop(guard);
-            if let Some(callback) = abandoned {
-                callback(inner.raw, meta);
-            }
-            return false;
-        };
         if let Err(error) = answer {
             tracing::warn!(
                 %error,
