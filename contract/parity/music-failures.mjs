@@ -100,9 +100,9 @@ if (!container) {
 // leaves; its answers and candidates are left out.
 // The first offer leaves 20 ms after the subscriber's answer, and the
 // track's request at about that time: before it, after it, or so early that
-// one offer has both the data channels and the track. A race in both servers
-// (the group recovery compares the merged offer: the same media sections and
-// mids). So the offer without audio next to the request is left out here.
+// one offer has both the data channels and the track. Rust does that now and
+// then at a first join, Go was seen to do it only after a full reconnect (the
+// group recovery compares that offer: the same media sections and mids). So the offer without audio next to the request is left out here.
 const firstOffer = (list) => { const i = list.indexOf("add_track"); return i < 0 ? list : list.filter((x, n) => x !== "offer" || Math.abs(n - i) !== 1); };
 const asked = (log) => firstOffer(log.filter((e) => (e.dir === "out" && ["offer", "add_track", "mute", "leave"].includes(e.name)) || e.name === "dial")
   .map((e) => {

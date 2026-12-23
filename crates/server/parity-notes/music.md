@@ -320,11 +320,13 @@ In Rust a track without a sender and a closed track swallow their packets and re
 
 ### Results
 
-Pending: the last pairs of the finished script are run again on the merged branch.
+2026-12-23, on the merged branch, Go against Rust: `tools` (59 steps, 145 app_logs records), `connect` (14 steps, 11 records) and `room` (10 steps, 6 records) on Windows against LiveKit v1.9.12 and v1.13.11, and `tools` in a Debian container against v1.13.11: no difference in any of the seven pairs. Not compared: whether the bot's first offer falls before, after or together with the track's request. `tools` on Linux was not run against v1.9.12.
 
 ### Differences for plan section 20
 
-None new that shows. An offer falls 20 ms after what asks for it, and a refused bot leaves at about that time: before the offer or after it, in either server, so the script does not compare offers there.
+The bot's first offer leaves 20 ms after the subscriber's answer. When the Rust bot is connected sooner than that, its track is in the first offer: the track's section is mid 0, the data channels' mid 1. In the `music-audio.mjs` runs of 2026-12-23 that was so in 4 of 7 Rust runs and in none of 7 of Go, whose track had an offer of its own and mid 1 every time. LiveKit takes both, and Go's own merged offer (after a full reconnect) has the same mids. The script reports the mid among its known differences.
+
+Beyond that none new that shows. An offer falls 20 ms after what asks for it, and a refused bot leaves at about that time: before the offer or after it, in either server, so the script does not compare offers there.
 
 ## The recovery (w13 step 12: lk/engine.rs, lk/remotes.rs, lk/logs.rs)
 
@@ -355,7 +357,9 @@ webrtc-rs alone:
 
 Group `recovery` breaks the connection while a song plays and follows the packets a listener receives along ffmpeg's pages: none twice, none out of order, and the missing ones counted. The bot's UDP passes `signal-proxy.mjs`, which can drop it.
 
-**Result**, 2026-12-23, Windows, Go against Rust on LiveKit v1.9.12 and v1.13.11, each server alone on its LiveKit (both use one room and one bot identity, so two servers on one LiveKit throw each other out). Fourteen steps: v1.13.11 without a difference; v1.9.12 with one in `everyDialRefused`, which was the script's own (it looked for the unheard run by an exact prefix) and is gone in the rerun of that step. Same dials, tokens, SyncState, media sections and mids, callbacks and frames.
+**Result**, 2026-12-23, Windows, Go against Rust on LiveKit v1.9.12 and v1.13.11, each server alone on its LiveKit (both use one room and one bot identity, so two servers on one LiveKit throw each other out). Fourteen steps, no difference on either version. Same dials, tokens, SyncState, media sections and mids, callbacks and frames.
+
+The times are of the pair before the last one:
 
 | Fault | Go: longest silence, ms | Rust |
 | --- | --- | --- |

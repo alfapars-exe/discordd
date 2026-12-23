@@ -155,9 +155,9 @@ const botView = (p) => (p === null ? null : {
     encryption: t.encryption ?? "NONE", simulcast: t.simulcast ?? false, stream: t.stream ?? "", audio_features: [...(t.audio_features ?? [])].sort(),
     // The media section and the client's track id of each codec; its fmtp
     // is in no field of the room service (`received` has it).
-    codecs: (t.codecs ?? []).map((c) => ({ mime_type: c.mime_type ?? "", mid: c.mid ?? "", cid: (c.cid ?? "").replace(/^TR_.+/, "TR_*"), sdp_cid: c.sdp_cid ?? "",
+    codecs: (t.codecs ?? []).map((c) => ({ mime_type: c.mime_type ?? "", mid: c.mid === t.mid ? "the track's" : c.mid ?? "", cid: (c.cid ?? "").replace(/^TR_.+/, "TR_*"), sdp_cid: c.sdp_cid ?? "",
       layers: (c.layers ?? []).length })),
-    mid: t.mid ?? "", layers: (t.layers ?? []).length, width: t.width ?? 0, height: t.height ?? 0,
+    layers: (t.layers ?? []).length, width: t.width ?? 0, height: t.height ?? 0,
     backup_codec_policy: t.backup_codec_policy ?? "PREFER_REGRESSION",
   })),
 });
@@ -291,6 +291,8 @@ try {
   const joined = await participants(ROOM);
   raw("bot as ListParticipants returns it", botOf(joined));
   out.bot = botView(botOf(joined));
+  // 1 after the data channels' own offer, 0 when the track is in the first.
+  out.knownDifferences.mid = botOf(joined)?.tracks?.[0]?.mid ?? null;
   out.roomIdentities = joined.map((p) => (p.identity.startsWith("__music_bot__") ? p.identity : anon(p.identity))).sort();
   out.heardBot = ear.lines.filter((l) => ["participant", "track_published", "track_subscribed"].includes(l.ev) && l.identity.startsWith("__music_bot__"))
     // is_encrypted of the participant event depends on whether the track
