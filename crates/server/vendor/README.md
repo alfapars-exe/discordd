@@ -9,7 +9,7 @@ file plus the lines marked `HiChat:`; its licence files stay with it.
 - Upstream checksum (`Cargo.lock` before the change):
   `05b44e85bf579a8eeb4ceaa77a3a523baf2bf0e9bac7e40f405d537b5d2d5ccb`
 - Licence: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`)
-- Size of the patch: 8 files, +212 -61 (`git diff --stat`); the trust rule
+- Size of the patch: 8 files, +216 -62 (`git diff --stat`); the trust rule
   alone 3 files, +36 -13
 
 ### Why

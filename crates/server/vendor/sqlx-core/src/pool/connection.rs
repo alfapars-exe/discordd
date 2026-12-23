@@ -105,7 +105,10 @@ impl<DB: Database> PoolConnection<DB> {
     /// [`.close()`]: Connection::close
     pub async fn close(mut self) -> Result<(), Error> {
         let floating = self.take_live().float(self.pool.clone());
-        floating.inner.raw.close().await
+        // HiChat: bounded, as the closes of a `Floating` are.
+        crate::rt::timeout(CLOSE_ON_DROP_TIMEOUT, floating.inner.raw.close())
+            .await
+            .unwrap_or(Err(Error::PoolTimedOut))
     }
 
     /// Close this connection on-drop, instead of returning it to the pool.
