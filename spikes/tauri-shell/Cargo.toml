@@ -1,0 +1,24 @@
+# Phase 0 spike: NOT a product. Loads the same renderer files as the measured
+# Electron build inside a minimal Tauri 2 window, so the shell's own RAM/CPU
+# cost on Windows can be compared with Electron's on identical UI work.
+# No IPC, no plugins, no updater: it answers "what does the shell cost?" only.
+[package]
+name = "hichat-tauri-shell-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# custom-protocol: serve frontendDist from the binary (what `tauri build` enables).
+tauri = { version = "2", features = ["custom-protocol"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 4
+
+# Keep this spike out of any parent workspace.
+[workspace]
