@@ -27,6 +27,31 @@ whole document, as an unknown field of a login and as one between other
 fields, through Decoder, Unmarshal into `any` and Unmarshal into a map, and
 24 marshals of a RawMessage inside 0 to 3 maps.
 
+## What a value costs
+
+Go steps over a field its struct does not have and over a container where
+the struct wants a scalar: neither takes memory. `gojson` built a tree of
+the whole body for both, about 140 bytes for a level of 2 bytes, so one
+login of 8 MiB, which needs no session, took 600 MiB. Now:
+
+- `Parser::skip` is the only reader of the grammar and builds nothing. It
+  decides whether the text is a value; `decode`, `decode_single`,
+  `scan_first` and `object_spans` need no more than that, their fields being
+  scalars or byte ranges.
+- `first_value` and `parse_document` keep a copy of the text. A container
+  (`Nested`) reads its own members from it when a caller first uses it as a
+  `Vec`, or one by one for a caller that takes it apart, and members that
+  are containers wait in turn.
+- Every sixteenth level has its end written down (`Document::marks`), so a
+  walk down n levels does not read the text n times.
+
+584,638 inputs (every prefix of the 96 Go vectors and of one more document,
+and 6,000 random corruptions of each) gave the same value, error, spans,
+fields and scan result as the reader before. That comparison needed the old
+code and is not in the tests.
+
+A field that is a list of structs is still built, as Go builds it.
+
 ## What recursed, and what was done
 
 Line numbers of the code before (f60307d4). "Frame": bytes per level in an
@@ -59,11 +84,14 @@ old revision's `cargo test --locked`, as CI runs it, ends on Linux with
 Already without recursion: gojson's parser, `nesting`, `object_spans`,
 `scan_first`, `proto::scan_json`, `uploads/klipy.rs` skip.
 
-Two readers used serde_json, which stops at 128 levels where Go reads
-10,000: `music/repo.rs` `equal_queue_json`
-(`server/repository/music_requester_privacy.go:21`) and
-`auth/anonymize.rs` `strip_music_requester` (same file, `:142`). Both use
-gojson now.
+Four readers used serde_json, which stops at 128 levels where Go reads
+10,000. All use gojson now: `music/repo.rs` `equal_queue_json`
+(`server/repository/music_requester_privacy.go:21`), `auth/anonymize.rs`
+`strip_music_requester` (same file, `:142`), `jwt.rs` for the header and
+claims of access tokens (`server/services/auth_service.go:697`) and
+`voice/webhook.rs` for those of LiveKit's (livekit/protocol
+`auth/verifier.go`). Only a holder of the key can sign a token that shows
+the difference.
 
 ## What is still recursive
 
@@ -79,10 +107,7 @@ gojson now.
   decoded field by field.
 - `mux.rs` `match_path` goes down one pattern of the route table.
 - serde_json has its own limit of 128 and recurses below that. It reads
-  the header and claims of access tokens (`jwt.rs`) and LiveKit tokens
-  (`voice/webhook.rs`), `scopes` columns, and JSON this server wrote. A
-  token deeper than 128 is refused here and read by Go, but only a holder
-  of the key can sign one; any other token is a 401 in both.
+  `scopes` columns and JSON this server wrote.
 - Regular expressions are constants. Neither HTML nor Markdown is parsed
   into a tree.
 
@@ -105,6 +130,15 @@ gojson now.
   (`server/repository/postgres_preferences.go:62`), before PolicyChanged
   (`server/services/preferences_service.go:74`). This was
   not a depth problem; the parallel run found it.
+
+Tokens, found while `jwt.rs` was compared with golang-jwt
+(`tools/jwt-claims-vectors.go`, 231 lines): Go's claims match without regard
+to case and the last one counts; `sub`, `jti` and `aud` have to have their
+types; a date may be a number in quotes, loses its fraction before it is
+compared, and wraps around past the year 292 billion; a number in the header
+has to fit a float64; line breaks in the base64 are skipped and the unused
+bits of its last character are not looked at. The last one needs no key: a
+token whose last character is changed only in those bits is still valid.
 
 A document only gets that deep through the database: the preferences patch
 knows every key, so no request stores a deep value.
@@ -161,17 +195,30 @@ even when optimized.
   `deep_text_frames_are_refused`, `the_schema_bounds_the_recursion`.
   `auth::anonymize`: `a_deep_music_queue_is_retired_like_go`. `music::repo`:
   `queues_are_equal_as_gos_any_is`. `hub::inbound`: the deep-frame tests.
-- Taken out one at a time, optimized and not, on Linux, and the gojson
-  tests failed each time: the drop, `==` and clone without recursion
-  (`has overflowed its stack`), the limit (10,001 instead), the cut-token
-  fix, the RawMessage limit. The other tests were not tried that way. What
-  speaks for them: the old walkers of preferences, Hetzner and email need
-  2.5 MiB and more in either profile (the table above) and the tests give
-  them 256 KiB, and serde_json refuses the 200 levels of the queue tests.
+- `gojson`: `a_body_costs_no_more_than_its_text` (the most bytes the thread
+  holds while each reader reads the heavy bodies, `ops::heap::peak`),
+  `a_value_is_what_its_text_says` (300 random trees against a reader that
+  builds them at once), `deep_values_are_marked_and_short_ones_not`. `jwt`:
+  `reads_claims_like_go`. `voice::webhook`:
+  `tokens_are_read_like_livekits`. `users`:
+  `preferences_too_deep_to_write_are_an_error`. `notifications`:
+  `a_payload_too_deep_to_write_is_an_error`.
+- Taken out one at a time, optimized and not, on Linux, and the named tests
+  failed each time: the drop, `==`, clone, preferences, wire, Hetzner and
+  email walks without recursion (`has overflowed its stack`), the limit
+  (10,001 instead), the cut-token fix, the RawMessage limit, gojson in the
+  two queue readers; and, after the last change, a tree built in `decode`
+  and in `parse_document`, the marks, serde_json for a token's header and
+  for its claims, and the counts of `prefs_json` and `page_json`.
+- That `update_preferences` gives its connection back first has no unit
+  test: it takes a database. `json-depth.mjs` ("parallel") is its only
+  guard, and `rust-server.yml` does not run it. Without that line 30 of its
+  300 parallel requests got another answer than Go's or none.
 - `contract/parity/json-depth.mjs`: 13 request forms in four shapes at
   depths 1, 3,000, 6,000, 9,998 to 10,001 and 100,000, unclosed bodies, an
-  8 MiB body of values at the limit, hub frames, tokens, stored preferences
-  and payloads, 300 requests at once. The same output from Go, from the
+  8 MiB bodies, hub frames, tokens wrongly and rightly signed, LiveKit's
+  webhook with a valid signature, stored preferences and payloads, 300
+  requests at once. The same output from Go, from the
   optimized and from the unoptimized server; the process is checked after
   every request.
 
@@ -180,7 +227,18 @@ rust:1.99.1-bookworm instead of ubuntu-latest) passes for the whole crate.
 `music::lk::pump::tests::real_stream_through_the_pump_thread` failed once
 on its timing (1.57 s where at most 1.56 s is allowed) with other builds
 running and passed every time after; it has nothing to do with this change
-but can fail on a slow CI machine.
+but can fail on a slow CI machine. `music::metadata`
+`look_path_and_run_errors_follow_go` failed once in a review: it wrote a
+script and ran it, and a child that another test starts in between holds the
+script open for writing until its exec. Held open on purpose, the run ends
+in `text file busy`, which fits, but that one failure was not recorded in
+detail. A child process writes the script now.
+
+When the server is gone, `json-depth.mjs` says on stderr how it ended and
+prints the end of its log (tried by killing it). A reviewer saw it gone once in
+26 runs, without a log. The cause is not proven; the database's log had ten
+sessions ended by an administrator's command in that minute, after which Go
+and Rust both stop.
 
 ## Memory
 
@@ -207,6 +265,31 @@ So the large stacks cost address space, about 1 GiB of it, and no idle
 memory: a page of a stack counts once it is touched. The loaded figures
 vary with the allocator more than between the two versions.
 
+That load had small bodies. With bodies of 8 MiB, Windows, optimized, a
+fresh server each time, peak working set in MiB for one request / four at
+once (idle: Go 35, Rust 17):
+
+| Body | Go | before | now |
+| --- | --- | --- | --- |
+| login, 418 deep arrays in an unknown field | 53 / 106 | 602 / 2308 | 26 / 51 |
+| login, `[1]` repeated there | 52 / 92 | 476 / 1849 | 34 / 59 |
+| login, `[]` repeated there | 51 / 89 | 154 / 427 | 33 / 58 |
+| login, the deep arrays as `username` | 54 / 99 | 603 / 2354 | 26 / 50 |
+| login, the deep arrays alone | 53 / 106 | 602 / 2060 | 26 / 50 |
+| server order, deep arrays in an unknown field | 53 / 105 | 602 / 2342 | 37 / 73 |
+| server order, deep arrays as `items` | 54 / 90 | 602 / 2338 | 36 / 75 |
+| device, deep arrays in an unknown field | 53 / 101 | 602 / 2329 | 36 / 64 |
+| server order, `[1]` as `items` | 306 / 832 | 426 / 1630 | 146 / 494 |
+| server order, `[]` as `items` | 407 / 1296 | 335 / 1188 | 257 / 555 |
+| server order, `{}` as `items` | 399 / 1181 | 335 / 1098 | 258 / 570 |
+| server order, `1` as `items` | 556 / 1782 | 412 / 1406 | 258 / 917 |
+| device, `[]` as `one_time_prekeys` | 280 / 692 | 239 / 829 | 161 / 471 |
+| device, `{}` as `one_time_prekeys` | 341 / 830 | 239 / 836 | 162 / 347 |
+
+The first rows are what anyone can send. The rest need a session and fill a
+field the server knows, where Go builds a list too. Rust gives the memory
+back at once; how far four at once overlap varies between runs.
+
 ## Not covered
 
 - The close frame of an oversized hub frame. With 200,000 bytes sent, Go's
@@ -214,8 +297,9 @@ vary with the allocator more than between the two versions.
   Rust's saw 1009 three times of three. The likely cause is the reset that
   unread bytes bring about in Go's close. The script compares only that the
   connection ended. Older than this change.
-- The LiveKit webhook with a valid signature over a deep body: unit tests
-  of its reader only.
+- The object grants of a LiveKit token (video, sip, agent, ...): Go refuses
+  one of the wrong type, this server does not look at them. LiveKit signs a
+  webhook with `sha256` alone.
 - A syntax error before the 10,001st bracket of a hub frame, or of a
   LiveKit text frame, has its own text in Go's log and the depth text here
   (`w9-p2p.md`). No answer to a client differs.

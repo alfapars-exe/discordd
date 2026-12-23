@@ -1407,7 +1407,10 @@ pub(crate) mod tests {
                 }
                 let plain = |n: &str| Some(n.to_string());
                 let text = v.clone().into_any().to_text(plain).unwrap();
-                assert!(parse_document(text.as_bytes()).unwrap() == v.into_any());
+                let any = v.into_any();
+                // Changed, so the copy is built and not read again.
+                assert!(any.clone() == any);
+                assert!(parse_document(text.as_bytes()).unwrap() == any);
                 assert_eq!(crate::game::wire::remarshal(Some(&body)), Some(text));
             });
         }
