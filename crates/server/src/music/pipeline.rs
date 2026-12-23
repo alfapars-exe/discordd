@@ -235,45 +235,69 @@ fn exit_text(status: std::io::Result<ExitStatus>) -> Option<String> {
     pump::exit_text(status)
 }
 
-/// yt.Wait(); ff.Wait() with the reaper's grace: with none the pair is
-/// killed first; otherwise it gets `grace` to exit by itself. A stderr
-/// pipe that stays open after its process exited is given WaitDelay.
-fn reap(procs: &Procs, grace: Duration, tails: [TailCopy; 2]) -> (Option<String>, Option<String>) {
-    if grace.is_zero() {
-        procs.kill();
+/// What exec.Cmd.Wait says of a clean exit when the context ended before it
+/// was collected. The kill counts as delivered on Unix, where the process is
+/// a zombie; Windows refuses it (in the system's language).
+fn canceled_text() -> String {
+    if cfg!(windows) {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let e = std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED).to_string();
+        let e = e.split(" (os error").next().unwrap_or_default();
+        format!("exec: canceling Cmd: TerminateProcess: {e}")
+    } else {
+        "context canceled".to_string()
     }
+}
+
+/// yt.Wait(); ff.Wait() with the reaper's grace (music_bot_pipeline.go:
+/// 649-673): with none the pair is killed first; otherwise it gets `grace` to
+/// exit by itself. One after the other: ffmpeg is not collected before
+/// yt-dlp and its stderr are through, so a grace that ends meanwhile is the
+/// end of ffmpeg as well. A stderr pipe that stays open is given WaitDelay
+/// from the process's exit, or from the kill if that was earlier.
+/// `canceled`: the track's context ended by itself (watchdog, Skip, Seek).
+fn reap(
+    procs: &Procs,
+    grace: Duration,
+    canceled: impl Fn() -> bool,
+    tails: [TailCopy; 2],
+) -> (Option<String>, Option<String>) {
     let started = Instant::now();
-    let mut killed = grace.is_zero();
-    let (mut yt, mut ff) = (None, None);
-    loop {
-        if yt.is_none() {
-            yt = Procs::try_wait(&procs.yt);
-        }
-        if ff.is_none() {
-            ff = Procs::try_wait(&procs.ff);
-        }
-        if yt.is_some() && ff.is_some() {
-            break;
-        }
-        if !killed && started.elapsed() >= grace {
+    let mut killed: Option<Instant> = None;
+    let mut poll = |wait: bool| {
+        if killed.is_none() && (canceled() || started.elapsed() >= grace) {
             procs.kill();
-            killed = true;
+            killed = Some(Instant::now());
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    procs.reaped.store(true, Ordering::SeqCst);
-    let exited = Instant::now();
-    let mut texts = [yt, ff].map(|s| exit_text(s.expect("both exited")));
-    for (text, tail) in texts.iter_mut().zip(tails) {
-        while !tail.done() && exited.elapsed() < WAIT_DELAY {
+        if wait {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        killed
+    };
+    let mut tails = tails.into_iter();
+    let mut wait = |child: &Mutex<Child>| {
+        let mut killed = poll(false);
+        let status = loop {
+            if let Some(status) = Procs::try_wait(child) {
+                break status;
+            }
+            killed = poll(true);
+        };
+        let mut text = exit_text(status).or_else(|| killed.map(|_| canceled_text()));
+        let tail = tails.next().expect("one for each");
+        let end = killed.unwrap_or_else(Instant::now) + WAIT_DELAY;
+        while !tail.done() && Instant::now() < end {
+            poll(true);
         }
         if !tail.done() {
             tail.give_up();
             text.get_or_insert_with(|| "exec: WaitDelay expired before I/O complete".to_string());
         }
-    }
-    let [yt, ff] = texts;
+        text
+    };
+    let yt = wait(&procs.yt);
+    let ff = wait(&procs.ff);
+    procs.reaped.store(true, Ordering::SeqCst);
     (yt, ff)
 }
 
@@ -499,8 +523,8 @@ pub async fn play(
         REAP_GRACE
     };
     let reaper = {
-        let procs = procs.clone();
-        tokio::task::spawn_blocking(move || reap(&procs, grace, tails))
+        let (procs, cancel) = (procs.clone(), cancel.clone());
+        tokio::task::spawn_blocking(move || reap(&procs, grace, || cancel.is_cancelled(), tails))
     };
     let (yt_err, ff_err) = match reaper.await {
         Ok(r) => r,
@@ -701,17 +725,86 @@ mod tests {
             reaped: AtomicBool::new(false),
         });
         let started = Instant::now();
-        let r = tokio::task::spawn_blocking(move || reap(&procs, REAP_GRACE, tails))
+        let r = tokio::task::spawn_blocking(move || reap(&procs, REAP_GRACE, || false, tails))
             .await
             .unwrap();
         let took = started.elapsed();
         let want = "exec: WaitDelay expired before I/O complete".to_string();
-        assert_eq!(r, (Some(want), None));
+        // The grace ended before ffmpeg was collected (the_reaper_matches_go).
+        assert_eq!(r, (Some(want), Some("context canceled".to_string())));
         assert!(took >= WAIT_DELAY && took < WAIT_DELAY + Duration::from_secs(1));
         assert_eq!(tail.bytes(), b"said\n");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(mark.exists(), "the pipe is still open");
         let _ = std::fs::remove_file(&mark);
+    }
+
+    /// Go's reaper over the same scripts (tools/reap-vectors.go): both texts
+    /// and how long it takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_reaper_matches_go() {
+        let vectors = if cfg!(windows) {
+            include_str!("../../tests/reap_go_vectors_windows.txt")
+        } else {
+            include_str!("../../tests/reap_go_vectors_linux.txt")
+        };
+        let mut runs = Vec::new();
+        for line in vectors.lines() {
+            runs.push(tokio::spawn(async move {
+                let f: Vec<&str> = line.split('|').collect();
+                let ms = |s: &str| Duration::from_millis(s.parse().unwrap());
+                let start = |script: &str| {
+                    let (shell, flag) = if cfg!(windows) {
+                        ("cmd", "/C")
+                    } else {
+                        ("sh", "-c")
+                    };
+                    Command::new(shell)
+                        .args([flag, script])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap()
+                };
+                let (mut ff, mut yt) = (start(f[4]), start(f[3]));
+                let tails = [
+                    copy_tail(yt.stderr.take().unwrap(), Tail::new(100)),
+                    copy_tail(ff.stderr.take().unwrap(), Tail::new(100)),
+                ];
+                let procs = Procs {
+                    yt: Mutex::new(yt),
+                    ff: Mutex::new(ff),
+                    reaped: AtomicBool::new(false),
+                };
+                tokio::time::sleep(ms(f[2])).await;
+                let grace = ms(f[1]);
+                let started = Instant::now();
+                let (yt, ff) =
+                    tokio::task::spawn_blocking(move || reap(&procs, grace, || false, tails))
+                        .await
+                        .unwrap();
+                // Windows says why in its own language.
+                let kind = |s: &str| match s.split_once("TerminateProcess: ") {
+                    Some((before, why)) => {
+                        assert!(!why.is_empty() && !why.contains("os error"), "{why}");
+                        before.to_string()
+                    }
+                    None => s.to_string(),
+                };
+                let got = [yt, ff].map(|t| kind(&t.unwrap_or_default()));
+                assert_eq!(got, [kind(f[5]), kind(f[6])], "{line}");
+                let (took, go) = (
+                    started.elapsed().as_secs_f64(),
+                    f[7].parse::<f64>().unwrap(),
+                );
+                assert!((go - 0.1..go + 0.9).contains(&took), "{line}: {took}");
+            }));
+        }
+        assert!(runs.len() >= 4);
+        for run in runs {
+            run.await.unwrap();
+        }
     }
 
     /// What Go prints for a child's end (os.ProcessState.String through
