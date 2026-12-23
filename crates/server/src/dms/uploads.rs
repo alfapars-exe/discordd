@@ -168,14 +168,12 @@ impl Dms {
 
     /// Discard: removes a staged file unless a dm_attachments row names it.
     pub async fn discard(&self, a: &Attachment) {
-        let Ok(mut c) = self.pool.acquire().await else {
-            return;
-        };
-        let referenced =
+        let read =
             sqlx::query_scalar::<_, i32>("SELECT 1 FROM dm_attachments WHERE file_url=$1 LIMIT 1")
                 .bind(&a.file_url)
-                .fetch_optional(&mut *c)
-                .await;
+                .fetch_optional(&self.pool);
+        let limit = std::time::Duration::from_secs(5);
+        let referenced = crate::db::within(limit, sqlx::Error::PoolTimedOut, read).await;
         if !matches!(referenced, Ok(None)) {
             return;
         }

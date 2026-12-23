@@ -17,6 +17,9 @@ use std::sync::LazyLock;
 /// models.MaxMessageLength.
 const MAX_MESSAGE_LENGTH: usize = 999;
 const MAX_E2EE_MENTIONS: usize = 50;
+/// The context of CompleteChannelSend and AttachmentOutcome
+/// (server/handlers/message.go:330,352).
+const PERSIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const NOTIFICATION_PREVIEW_MAX_RUNES: usize = 120;
 
 static USER_MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<@([a-z0-9]+)>").unwrap());
@@ -738,22 +741,24 @@ impl Messages {
     /// becomes ready, then the slots are read onto the message. Errors are
     /// only logged ("deferred to recovery").
     pub async fn complete_send(&self, m: &mut Message) {
-        let result: Result<(), sqlx::Error> = async {
+        let work = async {
             let mut tx = self.pool.begin().await?;
             sqlx::query("UPDATE channel_attachment_jobs SET status='failed',error='attachment preparation interrupted',updated_at=CURRENT_TIMESTAMP WHERE message_id=$1 AND status='preparing'")
                 .bind(&m.id)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("UPDATE channel_delivery_outbox SET ready=TRUE WHERE message_id=$1 AND NOT ready")
-                .bind(&m.id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE channel_delivery_outbox SET ready=TRUE WHERE message_id=$1 AND NOT ready",
+            )
+            .bind(&m.id)
+            .execute(&mut *tx)
+            .await?;
             tx.commit().await?;
             self.wake_delivery();
             let mut conn = self.pool.acquire().await?;
             load_attachment_states(&mut conn, m).await
-        }
-        .await;
+        };
+        let result = crate::db::within(PERSIST_TIMEOUT, sqlx::Error::PoolTimedOut, work).await;
         if result.is_err() {
             eprintln!("ERROR channel send completion deferred to recovery");
             crate::logx::Rec::bare(
@@ -871,14 +876,14 @@ impl Messages {
         } else {
             "failed"
         };
-        let result = sqlx::query("UPDATE channel_attachment_jobs SET status=$1,attachment_id=$2,error=$3,updated_at=CURRENT_TIMESTAMP WHERE message_id=$4 AND file_index=$5 AND status='preparing'")
+        let work = sqlx::query("UPDATE channel_attachment_jobs SET status=$1,attachment_id=$2,error=$3,updated_at=CURRENT_TIMESTAMP WHERE message_id=$4 AND file_index=$5 AND status='preparing'")
             .bind(status)
             .bind(attachment.map(|a| a.id.as_str()))
             .bind(failure)
             .bind(id)
             .bind(index as i32)
-            .execute(&self.pool)
-            .await;
+            .execute(&self.pool);
+        let result = crate::db::within(PERSIST_TIMEOUT, sqlx::Error::PoolTimedOut, work).await;
         if result.is_err() {
             eprintln!("ERROR channel attachment state persistence failed");
             crate::logx::Rec::bare(

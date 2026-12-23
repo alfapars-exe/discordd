@@ -72,7 +72,7 @@ Left:
   `connect_timeout` limits each dial, but one ten second limit covers them
   all, and an address that takes the connection and then says nothing is not
   given up for the next one. Measured with `localhost`, silent on `::1`: Go
-  serves after three starts of ten seconds, Rust ends with
+  serves after 42 seconds, Rust ends with
   `(network_timeout)`. A database host with one address is not affected.
 - **A request with a body that waits over 15 s for a pool connection** before
   its body is read: Rust closes the connection at the 15 s read deadline and
@@ -80,7 +80,14 @@ Left:
   answer any more. The client sees a closed connection in both, three seconds
   apart in the test; a message sent so is stored by Go only. It is the HTTP
   side (`src/linger.rs` and the rate limiter's look at the database), not the
-  pool.
+  pool. The trigger inside hyper was not found, and `pool-conn.mjs` leaves this
+  case out.
+- **Game activity updates and join offers** have five seconds in Go
+  (`server/game_activity_callback_wiring.go:38`,
+  `server/game_join_offer_adapter.go:29`) and no limit here. With no connection
+  free they wait for one; before, ten seconds for each read. Go's
+  `context.WithTimeout` calls and Rust's limits were listed side by side for
+  this, not read pair by pair: another such place is possible.
 - The check of a connection that was idle for over a second has ten seconds;
   in Go the request's context ends it.
 
@@ -198,11 +205,17 @@ Left, small:
   `net/dial.go:18`, the same in Go 1.26 and 1.27). sqlx set none. It keeps the
   LISTEN and ownership connections alive behind a NAT and finds a dead peer in
   about two and a half minutes.
-- **Pool exhausted**: a request waits for a connection as long as it lives; no
-  handler of Go's gives its context a shorter limit, and the server's write
-  deadline is 15 s (`server/main.go:464`). A read or a send that waits 12 s is
-  answered in both; Rust answered 500 after ten. One that waits longer than 15
-  s gets no answer in either (see "Left" for its effect).
+- **Pool exhausted**: a request waits for a connection as long as it lives; the
+  server's write deadline is 15 s (`server/main.go:464`). A read or a send that
+  waits 12 s is answered in both; Rust answered 500 after ten. One that waits
+  longer than 15 s gets no answer in either (see "Left" for its effect).
+  Where Go gives a piece of work a limit of its own, Rust needs one too. Four
+  had none and leaned on the pool's old ten seconds; they have Go's five now
+  (`db::within`): the end of a channel send and its attachment slots
+  (`server/handlers/message.go:330,352`), a DM file that is thrown away
+  (`server/services/dm_upload_service.go:148`) and the reads of the voice
+  moderation events (`server/voice_callback_wiring.go:44`; each read here, the
+  whole event in Go).
 - **Database refuses or is gone**: the request gets its error at once, as in
   database/sql. sqlx tried a refused connection again for ten seconds.
 

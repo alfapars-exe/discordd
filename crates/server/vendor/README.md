@@ -30,8 +30,10 @@ changed in sqlx-core.
 | **Pool.** The wait for a connection to come free has no limit; `acquire_timeout` is for the check of an idle connection and for opening one. Opening is one attempt, whose error goes to the caller, also that of `after_connect`; upstream retries a refused connection until the limit. Both as Go's database/sql. | `src/pool/inner.rs` |
 
 The server's side is `src/pgconn.rs`. `src/pgconfig_tls_tests.rs` fails
-without them. Each row is a commit of its own on `server/w13-pg-trust`; the
-trust rule does not need the others.
+without them. The trust rule is the first commit on `server/w13-pg-trust`
+(`c25fe8ca`) and needs none of the others: stop there to keep it alone. The
+others build on the same copy, so taking the trust rule out and keeping them
+means undoing the first statement of `root_store()` by hand.
 
 ### What it costs
 

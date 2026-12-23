@@ -340,3 +340,26 @@ async fn a_refused_connection_is_not_waited_for() {
     assert!(matches!(refused, Err(sqlx::Error::RowNotFound)));
     assert!(start.elapsed() < limit / 2);
 }
+
+/// Go's own limits stay where it gives a context one, whatever the pool does.
+#[tokio::test]
+async fn work_with_a_limit_of_its_own_does_not_wait_for_the_pool() {
+    let ca = Identity::new("ca", None);
+    let (port, _) = server(&Identity::new("pg", Some(&ca)), &ca).await;
+    let client = Identity::new("u", Some(&ca));
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(target(port, &ca.cert_pem(), &client).options);
+    let _held = pool.acquire().await.unwrap();
+    let audit = crate::audit::Audit::start(pool.clone());
+    let messages = crate::messages::Messages::new(pool.clone(), audit, String::new());
+    let work = async {
+        tokio::join!(
+            messages.attachment_outcome("m", 0, None, "x"),
+            crate::voice::state::bounded_perms(&pool, "u", "c"),
+        )
+        .1
+    };
+    let limit = std::time::Duration::from_secs(8);
+    assert!(tokio::time::timeout(limit, work).await.unwrap().is_err());
+}

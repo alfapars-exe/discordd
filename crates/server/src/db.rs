@@ -31,6 +31,16 @@ pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, sqlx::E
     }
 }
 
+/// `work` under Go's context.WithTimeout: the pool itself waits for a free
+/// connection without a limit. `late` is the deadline's error.
+pub async fn within<T, E>(
+    limit: Duration,
+    late: E,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::time::timeout(limit, work).await.unwrap_or(Err(late))
+}
+
 /// pingPostgresWithRetry: three attempts, the last two only after a failure
 /// that can pass by itself. The error is openPostgres's. (The pool would not
 /// say why it failed: it retries a refused connection until its own timeout.)

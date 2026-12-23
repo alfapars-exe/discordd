@@ -133,7 +133,7 @@ async fn authorized(v: &Voice, actor: &str, target: &str, action: &str) -> bool 
     if state.channel_id.is_empty() {
         return false;
     }
-    let Ok(p) = super::repo::channel_perms(&v.pool, actor, &state.channel_id).await else {
+    let Ok(p) = super::state::bounded_perms(&v.pool, actor, &state.channel_id).await else {
         return false;
     };
     match action {

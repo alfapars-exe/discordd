@@ -368,6 +368,19 @@ pub struct Departure {
     pub channel_empty: bool,
 }
 
+/// services.BroadcastContext, which the hub gives the moderation callbacks
+/// (server/voice_callback_wiring.go:44-68). Here it limits each read.
+const MODERATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn bounded_perms(
+    pool: &sqlx::PgPool,
+    user: &str,
+    channel: &str,
+) -> Result<i64, String> {
+    let read = super::repo::channel_perms(pool, user, channel);
+    crate::db::within(MODERATION_TIMEOUT, "context deadline exceeded".into(), read).await
+}
+
 impl Voice {
     /// voiceService.logError for a moderation permission read: AppLogger.Log
     /// directly (category voice, the actor as the user).
@@ -997,7 +1010,7 @@ impl Voice {
                 "target user is not in a voice channel",
             ));
         };
-        let perms = super::repo::channel_perms(&self.pool, admin, &channel)
+        let perms = bounded_perms(&self.pool, admin, &channel)
             .await
             .map_err(|e| {
                 self.perm_resolve_failed(
@@ -1097,7 +1110,7 @@ impl Voice {
                 "target user is not in a voice channel",
             ));
         };
-        let perms = super::repo::channel_perms(&self.pool, actor, &s.channel_id)
+        let perms = bounded_perms(&self.pool, actor, &s.channel_id)
             .await
             .map_err(|e| {
                 self.perm_resolve_failed(
@@ -1154,7 +1167,8 @@ impl Voice {
             self.user_state(target).map(|s| s.channel_id)
         };
         let read_at = Instant::now();
-        let access = super::repo::token_access(&self.pool, target, target_channel)
+        let read = super::repo::token_access(&self.pool, target, target_channel);
+        let access = crate::db::within(MODERATION_TIMEOUT, sqlx::Error::PoolTimedOut, read)
             .await
             .map_err(|e| {
                 GoError::chain(Sentinel::Internal, format!("load voice move access: {e}"))
@@ -1162,11 +1176,15 @@ impl Voice {
         let (admission, instance, used) = match access {
             Some((a, i, u)) => (Some(a), Some(i), u),
             None => (
-                super::repo::admission(&self.pool, target, target_channel)
-                    .await
-                    .map_err(|e| {
-                        GoError::chain(Sentinel::Internal, format!("load voice move access: {e}"))
-                    })?,
+                crate::db::within(
+                    MODERATION_TIMEOUT,
+                    sqlx::Error::PoolTimedOut,
+                    super::repo::admission(&self.pool, target, target_channel),
+                )
+                .await
+                .map_err(|e| {
+                    GoError::chain(Sentinel::Internal, format!("load voice move access: {e}"))
+                })?,
                 None,
                 0,
             ),
@@ -1216,7 +1234,7 @@ impl Voice {
             let resolve = |channel: String| {
                 let pool = self.pool.clone();
                 let mover = mover.to_string();
-                async move { super::repo::channel_perms(&pool, &mover, &channel).await }
+                async move { bounded_perms(&pool, &mover, &channel).await }
             };
             let _ = source_channel;
             let source_perms = resolve(source.clone()).await.map_err(|e| {
