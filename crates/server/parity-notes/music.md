@@ -120,7 +120,6 @@ Not run: a TURN or TURN/TLS relay (the settings are built, no relay was at hand)
 
 - Twice the STUN binding requests on the subscriber connection. The controlled rtc-ice agent answers every binding request of LiveKit with a request of its own (rtc-ice agent_selector.rs:630-633), besides its keep-alive every 2 s; pion does so only until a pair is selected (ice selection.go:507-515). The review counted 63 against Go's 32 in 53 s on v1.13.11, and 37 against 30 on the publisher connection. Each is a small packet that LiveKit answers; no setting turns them off.
 - The ClientHello. The cipher suites have pion's order, but c02c and c030, its last two, are missing in rtc-dtls; so are four of pion's ten signature algorithms. The curves are P-256, X25519, P-384 where pion begins with X25519, and there is an SNI, `localhost`, where pion sends none. rtc-dtls has no settings for these. The handshake selects the same suite (c02b) and SRTP profile.
-- Nothing tells the engine when webrtc-rs' driver task ends by an error, and its `log` records go nowhere (the server installs no backend). Plan step 12.
 - `a=max-message-size` is 262144, pion's 1073741823. webrtc-rs clamps its setting to 262144 (rtc setting_engine.rs:319-325). The bot sends nothing on the data channels.
 - `a=msid-semantic:WMS *` is missing while no track is there, and `a=cryptex` is missing from audio offers.
 - The order of `a=extmap` and `a=msid` lines. pion's extmap order is a Go map's and changes from run to run.
@@ -130,9 +129,6 @@ Not run: a TURN or TURN/TLS relay (the settings are built, no relay was at hand)
 - The wait for the Leave answer is a fixed 4 ms where Go's window is however long its connections take to close (2.5-4 ms measured). It matters where `stopping` is not set before Disconnect (a failed join or track, music_bot_pipeline.go:60-81): there OnDisconnected starts StopAllForChannel and recoverDisconnectedBot. Both servers race the answer; the odds are close, not equal.
 - A join takes 43-72 ms in Rust and 420-510 ms in Go, on this machine; more than half of Go's lies between the server's offer and its own answer.
 
-### Left for later steps
-
-Recovery (plan 8.6-8.8, step 12), and with it the end of the driver task above. Until it is built, a lost connection ends the way Go's ends when it gives up: OnDisconnected(SIGNAL_CLOSE), then Close.
 
 ## The publication (w13 step 8: lk/track.rs, lk/engine.rs, media.rs)
 
@@ -178,10 +174,10 @@ LiveKit sends silence frames of its own to a subscriber while a published track 
 
 ### Differences for plan section 20
 
-- A write error of the connection does not fail the track. Go's WriteSample returns it (`io: read/write on closed pipe` in the bind vectors) and the track ends with the Error record `pumpOggToTrack: WriteSample failed`, which reaches app_logs; here the packet is dropped and nothing is logged there. Go's side was shown with a fake writer only: with a real connection that was closed in five ways it never came (74,086 writes, "Write errors on the track" below). A connection that breaks by itself is step 12's.
+- A write error of the connection does not fail the track. Go's WriteSample returns it (`io: read/write on closed pipe` in the bind vectors) and the track ends with the Error record `pumpOggToTrack: WriteSample failed`, which reaches app_logs; here the packet is dropped and nothing is logged there. Go's side was shown with a fake writer only: with a real connection that was closed in five ways it never came (74,086 writes, "Write errors on the track" below).
 - Up to 8 packets wait between the pump and the socket. A pause that falls between the write and the hand-over lets one packet out after Pause was answered (`pause_between_write_and_hand_off_lets_one_packet_out`).
 - On Windows, the thread that copies a child's stderr stays while a grandchild holds the pipe. Go closes the pipe 5 s after the exit (WaitDelay, music_bot_pipeline.go:587-588), and so do we on unix (`a_held_stderr_pipe_is_given_up`). The error text and its time are Go's on both.
-- The SSRC is drawn with the track, not with the sender. One track has one sender, so nothing shows.
+- The SSRC is drawn with the publication's sending half, not with the sender. Each publication has one sender, so nothing shows.
 
 ## The listener (w13 step 9: tools/music-audio)
 
@@ -272,7 +268,7 @@ Go reads the key index for every frame (`EncryptFrame`: CurrentKeyIndex, then Ge
 
 ## The failure paths (w13 step 11)
 
-`contract/parity/music-failures.mjs <server-exe> <port> <proxy port> [tools] [connect] [room]` runs 83 steps through a real server and a real LiveKit. The bot reaches LiveKit's signalling through `contract/parity/signal-proxy.mjs`, which logs the messages both ways and can hold, drop or add one; the media goes directly. Each step gives the HTTP answer, the WebSocket frames of a client, the app_logs records with all their metadata, and what the bot asked LiveKit for. LiveKit needs `room.enable_remote_unmute: true`; without it an unmute is answered 412.
+`contract/parity/music-failures.mjs <server-exe> <port> <proxy port> tools connect room` runs 83 steps through a real server and a real LiveKit. The bot reaches LiveKit's signalling through `contract/parity/signal-proxy.mjs`, which logs the messages both ways and can hold, drop or add one; the media goes directly. Each step gives the HTTP answer, the WebSocket frames of a client, the app_logs records with all their metadata, and what the bot asked LiveKit for. LiveKit needs `room.enable_remote_unmute: true`; without it an unmute is answered 412.
 
 ### The tools (group `tools`)
 
@@ -329,6 +325,66 @@ Pending: the last pairs of the finished script are run again on the merged branc
 ### Differences for plan section 20
 
 None new that shows. An offer falls 20 ms after what asks for it, and a refused bot leaves at about that time: before the offer or after it, in either server, so the script does not compare offers there.
+
+## The recovery (w13 step 12: lk/engine.rs, lk/remotes.rs, lk/logs.rs)
+
+What is ported, with its place in server-sdk-go v2.19.0:
+
+- *The worker* (engine.go:841-924, constants :94-96). Ten tries, the n-th after 300 ms times n squared, 60 s at most. A failed resume becomes a full reconnect. Go's `reconnectCount = 0; continue` still runs the loop's increment, so what follows an escalation starts at 1: OnRestarting is not called then, and one try less is left. The sleep does not end with Close.
+- *Resume* (engine.go:926-1029, signaltransport_websocket.go:111-161). The new socket is dialled with `reconnect=1&sid=` and the current token before the old one is closed; a first message that is no ReconnectResponse counts as resumed and is handled by the reader, a Leave fails the resume. Then an ICE restart of the publisher, the wait until connected, and SyncState (room.go:707-782): the subscriber's descriptions, the publication, the four data channels with their stream ids, the tracks without media (`lk/remotes.rs`). The connections still count as connected when the socket alone was lost, so a resume takes a few milliseconds.
+- *Full reconnect* (engine.go:1031-1043). Leave, both connections closed, a new join with the current token. OnRestarted (room.go:1085-1108) publishes the track again while the join response is handled (localparticipant.go:562-593): same cid and encryptor, a new sid and a new SSRC.
+- *Giving up* (engine.go:919-922) reports OnDisconnected(SIGNAL_CLOSE). A Leave with DISCONNECT during a recovery reports twice: once for the Leave, once when the worker ends. The bot is marked as stopping by then, so the second is only a log line.
+- *Above the SDK* (music_bot_service.go, recoverDisconnectedBot): the bot comes back paused, and Resume plays the song from its start.
+
+webrtc-rs alone:
+
+- The task that drives a connection can end by itself, and nothing says so. The end of a data channel's events is taken for it, and a full reconnect is asked for. pion has no such task.
+- A track belongs to one connection and carries its SSRC. `MusicTrack` therefore has a sending half for each publication; packets built for the one before are dropped.
+- webrtc-rs' `log` records go where pion's go: the SDK's default logger is stdr on the standard logger, which pkg/logx writes to stderr as INFO with `via_stdlog=true`. Info, Warn and Error are written, Debug and Trace are not.
+
+### Checks
+
+| Check | What it compares |
+| --- | --- |
+| `the_recovery_worker_matches_go` | the worker's loop against 16 scripts run through the SDK's own (`tools/lk-engine-vectors.go recovery`), and one from the source alone (engine.go:878-884, where the SDK has no hook): every dial, the time before it, every callback |
+| `connection_manager_matches_go` | the state machine, 280 cases |
+| `a_dead_connection_is_replaced_and_the_track_published_again` | the driver's end while a song plays |
+| `tracks_without_media_are_listed` | what SyncState says of the others' tracks |
+| `music-failures.mjs`, group `recovery` | P11, below |
+| `music-failures.mjs`, group `cycles` | thirty faults in one process |
+
+Group `recovery` breaks the connection while a song plays and follows the packets a listener receives along ffmpeg's pages: none twice, none out of order, and the missing ones counted. The bot's UDP passes `signal-proxy.mjs`, which can drop it.
+
+**Result**, 2026-12-23, Windows, Go against Rust on LiveKit v1.9.12 and v1.13.11, each server alone on its LiveKit (both use one room and one bot identity, so two servers on one LiveKit throw each other out). Fourteen steps: v1.13.11 without a difference; v1.9.12 with one in `everyDialRefused`, which was the script's own (it looked for the unheard run by an exact prefix) and is gone in the rerun of that step. Same dials, tokens, SyncState, media sections and mids, callbacks and frames.
+
+| Fault | Go: longest silence, ms | Rust |
+| --- | --- | --- |
+| socket cut, Leave RESUME, new token (resume) | 120-1061 | 60-263 |
+| Leave RECONNECT, resume refused (full reconnect) | 1225-2258 | 1052-1112 |
+| media cut for 3 s / 8 s | 3021-3040 / 8020-8040 | 3020-3040 / 8020 |
+| media cut for 40 s | 47648, 47740 | 47627, 47457 |
+| every dial refused: gives up after | 61249, 61327 | 61347, 61316 |
+| LiveKit paused for 21 s: resumes from | 14.9 s, both back at 22 s | the same |
+
+The redial schedule (ms after the cut, Go): 2, 7, 309, 1513, 4218, 9022, 16526, 27330, 42034, 61239.
+
+Thirty faults in one process, resumes and full reconnects in turn (threads, handles, private MB):
+
+| Server, LiveKit | Before | After 30, 20 s later | Bot gone |
+| --- | --- | --- | --- |
+| Go, v1.9.12 | 22, 335, 72.7 | 26, 399, 77.1 | 26, 370, 77.1 |
+| Go, v1.13.11 | 22, 329, 72.6 | 27, 397, 78.3 | 27, 368, 78.3 |
+| Rust, v1.9.12 | 43, 291, 12.1 | 41, 304, 13.0 | 37, 273, 11.7 |
+| Rust, v1.13.11 | 43, 291, 11.8 | 41, 301, 13.0 | 37, 270, 10.8 |
+
+No page was lost in these four runs, nor in 120 more faults of the Rust server and 60 of Go with a release build running beside them. Two earlier Rust runs, also beside builds, each missed one 20 ms page: one between the publications of `leaveAfterTheResume`, one inside a publication of `cycles`. Neither came back, and those runs did not record the sequence numbers that would tell a packet lost on the way from one never sent; `cycles` prints them now. The cause is open.
+
+### Differences for plan section 20
+
+- The gate shuts up to 2 s sooner when the media is cut: 9.0 s after the cut, Go 11.0 s. Both ask every 2 s whether the peer was silent for 10 s. pion counts every packet (ice candidate_base.go:337); rtc 0.21.5 hands only STUN to its agent (rtc handler/ice.rs:182-233), and LiveKit's answers to it come every 2 s, its RTCP reports every second. The resume starts at 15 s in both.
+- The recovery's own log lines are ours, not the SDK's (`INFO service.musicbot resuming connection... reconnect_count=0`). They are on stderr only, as Go's are.
+- A song that waits behind a shut gate has 188 pages in ffmpeg's pipe on Windows, 13 in Go: the size of the pipe. Nothing is heard of it.
+- The end of the driver task, above.
 
 ## Binary size
 
@@ -392,7 +448,6 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 - **A browser client.** The listener is webrtc-rs (the LiveKit Rust SDK on libwebrtc until w13 step 9), not HiChat's client. It uses the same key derivation and frame format as livekit-client's E2EE worker, and it decrypts Go's frames and Rust's frames alike, but no browser was run.
 - **Linux.** `music-audio.mjs` with the stand-in ffmpeg ("The packets") and the unit tests of the music client and pipeline; not `music-join.mjs`, and no real ffmpeg.
-- **Reconnect and an ICE drop.** Not built for webrtc-rs yet (plan-v2 step 12).
 - **A room close against a LiveKit that has gone away**, the idle leave after 5 minutes, StopAll at shutdown with a live bot. By reading only.
 - **wss:// and LiveKit Cloud.** All runs used ws:// on 127.0.0.1.
 - **Real yt-dlp.** Both servers accept only YouTube URLs and the tests may not reach YouTube.

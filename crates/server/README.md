@@ -30,9 +30,9 @@ of libwebrtc is built or linked, and no C or C++ is compiled for it.
   libwebrtc, webrtc-sys, livekit and opus crates. CI runs it before the
   build (`.github/workflows/rust-server.yml`).
 - **State:** the bot joins, publishes its encrypted track, plays and leaves
-  as Go's does. A lost connection is not resumed yet: the bot is recovered
-  the way Go recovers after its SDK gives up (plan-v2 step 12). What is in
-  place, what was compared and what differs is in `parity-notes/music.md`.
+  as Go's does, and a lost connection is resumed or joined again on the
+  SDK's schedule. What is in place, what was compared and what differs is in
+  `parity-notes/music.md`.
 - **The test tools are a crate of their own**, `tools/music-audio/`
   (stand-ins for yt-dlp and ffmpeg, and a LiveKit listener on the server's own
   `src/music/lk/` modules, compiled in by path). It needs cmake for libopus
