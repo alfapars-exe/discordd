@@ -427,9 +427,11 @@ Each script alone, Go (`hichat-go.exe`) then Rust, on 9740-9773, diffed:
   the wait gives None after 2 s, the fix gives None at the limit and no connection. `do_at`
   alone has no check of its own: the limit on the wait covers what it changes. It shows only
   with a full pool, so no parity script reaches it.
-- **Same shape, not changed**: the link preview's 8 s client (`msgextras/preview.rs`, `do_`
-  inside `spawn_blocking`) still counts from the blocking thread and its wait has no limit of
-  its own. Only a full pool shows it. Found by reading.
+- **Same shape, the link preview's 8 s client** (`msgextras/preview.rs`): it counted from the
+  blocking thread and its wait had no limit of its own. It now counts from the flight's call
+  (`do_at`), and a fetch still queued when the time is up or the flight is cancelled is dropped
+  without a dial (504 PREVIEW_TIMEOUT, cached, as Go's timeout). A fetch that runs keeps its
+  slot until it ends. Test `a_full_blocking_pool_does_not_stretch_the_timeout` in `preview.rs`.
 - **Stale notes**: the paragraph above that kept the one-shot functions in `resend.rs` is
   removed; `w8-ops.md`'s Hetzner proxy, transport-text and socket lines now say what the
   `gohttp` client does; `voice/metrics.rs` points here instead of a `w12-net.md` that does not

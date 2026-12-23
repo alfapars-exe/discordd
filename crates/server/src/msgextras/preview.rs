@@ -20,6 +20,7 @@ use crate::gotime::rfc3339_nano;
 use futures_util::FutureExt;
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
@@ -615,14 +616,38 @@ impl LinkPreviews {
             deadline: Some(deadline),
             cancel: ctx.cancel.clone(),
         };
-        let fetched = tokio::task::spawn_blocking(move || {
-            if youtube {
-                fetch_youtube_oembed(&client, &oembed, &k, &fetch_ctx)
-            } else {
-                fetch_and_parse(&client, &k, &p, &fetch_ctx)
+        // Go's worker calls Do at once. A fetch still queued for the
+        // blocking pool when the flight is cancelled or its time is up
+        // never runs; one that runs ends through its own context, and its
+        // slot is held until it has.
+        let start = Instant::now();
+        let limit = (start + client.timeout()).min(deadline);
+        // Taken once: by the pool's thread as it starts, or by the flight
+        // that gives up first. Aborting is not enough: the handle of an
+        // aborted task resolves only when a thread takes it off the queue.
+        let taken = Arc::new(AtomicBool::new(false));
+        let mine = taken.clone();
+        let mut job = tokio::task::spawn_blocking(move || {
+            if mine.swap(true, Ordering::AcqRel) {
+                return Err(FetchErr::Timeout); // nobody waits for this
             }
-        })
-        .await;
+            if youtube {
+                fetch_youtube_oembed(&client, &oembed, &k, &fetch_ctx, start)
+            } else {
+                fetch_and_parse(&client, &k, &p, &fetch_ctx, start)
+            }
+        });
+        let early = tokio::select! {
+            r = &mut job => Some(r),
+            () = ctx.done() => None,
+            () = tokio::time::sleep_until(limit.into()) => None,
+        };
+        let fetched = match early {
+            Some(r) => r,
+            // Never started; a cancelled flight is told apart below.
+            None if !taken.swap(true, Ordering::AcqRel) => Ok(Err(FetchErr::Timeout)),
+            None => job.await,
+        };
         let fetched = match fetched {
             Ok(r) => r,
             // The worker's panic is the flight's.
@@ -662,13 +687,14 @@ fn fetch_youtube_oembed(
     base: &[u8],
     original: &[u8],
     ctx: &gohttp::Ctx,
+    start: Instant,
 ) -> fetch::FetchResult<Preview> {
     let mut endpoint = base.to_vec();
     endpoint.extend(b"?url=");
     endpoint.extend(gourl::query_escape(original));
     endpoint.extend(b"&format=json");
     let url = fetch::request_url(&endpoint)?;
-    let resp = client.get(&url, &[("Accept", b"application/json")], ctx)?;
+    let resp = client.get(&url, &[("Accept", b"application/json")], ctx, start)?;
     if resp.status != 200 {
         return Err(FetchErr::Upstream(format!("oembed HTTP {}", resp.status)));
     }
@@ -718,6 +744,7 @@ fn fetch_and_parse(
     normalized: &[u8],
     parsed: &Url,
     ctx: &gohttp::Ctx,
+    start: Instant,
 ) -> fetch::FetchResult<Preview> {
     let url = fetch::request_url(normalized)?;
     let resp = client.get(
@@ -731,6 +758,7 @@ fn fetch_and_parse(
             ("Accept-Language", b"en-US,en;q=0.9"),
         ],
         ctx,
+        start,
     )?;
     if resp.status != 200 {
         return Err(FetchErr::Upstream(format!("HTTP {}", resp.status)));
@@ -823,7 +851,13 @@ mod tests {
     fn run(url: &str) -> fetch::FetchResult<Preview> {
         let parsed = gourl::parse(url.as_bytes()).unwrap();
         let key = parsed.string();
-        fetch_and_parse(&Client::for_test(), &key, &parsed, &within(8000))
+        fetch_and_parse(
+            &Client::for_test(),
+            &key,
+            &parsed,
+            &within(8000),
+            Instant::now(),
+        )
     }
 
     fn within(ms: u64) -> gohttp::Ctx {
@@ -894,6 +928,53 @@ mod tests {
         assert_eq!((pending(), svc.sem.available_permits()), (0, 4));
         // Cancelled: nothing was cached.
         assert!(writes.lock().unwrap().is_empty());
+    }
+
+    /// The client's timeout counts from the flight's own call: a fetch the
+    /// blocking pool has no thread for times out as Go's would, is cached
+    /// as a failure and never dials.
+    #[test]
+    fn a_full_blocking_pool_does_not_stretch_the_timeout() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = dials.clone();
+            let dial: Arc<gohttp::DialFn> = Arc::new(move |_: &[u8], _: &[u8], _: &gohttp::Ctx| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(gohttp::Cause::new("dial tcp: refused"))
+            });
+            let (mut svc, writes) = without_db(dial.clone());
+            Arc::get_mut(&mut svc).unwrap().client =
+                Client::with_dial(dial, Duration::from_millis(300));
+            // The one blocking thread is taken for two seconds.
+            let busy = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(2)));
+            let start = Instant::now();
+            let out = svc.get(b"http://example.test/queued").await;
+            let took = start.elapsed();
+            assert_eq!(out, Err(timed_out()), "after {took:?}");
+            assert!(
+                took >= Duration::from_millis(300) && took < Duration::from_millis(1500),
+                "{took:?}"
+            );
+            assert_eq!(writes.lock().unwrap().len(), 1, "the failure is cached");
+            assert_eq!(svc.sem.available_permits(), 4);
+            // The pool runs in order: the abandoned fetch has had its turn.
+            busy.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0);
+            // With the pool free the same service dials.
+            let out = svc.get(b"http://example.test/free").await;
+            assert!(
+                matches!(out, Err(PreviewErr::Failure { status: 502, .. })),
+                "{out:?}"
+            );
+            assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
     }
 
     /// The worker's records carry the first requester's request id
@@ -1041,6 +1122,7 @@ mod tests {
             &gourl::parse(url.as_bytes()).unwrap(),
             &[],
             &within(8000),
+            Instant::now(),
         ) {
             Err(FetchErr::Blocked(m)) => m,
             Err(other) => panic!("{url}: {other:?}"),
@@ -1069,6 +1151,7 @@ mod tests {
             base.as_bytes(),
             b"https://youtu.be/x?a=1&b=2",
             &within(8000),
+            Instant::now(),
         )
     }
 
@@ -1113,7 +1196,13 @@ mod tests {
             std::thread::sleep(Duration::from_secs(3));
         });
         let parsed = gourl::parse(format!("http://127.0.0.1:{port}/").as_bytes()).unwrap();
-        let r = fetch_and_parse(&Client::for_test(), &parsed.string(), &parsed, &within(500));
+        let r = fetch_and_parse(
+            &Client::for_test(),
+            &parsed.string(),
+            &parsed,
+            &within(500),
+            Instant::now(),
+        );
         assert_eq!(r, Err(FetchErr::Timeout));
     }
 

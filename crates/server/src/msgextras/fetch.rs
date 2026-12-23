@@ -243,10 +243,23 @@ impl Client {
         client
     }
 
-    /// client.Do(GET url) under the flight's context.
-    pub fn get(&self, url: &Url, headers: &[(&str, &[u8])], ctx: &Ctx) -> FetchResult<Response> {
+    /// The client's own limit on one call (http.Client.Timeout).
+    pub fn timeout(&self) -> Duration {
+        self.http.timeout.unwrap_or(TIMEOUT)
+    }
+
+    /// client.Do(GET url) under the flight's context, called at `start`:
+    /// the client's timeout counts from there, not from when the blocking
+    /// pool ran the call (gohttp::Client::do_at).
+    pub fn get(
+        &self,
+        url: &Url,
+        headers: &[(&str, &[u8])],
+        ctx: &Ctx,
+        start: std::time::Instant,
+    ) -> FetchResult<Response> {
         self.http
-            .do_(gohttp::Request::get(url.clone(), headers), ctx)
+            .do_at(gohttp::Request::get(url.clone(), headers), ctx, start)
             .map_err(|e| classify(&e.cause))
     }
 }
