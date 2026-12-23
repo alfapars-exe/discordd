@@ -9,7 +9,7 @@ file plus the lines marked `HiChat:`; its licence files stay with it.
 - Upstream checksum (`Cargo.lock` before the change):
   `05b44e85bf579a8eeb4ceaa77a3a523baf2bf0e9bac7e40f405d537b5d2d5ccb`
 - Licence: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`)
-- Size of the patch: 8 files, +195 -54 (`git diff --stat`); the trust rule
+- Size of the patch: 8 files, +212 -61 (`git diff --stat`); the trust rule
   alone 3 files, +36 -13
 
 ### Why
@@ -29,7 +29,7 @@ changed in sqlx-core.
 | **No client certificate.** An empty certificate with an empty key is none. Upstream takes `PGSSLCERT` and `PGSSLKEY` where it is given none, and has no way to clear them. | `src/net/tls/tls_rustls.rs` |
 | **Dial.** `connect_tcp` calls a function of the server's (`DIAL`), which applies the DSN's `connect_timeout`, `TCP_NODELAY` and Go's keep-alive. | `src/net/socket/mod.rs`, `src/net/mod.rs`, `src/rt/mod.rs` |
 | **Pool.** `acquire_timeout` is for the check of an idle connection and for opening one. The wait for a connection to come free has its own limit, `WAIT_LIMIT`, 30 seconds; Go has none there but the request's context (`parity-notes/w13-pg-pem.md`, "The wait for a connection"). Opening is one attempt, whose error goes to the caller, also that of `after_connect`; upstream retries a refused connection until the limit. That is as in Go's database/sql. | `src/pool/inner.rs` |
-| **Cut statements.** A connection that comes back to the pool while its statement still runs has one second to answer (`RETURN_LIMIT`); upstream waits for good and keeps its place taken. Then the pool gives the place up and hands the connection to the server's function (`on_abandoned`), which cancels the statement and closes it. The function finds the backend's id in the connection's `tag`, a number that `after_connect` may set and that stays with the connection (`parity-notes/w13-limits.md`). | `src/pool/connection.rs`, `src/pool/options.rs`, `src/pool/inner.rs` |
+| **Cut statements.** A connection that comes back to the pool while its statement still runs has one second to answer (`RETURN_LIMIT`); upstream waits for good and keeps its place taken. Then the pool gives the place up and hands the connection to the server's function (`on_abandoned`), which cancels the statement and closes it. The function finds the backend in the connection's `tag`, two numbers that `after_connect` may set and that stay with the connection. Every close that holds a place has a limit (`bounded`); upstream's have none, and over TLS `close_hard()` can wait for good (`parity-notes/w13-limits.md`). | `src/pool/connection.rs`, `src/pool/options.rs`, `src/pool/inner.rs` |
 
 The server's side is `src/pgconn.rs`, and `src/pgroots.rs` for the rules for a
 CA. `src/pgconfig_tls_tests.rs` fails without them. The trust rule is the first commit on `server/w13-pg-trust`

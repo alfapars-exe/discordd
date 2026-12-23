@@ -6,6 +6,7 @@ use super::*;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use sqlx::Connection;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -191,10 +192,25 @@ async fn server(identity: &Identity, client_ca: &Identity) -> (u16, Seen) {
                     .await
                     .ok()?;
                 // And ready again after whatever comes: a ping.
-                // Terminate ends it.
+                // Terminate ends it. The statement "deadlock" fails only
+                // once the client asks again, and then the server has said
+                // everything in one go.
                 let mut message = [0; 1024];
-                while tls.read(&mut message).await.ok()? > 0 && message[0] != b'X' {
-                    tls.write_all(b"Z\0\0\0\x05I").await.ok()?;
+                let mut deadlock = false;
+                loop {
+                    let n = tls.read(&mut message).await.ok()?;
+                    let message = &message[..n];
+                    if n == 0 || message[0] == b'X' {
+                        break;
+                    }
+                    deadlock |= message.windows(8).any(|w| w == b"deadlock");
+                    if !deadlock {
+                        tls.write_all(b"Z\0\0\0\x05I").await.ok()?;
+                    } else if message.ends_with(b"S\0\0\0\x04") {
+                        let error = b"E\0\0\0\x18SERROR\0C40P01\0Mcut\0\0";
+                        let ready = b"Z\0\0\0\x05IZ\0\0\0\x05I";
+                        tls.write_all(&[&error[..], ready].concat()).await.ok()?;
+                    }
                 }
                 Some(())
             });
@@ -246,6 +262,27 @@ async fn only_the_given_authorities_are_trusted() {
     // Without a CA upstream's rule stays. This server always gives one.
     let store = sqlx::__rt::root_store(None).await.unwrap();
     assert_eq!(store.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+}
+
+/// A statement that was cut off and then ends with an error by itself: its
+/// connection is closed, and its place in the pool is free again. Over TLS
+/// that close waits for the server, which has nothing more to say.
+#[tokio::test]
+async fn a_cut_statement_that_fails_gives_its_place_back() {
+    let ca = Identity::new("ca", None);
+    let client = Identity::new("u", Some(&ca));
+    let (port, _) = server(&Identity::new("pg", Some(&ca)), &ca).await;
+    let options = target(port, &ca.cert_pem(), &client).options;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(options);
+    let mut conn = pool.acquire().await.unwrap();
+    let statement = sqlx::raw_sql("deadlock").execute(&mut *conn);
+    let cut = tokio::time::timeout(Duration::from_millis(200), statement).await;
+    assert!(cut.is_err());
+    drop(conn);
+    let again = tokio::time::timeout(Duration::from_secs(20), pool.acquire()).await;
+    again.expect("the place").unwrap();
 }
 
 #[tokio::test]

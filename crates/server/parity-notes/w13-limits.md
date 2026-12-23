@@ -48,7 +48,13 @@ took a place in the pool until the lock was gone. The patched pool now waits
 one second (`RETURN_LIMIT`, `vendor/README.md`), gives the place up and hands
 the connection to `export/pgcancel.rs`, which cancels the statement on the
 server and closes it, as pgx's asyncClose does. This is in the pool and not at
-the call sites, so no place can be forgotten.
+the call sites, so no place can be forgotten. A statement that fails by itself
+within that second leaves a connection the pool closes; every close that holds
+a place has a limit too (one second for a broken connection, else five), since
+over TLS it could wait for a server that has nothing more to say.
+
+The cancel names the backend by its id and its start time, so that it cannot
+hit another session that has the id after a restart of the server.
 
 The voice access recheck reads the permissions of a channel in three
 statements whatever the number of its sessions (`bulk_perms`, Go's
@@ -74,6 +80,8 @@ A pool wait that ran out is now logged as `context deadline exceeded`
 | the AFK sweep's 10 s (`voice_lifecycle.go:856`): the read in flight fails, the users found so far are still removed | the pass is dropped (`voice/lifecycle.rs`) | they are removed by the next pass, 30 s later |
 | the 10 s of a server mute attempt (`voice_lifecycle.go:597`) are logged by the call in flight | dropped silently when muting; retried alike when unmuting | log only |
 | pgx cancels a statement on the server and closes its connection the moment its limit passes | the same a second later where the limit is a plain timeout or the request was dropped (below); at once in the session writer and the workers (`export/pgcancel.rs`) | for that second the statement can still succeed although it was reported as failed, and it keeps its place in the pool |
+| pgx keeps a connection whose answer is slow, and does not test one that is given back | one that takes more than a second to answer when it is given back is closed: a statement cut off and a slow link look the same (`RETURN_LIMIT`) | on a stalled link or an overloaded database, connections are closed that Go keeps. Each has its replacement, and a third for the cancel, for up to 15 s: up to three sessions for one place. Not capped: a cap would leave statements running |
+| a CancelRequest needs no free session on the server | the cancel is a session (`export/pgcancel.rs`) | on a server that is full it is not sent; the process log then says `statement cut off but not cancelled on the server` with a category, and the statement runs until it ends by itself |
 | the permission for a server mute or a disconnect is read holding `s.mu` (`voice_admin.go:51,831`) | read without the lock, then checked against the session, channel and generation; a target that moved is checked again in the new channel (`lock_permitted`) | none: the same answers, inside the same five seconds |
 | `queue_wake.go`: a lost LISTEN connection is opened again after the back-off, 1 s doubling to 32 s | sqlx opens it at once, then the same back-off (`hub/waker.rs`) | a little sooner |
 | the pool wait: the request's context | 30 s (`WAIT_LIMIT`; `w13-pg-pem.md`) | |
@@ -158,7 +166,11 @@ listeners of a pin, a cosmetics broadcast, the mails, a removal and a mute, the
 session writer, the stop of the audit and of the application log. The animated
 image has a test with a deadline already past. With `HICHAT_E2E_POSTGRES_DSN`
 set, against PostgreSQL 18: cut statements and a locked `app_logs` leave the
-pool whole and nothing on the server; three statements for a channel of 41; a
-target that moves while its permission is read. Without it those pass unrun. The missed ticks and the two new
+pool whole and nothing on the server; a cancel spares a backend with the same
+id; three statements for a channel of 41; a target that moves while its
+permission is read, for a deafen and a disconnect; a recheck in a pool of one.
+Without it those pass unrun: `.github/workflows/rust-server.yml` starts
+PostgreSQL with `scripts/start-e2e-postgres.sh` and fails when the variable is
+missing. The missed ticks and the two new
 log records have none. The stalls themselves were not replayed on the Go
 server.

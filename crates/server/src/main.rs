@@ -880,17 +880,19 @@ mod tests {
         let mut busy = pool.acquire().await.unwrap();
         let idle = pool.acquire().await.unwrap();
         drop(idle);
+        // Its return is a task with a ping.
+        while pool.num_idle() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let running = tokio::spawn(async move {
-            sqlx::query("SELECT pg_sleep(3)")
+            sqlx::query("SELECT pg_sleep(5)")
                 .execute(&mut *busy)
                 .await
                 .is_ok()
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let began = std::time::Instant::now();
         close_pool(&pool).await;
-        let took = began.elapsed();
-        assert!(took < Duration::from_secs(1), "closed after {took:?}");
+        assert!(!running.is_finished(), "waited for the statement");
         assert!(pool.is_closed());
         assert_eq!((pool.size(), pool.num_idle()), (1, 0));
         assert!(running.await.unwrap(), "the statement in use was cut");

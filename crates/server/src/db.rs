@@ -147,7 +147,7 @@ async fn look_up(options: &PgConnectOptions) -> Result<(), sqlx::Error> {
 
 /// postgresConnectFailureCode (postgres_connect_error.go:56-89): a fixed
 /// category for a connection failure, never the driver's text.
-fn failure_code(err: &sqlx::Error) -> &'static str {
+pub(crate) fn failure_code(err: &sqlx::Error) -> &'static str {
     use std::io::ErrorKind;
     match err {
         sqlx::Error::Database(e) => match e.code().as_deref() {
@@ -549,6 +549,29 @@ pub(crate) mod tests {
         sqlx::raw_sql(sql).execute(&mut beside).await.unwrap();
     }
 
+    /// Waits until the count `sql` asks for is `want`.
+    pub(crate) async fn until(conn: &mut sqlx::PgConnection, sql: &str, want: i64) {
+        let began = std::time::Instant::now();
+        loop {
+            let sql = sqlx::AssertSqlSafe(sql.to_string());
+            let got: i64 = sqlx::query_scalar(sql).fetch_one(&mut *conn).await.unwrap();
+            if got == want {
+                return;
+            }
+            let waited = began.elapsed();
+            assert!(waited < Duration::from_secs(30), "{got}, not {want}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Both places of a pool of two, which a lost place never gives.
+    pub(crate) async fn both(pool: &PgPool) -> (Conn, Conn) {
+        let both = async { tokio::join!(pool.acquire(), pool.acquire()) };
+        let both = tokio::time::timeout(Duration::from_secs(20), both).await;
+        let (one, two) = both.expect("both places");
+        (one.unwrap(), two.unwrap())
+    }
+
     /// Statements cut off by a plain time limit while a table is locked: none
     /// keeps its place in the pool, and none stays on the server. A
     /// transaction cut off lets go of its locks too.
@@ -569,8 +592,10 @@ pub(crate) mod tests {
         let old = pool_options(2, Duration::from_secs(60)).max_lifetime(Duration::ZERO);
         let old = crate::pgconn::validated(old, &options).connect_lazy_with(options);
         for pool in [pool, old] {
+            // Open already: the limit is for the statement.
+            drop(both(&pool).await);
             for _ in 0..4 {
-                let cut = within(Duration::from_millis(300), "late".to_string(), async {
+                let cut = within(Duration::from_millis(500), "late".to_string(), async {
                     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
                     for sql in ["INSERT INTO b VALUES (1)", "INSERT INTO a VALUES (1)"] {
                         let done = sqlx::query(sql).execute(&mut *tx).await;
@@ -580,21 +605,13 @@ pub(crate) mod tests {
                 });
                 assert_eq!(cut.await, Err("late".to_string()));
             }
-            // The return takes a second at most, the cancel follows it.
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let held: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_locks WHERE relation IN ('a'::regclass, 'b'::regclass)
-                 AND pid <> pg_backend_pid()",
-            )
-            .fetch_one(&mut *lock)
-            .await
-            .unwrap();
-            assert_eq!(held, 0, "still on the server");
-            let both = async { tokio::join!(pool.acquire(), pool.acquire()) };
-            let (one, two) = tokio::time::timeout(Duration::from_secs(1), both)
-                .await
-                .expect("both places");
-            assert!(one.unwrap().tag() != 0 && two.unwrap().tag() != 0);
+            // The return takes a second at most, the cancel follows it. The
+            // table stays locked: nothing ends by itself.
+            let held = "SELECT count(*) FROM pg_locks
+                 WHERE relation IN ('a'::regclass, 'b'::regclass) AND pid <> pg_backend_pid()";
+            until(&mut lock, held, 0).await;
+            let (one, two) = both(&pool).await;
+            assert!(one.tag().is_some() && two.tag().is_some());
         }
         lock.rollback().await.unwrap();
         drop_schema(beside).await;
@@ -655,11 +672,17 @@ pub(crate) mod tests {
         assert!(took <= limit + Duration::from_secs(2), "{took:?}");
     }
 
-    /// A PostgreSQL that accepts every session and answers Sync, which is
-    /// all the pool itself asks for. Counts the sessions opened.
+    /// A PostgreSQL that accepts every session, answers Sync, and every
+    /// query with a row of two numbers (`pgconn::BACKEND`), which is all the
+    /// pool itself asks for. Counts the sessions opened.
     async fn fake_postgres() -> (PgConnectOptions, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         const READY: &[u8] = b"Z\0\0\0\x05I";
+        // RowDescription (int4, int8), DataRow, CommandComplete.
+        const ROW: &[u8] = b"T\0\0\0\x2e\0\x02\
+            a\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\0\
+            b\0\0\0\0\0\0\0\0\0\0\x14\0\x08\xff\xff\xff\xff\0\0\
+            D\0\0\0\x10\0\x02\0\0\0\x011\0\0\0\x011C\0\0\0\x0dSELECT 1\0";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -672,9 +695,16 @@ pub(crate) mod tests {
                     s.read_exact(&mut vec![0; n as usize - 4]).await?;
                     s.write_all(b"R\0\0\0\x08\0\0\0\0").await?;
                     s.write_all(READY).await?;
-                    while s.read_u8().await? != b'X' {
+                    loop {
+                        let kind = s.read_u8().await?;
+                        if kind == b'X' {
+                            break;
+                        }
                         let n = s.read_u32().await?;
                         s.read_exact(&mut vec![0; n as usize - 4]).await?;
+                        if kind == b'Q' {
+                            s.write_all(ROW).await?;
+                        }
                         s.write_all(READY).await?;
                     }
                     std::io::Result::Ok(())

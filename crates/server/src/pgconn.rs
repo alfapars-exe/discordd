@@ -11,7 +11,6 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpSocket, TcpStream};
@@ -58,11 +57,19 @@ pub async fn validate(
     ask(settings(options.get_host(), options.get_port()), conn).await
 }
 
+/// A backend: its process id, and when it started in microseconds. The id
+/// alone may be another's after a restart of the server.
+pub type Backend = (i32, i64);
+
+/// The connection's own `Backend`.
+pub const BACKEND: &str = "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint \
+     FROM pg_stat_activity WHERE pid = pg_backend_pid()";
+
 /// The same for every connection of a pool with `options`. Each also learns
-/// its backend's id (its tag), and one that comes back to the pool with a
+/// its backend (its tag), and one that comes back to the pool with a
 /// statement still running is closed as pgx closes it (`export/pgcancel.rs`).
 ///
-/// The id is kept, so the backend must be the connection's own: a pooler
+/// The backend is kept, so the backend must be the connection's own: a pooler
 /// that lends one per transaction could cancel somebody else's statement. No
 /// server runs behind one, its ownership is a lock of the session
 /// (`owner.rs`).
@@ -72,17 +79,23 @@ pub fn validated(pool: PgPoolOptions, options: &PgConnectOptions) -> PgPoolOptio
     pool.after_connect(move |conn, meta| {
         Box::pin(async move {
             ask(settings, conn).await?;
-            // Without it a statement is only abandoned.
-            let id = sqlx::raw_sql("SELECT pg_backend_pid()").fetch_one(conn);
-            if let Ok(pid) = id.await.and_then(|row| row.try_get(0)) {
-                meta.tag.store(pid, Ordering::Relaxed);
+            let row = sqlx::raw_sql(BACKEND).fetch_one(conn).await;
+            match row.and_then(|row| Ok((row.try_get(0)?, row.try_get(1)?))) {
+                Ok(backend) => {
+                    let _ = meta.tag.set(backend);
+                    Ok(())
+                }
+                // A server that will not say: a statement cut off is then
+                // abandoned without a cancel.
+                Err(sqlx::Error::Database(_)) => Ok(()),
+                // The connection is of no use.
+                Err(e) => Err(e),
             }
-            Ok(())
         })
     })
     .on_abandoned(move |conn, meta| {
-        let pid = Some(meta.tag.load(Ordering::Relaxed)).filter(|pid| *pid != 0);
-        crate::export::pgcancel::close_in_background(options.clone(), conn, pid);
+        let backend = meta.tag.get().copied();
+        crate::export::pgcancel::close_in_background(options.clone(), conn, backend);
     })
 }
 

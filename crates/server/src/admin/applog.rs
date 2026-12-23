@@ -834,6 +834,8 @@ mod tests {
             };
             flush(&log.inner, vec![pending], WRITE_TIMEOUT).await;
         };
+        // Open already: the limit of a write is for the statement.
+        drop(crate::db::tests::both(&pool).await);
         write().await;
         let mut lock = beside.begin().await.unwrap();
         let sql = "LOCK TABLE app_logs";
@@ -842,10 +844,10 @@ mod tests {
             write().await;
         }
         assert_eq!(log.inner.counters.write_failures.load(Ordering::SeqCst), 3);
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let both = async { tokio::join!(pool.acquire(), pool.acquire()) };
-        let both = tokio::time::timeout(Duration::from_secs(1), both).await;
-        drop(both.expect("both places"));
+        let waiting = "SELECT count(*) FROM pg_locks
+             WHERE relation = 'app_logs'::regclass AND NOT granted";
+        crate::db::tests::until(&mut lock, waiting, 0).await;
+        drop(crate::db::tests::both(&pool).await);
         lock.rollback().await.unwrap();
         write().await;
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM app_logs")

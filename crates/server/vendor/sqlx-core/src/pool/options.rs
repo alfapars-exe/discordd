@@ -130,8 +130,8 @@ pub struct PoolConnectionMetadata {
     /// For other callbacks, this is [`Duration::ZERO`].
     pub idle_for: Duration,
 
-    /// HiChat: zero until a callback sets it; it stays with the connection.
-    pub tag: Arc<std::sync::atomic::AtomicI32>,
+    /// HiChat: empty until a callback sets it; it stays with the connection.
+    pub tag: Arc<std::sync::OnceLock<(i32, i64)>>,
 }
 
 impl<DB: Database> Default for PoolOptions<DB> {

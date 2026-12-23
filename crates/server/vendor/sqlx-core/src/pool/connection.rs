@@ -1,8 +1,7 @@
 use std::fmt::{self, Debug, Formatter};
 use std::future::{self, Future};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicI32, Ordering}; // HiChat: for `tag`
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock}; // HiChat: OnceLock, for `tag`
 use std::time::{Duration, Instant};
 
 use crate::sync::AsyncSemaphoreReleaser;
@@ -21,6 +20,20 @@ const CLOSE_ON_DROP_TIMEOUT: Duration = Duration::from_secs(5);
 /// place in the pool until then.
 const RETURN_LIMIT: Duration = Duration::from_secs(1);
 
+/// HiChat: the closes of a `Floating` hold a place in the pool, so each has a
+/// limit; past it the socket is dropped. Over TLS the flush in a
+/// `close_hard()` with nothing to send waits for the server to speak, which
+/// one that has said everything never does.
+async fn bounded(limit: Duration, close: impl Future<Output = Result<(), Error>>) {
+    match crate::rt::timeout(limit, close).await {
+        Ok(Ok(())) => (),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "error occurred while closing the pool connection");
+        }
+        Err(_) => tracing::debug!("closing the pool connection took too long"),
+    }
+}
+
 /// A connection managed by a [`Pool`][crate::pool::Pool].
 ///
 /// Will be returned to the pool on-drop.
@@ -33,7 +46,7 @@ pub struct PoolConnection<DB: Database> {
 pub(super) struct Live<DB: Database> {
     pub(super) raw: DB::Connection,
     pub(super) created_at: Instant,
-    pub(super) tag: Arc<AtomicI32>, // HiChat: PoolConnectionMetadata::tag
+    pub(super) tag: Arc<OnceLock<(i32, i64)>>, // HiChat: PoolConnectionMetadata::tag
 }
 
 pub(super) struct Idle<DB: Database> {
@@ -131,9 +144,8 @@ impl<DB: Database> PoolConnection<DB> {
     }
 
     /// HiChat: `PoolConnectionMetadata::tag`.
-    pub fn tag(&self) -> i32 {
-        let live = self.live.as_ref().expect(EXPECT_MSG);
-        live.tag.load(Ordering::Relaxed)
+    pub fn tag(&self) -> Option<(i32, i64)> {
+        self.live.as_ref().expect(EXPECT_MSG).tag.get().copied()
     }
 
     fn take_live(&mut self) -> Live<DB> {
@@ -258,7 +270,7 @@ impl<DB: Database> Floating<DB, Live<DB>> {
     pub fn new_live(
         conn: DB::Connection,
         guard: DecrementSizeGuard<DB>,
-        tag: Arc<AtomicI32>,
+        tag: Arc<OnceLock<(i32, i64)>>,
     ) -> Self {
         Self {
             inner: Live {
@@ -360,13 +372,13 @@ impl<DB: Database> Floating<DB, Live<DB>> {
 
     pub async fn close(self) {
         // This isn't used anywhere that we care about the return value
-        let _ = self.inner.raw.close().await;
+        bounded(CLOSE_ON_DROP_TIMEOUT, self.inner.raw.close()).await; // HiChat: bounded
 
         // `guard` is dropped as intended
     }
 
     pub async fn close_hard(self) {
-        let _ = self.inner.raw.close_hard().await;
+        bounded(RETURN_LIMIT, self.inner.raw.close_hard()).await; // HiChat: bounded
     }
 
     pub fn detach(self) -> DB::Connection {
@@ -413,14 +425,12 @@ impl<DB: Database> Floating<DB, Idle<DB>> {
     }
 
     pub async fn close(self) -> DecrementSizeGuard<DB> {
-        if let Err(error) = self.inner.live.raw.close().await {
-            tracing::debug!(%error, "error occurred while closing the pool connection");
-        }
+        bounded(CLOSE_ON_DROP_TIMEOUT, self.inner.live.raw.close()).await; // HiChat: bounded
         self.guard
     }
 
     pub async fn close_hard(self) -> DecrementSizeGuard<DB> {
-        let _ = self.inner.live.raw.close_hard().await;
+        bounded(RETURN_LIMIT, self.inner.live.raw.close_hard()).await; // HiChat: bounded
 
         self.guard
     }
