@@ -354,7 +354,10 @@ the base's `canceled_text` and `diagnostics_canceled_text`, both abandonment tes
   behind a wrapper, gives either `context deadline exceeded` or
   `net/http: request canceled while waiting for connection`, with or without the suffix,
   from the same binary.
-- **`LIVEKIT_INSECURE_TLS`** is not ported: the metrics clients always verify.
+- **`LIVEKIT_INSECURE_TLS`** is deliberately not ported (the owner's decision, 2026-12-23):
+  the metrics clients always verify the certificate and the variable has no effect. An
+  installation that sets it for a self-signed LiveKit certificate gets no metrics from that
+  instance; it needs a certificate the server trusts.
 - **The read slices on Windows** rely on a receive that timed out (`SO_RCVTIMEO`) being
   usable again, which Winsock's documentation leaves undefined. In practice the receive is
   retried as it is; Linux, the production target, needs no slices for the cancel (a shutdown

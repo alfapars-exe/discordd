@@ -187,8 +187,8 @@ pub struct InstanceMetrics {
 /// one: no proxy, no ALPN (a TLS configuration of one's own leaves HTTP/2
 /// off), no dial or handshake limit of its own (the zero net.Dialer's
 /// fifteen-second keep-alive), kept connections with no idle limit, gzip
-/// asked for and undone. LIVEKIT_INSECURE_TLS is not ported: the
-/// certificate is always verified (parity-notes/w9-outbound.md, "w13").
+/// asked for and undone. LIVEKIT_INSECURE_TLS is deliberately not
+/// ported: the certificate is always verified (parity-notes/w9-outbound.md, "w13").
 fn client(timeout: Duration) -> gohttp::Client {
     static ADMIN: OnceLock<Arc<gohttp::Transport>> = OnceLock::new();
     static COLLECTOR: OnceLock<Arc<gohttp::Transport>> = OnceLock::new();
