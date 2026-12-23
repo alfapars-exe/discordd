@@ -891,6 +891,7 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "webrtc",
+ "x509-parser",
 ]
 
 [[package]]

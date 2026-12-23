@@ -33,10 +33,52 @@ struct Identity {
     pkcs8: Vec<u8>,
 }
 
+/// What a certificate says besides its names and its key.
+#[derive(Clone)]
+struct Terms {
+    v3: bool,
+    /// From and to, as UTCTime.
+    validity: [&'static str; 2],
+    extensions: Vec<Vec<u8>>,
+}
+
+const ALWAYS: [&str; 2] = ["200101000000Z", "491231235959Z"];
+
+/// The extension 2.5.29.`id`.
+fn extension(id: u8, critical: bool, value: &[u8]) -> Vec<u8> {
+    let critical: &[u8] = if critical { &[1, 1, 0xff] } else { &[] };
+    let oid = [0x06, 3, 0x55, 0x1d, id];
+    der(0x30, &[&oid, critical, &der(0x04, &[value])])
+}
+
+/// Good for 127.0.0.1.
+fn address() -> Vec<u8> {
+    extension(17, false, &der(0x30, &[&[0x87, 4, 127, 0, 0, 1]]))
+}
+
+fn authority() -> Vec<u8> {
+    extension(19, true, &der(0x30, &[&[0x01, 1, 0xff]]))
+}
+
+impl Terms {
+    fn v3(extensions: Vec<Vec<u8>>) -> Terms {
+        Terms {
+            v3: true,
+            validity: ALWAYS,
+            extensions,
+        }
+    }
+}
+
 impl Identity {
     /// Signed by `issuer`, or by itself. The name is `name`, and it is good
     /// for 127.0.0.1.
     fn new(name: &str, issuer: Option<&Identity>) -> Identity {
+        let extension = issuer.map_or_else(authority, |_| address());
+        Identity::with(name, issuer, &Terms::v3(vec![extension]))
+    }
+
+    fn with(name: &str, issuer: Option<&Identity>, terms: &Terms) -> Identity {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).expect("random");
         let algorithm = der(0x30, &[ED25519]);
@@ -44,6 +86,11 @@ impl Identity {
             0x30,
             &[&[2, 1, 0], &algorithm, &der(0x04, &[&der(0x04, &[&seed])])],
         );
+        Identity::with_key(name, issuer, terms, pkcs8)
+    }
+
+    fn with_key(name: &str, issuer: Option<&Identity>, terms: &Terms, pkcs8: Vec<u8>) -> Identity {
+        let algorithm = der(0x30, &[ED25519]);
         let sign = |pkcs8: &[u8]| {
             let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.to_vec()));
             rustls::crypto::ring::sign::any_supported_type(&key).expect("key")
@@ -53,37 +100,26 @@ impl Identity {
             &[&[0x06, 3, 0x55, 4, 3], &der(0x0c, &[name.as_bytes()])],
         );
         let subject = der(0x30, &[&der(0x31, &[&common_name])]);
-        let address = der(0x30, &[&[0x87, 4, 127, 0, 0, 1]]);
-        let mut extensions = der(
-            0x30,
-            &[&[0x06, 3, 0x55, 0x1d, 0x11], &der(0x04, &[&address])],
-        );
-        if issuer.is_none() {
-            let ca = der(0x30, &[&[0x01, 1, 0xff]]);
-            extensions = der(
-                0x30,
-                &[&[0x06, 3, 0x55, 0x1d, 0x13], &[1, 1, 0xff], &der(4, &[&ca])],
-            );
-        }
+        let (version, extensions) = if terms.v3 {
+            let all = der(0x30, &[&terms.extensions.concat()]);
+            (vec![0xa0, 3, 2, 1, 2], der(0xa3, &[&all]))
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let [from, to] = terms.validity.map(|t| der(0x17, &[t.as_bytes()]));
         let key = sign(&pkcs8);
         let spki = key.public_key().expect("public key");
         let tbs = der(
             0x30,
             &[
-                &[0xa0, 3, 2, 1, 2],
+                &version,
                 &[2, 1, 1],
                 &algorithm,
                 issuer.map_or(&subject, |i| &i.subject),
-                &der(
-                    0x30,
-                    &[
-                        &der(0x17, &[b"200101000000Z"]),
-                        &der(0x17, &[b"491231235959Z"]),
-                    ],
-                ),
+                &der(0x30, &[&from, &to]),
                 &subject,
                 spki.as_ref(),
-                &der(0xa3, &[&der(0x30, &[&extensions])]),
+                &extensions,
             ],
         );
         let signature = sign(issuer.map_or(&pkcs8, |i| &i.pkcs8))
@@ -229,6 +265,154 @@ async fn a_server_of_another_authority_is_refused() {
             ))
         )),
         other => panic!("{other:?}"),
+    }
+}
+
+/// The server's certificate `pg` checked against `roots` as the handshake
+/// checks it, at `now` (seconds since 1970).
+fn vouched(roots: &[&Identity], pg: &Identity, now: u64) -> bool {
+    use rustls::pki_types::{ServerName, UnixTime};
+    let roots = roots.iter().map(|r| r.cert.clone().into()).collect();
+    let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now));
+    let checked = crate::pgroots::server_auth(roots).verify_server_cert(
+        &pg.cert.clone().into(),
+        &[],
+        &ServerName::try_from("127.0.0.1").unwrap(),
+        &[],
+        now,
+    );
+    match checked {
+        Ok(_) => true,
+        // Every other error has another category in the log.
+        Err(rustls::Error::InvalidCertificate(_)) => false,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// 2026-01-01.
+const NOW: u64 = 1_767_225_600;
+
+/// CheckSignatureFrom, isValid and checkChainForKeyUsage for a root.
+#[test]
+fn an_authority_is_held_to_gos_rules() {
+    const SERVER: &[u8] = &[6, 8, 0x2b, 6, 1, 5, 5, 7, 3, 1];
+    const CLIENT: &[u8] = &[6, 8, 0x2b, 6, 1, 5, 5, 7, 3, 2];
+    const ANY: &[u8] = &[6, 4, 0x55, 0x1d, 0x25, 0];
+    const OTHER: &[u8] = &[6, 3, 0x2a, 3, 4];
+    let ca = |more: &[Vec<u8>]| Terms::v3([&[authority()], more].concat());
+    let usage = |bits: &[u8]| extension(15, true, &der(3, &[bits]));
+    let extended = |usages: &[&[u8]]| extension(37, false, &der(0x30, usages));
+    let v1 = Terms {
+        v3: false,
+        ..ca(&[])
+    };
+    for (what, terms, want) in [
+        ("CA:TRUE", ca(&[]), true),
+        ("version 1", v1, true),
+        ("no basicConstraints", Terms::v3(vec![address()]), false),
+        ("no extension", Terms::v3(vec![]), false),
+        (
+            "CA:FALSE",
+            Terms::v3(vec![extension(19, true, &der(0x30, &[]))]),
+            false,
+        ),
+        ("keyCertSign", ca(&[usage(&[2, 0x04])]), true),
+        ("cRLSign, keyCertSign", ca(&[usage(&[1, 0x06])]), true),
+        ("digitalSignature", ca(&[usage(&[7, 0x80])]), false),
+        ("cRLSign", ca(&[usage(&[1, 0x02])]), false),
+        ("a keyUsage without a bit", ca(&[usage(&[0])]), true),
+        ("serverAuth", ca(&[extended(&[SERVER])]), true),
+        ("both", ca(&[extended(&[CLIENT, SERVER])]), true),
+        ("clientAuth", ca(&[extended(&[CLIENT])]), false),
+        ("any", ca(&[extended(&[CLIENT, ANY])]), true),
+        ("an unknown usage", ca(&[extended(&[OTHER])]), false),
+        ("no usage at all", ca(&[extended(&[])]), true),
+        ("unknown", ca(&[extension(99, false, &[5, 0])]), true),
+        (
+            "unknown, critical",
+            ca(&[extension(99, true, &[5, 0])]),
+            false,
+        ),
+        ("CA:TRUE twice", ca(&[authority()]), false),
+    ] {
+        let root = Identity::with("ca", None, &terms);
+        let pg = Identity::new("pg", Some(&root));
+        assert_eq!(vouched(&[&root], &pg, NOW), want, "{what}");
+        // A good one beside it neither helps nor suffers.
+        let good = Identity::new("other", None);
+        assert_eq!(vouched(&[&good, &root], &pg, NOW), want, "{what}");
+        let pg = Identity::new("pg", Some(&good));
+        assert!(vouched(&[&root, &good], &pg, NOW), "{what}");
+    }
+}
+
+#[test]
+fn an_authority_signs_within_its_validity_only() {
+    // 2025-12-31 23:59:50 to 2026-01-01 00:00:10.
+    let brief = Terms {
+        validity: ["251231235950Z", "260101000010Z"],
+        ..Terms::v3(vec![authority()])
+    };
+    let old = Identity::with("ca", None, &brief);
+    let pg = Identity::new("pg", Some(&old));
+    for (now, want) in [
+        (NOW - 11, false),
+        (NOW - 10, true),
+        (NOW + 10, true),
+        (NOW + 11, false),
+    ] {
+        assert_eq!(vouched(&[&old], &pg, now), want, "{now}");
+    }
+    // Renewed with the same name and key: the new one is enough.
+    let terms = Terms::v3(vec![authority()]);
+    let new = Identity::with_key("ca", None, &terms, old.pkcs8.clone());
+    for roots in [[&old, &new], [&new, &old]] {
+        assert!(vouched(&roots, &pg, NOW + 11));
+    }
+}
+
+/// Verify: `opts.Roots.contains(c)`. The server's own certificate in the
+/// file is trusted for itself, whatever it lacks as an authority.
+#[test]
+fn a_servers_own_certificate_vouches_for_itself_only() {
+    for terms in [
+        Terms::v3(vec![address()]),
+        Terms::v3(vec![address(), extension(15, true, &der(3, &[&[7, 0x80]]))]),
+    ] {
+        let own = Identity::with("pg", None, &terms);
+        assert!(vouched(&[&own], &own, NOW));
+        let other = Identity::new("pg2", Some(&own));
+        assert!(!vouched(&[&own], &other, NOW));
+    }
+}
+
+/// The same through the handshake, by this machine's clock.
+#[tokio::test]
+async fn the_handshake_asks_for_gos_rules() {
+    let expired = Terms {
+        validity: ["200101000000Z", "210101000000Z"],
+        ..Terms::v3(vec![authority()])
+    };
+    let (old, ca) = (
+        Identity::with("ca", None, &expired),
+        Identity::new("ca", None),
+    );
+    let own = Identity::with("pg", None, &Terms::v3(vec![address()]));
+    let client = Identity::new("u", Some(&ca));
+    for (root, pg, want) in [
+        (&old, &Identity::new("pg", Some(&old)), false),
+        (&ca, &Identity::new("pg", Some(&ca)), true),
+        (&own, &own, true),
+    ] {
+        let (port, _) = server(pg, &ca).await;
+        match connect(target(port, &root.cert_pem(), &client)).await {
+            Ok(()) => assert!(want),
+            Err(sqlx::Error::Io(e)) => {
+                let tls = e.get_ref().and_then(|e| e.downcast_ref());
+                assert!(!want && matches!(tls, Some(rustls::Error::InvalidCertificate(_))));
+            }
+            Err(e) => panic!("{e}"),
+        }
     }
 }
 

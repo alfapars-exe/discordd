@@ -44,7 +44,8 @@ Every line is `failed to initialize database` with the reason.
   90 seconds for connecting and migrating.
 - `src/migrate.rs`: a database error is worded as pgx words it.
 
-No crate was added.
+No new crate came in: `x509-parser`, which `src/pgroots.rs` uses, was in
+`Cargo.lock` before.
 
 ## Differences
 
@@ -99,8 +100,13 @@ ring feature takes the system's authorities instead; none takes none, and
 empty store when a CA is given; `verify-full` always gives one here. Secrets
 and file paths go the same way.
 
+Which of the given certificates may sign for the server is the next section's
+"The authorities themselves".
+
 Checked:
 
+- `pgconfig::tls_tests::the_handshake_asks_for_gos_rules`: a connection with
+  such a certificate as its CA is refused. Without the hook it is served.
 - `pgconfig::tls_tests::only_the_given_authorities_are_trusted`: the store the
   handshake uses holds exactly the given CAs. With upstream's rule it fails.
 - With upstream's rule and a private CA B put into the built-in set (a scratch
@@ -148,34 +154,38 @@ every connection.
 
 **The authorities themselves.** crypto/x509 checks a CA from `sslrootcert` as
 it checks any certificate of the chain; webpki takes a name and a key from it
-and looks at nothing else. Not from this branch: sqlx has always done so.
-Measured by the review with both binaries, the CA and a server certificate it
-signed; every other pair it tried ended alike:
+and looks at nothing else. `src/pgroots.rs` now leaves out, at every
+handshake, each certificate Go would refuse there, so the connection ends as
+in Go. It only takes trust away; the path, the name and the signatures stay
+webpki's. The rules are Go 1.27.5's (`crypto/x509/verify.go`, `isValid`,
+`CheckSignatureFrom`, `checkChainForKeyUsage`; `parser.go`):
+
+| The CA | Go, and Rust now |
+| --- | --- |
+| expired, or not valid yet; both ends of the validity belong to it | `(tls_certificate)` |
+| X.509 v3 without basicConstraints, or with `CA:FALSE` | `(tls_certificate)` |
+| X.509 v1 | serves: it has no extensions |
+| a keyUsage without keyCertSign | `(tls_certificate)` |
+| a keyUsage with no bit set at all | serves |
+| an extendedKeyUsage without serverAuth | `(tls_certificate)` |
+| none, an empty one, or one with `anyExtendedKeyUsage` | serves |
+| a critical extension Go does not know | `(tls_certificate)` |
+| one of these next to a good one | serves: the good one is enough |
+| the server's own certificate, itself in the file and issued by itself | serves, whatever the rows above say; only its own validity, name and extendedKeyUsage count |
+
+Left as they are:
 
 | The CA, or the pair | Go | Rust |
 | --- | --- | --- |
-| expired; also next to a good one in the bundle | `(tls_certificate)` | **serves** |
-| not valid yet | `(tls_certificate)` | **serves** |
-| `CA:FALSE`; a client certificate that signed the server's, alone or next to a good CA in the bundle | `(tls_certificate)` | **serves** |
-| no basicConstraints (X.509 v3) | `(tls_certificate)` | **serves** |
-| `CA:TRUE` with a keyUsage that lacks keyCertSign | `(tls_certificate)` | **serves** |
-| extendedKeyUsage `clientAuth` only | `(tls_certificate)` | **serves** |
 | `pathlen:0` with an intermediate below it | `(tls_certificate)` | **serves** |
 | the server's certificate is itself a CA, self-signed or signed by the CA | serves | `(tls_certificate)` |
+| the server's own certificate in the file, signed by a CA that is not | serves | `(tls_certificate)` |
+| critical nameConstraints of a kind Go does not handle | `(tls_certificate)` | webpki's rules |
+| a certificate `x509-parser` cannot read and Go can | serves | `(tls_certificate)` |
 
-In every case where Rust serves, the operator has named that very certificate
-as trusted, and the server must hold a key it signed for. The risk is a CA
-that should no longer count: one that ran out, or an end certificate put into
-the file by mistake, whose holder could then sign for the server. The
-certificates of `bootstrap-postgres.sh` are none of these.
-
-A small fix, not made: `root_store()` in `vendor/sqlx-core`, already patched
-and called at every handshake, could leave out each CA that Go would refuse:
-outside its validity, X.509 v3 without `CA:TRUE`, a keyUsage without
-keyCertSign, an extendedKeyUsage without serverAuth. It can only narrow the
-trust, and the handshake then ends as in Go. It needs a certificate parser
-there (`x509-parser` is in `Cargo.lock`). `pathlen` and the last row stay: the
-first needs the chain, the second a verifier of our own.
+The first needs the chain webpki built, the next two a verifier of our own.
+Only the first and the fourth trust more than Go, and only a CA the operator
+has named.
 
 The certificates of `deploy/infra/bootstrap-postgres.sh` (CA RSA 4096, server
 and client RSA 3072, X.509 v3) are inside the limits.
@@ -275,9 +285,8 @@ clones; preferences. `contract/parity/hold-and-wait.mjs` runs each of them:
 many at once on the usual pool, and alone with one free connection.
 
 **Go's own limits.** Here Go gives work a context of its own, and Rust has
-the same limit; passing it takes Go's path. Go's `context.WithTimeout` calls
-and Rust's limits were listed side by side for this table, not read pair by
-pair: another place that lacks its limit is possible.
+the same limit; passing it takes Go's path. These are the ones this branch
+added; `w13-limits.md` has every limit of the Go server next to Rust's.
 
 | Work | Limit | Go |
 | --- | --- | --- |
@@ -288,18 +297,15 @@ pair: another place that lacks its limit is possible.
 | the unread-DM email after a send | 3 s | `services/dm_message.go:394` |
 | end of a channel send, its attachment slots | 5 s | `server/handlers/message.go:330,352` |
 | a DM file that is thrown away | 5 s | `services/dm_upload_service.go:148` |
-| voice moderation events; each read here, the whole event in Go | 5 s | `server/voice_callback_wiring.go:44` |
+| voice moderation events, the whole event | 5 s | `server/voice_callback_wiring.go:44` |
 
-Left without Go's limit, because Rust does them on a connection it already
-holds, so none waits for the pool: the listeners of a cosmetics change and of
-a pin (5 s, `services/cosmetic_service.go:222,285`, `services/pin_service.go:56`)
-and the email of a friend request (3 s, `services/friendship_service.go:239`).
-Only a statement that itself hangs would show it.
-
-Where the limit cuts off a statement on a connection that is used again (the
-unread-DM email; the recheck on a caller's connection), the next statement on
-it still waits for the answer of the first. Go drops the connection and takes
-another. It shows only when the database itself does not answer.
+The listeners of a cosmetics change and of a pin, the email of a friend
+request and the unread-DM email run on a connection of their own, after the
+request has given its back: a statement the limit cuts off holds nothing else
+up. The voice access recheck can still run on its caller's connection, and
+there the next statement waits for the answer of the one that was cut off. Go
+drops the connection and takes another. It shows only when the database itself
+does not answer.
 
 A DM send's `FinalizeDMCreate` has none in either server: the handler calls it
 with the request's context (`handlers/dm_send_files.go:22`), and the five
@@ -336,6 +342,8 @@ log for the marker password and for the key and certificate text.
 | PEMs and paths (missing or good files) | the PEMs win |
 | one or two of three; also with good files | `all three PostgreSQL TLS PEM secrets are required` |
 | not PEM, cut, bad base64 or DER, swapped, key of another certificate, `\n` written out | `invalid PostgreSQL connection configuration` |
+| the right CA, reissued: expired, not valid yet, no basicConstraints, `CA:FALSE`, no keyCertSign, clientAuth only | `PostgreSQL connection failed (tls_certificate); ...` |
+| the same with good terms or an empty keyUsage; expired next to a good one | serves |
 | another CA, another host name | `PostgreSQL connection failed (tls_certificate); ...` |
 | client certificate of another authority; of one with the same name | `(authentication)` at once; `(network_connection)` after two retries |
 | client certificate of another authority, `PGSSLCERT`/`PGSSLKEY` set to good files | not used: `(authentication)` |

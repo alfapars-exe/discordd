@@ -32,6 +32,7 @@ static SETTINGS: LazyLock<Mutex<HashMap<(String, u16), Settings>>> = LazyLock::n
 /// all.)
 pub fn install(options: &PgConnectOptions, settings: Settings) {
     let _ = sqlx::__rt::CLIENT_AUTH.set(client_auth);
+    let _ = sqlx::__rt::SERVER_AUTH.set(crate::pgroots::server_auth);
     let _ = sqlx::__rt::DIAL.set(dial);
     let server = (options.get_host().to_string(), options.get_port());
     let mut all = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());

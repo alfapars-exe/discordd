@@ -69,6 +69,7 @@ mod p2p;
 mod permcache;
 mod pgconfig;
 mod pgconn;
+mod pgroots;
 mod pprof;
 mod ratelimit;
 mod redact;

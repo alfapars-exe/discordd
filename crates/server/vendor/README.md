@@ -9,7 +9,7 @@ file plus the lines marked `HiChat:`; its licence files stay with it.
 - Upstream checksum (`Cargo.lock` before the change):
   `05b44e85bf579a8eeb4ceaa77a3a523baf2bf0e9bac7e40f405d537b5d2d5ccb`
 - Licence: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`)
-- Size of the patch: 6 files, +121 -51 (`git diff --stat`); the trust rule
+- Size of the patch: 6 files, +139 -52 (`git diff --stat`); the trust rule
   alone 3 files, +36 -13
 
 ### Why
@@ -24,13 +24,14 @@ changed in sqlx-core.
 | What | Files |
 |---|---|
 | **Trust.** A given CA replaces the built-in public authorities instead of joining them, as pgx's `tls.Config.RootCAs` does. | `src/net/tls/tls_rustls.rs`, and one `pub use` each in `src/net/tls/mod.rs` and `src/rt/mod.rs` (`sqlx::__rt`) so that the server's test reaches the function the handshake calls |
+| **Rules for a CA.** What checks the server's certificate comes from a function of the server's (`SERVER_AUTH`) when a CA is given. It trusts only what Go would: not a CA that ran out, that is none, or that may not sign for a server (`parity-notes/w13-pg-pem.md`, "The authorities themselves"). | the same three |
 | **Client certificate.** Whether to send it is decided by a function of the server's (`CLIENT_AUTH`), which knows the authorities the PostgreSQL server accepts, as crypto/tls does. | the same three |
 | **No client certificate.** An empty certificate with an empty key is none. Upstream takes `PGSSLCERT` and `PGSSLKEY` where it is given none, and has no way to clear them. | `src/net/tls/tls_rustls.rs` |
 | **Dial.** `connect_tcp` calls a function of the server's (`DIAL`), which applies the DSN's `connect_timeout`, `TCP_NODELAY` and Go's keep-alive. | `src/net/socket/mod.rs`, `src/net/mod.rs`, `src/rt/mod.rs` |
 | **Pool.** `acquire_timeout` is for the check of an idle connection and for opening one. The wait for a connection to come free has its own limit, `WAIT_LIMIT`, 30 seconds; Go has none there but the request's context (`parity-notes/w13-pg-pem.md`, "The wait for a connection"). Opening is one attempt, whose error goes to the caller, also that of `after_connect`; upstream retries a refused connection until the limit. That is as in Go's database/sql. | `src/pool/inner.rs` |
 
-The server's side is `src/pgconn.rs`. `src/pgconfig_tls_tests.rs` fails
-without them. The trust rule is the first commit on `server/w13-pg-trust`
+The server's side is `src/pgconn.rs`, and `src/pgroots.rs` for the rules for a
+CA. `src/pgconfig_tls_tests.rs` fails without them. The trust rule is the first commit on `server/w13-pg-trust`
 (`c25fe8ca`) and needs none of the others: stop there to keep it alone. The
 others build on the same copy, so taking the trust rule out and keeping them
 means undoing the first statement of `root_store()` by hand.
