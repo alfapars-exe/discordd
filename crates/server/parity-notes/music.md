@@ -442,14 +442,14 @@ The script stops the server while a bot plays (Windows: Ctrl+Break and Ctrl+C by
 | frames | `music_bot_state` with the song back at the head of the queue, twice; nothing after it | the same |
 | saved queue, state after the next start | the interrupted song first, `repeat` kept | the same |
 | stopped while paused | the same as above | the same |
-| stopped while the join waits for LiveKit's answer | still running when the script stopped looking, after 60 s | the same |
+| stopped while the join waits for LiveKit's answer | 0, after 60 s: when LiveKit gives the participant up (JOIN_TIMEOUT) and closes the socket | the same |
 | stopped while yt-dlp fetches the metadata | 0; Windows 55 ms, Linux 367 ms; yt-dlp killed, the Play answered 500 ("music extraction interrupted: context canceled" in the log) | the same; 62 ms, 307 ms |
 
 **O1, a difference that was real and is fixed.** `stopAll` ends the context of every song at once and then stops the bots one after another. In Go a song whose bot's turn has not come has *failed* (`context canceled`): `playTrack failed`, `music playback failed`, one `music_bot_error` with reason `unknown`, and the play loop goes on to the next song. The Rust server took the end of the lifetime for the end of the song. It dropped the pipeline without waiting for the tools, logged nothing, and with `repeat all` put the interrupted song at the end of the saved queue as if it had been played. Now the song's token is a child of the lifetime's (`CancelToken::child`), and the pipeline is awaited (`the_end_of_the_music_lifetime_fails_the_song`).
 
 With two bots Go's own queue moves on: the second bot can lose the interrupted song from its saved queue (`repeat off`, Go: 5 of 6 rounds on Windows, 6 of 6 on Linux; Rust: 2 and 6 of 6). How far it gets is a race in both servers; the script checks that every outcome is one that main.go's order allows. The first bot kept its queue in all rounds.
 
-**A Go defect that is kept.** A LiveKit that accepts the signal socket and then never sends its join answer holds the stop of either server, with no end that was seen. The context and its 10 s cover the dial; the first message is then read without either (server-sdk-go signaltransport_websocket.go:213, 237, 286).
+**A Go defect that is kept.** A LiveKit whose join answer does not come holds the stop of either server until the socket closes: 60 s in the runs, where LiveKit itself gave up. A server that neither answers nor closes would hold it without end (from reading). The context and its 10 s cover the dial; the first message is then read without either (server-sdk-go signaltransport_websocket.go:213, 237, 286).
 
 Differences: `music playback failed` is on stderr too in Rust, in app_logs only in Go; a failed Play writes a second stderr line there (`ERROR handler.music ...`), as other music errors do, next to the one `server error` record that both have; on Windows one tool was still seen for a moment when the server had gone, in either server (the console event reaches the tools by themselves).
 

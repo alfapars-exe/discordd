@@ -6,7 +6,8 @@
 //            the voice channel: the client's frames until its socket ends,
 //            the bot's Leave, the two tools, the exit code, the log lines of
 //            the stop, the saved queue, and the same bot after the next start
-//   joining  the stop comes while a bot waits for LiveKit's join answer
+//   joining  the stop comes while a bot waits for LiveKit's join answer. It
+//            ends when LiveKit gives the bot up, after 60 s
 //   extracting  the stop comes while a Play waits for yt-dlp's metadata
 //   paused   the same as `one`, with the song paused
 //   two      two bots with four songs each, repeat off and repeat all.
@@ -129,7 +130,7 @@ const stopWith = async (event, clients, more = []) => {
     }
   })();
   if (container) inside(`kill -${event} $(cat /tmp/server.pid)`); else proc.stdin.write(`${event}\n`);
-  const end = await Promise.race([exited, sleep(60000).then(() => ({ code: "still running after 60 s", at: Date.now() }))]);
+  const end = await Promise.race([exited, sleep(90000).then(() => ({ code: "still running after 90 s", at: Date.now() }))]);
   const { log } = await ctl("log");
   const left = container ? alive([...pidsIn(h.log().slice(started)), ...more]) : pids.filter((p) => !(p in gone));
   const toolsGone = Math.max(0, ...Object.values(gone));
@@ -224,7 +225,7 @@ try {
     const r = await stopWith(EVENTS[0], clients);
     raw("joining: ms", { exit: r.ms, leave: r.leaves, frames: r.seen.v1.frames, log: r.lines });
     await ctl("set", {});
-    out.joining = { exit: r.exit, within: r.ms < 3000 ? "3 s" : `${Math.round(r.ms / 1000)} s`, answer: mask(await Promise.race([answer, sleep(1000).then(() => "no answer")])), frames: r.seen.v1.frames.map((f) => f.f), saved: saved(), toolsLeft: r.left.length };
+    out.joining = { exit: r.exit, within: r.ms < 3000 ? "3 s" : `about ${Math.round(r.ms / 10000) * 10} s`, answer: mask(await Promise.race([answer, sleep(1000).then(() => "no answer")])), frames: r.seen.v1.frames.map((f) => f.f), saved: saved(), toolsLeft: r.left.length };
   }
 
   if (wanted("extracting")) {
