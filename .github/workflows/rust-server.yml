@@ -4,6 +4,7 @@ on:
     paths:
       - 'crates/server/**'
       - 'contract/**'
+      - 'Dockerfile.rust'
       - 'server/*.go'
       - 'server/testdata/routes.golden'
       - 'server/database/postgres_migrations/**'

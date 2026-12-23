@@ -300,8 +300,8 @@ export const PARENTS = new Map([
   ["asn1-rs-impl", { parent: "asn1-rs", sameVersion: false }],
 ]);
 
-/** Licence and notice files below a directory, those of code vendored inside a crate included, as sorted paths. */
-function textsIn(dir) {
+/** Licence and notice files below a directory, those of code vendored inside a crate included, as sorted paths; with `all`, every file. */
+function textsIn(dir, all = false) {
   if (!existsSync(dir)) return [];
   const files = [];
   const walk = (d) => {
@@ -309,7 +309,7 @@ function textsIn(dir) {
       if (e.isDirectory()) {
         if (e.name !== "target" && e.name !== ".git") walk(join(d, e.name));
         // REUSE layout (crc-catalog): one text per licence under LICENSES/.
-      } else if (e.isFile() && (/[\\/]LICENSES$/.test(d) || (LICENCE_FILE.test(e.name) && !/\.(rs|go|js|py|sh)$/i.test(e.name)))) files.push(relative(dir, join(d, e.name)).replace(/\\/g, "/"));
+      } else if (e.isFile() && (all || /[\\/]LICENSES$/.test(d) || (LICENCE_FILE.test(e.name) && !/\.(rs|go|js|py|sh)$/i.test(e.name)))) files.push(relative(dir, join(d, e.name)).replace(/\\/g, "/"));
     }
   };
   walk(dir);
@@ -320,8 +320,9 @@ function textsIn(dir) {
 function licenceFiles(p) {
   for (const dir of [dirname(p.manifest_path), join(crateDir, "third-party", `${p.name}-${p.version}`), join(crateDir, "third-party", p.name)]) {
     const files = textsIn(dir);
-    // AUTHORS alone is not a licence text.
-    if (files.some((f) => !/^authors/i.test(f))) return { dir, files };
+    // The crate's own: AUTHORS, a NOTICE or the licence of code vendored
+    // deeper inside is not one.
+    if (files.some((f) => /^((un)?licen[cs]e|copying)[^/]*$/i.test(f) || /^LICENSES\/[^/]+$/.test(f))) return { dir, files };
   }
   return null;
 }
@@ -378,9 +379,9 @@ and checked by it in CI; do not edit.
 ==== Not crates ====
 `;
   for (const c of components) {
-    const at = join(crateDir, c.texts);
+    const at = resolve(crateDir, c.texts);
     const isDir = statSync(at).isDirectory();
-    s += entry(c.name, c.licence, c.source, isDir ? at : dirname(at), isDir ? textsIn(at) : [relative(dirname(at), at)]);
+    s += entry(c.name, c.licence, c.source, isDir ? at : dirname(at), isDir ? textsIn(at, true) : [relative(dirname(at), at)]);
   }
   s += "\n==== Crates ====\n";
   for (const p of list) {
@@ -589,6 +590,19 @@ function selfTest() {
       const both = noticesText([meta], new Map());
       eq(both.includes("src/inner/LICENSE: text 1"), true);
       eq(both.split("MIT text").length, 2);
+      // Every file of a component counts, whatever its name.
+      mkdirSync(join(dir, "std"));
+      writeFileSync(join(dir, "std", "dep-LICENSE-MIT"), "a text of dep alone");
+      eq(noticesText([meta], new Map(), [{ name: "std", licence: "MIT", source: "x", texts: join(dir, "std") }]).includes("a text of dep alone"), true);
+      // A NOTICE, or the licence of vendored code, is not the crate's own.
+      rmSync(join(dir, "b", "LICENSE"));
+      writeFileSync(join(dir, "b", "NOTICE"), "b notice");
+      console.error = () => {};
+      try {
+        eq(noticesText([meta], new Map()), null);
+      } finally {
+        console.error = err;
+      }
       // A crate with only a REUSE LICENSES/ directory (crc-catalog) has its texts.
       mkdirSync(join(dir, "c", "LICENSES"), { recursive: true });
       writeFileSync(join(dir, "c", "LICENSES", "MIT.txt"), "c mit text");

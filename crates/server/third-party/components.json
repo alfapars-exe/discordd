@@ -12,6 +12,24 @@
     "texts": "third-party/pion-webrtc"
   },
   {
+    "name": "livekit/server-sdk-go 2.19.0 (followed in src/music/lk: engine.rs, pc.rs, pump.rs and others)",
+    "licence": "Apache-2.0",
+    "source": "https://github.com/livekit/server-sdk-go",
+    "texts": "third-party/livekit-server-sdk-go"
+  },
+  {
+    "name": "livekit/protocol 1.53.2 (src/music/lk/proto_schema.rs is generated from it; followed in src/music/lk and src/voice)",
+    "licence": "Apache-2.0",
+    "source": "https://github.com/livekit/protocol",
+    "texts": "third-party/livekit-protocol"
+  },
+  {
+    "name": "gorilla/websocket 1.5.4-0.20250319132907-e064f32e3674 (followed in src/music/lk/ws.rs)",
+    "licence": "BSD-2-Clause",
+    "source": "https://github.com/gorilla/websocket",
+    "texts": "third-party/gorilla-websocket"
+  },
+  {
     "name": "livekit/mediatransportutil, pkg/interceptor (ported and changed in src/music/lk/xr.rs)",
     "licence": "Apache-2.0",
     "source": "https://github.com/livekit/mediatransportutil",

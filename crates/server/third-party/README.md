@@ -12,6 +12,11 @@ crate of its lock file:
 - `pion-webrtc/`, `mediatransportutil/`: Go code ported to Rust
   (`src/music/lk/ogg.rs`, `src/music/lk/xr.rs`), from the module versions named
   in those files.
+- `livekit-server-sdk-go/`, `livekit-protocol/`, `gorilla-websocket/`: Go code
+  that `src/music/lk/` follows closely, and the schema that
+  `src/music/lk/proto_schema.rs` is generated from. Whether each file is a
+  derived work is not decided here; the texts are given either way. Copied from
+  the Go module cache in the versions of `server/go.mod`.
 - `../LICENSE-GO-CRYPTO`: the same for `src/bcrypt.rs`.
 
 A crate that ships no licence text can get one in `<name>-<version>/` or
