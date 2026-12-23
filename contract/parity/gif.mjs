@@ -12,11 +12,16 @@
 // (crates/server/tools/klipy_golden_test.go, uploads/klipy.rs tests).
 //
 // The last part gives the server a root to trust (SSL_CERT_FILE) for a fake
-// Klipy behind the proxy. Where the server reads that file (Go on Linux,
-// and the Rust server there) both answer 200 and the requests they sent are
-// compared: a whole call through the server as it runs in production.
-// Elsewhere (Windows, macOS: Go asks the system's verifier) both refuse the
-// certificate and answer 502.
+// Klipy behind the proxy. Only Go and Rust on Linux read that file, and on
+// Linux this script cannot run that part as meant: harness.mjs stops a
+// server with taskkill, so restart() there leaves the first server running
+// on the port and the case reaches it, without the case's environment. On
+// Windows, where it was run, Go asks the system's verifier and Rust uses
+// its bundled roots: both refuse the fake's certificate and answer 502, the
+// same comparison as "trending tunnel" above. So no 200 through the server
+// is compared here; how the Linux roots follow SSL_CERT_FILE and
+// SSL_CERT_DIR is a unit test (uploads::klipy::tests,
+// ssl_cert_file_and_dir_choose_the_roots, roots_are_loaded_from_pem_as_go_loads_them).
 //
 // Every proxy setting used here sends api.klipy.com to the fake proxy: a
 // setting that let a server go straight to Klipy is never tried.
@@ -272,8 +277,9 @@ try {
   out["https proxy asked for"] = [...namesAskedOfProxy];
   out["https proxy offered"] = protocolsOfferedToProxy;
 
-  // ---- a root to trust: where the server reads SSL_CERT_FILE these are
-  // whole calls, answered 200
+  // ---- a root to trust: on Windows both answer 502 (see the header; the
+  // 200 this was written for needs Linux and a harness that can restart
+  // there)
   mkdirSync(join(h.runDir, "no-certs"), { recursive: true });
   await h.restart(env({ SSL_CERT_FILE: certFile, SSL_CERT_DIR: join(h.runDir, "no-certs") }));
   mode = "tunnel";

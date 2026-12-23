@@ -59,7 +59,7 @@ fn hex_sha(b: &[u8]) -> String {
 
 /// IssueForAddress: a fresh token for the job's exact address.
 pub async fn issue_for_address(
-    pool: &PgPool,
+    conn: &mut sqlx::PgConnection,
     user_id: &str,
     category: &str,
     expected_address: &str,
@@ -75,7 +75,7 @@ pub async fn issue_for_address(
     getrandom::fill(&mut secret).map_err(|e| UnsubError::Db(e.to_string()))?;
     let raw = URL_SAFE_NO_PAD.encode(secret);
     let hash = hex_sha(&secret);
-    let mut tx = pool.begin().await?;
+    let mut tx = sqlx::Connection::begin(conn).await?;
     let row = sqlx::query(
         "SELECT email_generation,email FROM users WHERE id=$1 AND email IS NOT NULL AND email<>'' AND email_verified_at IS NOT NULL AND deleted_at IS NULL AND is_bot=0 AND NOT EXISTS(SELECT 1 FROM account_lifecycle l WHERE l.user_id=users.id AND l.disabled_at IS NOT NULL) FOR UPDATE",
     )
@@ -487,6 +487,10 @@ pub fn unsubscribe(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         let body = crate::auth::handlers::read_body(&mut ctx, MAX_FORM_BYTES + 1).await;
         if body.len() > MAX_FORM_BYTES {
             return page_error(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        // ParseForm reads the body with io.ReadAll: a failed read is a 400.
+        if crate::linger::body_failed(&ctx.request) {
+            return page_error(StatusCode::BAD_REQUEST);
         }
         let text_body = String::from_utf8_lossy(&body).into_owned();
         // ParseForm reports the first bad escape or ';' in the body or in

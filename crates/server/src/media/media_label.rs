@@ -485,8 +485,9 @@ fn write(app: Arc<App>, mut ctx: Ctx, remove: bool) -> HandlerFuture {
         if body.len() > 4096 {
             return no_store(bad());
         }
+        // The second Decode fails on a body whose read failed.
         let (fields, ok) = gojson::decode_single(&body, &LABEL_FIELDS, true);
-        if !ok {
+        if !ok || crate::linger::body_failed(&ctx.request) {
             return no_store(bad());
         }
         let s = |i: usize| fields[i].string();

@@ -212,7 +212,7 @@ pub(crate) fn validate_preset(raw: &[u8]) -> Option<String> {
 fn stored_preset(text: &str) -> Option<String> {
     let members = match gojson::parse_document(text.as_bytes())? {
         Value::Object(m) => m,
-        Value::Null => Vec::new(),
+        Value::Null => Default::default(),
         _ => return None,
     };
     let mut ints = [0i64; 5];
@@ -356,7 +356,7 @@ impl Media {
         let canonical = encode_canonical_wav(pcm.data, pcm.channels, pcm.sample_rate);
         let id = random_hex(8);
         let dir = join_upload(&self.upload_dir, "entrance");
-        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        if let Err(e) = crate::gofs::mkdir_all_async(&dir, 0o750).await {
             return Err(internal("create entrance dir", e).into());
         }
         let Some(dest) = crate::uploads::safe_join(&dir.to_string_lossy(), &format!("{id}.wav"))

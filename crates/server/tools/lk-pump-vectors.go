@@ -16,7 +16,7 @@
 //     (seq and ts rebased to the first packet), and each packet of the
 //     fixed packetizer whole ("wire"), so the Rust test checks the wire
 //     bytes: version, padding, extension, CSRC count, marker, PT, SSRC.
-//  3. exit: os/exec's error text for real child processes (cmd /C exit N),
+//  3. exit: os/exec's error text for real child processes (this program run as "exit N"),
 //     and syscall.Signal.String as Linux spells it (the table is read from
 //     GOROOT/src/syscall/zerrors_linux_amd64.go, the rule is copied from
 //     syscall_unix.go, since this tool runs on Windows).
@@ -531,7 +531,7 @@ func exitVectors() {
 		panic("run on Windows: the exit codes are Windows codes")
 	}
 	for _, code := range []int64{0, 1, 3, 101, 255, 256, 65535, 65536, -1073741819, -1, 2147483647} {
-		err := exec.Command("cmd", "/C", fmt.Sprintf("exit %d", code)).Run()
+		err := exec.Command(os.Args[0], "exit", strconv.FormatInt(code, 10)).Run()
 		if err == nil {
 			p("exit %d nil", code)
 		} else {
@@ -591,6 +591,14 @@ func playTrackFFmpegArgs() []string {
 }
 
 func main() {
+	// The child of exitVectors: this program again, ending with the code.
+	if len(os.Args) == 3 && os.Args[1] == "exit" {
+		code, err := strconv.ParseInt(os.Args[2], 10, 64)
+		if err != nil {
+			panic(err)
+		}
+		os.Exit(int(code))
+	}
 	p("section clock")
 	clock()
 	p("section rtp")

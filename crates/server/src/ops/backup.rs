@@ -88,9 +88,16 @@ impl Config {
         }
         let keep = or("BACKUP_DAILY_KEEP", "");
         if !keep.is_empty() && !atoi(&keep).is_ok_and(|k| k > 0) {
-            eprintln!(
-                "WARN config ignoring invalid BACKUP_DAILY_KEEP env value, using default value={keep:?} default={DEFAULT_DAILY_KEEP}"
-            );
+            // slog.Warn before logx.Init (config.go:255).
+            crate::logx::Rec::bare(
+                crate::logx::Sev::Warn,
+                "ignoring invalid BACKUP_DAILY_KEEP env value, using default",
+            )
+            .str("component", "config")
+            .str("value", &keep)
+            .raw("default", DEFAULT_DAILY_KEEP)
+            .at("config.go:255")
+            .log();
         }
         let hf_token = or("HF_TOKEN", "");
         Ok(Config {
@@ -276,19 +283,44 @@ fn signal_name(signal: i32) -> String {
     }
 }
 
+/// exec.Command's program (exec.go Command): a bare name is looked up in
+/// PATH; a path is used as it is, except that on Windows an absolute path
+/// gets lookExtensions (kept when its extension is in PATHEXT, else looked
+/// up with the extensions). The error is LookPath's.
+pub(crate) fn command_path(name: &str) -> Result<std::path::PathBuf, String> {
+    let not_found = || {
+        let var = if cfg!(windows) { "%PATH%" } else { "$PATH" };
+        format!(
+            "exec: {}: executable file not found in {var}",
+            crate::social::go_quote(name)
+        )
+    };
+    let path = std::path::Path::new(name);
+    let has_sep = name.contains('/') || (cfg!(windows) && name.contains('\\'));
+    if !has_sep {
+        return crate::music::metadata::look_path(name).ok_or_else(not_found);
+    }
+    if cfg!(windows) && path.is_absolute() {
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".com;.exe;.bat;.cmd".into());
+        if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && pathext
+                .split(';')
+                .any(|e| e.len() > 1 && e[1..].eq_ignore_ascii_case(ext))
+        {
+            return Ok(path.to_path_buf());
+        }
+        return crate::music::metadata::look_path(name).ok_or_else(not_found);
+    }
+    Ok(path.to_path_buf())
+}
+
 /// defaultRunCmd: exec.CommandContext(ctx, name, args...) with the given
 /// environment, stdout and stderr into one buffer. The child is killed when
 /// the service stops or the limit passes, as CommandContext does.
 fn run_command(inv: Invocation) -> (Vec<u8>, Option<String>) {
-    let Some(bin) = crate::music::metadata::look_path(&inv.name) else {
-        let var = if cfg!(windows) { "%PATH%" } else { "$PATH" };
-        return (
-            Vec::new(),
-            Some(format!(
-                "exec: {}: executable file not found in {var}",
-                crate::social::go_quote(&inv.name)
-            )),
-        );
+    let bin = match command_path(&inv.name) {
+        Ok(bin) => bin,
+        Err(e) => return (Vec::new(), Some(e)),
     };
     let fork_err = |e: std::io::Error| {
         (
@@ -347,22 +379,10 @@ fn run_command(inv: Invocation) -> (Vec<u8>, Option<String>) {
     (out, err)
 }
 
-/// A system error's own text, as Go prints an errno.
+/// A system error's own text, as Go prints an errno: on Linux Go's table
+/// (zerrors_linux_*.go), not the C library's words lower-cased.
 pub(crate) fn os_text(e: &std::io::Error) -> String {
-    let text = e.to_string();
-    let text = match text.rfind(" (os error ") {
-        Some(i) => text[..i].to_string(),
-        None => text,
-    };
-    if cfg!(unix) {
-        // strerror capitalises; Go's table does not.
-        let mut chars = text.chars();
-        return match chars.next() {
-            Some(first) => first.to_lowercase().chain(chars).collect(),
-            None => text,
-        };
-    }
-    text
+    crate::gohttp::net::os_text(e)
 }
 
 /// syscall.ENOTDIR's text. On Windows Go defines it as
@@ -376,9 +396,9 @@ fn not_a_directory() -> String {
     }
 }
 
-/// os.MkdirAll(path, 0o750) with the *PathError text Go gives: the
+/// os.MkdirAll(path, mode) with the *PathError text Go gives: the
 /// directory that could not be made, then the system's reason.
-fn mkdir_all(path: &Path) -> Result<(), String> {
+pub(crate) fn mkdir_all(path: &Path, mode: u32) -> Result<(), String> {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_dir() => return Ok(()),
         Ok(_) => {
@@ -390,15 +410,17 @@ fn mkdir_all(path: &Path) -> Result<(), String> {
         && !parent.as_os_str().is_empty()
         && parent != path
     {
-        mkdir_all(parent)?;
+        mkdir_all(parent, mode)?;
     }
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o750);
+        builder.mode(mode);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     match builder.create(path) {
         Ok(()) => Ok(()),
         // Someone else made it meanwhile.
@@ -442,7 +464,7 @@ impl Backup {
     /// NewBackupService.
     pub fn new(cfg: Config, app_log: AppLog) -> Backup {
         let sink: Sink = Arc::new(move |event| match event {
-            Event::Line(line) => eprintln!("INFO service.backup {line}"),
+            Event::Line(line) => crate::logx::line(crate::logx::Sev::Info, "service.backup", &line),
             // AppLogService.Log with context.Background().
             Event::Info(message, meta) => {
                 app_log.log(Level::Info, "general", None, None, message, &meta, "")
@@ -604,7 +626,7 @@ impl Backup {
         let meta = BTreeMap::from([("db_only".to_string(), "false".to_string())]);
         (self.inner.sink)(Event::Info("backup cycle started", meta));
 
-        if let Err(e) = mkdir_all(Path::new(&cfg.work_dir)) {
+        if let Err(e) = mkdir_all(Path::new(&cfg.work_dir), 0o750) {
             self.fail("workdir mkdir", &e);
             return;
         }

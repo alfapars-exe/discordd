@@ -257,11 +257,7 @@ impl Auth {
     }
 
     pub fn parse_access_token(&self, token: &str) -> Option<TokenClaims> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-        crate::jwt::parse::<TokenClaims>(token, &self.jwt_secret, now).ok()
+        crate::jwt::parse(token, &self.jwt_secret, now_unix()).ok()
     }
 
     fn new_auth_session(&self, meta: &Meta, user_id: &str, tv: i64, expires: i64) -> AuthSession {

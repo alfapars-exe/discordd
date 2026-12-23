@@ -376,13 +376,14 @@ fn payload(reminder_id: &str) -> String {
 }
 
 /// DeliverDue: up to `limit` due reminders become system notifications in
-/// one transaction. Returns how many were delivered.
-async fn deliver_due(pool: &PgPool, now: i128, limit: i64) -> Result<usize, sqlx::Error> {
+/// one transaction on `conn` (database/sql's Tx keeps one connection).
+/// Returns how many were delivered.
+async fn deliver_due(conn: &mut PgConnection, now: i128, limit: i64) -> Result<usize, sqlx::Error> {
     // now.UTC().Format(time.RFC3339): whole seconds.
     let created = rfc3339_nano((now.div_euclid(1_000_000_000) * 1_000_000) as i64);
     let mut out: Vec<(String, String)> = Vec::new();
     let now_text = db_time(now);
-    let mut tx = pool.begin().await?;
+    let mut tx = sqlx::Connection::begin(conn).await?;
     let rows = sqlx::query(concat!(
         reminder_select!(),
         " WHERE status='scheduled' AND due_at<=$1::timestamptz ORDER BY due_at,id LIMIT $2"
@@ -461,30 +462,49 @@ async fn deliver_due(pool: &PgPool, now: i128, limit: i64) -> Result<usize, sqlx
 
 /// MessageReminderWorker.Start: a run at once, then every 15 seconds, each
 /// bounded to 10 seconds and 50 reminders.
-pub fn start_worker(pool: PgPool) -> tokio::task::JoinHandle<()> {
+pub fn start_worker(
+    pool: PgPool,
+    mut cancel: crate::shutdown::Cancel,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
         // time.Ticker drops the ticks a slow run misses.
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
         loop {
-            ticker.tick().await;
-            let run = deliver_due(&pool, gotime::now_nanos(), 50);
-            match tokio::time::timeout(Duration::from_secs(10), run).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    eprintln!("WARN message_reminders reminder delivery failed err={e}");
-                    crate::logx::Rec::warn("message_reminders", "reminder delivery failed")
-                        .err("err", &crate::logx::err_text(&e))
-                        .forward();
-                }
-                Err(_) => {
-                    eprintln!(
-                        "WARN message_reminders reminder delivery failed err=context deadline exceeded"
-                    );
-                    crate::logx::Rec::warn("message_reminders", "reminder delivery failed")
-                        .err("err", "context deadline exceeded")
-                        .forward();
-                }
+            // runOnce (reminder_service.go:208-222): nothing once the
+            // worker's context has ended; DeliverDue under a 10 s bound of
+            // it. Its end, the stop's included, fails the call with Go's
+            // text: ctx.Err() before the transaction has a connection,
+            // pgconn's once it talks to the server ("timeout: context
+            // deadline exceeded" for the bound), and the statement it cut
+            // is cancelled on the server (pgcancel::under). DeliverDue
+            // returns the error as it is (sqlite_reminder.go:113-180).
+            if cancel.is_cancelled() {
+                return;
+            }
+            let now = gotime::now_nanos();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let run =
+                crate::export::pgcancel::under(&pool, &mut cancel, Some(deadline), async |c| {
+                    deliver_due(c, now, 50).await
+                })
+                .await;
+            let failed = match run {
+                Ok(Ok(_)) => None,
+                Ok(Err(e)) => Some(crate::logx::err_text(&e)),
+                Err(text) => Some(text),
+            };
+            // The record's console line quotes its value, as slog's does.
+            if let Some(e) = failed {
+                crate::logx::Rec::warn("message_reminders", "reminder delivery failed")
+                    .err("err", &e)
+                    .log();
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = ticker.tick() => {}
             }
         }
     })

@@ -4,7 +4,9 @@
 //! advisory lock with the same semantics, or during cutover each could believe it
 //! is the owner, or terminate the other's session:
 //!
-//! - `pg_try_advisory_lock(7341982, 30)` on a connection outside the pool;
+//! - `pg_try_advisory_lock(7341982, 30)` on a connection checked out of the
+//!   pool for good (`db.Conn(ctx)`): it counts against POSTGRES_MAX_OPEN_CONNS,
+//!   and a busy attempt gives it back to the pool;
 //! - on success, `idle_session_timeout` 30 s on that session, so a frozen owner
 //!   loses the lock instead of holding it forever;
 //! - while busy: look up the holder; if it is an idle `hichat` session whose last
@@ -12,8 +14,8 @@
 //! - after acquiring: probe once a second that this session still holds the lock,
 //!   and stop the service when it does not (fail closed).
 
-use sqlx::postgres::{PgConnectOptions, PgConnection};
-use sqlx::{Connection, PgPool};
+use sqlx::PgPool;
+use sqlx::postgres::PgConnection;
 use std::time::Duration;
 
 const KEY_CLASS: i32 = 7_341_982;
@@ -27,7 +29,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub enum OwnerError {
     Busy(Option<Box<Holder>>),
-    Db(sqlx::Error),
+    /// db.Conn's own error, unwrapped.
+    Conn(sqlx::Error),
+    /// The pg_try_advisory_lock query failed.
+    Check(sqlx::Error),
+    /// set_config('idle_session_timeout', …) failed.
+    IdleLimit(sqlx::Error),
     /// Go's acquire context ran out before an attempt finished (with
     /// HICHAT_BACKEND_OWNER_WAIT=0, before the first one).
     Deadline,
@@ -38,13 +45,28 @@ impl std::fmt::Display for OwnerError {
         match self {
             OwnerError::Busy(Some(h)) => write!(
                 f,
-                "single backend ownership unavailable: held by pid {} (application {:?}, client {:?}, state {:?}, since {}, last change {})",
-                h.pid, h.application_name, h.client_addr, h.state, h.since, h.last_change
+                "single backend ownership unavailable: held by pid {} (application {}, client {}, state {}, since {}, last change {})",
+                h.pid,
+                crate::social::go_quote(&h.application_name),
+                crate::social::go_quote(&h.client_addr),
+                crate::social::go_quote(&h.state),
+                h.since,
+                h.last_change
             ),
             OwnerError::Busy(None) => {
                 f.write_str("single backend ownership unavailable: holder not visible")
             }
-            OwnerError::Db(err) => write!(f, "backend ownership check failed: {err}"),
+            OwnerError::Conn(err) => f.write_str(&crate::logx::db_err_text(err)),
+            OwnerError::Check(err) => write!(
+                f,
+                "backend ownership check failed: {}",
+                crate::logx::db_err_text(err)
+            ),
+            OwnerError::IdleLimit(err) => write!(
+                f,
+                "backend ownership idle limit failed: {}",
+                crate::logx::db_err_text(err)
+            ),
             OwnerError::Deadline => f.write_str("context deadline exceeded"),
         }
     }
@@ -62,30 +84,31 @@ pub struct Holder {
     pub last_change: String,
 }
 
-/// One attempt. Returns the owning connection, which must be kept open for as
-/// long as the service runs: closing it releases the lock.
-pub async fn acquire(options: &PgConnectOptions) -> Result<PgConnection, OwnerError> {
-    let mut conn = PgConnection::connect_with(options)
-        .await
-        .map_err(OwnerError::Db)?;
+/// The owning connection: a pool connection that never goes back.
+pub type Owner = crate::db::Conn;
+
+/// AcquireBackendOwner (singleton.go:44-66): one attempt on a pool
+/// connection. Returns it while it holds the lock; it must stay checked out
+/// for as long as the service runs. A busy or failed attempt hands the
+/// connection back to the pool (sql.Conn.Close).
+pub async fn acquire(pool: &PgPool) -> Result<Owner, OwnerError> {
+    let mut conn = pool.acquire().await.map_err(OwnerError::Conn)?;
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(7341982,30)")
-        .fetch_one(&mut conn)
+        .fetch_one(&mut *conn)
         .await
-        .map_err(OwnerError::Db)?;
+        .map_err(OwnerError::Check)?;
     if !acquired {
-        let _ = conn.close().await;
         return Err(OwnerError::Busy(None));
     }
     if let Err(err) = sqlx::query("SELECT set_config('idle_session_timeout', $1, false)")
         .bind(IDLE_TIMEOUT_MS)
-        .execute(&mut conn)
+        .execute(&mut *conn)
         .await
     {
         let _ = sqlx::query("SELECT pg_advisory_unlock(7341982,30)")
-            .execute(&mut conn)
+            .execute(&mut *conn)
             .await;
-        let _ = conn.close().await;
-        return Err(OwnerError::Db(err));
+        return Err(OwnerError::IdleLimit(err));
     }
     Ok(conn)
 }
@@ -95,18 +118,17 @@ pub async fn acquire(options: &PgConnectOptions) -> Result<PgConnection, OwnerEr
 /// cannot finish before the deadline, or any attempt at all with a zero wait,
 /// fails with the context's error).
 pub async fn wait_for(
-    options: &PgConnectOptions,
     pool: &PgPool,
     max_wait: Duration,
     on_busy: impl Fn(Option<&Holder>),
     on_reclaim: impl Fn(&Holder),
-) -> Result<PgConnection, OwnerError> {
+) -> Result<Owner, OwnerError> {
     let deadline = tokio::time::Instant::now() + max_wait;
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(OwnerError::Deadline);
         }
-        match tokio::time::timeout_at(deadline, acquire(options)).await {
+        match tokio::time::timeout_at(deadline, acquire(pool)).await {
             Err(_) => return Err(OwnerError::Deadline),
             Ok(Ok(conn)) => return Ok(conn),
             Ok(Err(OwnerError::Busy(_))) => {}
@@ -196,39 +218,19 @@ pub async fn still_owned(conn: &mut PgConnection) -> bool {
     )
 }
 
-/// Probes every second; returns when ownership is lost. The caller stops the process.
+/// Probes every second; returns when ownership is lost. The caller stops the
+/// process. time.NewTicker drops the ticks a slow probe misses rather than
+/// firing them back to back (singleton.go:187), hence Skip.
 pub async fn watch(conn: &mut PgConnection) {
-    let mut ticker = tokio::time::interval(PROBE_INTERVAL);
-    ticker.tick().await;
+    let mut ticker =
+        tokio::time::interval_at(tokio::time::Instant::now() + PROBE_INTERVAL, PROBE_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         if !still_owned(conn).await {
             return;
         }
     }
-}
-
-/// One boot-component record on stderr: `LEVEL boot message key=value...`,
-/// a value quoted the way slog's text handler does when it is empty or holds
-/// a space, `=`, `"` or a control character.
-pub fn log_line(level: &str, message: &str, attrs: &[(&str, String)]) {
-    eprintln!("{}", format_line(level, message, attrs));
-}
-
-fn format_line(level: &str, message: &str, attrs: &[(&str, String)]) -> String {
-    let mut line = format!("{level} boot {message}");
-    for (key, value) in attrs {
-        let quote = value.is_empty()
-            || value
-                .chars()
-                .any(|c| c == ' ' || c == '=' || c == '"' || c.is_control());
-        if quote {
-            line.push_str(&format!(" {key}={value:?}"));
-        } else {
-            line.push_str(&format!(" {key}={value}"));
-        }
-    }
-    line
 }
 
 // The key pair is fixed by the Go server; changing it breaks the handoff.
@@ -267,26 +269,12 @@ mod tests {
     }
 
     #[test]
-    fn log_lines_quote_like_slog_text() {
-        let err = OwnerError::Busy(Some(Box::new(holder()))).to_string();
+    fn holder_text_quotes_like_go() {
+        let mut h = holder();
+        h.application_name = "psql \u{1}ş".into();
         assert_eq!(
-            format_line(
-                "ERROR",
-                "another backend owns this database",
-                &[("err", err)]
-            ),
-            r#"ERROR boot another backend owns this database err="single backend ownership unavailable: held by pid 206 (application \"hichat\", client \"172.17.0.1\", state \"idle\", since 2026-12-21T16:55:54Z, last change 2026-12-21T16:56:01Z)""#
-        );
-        assert_eq!(
-            format_line(
-                "WARN",
-                "m",
-                &[
-                    ("max_wait", "3m0s".into()),
-                    ("holder_client", String::new())
-                ]
-            ),
-            r#"WARN boot m max_wait=3m0s holder_client="""#
+            OwnerError::Busy(Some(Box::new(h))).to_string(),
+            r#"single backend ownership unavailable: held by pid 206 (application "psql \x01ş", client "172.17.0.1", state "idle", since 2026-12-21T16:55:54Z, last change 2026-12-21T16:56:01Z)"#
         );
     }
 
@@ -294,11 +282,12 @@ mod tests {
     // db.Conn fails before any attempt even when nobody holds the lock.
     #[tokio::test]
     async fn zero_wait_fails_before_connecting() {
-        let options = PgConnectOptions::new().host("127.0.0.1").port(9);
-        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options.clone());
+        let options = sqlx::postgres::PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(9);
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options);
         let started = std::time::Instant::now();
         let result = wait_for(
-            &options,
             &pool,
             Duration::ZERO,
             |_| panic!("busy"),

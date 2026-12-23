@@ -120,7 +120,7 @@ pub fn start(app: Arc<App>) -> tokio::task::JoinHandle<()> {
                 tokio::time::timeout(PASS_BOUND, run_once(&mut db, &dir, unix, &mut result)).await;
             match outcome {
                 Err(_) => db.abort(),
-                Ok(_) => drop(db),
+                Ok(_) => db.finish(),
             }
             let failed = !matches!(outcome, Ok(None));
             let checked = gotime::now_nanos();

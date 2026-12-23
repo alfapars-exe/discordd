@@ -405,7 +405,10 @@ async fn replay(scenario: &Scenario, tls: Arc<Certs>) -> Record {
     }
 }
 
-/// The two differ in nothing but how long an answer took.
+/// The two differ in nothing but how long an answer took, and Rust was at
+/// most one whole second slower on each answer: the rounding of a duration
+/// measured on a loaded machine. Faster, or two seconds slower, is a
+/// difference.
 fn only_slower(got: &Record, want: &Record, varies: bool) -> bool {
     let timeless = |r: &Record| -> Vec<(u16, String)> {
         r.answers
@@ -414,10 +417,41 @@ fn only_slower(got: &Record, want: &Record, varies: bool) -> bool {
             .collect()
     };
     let heads = |r: &Record| -> Vec<String> { r.upstream.iter().map(|s| s.head.clone()).collect() };
-    timeless(got) == timeless(want)
+    let close =
+        got.answers.len() == want.answers.len()
+            && got.answers.iter().zip(&want.answers).all(|(g, w)| {
+                g.seconds == w.seconds || w.seconds.checked_add(1) == Some(g.seconds)
+            });
+    close
+        && timeless(got) == timeless(want)
         && got.logs == want.logs
         && heads(got) == heads(want)
         && (varies || (got.dials == want.dials && got.upstream == want.upstream))
+}
+
+/// A replay that differs only in time is retried when every answer took the
+/// same whole seconds as Go's or one more, never for more than that.
+#[test]
+fn a_retry_forgives_one_second_at_most() {
+    let record = |seconds: &[u64]| Record {
+        name: "x".into(),
+        answers: seconds
+            .iter()
+            .map(|&seconds| Answer {
+                status: 502,
+                body: "b".into(),
+                seconds,
+            })
+            .collect(),
+        dials: Vec::new(),
+        upstream: Vec::new(),
+        logs: Vec::new(),
+    };
+    assert!(only_slower(&record(&[1]), &record(&[0]), false));
+    assert!(only_slower(&record(&[11, 0]), &record(&[10, 0]), false));
+    assert!(!only_slower(&record(&[12]), &record(&[10]), false));
+    assert!(!only_slower(&record(&[0]), &record(&[1]), false));
+    assert!(!only_slower(&record(&[1]), &record(&[1, 1]), false));
 }
 
 /// What is compared where Go's own runs differ in the connections they use.
@@ -476,8 +510,9 @@ async fn answers_and_requests_match_the_go_recording() {
         }
         // The durations are whole seconds measured while 24 scenarios and
         // the other tests run: on a loaded machine an answer can take half
-        // a second. A run that differs in a duration only is made again
-        // with no other scenario beside it, and that run is the one compared.
+        // a second. A run whose answers are each the same or one second
+        // slower, and differ in nothing else, is made again with no other
+        // scenario beside it, and that run is the one compared.
         if only_slower(&got, &want, scenario.varies) {
             slow.push((want, scenario));
         } else {
@@ -1634,6 +1669,42 @@ async fn bytes_on_an_idle_connection_are_logged_and_close_it() {
     assert_eq!(seen.iter().map(|s| s.conn).collect::<Vec<_>>(), [0, 1]);
 }
 
+/// An answer with bytes after it, on a connection the pool has no room
+/// for: tryPutIdleConn refuses it (errTooManyIdleHost) before the read loop
+/// would look at it, so it is closed and nothing is logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_the_pool_cannot_keep_is_closed_unlogged() {
+    let tls = tls();
+    let late = Canned {
+        reply: vec![
+            Step::Wait(Duration::from_millis(400)),
+            Step::Send(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{PAGE}{UNASKED}",
+                    PAGE.len()
+                )
+                .into_bytes(),
+            ),
+        ],
+        late: Vec::new(),
+        after: "keep".into(),
+    };
+    let fake = Fake::start(tls.server.clone(), vec![ok(PAGE), ok(PAGE), late]);
+    let transport = via(&tls.roots, fake.addr, None);
+    let (a, b, c) = tokio::join!(
+        call(&transport, "KEY", "trending", ""),
+        call(&transport, "KEY", "trending", "page=2"),
+        call(&transport, "KEY", "trending", "page=3"),
+    );
+    assert_eq!((a.status, b.status, c.status), (200, 200, 200));
+    settled(&transport).await;
+    assert_eq!(idle_count(&transport), MAX_IDLE);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(transport.logged.lock().expect("logged").is_empty());
+    assert_eq!(idle_count(&transport), MAX_IDLE);
+    fake.finish();
+}
+
 /// A 408 on an idle connection is the server giving it up: closed, not
 /// logged (is408Message).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1709,6 +1780,60 @@ fn the_unsolicited_line_is_gos() {
     let record = stdlog_record(&secret);
     assert!(record.contains("token=***&x=1"), "{record}");
     assert!(!record.contains("abc"), "{record}");
+}
+
+/// What the client writes after its hello to a peer that answers it with
+/// `reply`, until the connection ends.
+fn after_hello(reply: &'static [u8]) -> (SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().expect("accept");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        // The ClientHello record: its header, then its length.
+        let mut head = [0u8; 5];
+        tcp.read_exact(&mut head).expect("hello");
+        let mut hello = vec![0u8; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        tcp.read_exact(&mut hello).expect("hello");
+        tcp.write_all(reply).expect("reply");
+        let mut after = Vec::new();
+        let mut buf = [0u8; 64];
+        while let Ok(n) = tcp.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            after.extend_from_slice(&buf[..n]);
+        }
+        after
+    });
+    (addr, seen)
+}
+
+/// A first record of type 0x80 (an SSLv2 hello) gets crypto/tls's
+/// protocol_version alert; a peer whose first bytes are no TLS record at
+/// all gets nothing (conn.go:645-648, :664-670).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_record_of_type_0x80_gets_gos_alert() {
+    let tls = tls();
+    for (reply, want) in [
+        (
+            [0x80u8, 0x03, 0x01, 0x00, 0x10].as_slice(),
+            [0x15u8, 0x03, 0x01, 0x00, 0x02, 0x02, 0x46].as_slice(),
+        ),
+        (
+            b"HTTP/1.1 400 Bad Request\r\n\r\n".as_slice(),
+            [].as_slice(),
+        ),
+    ] {
+        let (addr, seen) = after_hello(reply);
+        let (status, _) = timed(&via(&tls.roots, addr, None)).await;
+        assert_eq!(status, 502);
+        let after = tokio::task::spawn_blocking(move || seen.join().expect("peer"))
+            .await
+            .expect("join");
+        assert_eq!(after, want, "{reply:?}");
+    }
 }
 
 /// crypto/tls on the default transport has no session cache: every
@@ -2079,6 +2204,67 @@ async fn roots_are_loaded_from_pem_as_go_loads_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What SSL_CERT_FILE and SSL_CERT_DIR do to the roots on Linux, run on
+/// every platform: a file replaces the usual list, a ":"-separated list of
+/// directories replaces the usual ones, an empty value is no value. The
+/// paths are relative so that they hold no ":" of their own.
+#[test]
+fn ssl_cert_file_and_dir_choose_the_roots() {
+    let (first, second, third) = (tls(), tls(), tls());
+    let mut name = [0u8; 8];
+    getrandom::fill(&mut name).expect("random");
+    let dir = format!("target/klipy-env-roots-{}", u64::from_le_bytes(name));
+    let (a, b) = (format!("{dir}/a"), format!("{dir}/b"));
+    std::fs::create_dir_all(&a).expect("dir");
+    std::fs::create_dir_all(&b).expect("dir");
+    let file = format!("{dir}/file.pem");
+    std::fs::write(&file, pem(&first.cert)).expect("write");
+    std::fs::write(format!("{a}/one.pem"), pem(&second.cert)).expect("write");
+    std::fs::write(format!("{b}/two.pem"), pem(&third.cert)).expect("write");
+    let some = |s: &str| Some(s.to_string());
+    let missing = format!("{dir}/missing");
+    assert_eq!(net::linux_roots(some(&file), some(&a)).len(), 2);
+    assert_eq!(
+        net::linux_roots(some(&file), some(&format!("{missing}:{a}:{b}"))).len(),
+        3
+    );
+    assert_eq!(
+        net::linux_roots(some(&missing), some(&format!("{a}:"))).len(),
+        1
+    );
+    assert_eq!(net::linux_roots(some(&missing), some(&missing)).len(), 0);
+    // Unset or empty: the usual places, which hold none of these.
+    let usual = net::linux_roots(None, None).len();
+    assert_eq!(net::linux_roots(some(""), some("")).len(), usual);
+    let usual_files = net::linux_roots(None, some(&missing)).len();
+    assert_eq!(net::linux_roots(some(""), some(&a)).len(), usual_files + 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Deserialize)]
+struct Hop {
+    proxy: String,
+    host: String,
+}
+
+#[derive(Deserialize)]
+struct Hops {
+    hops: Vec<Hop>,
+}
+
+/// The name dialled for a proxy, and given to an https proxy as its server
+/// name, is the IDNA form net/http gives it (tools/httpproxy-vectors.go).
+#[test]
+fn the_proxy_is_dialled_by_its_idna_name() {
+    let file: Hops =
+        serde_json::from_str(include_str!("../../tests/httpproxy_go_vectors.json")).expect("hops");
+    assert!(file.hops.len() >= 10);
+    for h in &file.hops {
+        let url = crate::msgextras::gourl::parse(h.proxy.as_bytes()).expect("url");
+        assert_eq!(net::hop(&url).0, h.host, "{}", h.proxy);
+    }
+}
+
 /// The transport the handlers use: Go's settings, not a test's.
 #[test]
 fn the_shared_transport_is_set_up_as_gos() {
@@ -2099,6 +2285,33 @@ fn the_shared_transport_is_set_up_as_gos() {
     assert_eq!((MAX_IDLE, IDLE_TIMEOUT), (2, Duration::from_secs(90)));
 }
 
+/// A 200 page with at least one GIF, as gif.go writes it: has_next first,
+/// then the results.
+fn is_a_full_page(body: &str) -> bool {
+    body.starts_with("{\"success\":true,\"data\":{\"has_next\":")
+        && body.contains(",\"results\":[{")
+}
+
+/// The live check below looks for the shape every recorded 200 has.
+#[test]
+fn the_live_check_knows_the_page_shape() {
+    let golden: GoldenFile =
+        serde_json::from_str(include_str!("../../tests/klipy_go_golden.json")).expect("golden");
+    let pages: Vec<&Answer> = golden
+        .records
+        .iter()
+        .flat_map(|r| &r.answers)
+        .filter(|a| a.status == 200 && a.body.contains("\"results\":[{"))
+        .collect();
+    assert!(!pages.is_empty());
+    for page in pages {
+        assert!(is_a_full_page(&page.body), "{}", page.body);
+    }
+    assert!(!is_a_full_page(
+        "{\"success\":true,\"data\":{\"results\":[{\"id\":\"1\"}],\"has_next\":true}}"
+    ));
+}
+
 /// A real call to Klipy through the shared transport: the resolver, the
 /// system's proxy settings and roots. It needs the network and a key, so it
 /// runs only when asked for:
@@ -2110,11 +2323,7 @@ async fn a_live_call_to_klipy() {
     let key = std::env::var("KLIPY_API_KEY").expect("set KLIPY_API_KEY");
     let trending = call(&TRANSPORT, &key, "trending", "per_page=3").await;
     assert_eq!(trending.status, 200, "{}", trending.body);
-    assert!(
-        trending
-            .body
-            .starts_with("{\"success\":true,\"data\":{\"results\":[{")
-    );
+    assert!(is_a_full_page(&trending.body), "{}", trending.body);
     // The second call goes out on the connection the first one left.
     let search = call(&TRANSPORT, &key, "search", "q=cat&per_page=3").await;
     assert_eq!(search.status, 200, "{}", search.body);

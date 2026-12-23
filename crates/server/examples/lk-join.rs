@@ -36,6 +36,8 @@ mod blowfish_tables;
 mod bots;
 #[path = "../src/campaign/mod.rs"]
 mod campaign;
+#[path = "../src/conn_head.rs"]
+mod conn_head;
 #[path = "../src/cookies.rs"]
 mod cookies;
 #[path = "../src/db.rs"]
@@ -60,6 +62,8 @@ mod frontend;
 mod game;
 #[path = "../src/gocrypto.rs"]
 mod gocrypto;
+#[path = "../src/gofs.rs"]
+mod gofs;
 #[path = "../src/gohttp/mod.rs"]
 mod gohttp;
 #[path = "../src/gojson.rs"]
@@ -105,6 +109,8 @@ mod music;
 mod mux;
 #[path = "../src/nethttp.rs"]
 mod nethttp;
+#[path = "../src/netip.rs"]
+mod netip;
 #[path = "../src/notifications/mod.rs"]
 mod notifications;
 #[path = "../src/ops/mod.rs"]
@@ -117,6 +123,8 @@ mod ownership;
 mod p2p;
 #[path = "../src/permcache.rs"]
 mod permcache;
+#[path = "../src/pgconfig.rs"]
+mod pgconfig;
 #[path = "../src/pprof.rs"]
 mod pprof;
 #[path = "../src/ratelimit.rs"]

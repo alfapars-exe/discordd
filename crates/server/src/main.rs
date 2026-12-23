@@ -8,7 +8,8 @@
 //! server can start on a database the other prepared; that cross-start is not
 //! yet tested (PARITY.md).
 //!
-//! Environment (same names as server/config): DATABASE_URL, SERVER_HOST
+//! Environment (same names as server/config): DATABASE_URL, HICHAT_PG_CA_PEM /
+//! HICHAT_PG_CERT_PEM / HICHAT_PG_KEY_PEM (pgconfig.rs), SERVER_HOST
 //! (default 0.0.0.0), SERVER_PORT (default 9090), JWT_SECRET (>= 32 chars),
 //! LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET, CORS settings,
 //! ENCRYPTION_KEY (64 hex chars), TRUSTED_PROXIES, JWT_ACCESS_EXPIRY_MINUTES
@@ -23,6 +24,7 @@ mod bcrypt;
 mod blowfish_tables;
 mod bots;
 mod campaign;
+mod conn_head;
 mod cookies;
 mod db;
 mod devices;
@@ -35,6 +37,7 @@ mod export;
 mod frontend;
 mod game;
 mod gocrypto;
+mod gofs;
 mod gohttp;
 mod gojson;
 mod goresp;
@@ -45,9 +48,11 @@ mod hub;
 mod jwt;
 mod landing;
 mod linger;
+mod listen;
 mod localtime;
 mod logx;
 mod maintenance;
+mod maintenance_mode;
 mod media;
 mod messages;
 mod migrate;
@@ -55,12 +60,14 @@ mod msgextras;
 mod music;
 mod mux;
 mod nethttp;
+mod netip;
 mod notifications;
 mod ops;
 mod owner;
 mod ownership;
 mod p2p;
 mod permcache;
+mod pgconfig;
 mod pprof;
 mod ratelimit;
 mod redact;
@@ -103,15 +110,17 @@ fn owner_wait(raw: Option<&str>) -> Duration {
     match duration::parse_go(raw) {
         Some(d) if d <= MAX_OWNER_WAIT => d,
         _ => {
-            eprintln!("WARN invalid HICHAT_BACKEND_OWNER_WAIT; using default 3m0s");
+            logx::Rec::warn("boot", "invalid HICHAT_BACKEND_OWNER_WAIT; using default")
+                .str("default", &duration::format_go(DEFAULT_OWNER_WAIT))
+                .log();
             DEFAULT_OWNER_WAIT
         }
     }
 }
 
-fn fatal(message: &str) -> ! {
-    eprintln!("FATAL {message}");
-    std::process::exit(1);
+/// logx.Fatal("boot", message, err).
+fn fatal(message: &str, err: &str) -> ! {
+    logx::fatal("boot", message, Some(err));
 }
 
 /// getEnv: an empty value counts as set, as in Go's os.LookupEnv.
@@ -121,20 +130,124 @@ fn env(key: &str) -> Option<String> {
 
 /// logx.Fatal("boot", "failed to load config", err): config.Load's error.
 fn config_fatal(err: &str) -> ! {
-    fatal(&format!("failed to load config: {err}"));
+    fatal("failed to load config", err);
+}
+
+/// defaultLogFormat (config.go:155-160): text in development, else JSON.
+fn default_log_format(environment: &str) -> &'static str {
+    match environment {
+        "development" | "dev" | "local" => "text",
+        _ => "json",
+    }
+}
+
+/// The key count i18n.Load logs per language (i18n.go:59): the string
+/// leaves of server/pkg/i18n/locales/{en,tr}.json, flattened. The files are
+/// not in the Rust image's build context; the test reads them.
+const I18N_KEY_COUNTS: [(&str, usize); 2] = [("en", 75), ("tr", 75)];
+
+/// crypto.DeriveKey (pkg/crypto/aes.go:16-25) with Go's error texts.
+fn derive_key(hex_key: &str) -> Result<[u8; 32], String> {
+    // u8::from_str_radix takes a leading '+'; hex.Decode does not.
+    if !hex_key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(derive_key_error(hex_key));
+    }
+    gocrypto::derive_key(hex_key).map_err(|_| derive_key_error(hex_key))
+}
+
+/// The error DeriveKey returns for a key gocrypto refused: hex.Decode's
+/// (pairs left to right, the bad byte as "%#U"; an odd tail is checked for
+/// a bad byte before the length), else the length.
+fn derive_key_error(hex_key: &str) -> String {
+    let src = hex_key.as_bytes();
+    let valid = |b: u8| b.is_ascii_hexdigit();
+    let invalid = |b: u8| {
+        let c = b as char;
+        if logx::is_go_print(c) {
+            format!("invalid hex key: encoding/hex: invalid byte: U+{b:04X} '{c}'")
+        } else {
+            format!("invalid hex key: encoding/hex: invalid byte: U+{b:04X}")
+        }
+    };
+    for pair in src.chunks(2) {
+        if !valid(pair[0]) {
+            return invalid(pair[0]);
+        }
+        match pair.get(1) {
+            None => return "invalid hex key: encoding/hex: odd length hex string".into(),
+            Some(&b) if !valid(b) => return invalid(b),
+            Some(_) => {}
+        }
+    }
+    format!(
+        "key must be exactly 32 bytes (64 hex chars), got {} bytes",
+        src.len() / 2
+    )
+}
+
+/// getBoolEnv (config.go:409-419): strconv.ParseBool of the trimmed value;
+/// unset or blank keeps the fallback, anything else unparsable warns.
+fn config_bool(key: &str, fallback: bool) -> bool {
+    let Some(raw) = env(key) else {
+        return fallback;
+    };
+    match raw.trim() {
+        "" => fallback,
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => true,
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => false,
+        _ => {
+            logx::Rec::bare(
+                logx::Sev::Warn,
+                "invalid boolean environment value, using default",
+            )
+            .str("key", key)
+            .str("value", &raw)
+            .raw("default", fallback)
+            .at("config.go:416")
+            .log();
+            fallback
+        }
+    }
+}
+
+/// SIGINT and SIGTERM before signal.Notify. Go's runtime has a handler from
+/// the start; it ends the process by the signal's default action
+/// (runtime/signal_unix.go dieFromSignal). For PID 1 the kernel ignores
+/// that action, and dieFromSignal then exits with 128+signal. Without a
+/// handler the kernel would drop the signal itself for PID 1, and a
+/// container stop during the ownership wait would last until SIGKILL. Any
+/// other process has the default action already.
+#[cfg(unix)]
+fn die_from_signal_as_init() -> Option<tokio::task::JoinHandle<()>> {
+    if std::process::id() != 1 {
+        return None;
+    }
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).ok()?;
+    let mut terminate = signal(SignalKind::terminate()).ok()?;
+    Some(tokio::spawn(async move {
+        let number = tokio::select! {
+            _ = interrupt.recv() => SignalKind::interrupt().as_raw_value(),
+            _ = terminate.recv() => SignalKind::terminate().as_raw_value(),
+        };
+        std::process::exit(128 + number);
+    }))
 }
 
 fn main() {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(gojson::WORKER_STACK)
         .build()
         .expect("runtime")
         .block_on(run());
 }
 
 async fn run() {
-    eprintln!("INFO boot HiChat server starting");
+    #[cfg(unix)]
+    let early_signals = die_from_signal_as_init();
+    logx::Rec::info("boot", "HiChat server starting")
+        .at("main.go:42")
+        .log();
     // 1. config.Load, in its order: the first bad value is the one reported,
     // and the two warnings come out only when everything before them parsed.
     // strconv.Atoi over the raw value (an empty value is invalid).
@@ -167,120 +280,163 @@ async fn run() {
             "ENCRYPTION_KEY environment variable is required (64 hex chars = 32 byte AES-256 key)",
         );
     }
-    // LOG_LEVEL and LOG_FORMAT are validated last. (The level and format
-    // themselves are not applied: this server's stderr has one form.)
+    // LOG_LEVEL and LOG_FORMAT are validated last (config.go:312-324).
+    let environment = env("ENVIRONMENT").unwrap_or_else(|| "production".into());
     let log_level = env("LOG_LEVEL")
         .unwrap_or_else(|| "info".into())
         .to_lowercase();
     if !["debug", "info", "warn", "error"].contains(&log_level.as_str()) {
         config_fatal(&format!(
-            "invalid LOG_LEVEL {log_level:?} (want one of debug|info|warn|error)"
+            "invalid LOG_LEVEL {} (want one of debug|info|warn|error)",
+            social::go_quote(&log_level)
         ));
     }
     let log_format = env("LOG_FORMAT")
-        .unwrap_or_else(|| "json".into())
+        .unwrap_or_else(|| default_log_format(&environment).into())
         .to_lowercase();
     if !["json", "text"].contains(&log_format.as_str()) {
         config_fatal(&format!(
-            "invalid LOG_FORMAT {log_format:?} (want one of json|text)"
+            "invalid LOG_FORMAT {} (want one of json|text)",
+            social::go_quote(&log_format)
         ));
     }
-    eprintln!("INFO boot config loaded port={port}");
+    // AllowLiveKitInstanceCreation: getBoolEnv, the last read of config.Load.
+    let allow_livekit_creation = config_bool("ALLOW_LIVEKIT_INSTANCE_CREATION", false);
+    logx::Rec::info("boot", "config loaded")
+        .raw("port", port)
+        .at("main.go:49")
+        .log();
     // main.go, after config.Load: database.IsPostgresDSN(cfg.Database.Path).
     let dsn = env("DATABASE_URL").unwrap_or_default();
     if !(dsn.starts_with("postgres://") || dsn.starts_with("postgresql://")) {
-        fatal("PostgreSQL DATABASE_URL is required; migrate legacy data before starting");
+        logx::fatal(
+            "boot",
+            "PostgreSQL DATABASE_URL is required; migrate legacy data before starting",
+            None,
+        );
     }
+    let host = env("SERVER_HOST").unwrap_or_else(|| "0.0.0.0".into());
+    if env("HICHAT_MAINTENANCE").as_deref() == Some("1") {
+        let err = maintenance_mode::serve(&host, port).await;
+        fatal("maintenance listener failed", &err);
+    }
+    // 1b. logx.Init: from here records go to stdout at the configured level.
+    logx::init(&log_level, &log_format);
+    logx::Rec::bare(logx::Sev::Info, "structured logging initialised")
+        .str("log_level", &log_level)
+        .str("log_format", &log_format)
+        .log();
     // ratelimit.SetTrustedProxies, before the database is opened.
     let trusted_proxies =
         ratelimit::parse_trusted_proxies(&env("TRUSTED_PROXIES").unwrap_or_default())
-            .unwrap_or_else(|e| fatal(&format!("invalid TRUSTED_PROXIES: {e}")));
-    let host = env("SERVER_HOST").unwrap_or_else(|| "0.0.0.0".into());
+            .unwrap_or_else(|e| fatal("invalid TRUSTED_PROXIES", &e));
+    // logMusicBotDeps.
+    music::log_deps();
     let livekit_url = env("LIVEKIT_URL").unwrap_or_else(|| "ws://localhost:7880".into());
     let livekit_configured = env("LIVEKIT_API_KEY").is_some_and(|v| !v.is_empty())
         && env("LIVEKIT_API_SECRET").is_some_and(|v| !v.is_empty());
 
-    let options = db::connect_options(&dsn).unwrap_or_else(|e| fatal(&e.to_string()));
-    // max-idle is validated like Go but not applied: sqlx has no idle-count cap
-    // (idle connections close after idle_timeout instead).
-    let (max_open, _max_idle) = db::pool_limits(env).unwrap_or_else(|e| fatal(&e));
-    let idle_timeout = db::max_idle_time(env).unwrap_or_else(|e| fatal(&e));
-    let pool = db::pool(options.clone(), max_open, idle_timeout)
+    // 2b. database.New: the connection rules and the TLS secrets
+    // (pgconfig), the startup ping, the pool and the version check
+    // (openPostgres), then the migrations, 90 seconds for both.
+    let db_fatal = |e: &str| -> ! { fatal("failed to initialize database", e) };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    // A secret may carry a comment in some other encoding: only its PEM counts.
+    let secret = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+    let target =
+        pgconfig::connect_options(&dsn, secret).unwrap_or_else(|e| db_fatal(&e.to_string()));
+    let (max_open, max_idle) = db::pool_limits(env).unwrap_or_else(|e| db_fatal(&e));
+    let idle_timeout = db::max_idle_time(env).unwrap_or_else(|e| db_fatal(&e));
+    // The options the ping settled on are what every later connection uses.
+    let (pool, options) = db::open(target, max_open, max_idle, idle_timeout)
         .await
-        .unwrap_or_else(|_| {
-            fatal("PostgreSQL connection failed; check TLS, credentials and reachability")
-        });
-    db::check_version(&pool).await.unwrap_or_else(|e| fatal(&e));
-    // main.go derives the key after connecting, before the services start.
-    let encryption_key = gocrypto::derive_key(&encryption_hex)
-        .unwrap_or_else(|e| fatal(&format!("invalid ENCRYPTION_KEY: {}", e.0)));
-    // database.New migrates before the ownership lock; the migration takes its
-    // own transaction lock, so two starting servers never run it twice.
-    match migrate::migrate_postgres(&pool).await {
-        Ok(ran) => {
-            eprintln!("INFO using PostgreSQL 18 backend; native migrations applied ({ran} new)")
-        }
-        Err(e) => fatal(&e.to_string()),
+        .unwrap_or_else(|e| db_fatal(&e));
+    // The migration takes its own transaction lock, so two starting servers
+    // never run it twice.
+    match tokio::time::timeout_at(deadline, migrate::migrate_postgres(&pool)).await {
+        Err(_) => db_fatal("timeout: context deadline exceeded"),
+        Ok(Err(e)) => db_fatal(&e.to_string()),
+        Ok(Ok(_)) => {}
     }
+    logx::Rec::info(
+        "database",
+        "using PostgreSQL 18 backend; native migrations applied",
+    )
+    .log();
 
-    // The boot logger's ownership records, with Go's message and attribute
-    // names (main.go: bootLogger.Warn / logx.Fatal("boot", ...)).
+    // The boot logger's ownership records (main.go:91-123).
     let max_wait = owner_wait(env("HICHAT_BACKEND_OWNER_WAIT").as_deref());
     let owner = owner::wait_for(
-        &options,
         &pool,
         max_wait,
         |holder| {
-            let mut attrs = vec![("max_wait", duration::format_go(max_wait))];
-            if let Some(h) = holder {
-                attrs.extend([
-                    ("holder_pid", h.pid.to_string()),
-                    ("holder_app", h.application_name.clone()),
-                    ("holder_client", h.client_addr.clone()),
-                    ("holder_state", h.state.clone()),
-                    ("holder_since", h.since.clone()),
-                    ("holder_last_change", h.last_change.clone()),
-                ]);
-            }
-            owner::log_line(
-                "WARN",
+            let mut rec = logx::Rec::warn(
+                "boot",
                 "backend ownership busy; waiting for previous instance to release it",
-                &attrs,
-            );
+            )
+            .str("max_wait", &duration::format_go(max_wait));
+            if let Some(h) = holder {
+                rec = rec
+                    .raw("holder_pid", h.pid)
+                    .str("holder_app", &h.application_name)
+                    .str("holder_client", &h.client_addr)
+                    .str("holder_state", &h.state)
+                    .str("holder_since", &h.since)
+                    .str("holder_last_change", &h.last_change);
+            }
+            rec.log();
         },
         |h| {
-            owner::log_line(
-                "WARN",
-                "terminated orphaned backend owner session",
-                &[
-                    ("holder_pid", h.pid.to_string()),
-                    ("holder_client", h.client_addr.clone()),
-                    ("holder_last_change", h.last_change.clone()),
-                ],
-            )
+            logx::Rec::warn("boot", "terminated orphaned backend owner session")
+                .raw("holder_pid", h.pid)
+                .str("holder_client", &h.client_addr)
+                .str("holder_last_change", &h.last_change)
+                .log();
         },
     )
     .await
-    .unwrap_or_else(|e| {
-        owner::log_line(
-            "ERROR",
-            "another backend owns this database",
-            &[("err", e.to_string())],
-        );
-        std::process::exit(1);
-    });
-    // startBackendOwnerWatch. Stopping it drops the dedicated session, which
+    .unwrap_or_else(|e| fatal("another backend owns this database", &e.to_string()));
+    // startBackendOwnerWatch. Stopping it drops the owning session, which
     // gives the ownership lock back.
     let mut owner_watch = Worker::new(tokio::spawn(async move {
         let mut owner = owner;
         owner::watch(&mut owner).await;
-        owner::log_line("ERROR", "backend ownership lost; stopping service", &[]);
+        logx::Rec::error("boot", "backend ownership lost; stopping service").log();
         std::process::exit(1);
     }));
 
-    // main.go: os.MkdirAll(cfg.Upload.Dir, 0o750), fatal on failure.
-    uploads::create_upload_dir(&uploads::upload_dir_from_env())
-        .unwrap_or_else(|_| fatal("failed to create upload directory"));
+    // database.ProbeForeignKeys: visibility only, never fatal.
+    match db::probe_foreign_keys(&pool).await {
+        Err(e) => logx::Rec::warn(
+            "boot",
+            "foreign key enforcement unknown \u{2014} probe inconclusive",
+        )
+        .err("err", &e)
+        .log(),
+        Ok(true) => logx::Rec::info("boot", "foreign key enforcement enabled").log(),
+        Ok(false) => logx::Rec::warn(
+            "boot",
+            "foreign key enforcement disabled \u{2014} the database accepted a row referencing a nonexistent parent; referential integrity is application-enforced only",
+        )
+        .log(),
+    }
+    // 3. i18n.Load.
+    for (language, count) in I18N_KEY_COUNTS {
+        logx::Rec::info("i18n", "loaded translation keys")
+            .str("language", language)
+            .raw("key_count", count)
+            .log();
+    }
+    // 4. os.MkdirAll(cfg.Upload.Dir, 0o750), fatal on failure.
+    let upload_dir = uploads::upload_dir_from_env();
+    ops::backup::mkdir_all(std::path::Path::new(&upload_dir), 0o750)
+        .unwrap_or_else(|e| fatal("failed to create upload directory", &e));
+    // repository.EnsureDataExportStorage.
+    export::archive::ensure_storage(&upload_dir, &export::archive_dir_from_env())
+        .unwrap_or_else(|e| fatal("invalid private data export storage", &e));
+    // 6. crypto.DeriveKey.
+    let encryption_key =
+        derive_key(&encryption_hex).unwrap_or_else(|e| fatal("invalid ENCRYPTION_KEY", &e));
     let state = state::State::new(pool.clone(), livekit_configured);
     let social = social::Social::new(pool.clone());
     let users = users::Users::new(pool.clone());
@@ -288,8 +444,6 @@ async fn run() {
     // svcs.AppLog.Start(): the app log writer and its purge.
     let app_log = admin::applog::AppLog::start(pool.clone());
     let admin = admin::Admin::new(pool.clone(), app_log.clone());
-    // logx.SetAppSink(svcs.AppLog.ConsumeRecord).
-    logx::set_app_sink(app_log.clone());
     // Go's startup hooks, before anything is served.
     startup::run(
         &pool,
@@ -303,8 +457,12 @@ async fn run() {
         },
     )
     .await;
-    // startMaintenanceSweeper: once now, then hourly.
-    let mut maintenance_sweeper = Worker::new(maintenance::start(pool.clone()));
+    // logx.SetAppSink(svcs.AppLog.ConsumeRecord), after initServices.
+    logx::set_app_sink(app_log.clone());
+    // startMaintenanceSweeper: once now, then hourly. Its stop starts no
+    // new sweep; a running one goes on (maintenance.go:216-227).
+    let mut maintenance_sweeper =
+        Worker::cancel_only(|stop| maintenance::start(pool.clone(), stop));
     // Stopped with the process, as Go's deferred cache stops are.
     let _perm_sweeper = permcache::start_sweeper();
     let servers = servers::Servers::new(
@@ -327,15 +485,26 @@ async fn run() {
     let dm_queue_waker = queue_waker.clone();
     // The waker is one of Go's deferred stops: it ends with the process.
     let _queue_waker = queue_waker.start(options.clone());
-    let mut channel_delivery = Worker::new(messages::delivery::start(delivery_pool, delivery_wake));
+    // Its stop cancels and waits (channel_delivery.go:176): an event cut
+    // between its claim and its acknowledgement is logged.
+    let mut channel_delivery = Worker::cooperative(|cancel| {
+        messages::delivery::start(delivery_pool, delivery_wake, cancel)
+    });
     // ChannelMessageNotificationWorker.Start, woken like Go's queueWake.
     let notify_wake = Arc::new(tokio::sync::Notify::new());
     dm_queue_waker.subscribe("channel_message_notification_jobs", notify_wake.clone());
-    let mut channel_notifications =
-        Worker::new(messages::notify_worker::start(pool.clone(), notify_wake));
+    // Its stop cancels and waits; a batch cut off logs "channel
+    // notification batch failed" (channel_message_notification_worker.go:
+    // 114-136).
+    let mut channel_notifications = Worker::cooperative(|cancel| {
+        messages::notify_worker::start(pool.clone(), notify_wake, cancel)
+    });
     let msgextras = msgextras::MsgExtras::new(pool.clone());
     // MessageReminderWorker.Start.
-    let mut message_reminders = Worker::new(msgextras::reminders::start_worker(msgextras.pool()));
+    // Cancel and wait; a DeliverDue cut off logs "reminder delivery failed"
+    // (reminder_service.go:181-222).
+    let mut message_reminders =
+        Worker::cooperative(|cancel| msgextras::reminders::start_worker(msgextras.pool(), cancel));
     let link_previews = msgextras.previews.clone();
     // configuredEmailProvider, the e-mail and inbox workers
     // (EmailDelivery, FriendAnniversaryWorker, ServerEventWorker).
@@ -345,18 +514,25 @@ async fn run() {
     let exports = export::Exports::new(pool.clone());
     let mut server_events = Worker::new(notifications::server_events::start(pool.clone()));
     let mut friend_anniversaries = Worker::new(email::anniversary::start(pool.clone()));
-    let mut email_delivery = Worker::new(email::delivery::start(Arc::new(
-        email::delivery::Delivery::new(pool.clone(), sender),
-    )));
+    // Its stop only cancels (email_delivery.go:291-312); the batch cut off
+    // logs "email delivery batch incomplete".
+    let mut email_delivery = Worker::cancel_only(|cancel| {
+        email::delivery::start(
+            Arc::new(email::delivery::Delivery::new(pool.clone(), sender)),
+            cancel,
+        )
+    });
     let dms = dms::Dms::new(pool.clone(), uploads::upload_dir_from_env());
     // StartDMDelivery: the startup recovery (fatal on failure), the worker,
     // then StartDMUploadCleanup.
     let (dm_pool, dm_wake) = dms.delivery_handle();
     if let Err(e) = dms::delivery::recover(&dm_pool).await {
-        fatal(&format!("failed to initialize DM outbox: {e}"));
+        fatal("failed to initialize DM outbox", &e.to_string());
     }
     dm_queue_waker.subscribe("dm_delivery_outbox", dm_wake.clone());
-    let mut dm_delivery = Worker::new(dms::delivery::start(dm_pool.clone(), dm_wake));
+    // Likewise (dm_delivery.go:88).
+    let mut dm_delivery =
+        Worker::cooperative(|cancel| dms::delivery::start(dm_pool.clone(), dm_wake, cancel));
     let mut dm_upload_cleanup = Worker::new(dms::cleanup::start(dm_pool, dms.upload_dir()));
     let devices = devices::Devices::new(pool.clone());
     let groups = groups::Groups::new(
@@ -390,7 +566,7 @@ async fn run() {
         livekit_url.clone(),
         env("LIVEKIT_API_KEY").unwrap_or_default(),
         env("LIVEKIT_API_SECRET").unwrap_or_default(),
-        voice::env_bool(env("ALLOW_LIVEKIT_INSTANCE_CREATION"), false),
+        allow_livekit_creation,
         audit.clone(),
         app_log.clone(),
     ));
@@ -421,29 +597,15 @@ async fn run() {
         refused: frontend_refused,
         source: frontend_source,
     } = frontend::Frontend::from_env(env)
-        .unwrap_or_else(|e| fatal(&format!("failed to access embedded frontend: {e}")));
-    if frontend.pprof {
-        logx::warn("boot", pprof::BOOT_MESSAGE, &[]);
-        eprintln!("WARN boot {}", pprof::BOOT_NOTE);
-    }
-    if frontend.has_client() {
-        eprintln!(
-            "INFO boot embedded frontend detected, SPA serving enabled {frontend_source} files={frontend_files}"
-        );
-    } else {
-        eprintln!(
-            "INFO boot no embedded frontend, API-only mode (use Vite dev server for frontend)"
-        );
-    }
-    if !frontend_refused.is_empty() {
-        // Go's build stops on these names; here they are left out.
-        logx::warn(
-            "boot",
-            "frontend files with names go:embed refuses were left out",
-            &[("files", &frontend_refused.join(", "))],
-        );
-    }
+        .unwrap_or_else(|e| fatal("failed to access embedded frontend", &e.to_string()));
+    // The routes' boot records come after the services started
+    // (registerPprofRoutes, initFrontendFS, initCORS in main.go's router
+    // setup); what they need is kept until then.
+    let pprof_on = frontend.pprof;
+    let has_client = frontend.has_client();
+    let _ = (frontend_source, frontend_files);
     let cors = web::Cors::from_env(env);
+    let cors_origins = cors.configured.clone();
     let app = Arc::new(web::App::new(
         handlers::registry(),
         cors,
@@ -521,18 +683,49 @@ async fn run() {
         }
     });
 
+    if pprof_on {
+        logx::warn("boot", pprof::BOOT_MESSAGE, &[]);
+        eprintln!("WARN boot {}", pprof::BOOT_NOTE);
+    }
+    if has_client {
+        logx::Rec::info("boot", "embedded frontend detected, SPA serving enabled").log();
+    } else {
+        logx::Rec::info(
+            "boot",
+            "no embedded frontend, API-only mode (use Vite dev server for frontend)",
+        )
+        .log();
+    }
+    if !frontend_refused.is_empty() {
+        // Go's build stops on these names; here they are left out.
+        logx::warn(
+            "boot",
+            "frontend files with names go:embed refuses were left out",
+            &[("files", &frontend_refused.join(", "))],
+        );
+    }
+    logx::Rec::info("boot", "CORS allowed origins configured")
+        .list("origins", &cors_origins)
+        .log();
     let stopping = app.clone();
     let router = Router::new().fallback(web::entry).with_state(app);
     // 19. signal.Notify(done, os.Interrupt, syscall.SIGTERM), before the
     // listener. Kept to the end of main: see shutdown.rs.
     let mut signals = shutdown::Signals::install()
-        .unwrap_or_else(|_| fatal("could not install the signal handlers"));
-    // srv.ListenAndServe; a port outside 0..=65535 fails here, as Go's does.
-    let port = u16::try_from(port).unwrap_or_else(|_| fatal("server error"));
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+        .unwrap_or_else(|e| fatal("could not install the signal handlers", &e.to_string()));
+    #[cfg(unix)]
+    if let Some(early) = early_signals {
+        early.abort();
+    }
+    // srv.ListenAndServe in its goroutine, after "server listening"
+    // (main.go:474-476): a listen failure is logx.Fatal("server", …).
+    let addr = format!("{host}:{port}"); // cfg.Server.Addr()
+    logx::Rec::info("boot", "server listening")
+        .str("addr", &addr)
+        .log();
+    let listener = listen::tcp(&addr)
         .await
-        .unwrap_or_else(|_| fatal("could not bind SERVER_HOST:SERVER_PORT"));
-    eprintln!("INFO listening on http://{host}:{port}");
+        .unwrap_or_else(|e| logx::fatal("server", "server error", Some(&e)));
     // Every request carries its connection's linger::Peer: the address and
     // the deadlines web::entry reports to. `http` is the http.Server's
     // Shutdown and Close; the listener keeps accepting until then, so the
@@ -544,8 +737,8 @@ async fn run() {
             router.into_make_service_with_connect_info::<linger::Peer>(),
         )
         .await;
-        if served.is_err() {
-            fatal("server error");
+        if let Err(e) = served {
+            logx::fatal("server", "server error", Some(&e.to_string()));
         }
     });
 
@@ -558,7 +751,7 @@ async fn run() {
     link_previews.stop().await;
     // svcs.OnlineFriendNotifier.Stop.
     notifications::online_friends::stop();
-    owner::log_line("INFO", "shutting down", &[]);
+    logx::Rec::info("boot", "shutting down").log();
 
     // Music bots first: the grace period of a container stop is short.
     // svcs.MusicBot.StopAll keeps the queues as paused sessions. (The remote
@@ -597,7 +790,9 @@ async fn run() {
     voice::shutdown_fanout().await;
     // hub.Shutdown: the running hub callbacks end before the pool closes.
     let closed = hub::shutdown().await;
-    eprintln!("INFO ws.hub hub shut down connections_closed={closed}");
+    logx::Rec::info("ws.hub", "hub shut down")
+        .raw("connections_closed", closed)
+        .log();
 
     // srv.Shutdown within five seconds: the listener closes, idle
     // connections close, requests in flight are waited for. Past the bound
@@ -632,7 +827,7 @@ async fn run() {
     // stopOwnerWatch, then db.Close.
     owner_watch.stop().await;
     close_pool(&pool_close).await;
-    owner::log_line("INFO", "server stopped gracefully", &[]);
+    logx::Rec::info("boot", "server stopped gracefully").log();
     // main returns: exit status 0. Go does not wait for goroutines; neither
     // does this wait for tasks or for a blocking exchange still in the air
     // (a Hetzner or LiveKit request the collector's stop abandoned), whose
@@ -641,18 +836,143 @@ async fn run() {
     std::process::exit(0);
 }
 
-/// db.Close: the pool takes no new work and its connections end with a
-/// Terminate message. sqlx waits for every connection to come home first; a
-/// handler srv.Close left running may hold one, and Go's Close waits only
-/// for the statement such a handler is in. So the wait is bounded here, and
-/// connections still out close with the process.
+/// db.Close: the pool takes no new work and its idle connections end with a
+/// Terminate message. One in use (a maintenance sweep still running, a
+/// handler srv.Close left behind) is not waited for: Go closes only
+/// db.freeConn (database/sql/sql.go:931-963), and the statement of a
+/// connection in use runs to its end on the server. sqlx's close waits for
+/// every connection to come home before it closes any, so the idle ones are
+/// closed first, and the wait is only for those on their way back (sqlx
+/// returns a connection from a task, with a ping).
 async fn close_pool(pool: &sqlx::PgPool) {
-    let _ = tokio::time::timeout(Duration::from_secs(10), pool.close()).await;
+    let idle = async {
+        while let Some(conn) = pool.try_acquire() {
+            let _ = conn.close().await;
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), idle).await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), pool.close()).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// db.Close with a connection in use (a sweep's statement waiting for a
+    /// lock): the idle connections are closed, the busy one is not waited
+    /// for, and its statement is left alone. Needs the test database
+    /// (HICHAT_E2E_POSTGRES_DSN) and passes without running when it is not
+    /// set; `pg_sleep` stands in for the lock.
+    #[tokio::test]
+    async fn closing_the_pool_does_not_wait_for_a_connection_in_use() {
+        let Ok(dsn) = std::env::var("HICHAT_E2E_POSTGRES_DSN") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .connect(&dsn)
+            .await
+            .unwrap();
+        let mut busy = pool.acquire().await.unwrap();
+        let idle = pool.acquire().await.unwrap();
+        drop(idle);
+        let running = tokio::spawn(async move {
+            sqlx::query("SELECT pg_sleep(3)")
+                .execute(&mut *busy)
+                .await
+                .is_ok()
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let began = std::time::Instant::now();
+        close_pool(&pool).await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(1), "closed after {took:?}");
+        assert!(pool.is_closed());
+        assert_eq!((pool.size(), pool.num_idle()), (1, 0));
+        assert!(running.await.unwrap(), "the statement in use was cut");
+    }
+
+    // crypto.DeriveKey's errors, printed by Go 1.27.5.
+    #[test]
+    fn derive_key_errors_read_like_go() {
+        for (key, want) in [
+            (
+                "abc",
+                "invalid hex key: encoding/hex: odd length hex string",
+            ),
+            ("a", "invalid hex key: encoding/hex: odd length hex string"),
+            (
+                "zz",
+                "invalid hex key: encoding/hex: invalid byte: U+007A 'z'",
+            ),
+            (
+                "0g",
+                "invalid hex key: encoding/hex: invalid byte: U+0067 'g'",
+            ),
+            (
+                "00",
+                "key must be exactly 32 bytes (64 hex chars), got 1 bytes",
+            ),
+            (
+                "\x01a",
+                "invalid hex key: encoding/hex: invalid byte: U+0001",
+            ),
+            (
+                "+a",
+                "invalid hex key: encoding/hex: invalid byte: U+002B '+'",
+            ),
+            (
+                "\u{e9}",
+                "invalid hex key: encoding/hex: invalid byte: U+00C3 '\u{c3}'",
+            ),
+        ] {
+            assert_eq!(derive_key(key).unwrap_err(), want, "{key:?}");
+        }
+        let key = derive_key("0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF");
+        assert_eq!(key.unwrap()[31], 0xef);
+    }
+
+    // i18n.Load's key counts: the string leaves of Go's locale files.
+    #[test]
+    fn i18n_key_counts_match_go_locales() {
+        fn count(
+            prefix: &str,
+            v: &serde_json::Value,
+            keys: &mut std::collections::HashSet<String>,
+        ) {
+            if let Some(map) = v.as_object() {
+                for (k, v) in map {
+                    let key = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    if v.is_string() {
+                        keys.insert(key);
+                    } else {
+                        count(&key, v, keys);
+                    }
+                }
+            }
+        }
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/pkg/i18n/locales");
+        for (language, want) in I18N_KEY_COUNTS {
+            let raw = std::fs::read_to_string(dir.join(format!("{language}.json"))).unwrap();
+            let mut keys = std::collections::HashSet::new();
+            count("", &serde_json::from_str(&raw).unwrap(), &mut keys);
+            assert_eq!(keys.len(), want, "{language}");
+        }
+    }
+
+    #[test]
+    fn log_format_defaults_by_environment() {
+        assert_eq!(default_log_format("production"), "json");
+        assert_eq!(default_log_format("development"), "text");
+        assert_eq!(default_log_format("dev"), "text");
+        assert_eq!(default_log_format("local"), "text");
+        assert_eq!(default_log_format("Dev"), "json");
+    }
 
     #[test]
     fn owner_wait_follows_go_rules() {

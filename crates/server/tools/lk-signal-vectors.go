@@ -50,11 +50,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -778,10 +776,46 @@ func headerValue(head []byte, name string) string {
 	return ""
 }
 
+// acceptKey is the Sec-WebSocket-Accept gorilla's own Upgrader answers the
+// key with: the fake servers below write their handshakes by hand, and the
+// value has to be the one the dialer checks.
 func acceptKey(key string) string {
-	h := sha1.New()
-	h.Write([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-	return base64.StdEncoding.EncodeToString(h.Sum(nil))
+	r, err := http.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+	if err != nil {
+		panic(err)
+	}
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Sec-WebSocket-Version", "13")
+	r.Header.Set("Sec-WebSocket-Key", key)
+	ours, theirs := net.Pipe()
+	go func() {
+		up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		if c, err := up.Upgrade(hijacked{conn: theirs, header: http.Header{}}, r, nil); err == nil {
+			_ = c.Close()
+		}
+		_ = theirs.Close()
+	}()
+	head, err := readHead(bufio.NewReader(ours))
+	_ = ours.Close()
+	if err != nil {
+		panic(err)
+	}
+	return headerValue(head, "Sec-WebSocket-Accept")
+}
+
+// hijacked is the ResponseWriter the Upgrader needs: one it can take the
+// connection from.
+type hijacked struct {
+	conn   net.Conn
+	header http.Header
+}
+
+func (h hijacked) Header() http.Header         { return h.header }
+func (h hijacked) Write(b []byte) (int, error) { return h.conn.Write(b) }
+func (h hijacked) WriteHeader(int)             {}
+func (h hijacked) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return h.conn, bufio.NewReadWriter(bufio.NewReader(h.conn), bufio.NewWriter(h.conn)), nil
 }
 
 // A server frame: FIN and opcode, unmasked.

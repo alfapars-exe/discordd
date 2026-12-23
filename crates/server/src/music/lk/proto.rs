@@ -1786,36 +1786,48 @@ pub(crate) mod tests {
     use super::*;
 
     /// A text frame nested as deep as encoding/json allows is refused by its
-    /// unknown field, and one deeper by its syntax, on a worker's stack.
+    /// unknown field, and one deeper by its syntax, on a small stack.
     #[test]
     fn deep_text_frames_are_refused() {
         let run = |n: usize| {
-            std::thread::Builder::new()
-                .stack_size(crate::gojson::WORKER_STACK / 2)
-                .spawn(move || {
-                    let t = format!("{{\"zz\":{}{}}}", "[".repeat(n), "]".repeat(n));
-                    let mut i = 0;
-                    if n < crate::gojson::MAX_DEPTH {
-                        // The positions alone need no stack to speak of.
-                        let text = t.clone();
-                        std::thread::Builder::new()
-                            .stack_size(64 << 10)
-                            .spawn(move || {
-                                assert_eq!(scan_json(text.as_bytes(), &mut i).end, text.len())
-                            })
-                            .unwrap()
-                            .join()
-                            .unwrap();
-                    }
-                    from_json(t.as_bytes()).err()
-                })
-                .unwrap()
-                .join()
-                .unwrap()
-                .unwrap()
+            crate::gojson::tests::on_small_stack(move || {
+                let t = format!("{{\"zz\":{}{}}}", "[".repeat(n), "]".repeat(n));
+                from_json(t.as_bytes()).err()
+            })
+            .unwrap()
         };
         assert_eq!(run(9_999), "proto: (line 1:2): unknown field \"zz\"");
         assert_eq!(run(10_000), "proto: syntax error");
+    }
+
+    /// `validate`, `canonical` and `json_message` call themselves for a known
+    /// message field, so the schema bounds them and not the frame: no message
+    /// is inside itself, and the longest chain is short.
+    #[test]
+    fn the_schema_bounds_the_recursion() {
+        fn levels(msg: usize, above: &mut Vec<usize>) -> usize {
+            assert!(
+                !above.contains(&msg),
+                "{} is inside itself",
+                MESSAGES[msg].name
+            );
+            above.push(msg);
+            let below = MESSAGES[msg]
+                .fields
+                .iter()
+                .map(|f| match f.kind {
+                    Kind::Message(m) => levels(m, above),
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0);
+            above.pop();
+            below + 1
+        }
+        let longest = (0..MESSAGES.len())
+            .map(|m| levels(m, &mut Vec::new()))
+            .max();
+        assert!(longest.is_some_and(|n| n <= 8), "{longest:?}");
     }
 
     fn req(name: &str) -> Vec<u8> {

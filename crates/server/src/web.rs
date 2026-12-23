@@ -236,6 +236,8 @@ fn set_security_headers(headers: &mut HeaderMap, csp: &str) {
 // ---------------------------------------------------------------- CORS (rs/cors v1.11.1)
 
 pub struct Cors {
+    /// corsOrigins as initCORS logs them.
+    pub configured: Vec<String>,
     origins: Vec<String>,
     wildcards: Vec<(String, String)>,
     all: bool,
@@ -277,6 +279,7 @@ impl Cors {
             );
         }
         let mut cors = Cors {
+            configured: list.clone(),
             origins: Vec::new(),
             wildcards: Vec::new(),
             all: false,
@@ -399,16 +402,21 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     // readRequest returned: the connection's deadlines (linger.rs) follow
     // this request from here to the last byte of its response.
     let turn = crate::linger::Turn::begin(&mut request);
+    // conn.serve, before any handler: an Expect other than 100-continue.
+    if let Some(failed) = expectation_failed(&request) {
+        return turn.respond(failed).await;
+    }
     // net/http refuses a malformed path before any handler or middleware.
     // The answer carries Connection: close, so no unread body is waited for.
-    if let Some(refused) = crate::nethttp::refuse(&request) {
+    if let Some(mut refused) = crate::nethttp::refuse(&request) {
+        if refused.status() == StatusCode::OK {
+            options_body(&mut request, &mut refused).await;
+        }
         return turn.respond(refused).await;
     }
     // RequestLogger passes WebSocket paths straight through: no request id.
-    let socket = matches!(
-        request.uri().path(),
-        "/ws" | "/api/internal/music-worker/control" | "/api/internal/music-worker/job"
-    );
+    // (r.URL.Path, the decoded path: `/%77s` is `/ws`.)
+    let socket = is_socket_path(&crate::mux::path_unescape(request.uri().path()));
     let inbound = header_str(request.headers(), "x-request-id");
     let request_id = if socket {
         String::new()
@@ -419,7 +427,7 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     };
     let csp = app.csp.clone();
     let rid = request_id.clone();
-    let stats_turn = &turn;
+    let raw_query = RawQuery::of(&request);
     let mut response = if socket {
         match AssertUnwindSafe(dispatch(app, request, request_id))
             .catch_unwind()
@@ -433,11 +441,13 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     } else {
         // RequestLogger's context: the request id, method, diagnostic path,
         // start time and the "error reported" state.
-        let req = crate::logx::Request::new(
-            request_id.clone(),
-            request.method().as_str(),
-            request.uri().path(),
-        );
+        let path = match request.extensions().get::<crate::linger::EmptyPath>() {
+            Some(_) => "",
+            None => request.uri().path(),
+        };
+        let req = crate::logx::Request::new(request_id.clone(), request.method().as_str(), path);
+        req.set_ip(client_ip(&app, &request));
+        let pending = crate::ops::http_stats::Pending::new(req.clone());
         crate::logx::scope(req, async move {
             let res = match AssertUnwindSafe(dispatch(app, request, request_id))
                 .catch_unwind()
@@ -457,9 +467,10 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
                     )
                 }
             };
-            // RequestLogger's HTTPStatsSink: every request it logs, timed
-            // to the end of its response.
-            crate::ops::http_stats::observe(stats_turn, res.status().as_u16());
+            // RequestLogger's HTTPStatsSink and access line: every request
+            // it sees, timed to where `next.ServeHTTP` returns.
+            let res = crate::ops::http_stats::observe(res);
+            pending.done();
             if res.status().is_server_error() {
                 crate::logx::unreported(res.status().as_u16());
             }
@@ -473,6 +484,9 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
         turn.hijacked();
         return response;
     }
+    if let Some(query) = raw_query {
+        query.restore(&mut response);
+    }
     let headers = response.headers_mut();
     set_security_headers(headers, &csp);
     if !rid.is_empty()
@@ -484,10 +498,121 @@ pub async fn entry(State(app): State<Arc<App>>, mut request: Request) -> Respons
     turn.respond(response).await
 }
 
+/// A query the http crate has only in escaped form (`linger::RawQuery`):
+/// r.URL.RawQuery, and what `Uri::query` gives for it.
+struct RawQuery {
+    raw: Vec<u8>,
+    escaped: String,
+}
+
+impl RawQuery {
+    fn of(request: &Request) -> Option<RawQuery> {
+        let crate::linger::RawQuery(raw) = request.extensions().get()?;
+        Some(RawQuery {
+            raw: raw.clone(),
+            escaped: request.uri().query().unwrap_or("").to_string(),
+        })
+    }
+
+    /// `location` with the query as it was sent: Go's redirects repeat
+    /// r.URL.RawQuery.
+    fn in_location(&self, location: &[u8]) -> Option<Vec<u8>> {
+        let path = location
+            .strip_suffix(self.escaped.as_bytes())
+            .filter(|path| path.ends_with(b"?"))?;
+        Some([path, self.raw.as_slice()].concat())
+    }
+
+    /// localRedirect (net/http fs.go) sets the query unescaped.
+    fn restore(&self, response: &mut Response<Body>) {
+        if response.status() != StatusCode::MOVED_PERMANENTLY {
+            return;
+        }
+        let location = response.headers().get(header::LOCATION);
+        if let Some(location) = location.and_then(|v| self.in_location(v.as_bytes()))
+            && let Ok(v) = HeaderValue::from_bytes(&location)
+        {
+            response.headers_mut().insert(header::LOCATION, v);
+        }
+    }
+}
+
+/// globalOptionsHandler (net/http server.go) reads an `OPTIONS *` body
+/// through a 4 KiB MaxBytesReader on the server's own response writer:
+/// past the limit, requestTooLarge closes the connection and the answer
+/// says so. A declared length is judged by `nethttp::refuse`; a chunked
+/// body is read here, up to one byte past the limit.
+async fn options_body(request: &mut Request, answer: &mut Response<Body>) {
+    use futures_util::StreamExt;
+    const LIMIT: usize = 4 << 10;
+    if axum::body::HttpBody::size_hint(request.body())
+        .exact()
+        .is_some()
+    {
+        return;
+    }
+    let mut body = std::mem::take(request.body_mut()).into_data_stream();
+    let mut read = 0usize;
+    while let Some(Ok(chunk)) = body.next().await {
+        read += chunk.len();
+        if read > LIMIT {
+            answer
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return;
+        }
+    }
+}
+
+/// ratelimit.ExtractIP(r), for the access line.
+fn client_ip(app: &App, request: &Request) -> String {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let first = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .map(|v| crate::gojson::go_lossy(v.as_bytes()))
+    };
+    crate::ratelimit::extract_ip(
+        peer,
+        first("x-forwarded-for").as_deref(),
+        first("x-real-ip").as_deref(),
+        &app.auth.trusted_proxies,
+    )
+}
+
+/// The paths RequestLogger and finalHandler (server/main.go:411) pass
+/// straight to the mux: `r.URL.Path == "/ws" || isMusicWorkerSocketPath`.
+fn is_socket_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/ws" | "/api/internal/music-worker/control" | "/api/internal/music-worker/job"
+    )
+}
+
+/// conn.serve (net/http server.go, after readRequest): a request whose
+/// Expect is not 100-continue gets sendExpectationFailed, `417` with
+/// `Connection: close`, before any handler or middleware, and the
+/// connection ends. hasToken on the first Expect value.
+fn expectation_failed(request: &Request) -> Option<Response<Body>> {
+    let expect = request.headers().get(header::EXPECT)?.as_bytes();
+    if expect.is_empty() || crate::conn_head::has_token(expect, b"100-continue") {
+        return None;
+    }
+    let mut res = Response::new(Body::empty());
+    *res.status_mut() = StatusCode::EXPECTATION_FAILED;
+    res.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    Some(res)
+}
+
 async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Response<Body> {
-    let path = request.uri().path().to_string();
     // WebSocket upgrades bypass CORS; ws.CheckOrigin does its own validation.
-    if path == "/ws" {
+    // finalHandler compares the decoded path.
+    if is_socket_path(&crate::mux::path_unescape(request.uri().path())) {
         return route(app, request, request_id).await;
     }
     // finalHandler: outside /api/ and /static/ a server with a web client
@@ -599,10 +724,35 @@ async fn dispatch(app: Arc<App>, request: Request, request_id: String) -> Respon
 
 async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Response<Body> {
     let method = request.method().as_str().to_string();
-    let raw_path = request.uri().path().to_string();
+    // ServeMux.ServeHTTP: a request for `*` (any method but OPTIONS, which
+    // never gets here) is a 400 that closes an HTTP/1.1 connection.
+    if request.uri().path() == "*" {
+        // WriteHeader alone: a HEAD answer has no Content-Length.
+        let mut res = Response::new(crate::servecontent::no_body(&method));
+        *res.status_mut() = StatusCode::BAD_REQUEST;
+        if request.version() >= axum::http::Version::HTTP_11 {
+            res.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        return finish_unread(&mut request, res).await;
+    }
+    // An absolute-form target without a path: r.URL.Path is "" (the mux
+    // redirects it to "/"), where the http crate has "/".
+    let raw_path = if request
+        .extensions()
+        .get::<crate::linger::EmptyPath>()
+        .is_some()
+    {
+        String::new()
+    } else {
+        request.uri().path().to_string()
+    };
     let raw_query = request.uri().query().map(str::to_string);
     match app.mux.find(&method, &raw_path, raw_query.as_deref()) {
         Outcome::Redirect(location) => {
+            let location = RawQuery::of(&request)
+                .and_then(|q| q.in_location(location.as_bytes()))
+                .unwrap_or(location.into_bytes());
             finish_unread(&mut request, goresp::redirect_307(&method, &location)).await
         }
         Outcome::NotFound => {
@@ -706,16 +856,24 @@ const MAX_POST_HANDLER_READ: usize = 256 << 10;
 /// (chunkWriter.writeHeader): up to 256 KiB more is read and discarded, so
 /// the client sees the answer instead of a reset connection; a longer body,
 /// or one still waiting for `100 Continue`, closes the connection after the
-/// answer (`Connection: close`).
+/// answer (`Connection: close`). When the connection closes in any case
+/// (closeAfterReply: `closes_anyway`), nothing is read and the answer goes
+/// out at once.
 pub(crate) async fn finish_unread(
     request: &mut Request,
     mut res: Response<Body>,
 ) -> Response<Body> {
     use futures_util::StreamExt;
-    let expects_continue = request
-        .headers()
-        .get(header::EXPECT)
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    // The handler has answered: the discard below is the server's, after
+    // `next.ServeHTTP` returned (finishRequest), and not timed.
+    crate::ops::http_stats::answered(&res);
+    if closes_anyway(request) {
+        return res;
+    }
+    // The expectContinueReader exists only for a body (ContentLength != 0):
+    // without one, `Expect: 100-continue` changes nothing.
+    let expects_continue = !axum::body::HttpBody::is_end_stream(request.body())
+        && crate::linger::expects_continue(request);
     // A body declared longer than the limit is not read at all
     // (body.unreadDataSizeLocked; nothing of it has been read here).
     let declared = request
@@ -748,6 +906,20 @@ pub(crate) async fn finish_unread(
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     res
+}
+
+/// The connection ends after this request whatever becomes of its body:
+/// response.wantsClose (`Connection: close`), or a request older than
+/// HTTP/1.1 without `Connection: keep-alive` (net/http server.go:1391-1403).
+fn closes_anyway(request: &Request) -> bool {
+    let has = |token: &[u8]| {
+        request
+            .headers()
+            .get_all(header::CONNECTION)
+            .iter()
+            .any(|v| crate::conn_head::has_token(v.as_bytes(), token))
+    };
+    has(b"close") || (request.version() < axum::http::Version::HTTP_11 && !has(b"keep-alive"))
 }
 
 /// The gates in front of the handler: the per-IP limiter, authentication,

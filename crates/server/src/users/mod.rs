@@ -14,10 +14,10 @@ pub mod showcase;
 
 use crate::auth::validate::contains_steering_chars;
 use crate::epoch_micros;
+use crate::gojson::Value;
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::gotime::rfc3339_nano;
 use crate::hub::Hub;
-use prefs::Any;
 use sqlx::{AssertSqlSafe, Connection, PgPool, Row};
 
 pub type UsersResult<T> = Result<T, GoError>;
@@ -61,9 +61,13 @@ fn note_json(note: &str, updated_micros: Option<i64>) -> String {
         .finish()
 }
 
-/// models.UserPreferences in struct order.
-fn prefs_json(user: &str, data: &str, updated_micros: Option<i64>) -> String {
-    Obj::new()
+/// models.UserPreferences in struct order, as the response's `data`. pkg.JSON answers 500 when
+/// the document, a RawMessage inside those two objects, is too deep to write.
+fn prefs_json(user: &str, data: &str, updated_micros: Option<i64>) -> UsersResult<String> {
+    if !crate::gojson::marshals_within(data.as_bytes(), 2) {
+        return Err(internal());
+    }
+    let json = Obj::new()
         .raw("schema_version", "1")
         .str("user_id", user)
         .raw("data", data)
@@ -71,7 +75,8 @@ fn prefs_json(user: &str, data: &str, updated_micros: Option<i64>) -> String {
             "updated_at",
             &updated_micros.map(rfc3339_nano).unwrap_or_default(),
         )
-        .finish()
+        .finish();
+    Ok(json)
 }
 
 impl Users {
@@ -177,7 +182,7 @@ impl Users {
         let mut conn = self.conn().await?;
         let (data, updated) = Self::read_preferences(&mut conn, user).await?;
         let data = prefs::filter(data.as_bytes()).ok_or_else(internal)?;
-        Ok(prefs_json(user, &data, updated))
+        prefs_json(user, &data, updated)
     }
 
     /// preferencesService.Update and the PostgreSQL upsert. The handler has
@@ -195,6 +200,12 @@ impl Users {
             viewers = Self::audience_viewers(&mut conn, user, &[old, new]).await?;
         }
         let (data, updated) = Self::upsert_preferences(&mut conn, user, partial).await?;
+        // Go's transaction has given its connection back here. PolicyChanged
+        // takes one of its own: as many updates as the pool has connections
+        // would each hold one and wait for another. Only
+        // contract/parity/json-depth.mjs ("parallel") notices when this is
+        // gone.
+        drop(conn);
         // GameActivityService.PolicyChanged, before the broadcasts.
         crate::game::policy_changed(user, crate::game::Cx::request()).await;
         let changed = Obj::new().str("user_id", user).finish();
@@ -202,7 +213,7 @@ impl Users {
             .to_user(user, "preferences_changed", || changed.clone());
         profile::audience_invalidated(&viewers, user);
         let data = prefs::filter(data.as_bytes()).ok_or_else(internal)?;
-        Ok(prefs_json(user, &data, Some(updated)))
+        prefs_json(user, &data, Some(updated))
     }
 
     /// upsertPostgres.
@@ -240,8 +251,8 @@ impl Users {
                 .await?;
         let mut object = prefs::decode_object(stored.as_bytes()).ok_or_else(internal)?;
         prefs::merge(&mut object, patch);
-        let encoded =
-            prefs::filter(prefs::marshal(&Any::Obj(object)).as_bytes()).ok_or_else(internal)?;
+        let encoded = prefs::filter(prefs::marshal(&Value::Object(object)).as_bytes())
+            .ok_or_else(internal)?;
         if encoded.len() > prefs::MAX_STORED_BYTES {
             return Err(GoError::chain(
                 Sentinel::BadRequest,
@@ -264,6 +275,19 @@ impl Users {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two objects of the response are around the document; Go's encoder
+    /// follows 10000 in all.
+    #[test]
+    fn preferences_too_deep_to_write_are_an_error() {
+        let doc = |depth: usize| {
+            let arrays = depth - 1;
+            format!("{{\"a\":{}{}}}", "[".repeat(arrays), "]".repeat(arrays))
+        };
+        assert!(prefs_json("u", &doc(9998), None).is_ok());
+        let e = prefs_json("u", &doc(9999), None).unwrap_err();
+        assert_eq!(e.message(), internal().message());
+    }
 
     #[test]
     fn notes_normalize_like_go() {

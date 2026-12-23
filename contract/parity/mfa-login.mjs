@@ -2,6 +2,12 @@
 // and refresh reuse on the same database. Run once with Go and once with Rust
 // as <exe> and diff the output.
 // Usage: node contract/parity/mfa-login.mjs <go-exe> <exe> <port>
+// Go against Rust, from the repository root (Go enables MFA in both runs):
+//   node contract/parity/mfa-login.mjs $GO $GO 9590 > mfa-go.json
+//   node contract/parity/mfa-login.mjs $GO crates/server/target/release/hichat-server.exe 9590 > mfa-rs.json
+//   diff mfa-go.json mfa-rs.json
+// with GO the Go server binary. The second argument is the server under
+// test; passing Rust as the first is not the comparison.
 // Needs HICHAT_E2E_POSTGRES_DSN (contract/README.md) and
 // HICHAT_E2E_PG_CONTAINER, the fixture container's name, for psql.
 import { spawn, spawnSync } from "node:child_process";

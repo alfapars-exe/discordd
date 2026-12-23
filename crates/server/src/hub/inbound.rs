@@ -103,69 +103,6 @@ const KNOWN_OPS: [&str; 19] = [
     "p2p_signal",
 ];
 
-/// encoding/json's maxNestingDepth: a document that opens more containers
-/// than this is refused ("exceeded max depth").
-const MAX_NESTING: usize = 10_000;
-
-/// The nesting a frame may have and still be handled on the connection
-/// task's own stack. gojson's parser, and every walk over the values it
-/// builds, recurses once per level (about 350 bytes a level in the parser,
-/// measured): the 10,000 levels Go accepts overflow a 2 MiB worker stack,
-/// which ends the process. No client sends more than a few levels.
-const INLINE_NESTING: usize = 128;
-
-/// The stack a deeper frame is handled on: MAX_NESTING levels several
-/// times over. Unoptimised code (`cargo test` in debug, as CI runs it)
-/// spends several times more stack per level, so it gets more; the size
-/// is only reserved, and pages are used as the recursion reaches them.
-const DEEP_STACK: usize = if cfg!(debug_assertions) {
-    256 << 20
-} else {
-    32 << 20
-};
-
-/// How many containers `raw` has open at its deepest point, as the scanner
-/// counts them: brackets outside strings. One pass, no allocation.
-fn nesting(raw: &[u8]) -> usize {
-    let (mut depth, mut deepest, mut i) = (0usize, 0usize, 0usize);
-    while i < raw.len() {
-        match raw[i] {
-            b'"' => {
-                i += 1;
-                while i < raw.len() && raw[i] != b'"' {
-                    i += if raw[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
-    }
-    deepest
-}
-
-/// Runs `work` on a thread of its own with DEEP_STACK, inside the caller's
-/// runtime, and waits for it. A panic is the caller's.
-fn on_deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
-    let runtime = tokio::runtime::Handle::try_current().ok();
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("ws-deep-frame".into())
-            .stack_size(DEEP_STACK)
-            .spawn_scoped(scope, move || {
-                let _entered = runtime.as_ref().map(tokio::runtime::Handle::enter);
-                work()
-            })?;
-        Ok(worker
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-    })
-}
-
 /// Whether float64 holds a JSON number literal (strconv.ParseFloat without
 /// ErrRange: a literal that rounds to an infinity does not fit, one that
 /// rounds to zero does).
@@ -379,30 +316,14 @@ fn invalid_message(client: &Client, text: &str) {
 /// One inbound message: ReadPump's json.Unmarshal and Client.handleEvent.
 ///
 /// A message nested deeper than encoding/json allows is refused before
-/// anything parses it. One nested deeper than any client sends, but within
-/// that limit, is handled like any other, on a stack that has the room.
+/// anything parses it. One within that limit is handled where it was read,
+/// however deep: nothing here or below uses a stack frame per level.
 pub(super) fn handle(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]) -> After {
-    let depth = nesting(raw);
-    if depth > MAX_NESTING {
+    if gojson::nesting(raw) > gojson::MAX_DEPTH {
         invalid_message(client, "exceeded max depth");
         return After::Nothing;
     }
-    if depth <= INLINE_NESTING {
-        return handle_event(client, limiter, raw);
-    }
-    match on_deep_stack(|| handle_event(client, limiter, raw)) {
-        Ok(after) => after,
-        Err(e) => {
-            // No thread to be had: the message cannot be read safely and is
-            // dropped. Go has no such case; the record is this server's own.
-            crate::logx::warn(
-                "ws.dispatch",
-                "deeply nested message dropped",
-                &[("user_id", &client.user_id), ("err", &e.to_string())],
-            );
-            After::Nothing
-        }
-    }
+    handle_event(client, limiter, raw)
 }
 
 fn handle_event(client: &Arc<Client>, limiter: &mut RateLimiter, raw: &[u8]) -> After {
@@ -678,13 +599,10 @@ fn game_activity_update(client: &Client, data: &Option<String>) {
 /// handleGameJoinOffer: the offer goes to the game join service in the
 /// user's ordered callbacks; its state answers this connection only.
 ///
-/// Go decodes `d` inside the callback (gameJoinOfferCallback). That decode
-/// walks the whole client-supplied value, so here it runs now, on the thread
-/// that read the frame (the deep-frame thread for a deeply nested one), and
-/// only the decoded input goes into the queue: the callback runs on a tokio
-/// worker, whose 2 MiB stack a `d` nested thousands of levels deep would
-/// overflow. The decode is pure; one that fails gives no answer, as in Go,
-/// whose callback then returns nil.
+/// Go decodes `d` inside the callback (gameJoinOfferCallback). Here it runs
+/// now, and only the decoded input, not the client's bytes, waits in the
+/// queue. The decode is pure; one that fails gives no answer, as in Go, whose
+/// callback then returns nil.
 fn game_join_offer(client: &Arc<Client>, data: Option<String>) {
     let user = client.user_id.clone();
     if !super::game_connection_has(&user, client.id) {
@@ -881,6 +799,8 @@ fn dm_typing(client: &Client, data: &Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gojson::tests::on_small_stack;
+    use crate::gojson::{MAX_DEPTH, nesting};
 
     #[test]
     fn events_decode_like_json_unmarshal() {
@@ -997,10 +917,8 @@ mod tests {
     fn the_range_check_is_linear_in_a_deeply_nested_frame() {
         // The deepest `d` encoding/json takes (the frame's own object is
         // one of its 10,000 levels), in a frame under the socket's 32 KiB.
-        // gojson recurses per level, so this runs where `handle` runs such
-        // a frame.
-        const DEPTH: usize = MAX_NESTING - 1;
-        on_deep_stack(|| {
+        const DEPTH: usize = MAX_DEPTH - 1;
+        on_small_stack(|| {
             let fine = nested(DEPTH, "1e308");
             assert!(fine.len() < 32_768);
             let span = &fine[r#"{"op":"heartbeat","d":"#.len()..fine.len() - 1];
@@ -1066,14 +984,11 @@ mod tests {
                 fine_cost < bound && bad_cost < bound,
                 "flat {flat_cost:?}, deep {fine_cost:?}, deep refused {bad_cost:?}"
             );
-        })
-        .unwrap();
+        });
     }
 
     #[test]
     fn a_frame_nested_to_gos_limit_is_handled_and_one_past_it_refused() {
-        // This thread has the stack of a runtime worker (2 MiB): parsing
-        // the frame on it would end the process.
         let (client, mut rx) = Client::new("deep-frames".into(), String::new(), false);
         let mut limiter = RateLimiter::default();
         let acked = |rx: &mut tokio::sync::mpsc::Receiver<Arc<str>>| {
@@ -1084,16 +999,15 @@ mod tests {
         let ack = Some(r#"{"op":"heartbeat_ack"}"#.to_string());
         for (frame, handled) in [
             (nested(3, "0"), true),
-            (nested(INLINE_NESTING - 1, "0"), true),
-            (nested(INLINE_NESTING, "0"), true),
-            (nested(MAX_NESTING - 1, "0"), true),
-            (nested(MAX_NESTING - 1, ""), true),
+            (nested(128, "0"), true),
+            (nested(MAX_DEPTH - 1, "0"), true),
+            (nested(MAX_DEPTH - 1, ""), true),
             // 10,001 containers, with or without a value inside.
-            (nested(MAX_NESTING, ""), false),
-            (nested(MAX_NESTING, "0"), false),
+            (nested(MAX_DEPTH, ""), false),
+            (nested(MAX_DEPTH, "0"), false),
             (nested(16_000, ""), false),
             // Refused for its number, not for its depth.
-            (nested(MAX_NESTING - 1, "1e999"), false),
+            (nested(MAX_DEPTH - 1, "1e999"), false),
         ] {
             let after = handle(&client, &mut limiter, &frame);
             assert_eq!(
@@ -1107,16 +1021,15 @@ mod tests {
     }
 
     #[test]
-    fn a_deep_game_join_offer_decodes_to_no_answer_on_the_deep_frame_thread() {
-        // What game_join_offer now runs where the frame was read (here, as
-        // in handle(), the deep-frame thread). This checks the decode's
-        // result only; that the queued job holds just the decoded input is
+    fn a_deep_game_join_offer_decodes_to_no_answer() {
+        // What game_join_offer runs where the frame was read. This checks
+        // the decode's result only; that the queued job holds just the decoded input is
         // hub_offer's signature (an OfferInput). Go answers a `d` whose
         // json.Marshal is over 2048 bytes with nothing
         // (server/game_join_offer_adapter.go:19-21).
-        for depth in [MAX_NESTING - 2, 1_000, INLINE_NESTING + 1] {
+        for depth in [MAX_DEPTH - 2, 1_000, 129] {
             let d = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
-            let input = on_deep_stack(|| crate::game::decode_offer_data(Some(&d))).unwrap();
+            let input = on_small_stack(move || crate::game::decode_offer_data(Some(&d)));
             assert!(input.is_none(), "{depth}");
         }
         let offer = r#"{"request_id":"33333333-3333-4333-8333-333333333333","activity_epoch":"e","source_game_id":"g","canonical_game_id":"steam:730","offer_revision":2,"recipe":null}"#;
@@ -1126,9 +1039,7 @@ mod tests {
     }
 
     /// The handler, not just the decode: a deep `d` from a game connection
-    /// is decoded where the frame is read and nothing is queued, so no job
-    /// walks it on a 2 MiB runtime worker. Before the fix the raw `d` was
-    /// queued here and the job decoded it later. A valid offer is queued
+    /// is decoded where the frame is read and nothing is queued. A valid offer is queued
     /// (the control). On a current-thread runtime a queued job cannot have
     /// run before `busy` is read.
     #[tokio::test]
@@ -1147,13 +1058,12 @@ mod tests {
         };
         drained().await;
         let mut limiter = RateLimiter::default();
-        let depth = MAX_NESTING - 2;
+        let depth = MAX_DEPTH - 2;
         let deep = format!(
             r#"{{"op":"game_join_offer","d":{}0{}}}"#,
             "[".repeat(depth),
             "]".repeat(depth)
         );
-        assert!(nesting(deep.as_bytes()) > INLINE_NESTING);
         handle(&client, &mut limiter, deep.as_bytes());
         assert!(!HUB.serial.busy(USER), "the deep offer was queued");
         let offer = r#"{"op":"game_join_offer","d":{"request_id":"33333333-3333-4333-8333-333333333333","activity_epoch":"e","source_game_id":"g","canonical_game_id":"steam:730","offer_revision":2,"recipe":null}}"#;

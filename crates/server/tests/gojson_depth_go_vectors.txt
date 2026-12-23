@@ -1,67 +1,147 @@
 arrays	top	100	ok	ok	type
 arrays	login	100	ok	ok	ok
+arrays	within	100	ok	ok	ok
 arrays	top	3000	ok	ok	type
 arrays	login	3000	ok	ok	ok
+arrays	within	3000	ok	ok	ok
 arrays	top	6000	ok	ok	type
 arrays	login	6000	ok	ok	ok
+arrays	within	6000	ok	ok	ok
 arrays	top	9999	ok	ok	type
 arrays	login	9999	ok	ok	ok
+arrays	within	9999	ok	ok	ok
 arrays	top	10000	ok	ok	type
 arrays	login	10000	ok	ok	ok
+arrays	within	10000	ok	ok	ok
 arrays	top	10001	refused	refused	refused
 arrays	login	10001	refused	refused	refused
+arrays	within	10001	refused	refused	refused
 arrays	top	10002	refused	refused	refused
 arrays	login	10002	refused	refused	refused
+arrays	within	10002	refused	refused	refused
 arrays	top	20000	refused	refused	refused
 arrays	login	20000	refused	refused	refused
+arrays	within	20000	refused	refused	refused
 arrays-scalar	top	100	ok	ok	type
 arrays-scalar	login	100	ok	ok	ok
+arrays-scalar	within	100	ok	ok	ok
 arrays-scalar	top	3000	ok	ok	type
 arrays-scalar	login	3000	ok	ok	ok
+arrays-scalar	within	3000	ok	ok	ok
 arrays-scalar	top	6000	ok	ok	type
 arrays-scalar	login	6000	ok	ok	ok
+arrays-scalar	within	6000	ok	ok	ok
 arrays-scalar	top	9999	ok	ok	type
 arrays-scalar	login	9999	ok	ok	ok
+arrays-scalar	within	9999	ok	ok	ok
 arrays-scalar	top	10000	ok	ok	type
 arrays-scalar	login	10000	ok	ok	ok
+arrays-scalar	within	10000	ok	ok	ok
 arrays-scalar	top	10001	refused	refused	refused
 arrays-scalar	login	10001	refused	refused	refused
+arrays-scalar	within	10001	refused	refused	refused
 arrays-scalar	top	10002	refused	refused	refused
 arrays-scalar	login	10002	refused	refused	refused
+arrays-scalar	within	10002	refused	refused	refused
 arrays-scalar	top	20000	refused	refused	refused
 arrays-scalar	login	20000	refused	refused	refused
+arrays-scalar	within	20000	refused	refused	refused
 objects	top	100	ok	ok	ok
 objects	login	100	ok	ok	ok
+objects	within	100	ok	ok	ok
 objects	top	3000	ok	ok	ok
 objects	login	3000	ok	ok	ok
+objects	within	3000	ok	ok	ok
 objects	top	6000	ok	ok	ok
 objects	login	6000	ok	ok	ok
+objects	within	6000	ok	ok	ok
 objects	top	9999	ok	ok	ok
 objects	login	9999	ok	ok	ok
+objects	within	9999	ok	ok	ok
 objects	top	10000	ok	ok	ok
 objects	login	10000	ok	ok	ok
+objects	within	10000	ok	ok	ok
 objects	top	10001	refused	refused	refused
 objects	login	10001	refused	refused	refused
+objects	within	10001	refused	refused	refused
 objects	top	10002	refused	refused	refused
 objects	login	10002	refused	refused	refused
+objects	within	10002	refused	refused	refused
 objects	top	20000	refused	refused	refused
 objects	login	20000	refused	refused	refused
+objects	within	20000	refused	refused	refused
 objects-scalar	top	100	ok	ok	ok
 objects-scalar	login	100	ok	ok	ok
+objects-scalar	within	100	ok	ok	ok
 objects-scalar	top	3000	ok	ok	ok
 objects-scalar	login	3000	ok	ok	ok
+objects-scalar	within	3000	ok	ok	ok
 objects-scalar	top	6000	ok	ok	ok
 objects-scalar	login	6000	ok	ok	ok
+objects-scalar	within	6000	ok	ok	ok
 objects-scalar	top	9999	ok	ok	ok
 objects-scalar	login	9999	ok	ok	ok
+objects-scalar	within	9999	ok	ok	ok
 objects-scalar	top	10000	ok	ok	ok
 objects-scalar	login	10000	ok	ok	ok
+objects-scalar	within	10000	ok	ok	ok
 objects-scalar	top	10001	refused	refused	refused
 objects-scalar	login	10001	refused	refused	refused
+objects-scalar	within	10001	refused	refused	refused
 objects-scalar	top	10002	refused	refused	refused
 objects-scalar	login	10002	refused	refused	refused
+objects-scalar	within	10002	refused	refused	refused
 objects-scalar	top	20000	refused	refused	refused
 objects-scalar	login	20000	refused	refused	refused
+objects-scalar	within	20000	refused	refused	refused
+mixed	top	100	ok	ok	type
+mixed	login	100	ok	ok	ok
+mixed	within	100	ok	ok	ok
+mixed	top	3000	ok	ok	type
+mixed	login	3000	ok	ok	ok
+mixed	within	3000	ok	ok	ok
+mixed	top	6000	ok	ok	type
+mixed	login	6000	ok	ok	ok
+mixed	within	6000	ok	ok	ok
+mixed	top	9999	ok	ok	type
+mixed	login	9999	ok	ok	ok
+mixed	within	9999	ok	ok	ok
+mixed	top	10000	ok	ok	type
+mixed	login	10000	ok	ok	ok
+mixed	within	10000	ok	ok	ok
+mixed	top	10001	refused	refused	refused
+mixed	login	10001	refused	refused	refused
+mixed	within	10001	refused	refused	refused
+mixed	top	10002	refused	refused	refused
+mixed	login	10002	refused	refused	refused
+mixed	within	10002	refused	refused	refused
+mixed	top	20000	refused	refused	refused
+mixed	login	20000	refused	refused	refused
+mixed	within	20000	refused	refused	refused
+escapes	top	100	ok	ok	ok
+escapes	login	100	ok	ok	ok
+escapes	within	100	ok	ok	ok
+escapes	top	3000	ok	ok	ok
+escapes	login	3000	ok	ok	ok
+escapes	within	3000	ok	ok	ok
+escapes	top	6000	ok	ok	ok
+escapes	login	6000	ok	ok	ok
+escapes	within	6000	ok	ok	ok
+escapes	top	9999	ok	ok	ok
+escapes	login	9999	ok	ok	ok
+escapes	within	9999	ok	ok	ok
+escapes	top	10000	ok	ok	ok
+escapes	login	10000	ok	ok	ok
+escapes	within	10000	ok	ok	ok
+escapes	top	10001	refused	refused	refused
+escapes	login	10001	refused	refused	refused
+escapes	within	10001	refused	refused	refused
+escapes	top	10002	refused	refused	refused
+escapes	login	10002	refused	refused	refused
+escapes	within	10002	refused	refused	refused
+escapes	top	20000	refused	refused	refused
+escapes	login	20000	refused	refused	refused
+escapes	within	20000	refused	refused	refused
 unclosed	top	100	refused	refused	refused
 unclosed	top	3000	refused	refused	refused
 unclosed	top	6000	refused	refused	refused
@@ -70,3 +150,27 @@ unclosed	top	10000	refused	refused	refused
 unclosed	top	10001	refused	refused	refused
 unclosed	top	10002	refused	refused	refused
 unclosed	top	20000	refused	refused	refused
+marshal	0	9996	ok
+marshal	0	9997	ok
+marshal	0	9998	ok
+marshal	0	9999	ok
+marshal	0	10000	ok
+marshal	0	10001	refused
+marshal	1	9996	ok
+marshal	1	9997	ok
+marshal	1	9998	ok
+marshal	1	9999	ok
+marshal	1	10000	refused
+marshal	1	10001	refused
+marshal	2	9996	ok
+marshal	2	9997	ok
+marshal	2	9998	ok
+marshal	2	9999	refused
+marshal	2	10000	refused
+marshal	2	10001	refused
+marshal	3	9996	ok
+marshal	3	9997	ok
+marshal	3	9998	refused
+marshal	3	9999	refused
+marshal	3	10000	refused
+marshal	3	10001	refused

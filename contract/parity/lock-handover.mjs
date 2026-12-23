@@ -1,8 +1,9 @@
 // Single-backend ownership handover between server binaries on ONE database
 // (server/database/singleton.go, crates/server/src/owner.rs): the advisory
 // lock pg_try_advisory_lock(7341982,30) held by an `application_name=hichat`
-// session outside the pool, 30 s idle_session_timeout, a 5 s retry while busy,
-// a stale (>60 s idle) holder reclaim and a 1 s ownership probe.
+// session checked out of the pool for good (db.Conn), 30 s
+// idle_session_timeout, a 5 s retry while busy, a stale (>60 s idle) holder
+// reclaim and a 1 s ownership probe.
 //
 // Chains (each on a fresh database): A owns; B starts and must wait without
 // touching A's holder session for WAIT_S seconds (past the 60 s stale limit);
@@ -10,8 +11,11 @@
 // takes over. Run for Go>Rust>Go, Rust>Go>Rust, Go>Go>Go, Rust>Rust>Rust.
 // Per binary also: refusal after a short HICHAT_BACKEND_OWNER_WAIT,
 // HICHAT_BACKEND_OWNER_WAIT=0 on a free lock, loss of the lock while serving
-// (pg_terminate_backend on the holder) and the reclaim of an orphaned idle
-// `hichat` holder.
+// (pg_terminate_backend on the holder), the reclaim of an orphaned idle
+// `hichat` holder, and `probe`: what the owner session runs while serving,
+// sampled from pg_stat_activity every 50 ms for 8 s (its statements, the
+// interval between probes and its spread, and whether it is a session the
+// pool opened: its backend_start against the server's other sessions).
 //
 // The output has a "behaviour" part (shape only: phases, exit codes, timing
 // windows, log events, pg_stat_activity holder facts) that must match per
@@ -23,7 +27,7 @@
 // server can name another database's owner, wait longer than 60 s on an
 // orphan, or terminate another database's orphaned owner session.
 //
-// Usage: node contract/parity/lock-handover.mjs <go-exe> <rust-exe> <base-port> [waitSeconds=65] [only=chains,refuse,zero,lost,orphan]
+// Usage: node contract/parity/lock-handover.mjs <go-exe> <rust-exe> <base-port> [waitSeconds=65] [only=chains,refuse,zero,lost,orphan,probe]
 // Uses ports base..base+2. Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -35,7 +39,7 @@ const [goExe, rsExe, basePortArg, waitArg, onlyArg] = process.argv.slice(2);
 if (!goExe || !rsExe || !basePortArg) throw new Error("usage: lock-handover.mjs <go-exe> <rust-exe> <base-port> [waitSeconds] [only]");
 const basePort = Number(basePortArg);
 const WAIT_S = Number(waitArg ?? 65);
-const only = new Set((onlyArg ?? "chains,refuse,zero,lost,orphan").split(","));
+const only = new Set((onlyArg ?? "chains,refuse,zero,lost,orphan,probe").split(","));
 const container = process.env.HICHAT_E2E_PG_CONTAINER;
 if (!container) throw new Error("set HICHAT_E2E_PG_CONTAINER");
 const root = fileURLToPath(new URL("../..", import.meta.url));
@@ -264,6 +268,36 @@ async function lost(kind) {
   return { beh, meas: { exitMs, lostLine: sampleLines(s).lost ?? null } };
 }
 
+// ---- what the owner session does while serving ----
+async function probe(kind) {
+  const run = freshDb();
+  const s = launch(run, kind, basePort);
+  if (!(await waitHealthy(s, 120000))) throw new Error("server did not start");
+  const h = holder(run);
+  // pg_stat_activity is a per-transaction snapshot: cleared each sample.
+  const rows = run.q(`CREATE TEMP TABLE s(t numeric, st text, q text);
+DO $$ BEGIN FOR i IN 1..160 LOOP PERFORM pg_stat_clear_snapshot();
+  INSERT INTO s SELECT round(extract(epoch from state_change)::numeric, 3), state, replace(replace(query, E'\\n', ' '), '|', '/') FROM pg_stat_activity WHERE pid=${h.pid};
+  PERFORM pg_sleep(0.05); END LOOP; END $$;
+SELECT DISTINCT t, st, q FROM s ORDER BY t;`).split("\n").map((l) => l.split("|")).filter((r) => r.length === 3);
+  const times = [...new Set(rows.map((r) => Number(r[0])))].sort((a, b) => a - b);
+  const intervals = times.slice(1).map((t, i) => Math.round((t - times[i]) * 1000));
+  // What runs again and again: the first sample may still show the
+  // one-time set_config when sampling began before the first probe.
+  const statements = [...new Set(rows.filter((r) => Number(r[0]) > times[0]).map((r) => r[2]))];
+  const first = rows.find((r) => Number(r[0]) === times[0])?.[2] ?? null;
+  // The owner among the server's sessions, by backend start: the pool's
+  // first connection is the one the startup opened.
+  const order = run.q(`SELECT pid = ${h.pid}, backend_start = min(backend_start) OVER () FROM pg_stat_activity WHERE datname=current_database() AND application_name='hichat' ORDER BY backend_start`)
+    .split("\n").filter(Boolean);
+  const ownerFirst = order.findIndex((l) => l.startsWith("t")) === 0;
+  const median = [...intervals].sort((a, b) => a - b)[intervals.length >> 1] ?? null;
+  const beh = { statements, probeEverySecond: median !== null && Math.abs(median - 1000) <= 60, idleBetween: rows.every((r) => r[1] === "idle" || r[1] === "active"),
+    probesSeen: intervals.length >= 6 };
+  await kill(s);
+  return { beh, meas: { firstStatementSeen: first, intervalsMs: intervals, spreadMs: intervals.length ? Math.max(...intervals) - Math.min(...intervals) : null, ownerIsOldestSession: ownerFirst, sessionsByStart: order.length } };
+}
+
 // ---- an orphaned idle `hichat` holder is reclaimed after 60 s ----
 async function orphan(kind) {
   const run = freshDb();
@@ -287,13 +321,15 @@ async function orphan(kind) {
   // the database, so on a shared cluster it may name (and wait on) another
   // database's live owner instead of the orphan. The verdict therefore goes
   // by log order: once a busy record names the orphan, the next record must
-  // be the reclaim, never before 60 s; if no busy record ever named the
-  // orphan, the run is inconclusive rather than a difference.
+  // be the reclaim, never before 60 s; if no busy record named the orphan
+  // once it was idle for 60 s, nothing could reclaim it and the run is
+  // inconclusive rather than a difference.
   const seq = events(s).filter((e) => e.name === "busy" || e.name === "reclaimed");
   const pidOf = (e) => Number(e.line.match(/holder_pid=(\d+)/)?.[1] ?? 0);
   const busyHolders = seq.filter((e) => e.name === "busy").map(pidOf);
   const others = busyHolders.filter((pid) => pid !== h0?.pid).length;
-  const sawOrphan = busyHolders.includes(h0?.pid);
+  const idleMs = (e) => Date.parse(e.line.match(/time=(\S+)/)?.[1]) - Date.parse(e.line.match(/holder_last_change=(\S+)/)?.[1]);
+  const sawOrphan = seq.some((e) => e.name === "reclaimed" || (e.name === "busy" && pidOf(e) === h0?.pid && idleMs(e) >= 62000));
   const ri = seq.findIndex((e) => e.name === "reclaimed");
   const verdict = !sawOrphan ? "inconclusive: only other databases' owners named"
     : ri > 0 && seq[ri - 1].name === "busy" && pidOf(seq[ri - 1]) === h0?.pid && pidOf(seq[ri]) === h0?.pid && sinceIdle >= 60000 ? "reclaimed right after a busy record naming the orphan"
@@ -319,6 +355,7 @@ for (const kind of ["go", "rust"]) {
   if (only.has("zero")) record(`zero ${kind}`, await zero(kind));
   if (only.has("lost")) record(`lost ${kind}`, await lost(kind));
   if (only.has("orphan")) record(`orphan ${kind}`, await orphan(kind));
+  if (only.has("probe")) record(`probe ${kind}`, await probe(kind));
 }
 // Same behaviour per binary: every chain step, and Go vs Rust per scenario.
 const diffs = [];
@@ -333,7 +370,7 @@ if (only.has("chains")) {
     });
   }
 }
-for (const sc of ["refuse", "zero", "lost", "orphan"]) {
+for (const sc of ["refuse", "zero", "lost", "orphan", "probe"]) {
   if (!only.has(sc)) continue;
   const [g, r] = [result.behaviour[`${sc} go`], result.behaviour[`${sc} rust`]];
   // A run that never saw its own orphan says nothing about the reclaim.

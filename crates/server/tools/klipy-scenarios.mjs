@@ -359,11 +359,13 @@ add("redirect with a 5000 byte body, two calls", [trending(), trending("page=2")
 // ---- the drain and the dial. A redirect whose body is too long to read
 // before following it is drained by the transport while the client asks for
 // a connection: with none idle a new one is dialled, and the request goes on
-// whichever is there first. When the rest of the body is 40 ms away the new
-// connection is; when all of it has arrived either can be (`varies`).
+// whichever is there first. When all of the body has arrived either can be
+// (`varies`). When the rest of it is 300 ms away, well past the drain's
+// 50 ms, the drained connection is closed and only the new one is left,
+// however long its dial takes.
 varies("redirect with a big body");
 varies("redirect with a 5000 byte body, two calls");
-add("redirect whose body arrives late", trending(), [{ parts: [{ t: "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 5000\r\n\r\n" }, { rep: "x", n: 1000 }, { pause: 40 }, { rep: "x", n: 4000 }], after: "keep" }, ok(one)]);
+add("redirect whose body arrives late", trending(), [{ parts: [{ t: "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 5000\r\n\r\n" }, { rep: "x", n: 1000 }, { pause: 300 }, { rep: "x", n: 4000 }], after: "keep" }, ok(one)]);
 
 // ---- time again: a peer that keeps sending never moves the timeout
 const drip = (first, piece) => ({ parts: [{ t: first }, ...Array.from({ length: 9 }, () => [{ pause: 1500 }, { t: piece }]).flat()], after: "close" });
