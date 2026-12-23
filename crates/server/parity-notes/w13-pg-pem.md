@@ -267,6 +267,17 @@ three secrets as variables and `?sslmode=verify-full` only: healthy,
 no key file in the container, exit 0 on stop. One secret missing, no secrets,
 a wrong password and a wrong CA each end with exit 1 and Go's reason.
 
+Built again from `f2d58cb8` (patched sqlx-core included) and run the same way:
+healthy, `"database":true`, nine sessions all TLS 1.3 with the client
+certificate, each with its keep-alive timer running (`/proc/net/tcp`), a CA
+that is not the server's ends with exit 1 and `(tls_certificate)`, exit 0 on
+stop. The tests of `pgconfig.rs` and `pgconn.rs` also pass in its build stage
+without a network; on Linux they read 15 s, 15 s and 9 back from the socket.
+
+`lock-handover`'s orphan case can report a difference on the shared cluster:
+its look-up names other databases' owners (its header says so). On a
+PostgreSQL of its own it reports none.
+
 Both servers also ran against that database with certificates made as
 `deploy/infra/bootstrap-postgres.sh` makes them (CA RSA 4096, server and client
 RSA 3072).
