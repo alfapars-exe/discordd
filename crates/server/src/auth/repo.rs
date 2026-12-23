@@ -213,9 +213,46 @@ pub async fn delete_session(db: &mut PgConnection, id: &str) -> DbResult<()> {
     Ok(())
 }
 
-/// sqliteAuthSessionRepo.GetActive, with TouchAuthSession inline when the
-/// session was last active more than a minute ago.
+/// sqliteAuthSessionRepo.GetActive with its touch scheduler: when the session
+/// was last active more than a minute ago the writer in `touch` records it,
+/// and the answer already says so.
 pub async fn active_auth_session(
+    db: &mut PgConnection,
+    user_id: &str,
+    id: &str,
+    now: i64,
+) -> DbResult<Option<AuthSession>> {
+    let mut session = read_active(db, user_id, id, now).await?;
+    if let Some(s) = &mut session
+        && s.last_active_at < now - 60
+        && (super::touch::schedule(user_id, id, now)
+            || touch_session(db, user_id, id, now).await.unwrap_or(false))
+    {
+        s.last_active_at = now;
+    }
+    Ok(session)
+}
+
+/// TouchAuthSession: was the session's activity recorded?
+pub async fn touch_session(
+    db: &mut PgConnection,
+    user_id: &str,
+    id: &str,
+    now: i64,
+) -> DbResult<bool> {
+    let done = sqlx::query(
+        "UPDATE auth_sessions SET last_active_at=$1 WHERE id=$2 AND user_id=$3 AND revoked_at IS NULL AND last_active_at<$4",
+    )
+    .bind(now)
+    .bind(id)
+    .bind(user_id)
+    .bind(now - 60)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+async fn read_active(
     db: &mut PgConnection,
     user_id: &str,
     id: &str,
@@ -233,7 +270,7 @@ pub async fn active_auth_session(
     .fetch_optional(&mut *db)
     .await?;
     let Some(r) = row else { return Ok(None) };
-    let mut s = AuthSession {
+    Ok(Some(AuthSession {
         id: r.try_get(0)?,
         user_id: r.try_get(1)?,
         token_version: r.try_get(2)?,
@@ -242,22 +279,7 @@ pub async fn active_auth_session(
         created_at: r.try_get(5)?,
         last_active_at: r.try_get(6)?,
         expires_at: r.try_get(7)?,
-    };
-    if s.last_active_at < now - 60 {
-        let touched = sqlx::query(
-            "UPDATE auth_sessions SET last_active_at=$1 WHERE id=$2 AND user_id=$3 AND revoked_at IS NULL AND last_active_at<$4",
-        )
-        .bind(now)
-        .bind(id)
-        .bind(user_id)
-        .bind(now - 60)
-        .execute(&mut *db)
-        .await;
-        if touched.is_ok_and(|t| t.rows_affected() == 1) {
-            s.last_active_at = now;
-        }
-    }
-    Ok(Some(s))
+    }))
 }
 
 /// sqliteAuthSessionRepo.Revoke without the acting-session condition.
@@ -515,11 +537,14 @@ pub async fn revoke_others(
     now: i64,
 ) -> DbResult<Option<Vec<String>>> {
     let mut tx = pool.begin().await?;
-    if active_auth_session(&mut tx, user_id, current, now)
-        .await?
-        .is_none()
-    {
-        return Ok(None);
+    // Go's repository over a transaction has no scheduler: the touch is part
+    // of it.
+    match read_active(&mut tx, user_id, current, now).await? {
+        None => return Ok(None),
+        Some(s) if s.last_active_at < now - 60 => {
+            touch_session(&mut tx, user_id, current, now).await?;
+        }
+        Some(_) => {}
     }
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM auth_sessions WHERE user_id=$1 AND id<>$2 AND revoked_at IS NULL AND expires_at>$3",

@@ -439,6 +439,8 @@ async fn run() {
     // 6. crypto.DeriveKey.
     let encryption_key =
         derive_key(&encryption_hex).unwrap_or_else(|e| fatal("invalid ENCRYPTION_KEY", &e));
+    // installAuthSessionTouchWriter.
+    auth::touch::start(pool.clone());
     let state = state::State::new(pool.clone(), livekit_configured);
     let social = social::Social::new(pool.clone());
     let users = users::Users::new(pool.clone());
@@ -810,8 +812,8 @@ async fn run() {
     channel_delivery.stop().await;
     dm_delivery.stop().await;
     dm_upload_cleanup.stop().await;
-    // stopSessionTouches: nothing is queued here. A session's last-active
-    // time is written inside its request (auth/repo.rs), before the answer.
+    // stopSessionTouches.
+    auth::touch::stop().await;
     voice::shutdown_usage_producers().await;
     // stopVoiceSessions.
     voice::shutdown().await;
