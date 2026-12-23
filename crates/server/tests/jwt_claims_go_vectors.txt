@@ -1,0 +1,231 @@
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u"}	ok		"u"		0			nil	nil
+access	{"alg":"HS512"}	{"user_id":"u"}	ok		"u"		0			nil	nil
+access	{"alg":"none"}	{"user_id":"u"}	refused
+access	{"alg":"HS256","zz":@126@}	{"user_id":"u"}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","zz":@127@}	{"user_id":"u"}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","zz":@200@}	{"user_id":"u"}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","zz":@9999@}	{"user_id":"u"}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","zz":@10000@}	{"user_id":"u"}	refused
+access	{"alg":"HS256","zz":@10001@}	{"user_id":"u"}	refused
+access	{"alg":"HS384","alg":"HS256"}	{"user_id":"u"}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","alg":null}	{"user_id":"u"}	refused
+access	{"alg":"HS256","alg":[]}	{"user_id":"u"}	refused
+access	{"ALG":"HS256"}	{"user_id":"u"}	refused
+access	{"alg":"HS256","zz":1e400}	{"user_id":"u"}	refused
+access	{"alg":"HS256","zz":[{"a":-1e400}]}	{"user_id":"u"}	refused
+access	{"alg":"HS256","zz":1e-400}	{"user_id":"u"}	ok		"u"		0			nil	nil
+access	{"alg":"HS256"} 	{"user_id":"u"}	ok		"u"		0			nil	nil
+access	{"alg":"HS256"} x	{"user_id":"u"}	refused
+access	{"alg":"HS256"	{"user_id":"u"}	refused
+access	null	{"user_id":"u"}	refused
+access	[]	{"user_id":"u"}	refused
+access	{}	{"user_id":"u"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"sid":"s","user_id":"u","username":"n","tv":3,"scope":"media","iss":"mqvi","exp":2000000000,"iat":1800000000,"sub":"x","jti":"j"}	ok	s	"u"	n	3	media	mqvi	2000000000	1800000000
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","zz":@126@}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","zz":@127@}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","zz":@200@}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","zz":@9999@}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","zz":@10000@}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","zz":@10001@}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","zz":1e400}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":@1@}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":@200@}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"exp":@200@}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"exp":{}}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"tv":@1@}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"aud":@1@}	ok		""		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"aud":@2@}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"aud":@200@}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"aud":"a"}	ok		""		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"aud":["a","b"]}	ok		""		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"aud":["a",null]}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"aud":["a",1]}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"aud":{}}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"aud":5}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"aud":null}	ok		""		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"aud":1e400}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"a","user_id":"b"}	ok		"b"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"a","USER_ID":"b"}	ok		"b"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"User_Id":"a","user_id":null}	ok		"a"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"uſer_id":"a","ſid":"b"}	ok	b	"a"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"\ud800\u00e9<"}	ok		"�é<"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":7}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"username":true}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"sub":1}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"jti":1}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"jti":null,"sub":null,"iss":null}	ok		""		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"iss":1}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"tv":1.5}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"tv":1.0}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"tv":-4}	ok		""		-4			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"tv":null}	ok		""		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"tv":"4"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"tv":9223372036854775807}	ok		""		9223372036854775807			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"tv":9223372036854775808}	refused
+access	{"alg":"HS256","typ":"JWT"}	null	ok		""		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	[]	refused
+access	{"alg":"HS256","typ":"JWT"}	"x"	refused
+access	{"alg":"HS256","typ":"JWT"}	7	refused
+access	{"alg":"HS256","typ":"JWT"}		refused
+access	{"alg":"HS256","typ":"JWT"}	 {} 	ok		""		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{} {}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u"	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":null}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":""}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":"4000000000"}	ok		"u"		0			4000000000	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":" 4000000000"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":"x"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":true}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":[]}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":0}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":-1}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":-0.5}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1899999999.9}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1900000000}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1900000000.0}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1900000000.5}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1900000001}	ok		"u"		0			1900000001	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1900000001.5}	ok		"u"		0			1900000001	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":19e8}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":4e9}	ok		"u"		0			4000000000	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":4000000000.7}	ok		"u"		0			4000000000	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1e18}	ok		"u"		0			1000000000000000000	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":9.2233720368547e18}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1e19}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1e300}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":-1e300}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1e400}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":"1e400"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","exp":1e-400}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":null}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":""}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":"4000000000"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":" 4000000000"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":"x"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":true}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":[]}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":0}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":-1}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":-0.5}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1899999999.9}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1900000000}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1900000000.0}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1900000000.5}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1900000001}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1900000001.5}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":19e8}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":4e9}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":4000000000.7}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1e18}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":9.2233720368547e18}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1e19}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1e300}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":-1e300}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1e400}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":"1e400"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","nbf":1e-400}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":null}	ok		"u"		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":""}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":"4000000000"}	ok		"u"		0			nil	4000000000
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":" 4000000000"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":"x"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":true}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":[]}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":0}	ok		"u"		0			nil	0
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":-1}	ok		"u"		0			nil	-1
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":-0.5}	ok		"u"		0			nil	-1
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1899999999.9}	ok		"u"		0			nil	1899999999
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1900000000}	ok		"u"		0			nil	1900000000
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1900000000.0}	ok		"u"		0			nil	1900000000
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1900000000.5}	ok		"u"		0			nil	1900000000
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1900000001}	ok		"u"		0			nil	1900000001
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1900000001.5}	ok		"u"		0			nil	1900000001
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":19e8}	ok		"u"		0			nil	1900000000
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":4e9}	ok		"u"		0			nil	4000000000
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":4000000000.7}	ok		"u"		0			nil	4000000000
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1e18}	ok		"u"		0			nil	1000000000000000000
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":9.2233720368547e18}	ok		"u"		0			nil	9223372036854700032
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1e19}	ok		"u"		0			nil	-9223372036854775808
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1e300}	ok		"u"		0			nil	-9223372036854775808
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":-1e300}	ok		"u"		0			nil	-9223372036854775808
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1e400}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":"1e400"}	refused
+access	{"alg":"HS256","typ":"JWT"}	{"user_id":"u","iat":1e-400}	ok		"u"		0			nil	0
+access	{"alg":"HS256","typ":"JWT"}	{"exp":4000000000,"exp":null}	ok		""		0			nil	nil
+access	{"alg":"HS256","typ":"JWT"}	{"exp":1,"EXP":4000000000}	ok		""		0			4000000000	nil
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	"h"
+livekit	{"alg":"HS512"}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	refused
+livekit	{"alg":"none"}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	refused
+livekit	{"alg":"HS256","zz":@126@}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	"h"
+livekit	{"alg":"HS256","zz":@127@}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	"h"
+livekit	{"alg":"HS256","zz":@200@}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	"h"
+livekit	{"alg":"HS256","zz":@9999@}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	"h"
+livekit	{"alg":"HS256","zz":@10000@}	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{"alg":"HS256","zz":@10001@}	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{"alg":"HS384","alg":"HS256"}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	"h"
+livekit	{"alg":"HS256","alg":null}	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{"alg":"HS256","alg":[]}	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{"ALG":"HS256"}	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{"alg":"HS256","zz":1e400}	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{"alg":"HS256","zz":[{"a":-1e400}]}	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{"alg":"HS256","zz":1e-400}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	"h"
+livekit	{"alg":"HS256"} 	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	"h"
+livekit	{"alg":"HS256"} x	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{"alg":"HS256"	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	null	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	[]	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{}	{"iss":"key","exp":4000000000,"sha256":"h"}	refused	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h"}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","zz":@126@}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","zz":@127@}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","zz":@200@}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","zz":@9999@}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","zz":@10000@}	refused	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","zz":1e400}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","sha256":null}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","sha256":5}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","SHA256":"g"}	"key"	"g"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","sha256":@200@}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","exp":null}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","exp":1}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","exp":"4000000000"}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","exp":@1@}	refused	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","exp":1e300}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","nbf":1}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","nbf":4000000000}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","nbf":null}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","nbf":""}	refused	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","iat":4000000000}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","iat":"x"}	refused	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","iss":null}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","iss":1}	refused	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","ISS":"other"}	"other"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","iss":""}	""	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","sub":"s"}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","sub":1}	refused	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","jti":[]}	refused	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","aud":"a"}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","aud":@1@}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","aud":@2@}	refused	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","name":1}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","kind":@1@}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","metadata":5}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","roomPreset":{}}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","identity":7}	"key"	refused
+livekit	{"alg":"HS256","typ":"JWT"}	{"iss":"key","exp":4000000000,"sha256":"h","name":"n","identity":"i"}	"key"	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	{"exp":4000000000,"sha256":"h"}	""	"h"
+livekit	{"alg":"HS256","typ":"JWT"}	null	""	refused
+segment	""	
+segment	"e30"	7b7d
+segment	"e31"	7b7d
+segment	"e3"	7b
+segment	"e"	refused
+segment	"e30="	refused
+segment	"e3\n0"	7b7d
+segment	"\r\ne30\n"	7b7d
+segment	"e 30"	refused
+segment	"-_8"	fbff
+segment	"+/8"	refused
+segment	"e30x"	7b7d31
+segment	"e30."	refused
+segment	"e3\x00"	refused

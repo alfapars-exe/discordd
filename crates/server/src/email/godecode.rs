@@ -16,11 +16,7 @@ enum Stop {
 
 /// None when the decode succeeds.
 pub fn decode_error(payload: &[u8]) -> Option<String> {
-    let mut s = Scanner {
-        b: payload,
-        i: 0,
-        depth: 0,
-    };
+    let mut s = Scanner { b: payload, i: 0 };
     s.space();
     if s.i >= payload.len() {
         return Some("EOF".into());
@@ -67,8 +63,6 @@ pub fn decode_error(payload: &[u8]) -> Option<String> {
 struct Scanner<'a> {
     b: &'a [u8],
     i: usize,
-    /// Containers open around `i`.
-    depth: usize,
 }
 
 impl Scanner<'_> {
@@ -91,72 +85,69 @@ impl Scanner<'_> {
         ))
     }
 
-    /// One value; the recursion ends where encoding/json's nesting does,
-    /// which the worker threads' stack holds (gojson::WORKER_STACK).
+    /// One value. The containers open around `i` are a list (true for an
+    /// object), not stack frames: encoding/json follows 10000 of them.
     fn value(&mut self) -> Result<(), Stop> {
-        let container = matches!(self.peek()?, b'{' | b'[');
-        if container && self.depth >= crate::gojson::MAX_DEPTH {
-            return Err(Stop::Syntax("exceeded max depth".into()));
+        let mut open: Vec<bool> = Vec::new();
+        loop {
+            match self.peek()? {
+                c @ (b'{' | b'[') => {
+                    if open.len() >= crate::gojson::MAX_DEPTH {
+                        return Err(Stop::Syntax("exceeded max depth".into()));
+                    }
+                    self.i += 1;
+                    let object = c == b'{';
+                    if self.peek()? != if object { b'}' } else { b']' } {
+                        open.push(object);
+                        if object {
+                            self.name()?;
+                        }
+                        continue;
+                    }
+                    self.i += 1;
+                }
+                b'"' => self.string()?,
+                b't' => self.literal("true")?,
+                b'f' => self.literal("false")?,
+                b'n' => self.literal("null")?,
+                b'-' | b'0'..=b'9' => self.number()?,
+                _ => return Err(self.bad(self.i, "looking for beginning of value")),
+            }
+            // The value ends its container as often as the text says so.
+            loop {
+                let Some(&object) = open.last() else {
+                    return Ok(());
+                };
+                match self.peek()? {
+                    b',' => {
+                        self.i += 1;
+                        if object {
+                            self.name()?;
+                        }
+                        break;
+                    }
+                    b'}' if object => {}
+                    b']' if !object => {}
+                    _ if object => return Err(self.bad(self.i, "after object key:value pair")),
+                    _ => return Err(self.bad(self.i, "after array element")),
+                }
+                self.i += 1;
+                open.pop();
+            }
         }
-        self.depth += usize::from(container);
-        self.value_inside()?;
-        self.depth -= usize::from(container);
-        Ok(())
     }
 
-    fn value_inside(&mut self) -> Result<(), Stop> {
-        match self.peek()? {
-            b'{' => {
-                self.i += 1;
-                if self.peek()? == b'}' {
-                    self.i += 1;
-                    return Ok(());
-                }
-                loop {
-                    if self.peek()? != b'"' {
-                        return Err(self.bad(self.i, "looking for beginning of object key string"));
-                    }
-                    self.string()?;
-                    if self.peek()? != b':' {
-                        return Err(self.bad(self.i, "after object key"));
-                    }
-                    self.i += 1;
-                    self.value()?;
-                    match self.peek()? {
-                        b',' => self.i += 1,
-                        b'}' => {
-                            self.i += 1;
-                            return Ok(());
-                        }
-                        _ => return Err(self.bad(self.i, "after object key:value pair")),
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                if self.peek()? == b']' {
-                    self.i += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.value()?;
-                    match self.peek()? {
-                        b',' => self.i += 1,
-                        b']' => {
-                            self.i += 1;
-                            return Ok(());
-                        }
-                        _ => return Err(self.bad(self.i, "after array element")),
-                    }
-                }
-            }
-            b'"' => self.string(),
-            b't' => self.literal("true"),
-            b'f' => self.literal("false"),
-            b'n' => self.literal("null"),
-            b'-' | b'0'..=b'9' => self.number(),
-            _ => Err(self.bad(self.i, "looking for beginning of value")),
+    /// An object member's name and its colon.
+    fn name(&mut self) -> Result<(), Stop> {
+        if self.peek()? != b'"' {
+            return Err(self.bad(self.i, "looking for beginning of object key string"));
         }
+        self.string()?;
+        if self.peek()? != b':' {
+            return Err(self.bad(self.i, "after object key"));
+        }
+        self.i += 1;
+        Ok(())
     }
 
     fn literal(&mut self, word: &str) -> Result<(), Stop> {
@@ -630,15 +621,10 @@ mod tests {
     #[test]
     fn nesting_ends_where_gos_does() {
         let run = |n: usize| {
-            std::thread::Builder::new()
-                .stack_size(crate::gojson::WORKER_STACK)
-                .spawn(move || {
-                    let body = format!("{{\"a\":{}{}}}", "[".repeat(n), "]".repeat(n));
-                    super::decode_error(body.as_bytes())
-                })
-                .unwrap()
-                .join()
-                .unwrap()
+            crate::gojson::tests::on_small_stack(move || {
+                let body = format!("{{\"a\":{}{}}}", "[".repeat(n), "]".repeat(n));
+                super::decode_error(body.as_bytes())
+            })
         };
         assert_eq!(run(9_999), None);
         assert_eq!(run(10_000).as_deref(), Some("exceeded max depth"));

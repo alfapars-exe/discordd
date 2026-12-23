@@ -152,8 +152,7 @@ pub async fn hub_snapshot(user: String) {
 /// gameJoinOfferCallback's decode (server/game_join_offer_adapter.go:19-28):
 /// json.Marshal of the frame's `d`, at most 2048 bytes, decoded strictly.
 /// None means no answer. It walks the whole client-supplied `d`, so the hub
-/// runs it on the thread that read the frame (deep frames get a large stack
-/// there), never in the queued callback.
+/// runs it where the frame was read and queues only its result.
 pub fn decode_offer_data(data: Option<&str>) -> Option<wire::OfferInput> {
     let normalized = wire::remarshal(data)?;
     wire::decode_offer(&normalized)

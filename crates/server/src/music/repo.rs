@@ -481,10 +481,13 @@ pub async fn save_transition(
     tx.commit().await.map_err(db)
 }
 
-/// equalMusicQueueJSON: equal values with object keys in any order.
+/// equalMusicQueueJSON: equal values with object keys in any order, the last
+/// of equal keys, and numbers by their literals (UseNumber).
 fn equal_queue_json(left: &str, right: &str) -> Result<bool, MusicErr> {
     let parse = |s: &str| {
-        serde_json::from_str::<serde_json::Value>(s).map_err(|e| MusicErr::Internal(e.to_string()))
+        crate::gojson::parse_document(s.as_bytes())
+            .map(crate::gojson::Value::into_any)
+            .ok_or_else(|| MusicErr::Internal("invalid music queue JSON".into()))
     };
     Ok(parse(left)? == parse(right)?)
 }
@@ -523,5 +526,21 @@ mod tests {
             ..Track::default()
         }];
         assert!(sanitize_pool(&pool, &named).await.is_err());
+    }
+
+    #[test]
+    fn queues_are_equal_as_gos_any_is() {
+        let eq = |a: &str, b: &str| equal_queue_json(a, b).ok();
+        assert_eq!(
+            eq(r#"[{"a":1,"b":[2]}]"#, r#"[ {"b":[2], "a":1} ]"#),
+            Some(true)
+        );
+        assert_eq!(eq(r#"[{"a":1,"a":2}]"#, r#"[{"a":2}]"#), Some(true));
+        assert_eq!(eq("[1]", "[1.0]"), Some(false));
+        assert_eq!(eq("[1]", "[1] x"), None);
+        let deep = |n| crate::gojson::tests::nested("mixed", n);
+        let (at, past) = (deep(10_000), deep(10_001));
+        assert_eq!(eq(&at, &at), Some(true));
+        assert_eq!(eq(&at, &past), None);
     }
 }

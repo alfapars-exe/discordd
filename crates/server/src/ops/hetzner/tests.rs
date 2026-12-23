@@ -372,6 +372,16 @@ fn values_parse_like_strconv() {
 }
 
 #[test]
+fn deep_go_values_need_no_stack() {
+    use crate::gojson::tests::{SHAPES, nested, on_small_stack};
+    for shape in SHAPES {
+        let deep = nested(shape, gojson::MAX_DEPTH);
+        let text = on_small_stack(move || go_v(&gojson::parse_document(deep.as_bytes()).unwrap()));
+        assert!(text.len() > gojson::MAX_DEPTH, "{shape}");
+    }
+}
+
+#[test]
 fn go_values_print_like_fmt() {
     let v = |text: &str| go_v(&gojson::parse_document(text.as_bytes()).expect("json"));
     assert_eq!(v("5"), "5");

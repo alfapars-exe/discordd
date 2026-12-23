@@ -1094,7 +1094,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn look_path_and_run_errors_follow_go() {
-        use std::io::Write;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
         /// Removes the directory however the test ends.
@@ -1115,16 +1114,16 @@ mod tests {
         let tool = dir.join("tool");
         let fifo = dir.join("fifo");
         std::fs::write(&plain, b"#!/bin/sh\n").expect("plain");
-        // Written, synced and closed before anything runs it: a write
-        // descriptor still open (or inherited by a child another test
-        // forks meanwhile) makes execve fail with ETXTBSY.
-        {
-            let mut f = std::fs::File::create(&tool).expect("tool");
-            f.write_all(b"#!/bin/sh\nkill -USR1 $$\n").expect("write");
-            f.sync_all().expect("sync");
-        }
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // Written by another process. Were it open for writing here, a child
+        // that another test starts at that moment would hold it open too
+        // until its exec, and running it would be "text file busy".
+        let script = r#"printf '#!/bin/sh\nkill -USR1 $$\n' > "$0" && chmod 755 "$0""#;
+        let written = std::process::Command::new("sh")
+            .args(["-c", script])
+            .arg(&tool)
+            .status();
+        assert!(written.expect("sh").success());
         let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
         // SAFETY: c is NUL-terminated and outlives the call.
         assert_eq!(unsafe { mkfifo(c.as_ptr(), 0o755) }, 0, "mkfifo");

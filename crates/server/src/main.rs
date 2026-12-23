@@ -237,7 +237,6 @@ fn die_from_signal_as_init() -> Option<tokio::task::JoinHandle<()>> {
 fn main() {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .thread_stack_size(gojson::WORKER_STACK)
         .build()
         .expect("runtime")
         .block_on(run());
