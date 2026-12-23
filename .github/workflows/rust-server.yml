@@ -8,6 +8,7 @@ on:
       - 'server/testdata/routes.golden'
       - 'server/database/postgres_migrations/**'
       - 'server/pkg/crypto/**'
+      - 'scripts/start-e2e-postgres.sh'
       - '.github/workflows/rust-server.yml'
   workflow_dispatch:
 permissions:
@@ -34,6 +35,19 @@ jobs:
         run: node tools/licence-gate.mjs --self-test && node tools/licence-gate.mjs
       - run: cargo fmt -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-# Unit and cross-implementation vector tests only. The HTTP contract against a
-# running server needs PostgreSQL: contract/with-rust-server.mjs.
+      # Tests of what happens to a statement that is cut off need a real
+      # PostgreSQL; without the variable they would pass unrun.
+      - name: Start disposable PostgreSQL with mutual TLS
+        working-directory: .
+        run: bash scripts/start-e2e-postgres.sh
+      - name: Test
+        run: |
+          test -n "$HICHAT_E2E_POSTGRES_DSN"
+          cargo test --locked
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: |
+          if [[ "${HICHAT_E2E_PG_CONTAINER:-}" == hichat-e2e-pg-* ]]; then docker rm -f "$HICHAT_E2E_PG_CONTAINER"; fi
+# Unit and cross-implementation vector tests, some of them against PostgreSQL.
+# The HTTP contract against a running server is not run here:
+# contract/with-rust-server.mjs.
