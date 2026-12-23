@@ -1092,31 +1092,89 @@ mod tests {
         crate::db::tests::drop_schema(beside).await;
     }
 
+    /// Held by the tests that run counted operations of the voice service:
+    /// the count is the process's.
+    static COUNTED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn active_is(want: usize) -> bool {
+        let began = Instant::now();
+        while OPERATIONS.state().active != want {
+            if began.elapsed() > Duration::from_secs(30) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// A member loses the role that let them into the channel: the recheck
+    /// finds a connection, because the caller has given its own back, and
+    /// puts them out. The pool has only the one.
+    #[tokio::test]
+    async fn a_revocation_leaves_its_connection_to_the_recheck() {
+        use sqlx::Connection;
+        let Some((pool, mut beside)) = crate::db::tests::schema(1, PERMISSIONS).await else {
+            return;
+        };
+        let _counted = COUNTED.lock().await;
+        let boss =
+            "INSERT INTO roles VALUES ('top', 's', 'top', '', 9, 2147483647, 0, 1, 0, now());
+            INSERT INTO user_roles VALUES ('boss', 'top', 's'), ('target', 'r', 's')";
+        sqlx::raw_sql(boss).execute(&mut beside).await.unwrap();
+        let voice = voice(pool.clone());
+        voice.lock().st.states.insert("target".into(), session());
+        super::super::TEST_VOICE.set(Some(voice.clone()));
+        let audit = crate::audit::Audit::start(pool.clone());
+        let servers = crate::servers::Servers::new(pool.clone(), audit, String::new(), [0; 32]);
+        // Still allowed: a recheck leaves them.
+        super::super::permissions_invalidated("target").await;
+        assert!(voice.lock().st.states.contains_key("target"));
+        servers.delete_role("s", "boss", "r").await.unwrap();
+        assert!(!voice.lock().st.states.contains_key("target"));
+        super::super::TEST_VOICE.set(None);
+        assert!(active_is(0).await);
+        pool.close().await;
+        beside.ping().await.unwrap();
+        crate::db::tests::drop_schema(beside).await;
+    }
+
     /// The target switches channels while the permission in the old one is
-    /// read: what counts is the permission in the new one.
+    /// read: what counts is the permission in the new one, for a server
+    /// deafen and for a disconnect.
     #[tokio::test]
     async fn a_target_that_moved_is_checked_again() {
         use sqlx::Connection;
-        for (to, want) in [("open", true), ("closed", false)] {
-            let Some((pool, mut beside)) = crate::db::tests::schema(2, PERMISSIONS).await else {
-                return;
-            };
+        let Some((pool, mut beside)) = crate::db::tests::schema(2, PERMISSIONS).await else {
+            return;
+        };
+        let _counted = COUNTED.lock().await;
+        // Open already: the five seconds are for the permissions.
+        drop(crate::db::tests::both(&pool).await);
+        for (to, kick) in [
+            ("open", false),
+            ("closed", false),
+            ("open", true),
+            ("closed", true),
+        ] {
             let voice = voice(pool.clone());
             voice.lock().st.states.insert("target".into(), session());
             let mut held = beside.begin().await.unwrap();
             let lock = "LOCK TABLE channel_permissions";
             sqlx::raw_sql(lock).execute(&mut *held).await.unwrap();
             let asking = async {
-                let may = |perms| match perms {
-                    0 => Err("no"),
-                    _ => Ok(()),
+                let done = match kick {
+                    true => voice.admin_disconnect("u1", "target").await,
+                    false => {
+                        let deafen = Some(true);
+                        voice.admin_update_state("u1", "target", None, deafen).await
+                    }
                 };
-                let l = voice.lock_permitted("u1", "target", "", may).await;
-                l.map(|l| l.st.states["target"].channel_id.clone())
-                    .map_err(|e| e.message())
+                done.map_err(|e| e.message())
             };
             let moving = async {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                let reading = "SELECT count(*) FROM pg_locks
+                     WHERE relation = 'channel_permissions'::regclass AND NOT granted";
+                crate::db::tests::until(&mut held, reading, 1).await;
                 let mut l = voice.lock();
                 let s = l.st.states.get_mut("target").unwrap();
                 s.channel_id = to.into();
@@ -1125,14 +1183,25 @@ mod tests {
                 held.rollback().await.unwrap();
             };
             let (got, ()) = tokio::join!(asking, moving);
-            let want = match want {
-                true => Ok(to.to_string()),
-                false => Err("forbidden: no".to_string()),
-            };
-            assert_eq!(got, want);
-            pool.close().await;
-            crate::db::tests::drop_schema(beside).await;
+            let deafened = voice
+                .lock()
+                .st
+                .states
+                .get("target")
+                .map(|s| s.is_server_deafened);
+            match (to, kick) {
+                ("open", true) => assert_eq!((got, deafened), (Ok(()), None)),
+                ("open", false) => assert_eq!((got, deafened), (Ok(()), Some(true))),
+                (_, kick) => {
+                    let what = if kick { "move" } else { "deafen" };
+                    let refused = format!("forbidden: {what} members permission required");
+                    assert_eq!((got, deafened), (Err(refused), Some(false)));
+                }
+            }
+            assert!(active_is(0).await);
         }
+        pool.close().await;
+        crate::db::tests::drop_schema(beside).await;
     }
 
     /// Ten seconds for the look-ups and the call of one removal, and for
@@ -1177,17 +1246,9 @@ mod tests {
             .expect("lazy pool");
         let voice = voice(pool);
         voice.lock().st.states.insert("target".into(), session());
-        let active = || OPERATIONS.state().active;
-        let until = async |want: usize| {
-            for _ in 0..200 {
-                if active() == want {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            false
-        };
-        assert_eq!(active(), 0);
+        let _counted = COUNTED.lock().await;
+        // What the test before left behind ends with its runtime.
+        assert!(active_is(0).await);
         let v = voice.clone();
         let join = async move { drop(v.join("u", "u", "", "", "c", false, false).await) };
         let v = voice.clone();
@@ -1205,13 +1266,13 @@ mod tests {
         ];
         for (name, root) in roots {
             let task = tokio::spawn(root);
-            assert!(until(1).await, "{name} is not counted while it runs");
+            assert!(active_is(1).await, "{name} is not counted while it runs");
             task.abort();
-            assert!(until(0).await, "{name} is still counted after its end");
+            assert!(active_is(0).await, "{name} is still counted after its end");
         }
         voice.leave("target", true).await;
         // The LiveKit removal and the usage credit.
-        assert_eq!(active(), 2);
+        assert_eq!(OPERATIONS.state().active, 2);
     }
 
     /// Before the stop nothing is refused, and the wait returns at once

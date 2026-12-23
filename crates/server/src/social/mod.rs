@@ -662,12 +662,21 @@ mod tests {
             created_at: 0,
         };
         let mut frames = crate::hub::tests::listen("is-asked");
-        let answer = Social::new(pool)
-            .requested(&friendship, 0, &user("asks"), &user("is-asked"))
-            .await;
+        let social = Social::new(pool);
+        let (asks, asked) = (user("asks"), user("is-asked"));
+        let start = tokio::time::Instant::now();
+        let event = async {
+            let frame = frames.recv().await.expect("the event");
+            assert!(frame.contains("friend_request_create"), "{frame}");
+            start.elapsed()
+        };
+        let answer = social.requested(&friendship, 0, &asks, &asked);
+        let (answer, sent) = tokio::join!(answer, event);
         assert!(answer.contains(r#""user_id":"is-asked""#), "{answer}");
-        let frame = frames.try_recv().expect("the event");
-        assert!(frame.contains("friend_request_create"), "{frame}");
+        // After the mail's three seconds, not after the wait for a
+        // connection for the notification.
+        assert!(sent.as_secs() <= 4, "{sent:?}");
+        assert!(start.elapsed().as_secs() >= 30);
     }
 
     #[test]

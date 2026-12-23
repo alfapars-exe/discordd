@@ -163,5 +163,15 @@ pub async fn permissions_invalidated(user: &str) {
 
 /// The voice service, when started.
 pub fn get() -> Option<Arc<Voice>> {
+    #[cfg(test)]
+    if let Some(v) = TEST_VOICE.with_borrow(Clone::clone) {
+        return Some(v);
+    }
     VOICE.get().cloned()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `get()` for the test on this thread.
+    static TEST_VOICE: std::cell::RefCell<Option<Arc<Voice>>> = const { std::cell::RefCell::new(None) };
 }
