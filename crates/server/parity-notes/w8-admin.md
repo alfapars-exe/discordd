@@ -428,15 +428,6 @@ From the verification of this wave:
   send: since `server/w12-net` `email/resend.rs` `send_until` cancels its
   exchange when its future is dropped (`gohttp::CancelOnDrop`), so only
   the signal from `web.rs` is missing.
-- **An audience broadcast cut off by its 5 s limit after it reached a
-  listener.** Go returns "sent" (`music_audience.go:88-90`) and, for an
-  active bot, marks the state as published. Rust applies the limit around
-  the whole broadcast (`src/music/service.rs:1880`), cannot tell how far
-  it got, and counts it as not sent. The frames themselves are the same.
-  It only matters for a live bot. The exact fix is to put Go's deadline
-  inside `broadcast_audience` (`service.rs:2438`), which was not open to
-  this change; Go's limit applies to every caller of that function, not
-  only this one.
 - **Not compared with Go: a live music bot.** The Rust build has no audio
   (`music.md`, `NoMedia` in `src/music/mod.rs:364`), so the retirement of
   a requester of a playing bot (`music_requester_privacy.go:174-191`: the

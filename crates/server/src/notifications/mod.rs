@@ -123,9 +123,7 @@ impl Notifications {
             .acquire()
             .await
             .map_err(|e| internal("count notification aggregates", e))?;
-        unread_summary(&mut conn, user_id)
-            .await
-            .map_err(|e| internal("count notification aggregates", e))
+        counts(&mut conn, user_id).await
     }
 
     /// NotificationService.MarkRead: not found and not owned are one 404.
@@ -179,6 +177,13 @@ impl Notifications {
         push::read(user_id, &[], true, 0, None);
         Ok(marked)
     }
+}
+
+/// CountUnreadSummary on a connection the caller holds.
+pub async fn counts(conn: &mut PgConnection, user_id: &str) -> Result<(i64, i64), GoError> {
+    unread_summary(conn, user_id)
+        .await
+        .map_err(|e| internal("count notification aggregates", e))
 }
 
 /// NotificationUnreadSummary: the unread and badge counts from one snapshot.

@@ -1,0 +1,61 @@
+# Patched copies of registry crates
+
+`crates/server/Cargo.toml` puts each crate here in place of the registry's
+(`[patch.crates-io]`). A copy is the exact content of the published `.crate`
+file plus the lines marked `HiChat:`; its licence files stay with it.
+
+## sqlx-core 0.9.0
+
+- Upstream checksum (`Cargo.lock` before the change):
+  `05b44e85bf579a8eeb4ceaa77a3a523baf2bf0e9bac7e40f405d537b5d2d5ccb`
+- Licence: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`)
+- Size of the patch: 6 files, +121 -51 (`git diff --stat`); the trust rule
+  alone 3 files, +36 -13
+
+### Why
+
+sqlx has no way to give it a TLS configuration or an open connection: the
+functions that would take one (`PgStream::connect`, `PgConnection::establish`)
+are private to sqlx-postgres. What sqlx-core does inside them can only be
+changed in sqlx-core.
+
+### The patch
+
+| What | Files |
+|---|---|
+| **Trust.** A given CA replaces the built-in public authorities instead of joining them, as pgx's `tls.Config.RootCAs` does. | `src/net/tls/tls_rustls.rs`, and one `pub use` each in `src/net/tls/mod.rs` and `src/rt/mod.rs` (`sqlx::__rt`) so that the server's test reaches the function the handshake calls |
+| **Client certificate.** Whether to send it is decided by a function of the server's (`CLIENT_AUTH`), which knows the authorities the PostgreSQL server accepts, as crypto/tls does. | the same three |
+| **No client certificate.** An empty certificate with an empty key is none. Upstream takes `PGSSLCERT` and `PGSSLKEY` where it is given none, and has no way to clear them. | `src/net/tls/tls_rustls.rs` |
+| **Dial.** `connect_tcp` calls a function of the server's (`DIAL`), which applies the DSN's `connect_timeout`, `TCP_NODELAY` and Go's keep-alive. | `src/net/socket/mod.rs`, `src/net/mod.rs`, `src/rt/mod.rs` |
+| **Pool.** `acquire_timeout` is for the check of an idle connection and for opening one. The wait for a connection to come free has its own limit, `WAIT_LIMIT`, 30 seconds; Go has none there but the request's context (`parity-notes/w13-pg-pem.md`, "The wait for a connection"). Opening is one attempt, whose error goes to the caller, also that of `after_connect`; upstream retries a refused connection until the limit. That is as in Go's database/sql. | `src/pool/inner.rs` |
+
+The server's side is `src/pgconn.rs`. `src/pgconfig_tls_tests.rs` fails
+without them. The trust rule is the first commit on `server/w13-pg-trust`
+(`c25fe8ca`) and needs none of the others: stop there to keep it alone. The
+others build on the same copy, so taking the trust rule out and keeping them
+means undoing the first statement of `root_store()` by hand.
+
+### What it costs
+
+- A new sqlx release does not arrive by `cargo update`: the patch has to be
+  carried over by hand (below), or dropped. If `sqlx` in `Cargo.toml` moves to
+  another version while the copy stays, cargo only warns that the patch is
+  unused and takes the registry's crate. The server then does not compile: it
+  names `sqlx::__rt::root_store` (`src/pgconfig.rs`), which only the patch
+  has, so the trust rule cannot get lost unseen.
+- `Cargo.lock` names no source and no checksum for the crate. Tools that look
+  for security advisories by source can pass it over: watch sqlx's own.
+- cargo shows this crate's warnings, which it hides for registry crates.
+
+### To redo it on another version
+
+1. Take the `.crate` file of the version `Cargo.lock` wants from
+   `~/.cargo/registry/cache`, compare its sha256 with `Cargo.lock`, and unpack
+   it here as `sqlx-core`.
+2. Carry the lines over: `grep -rn 'HiChat:' vendor/sqlx-core` in the old copy.
+3. `cargo metadata --offline > /dev/null`: in `Cargo.lock` only the crate's
+   `source` and `checksum` lines may go.
+4. `cargo test`, and `contract/parity/pg-pem.mjs`.
+
+To see the patch, unpack the `.crate` elsewhere and run
+`git diff --no-index <unpacked> vendor/sqlx-core`.

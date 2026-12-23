@@ -1311,6 +1311,8 @@ async fn clone_expr(
         }
         Err(e) => return Err(e),
     };
+    // is_member reads on a connection of its own.
+    drop(c);
     let member = app
         .servers
         .is_member(&src.server_id, user)
@@ -1334,6 +1336,7 @@ async fn clone_expr(
         cloned_from: src.id.clone(),
     };
     req.validate(kind)?;
+    let mut c = conn(app).await?;
     precheck(&mut c, kind, server, &req).await?;
     let upload_dir = &app.uploads.upload_dir;
     if upload_dir.is_empty() {

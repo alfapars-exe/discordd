@@ -4,7 +4,7 @@
 //! them.
 
 use super::wire::ClientGame;
-use super::{Cx, lock_target, now, privacy};
+use super::{Cx, lock_target, lock_target_until, now, privacy};
 use crate::goresp::Obj;
 use crate::hub::{Frame, publish};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -205,7 +205,7 @@ pub async fn update(cx: Cx, user: &str, connection: u64, sequence: u64, game: Op
         reconcile_locked(cx, user, None).await;
         return;
     };
-    if !matches!(privacy::can_publish(&pool, user).await, Ok(true)) {
+    if !matches!(cx.read(privacy::can_publish(&pool, user)).await, Ok(true)) {
         state().sources.remove(user);
         reconcile_locked(cx, user, None).await;
         return;
@@ -276,7 +276,7 @@ pub async fn disconnect(cx: Cx, user: &str, connection: u64) {
 }
 
 /// Snapshot: the activity each target lets this viewer see, per context.
-pub async fn snapshot(_cx: Cx, viewer: &str) {
+pub async fn snapshot(cx: Cx, viewer: &str) {
     let Some(pool) = super::pool() else { return };
     let mut ids: Vec<String> = state().sources.keys().cloned().collect();
     ids.sort();
@@ -285,9 +285,10 @@ pub async fn snapshot(_cx: Cx, viewer: &str) {
         let Some(game) = state().selected(&target, now()) else {
             continue;
         };
-        for server in contexts_for_viewer(&pool, &target, viewer).await {
+        for server in contexts_for_viewer(cx, &pool, &target, viewer).await {
             if matches!(
-                privacy::can_view(&pool, viewer, &target, &server).await,
+                cx.read(privacy::can_view(&pool, viewer, &target, &server))
+                    .await,
                 Ok(true)
             ) {
                 state()
@@ -302,19 +303,27 @@ pub async fn snapshot(_cx: Cx, viewer: &str) {
 }
 
 /// contextsForViewer.
-async fn contexts_for_viewer(pool: &sqlx::PgPool, target: &str, viewer: &str) -> Vec<String> {
+async fn contexts_for_viewer(
+    cx: Cx,
+    pool: &sqlx::PgPool,
+    target: &str,
+    viewer: &str,
+) -> Vec<String> {
     if viewer == target {
         return vec![String::new()];
     }
     let mut result = Vec::new();
-    if let Ok(friends) = privacy::accepted_friends(pool, target).await
+    if let Ok(friends) = cx.read(privacy::accepted_friends(pool, target)).await
         && friends.iter().any(|f| f == viewer)
     {
         result.push(String::new());
     }
-    if let Ok(servers) = privacy::user_servers(pool, target).await {
+    if let Ok(servers) = cx.read(privacy::user_servers(pool, target)).await {
         for server in servers {
-            if matches!(privacy::is_member(pool, &server, viewer).await, Ok(true)) {
+            if matches!(
+                cx.read(privacy::is_member(pool, &server, viewer)).await,
+                Ok(true)
+            ) {
                 result.push(server);
             }
         }
@@ -334,7 +343,7 @@ pub async fn membership_added(cx: Cx, server: &str, user: &str) {
         return;
     }
     let Some(pool) = super::pool() else { return };
-    let members = privacy::member_ids(&pool, server).await;
+    let members = cx.read(privacy::member_ids(&pool, server)).await;
     let Ok(members) = members
         .map_err(|_| ())
         .and_then(|m| if cx.err() { Err(()) } else { Ok(m) })
@@ -436,10 +445,9 @@ pub async fn expire_and_reconcile(cx: Cx) {
         if cx.err() {
             return;
         }
-        let _guard = lock_target(&user).await;
-        if cx.err() {
+        let Some(_guard) = lock_target_until(cx, &user).await else {
             return;
-        }
+        };
         let expired = {
             let mut st = state();
             let mut expired = false;
@@ -481,10 +489,9 @@ pub async fn expire_and_reconcile(cx: Cx) {
             return;
         }
         let user = &ids[(start + i) % ids.len()];
-        let _guard = lock_target(user).await;
-        if cx.err() {
+        let Some(_guard) = lock_target_until(cx, user).await else {
             return;
-        }
+        };
         let exists = state().sources.contains_key(user);
         if exists {
             reconcile_locked(cx, user, None).await;
@@ -524,14 +531,14 @@ pub(super) async fn reconcile_locked(cx: Cx, target: &str, transition: Option<(u
         )
     };
     let mut active = game.is_some();
-    if active && !matches!(privacy::can_publish(&pool, target).await, Ok(true)) {
+    if active && !matches!(cx.read(privacy::can_publish(&pool, target)).await, Ok(true)) {
         state().sources.remove(target);
         active = false;
         game = None;
     }
     let mut candidates: BTreeSet<Grant> = old_grants.clone();
     candidates.insert((target.to_string(), String::new()));
-    let friends = privacy::accepted_friends(&pool, target).await;
+    let friends = cx.read(privacy::accepted_friends(&pool, target)).await;
     if cx.err() {
         revoke_locked(target);
         return;
@@ -541,7 +548,7 @@ pub(super) async fn reconcile_locked(cx: Cx, target: &str, transition: Option<(u
             candidates.insert((f, String::new()));
         }
     }
-    let servers = privacy::user_servers(&pool, target).await;
+    let servers = cx.read(privacy::user_servers(&pool, target)).await;
     if cx.err() {
         revoke_locked(target);
         return;
@@ -552,7 +559,7 @@ pub(super) async fn reconcile_locked(cx: Cx, target: &str, transition: Option<(u
                 revoke_locked(target);
                 return;
             }
-            let members = privacy::member_ids(&pool, &server).await;
+            let members = cx.read(privacy::member_ids(&pool, &server)).await;
             if cx.err() {
                 revoke_locked(target);
                 return;
@@ -582,7 +589,8 @@ pub(super) async fn reconcile_locked(cx: Cx, target: &str, transition: Option<(u
         }
         let allowed = active
             && matches!(
-                privacy::can_view(&pool, viewer, target, server).await,
+                cx.read(privacy::can_view(&pool, viewer, target, server))
+                    .await,
                 Ok(true)
             );
         if cx.err() {
