@@ -114,7 +114,7 @@ Live, on livekit-server v1.9.12 and v1.13.11, `examples/lk-join.rs` (feature `de
 - Signalling but no media path (all UDP of the LiveKit container dropped): `could not connect after timeout` after 10.0 s in both, after 2.0 s when the caller's context ends first; the same requests, and a Leave with UNKNOWN_REASON. Neither bot sent a TCP SYN to LiveKit's passive port.
 - Failed joins, texts equal: refused port, `localhost`, reset, bad URL, no host, 500 / 404 / 503 with validate's answer, a server silent before the 101 (13.0 s in both), silent during validate (3.0 s), wrong secret, unknown key and garbage token (401). A server silent after the 101 leaves both waiting. A refused port takes 6-8 ms in Go and 7-27 ms in Rust.
 
-Not run: a TURN or TURN/TLS relay (the settings are built, no relay was at hand), several LiveKit regions, a live LiveKit from Linux. The unit tests of `lk/`, `pipeline` and `gojson` were built and run in a Linux container without a network (rust:1.99.1-bookworm): 98 pass; `passive_tcp_is_not_dialled_like_go` needs a routable address and fails there for want of one. All targets compile there without a warning; clippy was not at hand.
+Not run: several LiveKit regions. TURN and the live runs on Linux came with steps 13 to 15 ("The ways to LiveKit", "Linux" below). At that time the unit tests of `lk/`, `pipeline` and `gojson` were built and run in a Linux container without a network (rust:1.99.1-bookworm): 98 passed; `passive_tcp_is_not_dialled_like_go` needs a routable address and failed there for want of one. All targets compile there without a warning; clippy was not at hand.
 
 ### Differences for plan section 20
 
@@ -240,13 +240,14 @@ On Linux the server, LiveKit and the listener share one network namespace, so "a
 
 **On the wire to LiveKit**, both bots, both systems: marker set, payload type 111, no extension, sequence +1, timestamp +960 over a whole publication.
 
-**Linux.** `MUSIC_AUDIO_CONTAINER` runs the server, the tools and the listener in a container (`harness.mjs`, `opts.container`). Built offline in rust:1.99.1-bookworm; that image has no cmake, so libopus was built from the crate's own sources with its Makefile.unix and given with `OPUS_LIB_DIR`. Three pairs on v1.9.12 and one on v1.13.11 with the stand-in ffmpeg: every check above holds and the output is equal, but for one value. That is the `elapsed_seconds` of the second queue frame, 1.40 to 1.42 with Go and 1.48 to 1.60 with Rust, which rounds to 1 or 2: a queued Play takes Rust 20 to 40 ms longer on Windows (100-120 ms against 80) and 40 to 100 ms longer on Linux. Part of it is that `metadata.rs` looks every 20 ms whether yt-dlp has ended (Go's Wait returns at once); the rest was not looked for.
+**Linux.** `MUSIC_AUDIO_CONTAINER` runs the server, the tools and the listener in a container (`harness.mjs`, `opts.container`). Built offline in rust:1.99.1-bookworm; that image has no cmake, so libopus was built from the crate's own sources with its Makefile.unix and given with `OPUS_LIB_DIR`. Three pairs on v1.9.12 and one on v1.13.11 with the stand-in ffmpeg: every check above holds and the output is equal, but for one value. That is the `elapsed_seconds` of the second queue frame, 1.40 to 1.42 with Go and 1.48 to 1.60 with Rust, which rounds to 1 or 2: a queued Play takes Rust 20 to 40 ms longer on Windows (100-120 ms against 80) and 40 to 100 ms longer on Linux. Part of it was that `metadata.rs` looked every 20 ms whether yt-dlp had ended; since step 15 it sees the end at once, as Go's Wait does. The rest was not looked for.
 
 **Tools.** `sniff.py` (RTP headers, DTLS profiles, ICE-TCP; ports and interface are arguments) and `blackhole.py` (drops LiveKit's UDP) come from the gates; `music-packets.mjs <lines> <pages> [sniff [writes]]` does what their `compare.py` did, on a recorded run, and `lk-packets-ref.go` has their Go modes `decrypt` and `ogghash`.
 
 ### Differences for plan section 20
 
-- On Windows a lookup that fails for the moment is asked once more by Go (GetAddrInfoW, WSATRY_AGAIN, two attempts: net/lookup_windows.go:127-133, dnsconfig_windows.go:16-17); std's `to_socket_addrs` asks once. The URL guard (music_url_guard.go:190, `metadata.rs` validate_url_network; 5 s at playback and the same error text in both, music_bot_pipeline.go:478) can so refuse a track in Rust that Go would play. One of about 45 Rust runs lost a track to "DNS lookup failed", none of about 55 of Go. Whether that lookup's error was WSATRY_AGAIN was not logged, so the cause is likely, not shown. Not changed here.
+- On Windows a lookup that fails for the moment (GetAddrInfoW, WSATRY_AGAIN) is asked once more, as Go does (net/lookup_windows.go:127-133, dnsconfig_windows.go:16-17), since step 15: the URL guard, `gohttp`, Klipy and the LiveKit socket (`gohttp::resolve`; test `a_lookup_that_failed_for_the_moment_is_asked_once_more_on_windows`). Before that one of about 45 Rust runs lost a track to "DNS lookup failed" and none of about 55 of Go; that its error was WSATRY_AGAIN is likely, not shown. The database's lookups (`db.rs`, `pgconn.rs`) still ask once.
+- A yt-dlp metadata run whose child process outlives it and holds its outputs: Go gives the pipes up after 5 s (WaitDelay, music_bot_metadata.go:185, 354), Rust waits until they close. From reading.
 - A queued Play is answered later in Rust, see "Linux" above.
 - On Windows ffmpeg runs further ahead of the bot. Its pipe takes less in Go than in Rust: when A was cut by the seek the test's ffmpeg was 13 to 14 pages ahead of the bot with Go (about 5 KB) and 147 with Rust, which is as far as its own pace lets it. On Linux both are at 148. Nothing outside shows it: a seek, skip or stop throws the pages away.
 
@@ -392,6 +393,82 @@ No page was lost in these four runs, nor in 120 more faults of the Rust server a
 - A subscriber whose driver task ends before the server has opened its data channels is noticed by nothing (`keep_channel` watches the channels). pion has no such task. A publisher or subscriber that stops during a join is replaced at the join's end.
 - The end of the driver task, above.
 
+## The ways to LiveKit (w13 step 13: contract/parity/music-ice.mjs, tools/ice-lab.sh)
+
+`tools/ice-lab.sh` puts the bot's server and the listener into two Docker networks, with a LiveKit of its own in both. In the layouts `far` and `far-tcp` LiveKit's media address is one the bot cannot reach, so audio at the listener came through LiveKit's embedded TURN server; without a TURN server both bots fail to join (`noServers`), and LiveKit logs `"connectionType": "turn"` for the bot. Each way plays a song, resumes, joins again and stops, and counts 300 packets after each step. Where LiveKit's configuration cannot name a server, `signal-proxy.mjs` writes the join and reconnect answers.
+
+Result, 2026-12-23, server and bot on Linux, LiveKit v1.13.11 with `use_ice_lite: true` as in `deploy/livekit.yaml` (`near` and `tcp` without), Go against Rust, one pair each: no difference.
+
+| Way | Go and Rust | Play answered, ms: Go / Rust |
+| --- | --- | --- |
+| LiveKit's own answer (`turn:<node ip>` UDP, out of reach, and `turns:<domain>:443`) | heard, by the relay | 2233 / 2316 |
+| TURN over UDP | heard, by the relay | 2214 / 2288 |
+| TURN over TCP | heard, by the relay | 2178 / 2696 |
+| TURN over TLS, certificate of a CA that only the server process is given (`SSL_CERT_FILE`) | heard, by the relay | 2219 / 2341 |
+| the same without that CA; with it, under a name the certificate has not | refused: Play is 500 `could not connect after timeout` | 10097 / 10155; 10092 / 10142 |
+| no TURN server | 500, the same text | 10111 / 10151 |
+| `force_relay`, media address in reach | heard, by the relay | 2267 / 2335 |
+| `turns:...?transport=udp` beside a `turn:` that works | heard, by the other one | 2208 / 2302 |
+| LiveKit with `rtc.force_tcp` | 500 `could not connect after timeout` | 10094 / 10128 |
+| 5 % of the datagrams lost and 5 % overtaken, both ways, by a seeded generator, for 40 s | 95.0 / 95.3 % of the packets heard, all decrypted, no reconnect | |
+
+After a resume the audio is back within 2.1 s over a relay in both, after a full reconnect 1.6 s after the publication.
+
+Twelve minutes over the UDP relay, longer than an allocation (10 min) and a permission (5 min) live: 35,976 packets heard from Go and 35,975 from Rust, longest gap 67 and 86 ms, no reconnect; resume and full reconnect after it as above.
+
+On LiveKit v1.9.12, one pair each: its own answer, TURN over UDP and TCP, the untrusted certificate, `force_relay` and the lossy path; no difference. (v1.13 relays to a private address only with `turn.allow_restricted_peer_cidrs`. The lab sets it; a LiveKit on private addresses behind its own TURN needs it for either bot.)
+
+- **ICE-TCP.** The SDK leaves pion its default network types (transport.go:219), which are UDP4 and UDP6 (webrtc networktype.go:12-19), so pion dials no TCP candidate. Neither bot reaches a LiveKit that offers TCP alone. That is Go's limit, and it stays.
+- **TLS** is checked against the system's roots, and nothing switches the check off. Without any root `turns:` is unavailable and said so on stderr ("the TLS root store holds no trust anchors"); the other servers are used. `Dockerfile.rust` installs `ca-certificates`.
+- **`::` as a candidate.** In a container without IPv6 webrtc-rs offered LiveKit the address `::`. It is dropped now (`tcp_candidates_are_not_sent`). The engine tests need a network interface besides loopback since then: in a container with `--network none` nine of them fail, on an internal Docker network none.
+
+### Differences for plan section 20
+
+- **`turns:` over UDP (TURN over DTLS).** pion can, webrtc-rs cannot: it reports `UnsupportedServerUrl` for that server and goes on with the others. No LiveKit configuration names such a server: the embedded TURN gives `turn:...?transport=udp` and `turns:...:443?transport=tcp`, and `rtc.turn_servers` gives `turns` for the protocol `tls` over TCP (the format strings of the v1.13.11 binary; the config code itself was not at hand). A deployment would lose the bot's way in only with a LiveKit that answers with `turns:...?transport=udp` as its one reachable server. Not ported: the gathering is webrtc-rs' own (webrtc-0.21.5 peer_connection/driver.rs:3816), so it would take a patched crate.
+- A resume that changes only the TURN credentials keeps the relay allocations in webrtc-rs; pion gathers anew with each ICE restart. From reading; nothing showed in the runs.
+- webrtc-rs asks for one relay address per local UDP address, pion for one per server. A second allocation for the bot at the TURN server.
+
+## The shutdown (w13 step 14: contract/parity/music-shutdown.mjs)
+
+The script stops the server while a bot plays (Windows: Ctrl+Break and Ctrl+C by `ctrlrun.mjs`; Linux: SIGTERM and SIGINT) and a client is connected, and looks at the exit code, LiveKit's messages, the tools, the client's frames, the saved queue and what a new start restores.
+
+| | Go | Rust |
+| --- | --- | --- |
+| exit code, time to the exit | 0; Windows 67-246 ms, Linux 240-309 ms | 0; Windows 74-84 ms, Linux 269-313 ms |
+| Leave to LiveKit | one a bot, reason CLIENT_INITIATED, before the client's socket ends | the same |
+| yt-dlp and ffmpeg at the exit (Linux) | none left | none left |
+| frames | `music_bot_state` with the song back at the head of the queue, twice; nothing after it | the same |
+| saved queue, state after the next start | the interrupted song first, `repeat` kept | the same |
+| stopped while paused | the same as above | the same |
+| stopped while the join waits for LiveKit's answer | exits after 60 s | exits after 60 s |
+
+**O1, a difference that was real and is fixed.** `stopAll` ends the context of every song at once and then stops the bots one after another. In Go a song whose bot's turn has not come has *failed* (`context canceled`): `playTrack failed`, `music playback failed`, one `music_bot_error` with reason `unknown`, and the play loop goes on to the next song. The Rust server took the end of the lifetime for the end of the song. It dropped the pipeline without waiting for the tools, logged nothing, and with `repeat all` put the interrupted song at the end of the saved queue as if it had been played. Now the song's token is a child of the lifetime's (`CancelToken::child`), and the pipeline is awaited (`the_end_of_the_music_lifetime_fails_the_song`).
+
+With two bots Go's own queue moves on: the second bot can lose the interrupted song from its saved queue (`repeat off`, Go: 5 of 6 rounds on Windows, 6 of 6 on Linux; Rust: 2 and 6 of 6). How far it gets is a race in both servers; the script checks that every outcome is one that main.go's order allows. The first bot kept its queue in all rounds.
+
+Differences: `music playback failed` is on stderr too in Rust, in app_logs only in Go; on Windows one tool was still seen for a moment when the server had gone, in either server (the console event reaches the tools by themselves).
+
+## Linux (w13 step 15)
+
+Server, tools and listener built in rust:1.99.1-bookworm, offline, and run in a Debian container that shares LiveKit's network (`MUSIC_AUDIO_CONTAINER`; `signal-proxy.mjs` runs beside them, `MUSIC_PROXY_CONTROL`). LiveKit v1.13.11, stand-in ffmpeg, Go against Rust:
+
+| Script | Result |
+| --- | --- |
+| `music-failures.mjs`, `tools` and `connect` | no difference |
+| the same, `room` | no difference in two pairs with the script as it is now. In one of the earlier Rust runs the frame of the next song came more than 0.7 s after the `stalled` error and so missed its step. It did not come back in five other Rust runs; the cause was not found |
+| the same, `recovery` | no difference |
+| the same, `cycles` | no difference |
+| `music-audio.mjs` | two pairs, one line of 1,578 each: a rounded `elapsed_seconds` of a queue frame, 1 or 2 (1.74 and 1.42 s with Go, 1.46 and 1.66 with Rust), the known one |
+| `music-shutdown.mjs` | no difference |
+
+Three differences of the first runs on Linux were the scripts': equal app_logs records of one second are one row with a count, so `logs` counts by `occurrence_count` now; and `signal-proxy.mjs` held small messages back (Nagle, 40 ms), which delayed the answer to Go's offers and not to Rust's; and a step queued its second song without waiting for the first to start.
+
+First audio after the first Play's answer was 0.12 s twice with Go, 0.14 and 1.09 s with Rust. Both servers show both times elsewhere (a resume in the `near` layout: 1078, 60, 1020 ms with Go, 11, 1024, 1024 with Rust): whether the first ICE checks meet or the next round a second later does is chance (from the times, not from a trace).
+
+Thirty faults in one process (threads, descriptors, anonymous MB): Go 20, 53, 18.4 before, 22, 51, 24.0 at 20 s after, 22, 29, 24.0 with the bot gone; Rust 38, 40, 7.7, then 36, 42, 11.8, then 34, 30, 11.8. No page was lost in either.
+
+The unit tests: 798 passed, none failed, in a container on an internal network (no way out).
+
 ## Binary size
 
 Windows, `cargo build --release --offline`, `hichat-server.exe`:
@@ -453,9 +530,9 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 **Not exercised:**
 
 - **A browser client.** The listener is webrtc-rs (the LiveKit Rust SDK on libwebrtc until w13 step 9), not HiChat's client. It uses the same key derivation and frame format as livekit-client's E2EE worker, and it decrypts Go's frames and Rust's frames alike, but no browser was run.
-- **Linux.** `music-audio.mjs` with the stand-in ffmpeg ("The packets") and the unit tests of the music client and pipeline; not `music-join.mjs`, and no real ffmpeg.
-- **A room close against a LiveKit that has gone away**, the idle leave after 5 minutes, StopAll at shutdown with a live bot. By reading only.
-- **wss:// and LiveKit Cloud.** All runs used ws:// on 127.0.0.1.
+- **Linux with the real ffmpeg**, and `music-join.mjs` there.
+- **A room close against a LiveKit that has gone away**, the idle leave after 5 minutes. By reading only.
+- **wss:// and LiveKit Cloud.** All runs used ws:// on this machine or in Docker networks on it. A relay between two real networks, with its delay and its NAT, was not at hand either.
 - **Real yt-dlp.** Both servers accept only YouTube URLs and the tests may not reach YouTube.
 - **Volume.** Neither server has a server-side volume; it is a client setting.
 
@@ -469,7 +546,6 @@ What it compares, beyond every HTTP answer, every `music_bot_state` / `music_bot
 
 - parity notes: this file (the wave-7 history), `w12-linux.md`, `w13-lk-deps.md`;
 - the licence gate's forbidden names (`tools/licence-gate.mjs`), and the comment of its CI step and the README text about it;
-- `Dockerfile.rust:107-111`, a "not included yet" comment (a deploy file, not edited here);
 - `migration/` (the Flutter client's libwebrtc.dll evidence; not the server).
 
 **Wave 2.**
