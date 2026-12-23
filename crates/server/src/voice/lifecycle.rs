@@ -347,16 +347,21 @@ fn not_found(e: &TwirpError) -> bool {
 /// the given prefix.
 async fn client_for(
     v: &Voice,
+    deadline: tokio::time::Instant,
     server: &str,
     channel: &str,
     identity: &str,
     prefix: &str,
 ) -> Option<RoomClient> {
-    let inst = match super::repo::instance_by_server(&v.pool, server).await {
+    let read = super::repo::instance_by_server(&v.pool, server);
+    let inst = match crate::db::by(deadline, sqlx::Error::PoolTimedOut, read).await {
         Ok(Some(i)) => i,
         res => {
             let err = match res {
-                Err(e) => format!("failed to get livekit instance by server: {e}"),
+                Err(e) => format!(
+                    "failed to get livekit instance by server: {}",
+                    crate::logx::db_err_text(&e)
+                ),
                 _ => "not found".to_string(),
             };
             voice_error(
@@ -399,15 +404,24 @@ async fn client_for(
     }
 }
 
+/// What one removal has for its look-ups and its call
+/// (voice_lifecycle.go:267, 287).
+pub fn removal_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(10)
+}
+
 /// removeParticipantFromLiveKitInServer.
 pub async fn remove_in_server(
     v: &Voice,
+    deadline: tokio::time::Instant,
     server: &str,
     channel: &str,
     identity: &str,
     returned: Option<&(dyn Fn() -> bool + Sync)>,
 ) {
-    let Some(client) = client_for(v, server, channel, identity, "removeParticipant").await else {
+    let Some(client) =
+        client_for(v, deadline, server, channel, identity, "removeParticipant").await
+    else {
         return;
     };
     let room = format!("{server}:{channel}");
@@ -419,7 +433,9 @@ pub async fn remove_in_server(
         );
         return;
     }
-    if let Err(e) = client.remove_participant(&room, identity).await {
+    let late = TwirpError::transport("failed to do request: context deadline exceeded");
+    let call = client.remove_participant(&room, identity);
+    if let Err(e) = crate::db::by(deadline, late, call).await {
         let text = e.to_string();
         let m = meta(&[("room", &room), ("channel_id", channel), ("error", &text)]);
         if not_found(&e) {
@@ -460,11 +476,13 @@ pub async fn remove_in_server(
 
 /// removeParticipantFromLiveKit: the channel's server from the database.
 pub async fn remove(v: &Voice, channel: &str, identity: &str) {
-    let server = match super::repo::channel(&v.pool, channel).await {
+    let deadline = removal_deadline();
+    let read = super::repo::channel(&v.pool, channel);
+    let server = match crate::db::by(deadline, sqlx::Error::PoolTimedOut, read).await {
         Ok(Some((server, _, _))) => server,
         res => {
             let err = match res {
-                Err(e) => format!("failed to get channel: {e}"),
+                Err(e) => format!("failed to get channel: {}", crate::logx::db_err_text(&e)),
                 _ => "not found".to_string(),
             };
             voice_error(
@@ -482,7 +500,7 @@ pub async fn remove(v: &Voice, channel: &str, identity: &str) {
             return;
         }
     };
-    remove_in_server(v, &server, channel, identity, None).await;
+    remove_in_server(v, deadline, &server, channel, identity, None).await;
 }
 
 /// removeParticipantAndScreenShareFromLiveKit.
@@ -506,21 +524,21 @@ pub async fn remove_departed(v: &Arc<Voice>, server: &str, channel: &str, user: 
             vv.user_state(&u)
                 .is_some_and(|s| s.channel_id == c && (!screen || s.is_streaming))
         };
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            remove_in_server(v, server, channel, &identity, Some(&returned)),
-        )
-        .await;
+        let deadline = removal_deadline();
+        remove_in_server(v, deadline, server, channel, &identity, Some(&returned)).await;
     }
 }
 
 /// applyServerMuteToLiveKit.
 pub async fn apply_server_mute(v: &Arc<Voice>, channel: &str, user: &str) {
-    let server = match super::repo::channel(&v.pool, channel).await {
+    // setupCtx: both look-ups; each attempt has its own ten seconds.
+    let setup = tokio::time::Instant::now() + Duration::from_secs(10);
+    let read = super::repo::channel(&v.pool, channel);
+    let server = match crate::db::by(setup, sqlx::Error::PoolTimedOut, read).await {
         Ok(Some((server, _, _))) => server,
         res => {
             let err = match res {
-                Err(e) => format!("failed to get channel: {e}"),
+                Err(e) => format!("failed to get channel: {}", crate::logx::db_err_text(&e)),
                 _ => "not found".to_string(),
             };
             voice_error(
@@ -538,7 +556,7 @@ pub async fn apply_server_mute(v: &Arc<Voice>, channel: &str, user: &str) {
             return;
         }
     };
-    let Some(client) = client_for(v, &server, channel, user, "applyServerMute").await else {
+    let Some(client) = client_for(v, setup, &server, channel, user, "applyServerMute").await else {
         return;
     };
     let room = format!("{server}:{channel}");
@@ -565,6 +583,12 @@ pub async fn apply_server_mute(v: &Arc<Voice>, channel: &str, user: &str) {
         let Some(wait) = UNMUTE_BACKOFFS.get(attempt) else {
             break;
         };
+        crate::logx::Rec::info("voice", "applyServerMute: unmute attempt failed, retrying")
+            .str("user_id", user)
+            .str("room", &room)
+            .raw("attempt", attempt + 1)
+            .err("err", &last)
+            .log();
         tokio::time::sleep(Duration::from_secs(*wait)).await;
     }
     crate::logx::Rec::error(
@@ -748,11 +772,7 @@ pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: 
         for identity in [user.to_string(), format!("{user}_ss")] {
             let (v, s, c) = (v.clone(), server.to_string(), channel.to_string());
             spawn_child(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    remove_in_server(&v, &s, &c, &identity, None),
-                )
-                .await;
+                remove_in_server(&v, removal_deadline(), &s, &c, &identity, None).await;
             });
         }
         return;
@@ -807,6 +827,8 @@ pub fn start_orphan_sweep(v: Arc<Voice>) -> tokio::task::JoinHandle<()> {
             tokio::time::Instant::now() + ORPHAN_INTERVAL,
             ORPHAN_INTERVAL,
         );
+        // time.Ticker keeps one missed tick, not all of them.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
             sweep_orphans(&v).await;
@@ -994,6 +1016,35 @@ mod tests {
         assert!(ops.child().is_none());
     }
 
+    fn voice(pool: sqlx::PgPool) -> Arc<Voice> {
+        let audit = crate::audit::Audit::start(pool.clone());
+        let app_log = crate::admin::applog::AppLog::start(pool.clone());
+        let none = String::new;
+        let (url, key, secret) = (none(), none(), none());
+        Arc::new(Voice::new(
+            pool, [0; 32], url, key, secret, false, audit, app_log,
+        ))
+    }
+
+    /// Ten seconds for the look-ups and the call of one removal, and for
+    /// the look-ups of a mute.
+    #[tokio::test]
+    async fn the_look_ups_of_a_removal_and_a_mute_have_a_limit() {
+        for mute in [false, true] {
+            let ((), took) = crate::db::tests::unanswered(async |pool: sqlx::PgPool| {
+                let v = voice(pool);
+                if mute {
+                    apply_server_mute(&v, "c", "u").await;
+                } else {
+                    remove(&v, "c", "u").await;
+                }
+            })
+            .await;
+            assert!(took.as_secs() <= 11, "{took:?}");
+            tokio::time::resume();
+        }
+    }
+
     /// The voice service's operations are the counted ones: each root
     /// (voice_state.go:167, voice_admin.go:44, 202, 822) is running while it
     /// waits for the database, here one that never answers, and is finished
@@ -1015,18 +1066,7 @@ mod tests {
             .acquire_timeout(Duration::from_secs(60))
             .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/d"))
             .expect("lazy pool");
-        let audit = crate::audit::Audit::start(pool.clone());
-        let app_log = crate::admin::applog::AppLog::start(pool.clone());
-        let voice = Arc::new(Voice::new(
-            pool,
-            [0; 32],
-            String::new(),
-            String::new(),
-            String::new(),
-            false,
-            audit,
-            app_log,
-        ));
+        let voice = voice(pool);
         voice.lock().st.states.insert(
             "target".into(),
             super::super::state::VoiceState {

@@ -368,17 +368,17 @@ pub struct Departure {
     pub channel_empty: bool,
 }
 
-/// services.BroadcastContext, which the hub gives the moderation callbacks
-/// (server/voice_callback_wiring.go:44-68). Here it limits each read.
-const MODERATION_TIMEOUT: Duration = Duration::from_secs(5);
-
+/// One permission read of a moderation event. The deadline is that of the
+/// services.BroadcastContext the hub gives the whole callback
+/// (server/voice_callback_wiring.go:44-68).
 pub(crate) async fn bounded_perms(
     pool: &sqlx::PgPool,
+    deadline: tokio::time::Instant,
     user: &str,
     channel: &str,
 ) -> Result<i64, String> {
     let read = super::repo::channel_perms(pool, user, channel);
-    crate::db::within(MODERATION_TIMEOUT, "context deadline exceeded".into(), read).await
+    crate::db::by(deadline, "context deadline exceeded".into(), read).await
 }
 
 /// The current permissions of a channel's sessions for a recheck, under one
@@ -401,7 +401,8 @@ pub(crate) async fn bulk_perms(
         }
         Ok(perms)
     };
-    crate::db::within(MODERATION_TIMEOUT, "context deadline exceeded".into(), read).await
+    let deadline = crate::db::broadcast_deadline();
+    crate::db::by(deadline, "context deadline exceeded".into(), read).await
 }
 
 impl Voice {
@@ -1069,7 +1070,8 @@ impl Voice {
                 "target user is not in a voice channel",
             ));
         };
-        let perms = bounded_perms(&self.pool, admin, &channel)
+        let deadline = crate::db::broadcast_deadline();
+        let perms = bounded_perms(&self.pool, deadline, admin, &channel)
             .await
             .map_err(|e| {
                 self.perm_resolve_failed(
@@ -1178,7 +1180,8 @@ impl Voice {
                 "target user is not in a voice channel",
             ));
         };
-        let perms = bounded_perms(&self.pool, actor, &s.channel_id)
+        let deadline = crate::db::broadcast_deadline();
+        let perms = bounded_perms(&self.pool, deadline, actor, &s.channel_id)
             .await
             .map_err(|e| {
                 self.perm_resolve_failed(
@@ -1241,6 +1244,7 @@ impl Voice {
                 crate::export::pgcancel::CANCELED,
             ));
         };
+        let deadline = crate::db::broadcast_deadline();
         let self_move = mover == target;
         // startMoveReads.
         let source_channel = if self_move {
@@ -1250,7 +1254,7 @@ impl Voice {
         };
         let read_at = Instant::now();
         let read = super::repo::token_access(&self.pool, target, target_channel);
-        let access = crate::db::within(MODERATION_TIMEOUT, sqlx::Error::PoolTimedOut, read)
+        let access = crate::db::by(deadline, sqlx::Error::PoolTimedOut, read)
             .await
             .map_err(|e| {
                 GoError::chain(Sentinel::Internal, format!("load voice move access: {e}"))
@@ -1258,8 +1262,8 @@ impl Voice {
         let (admission, instance, used) = match access {
             Some((a, i, u)) => (Some(a), Some(i), u),
             None => (
-                crate::db::within(
-                    MODERATION_TIMEOUT,
+                crate::db::by(
+                    deadline,
                     sqlx::Error::PoolTimedOut,
                     super::repo::admission(&self.pool, target, target_channel),
                 )
@@ -1316,7 +1320,7 @@ impl Voice {
             let resolve = |channel: String| {
                 let pool = self.pool.clone();
                 let mover = mover.to_string();
-                async move { bounded_perms(&pool, &mover, &channel).await }
+                async move { bounded_perms(&pool, deadline, &mover, &channel).await }
             };
             let _ = source_channel;
             let source_perms = resolve(source.clone()).await.map_err(|e| {
@@ -1442,8 +1446,8 @@ impl Voice {
             let mut used = used;
             let mut ok = true;
             if snapshot_at.elapsed() > Duration::from_millis(150) {
-                match tokio::time::timeout(
-                    Duration::from_millis(750),
+                match tokio::time::timeout_at(
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(750)),
                     super::repo::token_access(&self.pool, target, target_channel),
                 )
                 .await
@@ -1757,8 +1761,17 @@ impl Voice {
         super::music_stop_all_for_channel(channel);
         for s in removed {
             for identity in [s.user_id.clone(), format!("{}_ss", s.user_id)] {
-                lifecycle::remove_in_server(self, &s.server_id, &s.channel_id, &identity, None)
-                    .await;
+                // removeDeletedChannelParticipant: ten seconds each.
+                let deadline = lifecycle::removal_deadline();
+                lifecycle::remove_in_server(
+                    self,
+                    deadline,
+                    &s.server_id,
+                    &s.channel_id,
+                    &identity,
+                    None,
+                )
+                .await;
             }
         }
     }
