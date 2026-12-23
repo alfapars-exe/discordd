@@ -37,7 +37,8 @@
 // The proxy takes <proxy port> and the two after it. Needs
 // HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and:
 //   MUSIC_AUDIO_LIVEKIT_URL, _KEY, _SECRET, MUSIC_AUDIO_TOOLS   as music-audio.mjs;
-//                               the LiveKit has room.enable_remote_unmute set
+//                               the LiveKit has room.enable_remote_unmute and a local
+//                               rtc.stun_servers set (livekit-local.mjs)
 //   MUSIC_FAILURES_ONLY         optional: only the tracks whose id starts so, or
 //                               "three": only the three failures in a row; in recovery,
 //                               names of steps with commas
@@ -46,8 +47,13 @@
 //                               signal-proxy.mjs says
 //   MUSIC_FAILURES_LIVEKIT_CONTAINER   optional: LiveKit's container, to pause it
 //   MUSIC_AUDIO_KEEP_LOG        optional: a file that keeps the server's log
-//   MUSIC_AUDIO_CONTAINER       optional, as music-audio.mjs (group tools):
-//                               exit codes 5 to 9 are then signals
+//   MUSIC_AUDIO_CONTAINER       optional, as music-audio.mjs: exit codes 5 to 9 of
+//                               the tools are then signals. The group tools needs
+//                               nothing else; for the others signal-proxy.mjs runs
+//                               in that network already (SIGNAL_PROXY_BIND=0.0.0.0),
+//                               with its control address in MUSIC_PROXY_CONTROL
+//                               (http://127.0.0.1:<port>), and <proxy port> is its
+//                               port in there
 import { spawn, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { copyFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -55,6 +61,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { open } from "./harness.mjs";
+import { localIceOnly } from "./livekit-local.mjs";
 import { listen } from "./music-listener.mjs";
 import { follow, headers, publications, readRuns } from "./music-packets.mjs";
 import { bytes, number } from "./signal-proxy.mjs";
@@ -68,10 +75,12 @@ const LK = process.env.MUSIC_AUDIO_LIVEKIT_URL;
 const LK_KEY = process.env.MUSIC_AUDIO_LIVEKIT_KEY, LK_SECRET = process.env.MUSIC_AUDIO_LIVEKIT_SECRET;
 if (!LK_KEY || !LK_SECRET) throw new Error("set MUSIC_AUDIO_LIVEKIT_KEY and MUSIC_AUDIO_LIVEKIT_SECRET");
 if (!/^ws:\/\/(127\.0\.0\.1|localhost):/.test(LK ?? "")) throw new Error("MUSIC_AUDIO_LIVEKIT_URL must be a LiveKit on this machine");
+await localIceOnly(LK, LK_KEY, LK_SECRET);
 const LK_UDP = /^(.+):(\d{5})$/.exec(process.env.MUSIC_AUDIO_LIVEKIT_UDP ?? "");
 const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(here, "..", "..", "crates", "server", "tools", "music-audio", "target", "release");
 const container = process.env.MUSIC_AUDIO_CONTAINER ?? null;
-if (container && (groups.length !== 1 || groups[0] !== "tools")) throw new Error("in a container only the group tools runs");
+const control = container ? process.env.MUSIC_PROXY_CONTROL ?? null : `http://127.0.0.1:${Number(proxyPort) + 1}`;
+if (!control && (groups.length !== 1 || groups[0] !== "tools")) throw new Error("in a container without MUSIC_PROXY_CONTROL only the group tools runs");
 const raw = (name, v) => process.stderr.write(`${name}: ${typeof v === "string" ? v : JSON.stringify(v)}\n`);
 
 const bin = join(tmpdir(), `hichat-parity-music-failures-${process.pid}`);
@@ -83,14 +92,19 @@ if (!container) {
   writeFileSync(join(bin, "deno.cmd"), "@exit /b 1\r\n");
 }
 process.env.PATH = `${bin};${process.env.PATH}`;
-process.env.MUSIC_AUDIO_PAGE_LOG = join(bin, "pages");
+// In a container the tools write their pages there; `ownPages` fetches them.
+const PAGES = "/tmp/music-failures-pages";
+const docker = (...args) => { const d = spawnSync("docker", args, { encoding: "utf8" }); if (d.status !== 0) throw new Error(`docker ${args[0]}: ${d.stderr}`); return d.stdout; };
+const ownPages = () => { if (container) docker("cp", `${container}:${PAGES}/.`, join(bin, "pages")); return join(bin, "pages"); };
+if (container) docker("exec", container, "sh", "-c", `rm -rf ${PAGES}; mkdir -p ${PAGES}`);
+process.env.MUSIC_AUDIO_PAGE_LOG = container ? PAGES : join(bin, "pages");
 delete process.env.HICHAT_MUSIC_WORKER_TOKEN;
 delete process.env.MUSIC_AUDIO_FFMPEG_REAL;
 
 // ---- the proxy
 let proxy = null;
 const PROXY = `ws://127.0.0.1:${proxyPort}`;
-const ctl = async (path, body = {}) => (await (await fetch(`http://127.0.0.1:${Number(proxyPort) + 1}/${path}`, { method: "POST", body: JSON.stringify(body) })).json());
+const ctl = async (path, body = {}) => (await (await fetch(`${control}/${path}`, { method: "POST", body: JSON.stringify(body) })).json());
 if (!container) {
   proxy = spawn(process.execPath, [join(here, "signal-proxy.mjs"), proxyPort, String(Number(proxyPort) + 1), new URL(LK).port, ...(LK_UDP ? [LK_UDP[2], String(Number(proxyPort) + 2), LK_UDP[1]] : [])], { stdio: ["ignore", "pipe", "inherit"] });
   process.on("exit", () => proxy.kill());
@@ -114,7 +128,7 @@ const asked = (log) => firstOffer(log.filter((e) => (e.dir === "out" && ["offer"
 
 // In a container the script's requests come from the bridge's address, whose
 // X-Forwarded-For (one for each registration) the server must accept.
-const h = await open(exe, port, container ? { container: { name: container, env: { PATH: `${tools}:/usr/local/bin:/usr/bin:/bin`, TRUSTED_PROXIES: "172.16.0.0/12" } } } : {});
+const h = await open(exe, port, container ? { container: { name: container, env: { PATH: `${tools}:/usr/local/bin:/usr/bin:/bin`, TRUSTED_PROXIES: "172.16.0.0/12", MUSIC_AUDIO_PAGE_LOG: PAGES } } } : {});
 const { q, call, anon, users, as } = h;
 const ws = wsClients(h, port);
 
@@ -132,7 +146,7 @@ const botView = (p) => (p === null ? null : { state: p.state ?? "JOINING", canPu
 
 // ---- summaries
 const maskTimes = (s) => s.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)/g, "TS");
-const mask = (s) => maskTimes(anon(s)).replace(/eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+/g, "JWT").replace(/(127\.0\.0\.1:)(\d{5})(->)/g, "$1PORT$3").replaceAll(`127.0.0.1:${proxyPort}`, "127.0.0.1:LK");
+const mask = (s) => maskTimes(anon(s)).replace(/eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+/g, "JWT").replace(/(127\.0\.0\.1:)(\d{5})(->)/g, "$1PORT$3").replaceAll(`127.0.0.1:${proxyPort}`, "127.0.0.1:LK").replace(/("duration_ms":")\d+/g, "$1N");
 const view = (v) => JSON.parse(mask(JSON.stringify(v, (k, x) => (k === "elapsed_seconds" && typeof x === "number" ? Math.round(x) : x))));
 const sum = (r) => [r.status, mask(r.json?.error ?? ""), r.json?.code ?? null, r.json?.data === undefined ? null : r.json.data?.added_tracks ? r.json.data.added_tracks.map(track) : brief({ op: "music_bot_state", d: { state: view(r.json.data) } })];
 const send = (method, rest, body, u) => call(method, `/api/servers/s1/channels/v1/music/${rest}`, body === undefined ? undefined : JSON.stringify(body), as(u));
@@ -170,24 +184,27 @@ const recorded = async (failed) => {
 };
 let failures = 0;
 const logs = () => {
-  const rows = q(`SELECT id || '|' || level || '|' || category || '|' || message || '|' || COALESCE(metadata,'') FROM app_logs WHERE id::text > '' ORDER BY created_at, id`).split("\n").filter(Boolean);
+  const rows = q(`SELECT id || '|' || occurrence_count || '|' || level || '|' || category || '|' || message || '|' || COALESCE(metadata,'') FROM app_logs WHERE id::text > '' ORDER BY created_at, id`).split("\n").filter(Boolean);
   // By id: one batch's records can sort before those already taken.
   const fresh = rows.filter((r) => !logged.has(r.slice(0, r.indexOf("|"))));
   for (const r of fresh) logged.add(r.slice(0, r.indexOf("|")));
-  return fresh.map((r) => mask(r.slice(r.indexOf("|") + 1))).filter((r) => /music|playTrack|connectBotToRoom|LiveKit|livekit/i.test(r)).sort();
+  // Equal records of one batch are one row with their number: whether two
+  // fall into one batch is chance.
+  return fresh.flatMap((r) => { const [, n, ...rest] = r.split("|"); return Array(Number(n)).fill(mask(rest.join("|"))); }).filter((r) => /music|playTrack|connectBotToRoom|LiveKit|livekit/i.test(r)).sort();
 };
 // One step: `act` runs, then the frames, the records and the requests that
 // came of it.
 const step = async (name, act, settle = 700) => {
   take(); frames = [];
-  if (proxy) await ctl("clear");
+  if (control) await ctl("clear");
   const r = await act();
   await sleep(settle);
-  const f = take().map(({ op, d }) => brief(view({ op, d })));
+  const seen = take(), f = seen.map(({ op, d }) => brief(view({ op, d })));
+  raw(`${name}: frames, ms after the first`, seen.map((x) => x.at - seen[0].at));
   failures += f.filter((x) => x.op === "music_bot_error" && !x.d.fatal).length;
   await recorded(failures);
   const s = { ...r, frames: f, logs: logs() };
-  if (proxy) { const { log } = await ctl("log"); s.asked = asked(log); raw(`${name}: signal`, log.filter((e) => e.name !== "trickle").map((e) => `${e.t - log[0].t} ${e.dir ?? ""} ${e.name}${e.hold ? " (held)" : ""}${e.drop ? " (dropped)" : ""}${e.injected ? " (injected)" : ""}`)); }
+  if (control) { const { log } = await ctl("log"); s.asked = asked(log); raw(`${name}: signal`, log.filter((e) => e.name !== "trickle").map((e) => `${e.t - log[0].t} ${e.dir ?? ""} ${e.name}${e.hold ? " (held)" : ""}${e.drop ? " (dropped)" : ""}${e.injected ? " (injected)" : ""}`)); }
   out[name] = s;
 };
 const stop = async () => { await send("POST", "stop", undefined, "alice"); await sleep(700); logs(); };
@@ -195,8 +212,9 @@ const stop = async () => { await send("POST", "stop", undefined, "alice"); await
 try {
   await h.register(NAMES);
   const id = (u) => users[u].id;
-  await h.restart({ LIVEKIT_URL: container ? LK : PROXY, LIVEKIT_API_KEY: LK_KEY, LIVEKIT_API_SECRET: LK_SECRET });
+  await h.restart({ LIVEKIT_URL: control ? PROXY : LK, LIVEKIT_API_KEY: LK_KEY, LIVEKIT_API_SECRET: LK_SECRET });
   const lk1 = q(`SELECT id FROM livekit_instances ORDER BY created_at LIMIT 1`);
+  anon(lk1); // its label must not depend on which of two records comes first
   const T = `TIMESTAMPTZ '2025-03-04 10:11:12.345678+00'`;
   q(`INSERT INTO servers(id,name,owner_id,icon_url,created_at,livekit_instance_id) VALUES ('s1','Main','${id("alice")}',NULL,${T},'${lk1}')`);
   q(`INSERT INTO server_members(server_id,user_id,position) VALUES ${NAMES.map((u) => `('s1','${id(u)}',1)`)}`);
@@ -255,17 +273,17 @@ try {
       }, 400);
     }
     if (["three", "", undefined].includes(process.env.MUSIC_FAILURES_ONLY)) {
-      // One that plays, then four that do not: the bot gives up at the
-      // third and leaves the fourth.
+      // One that plays, long enough for all to be queued meanwhile, then
+      // four that do not: the bot gives up at the third and leaves the fourth.
       await step("threeInARow", async () => {
         const answers = [];
-        for (const t of ["t02L044R088", "xfc00100000", "xye00000000", "xfk00000000", "t02L066R088"]) answers.push(sum(await play(t)));
+        for (const t of ["t06L044R088", "xfc00100000", "xye00000000", "xfk00000000", "t02L066R088"]) answers.push(sum(await play(t)));
         await waitFor((f) => f.op === "music_bot_error" && f.d.fatal, "giving up");
         // Its last records are in the next batch.
         await sleep(6000);
         return { answers, state: sum(await send("GET", "state", undefined, "alice")), bot: container ? null : botView(await bot()) };
       });
-      // How far the 2 s track is when each of the others is queued, and
+      // How far the first track is when each of the others is queued, and
       // whether its first packet has gone, is not the point here.
       out.threeInARow.frames = out.threeInARow.frames.map((f) => (typeof f === "string" ? f.replace(/ (started|waiting) .*? s /, " ") : f)).filter((f, i, all) => f !== all[i - 1]);
     }
@@ -278,7 +296,9 @@ try {
     for (const end = Date.now() + timeout; Date.now() < end; await sleep(10)) { const e = (await ctl("log")).log.find(test); if (e) return e; }
     throw new Error(`the signal log has no ${what}`);
   };
-  // Play, with what happens to the connection meanwhile.
+  // Play, with what happens to the connection meanwhile. The limits leave
+  // room for a busy machine and are still nearer to what is expected than to
+  // one more of the 10 s waits.
   const attempt = async (name, lo, hi, meanwhile = async () => {}, u = next()) => step(name, async () => {
     const t0 = Date.now();
     const [answer, extra] = await Promise.all([play(good, u).then((r) => ({ answer: sum(r), ms: Date.now() - t0 })), meanwhile(u)]);
@@ -310,30 +330,37 @@ try {
 
     // Access is lost while the join waits: the check after it.
     await ctl("set", { rules: [{ dir: "in", field: 1, action: "hold" }] });
-    await attempt("accessLostDuringTheJoin", 0, 4000, async (u) => { await seen((e) => e.name === "join", "join"); member(u, false); await ctl("release"); return {}; }).finally(() => {});
+    await attempt("accessLostDuringTheJoin", 0, 8000, async (u) => { await seen((e) => e.name === "join", "join"); member(u, false); await ctl("release"); return {}; }).finally(() => {});
     for (const u of NAMES) q(`INSERT INTO server_members(server_id,user_id,position) SELECT 's1','${id(u)}',1 WHERE NOT EXISTS (SELECT 1 FROM server_members WHERE server_id='s1' AND user_id='${id(u)}')`);
     // The same while the publication waits: the last check.
     await ctl("set", { rules: [{ dir: "in", field: 6, action: "hold" }] });
-    await attempt("accessLostDuringThePublication", 0, 4000, async (u) => { await seen((e) => e.name === "track_published", "publication"); member(u, false); await ctl("release"); return {}; });
+    await attempt("accessLostDuringThePublication", 0, 8000, async (u) => { await seen((e) => e.name === "track_published", "publication"); member(u, false); await ctl("release"); return {}; });
     for (const u of NAMES) q(`INSERT INTO server_members(server_id,user_id,position) SELECT 's1','${id(u)}',1 WHERE NOT EXISTS (SELECT 1 FROM server_members WHERE server_id='s1' AND user_id='${id(u)}')`);
 
     // The publication is never confirmed.
     await ctl("set", { rules: [{ dir: "in", field: 6, action: "drop" }] });
-    await attempt("publicationNotConfirmed", 10000, 12500);
+    await attempt("publicationNotConfirmed", 10000, 15000);
     // The room is closed while the bot waits for it.
-    await attempt("roomClosedDuringThePublication", 0, 12500, async () => { await seen((e) => e.name === "add_track", "publication"); await sleep(300); return { deleted: (await room("DeleteRoom", {})).status }; });
+    await attempt("roomClosedDuringThePublication", 0, 15000, async () => { await seen((e) => e.name === "add_track", "publication"); await sleep(300); return { deleted: (await room("DeleteRoom", {})).status }; });
     await ctl("set", {});
     // The room is closed after the join, while the check after it waits
     // for the database.
     await ctl("set", { rules: [{ dir: "in", field: 1, action: "hold" }] });
-    await attempt("roomClosedBeforeThePublication", 0, 6000, async () => {
+    // The answer comes when the lock ends, about 5 s after the start and
+    // later when docker is slow; a publication that is waited for would add
+    // its 10 s.
+    await attempt("roomClosedBeforeThePublication", 0, 12000, async () => {
+      const t0 = Date.now();
       await seen((e) => e.name === "join", "join");
-      const lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q("SELECT current_database()"), "-c", "BEGIN; LOCK TABLE server_members IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(3); COMMIT"], { stdio: "ignore" });
+      const lock = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", q("SELECT current_database()"), "-c", "BEGIN; LOCK TABLE server_members IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(4); COMMIT"], { stdio: "ignore" });
       await sleep(500);
       await ctl("release");
-      await sleep(1200);
+      // Long enough for ICE that connects only in its second round, a
+      // second after the first.
+      await sleep(2200);
       const deleted = (await room("DeleteRoom", {})).status;
       await new Promise((r) => lock.once("exit", r));
+      raw("roomClosedBeforeThePublication: the lock's end, ms", Date.now() - t0);
       return { deleted };
     });
     // Access is lost at each of the four checks (music_bot_pipeline.go:73,
@@ -355,17 +382,17 @@ try {
        CREATE VIEW server_members AS SELECT * FROM parity_members WHERE (SELECT parity_read('member'));
        ALTER TABLE livekit_instances RENAME TO parity_instances;
        CREATE VIEW livekit_instances AS SELECT * FROM parity_instances WHERE (SELECT parity_read('lookup'))`);
-    await attempt("accessStays", 0, 3000);
+    await attempt("accessStays", 0, 8000);
     await stop();
     for (const n of [1, 2, 3, 4]) {
       q(`TRUNCATE parity_reads; UPDATE parity_refuse SET from_read = ${n}`);
-      await attempt(`accessLostAtCheck${n}`, 0, 3000);
+      await attempt(`accessLostAtCheck${n}`, 0, 8000);
       const r = out[`accessLostAtCheck${n}`];
       r.checks = q(`SELECT count(*) FROM parity_reads WHERE kind = 'member' AND n > (SELECT max(n) FROM parity_reads WHERE kind = 'lookup')`);
       q(`UPDATE parity_refuse SET from_read = NULL`);
     }
     // Nothing of it stays behind: the next Play works.
-    await attempt("worksAfterwards", 0, 3000);
+    await attempt("worksAfterwards", 0, 8000);
     await stop();
   }
 
@@ -392,7 +419,13 @@ try {
     await stop();
 
     // The right to publish is taken away: LiveKit unpublishes the track.
-    await step("playsAgain", async () => ({ answers: [sum(await play("t60L044R088")), sum(await play("t20L066R088"))] }), 2500);
+    // The second song is queued once the first is heard: which of the two
+    // comes first is chance otherwise.
+    await step("playsAgain", async () => {
+      const first = sum(await play("t60L044R088"));
+      await waitFor((f) => state(f)?.started_at, "start of the song");
+      return { answers: [first, sum(await play("t20L066R088"))] };
+    }, 2500);
     await step("publishingRevoked", async () => {
       const who = await bot(), t0 = Date.now();
       const r = await room("UpdateParticipant", { identity: who.identity, permission: { can_subscribe: true, can_publish: false, can_publish_data: false } });
@@ -419,7 +452,7 @@ try {
     const pages = join(bin, "pages");
     const token = await call("POST", "/api/servers/s1/voice/token", JSON.stringify({ channel_id: "v1" }), as("alice"));
     const key = token.json.data;
-    const joined = async () => { const l = listen(join(tools, "music-subscriber.exe"), [LK, key.token, key.e2ee_passphrase, String(key.e2ee_key_index)]); await l.event((x) => x.ev === "connected", "connection"); return l; };
+    const joined = async () => { const args = [LK, key.token, key.e2ee_passphrase, String(key.e2ee_key_index)], l = container ? listen("docker", ["exec", "-i", container, `${tools}/music-subscriber`, ...args]) : listen(join(tools, "music-subscriber.exe"), args); await l.event((x) => x.ev === "connected", "connection"); return l; };
     let ear = await joined();
     const packets = (from) => ear.lines.slice(from).filter((l) => l.ev === "packet" && !l.sif);
     const until = async (test, what, timeout = 30000) => {
@@ -435,6 +468,7 @@ try {
     let from = 0;
     const playing = async (track = "t60L044R088") => {
       for (const f of readdirSync(pages)) if (f.endsWith(".pages")) rmSync(join(pages, f));
+      if (container) docker("exec", container, "sh", "-c", `rm -f ${PAGES}/*`);
       from = ear.lines.length;
       const r = await play(track);
       if (r.status !== 200) throw new Error(`play: ${r.status} ${r.text}`);
@@ -492,7 +526,7 @@ try {
         // Not the few packets that were on their way.
         const streams = Object.values(media).filter((s) => s.n > 5).sort((a, b) => a.first - b.first);
         raw(`${name}: the bot's RTP, from the fault`, streams.map((s) => ({ n: s.n, first: s.first - t0, last: s.last - t0, gap: s.gap, gapFrom: s.before - t0 })));
-        const pubs = publications(ear.lines.slice(from)), runs = readRuns(pages);
+        const pubs = publications(ear.lines.slice(from)), runs = readRuns(ownPages());
         // The song that nobody heard before it was started again; how much of
         // it ffmpeg wrote is what the pipe takes.
         const unheard = next ? runs.findIndex((r, i) => i > 0 && runs[i + 1] && r.audio.every((x, k) => (runs[i + 1].audio[k]?.sha ?? x.sha) === x.sha)) : -1;
@@ -625,7 +659,12 @@ try {
 
     if (wanted("cycles")) {
       // Thirty faults in one process: what stays behind.
-      const count = () => JSON.parse(spawnSync("powershell", ["-NoProfile", "-Command", `$p = Get-Process -Id ${h.proc().pid}; @{ threads = $p.Threads.Count; handles = $p.HandleCount; mb = [math]::Round($p.PrivateMemorySize64 / 1MB, 1) } | ConvertTo-Json -Compress`], { encoding: "utf8" }).stdout);
+      // Threads, descriptors and private memory, from /proc.
+      const inProc = () => {
+        const [threads, handles, kb] = docker("exec", container, "sh", "-c", "p=/proc/$(cat /tmp/server.pid); awk '/^Threads/{print $2}' $p/status; ls $p/fd | wc -l; awk '/^RssAnon/{print $2}' $p/status").trim().split(/\s+/).map(Number);
+        return { threads, handles, mb: Math.round(kb / 102.4) / 10 };
+      };
+      const count = () => container ? inProc() : JSON.parse(spawnSync("powershell", ["-NoProfile", "-Command", `$p = Get-Process -Id ${h.proc().pid}; @{ threads = $p.Threads.Count; handles = $p.HandleCount; mb = [math]::Round($p.PrivateMemorySize64 / 1MB, 1) } | ConvertTo-Json -Compress`], { encoding: "utf8" }).stdout);
       const n = Number(process.env.MUSIC_FAILURES_CYCLES ?? 30);
       await playing("t60L044R088");
       for (const t of ["t60L066R088", "t60L088R132", "t60L044R132"]) await play(t);
@@ -644,7 +683,7 @@ try {
       await sleep(20000);
       counts.push(count());
       raw("cycles: before, every ten, 20 s after", counts);
-      const f = follow(publications(ear.lines.slice(from)), readRuns(pages), true);
+      const f = follow(publications(ear.lines.slice(from)), readRuns(ownPages()), true);
       // Pages nobody heard: within one publication (`seqStep` over 1: sent
       // and lost on the way; 1: never sent) or between two.
       const lost = f.played.flatMap((c, i) => {

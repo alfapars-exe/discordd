@@ -26,8 +26,8 @@ livekit crates, so the removal half of step 1 does not apply.
 - `.github/workflows/rust-server.yml`: one new step, "Licence gate", placed after
   `gen-routes --check` and before `cargo fmt` and `cargo clippy`. The workflow has
   no separate build step, and clippy is the first compile.
-- Notice texts: the generator exists (`--notices OUT`), but the file is not
-  produced yet. This is an open item (below).
+- Notice texts: `crates/server/THIRD-PARTY-NOTICES`, written by the gate's
+  `--notices` and checked by its rule 4 (since step 15; see the end).
 
 ## Step 1 proof (all release, offline, on this machine)
 
@@ -125,9 +125,9 @@ follows only edges that have a `dep_kinds` entry of kind `null` (normal).
      `native-tls` was added to 15.4's list, as this task asks.
    - Any `links` key outside {ring = `ring_core_0_17_14_`,
      wasm-bindgen-shared = `wasm_bindgen`} fails.
-4. **Rule 4 of 15.4 (NOTICES equality) is not enforced.** The texts are not
-   available offline (see the open item). `--notices OUT` writes the file, or it
-   lists the crates without a text and writes nothing.
+4. **Rule 4 of 15.4 (NOTICES equality)**: `THIRD-PARTY-NOTICES` must be what
+   `--notices` would write. Part of the default run, so of CI; `--check` does
+   only this.
 5. **Rule 5 of 15.4 (the lock check)** is a one-off for this change. It is done
    above in these notes, not in the gate.
 
@@ -257,38 +257,24 @@ with the first `lk/` code (plan step 4).
   build edges, and `native-tls` is added to the forbidden list (this task's
   list).
 - **15.4, file names.** The plan names `third-party/NOTICES.txt`; this task names
-  `crates/server/THIRD-PARTY-NOTICES.md`. The generator takes the output path.
-  Use `THIRD-PARTY-NOTICES.md` once the texts exist, and choose one name.
+  `crates/server/THIRD-PARTY-NOTICES.md`. It is `crates/server/THIRD-PARTY-NOTICES`:
+  plain text, and `Dockerfile.rust.dockerignore` drops Markdown at the root.
 - **Step 1, "record the binary size".** The size barely moves (+16 KiB) until
   the crates are used. The meaningful measurement comes with the publisher.
 
 ## Not done / open items
 
-- **Notice texts (open).** `node tools/licence-gate.mjs --offline --notices
-  THIRD-PARTY-NOTICES.md` refuses today and lists 16 shipped crates without a
-  licence text:
-  - rtc-crypto, rtc-datachannel, rtc-dtls, rtc-ice, rtc-interceptor, rtc-mdns,
-    rtc-media, rtc-rtcp, rtc-rtp, rtc-sctp, rtc-sdp, rtc-shared, rtc-srtp,
-    rtc-stun and rtc-turn, all 0.21.5;
-  - asn1-rs-impl 0.2.0.
-
-  What is needed, without downloading anything in this task:
-  1. For the 15 rtc-* crates: `LICENSE-MIT` and `LICENSE-APACHE` from
-     github.com/webrtc-rs/rtc at commit `02962d805c232a65ea472dc2007af8bc595dd865`.
-     Check whether the repo also has an Apache `NOTICE` file there; I could not
-     check offline, and none is in the `rtc` .crate.
-     - Put them in `crates/server/third-party/rtc-<name>/` (or one shared
-       directory plus a small change to the generator).
-     - The `rtc-0.21.5` .crate already holds the root's two files from that exact
-       commit. If the owner accepts the packaged copy as "from upstream", copy
-       those two files instead of downloading.
-  2. For asn1-rs-impl 0.2.0 (a proc-macro, not linked): `LICENSE-MIT` and
-     `LICENSE-APACHE` from github.com/rusticata/asn1-rs at commit
-     `a20e5f7319c896737ad0f2557037817b91ad854f` (`path_in_vcs` = `impl`).
-     - asn1-rs 0.7.2's .crate has the files from a different commit (84c7ac4c).
-     - Alternatively, exclude proc-macro crates from the notice list (they are
-       not in the binary). That is a decision for the owner.
-  3. Then generate `THIRD-PARTY-NOTICES.md`, commit it, and add a CI check that
-     it is current. That is rule 4 of 15.4.
+- **Notice texts: done in step 15.** One file, `crates/server/THIRD-PARTY-NOTICES`,
+  for both triples (270 crates each).
+  - The 15 `rtc-*` crates take the two texts of `rtc` 0.21.5, by the owner's
+    decision. The gate checks that version, repository and licence are the same.
+  - `asn1-rs-impl` 0.2.0 ships no text either. It is a proc-macro and its code
+    is not in the binary; it is listed with the texts of `asn1-rs` 0.7.2, its
+    repository's main crate, and the file says so.
+  - Not crates, but linked: the Rust standard library (texts of the pinned
+    toolchain, `third-party/rust-std/`; the gate compares its version with
+    `Dockerfile.rust`'s) and the Go code ported by hand (pion, mediatransportutil,
+    x/crypto). The toolchain's file names `addr2line` and `object` without their
+    texts; `third-party/rust-std/COPYRIGHT.txt` says so.
 - Plan step 2 (removing libwebrtc plumbing) does not apply to this branch.
 - No `music/lk/` code, and no `mod lk;`.

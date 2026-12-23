@@ -2,14 +2,17 @@
 //! music_url_guard.go: yt-dlp metadata extraction and search, the playback
 //! failure reason codes, and the SSRF guard in front of every yt-dlp call.
 
+use super::ctx::CallerCtx;
+use super::lk::pump::CtxErr;
+use super::pipeline::{WAIT_DELAY, WAIT_DELAY_EXPIRED, copy_out};
 use super::{MAX_QUEUE_LEN, MusicErr, Track};
 use crate::gojson::{self, Value};
 use crate::goresp::Sentinel;
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const MAX_METADATA_BYTES: usize = 4 << 20;
 /// ytDlpStderrTailBytes.
@@ -378,7 +381,8 @@ pub fn play_args(url: &str, seek_seconds: u64) -> Vec<String> {
     args
 }
 
-/// What one bounded metadata subprocess produced.
+/// What one metadata subprocess produced.
+#[derive(Default)]
 struct Run {
     stdout: Vec<u8>,
     overflow: bool,
@@ -387,7 +391,8 @@ struct Run {
     saw_error: bool,
     /// cmd.Run's error text ("exit status 1"), None for a clean exit.
     run_err: Option<String>,
-    timed_out: bool,
+    /// ctx.Err() after the run.
+    ended: Option<CtxErr>,
 }
 
 /// musicMetadataPartialDiagnostic.
@@ -401,120 +406,226 @@ fn partial_diagnostic(line: &[u8]) -> bool {
         && text.contains("hidden")
 }
 
-/// cmd.Run with a deadline, the 4 MiB stdout buffer and the stderr tail.
-fn run_bounded(bin: PathBuf, args: Vec<String>, timeout: Duration) -> Run {
-    let child = Command::new(&bin)
-        .args(&args)
+/// musicMetadataBuffer: at most 4 MiB.
+#[derive(Default)]
+struct Stdout {
+    buf: Vec<u8>,
+    overflow: bool,
+}
+
+impl Stdout {
+    fn write(&mut self, p: &[u8]) {
+        if self.overflow || p.len() > MAX_METADATA_BYTES - self.buf.len() {
+            self.overflow = true;
+            return;
+        }
+        self.buf.extend_from_slice(p);
+    }
+}
+
+/// musicMetadataStderr: the tail, and whether a line was a diagnostic.
+#[derive(Default)]
+struct Stderr {
+    tail: Vec<u8>,
+    line: Vec<u8>,
+    saw: bool,
+}
+
+impl Stderr {
+    fn write(&mut self, p: &[u8]) {
+        self.tail.extend_from_slice(p);
+        if self.tail.len() > YTDLP_TAIL {
+            self.tail.drain(..self.tail.len() - YTDLP_TAIL);
+        }
+        for &b in p {
+            if b == b'\n' {
+                self.saw |= partial_diagnostic(&self.line);
+                self.line.clear();
+            } else if self.line.len() < 512 {
+                self.line.push(b);
+            }
+        }
+    }
+}
+
+/// What wakes the wait for a tool.
+enum Event {
+    /// One of its two outputs has ended.
+    Closed,
+    /// The context is over.
+    Ended,
+}
+
+/// exec.CommandContext(ctx, bin, args...).Run() with WaitDelay
+/// (music_bot_metadata.go:181-186).
+async fn run_command(bin: PathBuf, args: Vec<String>, ctx: &CallerCtx) -> Run {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // A context keeps its first reason: a stop while the outputs of a tool
+    // killed at its deadline are awaited changes nothing.
+    let reason = Arc::new(OnceLock::new());
+    let watch = {
+        let (ctx, tx, reason) = (ctx.clone(), tx.clone(), reason.clone());
+        tokio::spawn(async move {
+            let _ = reason.set(ctx.done().await);
+            let _ = tx.send(Event::Ended);
+        })
+    };
+    let over = ctx.clone();
+    let run = tokio::task::spawn_blocking(move || run_blocking(&bin, &args, &over, tx, &rx)).await;
+    watch.abort();
+    let mut run = run.unwrap_or_else(|e| Run {
+        run_err: Some(e.to_string()),
+        ..Run::default()
+    });
+    run.ended = reason.get().copied().or_else(|| ctx.err());
+    run
+}
+
+fn run_blocking(
+    bin: &std::path::Path,
+    args: &[String],
+    ctx: &CallerCtx,
+    tx: Sender<Event>,
+    rx: &Receiver<Event>,
+) -> Run {
+    let failed = |text: String| Run {
+        run_err: Some(text),
+        ..Run::default()
+    };
+    // Start refuses a context that is over.
+    if let Some(e) = ctx.err() {
+        return failed(e.to_string());
+    }
+    let child = Command::new(bin)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn();
     let mut child = match child {
         Ok(c) => c,
+        // os.StartProcess's *PathError, which cmd.Run returns as is.
         Err(e) => {
-            return Run {
-                stdout: Vec::new(),
-                overflow: false,
-                stderr: String::new(),
-                saw_error: false,
-                // os.StartProcess's *PathError, which cmd.Run returns as is.
-                run_err: Some(format!(
-                    "fork/exec {}: {}",
-                    bin.display(),
-                    crate::ops::backup::os_text(&e)
-                )),
-                timed_out: false,
-            };
+            return failed(format!(
+                "fork/exec {}: {}",
+                bin.display(),
+                crate::ops::backup::os_text(&e)
+            ));
         }
     };
-    let mut out = child.stdout.take().expect("stdout");
-    let mut err = child.stderr.take().expect("stderr");
-    let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 16 << 10];
-        let mut overflow = false;
-        loop {
-            match out.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if overflow || n > MAX_METADATA_BYTES - buf.len() {
-                        overflow = true;
-                        continue;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-            }
+    let (out, err) = <(Arc<Mutex<Stdout>>, Arc<Mutex<Stderr>>)>::default();
+    let closed = |tx: Sender<Event>| {
+        move || {
+            let _ = tx.send(Event::Closed);
         }
-        (buf, overflow)
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut tail: Vec<u8> = Vec::new();
-        let mut line: Vec<u8> = Vec::new();
-        let mut saw = false;
-        let mut chunk = [0u8; 8 << 10];
-        loop {
-            match err.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    tail.extend_from_slice(&chunk[..n]);
-                    if tail.len() > YTDLP_TAIL {
-                        tail.drain(..tail.len() - YTDLP_TAIL);
-                    }
-                    for &b in &chunk[..n] {
-                        if b == b'\n' {
-                            saw |= partial_diagnostic(&line);
-                            line.clear();
-                        } else if line.len() < 512 {
-                            line.push(b);
-                        }
-                    }
-                }
-            }
-        }
-        saw |= partial_diagnostic(&line);
-        (crate::gojson::go_lossy(&tail), saw)
-    });
-    let deadline = std::time::Instant::now() + timeout;
-    let mut timed_out = false;
+    };
+    let copies = [
+        {
+            let out = out.clone();
+            copy_out(
+                child.stdout.take().expect("stdout"),
+                move |p| lock(&out).write(p),
+                closed(tx.clone()),
+            )
+        },
+        {
+            let err = err.clone();
+            copy_out(
+                child.stderr.take().expect("stderr"),
+                move |p| lock(&err).write(p),
+                closed(tx),
+            )
+        },
+    ];
+    // Process.Wait. std has none with a deadline or for two things at once:
+    // the end of the outputs, which the exit follows, wakes this loop, and
+    // a tool that leaves them to a child of its own is seen at a poll.
+    const POLL: Duration = Duration::from_millis(20);
+    let mut pause = Duration::from_micros(100);
+    let mut killed: Option<Instant> = None;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break child.wait().ok();
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            Ok(None) => {}
             Err(_) => break None,
         }
+        let wait = if copies.iter().all(|c| c.done()) {
+            pause = (pause * 2).min(POLL);
+            pause
+        } else {
+            POLL
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Event::Ended) => {
+                let _ = child.kill();
+                killed = Some(Instant::now());
+            }
+            // Nobody is left to wake us.
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+            _ => {}
+        }
     };
-    let (stdout, overflow) = out_thread.join().unwrap_or_default();
-    let (stderr, saw_error) = err_thread.join().unwrap_or_default();
+    // awaitGoroutines: WaitDelay from the kill, or else from the exit.
+    let end = killed.unwrap_or_else(Instant::now) + WAIT_DELAY;
+    while !copies.iter().all(|c| c.done()) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let _ = rx.recv_timeout(left);
+    }
+    let given_up = !copies.iter().all(|c| c.done());
+    if given_up {
+        copies.iter().for_each(|c| c.give_up());
+    }
+    // A reader that goes on after this (`give_up` on Windows) keeps nothing.
+    let deaf = Stdout {
+        overflow: true,
+        ..Stdout::default()
+    };
+    let out = std::mem::replace(&mut *lock(&out), deaf);
+    let err = std::mem::take(&mut *lock(&err));
     let run_err = match status {
-        Some(s) if s.success() && !overflow => None,
         // *exec.ExitError: the ProcessState's text, a signal by its name.
         Some(s) if !s.success() => Some(crate::ops::backup::exit_text(s)),
-        Some(_) => Some("short write".into()),
         None => Some("wait failed".into()),
+        Some(_) if given_up => Some(WAIT_DELAY_EXPIRED.into()),
+        Some(_) if out.overflow => Some("short write".into()),
+        Some(_) => None,
     };
     Run {
-        stdout,
-        overflow,
-        stderr,
-        saw_error,
+        stdout: out.buf,
+        overflow: out.overflow,
+        stderr: crate::gojson::go_lossy(&err.tail),
+        saw_error: err.saw || partial_diagnostic(&err.line),
         run_err,
-        timed_out,
+        ended: None,
     }
 }
 
-/// musicMetadataInterruptedError for a deadline.
-fn interrupted(operation: &str) -> MusicErr {
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The run's end by its context: the diagnostic of a deadline
+/// (runMusicMetadataCommand), then musicMetadataInterruptedError.
+fn interrupted(
+    operation: &str,
+    cause: CtxErr,
+    validation: Duration,
+    run_time: Duration,
+    stderr: &str,
+) -> MusicErr {
+    let message = format!("music {operation} interrupted: {cause}");
+    if cause != CtxErr::DeadlineExceeded {
+        return MusicErr::Internal(message);
+    }
+    let reason = classify("context deadline exceeded", false, false, true, stderr);
+    log_failure(operation, validation, run_time, true, reason, stderr, true);
     MusicErr::Playback {
         reason: Reason::Network,
         deadline: true,
-        message: format!("music {operation} interrupted: context deadline exceeded"),
+        message,
     }
 }
 
@@ -664,13 +775,14 @@ impl Entry {
 
 /// extractTracksDetailed: the URL guard, then yt-dlp's metadata.
 pub async fn extract(
+    parent: &CallerCtx,
     url: &str,
     requester_id: &str,
     requester_name: &str,
 ) -> Result<Parsed, MusicErr> {
-    let timeout = Duration::from_secs(30);
-    let started = std::time::Instant::now();
-    validate_url_network(url, timeout).await?;
+    let ctx = parent.within(Duration::from_secs(30));
+    let started = Instant::now();
+    validate_url_network(&ctx, url).await?;
     let Some(bin) = ytdlp_path() else {
         return Err(MusicErr::Playback {
             reason: Reason::ToolMissing,
@@ -681,25 +793,31 @@ pub async fn extract(
         });
     };
     let validation = started.elapsed();
-    let remaining = timeout.saturating_sub(validation);
     let args = extract_args(url);
-    let run_started = std::time::Instant::now();
-    let run = tokio::task::spawn_blocking(move || run_bounded(bin, args, remaining))
-        .await
-        .map_err(|e| MusicErr::Internal(e.to_string()))?;
+    run_extract(&ctx, bin, args, validation, requester_id, requester_name).await
+}
+
+/// extractTracksDetailed from its subprocess on.
+async fn run_extract(
+    ctx: &CallerCtx,
+    bin: PathBuf,
+    args: Vec<String>,
+    validation: Duration,
+    requester_id: &str,
+    requester_name: &str,
+) -> Result<Parsed, MusicErr> {
+    let run_started = Instant::now();
+    let run = run_command(bin, args, ctx).await;
     let run_time = run_started.elapsed();
-    if run.timed_out {
-        let reason = classify("context deadline exceeded", false, false, true, &run.stderr);
-        log_failure(
+    // A cancelled request must not go on with a partial extraction.
+    if let Some(cause) = run.ended {
+        return Err(interrupted(
             "extraction",
+            cause,
             validation,
             run_time,
-            true,
-            reason,
             &run.stderr,
-            true,
-        );
-        return Err(interrupted("extraction"));
+        ));
     }
     if run.overflow {
         return Err(MusicErr::Internal(
@@ -812,7 +930,7 @@ fn metadata_diagnostic(tail: &str) -> String {
 }
 
 /// SearchMusicTracks: at most five YouTube results for a name search.
-pub async fn search(query: &str) -> Result<Vec<Track>, MusicErr> {
+pub async fn search(parent: &CallerCtx, query: &str) -> Result<Vec<Track>, MusicErr> {
     let query = query.trim_matches(char::is_whitespace);
     if query.is_empty() || query.chars().count() > 100 || query.contains(['\0', '\r', '\n']) {
         return Err(MusicErr::new(
@@ -820,6 +938,7 @@ pub async fn search(query: &str) -> Result<Vec<Track>, MusicErr> {
             "search query must be 1-100 characters",
         ));
     }
+    let ctx = parent.within(Duration::from_secs(20));
     let Some(bin) = ytdlp_path() else {
         return Err(MusicErr::Playback {
             reason: Reason::ToolMissing,
@@ -827,25 +946,28 @@ pub async fn search(query: &str) -> Result<Vec<Track>, MusicErr> {
             message: "audio tool unavailable: yt-dlp not available".into(),
         });
     };
+    run_search(&ctx, bin, search_args(query)).await
+}
+
+/// SearchMusicTracks from its subprocess on.
+async fn run_search(
+    ctx: &CallerCtx,
+    bin: PathBuf,
+    args: Vec<String>,
+) -> Result<Vec<Track>, MusicErr> {
     let validation = Duration::ZERO;
-    let args = search_args(query);
-    let run_started = std::time::Instant::now();
-    let run = tokio::task::spawn_blocking(move || run_bounded(bin, args, Duration::from_secs(20)))
-        .await
-        .map_err(|e| MusicErr::Internal(e.to_string()))?;
+    let run_started = Instant::now();
+    let run = run_command(bin, args, ctx).await;
     let run_time = run_started.elapsed();
-    if run.timed_out {
-        let reason = classify("context deadline exceeded", false, false, true, &run.stderr);
-        log_failure(
+    // A cancelled request must not go on with a partial extraction.
+    if let Some(cause) = run.ended {
+        return Err(interrupted(
             "search",
+            cause,
             validation,
             run_time,
-            true,
-            reason,
             &run.stderr,
-            true,
-        );
-        return Err(interrupted("search"));
+        ));
     }
     if run.overflow {
         return Err(MusicErr::Internal(
@@ -965,21 +1087,24 @@ fn validate_url_path(host: &str, path: &str) -> Result<(), MusicErr> {
 }
 
 /// validateMusicURLNetwork: the syntax check, then every resolved address
-/// must be public.
-pub async fn validate_url_network(raw: &str, timeout: Duration) -> Result<(), MusicErr> {
+/// must be public. A context that ends reads as a failed lookup.
+pub async fn validate_url_network(ctx: &CallerCtx, raw: &str) -> Result<(), MusicErr> {
     let host = validate_url_syntax(raw)?;
+    if ctx.err().is_some() {
+        return Err(bad("DNS lookup failed"));
+    }
     let lookup = tokio::task::spawn_blocking(move || {
-        use std::net::ToSocketAddrs;
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             return Ok(vec![ip]);
         }
-        (host.as_str(), 0)
-            .to_socket_addrs()
-            .map(|a| a.map(|s| s.ip()).collect::<Vec<_>>())
+        crate::gohttp::resolve(&host, 0).map(|a| a.into_iter().map(|s| s.ip()).collect::<Vec<_>>())
     });
-    let ips = match tokio::time::timeout(timeout, lookup).await {
-        Ok(Ok(Ok(ips))) => ips,
-        _ => return Err(bad("DNS lookup failed")),
+    let found = tokio::select! {
+        r = lookup => r,
+        _ = ctx.done() => return Err(bad("DNS lookup failed")),
+    };
+    let Ok(Ok(ips)) = found else {
+        return Err(bad("DNS lookup failed"));
     };
     if ips.is_empty() {
         return Err(bad("DNS lookup returned no addresses"));
@@ -1087,13 +1212,173 @@ mod tests {
         );
     }
 
+    /// A tool that prints one track; then it ends and leaves its outputs to
+    /// a child that runs for 20 s (`held`), or goes on that long itself, in
+    /// a child that outlives its kill (`hangs`).
+    struct Tool(PathBuf, PathBuf);
+
+    impl Tool {
+        fn new(name: &str) -> Tool {
+            let file = format!("hichat-metadata-{}-{name}", std::process::id());
+            let file = std::env::temp_dir().join(file);
+            std::fs::write(&file, "{\"id\":\"dQw4w9WgXcQ\",\"title\":\"Song\"}\n").unwrap();
+            let shell = if cfg!(windows) { "cmd" } else { "/bin/sh" };
+            Tool(look_path(shell).unwrap(), file)
+        }
+        fn args(&self, hangs: bool) -> Vec<String> {
+            let file = self.1.to_str().unwrap();
+            if cfg!(windows) {
+                let start: &[&str] = if hangs { &[] } else { &["start", "/b"] };
+                [
+                    &["/c", "type", file, "&"],
+                    start,
+                    &["ping", "-n", "21", "127.0.0.1"],
+                ]
+                .concat()
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+            } else {
+                let end = if hangs { "; true" } else { "&" };
+                vec!["-c".into(), format!("cat '{file}'; sleep 20 {end}")]
+            }
+        }
+    }
+
+    impl Drop for Tool {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+
+    fn near(started: Instant, seconds: u64) {
+        let (took, want) = (started.elapsed(), Duration::from_secs(seconds));
+        // The child that holds the outputs would let go after 20 s.
+        assert!(
+            took >= want && took < want + Duration::from_secs(8),
+            "{took:?}"
+        );
+    }
+
+    /// The tool has ended, a child of its holds the outputs: they are given
+    /// up after WaitDelay, with Go's text, and what was read counts.
+    #[tokio::test]
+    async fn outputs_held_after_the_exit_are_given_up() {
+        let tool = Tool::new("held");
+        let ctx = CallerCtx::with_timeout(Duration::from_secs(60));
+        let started = Instant::now();
+        let (run, extracted, found) = tokio::join!(
+            run_command(tool.0.clone(), tool.args(false), &ctx),
+            run_extract(
+                &ctx,
+                tool.0.clone(),
+                tool.args(false),
+                Duration::ZERO,
+                "u",
+                "U"
+            ),
+            run_search(&ctx, tool.0.clone(), tool.args(false)),
+        );
+        near(started, 5);
+        assert_eq!(run.run_err.as_deref(), Some(WAIT_DELAY_EXPIRED));
+        assert_eq!(run.ended, None);
+        let extracted = extracted.unwrap();
+        assert_eq!(extracted.tracks.len(), 1);
+        assert!(extracted.saw_skipped, "a run error means a partial result");
+        assert_eq!(found.unwrap().len(), 1);
+    }
+
+    /// The tool is killed at the end of its time and a child of its holds
+    /// the outputs: WaitDelay counts from the kill.
+    #[tokio::test]
+    async fn outputs_held_after_the_kill_are_given_up() {
+        let tool = Tool::new("hangs");
+        let ctx = CallerCtx::with_timeout(Duration::from_secs(1));
+        let started = Instant::now();
+        let (extracted, found) = tokio::join!(
+            run_extract(
+                &ctx,
+                tool.0.clone(),
+                tool.args(true),
+                Duration::ZERO,
+                "u",
+                "U"
+            ),
+            run_search(&ctx, tool.0.clone(), tool.args(true)),
+        );
+        near(started, 6);
+        for (e, operation) in [(extracted.err(), "extraction"), (found.err(), "search")] {
+            let Some(MusicErr::Playback {
+                reason: Reason::Network,
+                deadline: true,
+                message,
+            }) = e
+            else {
+                panic!("{operation}: {e:?}")
+            };
+            let want = format!("music {operation} interrupted: context deadline exceeded");
+            assert_eq!(message, want);
+        }
+    }
+
+    /// The first reason counts, as in Go: a stop that comes while the
+    /// outputs of a tool killed at its deadline are awaited is not it.
+    #[tokio::test]
+    async fn a_stop_after_the_deadline_is_not_the_reason() {
+        let tool = Tool::new("late-stop");
+        let ctx = CallerCtx::with_timeout(Duration::from_secs(1));
+        let started = Instant::now();
+        let stop = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            ctx.cancel.cancel();
+        };
+        let (run, ()) = tokio::join!(run_command(tool.0.clone(), tool.args(true), &ctx), stop);
+        near(started, 6);
+        assert_eq!(ctx.err(), Some(CtxErr::Canceled));
+        assert_eq!(run.ended, Some(CtxErr::DeadlineExceeded));
+    }
+
+    /// The end of the call kills the tool, as exec.CommandContext does; a
+    /// call that is over starts none, and its URL guard fails.
+    #[tokio::test]
+    async fn a_cancelled_call_kills_the_tool() {
+        let (bin, args): (_, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "31", "127.0.0.1"])
+        } else {
+            ("sleep", &["30"])
+        };
+        let bin = look_path(bin).unwrap();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let ctx = CallerCtx::default();
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            ctx.cancel.cancel();
+        };
+        let started = Instant::now();
+        let (r, ()) = tokio::join!(
+            run_extract(&ctx, bin.clone(), args.clone(), Duration::ZERO, "u", "U"),
+            cancel
+        );
+        assert!(started.elapsed() < Duration::from_secs(4), "not killed");
+        let text = r.err().unwrap().text();
+        assert_eq!(text, "music extraction interrupted: context canceled");
+        let run = run_command(bin, args, &ctx).await;
+        assert_eq!(run.run_err.as_deref(), Some("context canceled"));
+        assert_eq!(run.ended, Some(CtxErr::Canceled));
+        let guard = validate_url_network(&ctx, "https://youtu.be/dQw4w9WgXcQ").await;
+        assert_eq!(
+            guard.err().unwrap().text(),
+            "bad request: DNS lookup failed"
+        );
+    }
+
     /// findExecutable: a directory and a file nobody may execute are not
     /// programs, while a FIFO with execute bits is one (Eaccess decides; a
     /// regular-file check would refuse it); cmd.Run's errors carry Go's
     /// texts.
     #[cfg(unix)]
-    #[test]
-    fn look_path_and_run_errors_follow_go() {
+    #[tokio::test]
+    async fn look_path_and_run_errors_follow_go() {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
         /// Removes the directory however the test ends.
@@ -1128,13 +1413,14 @@ mod tests {
         // SAFETY: c is NUL-terminated and outlives the call.
         assert_eq!(unsafe { mkfifo(c.as_ptr(), 0o755) }, 0, "mkfifo");
         std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let ten = || CallerCtx::with_timeout(Duration::from_secs(10));
         let p = |p: &std::path::Path| p.to_str().expect("utf-8").to_string();
         assert_eq!(look_path(&p(&plain)), None);
         assert_eq!(look_path(&p(&dir.join("sub"))), None);
         assert_eq!(look_path(&p(&fifo)), Some(fifo.clone()));
         assert_eq!(look_path(&p(&tool)), Some(tool.clone()));
         // Go's own exec tests retry on ETXTBSY for the same reason.
-        let mut run = run_bounded(tool.clone(), Vec::new(), Duration::from_secs(10));
+        let mut run = run_command(tool.clone(), Vec::new(), &ten()).await;
         for _ in 0..20 {
             if !run
                 .run_err
@@ -1143,15 +1429,15 @@ mod tests {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
-            run = run_bounded(tool.clone(), Vec::new(), Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            run = run_command(tool.clone(), Vec::new(), &ten()).await;
         }
         assert_eq!(
             run.run_err.as_deref(),
             Some("signal: user defined signal 1")
         );
         let gone = dir.join("gone");
-        let run = run_bounded(gone.clone(), Vec::new(), Duration::from_secs(10));
+        let run = run_command(gone.clone(), Vec::new(), &ten()).await;
         assert_eq!(
             run.run_err,
             Some(format!(

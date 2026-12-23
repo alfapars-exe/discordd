@@ -865,6 +865,14 @@ mod tests {
         use std::process::{Command, Stdio};
         use std::sync::atomic::AtomicUsize;
         const TEXT: &str = include_str!("../../../tests/lk_ogg_pipe_go_vectors.txt");
+        struct Counted<R>(R, Arc<AtomicUsize>);
+        impl<R: Read> Read for Counted<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
         let dir = std::env::temp_dir().join(format!("lk-ogg-pipe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut cases: Vec<(String, Vec<String>)> = Vec::new();
@@ -908,11 +916,16 @@ mod tests {
             let stdin = proc.stdin.take().unwrap();
             let seen = Arc::new(AtomicUsize::new(0));
             let watch = seen.clone();
+            let stdout = Counted(stdout, Arc::default());
+            let (read, all) = (stdout.1.clone(), data.len());
             let killer = std::thread::spawn(move || {
                 if kill {
-                    while watch.load(Ordering::SeqCst) < pages {
+                    // Every byte has come, however slow `cmd` was.
+                    while watch.load(Ordering::SeqCst) < pages || read.load(Ordering::SeqCst) < all
+                    {
                         std::thread::sleep(Duration::from_millis(5));
                     }
+                    // The pump is in its next read by now.
                     std::thread::sleep(Duration::from_millis(300));
                     proc.kill().unwrap();
                 }

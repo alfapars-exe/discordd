@@ -247,7 +247,17 @@ async fn connect(addr: &str) -> std::io::Result<TcpStream> {
     #[cfg(windows)]
     {
         let mut last = None;
-        for a in tokio::net::lookup_host(addr).await? {
+        // WSATRY_AGAIN is asked once more within 5 s, as gohttp's `resolve` does.
+        let asked = Instant::now();
+        let found = match tokio::net::lookup_host(addr).await {
+            Err(e)
+                if e.raw_os_error() == Some(11002) && asked.elapsed() <= Duration::from_secs(5) =>
+            {
+                tokio::net::lookup_host(addr).await?
+            }
+            r => r?,
+        };
+        for a in found {
             let s = if a.is_ipv4() {
                 tokio::net::TcpSocket::new_v4()?
             } else {

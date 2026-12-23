@@ -13,6 +13,7 @@
 //! records.
 
 use super::Track;
+use super::ctx::CancelToken;
 use super::lk::pump::{self, PumpError, TrackSink};
 use super::metadata::{self, Failure, Reason};
 use super::service::PlaybackCtl;
@@ -27,7 +28,9 @@ const STALL_POLL: Duration = Duration::from_secs(5);
 /// playTrackReapGrace.
 const REAP_GRACE: Duration = Duration::from_secs(3);
 /// subprocessWaitDelay.
-const WAIT_DELAY: Duration = Duration::from_secs(5);
+pub(super) const WAIT_DELAY: Duration = Duration::from_secs(5);
+/// exec.ErrWaitDelay.
+pub(super) const WAIT_DELAY_EXPIRED: &str = "exec: WaitDelay expired before I/O complete";
 /// ffmpegStderrTailBytes.
 const FFMPEG_TAIL: usize = 2 << 10;
 /// maxPlaybackErrorLineLen.
@@ -120,8 +123,8 @@ fn trim_space(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/// The copy of a child's stderr into its tail.
-struct TailCopy {
+/// The copy of a child's output, while it runs.
+pub(super) struct TailCopy {
     /// Set at the end of the pipe.
     done: Arc<AtomicBool>,
     #[cfg(unix)]
@@ -129,7 +132,7 @@ struct TailCopy {
 }
 
 impl TailCopy {
-    fn done(&self) -> bool {
+    pub(super) fn done(&self) -> bool {
         self.done.load(Ordering::SeqCst)
     }
 
@@ -137,26 +140,37 @@ impl TailCopy {
     /// ends the copy (os/exec exec.go awaitGoroutines). On Windows a
     /// blocked read cannot be taken back; its thread ends when whoever holds
     /// the pipe does.
-    fn give_up(&self) {
+    pub(super) fn give_up(&self) {
         #[cfg(unix)]
         self.task.abort();
     }
 }
 
-#[cfg(unix)]
 fn copy_tail(src: ChildStderr, tail: Tail) -> TailCopy {
+    copy_out(src, move |p| tail.write(p), || {})
+}
+
+/// os/exec's copying goroutine: what a tool writes goes to `write`, and
+/// `closed` runs at the end of the pipe (not after `give_up`).
+#[cfg(unix)]
+pub(super) fn copy_out(
+    src: impl Into<std::os::fd::OwnedFd>,
+    mut write: impl FnMut(&[u8]) + Send + 'static,
+    closed: impl FnOnce() + Send + 'static,
+) -> TailCopy {
     use tokio::io::AsyncReadExt;
     let src = tokio::net::unix::pipe::Receiver::from_owned_fd(src.into());
     let done = Arc::new(AtomicBool::new(false));
     let flag = done.clone();
     let task = tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 16 << 10];
         if let Ok(mut src) = src {
             while let Ok(n @ 1..) = src.read(&mut buf).await {
-                tail.write(&buf[..n]);
+                write(&buf[..n]);
             }
         }
         flag.store(true, Ordering::SeqCst);
+        closed();
     });
     TailCopy {
         done,
@@ -165,16 +179,20 @@ fn copy_tail(src: ChildStderr, tail: Tail) -> TailCopy {
 }
 
 #[cfg(not(unix))]
-fn copy_tail(mut src: ChildStderr, tail: Tail) -> TailCopy {
-    use std::io::Read;
+pub(super) fn copy_out(
+    mut src: impl std::io::Read + Send + 'static,
+    mut write: impl FnMut(&[u8]) + Send + 'static,
+    closed: impl FnOnce() + Send + 'static,
+) -> TailCopy {
     let done = Arc::new(AtomicBool::new(false));
     let flag = done.clone();
     std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 16 << 10];
         while let Ok(n @ 1..) = src.read(&mut buf) {
-            tail.write(&buf[..n]);
+            write(&buf[..n]);
         }
         flag.store(true, Ordering::SeqCst);
+        closed();
     });
     TailCopy { done }
 }
@@ -236,13 +254,24 @@ enum StartError {
 }
 
 /// ff.Start(), then yt.Start() (music_bot_pipeline.go:603-625); both blocking.
-fn start_pair(mut ff_cmd: Command, mut yt_cmd: Command) -> Result<Started, StartError> {
-    let mut ff = ff_cmd.spawn().map_err(StartError::Ffmpeg)?;
+/// Neither starts once `cancel` has ended (os/exec exec.go, Start).
+fn start_pair(
+    mut ff_cmd: Command,
+    mut yt_cmd: Command,
+    cancel: &CancelToken,
+) -> Result<Started, StartError> {
+    let start = |cmd: &mut Command| {
+        if cancel.is_cancelled() {
+            return Err(std::io::Error::other("context canceled"));
+        }
+        cmd.spawn()
+    };
+    let mut ff = start(&mut ff_cmd).map_err(StartError::Ffmpeg)?;
     // ffmpeg holds its own copy of the pipe's read end now. Dropping the
     // command drops ours, or yt-dlp would never see the pipe break when
     // ffmpeg dies.
     drop(ff_cmd);
-    let mut yt = match yt_cmd.spawn() {
+    let mut yt = match start(&mut yt_cmd) {
         Ok(c) => c,
         Err(e) => {
             let _ = ff.kill();
@@ -351,7 +380,7 @@ fn reap(
         }
         if !tail.done() {
             tail.give_up();
-            text.get_or_insert_with(|| "exec: WaitDelay expired before I/O complete".to_string());
+            text.get_or_insert_with(|| WAIT_DELAY_EXPIRED.to_string());
         }
         text
     };
@@ -456,7 +485,8 @@ pub async fn play(
         .stdin(Stdio::null())
         .stdout(Stdio::from(pipe_w))
         .stderr(Stdio::piped());
-    let started = match off_worker(move || start_pair(ff_cmd, yt_cmd)).await {
+    let ctx = cancel.clone();
+    let started = match off_worker(move || start_pair(ff_cmd, yt_cmd, &ctx)).await {
         Ok(s) => s,
         Err(e) => {
             let (tool, e) = match e {
@@ -644,7 +674,7 @@ async fn stalled(
     stall: &Stall,
     timeout: Duration,
     poll: Duration,
-    ended: &super::ctx::CancelToken,
+    ended: &CancelToken,
     paused: impl Fn() -> bool,
 ) -> bool {
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
@@ -698,7 +728,7 @@ mod tests {
             };
             let polls = std::sync::atomic::AtomicUsize::new(0);
             let started = Instant::now();
-            let ended = super::super::ctx::CancelToken::default();
+            let ended = CancelToken::default();
             let watch = stalled(&stall, ms(900), ms(100), &ended, || {
                 polls.fetch_add(1, Ordering::SeqCst) < paused_polls
             });
@@ -726,7 +756,7 @@ mod tests {
             last: Mutex::new(Instant::now()),
             fired: AtomicBool::new(false),
         };
-        let ended = super::super::ctx::CancelToken::default();
+        let ended = CancelToken::default();
         ended.cancel();
         let poll = Duration::from_millis(50);
         assert!(!stalled(&stall, Duration::from_secs(9), poll, &ended, || false).await);
@@ -771,7 +801,7 @@ mod tests {
         let play = tokio::spawn(off_worker(move || {
             running.send(()).unwrap();
             held.recv_timeout(Duration::from_secs(10)).unwrap();
-            let pair = start_pair(long(ff_w), long(yt_w));
+            let pair = start_pair(long(ff_w), long(yt_w), &CancelToken::default());
             started.send(pair.is_ok()).unwrap();
             pair
         }));
@@ -791,10 +821,25 @@ mod tests {
         let (alive, held) = std::io::pipe().unwrap();
         let missing = Command::new("hichat-no-such-tool");
         let started = Instant::now();
-        let r = off_worker(move || start_pair(long(held), missing)).await;
+        let r = off_worker(move || start_pair(long(held), missing, &CancelToken::default())).await;
         assert!(started.elapsed() < Duration::from_secs(15), "not killed");
         assert!(matches!(r, Err(StartError::YtDlp(_))));
         assert!(gone(alive).await);
+    }
+
+    /// A song whose context has ended starts neither tool (os/exec exec.go,
+    /// Start).
+    #[tokio::test]
+    async fn no_tool_starts_after_the_songs_end() {
+        let ended = CancelToken::default();
+        ended.cancel();
+        let ((ff_r, ff_w), (yt_r, yt_w)) = (std::io::pipe().unwrap(), std::io::pipe().unwrap());
+        let r = start_pair(long(ff_w), long(yt_w), &ended);
+        let Err(StartError::Ffmpeg(e)) = r else {
+            panic!("ffmpeg started")
+        };
+        assert_eq!(e.to_string(), "context canceled");
+        assert!(gone(ff_r).await && gone(yt_r).await);
     }
 
     /// A process that is gone while its child keeps the stderr pipe: Wait

@@ -263,8 +263,8 @@ pub(crate) fn lookup_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, Stri
     if host.is_empty() || (cfg!(unix) && refused_before_dns(host)) {
         return Err(format!("lookup {host}: no such host"));
     }
-    match (host, port).to_socket_addrs().map(Iterator::collect) {
-        Ok(addrs) if !Vec::is_empty(&addrs) => Ok(addrs),
+    match resolve(host, port) {
+        Ok(addrs) if !addrs.is_empty() => Ok(addrs),
         // An answer without addresses: not found on either system.
         Ok(_) => Err(no_such_host(host)),
         Err(e) if cfg!(unix) && lookup_failed(&e) => Err(server_misbehaving(host)),
@@ -284,6 +284,30 @@ pub(crate) fn lookup_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, Stri
                 servers.first().map(String::as_str),
             ))
         }
+    }
+}
+
+/// The system's lookup, which blocks. On Windows Go asks once more when the
+/// answer is WSATRY_AGAIN, "failed for the moment", unless more than 5 s went
+/// by (net/lookup_windows.go:127-133, dnsconfig_windows.go:16-17).
+pub(crate) fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let started = Instant::now();
+    ask_again(
+        cfg!(windows),
+        || started.elapsed() > Duration::from_secs(5),
+        || Ok((host, port).to_socket_addrs()?.collect()),
+    )
+}
+
+fn ask_again<T>(
+    windows: bool,
+    late: impl Fn() -> bool,
+    mut ask: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    const WSATRY_AGAIN: i32 = 11002;
+    match ask() {
+        Err(e) if windows && e.raw_os_error() == Some(WSATRY_AGAIN) && !late() => ask(),
+        r => r,
     }
 }
 
@@ -2396,6 +2420,31 @@ mod tests {
             .do_(crate::gohttp::Request::get(url, &[]), &Ctx::default())
             .map(|r| r.status)
             .map_err(|e| e.cause.text)
+    }
+
+    #[test]
+    fn a_lookup_that_failed_for_the_moment_is_asked_once_more_on_windows() {
+        let run = |windows: bool, late: bool, answers: &[Result<u8, i32>]| {
+            let mut asked = 0;
+            let r = ask_again(
+                windows,
+                || late,
+                || {
+                    asked += 1;
+                    answers[asked - 1].map_err(io::Error::from_raw_os_error)
+                },
+            );
+            (r.map_err(|e| e.raw_os_error()), asked)
+        };
+        assert_eq!(run(true, false, &[Err(11002), Ok(7)]), (Ok(7), 2));
+        assert_eq!(
+            run(true, false, &[Err(11002), Err(11002)]),
+            (Err(Some(11002)), 2)
+        );
+        assert_eq!(run(true, false, &[Err(11001)]), (Err(Some(11001)), 1));
+        assert_eq!(run(true, true, &[Err(11002)]), (Err(Some(11002)), 1));
+        assert_eq!(run(false, false, &[Err(11002)]), (Err(Some(11002)), 1));
+        assert_eq!(run(true, false, &[Ok(1)]), (Ok(1), 1));
     }
 
     /// net/http's TLS config has no ClientSessionCache: a second

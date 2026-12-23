@@ -2184,8 +2184,9 @@ mod tests {
                     let Message::Binary(m) = m else { continue };
                     if let Some((_, sd)) = field(&m, 1) {
                         let audio = string(&sd, 2).contains("m=audio");
-                        say(if audio { "audio-offer" } else { "offer" });
+                        // Before `say`, which the tests wait for.
                         lock(&fake.told).push(audio_section(&string(&sd, 2)));
+                        say(if audio { "audio-offer" } else { "offer" });
                         let sd = RTCSessionDescription::offer(string(&sd, 2)).unwrap();
                         if silent {
                             continue;
@@ -2453,6 +2454,9 @@ mod tests {
             f.hold.store(head[2] == "true", Ordering::SeqCst);
             let (e, _) = engine(&url, TEN);
             e.join(&CallerCtx::default()).await.unwrap();
+            // The join's own offer, 20 ms later: were it late and made with
+            // the track, the publication would send a second one like it.
+            until("the join's offer", || lock(&f.requests).contains(&"offer")).await;
             let track = MusicTrack::new(Box::new(Plain));
             e.publish_track(&track).await.unwrap();
             until("the audio offer", || {
@@ -2462,6 +2466,8 @@ mod tests {
             if head[2] == "false" {
                 until("the binding", || gate(&e).2).await;
             }
+            // As tools/lk-room-vectors.go does.
+            tokio::time::sleep(Duration::from_millis(200)).await;
             lock(&f.told).clear();
             for line in lines {
                 let want: Vec<&str> = line.split('\t').collect();

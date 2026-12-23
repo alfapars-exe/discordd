@@ -35,6 +35,8 @@
 // Usage: node contract/parity/music-audio.mjs <server-exe> <port> [real-ffmpeg]
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs) and:
 //   MUSIC_AUDIO_LIVEKIT_URL     ws://127.0.0.1:17880, a LiveKit server of your own
+//                               that names no public STUN server (rtc.stun_servers;
+//                               livekit-local.mjs refuses one that does)
 //   MUSIC_AUDIO_LIVEKIT_KEY / MUSIC_AUDIO_LIVEKIT_SECRET   its API key pair
 //   MUSIC_AUDIO_TOOLS           the directory with yt-dlp.exe, ffmpeg.exe and
 //                               music-subscriber.exe: the crate
@@ -69,6 +71,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { open } from "./harness.mjs";
+import { localIceOnly } from "./livekit-local.mjs";
 import { listen, silent } from "./music-listener.mjs";
 import { afterLeave, follow, headers, pacing, publications, readRuns, rounded } from "./music-packets.mjs";
 import { wsClients } from "./wsclient.mjs";
@@ -81,6 +84,7 @@ const LK = process.env.MUSIC_AUDIO_LIVEKIT_URL ?? "ws://127.0.0.1:17880";
 const LK_KEY = process.env.MUSIC_AUDIO_LIVEKIT_KEY, LK_SECRET = process.env.MUSIC_AUDIO_LIVEKIT_SECRET;
 if (!LK_KEY || !LK_SECRET) throw new Error("set MUSIC_AUDIO_LIVEKIT_KEY and MUSIC_AUDIO_LIVEKIT_SECRET");
 if (!/^ws:\/\/(127\.0\.0\.1|localhost):/.test(LK)) throw new Error("MUSIC_AUDIO_LIVEKIT_URL must be a LiveKit on this machine");
+await localIceOnly(LK, LK_KEY, LK_SECRET);
 const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(root, "crates", "server", "tools", "music-audio", "target", "release");
 const container = process.env.MUSIC_AUDIO_CONTAINER ?? null;
 if (!container) for (const t of ["yt-dlp.exe", "ffmpeg.exe", "music-subscriber.exe"]) {

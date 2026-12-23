@@ -19,8 +19,6 @@ it; a bare file name is in `parity-notes/`.
 
 ### Go features with no Rust counterpart
 
-- **Music audio.** The bot never joins LiveKit and never publishes a track.
-  Play and Restore answer Go's failed-join 500. (`music.md`)
 - **The remote yt-dlp executor** (`HICHAT_MUSIC_WORKER_TOKEN`, the two
   music-worker WebSocket routes) and the music network probe. (`music.md`)
 - **P2P calls.** The `p2p_call_*` and `p2p_signal` ops are accepted,
@@ -37,9 +35,6 @@ it; a bare file name is in `parity-notes/`.
 - **The platform-ban notice e-mail** is not sent. (`admin.md`)
 - **Admin user and server lists** do not raise `last_activity` to "now" for
   users and servers in a voice call. (`admin.md`)
-- **`AnonymizeMusicRequester`** is not called on account deletion or
-  application removal. Stored names are rewritten and reads show "Deleted
-  User" for a deleted account. (`music.md`)
 
 ### Same request, different result
 
@@ -93,8 +88,8 @@ Outbound requests:
 - E-mail (Resend) client: HTTP/1.1 with `Connection: close`, no redirects,
   only plain `http://` proxies. (`email-notify-export.md`)
 - Diagnostics e-mail: a timeout's error text differs. (`w2-misc.md`)
-- The music bot does not dial LiveKit's `/rtc` before its join fails.
-  (`voice-gaps.md`)
+- The music bot joins and publishes as Go's does (w13); what differs in the
+  packets and the timing, and `turns:` over UDP, is in `music.md`.
 
 WebSocket:
 

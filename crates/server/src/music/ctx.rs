@@ -9,25 +9,53 @@ use tokio::sync::Notify;
 
 /// A context's cancel function and Done channel.
 #[derive(Clone, Default)]
-pub struct CancelToken(Arc<(AtomicBool, Notify)>);
+pub struct CancelToken {
+    own: Arc<Flag>,
+    parent: Option<Arc<Flag>>,
+}
 
-impl CancelToken {
-    pub fn cancel(&self) {
-        self.0.0.store(true, Ordering::SeqCst);
-        self.0.1.notify_waiters();
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.0.0.load(Ordering::SeqCst)
-    }
-    pub async fn cancelled(&self) {
+#[derive(Default)]
+struct Flag(AtomicBool, Notify);
+
+impl Flag {
+    async fn raised(&self) {
         loop {
-            let notified = self.0.1.notified();
+            let notified = self.1.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.is_cancelled() {
+            if self.0.load(Ordering::SeqCst) {
                 return;
             }
             notified.await;
+        }
+    }
+}
+
+impl CancelToken {
+    /// context.WithCancel(parent): over with the parent, at once, and by
+    /// itself. One level: `self` has no parent of its own.
+    pub(super) fn child(&self) -> CancelToken {
+        debug_assert!(self.parent.is_none());
+        CancelToken {
+            own: Arc::default(),
+            parent: Some(self.own.clone()),
+        }
+    }
+    pub fn cancel(&self) {
+        self.own.0.store(true, Ordering::SeqCst);
+        self.own.1.notify_waiters();
+    }
+    pub fn is_cancelled(&self) -> bool {
+        let over = |f: &Flag| f.0.load(Ordering::SeqCst);
+        over(&self.own) || self.parent.as_deref().is_some_and(over)
+    }
+    pub async fn cancelled(&self) {
+        match &self.parent {
+            None => self.own.raised().await,
+            Some(parent) => tokio::select! {
+                _ = self.own.raised() => {}
+                _ = parent.raised() => {}
+            },
         }
     }
 }
@@ -48,6 +76,15 @@ impl CallerCtx {
         CallerCtx {
             cancel: CancelToken::default(),
             deadline: Some(tokio::time::Instant::now() + d),
+        }
+    }
+
+    /// context.WithTimeout(ctx, d).
+    pub(super) fn within(&self, d: Duration) -> CallerCtx {
+        let end = tokio::time::Instant::now() + d;
+        CallerCtx {
+            cancel: self.cancel.clone(),
+            deadline: Some(self.deadline.map_or(end, |have| have.min(end))),
         }
     }
 
@@ -105,5 +142,32 @@ pub(super) struct ForwardGuard(tokio::task::AbortHandle);
 impl Drop for ForwardGuard {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CancelToken;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_child_ends_with_its_parent_and_alone() {
+        let parent = CancelToken::default();
+        let (a, b) = (parent.child(), parent.child());
+        a.cancel();
+        assert!(a.is_cancelled() && !b.is_cancelled() && !parent.is_cancelled());
+        a.cancelled().await;
+        let waiting = {
+            let b = b.clone();
+            tokio::spawn(async move { b.cancelled().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        parent.cancel();
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the parent's end must reach the child")
+            .unwrap();
+        assert!(b.is_cancelled() && parent.child().is_cancelled());
     }
 }

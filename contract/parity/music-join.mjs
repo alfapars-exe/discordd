@@ -19,7 +19,8 @@
 //   MUSIC_AUDIO_LIVEKIT_URL     ws://127.0.0.1:17880, a LiveKit server of your
 //                               own whose media ports (TCP and UDP) are NOT
 //                               reachable from this machine: for the container
-//                               of crates/server/README.md, publish 17880 only
+//                               of crates/server/README.md, publish 17880 only,
+//                               and with a local rtc.stun_servers (livekit-local.mjs)
 //   MUSIC_AUDIO_LIVEKIT_KEY / MUSIC_AUDIO_LIVEKIT_SECRET   its API key pair
 //   MUSIC_AUDIO_TOOLS           as for music-audio.mjs (yt-dlp.exe is used)
 import { createHmac } from "node:crypto";
@@ -29,6 +30,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { open } from "./harness.mjs";
+import { localIceOnly } from "./livekit-local.mjs";
 import { wsClients } from "./wsclient.mjs";
 
 const [exe, port] = process.argv.slice(2);
@@ -38,6 +40,7 @@ const LK = process.env.MUSIC_AUDIO_LIVEKIT_URL ?? "ws://127.0.0.1:17880";
 const LK_KEY = process.env.MUSIC_AUDIO_LIVEKIT_KEY, LK_SECRET = process.env.MUSIC_AUDIO_LIVEKIT_SECRET;
 if (!LK_KEY || !LK_SECRET) throw new Error("set MUSIC_AUDIO_LIVEKIT_KEY and MUSIC_AUDIO_LIVEKIT_SECRET");
 if (!/^ws:\/\/(127\.0\.0\.1|localhost):/.test(LK)) throw new Error("MUSIC_AUDIO_LIVEKIT_URL must be a LiveKit on this machine");
+await localIceOnly(LK, LK_KEY, LK_SECRET);
 const tools = process.env.MUSIC_AUDIO_TOOLS ?? join(root, "crates", "server", "tools", "music-audio", "target", "release");
 if (!existsSync(join(tools, "yt-dlp.exe"))) throw new Error(`${join(tools, "yt-dlp.exe")} is missing: build crates/server/tools/music-audio or set MUSIC_AUDIO_TOOLS`);
 const raw = (name, v) => process.stderr.write(`${name}: ${typeof v === "string" ? v : JSON.stringify(v)}\n`);
