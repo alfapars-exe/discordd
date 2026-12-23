@@ -76,15 +76,13 @@ pub(crate) fn notification_read(
 
 /// settleRequestNotifications / the tail of MarkRead: when rows were marked,
 /// notification_read with the fresh unread summary (a failed count is only
-/// logged).
-pub(crate) async fn settle_read(pool: &sqlx::PgPool, user: &str, ids: &[String]) {
+/// logged). It reads on the caller's connection: a second one asked for while
+/// the first is held is what hangs a full pool.
+pub(crate) async fn settle_read(conn: &mut sqlx::PgConnection, user: &str, ids: &[String]) {
     if ids.is_empty() {
         return;
     }
-    match crate::notifications::Notifications::new(pool.clone())
-        .counts(user)
-        .await
-    {
+    match crate::notifications::counts(conn, user).await {
         Ok((unread, badge)) => notification_read(user, ids, false, unread, Some(badge)),
         Err(e) => {
             eprintln!(
@@ -102,12 +100,9 @@ pub(crate) async fn settle_read(pool: &sqlx::PgPool, user: &str, ids: &[String])
 }
 
 /// refreshGroupInbox / the inbox refresh: notification_read with no ids and
-/// refresh_required.
-pub(crate) async fn refresh_inbox(pool: &sqlx::PgPool, user: &str) {
-    match crate::notifications::Notifications::new(pool.clone())
-        .counts(user)
-        .await
-    {
+/// refresh_required. On the caller's connection, as `settle_read`.
+pub(crate) async fn refresh_inbox(conn: &mut sqlx::PgConnection, user: &str) {
+    match crate::notifications::counts(conn, user).await {
         Ok((unread, badge)) => to_user(
             user,
             "notification_read",

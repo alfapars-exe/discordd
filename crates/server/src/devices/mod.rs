@@ -437,6 +437,8 @@ impl Devices {
             }
             Err(e) => return Err(internal("failed to delete device", e)),
         }
+        // list_update reads on a connection of its own.
+        drop(c);
         self.list_update(user, "removed", device).await;
         Ok(())
     }

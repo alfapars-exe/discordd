@@ -911,7 +911,7 @@ impl Dms {
         }
         .await;
         let ids = result.map_err(|f| f.bare("mark DM read"))?;
-        hubcast::settle_read(&self.pool, user, &ids).await;
+        hubcast::settle_read(&mut c, user, &ids).await;
         // dm_read is durable: the outbox delivers it.
         Ok(())
     }
@@ -977,10 +977,11 @@ impl Dms {
             ));
         }
         both_users(&ch, "dm_request_accept", &request_data(channel));
-        match social::repo::mark_request_read(&mut c, user, "dm_request", "dm_channel_id", channel)
-            .await
-        {
-            Ok(ids) => hubcast::settle_read(&self.pool, user, &ids).await,
+        let marked =
+            social::repo::mark_request_read(&mut c, user, "dm_request", "dm_channel_id", channel)
+                .await;
+        match marked {
+            Ok(ids) => hubcast::settle_read(&mut c, user, &ids).await,
             Err(e) => {
                 eprintln!("ERROR service.dm mark DM request read: {e}");
                 crate::logx::Rec::error(
@@ -1013,7 +1014,7 @@ impl Dms {
             ));
         };
         both_users(&ch, "dm_request_decline", &request_data(channel));
-        hubcast::settle_read(&self.pool, user, &ids).await;
+        hubcast::settle_read(&mut c, user, &ids).await;
         crate::uploads::remove_files_by_url(&self.upload_dir, &urls).await;
         Ok(())
     }
