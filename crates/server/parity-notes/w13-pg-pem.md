@@ -149,7 +149,8 @@ every connection.
 **The authorities themselves.** crypto/x509 checks a CA from `sslrootcert` as
 it checks any certificate of the chain; webpki takes a name and a key from it
 and looks at nothing else. Not from this branch: sqlx has always done so.
-Measured, the CA and a server certificate it signed:
+Measured by the review with both binaries, the CA and a server certificate it
+signed; every other pair it tried ended alike:
 
 | The CA, or the pair | Go | Rust |
 | --- | --- | --- |
@@ -258,8 +259,11 @@ the read as Go does when a context ends.
   (`server/main.go:464`): nobody can still be answered then. The limits in the
   table below are all shorter, so it does not decide in their place; a worker
   with minutes for one pass fails that pass and has its next one.
-- A stop ends too: what it waits for ends with its own limit or with this
-  one, and closing the pool fails every wait that is left.
+- **A stop** closes the pool last, which fails every wait that is left; what
+  it waits for before that ends with its own limit. Measured with every
+  connection held by a table lock and more requests waiting: Rust is gone
+  after 14 seconds, Go after 9, both with exit 0 (`late stop` in
+  `hold-and-wait.mjs`).
 
 **Nothing holds a connection while it asks for another.** Where Go runs
 separate statements on its `*sql.DB`, Rust gives the connection back first
@@ -270,8 +274,10 @@ count, `messages/hubcast.rs`); device deletion; voice game joins
 clones; preferences. `contract/parity/hold-and-wait.mjs` runs each of them:
 many at once on the usual pool, and alone with one free connection.
 
-**Go's own limits.** Where Go gives work a context of its own, Rust has the
-same limit, and passing it takes Go's path:
+**Go's own limits.** Here Go gives work a context of its own, and Rust has
+the same limit; passing it takes Go's path. Go's `context.WithTimeout` calls
+and Rust's limits were listed side by side for this table, not read pair by
+pair: another place that lacks its limit is possible.
 
 | Work | Limit | Go |
 | --- | --- | --- |
@@ -289,6 +295,11 @@ holds, so none waits for the pool: the listeners of a cosmetics change and of
 a pin (5 s, `services/cosmetic_service.go:222,285`, `services/pin_service.go:56`)
 and the email of a friend request (3 s, `services/friendship_service.go:239`).
 Only a statement that itself hangs would show it.
+
+Where the limit cuts off a statement on a connection that is used again (the
+unread-DM email; the recheck on a caller's connection), the next statement on
+it still waits for the answer of the first. Go drops the connection and takes
+another. It shows only when the database itself does not answer.
 
 A DM send's `FinalizeDMCreate` has none in either server: the handler calls it
 with the request's context (`handlers/dm_send_files.go:22`), and the five
