@@ -65,6 +65,8 @@ pub fn start(pool: PgPool, wake: Arc<Notify>, mut cancel: Cancel) -> tokio::task
             cur: Duration::from_millis(500),
         };
         let mut preparations = tokio::time::interval(Duration::from_secs(30));
+        // time.Ticker keeps one missed tick, not all of them.
+        preparations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut retention = tokio::time::interval(Duration::from_secs(300));
         preparations.tick().await;
         retention.tick().await;

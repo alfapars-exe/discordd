@@ -27,8 +27,8 @@ pub fn start(pool: PgPool, upload_dir: String) -> tokio::task::JoinHandle<()> {
             let before = SystemTime::now() - Duration::from_secs(24 * 3600);
             let run = cleanup(&pool, &upload_dir, before);
             match tokio::time::timeout(Duration::from_secs(30), run).await {
-                Ok(Ok(())) | Err(_) => {}
-                Ok(Err(_)) => {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => {
                     eprintln!("ERROR service.dm DM staging cleanup failed");
                     crate::logx::Rec::error("service.dm", "DM staging cleanup failed").forward();
                 }

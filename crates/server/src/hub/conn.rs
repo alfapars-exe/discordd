@@ -28,6 +28,8 @@ use tokio::time::Instant;
 
 /// client.go writeWait.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
+/// How long a dropped connection may still take what is queued for it.
+const DROP_FLUSH: Duration = Duration::from_millis(50);
 /// gorilla conn.go writeWait: the deadline of the control frames gorilla
 /// writes from inside a read (the close echo, 1002 and 1009).
 const CONTROL_WAIT: Duration = Duration::from_secs(1);
@@ -747,9 +749,10 @@ async fn control_close(socket: &mut WebSocket, frame: Option<(u16, &str)>) {
 /// waiter, so this must never wait at the same time as `Client::kicked`.
 async fn unless_dropped<T>(client: &Client, step: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
+        // The step first: one that ends at once is not lost to the drop.
         biased;
-        () = client.dropped() => None,
         v = step => Some(v),
+        () = client.dropped() => None,
     }
 }
 
@@ -877,7 +880,19 @@ async fn pump(
             kick = client.kicked() => {
                 if let Kick::Close(code, reason) = kick {
                     let _ = close(&mut socket, code, reason).await;
+                    return;
                 }
+                // What was queued before the drop, if the socket takes it
+                // at once: WritePump flushes on `done` while the hub closes
+                // the socket.
+                let flush = async {
+                    while let Ok(text) = rx.try_recv() {
+                        if !write(&mut socket, Message::Text(text.as_ref().into())).await {
+                            break;
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(DROP_FLUSH, flush).await;
                 return;
             }
             out = rx.recv() => {
@@ -1204,6 +1219,62 @@ mod tests {
         // Go's test allows 500 ms; the write deadline is 10 s.
         assert!(overflowed.elapsed() < Duration::from_millis(500));
         assert!(!online(USER) && !in_server());
+        server.abort();
+    }
+
+    // Hub.Shutdown: a frame a callback sent right before the close still
+    // reaches the peer. One thread, so the pump finds the frame and the
+    // drop together.
+    #[tokio::test]
+    async fn a_frame_queued_before_the_drop_is_still_sent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (registered, mut clients) = tokio::sync::mpsc::channel::<Arc<Client>>(1);
+        let route = axum::routing::get(move |ws: WebSocketUpgrade| {
+            let registered = registered.clone();
+            async move {
+                ws.on_upgrade(move |socket| async move {
+                    let (client, rx) = Client::new("drop-flush".into(), String::new(), false);
+                    let _ = registered.send(client.clone()).await;
+                    let options = sqlx::postgres::PgConnectOptions::new()
+                        .host("127.0.0.1")
+                        .port(9);
+                    let validator = Validator::Bot {
+                        pool: sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options),
+                        token: String::new(),
+                        bot: String::new(),
+                    };
+                    pump(socket, &client, rx, validator).await;
+                })
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, axum::Router::new().route("/", route)).await;
+        });
+        // The pump's select is fair: without the flush half of these fail.
+        for round in 0..20 {
+            let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+            peer.write_all(
+                b"GET / HTTP/1.1\r\nHost: h.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                  Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let client = clients.recv().await.unwrap();
+            super::super::deliver(&client, "presence_update", &"first".into());
+            super::super::deliver(&client, "presence_update", &"second".into());
+            client.kick(Kick::Drop);
+            let mut all = Vec::new();
+            let read = peer.read_to_end(&mut all);
+            let limit = Duration::from_secs(20);
+            let _ = tokio::time::timeout(limit, read).await.unwrap();
+            assert!(
+                all.ends_with(b"\x81\x05first\x81\x06second"),
+                "{round} {}",
+                all.escape_ascii()
+            );
+        }
         server.abort();
     }
 

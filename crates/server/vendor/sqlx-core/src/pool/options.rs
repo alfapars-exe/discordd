@@ -74,6 +74,9 @@ pub struct PoolOptions<DB: Database> {
                 + Sync,
         >,
     >,
+    // HiChat: see `on_abandoned`.
+    pub(crate) on_abandoned:
+        Option<Arc<dyn Fn(DB::Connection, PoolConnectionMetadata) + 'static + Send + Sync>>,
     pub(crate) max_connections: u32,
     pub(crate) acquire_time_level: LevelFilter,
     pub(crate) acquire_slow_level: LevelFilter,
@@ -97,6 +100,7 @@ impl<DB: Database> Clone for PoolOptions<DB> {
             after_connect: self.after_connect.clone(),
             before_acquire: self.before_acquire.clone(),
             after_release: self.after_release.clone(),
+            on_abandoned: self.on_abandoned.clone(), // HiChat:
             max_connections: self.max_connections,
             acquire_time_level: self.acquire_time_level,
             acquire_slow_threshold: self.acquire_slow_threshold,
@@ -125,6 +129,9 @@ pub struct PoolConnectionMetadata {
     /// Only relevant for [`before_acquire`][PoolOptions::before_acquire].
     /// For other callbacks, this is [`Duration::ZERO`].
     pub idle_for: Duration,
+
+    /// HiChat: empty until a callback sets it; it stays with the connection.
+    pub tag: Arc<std::sync::OnceLock<(i32, i64)>>,
 }
 
 impl<DB: Database> Default for PoolOptions<DB> {
@@ -146,6 +153,7 @@ impl<DB: Database> PoolOptions<DB> {
             after_connect: None,
             before_acquire: None,
             after_release: None,
+            on_abandoned: None, // HiChat:
             test_before_acquire: true,
             // A production application will want to set a higher limit than this.
             max_connections: 10,
@@ -387,6 +395,17 @@ impl<DB: Database> PoolOptions<DB> {
             + Sync,
     {
         self.after_connect = Some(Arc::new(callback));
+        self
+    }
+
+    /// HiChat: takes a connection that came back busy and did not answer
+    /// within `RETURN_LIMIT`. The pool has given up its place by then.
+    /// Without a callback the connection is dropped.
+    pub fn on_abandoned(
+        mut self,
+        callback: impl Fn(DB::Connection, PoolConnectionMetadata) + 'static + Send + Sync,
+    ) -> Self {
+        self.on_abandoned = Some(Arc::new(callback));
         self
     }
 

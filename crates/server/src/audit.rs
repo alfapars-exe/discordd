@@ -59,6 +59,8 @@ struct Inner {
     tx: mpsc::Sender<Entry>,
     stopped: AtomicBool,
     stop: Notify,
+    /// stopDeadline: five seconds after the stop was asked for.
+    deadline: std::sync::OnceLock<tokio::time::Instant>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -75,6 +77,7 @@ impl Audit {
             tx,
             stopped: AtomicBool::new(false),
             stop: Notify::new(),
+            deadline: std::sync::OnceLock::new(),
             writer: Mutex::new(None),
         });
         let handle = tokio::spawn(writer(pool, rx, inner.clone()));
@@ -110,6 +113,9 @@ impl Audit {
     /// written for up to five seconds.
     pub async fn stop(&self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
+        self.inner
+            .deadline
+            .get_or_init(|| tokio::time::Instant::now() + SHUTDOWN);
         self.inner.stop.notify_one();
         if let Some(handle) = self.inner.writer.lock().await.take() {
             let _ = handle.await;
@@ -118,25 +124,44 @@ impl Audit {
     }
 }
 
+/// The stop has one deadline for the entry being written and the backlog. Go
+/// cuts the one being written off at once and loses it; here it may finish.
 async fn writer(pool: PgPool, mut rx: mpsc::Receiver<Entry>, inner: Arc<Inner>) {
+    let deadline = || {
+        let now = tokio::time::Instant::now();
+        *inner.deadline.get_or_init(|| now + SHUTDOWN)
+    };
+    let mut dropped = 0;
     loop {
         tokio::select! {
             biased;
             () = inner.stop.notified() => break,
             entry = rx.recv() => match entry {
-                Some(entry) => persist(&pool, entry).await,
+                Some(entry) => {
+                    let work = persist(&pool, entry);
+                    tokio::pin!(work);
+                    tokio::select! {
+                        biased;
+                        () = &mut work => {}
+                        () = inner.stop.notified() => {
+                            if tokio::time::timeout_at(deadline(), work).await.is_err() {
+                                dropped += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
                 None => return,
             },
         }
     }
-    let drained = tokio::time::timeout(SHUTDOWN, async {
+    let drained = tokio::time::timeout_at(deadline(), async {
         while let Ok(entry) = rx.try_recv() {
             persist(&pool, entry).await;
         }
     })
     .await;
-    if drained.is_err() {
-        let mut dropped = 0;
+    if drained.is_err() || dropped > 0 {
         while rx.try_recv().is_ok() {
             dropped += 1;
         }
@@ -322,4 +347,25 @@ async fn allowed_viewers(pool: &PgPool, server: &str) -> Vec<String> {
             can_view_audit(perms)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The entry being written and the ones behind it share the stop's five
+    /// seconds.
+    #[tokio::test]
+    async fn the_stop_ends_with_a_silent_database() {
+        let ((), took) = crate::db::tests::unanswered(async |pool: PgPool| {
+            let audit = Audit::start(pool);
+            for _ in 0..3 {
+                audit.write(Entry::default());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            audit.stop().await;
+        })
+        .await;
+        assert!(took < Duration::from_secs(7), "{took:?}");
+    }
 }

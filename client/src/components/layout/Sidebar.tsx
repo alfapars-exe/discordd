@@ -3,7 +3,7 @@
  * Width persisted in localStorage. Voice control props forwarded to UserBar.
  */
 
-import type { CSSProperties } from "react";
+import { lazy, Suspense, type CSSProperties } from "react";
 import { useSidebarStore } from "../../stores/sidebarStore";
 import { useResizeHandle } from "../../hooks/useResizeHandle";
 import { useIsMobile } from "../../hooks/useMediaQuery";
@@ -13,6 +13,13 @@ import CollapsedSidebar from "./CollapsedSidebar";
 import UserBar from "./UserBar";
 import ServerRail from "./ServerRail";
 import { UI_SHELL_V2 } from "../../utils/uiShell";
+import { SHELL_REDESIGN } from "../../utils/uiRedesign";
+import { ensureNamespaces } from "../../i18n";
+
+// Redesign-only: the now-playing row stays out of the default bundle.
+const NowPlayingMini = SHELL_REDESIGN
+  ? lazy(async () => { await ensureNamespaces(["music"]); return import("../voice/NowPlayingMini"); })
+  : null;
 /** Sidebar width bounds (px) — default matches Discord's --custom-guild-sidebar-width */
 const SIDEBAR_MIN = 180;
 const SIDEBAR_MAX = 500;
@@ -56,7 +63,7 @@ function Sidebar({
       <ChannelTree onJoinVoice={onJoinVoice} />
       {!isMobile && <div role="separator" aria-orientation="vertical" className={`resize-handle resize-handle-v${isDragging ? " active" : ""}`} onMouseDown={handleMouseDown} />}
     </div>
-    <div className="shell-user-dock"><UserBar onToggleMute={onToggleMute} onToggleDeafen={onToggleDeafen} onToggleScreenShare={onToggleScreenShare} onDisconnect={onDisconnect} /></div>
+    <div className="shell-user-dock">{NowPlayingMini && <Suspense fallback={null}><NowPlayingMini /></Suspense>}<UserBar onToggleMute={onToggleMute} onToggleDeafen={onToggleDeafen} onToggleScreenShare={onToggleScreenShare} onDisconnect={onDisconnect} /></div>
   </aside>;
 
   return (

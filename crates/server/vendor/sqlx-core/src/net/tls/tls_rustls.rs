@@ -130,7 +130,8 @@ where
         }
     };
 
-    let config = if tls_config.accept_invalid_certs {
+    // HiChat: `mut`, for the server's own check below.
+    let mut config = if tls_config.accept_invalid_certs {
         if let Some(user_auth) = user_auth {
             config
                 .dangerous()
@@ -182,6 +183,17 @@ where
         }
     };
 
+    // HiChat: the server's own check of the certificate against a given CA.
+    if let (Some(ca), Some(server_auth), false, false) = (
+        tls_config.root_cert_path,
+        SERVER_AUTH.get(),
+        tls_config.accept_invalid_certs,
+        tls_config.accept_invalid_hostnames,
+    ) {
+        let verifier = server_auth(certs_from_pem(ca.data().await?)?);
+        config.dangerous().set_certificate_verifier(verifier);
+    }
+
     let host = ServerName::try_from(tls_config.hostname.to_owned()).map_err(Error::tls)?;
 
     let mut socket = RustlsSocket {
@@ -203,6 +215,11 @@ pub type ClientAuth = fn(
     Vec<CertificateDer<'static>>,
     PrivateKeyDer<'static>,
 ) -> Result<Arc<dyn rustls::client::ResolvesClientCert>, TlsError>;
+
+// HiChat: makes what checks the server's certificate against the certificates
+// of a given CA. Without it webpki does, which looks at none of their limits.
+pub static SERVER_AUTH: std::sync::OnceLock<ServerAuth> = std::sync::OnceLock::new();
+pub type ServerAuth = fn(Vec<CertificateDer<'static>>) -> Arc<dyn ServerCertVerifier>;
 
 // HiChat: the roots a server certificate is checked against. Upstream always
 // starts from the built-in public authorities; here a given CA replaces them.

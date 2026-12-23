@@ -11,7 +11,7 @@ mod tls_rustls;
 
 // HiChat: for the server and its tests.
 #[cfg(feature = "_tls-rustls")]
-pub use tls_rustls::{root_store, CLIENT_AUTH};
+pub use tls_rustls::{root_store, CLIENT_AUTH, SERVER_AUTH};
 
 #[cfg(feature = "_tls-native-tls")]
 mod tls_native_tls;

@@ -318,7 +318,8 @@ impl Servers {
             }
         }
         // permInvalidator.InvalidateUser: the voice access recheck.
-        crate::voice::permissions_invalidated_on(&mut conn, user).await;
+        drop(conn);
+        crate::voice::permissions_invalidated(user).await;
         self.hub.membership_voice_cleanup(server, user);
         self.hub.to_server(server, "member_leave", || {
             Obj::new()
@@ -1163,18 +1164,28 @@ impl Servers {
             Err(Some(t)) => return Err(fail(t)),
         }
         // permInvalidator.InvalidateUser: the voice access recheck.
-        crate::voice::permissions_invalidated_on(&mut conn, user).await;
+        drop(conn);
+        crate::voice::permissions_invalidated(user).await;
         self.hub.membership_added(&server, user);
+        let unmarked = |e: &sqlx::Error| {
+            eprintln!("ERROR service.server failed to mark invite used: {e}");
+            crate::logx::Rec::error("service.server", "failed to mark invite used")
+                .str("server_id", &server)
+                .err("err", &crate::logx::err_text(e))
+                .forward();
+        };
+        // Without a connection both statements fail; only GetByID's error
+        // is the answer (server_service_membership.go:124-131).
+        let mut conn = self.pool.acquire().await.map_err(|e| {
+            unmarked(&e);
+            fail(format!("failed to get server: {e}"))
+        })?;
         if let Err(e) = sqlx::query("UPDATE invites SET uses = uses + 1 WHERE code = $1")
             .bind(code)
             .execute(&mut *conn)
             .await
         {
-            eprintln!("ERROR service.server failed to mark invite used: {e}");
-            crate::logx::Rec::error("service.server", "failed to mark invite used")
-                .str("server_id", &server)
-                .err("err", &crate::logx::err_text(&e))
-                .forward();
+            unmarked(&e);
         }
         let row = match repo::server_by_id(&mut conn, &server).await {
             Ok(Some(r)) => r,

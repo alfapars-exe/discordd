@@ -9,7 +9,7 @@ use cfg_if::cfg_if;
 // HiChat: `sqlx` re-exports this module and not `net`.
 #[cfg(feature = "_tls-rustls")]
 #[doc(hidden)]
-pub use crate::net::tls::{root_store, CLIENT_AUTH};
+pub use crate::net::tls::{root_store, CLIENT_AUTH, SERVER_AUTH};
 
 #[cfg(feature = "_rt-tokio")]
 #[doc(hidden)]

@@ -1195,6 +1195,9 @@ pub fn db_err_text(e: &sqlx::Error) -> String {
     use sqlx::postgres::{PgDatabaseError, PgSeverity};
     match e {
         sqlx::Error::RowNotFound => "sql: no rows in result set".into(),
+        // The pool's own limit, and what `db::within` gives for a deadline:
+        // in Go the context ends both.
+        sqlx::Error::PoolTimedOut => "context deadline exceeded".into(),
         sqlx::Error::Database(d) => match d.try_downcast_ref::<PgDatabaseError>() {
             Some(pg) => {
                 let severity = match pg.severity() {

@@ -347,16 +347,21 @@ fn not_found(e: &TwirpError) -> bool {
 /// the given prefix.
 async fn client_for(
     v: &Voice,
+    deadline: tokio::time::Instant,
     server: &str,
     channel: &str,
     identity: &str,
     prefix: &str,
 ) -> Option<RoomClient> {
-    let inst = match super::repo::instance_by_server(&v.pool, server).await {
+    let read = super::repo::instance_by_server(&v.pool, server);
+    let inst = match crate::db::by(deadline, sqlx::Error::PoolTimedOut, read).await {
         Ok(Some(i)) => i,
         res => {
             let err = match res {
-                Err(e) => format!("failed to get livekit instance by server: {e}"),
+                Err(e) => format!(
+                    "failed to get livekit instance by server: {}",
+                    crate::logx::db_err_text(&e)
+                ),
                 _ => "not found".to_string(),
             };
             voice_error(
@@ -399,15 +404,24 @@ async fn client_for(
     }
 }
 
+/// What one removal has for its look-ups and its call
+/// (voice_lifecycle.go:267, 287).
+pub fn removal_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(10)
+}
+
 /// removeParticipantFromLiveKitInServer.
 pub async fn remove_in_server(
     v: &Voice,
+    deadline: tokio::time::Instant,
     server: &str,
     channel: &str,
     identity: &str,
     returned: Option<&(dyn Fn() -> bool + Sync)>,
 ) {
-    let Some(client) = client_for(v, server, channel, identity, "removeParticipant").await else {
+    let Some(client) =
+        client_for(v, deadline, server, channel, identity, "removeParticipant").await
+    else {
         return;
     };
     let room = format!("{server}:{channel}");
@@ -419,7 +433,9 @@ pub async fn remove_in_server(
         );
         return;
     }
-    if let Err(e) = client.remove_participant(&room, identity).await {
+    let late = TwirpError::transport("failed to do request: context deadline exceeded");
+    let call = client.remove_participant(&room, identity);
+    if let Err(e) = crate::db::by(deadline, late, call).await {
         let text = e.to_string();
         let m = meta(&[("room", &room), ("channel_id", channel), ("error", &text)]);
         if not_found(&e) {
@@ -460,11 +476,13 @@ pub async fn remove_in_server(
 
 /// removeParticipantFromLiveKit: the channel's server from the database.
 pub async fn remove(v: &Voice, channel: &str, identity: &str) {
-    let server = match super::repo::channel(&v.pool, channel).await {
+    let deadline = removal_deadline();
+    let read = super::repo::channel(&v.pool, channel);
+    let server = match crate::db::by(deadline, sqlx::Error::PoolTimedOut, read).await {
         Ok(Some((server, _, _))) => server,
         res => {
             let err = match res {
-                Err(e) => format!("failed to get channel: {e}"),
+                Err(e) => format!("failed to get channel: {}", crate::logx::db_err_text(&e)),
                 _ => "not found".to_string(),
             };
             voice_error(
@@ -482,7 +500,7 @@ pub async fn remove(v: &Voice, channel: &str, identity: &str) {
             return;
         }
     };
-    remove_in_server(v, &server, channel, identity, None).await;
+    remove_in_server(v, deadline, &server, channel, identity, None).await;
 }
 
 /// removeParticipantAndScreenShareFromLiveKit.
@@ -506,21 +524,21 @@ pub async fn remove_departed(v: &Arc<Voice>, server: &str, channel: &str, user: 
             vv.user_state(&u)
                 .is_some_and(|s| s.channel_id == c && (!screen || s.is_streaming))
         };
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            remove_in_server(v, server, channel, &identity, Some(&returned)),
-        )
-        .await;
+        let deadline = removal_deadline();
+        remove_in_server(v, deadline, server, channel, &identity, Some(&returned)).await;
     }
 }
 
 /// applyServerMuteToLiveKit.
 pub async fn apply_server_mute(v: &Arc<Voice>, channel: &str, user: &str) {
-    let server = match super::repo::channel(&v.pool, channel).await {
+    // setupCtx: both look-ups; each attempt has its own ten seconds.
+    let setup = tokio::time::Instant::now() + Duration::from_secs(10);
+    let read = super::repo::channel(&v.pool, channel);
+    let server = match crate::db::by(setup, sqlx::Error::PoolTimedOut, read).await {
         Ok(Some((server, _, _))) => server,
         res => {
             let err = match res {
-                Err(e) => format!("failed to get channel: {e}"),
+                Err(e) => format!("failed to get channel: {}", crate::logx::db_err_text(&e)),
                 _ => "not found".to_string(),
             };
             voice_error(
@@ -538,7 +556,7 @@ pub async fn apply_server_mute(v: &Arc<Voice>, channel: &str, user: &str) {
             return;
         }
     };
-    let Some(client) = client_for(v, &server, channel, user, "applyServerMute").await else {
+    let Some(client) = client_for(v, setup, &server, channel, user, "applyServerMute").await else {
         return;
     };
     let room = format!("{server}:{channel}");
@@ -565,6 +583,12 @@ pub async fn apply_server_mute(v: &Arc<Voice>, channel: &str, user: &str) {
         let Some(wait) = UNMUTE_BACKOFFS.get(attempt) else {
             break;
         };
+        crate::logx::Rec::info("voice", "applyServerMute: unmute attempt failed, retrying")
+            .str("user_id", user)
+            .str("room", &room)
+            .raw("attempt", attempt + 1)
+            .err("err", &last)
+            .log();
         tokio::time::sleep(Duration::from_secs(*wait)).await;
     }
     crate::logx::Rec::error(
@@ -748,11 +772,7 @@ pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: 
         for identity in [user.to_string(), format!("{user}_ss")] {
             let (v, s, c) = (v.clone(), server.to_string(), channel.to_string());
             spawn_child(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    remove_in_server(&v, &s, &c, &identity, None),
-                )
-                .await;
+                remove_in_server(&v, removal_deadline(), &s, &c, &identity, None).await;
             });
         }
         return;
@@ -807,6 +827,8 @@ pub fn start_orphan_sweep(v: Arc<Voice>) -> tokio::task::JoinHandle<()> {
             tokio::time::Instant::now() + ORPHAN_INTERVAL,
             ORPHAN_INTERVAL,
         );
+        // time.Ticker keeps one missed tick, not all of them.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
             sweep_orphans(&v).await;
@@ -994,6 +1016,213 @@ mod tests {
         assert!(ops.child().is_none());
     }
 
+    fn voice(pool: sqlx::PgPool) -> Arc<Voice> {
+        let audit = crate::audit::Audit::start(pool.clone());
+        let app_log = crate::admin::applog::AppLog::start(pool.clone());
+        let none = String::new;
+        let (url, key, secret) = (none(), none(), none());
+        Arc::new(Voice::new(
+            pool, [0; 32], url, key, secret, false, audit, app_log,
+        ))
+    }
+
+    /// "target" in the channel "c" of the server "s".
+    fn session() -> super::super::state::VoiceState {
+        super::super::state::VoiceState {
+            user_id: "target".into(),
+            channel_id: "c".into(),
+            server_id: "s".into(),
+            username: String::new(),
+            display_name: String::new(),
+            avatar_url: String::new(),
+            is_muted: false,
+            is_deafened: false,
+            is_streaming: false,
+            is_server_muted: false,
+            is_server_deafened: false,
+            last_activity: Instant::now(),
+            joined_at: SystemTime::now() - Duration::from_secs(120),
+            usage_session_id: "session".into(),
+            channel_generation: 0,
+            livekit_instance_id: "i".into(),
+            livekit_is_cloud: true,
+            force_moved: false,
+            session: 1,
+        }
+    }
+
+    /// What a permission of a channel is read from. The role "r" may
+    /// everything but administrate, and nothing in the channel "closed".
+    const PERMISSIONS: &str = "
+        CREATE TABLE channels (id text, server_id text, name text, type text, category_id text,
+            topic text, position bigint, user_limit bigint, bitrate bigint, created_at timestamptz,
+            parent_channel_id text, starter_message_id text, archived_at timestamptz);
+        CREATE TABLE roles (id text, server_id text, name text, color text, position bigint,
+            permissions bigint, is_default bigint, is_owner bigint, mentionable bigint,
+            created_at timestamptz);
+        CREATE TABLE user_roles (user_id text, role_id text, server_id text);
+        CREATE TABLE channel_permissions (channel_id text, role_id text, allow bigint, deny bigint);
+        INSERT INTO channels SELECT id, 's', id, 'voice', NULL, NULL, 0, 0, 0, now()
+            FROM unnest(ARRAY['c', 'open', 'closed']) id;
+        INSERT INTO roles VALUES ('r', 's', 'r', '', 1, 2147483135, 0, 0, 0, now());
+        INSERT INTO user_roles SELECT 'u' || n, 'r', 's' FROM generate_series(1, 40) n;
+        INSERT INTO channel_permissions VALUES ('closed', 'r', 0, 2147483135)";
+
+    /// A recheck of a full channel asks as much as one of a single session,
+    /// so a slow link does not run it out of its five seconds.
+    #[tokio::test]
+    async fn a_recheck_reads_a_channel_at_once() {
+        let Some((pool, beside)) = crate::db::tests::schema(1, PERMISSIONS).await else {
+            return;
+        };
+        let users: Vec<String> = (0..=40).map(|n| format!("u{n}")).collect();
+        let perms = super::super::state::bulk_perms(&pool, &users, "open").await;
+        let perms = perms.unwrap();
+        assert_eq!(perms.len(), 41);
+        assert_eq!((perms["u0"], perms["u40"]), (0, 2_147_483_135));
+        let statements: i64 = sqlx::query_scalar(
+            "SELECT sum(generic_plans + custom_plans)::bigint FROM pg_prepared_statements
+             WHERE statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(statements, 3);
+        pool.close().await;
+        crate::db::tests::drop_schema(beside).await;
+    }
+
+    /// Held by the tests that run counted operations of the voice service:
+    /// the count is the process's.
+    static COUNTED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn active_is(want: usize) -> bool {
+        let began = Instant::now();
+        while OPERATIONS.state().active != want {
+            if began.elapsed() > Duration::from_secs(30) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// A member loses the role that let them into the channel: the recheck
+    /// finds a connection, because the caller has given its own back, and
+    /// puts them out. The pool has only the one.
+    #[tokio::test]
+    async fn a_revocation_leaves_its_connection_to_the_recheck() {
+        use sqlx::Connection;
+        let Some((pool, mut beside)) = crate::db::tests::schema(1, PERMISSIONS).await else {
+            return;
+        };
+        let _counted = COUNTED.lock().await;
+        let boss =
+            "INSERT INTO roles VALUES ('top', 's', 'top', '', 9, 2147483647, 0, 1, 0, now());
+            INSERT INTO user_roles VALUES ('boss', 'top', 's'), ('target', 'r', 's')";
+        sqlx::raw_sql(boss).execute(&mut beside).await.unwrap();
+        let voice = voice(pool.clone());
+        voice.lock().st.states.insert("target".into(), session());
+        super::super::TEST_VOICE.set(Some(voice.clone()));
+        let audit = crate::audit::Audit::start(pool.clone());
+        let servers = crate::servers::Servers::new(pool.clone(), audit, String::new(), [0; 32]);
+        // Still allowed: a recheck leaves them.
+        super::super::permissions_invalidated("target").await;
+        assert!(voice.lock().st.states.contains_key("target"));
+        servers.delete_role("s", "boss", "r").await.unwrap();
+        assert!(!voice.lock().st.states.contains_key("target"));
+        super::super::TEST_VOICE.set(None);
+        assert!(active_is(0).await);
+        pool.close().await;
+        beside.ping().await.unwrap();
+        crate::db::tests::drop_schema(beside).await;
+    }
+
+    /// The target switches channels while the permission in the old one is
+    /// read: what counts is the permission in the new one, for a server
+    /// deafen and for a disconnect.
+    #[tokio::test]
+    async fn a_target_that_moved_is_checked_again() {
+        use sqlx::Connection;
+        let Some((pool, mut beside)) = crate::db::tests::schema(2, PERMISSIONS).await else {
+            return;
+        };
+        let _counted = COUNTED.lock().await;
+        // Open already: the five seconds are for the permissions.
+        drop(crate::db::tests::both(&pool).await);
+        for (to, kick) in [
+            ("open", false),
+            ("closed", false),
+            ("open", true),
+            ("closed", true),
+        ] {
+            let voice = voice(pool.clone());
+            voice.lock().st.states.insert("target".into(), session());
+            let mut held = beside.begin().await.unwrap();
+            let lock = "LOCK TABLE channel_permissions";
+            sqlx::raw_sql(lock).execute(&mut *held).await.unwrap();
+            let asking = async {
+                let done = match kick {
+                    true => voice.admin_disconnect("u1", "target").await,
+                    false => {
+                        let deafen = Some(true);
+                        voice.admin_update_state("u1", "target", None, deafen).await
+                    }
+                };
+                done.map_err(|e| e.message())
+            };
+            let moving = async {
+                let reading = "SELECT count(*) FROM pg_locks
+                     WHERE relation = 'channel_permissions'::regclass AND NOT granted";
+                crate::db::tests::until(&mut held, reading, 1).await;
+                let mut l = voice.lock();
+                let s = l.st.states.get_mut("target").unwrap();
+                s.channel_id = to.into();
+                s.channel_generation += 1;
+                drop(l);
+                held.rollback().await.unwrap();
+            };
+            let (got, ()) = tokio::join!(asking, moving);
+            let deafened = voice
+                .lock()
+                .st
+                .states
+                .get("target")
+                .map(|s| s.is_server_deafened);
+            match (to, kick) {
+                ("open", true) => assert_eq!((got, deafened), (Ok(()), None)),
+                ("open", false) => assert_eq!((got, deafened), (Ok(()), Some(true))),
+                (_, kick) => {
+                    let what = if kick { "move" } else { "deafen" };
+                    let refused = format!("forbidden: {what} members permission required");
+                    assert_eq!((got, deafened), (Err(refused), Some(false)));
+                }
+            }
+            assert!(active_is(0).await);
+        }
+        pool.close().await;
+        crate::db::tests::drop_schema(beside).await;
+    }
+
+    /// Ten seconds for the look-ups and the call of one removal, and for
+    /// the look-ups of a mute.
+    #[tokio::test]
+    async fn the_look_ups_of_a_removal_and_a_mute_have_a_limit() {
+        for mute in [false, true] {
+            let ((), took) = crate::db::tests::unanswered(async |pool: sqlx::PgPool| {
+                let v = voice(pool);
+                if mute {
+                    apply_server_mute(&v, "c", "u").await;
+                } else {
+                    remove(&v, "c", "u").await;
+                }
+            })
+            .await;
+            assert!(took.as_secs() <= 11, "{took:?}");
+            tokio::time::resume();
+        }
+    }
+
     /// The voice service's operations are the counted ones: each root
     /// (voice_state.go:167, voice_admin.go:44, 202, 822) is running while it
     /// waits for the database, here one that never answers, and is finished
@@ -1015,53 +1244,11 @@ mod tests {
             .acquire_timeout(Duration::from_secs(60))
             .connect_lazy(&format!("postgres://u:p@127.0.0.1:{port}/d"))
             .expect("lazy pool");
-        let audit = crate::audit::Audit::start(pool.clone());
-        let app_log = crate::admin::applog::AppLog::start(pool.clone());
-        let voice = Arc::new(Voice::new(
-            pool,
-            [0; 32],
-            String::new(),
-            String::new(),
-            String::new(),
-            false,
-            audit,
-            app_log,
-        ));
-        voice.lock().st.states.insert(
-            "target".into(),
-            super::super::state::VoiceState {
-                user_id: "target".into(),
-                channel_id: "c".into(),
-                server_id: "s".into(),
-                username: String::new(),
-                display_name: String::new(),
-                avatar_url: String::new(),
-                is_muted: false,
-                is_deafened: false,
-                is_streaming: false,
-                is_server_muted: false,
-                is_server_deafened: false,
-                last_activity: Instant::now(),
-                joined_at: SystemTime::now() - Duration::from_secs(120),
-                usage_session_id: "session".into(),
-                channel_generation: 0,
-                livekit_instance_id: "i".into(),
-                livekit_is_cloud: true,
-                force_moved: false,
-                session: 1,
-            },
-        );
-        let active = || OPERATIONS.state().active;
-        let until = async |want: usize| {
-            for _ in 0..200 {
-                if active() == want {
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            false
-        };
-        assert_eq!(active(), 0);
+        let voice = voice(pool);
+        voice.lock().st.states.insert("target".into(), session());
+        let _counted = COUNTED.lock().await;
+        // What the test before left behind ends with its runtime.
+        assert!(active_is(0).await);
         let v = voice.clone();
         let join = async move { drop(v.join("u", "u", "", "", "c", false, false).await) };
         let v = voice.clone();
@@ -1079,13 +1266,13 @@ mod tests {
         ];
         for (name, root) in roots {
             let task = tokio::spawn(root);
-            assert!(until(1).await, "{name} is not counted while it runs");
+            assert!(active_is(1).await, "{name} is not counted while it runs");
             task.abort();
-            assert!(until(0).await, "{name} is still counted after its end");
+            assert!(active_is(0).await, "{name} is still counted after its end");
         }
         voice.leave("target", true).await;
         // The LiveKit removal and the usage credit.
-        assert_eq!(active(), 2);
+        assert_eq!(OPERATIONS.state().active, 2);
     }
 
     /// Before the stop nothing is refused, and the wait returns at once

@@ -175,7 +175,7 @@ impl std::fmt::Display for TwirpError {
 }
 
 impl TwirpError {
-    fn transport(msg: impl Into<String>) -> TwirpError {
+    pub(super) fn transport(msg: impl Into<String>) -> TwirpError {
         TwirpError {
             code: "internal".into(),
             msg: msg.into(),

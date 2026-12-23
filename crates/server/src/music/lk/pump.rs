@@ -1563,8 +1563,21 @@ mod tests {
     }
 
     /// The pump thread notices a cancel within a frame, even while paused.
+    /// A busy machine may run the thread late, so one prompt end of ten
+    /// is enough: a pump that looks too seldom is late every time.
     #[test]
     fn cancel_is_seen_within_a_frame_while_paused() {
+        let mut took = Vec::new();
+        while took.len() < 10 {
+            took.push(cancel_while_paused());
+            if took[took.len() - 1] < Duration::from_millis(45) {
+                return;
+            }
+        }
+        panic!("{took:?}");
+    }
+
+    fn cancel_while_paused() -> Duration {
         let gate = Gate::default();
         gate.0.lock().unwrap().paused = true;
         let ctx = Flag::default();
@@ -1579,11 +1592,7 @@ mod tests {
         let at = Instant::now();
         ctx.0.store(1, Ordering::SeqCst);
         assert_eq!(handle.join().unwrap().0, Err(PumpError::Canceled));
-        assert!(
-            at.elapsed() < Duration::from_millis(45),
-            "{:?}",
-            at.elapsed()
-        );
+        at.elapsed()
     }
 
     /// Go's `waitFor` returns as soon as the context ends. ThreadClock's

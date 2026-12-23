@@ -136,10 +136,13 @@ async fn pins_by_channel(conn: &mut PgConnection, channel: &str) -> Result<Vec<P
 
 /// pinService.allowedViewers: nobody when the audience cannot be resolved.
 /// A failed permission read is the record Go writes; a failed channel fetch
-/// is silent, as in Go.
-async fn pin_viewers(conn: &mut PgConnection, channel: &str) -> Vec<String> {
+/// is silent, as in Go. Under services.BroadcastContext, on a connection of
+/// its own: a statement it gives up on holds nobody else up.
+async fn pin_viewers(pool: &sqlx::PgPool, channel: &str) -> Vec<String> {
     use crate::hub::publish::ViewersError;
-    match crate::hub::publish::channel_readers_on(conn, channel).await {
+    let late = ViewersError::Resolve("context deadline exceeded".into());
+    let read = crate::hub::publish::channel_readers(pool, channel);
+    match crate::db::by(crate::db::broadcast_deadline(), late, read).await {
         Ok(viewers) => viewers,
         Err(ViewersError::Resolve(text)) => {
             crate::logx::Rec::error("service.pin", "bulk permission resolve failed")
@@ -277,7 +280,8 @@ impl Messages {
         };
         let json = pin.to_json();
         // pinService.allowedViewers: the online members who can read it.
-        let viewers = pin_viewers(&mut conn, channel).await;
+        drop(conn);
+        let viewers = pin_viewers(&self.pool, channel).await;
         crate::hub::publish::to_users(
             &viewers,
             crate::hub::Frame {
@@ -320,7 +324,8 @@ impl Messages {
             .str("channel_id", channel)
             .str("message_id", message)
             .finish();
-        let viewers = pin_viewers(&mut conn, channel).await;
+        drop(conn);
+        let viewers = pin_viewers(&self.pool, channel).await;
         crate::hub::publish::to_users(
             &viewers,
             crate::hub::Frame {
@@ -398,4 +403,18 @@ pub fn unpin(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Err(e) => goresp::error(&e, &ctx.request_id),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The listeners of a pin are looked up under BroadcastContext.
+    #[tokio::test]
+    async fn the_listeners_of_a_pin_have_a_limit() {
+        let (viewers, took) = crate::db::tests::unanswered(async |pool: sqlx::PgPool| {
+            super::pin_viewers(&pool, "c").await
+        })
+        .await;
+        assert!(viewers.is_empty());
+        assert!(took.as_secs() <= 6, "{took:?}");
+    }
 }

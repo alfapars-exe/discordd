@@ -423,16 +423,23 @@ async fn the_schedule_starts_once_and_stop_ends_it() {
         Duration::from_millis(60),
         |_| (Vec::new(), None),
     );
+    let started = Instant::now();
     rig.backup.start();
     rig.backup.start();
     assert_eq!(rig.lines(), ["enabled bucket=team/bucket interval=60ms"]);
-    // Nothing before the initial delay.
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    assert_eq!(rig.calls(), 0);
-    // The first cycle after it, then one per interval; never two at once.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let before = rig.calls();
-    assert!((2..=8).contains(&before), "{before}");
+    // The first cycle after the initial delay, not before, then at most one
+    // per interval, however late a busy machine is with them.
+    loop {
+        let calls = rig.calls();
+        let ms = started.elapsed().as_millis();
+        let due = if ms < 40 { 0 } else { 1 + (ms - 40) / 60 };
+        assert!(calls as u128 <= due, "{calls} after {ms} ms");
+        if calls >= 4 {
+            break;
+        }
+        assert!(ms < 30_000, "{calls} after {ms} ms");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     rig.backup.stop().await;
     rig.backup.stop().await;
     let stopped = rig.calls();

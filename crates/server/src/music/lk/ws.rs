@@ -1928,7 +1928,15 @@ mod tests {
                 }
             };
             let got = fake.await.unwrap();
-            let got: Vec<String> = got.iter().map(|g| mask(g, &port, None)).collect();
+            // Only a request head names the port; the digits can also turn up in
+            // the bytes written as hex.
+            let got: Vec<String> = got
+                .into_iter()
+                .map(|g| match g.starts_with("head ") {
+                    true => mask(&g, &port, None),
+                    false => g,
+                })
+                .collect();
             assert_eq!(got, sc.got, "{}", sc.name);
             let result = mask(&result, &port, None);
             if sc.name == "proxy-closed" {

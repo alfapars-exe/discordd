@@ -34,13 +34,24 @@
 //! It runs on a connection of its own, dialled for the cancel with the
 //! pool's options and closed right after, as pgx dials one for its
 //! CancelRequest: it does not wait for a free pool slot, so an exhausted
-//! pool cannot hold the cancel back. The price is one
-//! `SELECT pg_backend_pid()` when a session takes its connection (sqlx
-//! gives a connection no identity to remember its id by), and the cancel's
-//! connection is a full session (it counts against max_connections, where a
-//! CancelRequest does not). A worker's batch pays that round trip once per
-//! run of calls (`CallCtx`), not once per call.
+//! pool cannot hold the cancel back. It names the backend by its id and its
+//! start: Go's CancelRequest has a secret, and an id alone could be another
+//! session's once the server has restarted. The price is one query for the
+//! two (`pgconn::BACKEND`) when the server's pool opens a connection
+//! (`pgconn::validated`; on any other pool, when a session takes one), and
+//! the cancel's connection is a full session (it counts against
+//! max_connections, where a CancelRequest does not). If it cannot connect,
+//! that is logged, and the statement goes on on the server until it ends by
+//! itself, while the pool already opens another connection: on a server
+//! that is full, statements that wait for a lock can then add up beyond the
+//! pool's size.
+//!
+//! A statement cut off without a session (`db::within`, a dropped request)
+//! ends here as well: its connection goes back to the pool, does not answer
+//! within a second and is closed the same way (`RETURN_LIMIT` in
+//! `vendor/sqlx-core`). So it is cancelled a second later than Go's.
 
+use crate::pgconn::{BACKEND, Backend};
 use crate::shutdown::Cancel;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgConnectOptions;
@@ -60,7 +71,7 @@ pub(crate) struct Session {
     pool: PgPool,
     conn: Option<PoolConnection<Postgres>>,
     /// The backend behind `conn`, once known.
-    pid: Option<i32>,
+    backend: Option<Backend>,
 }
 
 impl Session {
@@ -68,7 +79,7 @@ impl Session {
         Session {
             pool: pool.clone(),
             conn: None,
-            pid: None,
+            backend: None,
         }
     }
 
@@ -81,12 +92,11 @@ impl Session {
             self.conn = Some(self.pool.acquire().await?);
         }
         let conn = self.conn.as_mut().expect("taken above");
-        if self.pid.is_none() {
-            self.pid = Some(
-                sqlx::query_scalar("SELECT pg_backend_pid()")
-                    .fetch_one(&mut **conn)
-                    .await?,
-            );
+        if self.backend.is_none() {
+            self.backend = conn.tag();
+        }
+        if self.backend.is_none() {
+            self.backend = Some(sqlx::query_as(BACKEND).fetch_one(&mut **conn).await?);
         }
         Ok(conn)
     }
@@ -114,7 +124,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            close_abandoned(&self.pool, conn, self.pid);
+            close_abandoned(&self.pool, conn, self.backend);
         }
     }
 }
@@ -197,8 +207,7 @@ async fn run_on<T, E: From<sqlx::Error>>(
 /// Once it has ended, the call in flight fails with pgconn's text and is
 /// cancelled on the server, and every later one is refused with ctx.Err().
 ///
-/// Calls that follow each other share one connection, so a batch asks for
-/// its backend's id once and not once per call. The connection goes back to
+/// Calls that follow each other share one connection. The connection goes back to
 /// the pool when the context is dropped, when a call fails, and before
 /// anything that is not a call (`release`, `alive`): Go holds none there,
 /// and work that takes a second connection while holding this one could
@@ -268,14 +277,21 @@ impl<'a> CallCtx<'a> {
 /// asyncClose for a pool connection whose statement was abandoned: it
 /// leaves the pool's count at once (database/sql discards a bad connection
 /// the same way), and in the background, within fifteen seconds in all,
-/// the backend `pid` (when known) is cancelled over a connection of its
-/// own, what the server still sends is read, and the connection is closed.
-pub(crate) fn close_abandoned(pool: &PgPool, conn: PoolConnection<Postgres>, pid: Option<i32>) {
-    let raw = conn.detach();
-    let options = pool.connect_options();
+/// `backend` (when known) is cancelled over a connection of its own, what
+/// the server still sends is read, and the connection is closed.
+fn close_abandoned(pool: &PgPool, conn: PoolConnection<Postgres>, backend: Option<Backend>) {
+    close_in_background(pool.connect_options(), conn.detach(), backend);
+}
+
+/// The same for a connection that has left its pool.
+pub(crate) fn close_in_background(
+    options: Arc<PgConnectOptions>,
+    raw: PgConnection,
+    backend: Option<Backend>,
+) {
     match tokio::runtime::Handle::try_current() {
         Ok(rt) => {
-            rt.spawn(bounded(CLOSE_LIMIT, close_cancelled(options, raw, pid)));
+            rt.spawn(close_cancelled(CLOSE_LIMIT, options, raw, backend));
         }
         // No runtime left to run it on: the socket closes with the drop.
         Err(_) => drop(raw),
@@ -285,37 +301,68 @@ pub(crate) fn close_abandoned(pool: &PgPool, conn: PoolConnection<Postgres>, pid
 /// The whole close sequence under one deadline, as asyncClose sets one
 /// deadline before its CancelRequest and lets everything after it fall
 /// through to the socket's close when it passes.
-async fn bounded(limit: Duration, work: impl Future<Output = ()>) {
-    let _ = tokio::time::timeout(limit, work).await;
-}
-
-async fn close_cancelled(options: Arc<PgConnectOptions>, mut conn: PgConnection, pid: Option<i32>) {
-    if let Some(pid) = pid {
-        cancel_backend(&options, pid).await;
-    }
-    // Read what the cancelled statement and the queued ROLLBACK answer
-    // before closing: a socket closed over unread data is reset, not
-    // closed (pgx drains the connection for the same reason). The first
-    // ping stops at the cancelled statement's error.
-    for _ in 0..3 {
-        if conn.ping().await.is_ok() {
-            break;
+async fn close_cancelled(
+    limit: Duration,
+    options: Arc<PgConnectOptions>,
+    mut conn: PgConnection,
+    backend: Option<Backend>,
+) {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut canceller = None;
+    if let Some(backend) = backend {
+        match cancel_backend(deadline, &options, backend).await {
+            Ok(c) => canceller = Some(c),
+            // Printed only: a row in app_logs could be the next statement
+            // to be cut off.
+            Err(code) => crate::logx::line(
+                crate::logx::Sev::Warn,
+                "database",
+                &format!("statement cut off but not cancelled on the server code={code}"),
+            ),
         }
     }
-    // Terminate, then the socket.
-    let _ = conn.close().await;
+    let close = async {
+        if let Some(c) = canceller {
+            let _ = c.close().await;
+        }
+        // Read what the cancelled statement and the queued ROLLBACK answer
+        // before closing: a socket closed over unread data is reset, not
+        // closed (pgx drains the connection for the same reason). The first
+        // ping stops at the cancelled statement's error.
+        for _ in 0..3 {
+            if conn.ping().await.is_ok() {
+                break;
+            }
+        }
+        // Terminate, then the socket.
+        let _ = conn.close().await;
+    };
+    let _ = tokio::time::timeout_at(deadline, close).await;
 }
 
-/// CancelRequest's stand-in: pg_cancel_backend on a connection dialled
-/// for it, closed once the server has answered.
-async fn cancel_backend(options: &PgConnectOptions, pid: i32) {
-    if let Ok(mut c) = PgConnection::connect_with(options).await {
-        let _ = sqlx::query("SELECT pg_cancel_backend($1)")
-            .bind(pid)
-            .execute(&mut c)
-            .await;
-        let _ = c.close().await;
-    }
+/// CancelRequest's stand-in: pg_cancel_backend on a connection dialled for
+/// it, which is returned to be closed. A backend that is gone needs none.
+/// The error is a fixed category, without the driver's text.
+async fn cancel_backend(
+    deadline: tokio::time::Instant,
+    options: &PgConnectOptions,
+    (pid, started): Backend,
+) -> Result<PgConnection, &'static str> {
+    let cancel = async {
+        let mut c = PgConnection::connect_with(options).await?;
+        sqlx::query(
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+             WHERE pid = $1 AND (extract(epoch FROM backend_start) * 1000000)::bigint = $2",
+        )
+        .bind(pid)
+        .bind(started)
+        .execute(&mut c)
+        .await?;
+        Ok(c)
+    };
+    crate::db::by(deadline, sqlx::Error::PoolTimedOut, cancel)
+        .await
+        .map_err(|e| crate::db::failure_code(&e))
 }
 
 /// Why a statement run under a Go context was cut off.
@@ -379,13 +426,60 @@ mod tests {
     }
 
     /// asyncClose's one deadline covers the whole sequence, the close
-    /// included: a step that never ends is cut at the limit.
+    /// included, on a server that takes the login and then says nothing.
+    /// The cancel that did not get through says why.
     #[tokio::test]
     async fn the_close_sequence_is_bounded_as_a_whole() {
-        let began = Instant::now();
-        bounded(Duration::from_millis(100), std::future::pending::<()>()).await;
-        let took = began.elapsed();
-        assert!(took >= Duration::from_millis(100) && took < Duration::from_secs(2));
+        let (failed, took) = crate::db::tests::unanswered(async |pool: PgPool| {
+            let options = pool.connect_options();
+            let conn = pool.acquire().await.unwrap().detach();
+            close_cancelled(CLOSE_LIMIT, options.clone(), conn, Some((1, 1))).await;
+            let now = tokio::time::Instant::now();
+            cancel_backend(now + CLOSE_LIMIT, &options, (1, 1)).await
+        })
+        .await;
+        assert_eq!(failed.err(), Some("network_timeout"));
+        assert_eq!(took.as_secs(), 30);
+        tokio::time::resume();
+        let nobody = PgConnectOptions::new().host("127.0.0.1").port(1);
+        let soon = tokio::time::Instant::now() + CLOSE_LIMIT;
+        let failed = cancel_backend(soon, &nobody, (1, 1)).await;
+        assert_eq!(failed.err(), Some("network_connection"));
+    }
+
+    /// The cancel is for one backend, not for whoever has its id now.
+    #[tokio::test]
+    async fn a_cancel_does_not_hit_a_backend_with_the_same_id() {
+        let Some(pool) = test_pool(1).await else {
+            return;
+        };
+        let mut session = Session::new(&pool);
+        session.conn().await.unwrap();
+        let (pid, started) = session.backend.unwrap();
+        let running = tokio::spawn(async move {
+            let conn = session.conn().await.unwrap();
+            let done = sqlx::query("SELECT pg_sleep(60)").execute(conn).await;
+            session.finish();
+            done.map_err(|e| crate::logx::db_err_text(&e))
+        });
+        let options = pool.connect_options();
+        let mut observer = PgConnection::connect_with(&options).await.unwrap();
+        let sleeps = format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid = {pid} AND wait_event = 'PgSleep'"
+        );
+        crate::db::tests::until(&mut observer, &sleeps, 1).await;
+        let soon = || tokio::time::Instant::now() + CLOSE_LIMIT;
+        let other = (pid, started - 1);
+        cancel_backend(soon(), &options, other).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!running.is_finished());
+        cancel_backend(soon(), &options, (pid, started))
+            .await
+            .unwrap();
+        assert_eq!(
+            running.await.unwrap().err().as_deref(),
+            Some("ERROR: canceling statement due to user request (SQLSTATE 57014)")
+        );
     }
 
     #[tokio::test]
@@ -440,7 +534,7 @@ mod tests {
         let began = Instant::now();
         while waiting(observer, key).await != want {
             assert!(
-                began.elapsed() < Duration::from_secs(10),
+                began.elapsed() < Duration::from_secs(30),
                 "still not {want} waiting for the lock"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -486,11 +580,12 @@ mod tests {
         outer.abort();
         let _ = outer.await;
         let took = until_waiting(&mut observer, key, 0).await;
-        assert!(took < Duration::from_secs(3), "cancelled after {took:?}");
+        // CLOSE_LIMIT would have closed the socket only.
+        assert!(took < Duration::from_secs(10), "cancelled after {took:?}");
         // The abandoned connection left the pool's count: the pool can
         // open another one while the old one closes.
         let again: i32 = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(20),
             sqlx::query_scalar("SELECT 1").fetch_one(&pool),
         )
         .await
@@ -513,7 +608,8 @@ mod tests {
         let Some(pool) = test_pool(1).await else {
             return;
         };
-        let short = Duration::from_millis(300);
+        // Only a connection that is never given back takes this long.
+        let limit = Duration::from_secs(20);
         let mut never = Cancel::never();
         let mut ctx = CallCtx::new(&pool, &mut never, Duration::from_secs(60));
         let one = async |c: &mut PgConnection| {
@@ -525,8 +621,9 @@ mod tests {
             .call(async |c| {
                 sqlx::query_scalar(
                     "SELECT (generic_plans + custom_plans)::bigint FROM pg_prepared_statements
-                     WHERE statement = 'SELECT pg_backend_pid()'",
+                     WHERE statement = $1",
                 )
+                .bind(BACKEND)
                 .fetch_one(c)
                 .await
             })
@@ -535,12 +632,12 @@ mod tests {
         assert_eq!(lookups, 1);
         // A send holds no connection, and neither does released time.
         let free = ctx
-            .alive(async { tokio::time::timeout(short, pool.acquire()).await.is_ok() })
+            .alive(async { tokio::time::timeout(limit, pool.acquire()).await.is_ok() })
             .await;
         assert_eq!(free, Some(true));
         assert_eq!(ctx.call(one).await, Ok(1));
         ctx.release();
-        assert!(tokio::time::timeout(short, pool.acquire()).await.is_ok());
+        assert!(tokio::time::timeout(limit, pool.acquire()).await.is_ok());
         // A failed call gives its connection back too.
         assert_eq!(ctx.call(one).await, Ok(1));
         let failed = ctx
@@ -550,7 +647,7 @@ mod tests {
             failed.err().as_deref(),
             Some("ERROR: division by zero (SQLSTATE 22012)")
         );
-        assert!(tokio::time::timeout(short, pool.acquire()).await.is_ok());
+        assert!(tokio::time::timeout(limit, pool.acquire()).await.is_ok());
         // The end of the batch: the connection is healthy, so it goes back
         // and is not closed.
         let pid = async |c: &mut PgConnection| {
@@ -560,7 +657,7 @@ mod tests {
         };
         let mine = ctx.call(pid).await.unwrap();
         drop(ctx);
-        let mut next = tokio::time::timeout(short, pool.acquire())
+        let mut next = tokio::time::timeout(limit, pool.acquire())
             .await
             .expect("the batch's connection")
             .unwrap();

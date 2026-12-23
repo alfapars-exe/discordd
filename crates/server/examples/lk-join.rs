@@ -127,6 +127,8 @@ mod permcache;
 mod pgconfig;
 #[path = "../src/pgconn.rs"]
 mod pgconn;
+#[path = "../src/pgroots.rs"]
+mod pgroots;
 #[path = "../src/pprof.rs"]
 mod pprof;
 #[path = "../src/ratelimit.rs"]
