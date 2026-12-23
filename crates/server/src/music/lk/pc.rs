@@ -1562,15 +1562,22 @@ mod tests {
     /// as Go's is not (`tcp-passive sdk`; pion told to use TCP does).
     #[tokio::test]
     async fn passive_tcp_is_not_dialled_like_go() {
+        let ip = {
+            use std::io::ErrorKind::{HostUnreachable, NetworkUnreachable};
+            let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            // Sends nothing: the local address of the default route.
+            match s.connect("192.0.2.1:9") {
+                Ok(()) => s.local_addr().unwrap().ip(),
+                Err(e) if matches!(e.kind(), NetworkUnreachable | HostUnreachable) => {
+                    println!("skipped: no default route, so no routable address here ({e})");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         let (peer, _) = transport().await;
         peer.pc().create_data_channel("x", None).await.unwrap();
         let offer = peer.pc.create_offer(None).await.unwrap();
-        let ip = {
-            let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-            // Sends nothing: the local address of the default route.
-            s.connect("192.0.2.1:9").unwrap();
-            s.local_addr().unwrap().ip()
-        };
         let l = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
         let port = l.local_addr().unwrap().port();
         let (t, _) = transport().await;
