@@ -8,8 +8,14 @@
 import { useTranslation } from "react-i18next";
 import { useUIStore } from "../../stores/uiStore";
 import { useMobileStore } from "../../stores/mobileStore";
+import { useChannelStore } from "../../stores/channelStore";
 import HeaderInboxButtons from "../inbox/HeaderInboxButtons";
 import { UI_SHELL_V2 } from "../../utils/uiShell";
+import { SHELL_REDESIGN } from "../../utils/uiRedesign";
+
+// In the redesign the bottom tab bar carries the drawer, inbox and
+// notifications, so the header keeps only the title and the members toggle.
+const TAB_BAR = SHELL_REDESIGN;
 
 function MobileHeader() {
   const { t } = useTranslation("common");
@@ -27,6 +33,13 @@ function MobileHeader() {
 
   const panel = activePanelId ? panels[activePanelId] : null;
   const activeTab = UI_SHELL_V2 ? destination : panel?.tabs.find((tab) => tab.id === panel.activeTabId);
+  // A channel opened from its address before the channel list arrived carries an empty label;
+  // read the live name so the title fills in (and follows renames).
+  const serverId = activeTab?.serverInfo?.serverId;
+  const channelId = activeTab?.channelId;
+  const liveName = useChannelStore((s) => serverId
+    ? s.categoriesByServer[serverId]?.flatMap((group) => group.channels).find((channel) => channel.id === channelId)?.name
+    : undefined);
 
   function getTabIcon(): string {
     if (!activeTab) return "#";
@@ -46,7 +59,7 @@ function MobileHeader() {
 
   return (
     <div className="mobile-header">
-      <button
+      {!TAB_BAR && <button
         className="mobile-header-btn"
         onClick={leftDrawerOpen ? closeLeftDrawer : openLeftDrawer}
         title={t(leftDrawerOpen ? "closeSidebar" : "openSidebar")}
@@ -59,15 +72,15 @@ function MobileHeader() {
           <line x1="3" y1="12" x2="21" y2="12" />
           <line x1="3" y1="18" x2="21" y2="18" />
         </svg>
-      </button>
+      </button>}
 
       <div className="mobile-header-title">
         <span className="mobile-header-hash">{getTabIcon()}</span>
-        <span>{activeTab?.label ?? t("channels")}</span>
+        <span>{liveName || (activeTab?.label ?? t("channels"))}</span>
       </div>
 
       {/* Inbox + notifications — full-width sheet under the header */}
-      <HeaderInboxButtons variant="mobile" />
+      {!TAB_BAR && <HeaderInboxButtons variant="mobile" />}
 
       {/* Members drawer toggle */}
       {(!UI_SHELL_V2 || destination.serverInfo) && <button

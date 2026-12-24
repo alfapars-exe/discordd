@@ -48,9 +48,10 @@ RUN --mount=type=secret,id=SENTRY_AUTH_TOKEN \
 # with "undefined reference to readdir64" if we stay on Alpine.
 # server/go.mod declares `go 1.26` (dependabot 0067570); pinning the exact
 # builder tag avoids a moving GOTOOLCHAIN=auto download during the build.
-# 1.27.4 includes the crypto/x509 fix for GO-2026-6809/CVE-2026-111943;
-# CI also checks the supported Go 1.26 line at its patched 1.26.11 release.
-FROM golang:1.27.4-bookworm AS backend
+# 1.27.5 includes the crypto/x509 fix for GO-2026-6809/CVE-2026-111943 and the
+# net/http fixes for GO-2026-7052 and CVE-2026-97044..97049;
+# CI also checks the supported Go 1.26 line at its patched 1.26.12 release.
+FROM golang:1.27.5-bookworm AS backend
 WORKDIR /app
 
 # Module cache layer: download what's already in go.sum. We don't run
@@ -130,6 +131,10 @@ ARG HF_HUB_VERSION=1.26.0
 # should pin to a digest (debian:bookworm-slim@sha256:...).
 RUN set -eux; \
     apt-get update; \
+    # Take Debian security fixes for packages already in the base image
+    # (util-linux, glibc, shadow, zlib, dbus, PAM, ...): the bookworm-slim
+    # tag lags the security archive, and the image scan fails on fixed CVEs.
+    apt-get upgrade -y --no-install-recommends; \
     # sqlite3 CLI is consumed by the backup service for `VACUUM INTO`
     # (the snapshot must be a single, page-aligned file independent of
     # any WAL sidecar). python3-pip is needed to install the hf CLI.

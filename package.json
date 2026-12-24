@@ -95,5 +95,8 @@
       "icon": "icons/icon.icns",
       "category": "public.app-category.social-networking"
     }
+  },
+  "overrides": {
+    "tar": "^8.1.9"
   }
 }

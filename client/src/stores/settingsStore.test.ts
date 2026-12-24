@@ -244,3 +244,23 @@ describe("settingsStore — avatarAnimation", () => {
     expect(second.useSettingsStore.getState().avatarAnimation).toBe("always");
   });
 });
+
+describe("redesign-only themes outside redesign builds", () => {
+  it("ignores a synced or stored Graphite choice when the flag is off", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_UI_REDESIGN", "");
+    localStorage.setItem("mqvi_theme", "graphite");
+    try {
+      const { useSettingsStore: store } = await import("./settingsStore");
+      expect(store.getState().themeId).toBe("midnight");
+      store.getState().applyFromServer("graphite");
+      expect(store.getState().themeId).toBe("midnight");
+      store.getState().applyFromServer("ocean");
+      expect(store.getState().themeId).toBe("ocean");
+    } finally {
+      localStorage.removeItem("mqvi_theme");
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+});
