@@ -21,6 +21,7 @@ import { toBase64 } from "./signalProtocol";
 import * as e2eeApi from "../api/e2ee";
 import { getAuthSessionSnapshot } from "../api/authSessionEvents";
 import { PREKEY_BATCH_SIZE, PREKEY_LOW_THRESHOLD } from "./types";
+import { getDesktopApi } from "../platform/desktop";
 
 type AuthScope = { ownerId: string; generation: number };
 
@@ -417,8 +418,8 @@ export async function clearDevice(): Promise<void> {
 function getDefaultDeviceName(): string {
   const ua = navigator.userAgent;
 
-  // Electron?
-  if ("electronAPI" in window) {
+  // Desktop shell?
+  if (getDesktopApi()) {
     if (ua.includes("Windows")) return "HiChat! Desktop - Windows";
     if (ua.includes("Mac")) return "HiChat! Desktop - macOS";
     if (ua.includes("Linux")) return "HiChat! Desktop - Linux";

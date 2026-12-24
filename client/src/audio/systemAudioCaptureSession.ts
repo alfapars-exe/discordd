@@ -2,13 +2,14 @@ import {resolvePublicAssetBase}from "./publicAssetBase";
 import {isNativeApp}from "../utils/constants";
 export function systemAudioWorkletURL(href:string,native:boolean,base:string){return new URL(resolvePublicAssetBase("pcm-feeder-processor.js",native,base),href).href;}
 import {getAuthSessionSnapshot,subscribeAuthGenerationChanges,subscribeAuthOwnerChanges}from "../api/authSessionEvents";
+import { getDesktopApi } from "../platform/desktop";
 export type SystemAudioState={phase:"idle"|"starting"|"ready"|"failed";reason?:string};
 type Options={kind:"guild"|"p2p"|"group";source:string;current:()=>boolean;subscribeCurrent?:(retire:()=>void)=>()=>void;state?:(status:SystemAudioState)=>void};
 type Header={sampleRate:number;channels:number;bitsPerSample:number;formatTag:number};
 /** Existing WASAPI PCM→worklet path, owned by one exact capture lease. */
 export class SystemAudioCaptureSession {
  private options:Options;private auth=JSON.stringify(getAuthSessionSnapshot());private disposed=false;private lease:string|null=null;
- private api=window.electronAPI;private cleanups:Array<()=>void>=[];private unsubscribe:(()=>void)|null=null;
+ private api=getDesktopApi();private cleanups:Array<()=>void>=[];private unsubscribe:(()=>void)|null=null;
  private context:AudioContext|null=null;private worklet:AudioWorkletNode|null=null;private destination:MediaStreamAudioDestinationNode|null=null;private track:MediaStreamTrack|null=null;
  private timer:number|undefined;private started=false;private settled=false;private headerStarted=false;private backlog=0;
  private readyResolve:((track:MediaStreamTrack)=>void)|null=null;private readyReject:((error:Error)=>void)|null=null;

@@ -5,7 +5,7 @@ import { create } from "zustand";
 
 const mocks = vi.hoisted(() => ({ login: vi.fn(), clear: vi.fn() }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }), initReactI18next: { type: "3rdParty", init: () => {} } }));
-vi.mock("../../utils/constants", () => ({ isElectron: () => false, isNativeApp: () => false, SERVER_URL: "https://test.invalid" }));
+vi.mock("../../utils/constants", () => ({ isElectron: () => false, isDesktopShell: () => false, isNativeApp: () => false, SERVER_URL: "https://test.invalid" }));
 vi.mock("../../hooks/useServerWakeUp", () => ({ useServerWakeUp: () => ({ state: { phase: "idle" }, reset: vi.fn() }) }));
 vi.mock("../../stores/authStore", () => ({ useAuthStore: create(() => ({ login: mocks.login, applyLoginResponse: vi.fn(), isLoading: false, error: null, mfaRequired: false, accountDisabled: false, clearError: mocks.clear })) }));
 import { useAuthStore } from "../../stores/authStore";

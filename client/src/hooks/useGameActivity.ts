@@ -6,6 +6,7 @@ import { useGameActivityStore } from "../stores/gameActivityStore";
 import type { ConnectionStatus } from "./useWebSocket";
 import { isGameActivityId, isGameActivityName } from "../utils/gameActivity";
 import { isGameActivitySourceBlocked, subscribeGameActivityMutations } from "../utils/gameActivityMutation";
+import { getDesktopApi } from "../platform/desktop";
 
 /** Publishes only the native, consent-filtered cache; never triggers process scans. */
 export function useGameActivity({ sendWS, connectionStatus }: { sendWS: (op: string, data?: unknown) => void; connectionStatus: ConnectionStatus }) {
@@ -41,13 +42,14 @@ export function useGameActivity({ sendWS, connectionStatus }: { sendWS: (op: str
     const poll = async () => {
       if (inFlight || !current()) return;
       const preferences = usePreferencesStore.getState();
+      const api = getDesktopApi();
       if (!allowed || invisible || preferences.accountId !== userId || !preferences.isLoaded
         || preferences.get<{ shareGameActivity?: boolean }>("privacy")?.shareGameActivity !== true
-        || useAuthStore.getState().manualStatus === "offline" || !window.electronAPI?.getRegisteredGameActivity) { send(null); return; }
+        || useAuthStore.getState().manualStatus === "offline" || !api?.getRegisteredGameActivity) { send(null); return; }
       inFlight = true;
       const mutation = mutationVersion;
       try {
-        const snapshot = await window.electronAPI.getRegisteredGameActivity();
+        const snapshot = await api.getRegisteredGameActivity();
         if (!current() || mutation !== mutationVersion) return;
         const game = snapshot?.enabled === true ? snapshot.game : null;
         // Copy an explicit projection: unknown native fields never enter a network frame.

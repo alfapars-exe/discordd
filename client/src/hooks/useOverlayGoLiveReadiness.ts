@@ -8,7 +8,7 @@ import { useChannelPermissionStore } from "../stores/channelPermissionStore";
 import { useChannelStore } from "../stores/channelStore";
 import { useServerStore } from "../stores/serverStore";
 import { acquireOverlayGoLiveLease } from "../stores/overlayGoLiveStore";
-import { canBrowserScreenShare, isElectron, isCapacitor } from "../utils/constants";
+import { canBrowserScreenShare, isDesktopShell, isCapacitor } from "../utils/constants";
 import { isNativeVoice } from "../utils/nativePlugins";
 import { hasPermission, Permissions, resolveChannelPermissions } from "../utils/permissions";
 
@@ -29,7 +29,7 @@ export function attachOverlayGoLiveRoom(room: Room, participant: LocalParticipan
   const update = () => {
     let eligible = false;
     const state = useVoiceStore.getState();
-    if (current() && serverId && channelId && isElectron() && !isCapacitor() && !isNativeVoice() && canBrowserScreenShare()
+    if (current() && serverId && channelId && isDesktopShell() && !isCapacitor() && !isNativeVoice() && canBrowserScreenShare()
       && state.voiceOverlayGoLive && !state.isStreaming && !state.isServerMuted
       && !reconnecting && room.state === ConnectionState.Connected && room.name === `${serverId}:${channelId}`
       && room.localParticipant === participant && participant.identity === scope.ownerId

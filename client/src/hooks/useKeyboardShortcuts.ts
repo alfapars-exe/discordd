@@ -24,7 +24,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useUIStore } from "../stores/uiStore";
 import { useVoiceStore } from "../stores/voiceStore";
-import { isElectron } from "../utils/constants";
+import { isDesktopShell } from "../utils/constants";
 import { resolveContextShortcutId, resolveDefaultShortcut, type VoiceShortcutId } from "../utils/shortcutRegistry";
 import { useShortcutCaptureStore } from "../stores/shortcutCaptureStore";
 import { useShortcutBindingsStore } from "../stores/shortcutBindingsStore";
@@ -32,6 +32,7 @@ import { openFocusedContextMenu } from "../utils/contextMenuShortcut";
 import type { NavigationShortcutId } from "../utils/shortcutNavigation";
 import type { ConversationShortcutId } from "../utils/conversationCommands";
 import { hasShortcutModalBoundary } from "../utils/shortcutModalBoundary";
+import { getDesktopApi } from "../platform/desktop";
 
 type KeyboardShortcutActions = {
   toggleMute: () => void;
@@ -76,9 +77,9 @@ export function useKeyboardShortcuts({ toggleMute, toggleDeafen, navigate, conve
   // ─── Electron global mute hotkey (works even when the window is unfocused) ───
   useEffect(() => {
     const collidesWithPTT = inputMode === "push_to_talk" && muteHotkey === pttKey;
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     const canRegister =
-      isElectron() &&
+      isDesktopShell() &&
       api?.registerMuteHotkeyShortcut !== undefined &&
       muteHotkeyEnabled &&
       muteHotkeyGlobal &&

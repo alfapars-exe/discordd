@@ -6,6 +6,7 @@ import { useVoiceStore } from "../stores/voiceStore";
 import { useShortcutCaptureStore } from "../stores/shortcutCaptureStore";
 import { useShortcutBindingsStore } from "../stores/shortcutBindingsStore";
 import { commandBinding, isShortcutEnabled, shortcutRegistry } from "../utils/shortcutRegistry";
+import { getDesktopApi } from "../platform/desktop";
 
 export const useOverlayShortcutStatus = create(() => ({ failed: false }));
 const command = shortcutRegistry.find((item) => item.id === "overlay-lock")!;
@@ -18,7 +19,7 @@ export function useOverlayShortcut(policyScope?: string, awaitPolicy?: () => Pro
   const ptt = useVoiceStore((state) => state.inputMode === "push_to_talk" ? state.pttKey : null);
   const mute = useVoiceStore((state) => state.muteHotkeyEnabled && state.muteHotkeyGlobal ? state.muteHotkey : null);
   useEffect(() => {
-    const configure = window.electronAPI?.setOverlayShortcut;
+    const configure = getDesktopApi()?.setOverlayShortcut;
     if (!configure) return;
     let current = true;
     const auth = getAuthSessionSnapshot();
@@ -43,5 +44,5 @@ export function useOverlayShortcut(policyScope?: string, awaitPolicy?: () => Pro
     }).catch(() => { if (current) useOverlayShortcutStatus.setState({ failed: true }); });
     return () => { current = false; };
   }, [enabled, capturing, bindings, ptt, mute, policyScope, awaitPolicy]);
-  useEffect(() => () => { void window.electronAPI?.setOverlayShortcut?.(null).catch(() => undefined); }, []);
+  useEffect(() => () => { void getDesktopApi()?.setOverlayShortcut?.(null).catch(() => undefined); }, []);
 }

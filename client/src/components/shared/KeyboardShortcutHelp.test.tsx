@@ -7,7 +7,7 @@ const fixture = vi.hoisted(() => ({ desktop: false, voice: { inputMode: "push_to
 const originalShow = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
 const originalClose = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "close");
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock("../../utils/constants", () => ({ isElectron: () => fixture.desktop }));
+vi.mock("../../utils/constants", () => ({ isElectron: () => fixture.desktop, isDesktopShell: () => fixture.desktop }));
 vi.mock("../../stores/voiceStore", () => ({ useVoiceStore: (select: (state: typeof fixture.voice) => unknown) => select(fixture.voice) }));
 vi.mock("../settings/ShortcutSettings", () => ({ default: () => null }));
 

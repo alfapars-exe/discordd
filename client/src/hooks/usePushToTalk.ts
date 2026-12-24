@@ -24,7 +24,7 @@ import type {LocalParticipant}from "livekit-client";
 import {bindNativePTT}from "../audio/nativePTT";
 import {captureAdmissionCurrent,subscribeCaptureAdmission}from "../audio/microphoneAdmission";
 import { useVoiceStore } from "../stores/voiceStore";
-import { isElectron } from "../utils/constants";
+import { isDesktopShell } from "../utils/constants";
 import { useShortcutCaptureStore } from "../stores/shortcutCaptureStore";
 
 type UsePushToTalkParams = {
@@ -52,7 +52,7 @@ export function usePushToTalk({ setMicEnabled,participant }: UsePushToTalkParams
 
   // Exact native source lease; cleanup cannot erase another call's listeners.
   useLayoutEffect(() => {
-    if(!isElectron()||inputMode!=="push_to_talk"||!currentVoiceChannelId||capturing)return;
+    if(!isDesktopShell()||inputMode!=="push_to_talk"||!currentVoiceChannelId||capturing)return;
     const source=crypto.randomUUID(),channel=currentVoiceChannelId,auth=JSON.stringify(getAuthSessionSnapshot());
     const scope={source,channel,auth};binding.current=scope;
     const current=()=>binding.current===scope&&JSON.stringify(getAuthSessionSnapshot())===auth&&useVoiceStore.getState().currentVoiceChannelId===channel&&(!participant||captureAdmissionCurrent(participant));
@@ -67,7 +67,7 @@ export function usePushToTalk({ setMicEnabled,participant }: UsePushToTalkParams
   // ─── Browser: document-level keydown/keyup (focus required) ───
   useEffect(() => {
     // Skip in Electron — global hook handles everything
-    if (isElectron()) return;
+    if (isDesktopShell()) return;
     if (inputMode !== "push_to_talk" || !currentVoiceChannelId || capturing) return;
 
     function isTextInput(el: Element | null): boolean {

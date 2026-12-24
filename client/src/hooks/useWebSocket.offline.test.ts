@@ -90,7 +90,7 @@ vi.mock("../stores/voiceStore", () => ({
 
 vi.mock("../utils/constants", () => ({
   API_BASE_URL: "/api", SERVER_URL: "",
-  isElectron: () => false, isCapacitor: () => false, isAppProtocolPage: () => false,
+  isElectron: () => false, isDesktopShell: () => false, isCapacitor: () => false, isAppProtocolPage: () => false,
   WS_URL: "ws://test.local/ws",
   WS_HEARTBEAT_INTERVAL: 30_000,
   WS_HEARTBEAT_MAX_MISS: 3,

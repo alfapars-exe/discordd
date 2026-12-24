@@ -12,7 +12,7 @@ vi.mock("../../stores/authStore", () => ({ useAuthStore: (select: (value: typeof
 vi.mock("../../stores/settingsStore", () => ({ useSettingsStore: (select: (value: typeof state.settings) => unknown) => select(state.settings) }));
 vi.mock("../../stores/memberStore", () => ({ useActiveMembers: () => [] }));
 vi.mock("../../hooks/useMediaQuery", () => ({ useIsMobile: () => state.mobile }));
-vi.mock("../../utils/constants", () => ({ isElectron: () => false }));
+vi.mock("../../utils/constants", () => ({ isElectron: () => false, isDesktopShell: () => false }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }), initReactI18next: { type: "3rdParty", init: () => {} } }));
 
 describe("searchable settings navigation", () => {

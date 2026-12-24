@@ -5,7 +5,7 @@ import { useShortcutBindingsStore } from "../../stores/shortcutBindingsStore";
 import ShortcutSettings from "../settings/ShortcutSettings";
 import { shortcutContextLabels } from "../../utils/shortcutContextLabels";
 import { useVoiceStore } from "../../stores/voiceStore";
-import { isElectron } from "../../utils/constants";
+import { isDesktopShell } from "../../utils/constants";
 import { formatKeyCode } from "../settings/voice/keyCodeLabel";
 
 /** Native modal dialog supplies focus containment, Escape and focus return. */
@@ -35,9 +35,9 @@ export default function KeyboardShortcutHelp({ onClose }: { onClose: () => void 
       <p>{t("shortcutVoiceCondition")}</p>
       <dl>
         <dt>{t("shortcutPTT")}</dt>
-        <dd>{inputMode === "push_to_talk" ? <><kbd>{formatKeyCode(pttKey)}</kbd> — {t(isElectron() ? "shortcutGlobalConfigured" : "shortcutFocusedScope")}</> : t("shortcutInactive")}</dd>
+        <dd>{inputMode === "push_to_talk" ? <><kbd>{formatKeyCode(pttKey)}</kbd> — {t(isDesktopShell() ? "shortcutGlobalConfigured" : "shortcutFocusedScope")}</> : t("shortcutInactive")}</dd>
         <dt>{t("shortcutDeviceMute")}</dt>
-        <dd>{muteEnabled ? <><kbd>{formatKeyCode(muteKey)}</kbd> — {t(isElectron() && muteGlobal ? "shortcutGlobalConfigured" : "shortcutFocusedScope")}</> : t("shortcutInactive")}</dd>
+        <dd>{muteEnabled ? <><kbd>{formatKeyCode(muteKey)}</kbd> — {t(isDesktopShell() && muteGlobal ? "shortcutGlobalConfigured" : "shortcutFocusedScope")}</> : t("shortcutInactive")}</dd>
       </dl>
     </section>
     <ShortcutSettings />
