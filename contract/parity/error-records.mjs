@@ -3,14 +3,18 @@
 // row. A fault is a table that is not there (renamed for the requests and
 // put back). The answer never has the cause; the record has Go's text of it.
 // Run once per server and diff.
-// Usage: node contract/parity/error-records.mjs <server-exe> <port> [all]
+// Usage: node contract/parity/error-records.mjs <server-exe> <port> [all [<regexp> [cold]]]
 // `all` breaks every table in turn under every request (about 100 x 170);
-// without it a short list of faults runs, one or more per module.
+// without it a short list of faults runs, one or more per module. A regular
+// expression keeps the "table | METHOD path" pairs it matches; the server is
+// then started again whenever a rate limit answers, so that every pair gets
+// its real answer (the app_logs rows are then not compared: the stop loses the
+// last batch). `cold` starts it before every request: nothing is cached.
 // Needs HICHAT_E2E_POSTGRES_DSN and HICHAT_E2E_PG_CONTAINER (harness.mjs).
 import { spawn } from "node:child_process";
 import { open } from "./harness.mjs";
 
-const [exe, port, mode] = process.argv.slice(2);
+const [exe, port, mode, only, cold] = process.argv.slice(2);
 const h = await open(exe, port, { env: { LOG_FORMAT: "json" } });
 const { q, users, as, call, log } = h;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -41,7 +45,7 @@ const far = "TIMESTAMPTZ '2099-03-01 00:00:00+00'";
 const ALL = (1 << 24) - 1;
 // Restored before every fault, so that a request finds the same rows
 // whatever the ones before it did.
-const fixture = [
+const fixture = "DELETE FROM group_dm_channels; DELETE FROM friendships;\n" + [
   `servers(id,name,owner_id,created_at) VALUES ('s1','One','${own}',${T}),('s2','Two','${own}',${T})`,
   `server_members(server_id,user_id,joined_at,position) VALUES ('s1','${own}',${T},0),('s1','${ann}',${T},0),('s1','${bob}',${T},0),('s2','${own}',${T},1),('s2','${ann}',${T},1)`,
   `roles(id,server_id,name,color,position,permissions,is_default,is_owner,mentionable,created_at) VALUES ('own1','s1','Owner','#fff',100,${ALL},0,1,0,${T}),('every1','s1','@everyone','#99AAB5',0,${ALL & ~1},1,0,0,${T}),('r1','s1','Mod','#fff',5,0,0,0,0,${T}),('own2','s2','Owner','#fff',100,${ALL},0,1,0,${T}),('every2','s2','@everyone','#99AAB5',0,${ALL & ~1},1,0,0,${T})`,
@@ -64,8 +68,9 @@ const fixture = [
   `friendships(id,user_id,friend_id,status) VALUES ('f1','${own}','${ann}','accepted'),('f2','${bob}','${own}','pending')`,
   `dm_channels(id,user1_id,user2_id,created_at,status) SELECT 'd1',least('${own}','${ann}'),greatest('${own}','${ann}'),${T},'accepted'`,
   `dm_messages(id,dm_channel_id,user_id,content,created_at) VALUES ('dm1','d1','${own}','hi',${T}),('dm2','d1','${ann}','yo',${T})`,
-  `group_dm_channels(id,owner_id,name,call_room_key) VALUES ('g1','${own}','G1','room-g1')`,
-  `group_dm_members(group_id,user_id) VALUES ('g1','${own}'),('g1','${ann}'),('g1','${bob}')`,
+  `group_dm_channels(id,owner_id,name,call_room_key) VALUES ('g1','${own}','G1','room-g1'),('g2','${own}','G2','room-g2')`,
+  `group_dm_members(group_id,user_id) VALUES ('g2','${own}'),('g1','${own}'),('g1','${ann}'),('g1','${bob}')`,
+  `group_dm_reads(group_id,user_id) VALUES ('g2','${own}'),('g1','${own}'),('g1','${ann}'),('g1','${bob}')`,
   `group_dm_messages(id,group_id,user_id,ciphertext,sender_device_id,key_epoch) VALUES ('gm1','g1','${own}','x','dev1',1),('gm2','g1','${ann}','y','dev2',1)`,
   `user_devices(id,user_id,device_id,display_name,identity_key,signing_key,signed_prekey,signed_prekey_id,signed_prekey_signature,registration_id,last_seen_at,created_at) VALUES ('ud1','${own}','dev1','D','aWs=','c2s=','c3Br',1,'c2ln',1,${T},${T})`,
   `device_one_time_prekeys(id,device_id,user_id,prekey_id,public_key,created_at) VALUES ('ot1','dev1','${own}',1,'cGs=',${T})`,
@@ -128,10 +133,10 @@ const requests = [
   ["GET /api/dms"], ["POST /api/dms", { user_id: ann }], ["POST /api/dms/self"], ["GET /api/dms/settings"], ["GET /api/dms/d1/messages"], ["GET /api/dms/d1/messages?around=dm1"], ["GET /api/dms/d1/events?after=0"], ["GET /api/dms/d1/pinned"], ["GET /api/dms/d1/search?q=hi"], ["GET /api/dms/d1/device-roster"],
   ["POST /api/dms/d1/messages", { content: "x" }, "dm_channels dm_messages users friendships dm_delivery_outbox dm_reads user_preferences", "ann own"], ["PATCH /api/dms/messages/dm1", { content: "h2" }], ["DELETE /api/dms/messages/dm1", undefined, "dm_messages dm_attachments dm_channels dm_delivery_outbox"], ["POST /api/dms/messages/dm1/pin"], ["DELETE /api/dms/messages/dm1/pin"], ["POST /api/dms/messages/dm1/reactions", { emoji: "ok" }], ["POST /api/dms/d1/read", { message_id: "dm2" }], ["POST /api/dms/d1/unread", { message_id: "dm2" }],
   ["POST /api/dms/channels/d1/accept"], ["POST /api/dms/channels/d1/hide"], ["DELETE /api/dms/channels/d1/hide"], ["POST /api/dms/channels/d1/mute", { duration: "1h" }], ["DELETE /api/dms/channels/d1/mute"], ["POST /api/dms/channels/d1/pin-conversation"], ["DELETE /api/dms/channels/d1/pin-conversation"], ["PATCH /api/dms/channels/d1/e2ee", { enabled: false }],
-  ["GET /api/group-dms"], ["POST /api/group-dms", { name: "Gn", user_ids: [ann] }, "group_dm_channels group_dm_members friendships users"], ["GET /api/group-dms/g1"], ["PATCH /api/group-dms/g1", { name: "G1" }], ["PATCH /api/group-dms/g1/settings", { is_muted: true, muted: true }], ["GET /api/group-dms/g1/messages"], ["GET /api/group-dms/g1/pinned"], ["GET /api/group-dms/g1/device-roster"], ["GET /api/group-dms/g1/send-operations/req-0123456789abcdef"],
-  ["POST /api/group-dms/g1/messages", { ciphertext: "c", sender_device_id: "dev1", e2ee_metadata: "{}", key_epoch: 1, client_request_id: "req-0123456789abcdeg" }, "group_dm_messages group_dm_members group_dm_channels group_dm_send_operations group_dm_reads user_devices", "own ann bob"], ["PATCH /api/group-dms/g1/messages/gm1", { ciphertext: "c", sender_device_id: "dev1", e2ee_metadata: "{}", key_epoch: 1 }], ["DELETE /api/group-dms/g1/messages/gm1", undefined, "group_dm_messages group_dm_attachments"], ["POST /api/group-dms/g1/messages/gm1/pin"], ["DELETE /api/group-dms/g1/messages/gm1/pin"], ["POST /api/group-dms/g1/messages/gm1/reactions", { emoji: "ok" }], ["POST /api/group-dms/g1/read", { message_id: "gm2" }], ["POST /api/group-dms/g1/unread", { message_id: "gm2" }], ["POST /api/group-dms/g1/members", { user_ids: [ann] }], [`DELETE /api/group-dms/g1/members/${bob}`, undefined, "group_dm_members group_dm_channels"], ["POST /api/group-dms/g1/leave", undefined, "group_dm_members group_dm_channels", "bob"],
+  ["GET /api/group-dms"], ["POST /api/group-dms", { name: "Gn", user_ids: [ann] }, "group_dm_channels group_dm_members friendships users"], ["GET /api/group-dms/g1"], ["PATCH /api/group-dms/g1", { name: "G1" }], ["PATCH /api/group-dms/g1/settings", { is_muted: true, key_epoch: 1 }], ["GET /api/group-dms/g1/messages"], ["GET /api/group-dms/g1/pinned"], ["GET /api/group-dms/g1/device-roster"], ["GET /api/group-dms/g1/send-operations/req-0123456789abcdef"],
+  ["POST /api/group-dms/g1/messages", { ciphertext: "c", sender_device_id: "dev1", e2ee_metadata: "{}", key_epoch: 1, client_request_id: "req-0123456789abcdeg" }, "group_dm_messages group_dm_members group_dm_channels group_dm_send_operations group_dm_reads user_devices", "own ann bob"], ["PATCH /api/group-dms/g1/messages/gm1", { ciphertext: "c", sender_device_id: "dev1", e2ee_metadata: "{}", key_epoch: 1 }], ["DELETE /api/group-dms/g1/messages/gm1", undefined, "group_dm_messages group_dm_attachments"], ["POST /api/group-dms/g1/messages/gm1/pin"], ["DELETE /api/group-dms/g1/messages/gm1/pin"], ["POST /api/group-dms/g1/messages/gm1/reactions", { emoji: "ok" }], ["POST /api/group-dms/g1/read", { message_id: "gm2", key_epoch: 1 }], ["POST /api/group-dms/g1/unread", { message_id: "gm2", key_epoch: 1 }], ["POST /api/group-dms/g2/members", { user_id: ann }], [`DELETE /api/group-dms/g1/members/${bob}`, undefined, "group_dm_members group_dm_channels"], ["POST /api/group-dms/g1/leave", undefined, "group_dm_members group_dm_channels", "bob"],
   // devices, keys
-  ["GET /api/devices"], ["GET /api/devices/dev1/prekey-count"], ["POST /api/devices/dev1/prekeys", { prekeys: [{ prekey_id: 9, public_key: "cGs=" }] }], ["PUT /api/devices/dev1/signed-prekey", { signed_prekey: "c3Br", signed_prekey_id: 2, signed_prekey_signature: "c2ln" }], ["DELETE /api/devices/dev1", undefined, "user_devices device_one_time_prekeys"], [`GET /api/users/${own}/devices`], [`GET /api/users/${own}/prekey-bundles`, undefined, "user_devices device_one_time_prekeys users"], ["GET /api/e2ee/key-backup"], ["DELETE /api/e2ee/key-backup", undefined, "e2ee_key_backups"], ["PUT /api/e2ee/key-backup", { version: 1, algorithm: "aes-256-gcm", encrypted_data: "ZGF0YQ==", nonce: "bm9uY2U=", salt: "c2FsdA==" }, "e2ee_key_backups"], [`GET ${S}/channels/t1/group-sessions?device_id=dev1`], [`GET ${S}/channels/t1/sender-key-recipients`],
+  ["GET /api/devices"], ["GET /api/devices/dev1/prekey-count"], ["POST /api/devices/dev1/prekeys", { one_time_prekeys: [{ prekey_id: 9, public_key: "cGs=" }] }], ["PUT /api/devices/dev1/signed-prekey", { signed_prekey: "c3Br", signed_prekey_id: 2, signed_prekey_signature: "c2ln" }], ["DELETE /api/devices/dev1", undefined, "user_devices device_one_time_prekeys"], [`GET /api/users/${own}/devices`], [`GET /api/users/${own}/prekey-bundles`, undefined, "user_devices device_one_time_prekeys users"], ["GET /api/e2ee/key-backup"], ["DELETE /api/e2ee/key-backup", undefined, "e2ee_key_backups"], ["PUT /api/e2ee/key-backup", { version: 1, algorithm: "aes-256-gcm", encrypted_data: "ZGF0YQ==", nonce: "bm9uY2U=", salt: "c2FsdA==" }, "e2ee_key_backups"], [`GET ${S}/channels/t1/group-sessions?device_id=dev1`], [`GET ${S}/channels/t1/sender-key-recipients?device_id=dev1`],
   // bots, applications
   ["GET /api/bots"], ["GET /api/application-manifests"], [`PUT /api/bots/${bot}/manifest`, { test_mode: true, actions: [{ name: "ping", label: "Ping" }] }], ["GET /api/application-transfer-requests"], [`GET ${S}/applications`], [`PUT ${S}/applications/${bot}`, { scopes: [] }], [`DELETE ${S}/applications/${bot}`, undefined, "application_installations"], [`GET ${S}/application-actions`], ["GET /api/application-game-grants"], [`PUT /api/application-game-grants/${bot}`, { messaging_enabled: true, expected_revision: 0 }], [`DELETE /api/application-game-grants/${bot}`, undefined, "application_game_grants"], [`POST /api/bots/${bot}/game-identity`], [`POST /api/bots/${bot}/revoke`], [`POST /api/bots/${bot}/transfer-requests`, { username: "ann" }],
   // forms, exports
@@ -169,23 +174,33 @@ const plan = mode === "all"
   : few.map(([t, names]) => [t, names.map((n) => { const r = requests.find((x) => x[0] === n); if (!r) throw new Error(n); return r; })]);
 
 const hide = (s) => typeof s !== "string" ? s : [[own, "OWN"], [ann, "ANN"], [bob, "BOB"], [cat, "CAT"], [bot, "BOT"]].reduce((t, [a, b]) => t.replaceAll(a, b), h.anon(s));
+const wanted = only && new RegExp(only);
 const seen = [], used = new Map();
 let n = 0;
 await sql("SET client_min_messages=error;");
-for (const [table, list] of plan) {
+for (const [table, all] of plan) {
+  const list = wanted ? all.filter(([name]) => wanted.test(`${table} | ${hide(name)}`)) : all;
+  if (!list.length) continue;
   await sql(fixture);
-  await sql(`ALTER TABLE ${table} RENAME TO broken_${table};`);
+  const fault = () => sql(`ALTER TABLE ${table} RENAME TO broken_${table};`);
+  const repair = () => sql(`ALTER TABLE broken_${table} RENAME TO ${table};`);
+  const fresh = async () => { await repair(); await h.restart(); await fault(); };
+  await fault();
   for (const [name, body, , who = "own"] of list) {
-    const at = name.indexOf(" "), rid = `fault-${++n}`;
+    const at = name.indexOf(" ");
+    let rid = `fault-${++n}`;
     // A limited request takes the users in turn.
     const names = who.split(" "), k = used.get(name) ?? 0;
     used.set(name, k + 1);
     const u = names[k % names.length];
-    const r = await call(name.slice(0, at), name.slice(at + 1), body === undefined ? undefined : JSON.stringify(body),
+    const send = () => call(name.slice(0, at), name.slice(at + 1), body === undefined ? undefined : JSON.stringify(body),
       { ...(u ? as(u) : { "X-Forwarded-For": `203.0.114.${n % 250}` }), "X-Request-Id": rid });
+    if (cold) await fresh();
+    let r = await send();
+    if (wanted && r.status === 429) { await fresh(); rid = `fault-${++n}`; r = await send(); }
     seen.push([rid, table, name, r]);
   }
-  await sql(`ALTER TABLE broken_${table} RENAME TO ${table};`);
+  await repair();
 }
 // The app_logs writer is behind by up to a batch interval.
 await sleep(4000);
@@ -212,7 +227,7 @@ for (const [rid, table, name, r] of seen) {
   const mine = records.get(rid) ?? [];
   if (r.status < 500 && mine.length === 0) { if (mode !== "all") out[`${table} | ${hide(name)}`] = [r.status]; else if (r.status !== 200) out[`${table} | ${hide(name)}`] = r.status; continue; }
   const reported = mine.filter((l) => l.includes('"msg":"server error"')).length;
-  out[`${table} | ${hide(name)}`] = { status: r.status, body: r.text.replace(rid, "RID").trim(), reported, records: mine, rows: table === "app_logs" ? "" : rows.get(rid) ?? [] };
+  out[`${table} | ${hide(name)}`] = { status: r.status, body: r.text.replace(rid, "RID").trim(), reported, records: mine, rows: wanted || table === "app_logs" ? "" : rows.get(rid) ?? [] };
 }
 psql.stdin.end();
 h.done(out);
