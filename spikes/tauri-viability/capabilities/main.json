@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "windows": ["main"],
+  "remote": { "urls": ["app://hichat/*", "app://hichat/*?*"] },
+  "permissions": ["core:default", "allow-report", "allow-start-capture", "allow-stop-capture", "allow-minimise", "allow-heard", "allow-overlay-trial"]
+}
