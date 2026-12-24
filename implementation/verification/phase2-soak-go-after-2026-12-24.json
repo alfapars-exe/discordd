@@ -1,0 +1,236 @@
+{
+  "label": "go",
+  "exe": "hichat-go.exe",
+  "config": {
+    "CONCURRENCY": 32,
+    "HTTP_SECONDS": 2,
+    "RECEIVERS": 100,
+    "SENDERS": 20,
+    "SEND_INTERVAL_MS": 600,
+    "FANOUT_SECONDS": 900,
+    "OUTBOX_ROWS": 0
+  },
+  "seedMs": 14122,
+  "http": {
+    "seconds": 2.024,
+    "requests": 2594,
+    "throughputRps": 1281.6,
+    "errors": 0,
+    "status": {
+      "200": 2594
+    },
+    "latencyMs": {
+      "all": {
+        "n": 2594,
+        "p50": 23.28,
+        "p95": 55.74,
+        "p99": 71.49,
+        "max": 106.68,
+        "mean": 24.82
+      },
+      "messagesList": {
+        "n": 1302,
+        "p50": 39.22,
+        "p95": 61.6,
+        "p99": 77.11,
+        "max": 106.68,
+        "mean": 40.95
+      },
+      "serversList": {
+        "n": 1292,
+        "p50": 7.44,
+        "p95": 17.57,
+        "p99": 25.21,
+        "max": 42.62,
+        "mean": 8.56
+      }
+    },
+    "process": {
+      "samples": 4,
+      "peakWorkingSetMB": 50.9,
+      "endWorkingSetMB": 50.9,
+      "cpuSeconds": 2.92,
+      "avgCpuPercentOfOneCore": 93.8,
+      "peakCpuPercentOfOneCore": 166.8,
+      "peakThreads": 32,
+      "peakHandles": 368
+    }
+  },
+  "fanout": {
+    "receivers": 100,
+    "senders": 20,
+    "seconds": 900.578,
+    "connectLatencyMs": {
+      "n": 100,
+      "p50": 20.15,
+      "p95": 30.45,
+      "p99": 41.29,
+      "max": 41.71,
+      "mean": 20.26
+    },
+    "messagesSent": 26363,
+    "sendErrors": 0,
+    "sendStatus": {
+      "201": 26363
+    },
+    "sendThroughputPerSec": 29.3,
+    "sendLatencyMs": {
+      "n": 26363,
+      "p50": 59.68,
+      "p95": 680.24,
+      "p99": 2607.23,
+      "max": 13130.54,
+      "mean": 201.7
+    },
+    "deliveriesExpected": 2636300,
+    "deliveries": 1218800,
+    "missing": 1417500,
+    "unexpectedFrames": 0,
+    "deliveryThroughputPerSec": 1337.2,
+    "fanoutLatencyMs": {
+      "n": 1218800,
+      "p50": 249.4,
+      "p95": 299253.37,
+      "p99": 304296.79,
+      "max": 497166.71,
+      "mean": 58818.37
+    },
+    "receiverMin": 12188,
+    "receiverMax": 12188,
+    "wsErrors": 0,
+    "wsClosedEarly": 0,
+    "drainMs": 10861,
+    "process": {
+      "samples": 839,
+      "peakWorkingSetMB": 68.7,
+      "endWorkingSetMB": 63.6,
+      "cpuSeconds": 161.69,
+      "avgCpuPercentOfOneCore": 17.7,
+      "peakCpuPercentOfOneCore": 132.9,
+      "peakThreads": 38,
+      "peakHandles": 508
+    }
+  },
+  "process": {
+    "peakWorkingSetMB": 68.7,
+    "peakWorkingSetReportedMB": 68.7,
+    "cpuSecondsTotal": 177.83,
+    "peakThreads": 38,
+    "peakHandles": 508
+  },
+  "trend": {
+    "perMinute": [
+      {
+        "workingSetMB": 58.2,
+        "handles": 414,
+        "threads": 33
+      },
+      {
+        "workingSetMB": 66,
+        "handles": 477,
+        "threads": 35
+      },
+      {
+        "workingSetMB": 66.2,
+        "handles": 489,
+        "threads": 36
+      },
+      {
+        "workingSetMB": 66.3,
+        "handles": 496,
+        "threads": 36
+      },
+      {
+        "workingSetMB": 66.6,
+        "handles": 496,
+        "threads": 36
+      },
+      {
+        "workingSetMB": 67.6,
+        "handles": 494,
+        "threads": 38
+      },
+      {
+        "workingSetMB": 67.7,
+        "handles": 495,
+        "threads": 37
+      },
+      {
+        "workingSetMB": 67.6,
+        "handles": 493,
+        "threads": 36
+      },
+      {
+        "workingSetMB": 67.8,
+        "handles": 494,
+        "threads": 36
+      },
+      {
+        "workingSetMB": 67.7,
+        "handles": 495,
+        "threads": 36
+      },
+      {
+        "workingSetMB": 67.4,
+        "handles": 488,
+        "threads": 37
+      },
+      {
+        "workingSetMB": 67.7,
+        "handles": 486,
+        "threads": 36
+      },
+      {
+        "workingSetMB": 67,
+        "handles": 491,
+        "threads": 36
+      },
+      {
+        "workingSetMB": 67.2,
+        "handles": 493,
+        "threads": 36
+      },
+      {
+        "workingSetMB": 66.8,
+        "handles": 494,
+        "threads": 36
+      }
+    ],
+    "fanoutP50P95ByQuarter": [
+      [
+        52.61,
+        130.78
+      ],
+      [
+        115.65,
+        805.13
+      ],
+      [
+        9975.35,
+        50643.56
+      ],
+      [
+        173056.94,
+        304070.03
+      ]
+    ],
+    "sendP50P95ByQuarter": [
+      [
+        42.96,
+        113.33
+      ],
+      [
+        95.27,
+        1180.97
+      ],
+      [
+        48.54,
+        1003.69
+      ],
+      [
+        86.26,
+        636.52
+      ]
+    ]
+  }
+}

@@ -1,0 +1,285 @@
+{
+ "label": "rust-soak",
+ "exe": "hichat-server.exe",
+ "config": {
+  "CONCURRENCY": 32,
+  "HTTP_SECONDS": 600,
+  "RECEIVERS": 100,
+  "SENDERS": 20,
+  "SEND_INTERVAL_MS": 600,
+  "FANOUT_SECONDS": 900
+ },
+ "seedMs": 13910,
+ "http": {
+  "seconds": 600.024,
+  "requests": 812411,
+  "throughputRps": 1354,
+  "errors": 0,
+  "status": {
+   "200": 812411
+  },
+  "latencyMs": {
+   "all": {
+    "n": 812411,
+    "p50": 23.43,
+    "p95": 31.76,
+    "p99": 35.85,
+    "max": 81.3,
+    "mean": 23.63
+   },
+   "messagesList": {
+    "n": 406207,
+    "p50": 26.94,
+    "p95": 33.34,
+    "p99": 37.52,
+    "max": 81.3,
+    "mean": 27.18
+   },
+   "serversList": {
+    "n": 406204,
+    "p50": 19.93,
+    "p95": 25.68,
+    "p99": 29.26,
+    "max": 69.39,
+    "mean": 20.08
+   }
+  },
+  "process": {
+   "samples": 589,
+   "peakWorkingSetMB": 30.1,
+   "endWorkingSetMB": 27.9,
+   "cpuSeconds": 830.27,
+   "avgCpuPercentOfOneCore": 138.1,
+   "peakCpuPercentOfOneCore": 189.5,
+   "peakThreads": 37,
+   "peakHandles": 250
+  }
+ },
+ "fanout": {
+  "receivers": 100,
+  "senders": 20,
+  "seconds": 900,
+  "connectLatencyMs": {
+   "n": 100,
+   "p50": 31.25,
+   "p95": 37.07,
+   "p99": 38.3,
+   "max": 39.45,
+   "mean": 30.07
+  },
+  "messagesSent": 29636,
+  "sendErrors": 0,
+  "sendStatus": {
+   "201": 29636
+  },
+  "sendThroughputPerSec": 32.9,
+  "sendLatencyMs": {
+   "n": 29636,
+   "p50": 159.86,
+   "p95": 231.75,
+   "p99": 287.1,
+   "max": 931.49,
+   "mean": 139.09
+  },
+  "deliveriesExpected": 2963600,
+  "deliveries": 2963600,
+  "missing": 0,
+  "unexpectedFrames": 0,
+  "deliveryThroughputPerSec": 3292.9,
+  "fanoutLatencyMs": {
+   "n": 2963600,
+   "p50": 241.22,
+   "p95": 440.65,
+   "p99": 954.39,
+   "max": 2826.88,
+   "mean": 251.31
+  },
+  "receiverMin": 29636,
+  "receiverMax": 29636,
+  "wsErrors": 0,
+  "wsClosedEarly": 0,
+  "drainMs": 0,
+  "process": {
+   "samples": 886,
+   "peakWorkingSetMB": 52.3,
+   "endWorkingSetMB": 39.6,
+   "cpuSeconds": 285.22,
+   "avgCpuPercentOfOneCore": 31.6,
+   "peakCpuPercentOfOneCore": 121.7,
+   "peakThreads": 35,
+   "peakHandles": 364
+  }
+ },
+ "process": {
+  "peakWorkingSetMB": 52.3,
+  "peakWorkingSetReportedMB": 52.4,
+  "cpuSecondsTotal": 1128.03,
+  "peakThreads": 47,
+  "peakHandles": 364
+ },
+ "trend": {
+  "perMinute": [
+   {
+    "workingSetMB": 24.5,
+    "handles": 232,
+    "threads": 37
+   },
+   {
+    "workingSetMB": 26.9,
+    "handles": 237,
+    "threads": 34
+   },
+   {
+    "workingSetMB": 26.9,
+    "handles": 238,
+    "threads": 34
+   },
+   {
+    "workingSetMB": 27.9,
+    "handles": 243,
+    "threads": 34
+   },
+   {
+    "workingSetMB": 28.4,
+    "handles": 244,
+    "threads": 34
+   },
+   {
+    "workingSetMB": 28.7,
+    "handles": 242,
+    "threads": 34
+   },
+   {
+    "workingSetMB": 28.7,
+    "handles": 241,
+    "threads": 34
+   },
+   {
+    "workingSetMB": 28.7,
+    "handles": 241,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 28.6,
+    "handles": 240,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 29.1,
+    "handles": 241,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 41.6,
+    "handles": 305,
+    "threads": 34
+   },
+   {
+    "workingSetMB": 47.6,
+    "handles": 337,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 48.2,
+    "handles": 342,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 48.5,
+    "handles": 346,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 49.7,
+    "handles": 355,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 51,
+    "handles": 363,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 51.1,
+    "handles": 363,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 51.4,
+    "handles": 363,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 51.6,
+    "handles": 363,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 51.7,
+    "handles": 363,
+    "threads": 34
+   },
+   {
+    "workingSetMB": 51.7,
+    "handles": 363,
+    "threads": 34
+   },
+   {
+    "workingSetMB": 51.8,
+    "handles": 363,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 52,
+    "handles": 363,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 52,
+    "handles": 363,
+    "threads": 33
+   },
+   {
+    "workingSetMB": 52,
+    "handles": 363,
+    "threads": 33
+   }
+  ],
+  "fanoutP50P95ByQuarter": [
+   [
+    83.78,
+    165.65
+   ],
+   [
+    235.04,
+    411.53
+   ],
+   [
+    292.72,
+    439.57
+   ],
+   [
+    324.53,
+    503.04
+   ]
+  ],
+  "sendP50P95ByQuarter": [
+   [
+    48.73,
+    81.07
+   ],
+   [
+    145.08,
+    192.63
+   ],
+   [
+    171.22,
+    219.47
+   ],
+   [
+    200.91,
+    253.12
+   ]
+  ]
+ }
+}

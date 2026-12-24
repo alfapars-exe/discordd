@@ -1,0 +1,54 @@
+name: Rust server
+on:
+  pull_request:
+    paths:
+      - 'crates/server/**'
+      - 'contract/**'
+      - 'Dockerfile.rust'
+      - 'server/*.go'
+      - 'server/testdata/routes.golden'
+      - 'server/database/postgres_migrations/**'
+      - 'server/pkg/crypto/**'
+      - 'scripts/start-e2e-postgres.sh'
+      - '.github/workflows/rust-server.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.99.1
+      # The route table is generated from the Go registrations; a Go route
+      # added without regenerating fails here.
+      - run: node tools/gen-routes.mjs --check
+      # Licence gate (plan-v2 section 15.4): every crate linked into the
+      # binary for linux-gnu and windows-msvc has a permissive licence, and no
+      # aws-lc, openssl, libwebrtc or livekit crate is in the graph.
+      - name: Licence gate
+        run: node tools/licence-gate.mjs --self-test && node tools/licence-gate.mjs
+      - run: cargo fmt -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Tests of what happens to a statement that is cut off need a real
+      # PostgreSQL; without the variable they would pass unrun.
+      - name: Start disposable PostgreSQL with mutual TLS
+        working-directory: .
+        run: bash scripts/start-e2e-postgres.sh
+      - name: Test
+        run: |
+          test -n "$HICHAT_E2E_POSTGRES_DSN"
+          cargo test --locked
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: |
+          if [[ "${HICHAT_E2E_PG_CONTAINER:-}" == hichat-e2e-pg-* ]]; then docker rm -f "$HICHAT_E2E_PG_CONTAINER"; fi
+# Unit and cross-implementation vector tests, some of them against PostgreSQL.
+# The HTTP contract against a running server is not run here:
+# contract/with-rust-server.mjs.

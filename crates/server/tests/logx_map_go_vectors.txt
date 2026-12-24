@@ -1,0 +1,2 @@
+level=INFO msg=m http_routes="map[GET /a<b>:map[requests:4] POST /api/auth/reset-password:map[requests:1]]"
+{"level":"INFO","msg":"m","http_routes":{"GET /a<b>":{"requests":4},"POST /api/auth/reset-password":{"requests":1}}}

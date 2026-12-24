@@ -1,0 +1,110 @@
+[
+  {
+    "name": "Rust standard library 1.99.1",
+    "licence": "Apache-2.0 OR MIT, with parts under Unicode-3.0 and BSD-2-Clause",
+    "source": "https://github.com/rust-lang/rust",
+    "texts": "third-party/rust-std"
+  },
+  {
+    "name": "pion/webrtc 4.2.26, pkg/media/oggreader (ported in src/music/lk/ogg.rs)",
+    "licence": "MIT",
+    "source": "https://github.com/pion/webrtc",
+    "texts": "third-party/pion-webrtc"
+  },
+  {
+    "name": "livekit/server-sdk-go 2.19.0 (followed in src/music/lk: engine.rs, pc.rs, pump.rs and others)",
+    "licence": "Apache-2.0",
+    "source": "https://github.com/livekit/server-sdk-go",
+    "texts": "third-party/livekit-server-sdk-go"
+  },
+  {
+    "name": "livekit/protocol 1.53.2 (src/music/lk/proto_schema.rs is generated from it; followed in src/music/lk and src/voice)",
+    "licence": "Apache-2.0",
+    "source": "https://github.com/livekit/protocol",
+    "texts": "third-party/livekit-protocol"
+  },
+  {
+    "name": "gorilla/websocket 1.5.4-0.20250319132907-e064f32e3674 (followed in src/music/lk/ws.rs)",
+    "licence": "BSD-2-Clause",
+    "source": "https://github.com/gorilla/websocket",
+    "texts": "third-party/gorilla-websocket"
+  },
+  {
+    "name": "livekit/mediatransportutil, pkg/interceptor (ported and changed in src/music/lk/xr.rs)",
+    "licence": "Apache-2.0",
+    "source": "https://github.com/livekit/mediatransportutil",
+    "texts": "third-party/mediatransportutil"
+  },
+  {
+    "name": "jackc/pgx 5.12.0, pgconn and stdlib (followed in src/pgconfig.rs, src/export/pgcancel.rs and src/pgconn.rs)",
+    "licence": "MIT",
+    "source": "https://github.com/jackc/pgx",
+    "texts": "third-party/jackc-pgx"
+  },
+  {
+    "name": "jackc/pgpassfile 1.0.0 (followed in src/pgconfig.rs)",
+    "licence": "MIT",
+    "source": "https://github.com/jackc/pgpassfile",
+    "texts": "third-party/jackc-pgpassfile"
+  },
+  {
+    "name": "rs/cors 1.11.1 (followed in src/web.rs)",
+    "licence": "MIT",
+    "source": "https://github.com/rs/cors",
+    "texts": "third-party/rs-cors"
+  },
+  {
+    "name": "golang-jwt/jwt 5.3.1 (followed in src/jwt.rs)",
+    "licence": "MIT",
+    "source": "https://github.com/golang-jwt/jwt",
+    "texts": "third-party/golang-jwt"
+  },
+  {
+    "name": "google/uuid 1.6.0, Parse (followed in src/game/wire.rs and src/music/mod.rs)",
+    "licence": "BSD-3-Clause",
+    "source": "https://github.com/google/uuid",
+    "texts": "third-party/google-uuid"
+  },
+  {
+    "name": "hetznercloud/hcloud-go 2.53.0 (followed in src/ops/hetzner.rs)",
+    "licence": "MIT",
+    "source": "https://github.com/hetznercloud/hcloud-go",
+    "texts": "third-party/hcloud-go"
+  },
+  {
+    "name": "resend/resend-go 3.17.0 (followed in src/email/resend.rs)",
+    "licence": "MIT",
+    "source": "https://github.com/resend/resend-go",
+    "texts": "third-party/resend-go"
+  },
+  {
+    "name": "twitchtv/twirp 8.1.3 (client errors followed in src/voice/livekit.rs)",
+    "licence": "Apache-2.0",
+    "source": "https://github.com/twitchtv/twirp",
+    "texts": "third-party/twirp"
+  },
+  {
+    "name": "google.golang.org/protobuf 1.36.12, protojson (followed in src/music/lk/proto.rs)",
+    "licence": "BSD-3-Clause",
+    "source": "https://github.com/protocolbuffers/protobuf-go",
+    "texts": "third-party/google-protobuf"
+  },
+  {
+    "name": "golang.org/x/crypto 0.60.0, bcrypt and blowfish (ported in src/bcrypt.rs and src/blowfish_tables.rs)",
+    "licence": "BSD-3-Clause",
+    "source": "https://go.googlesource.com/crypto",
+    "texts": "LICENSE-GO-CRYPTO"
+  },
+  {
+    "name": "Go standard library 1.27.5, net/http, mime/multipart, encoding/json, strconv, unicode tables and others (followed throughout src)",
+    "licence": "BSD-3-Clause",
+    "source": "https://go.googlesource.com/go",
+    "texts": "LICENSE-GO-CRYPTO"
+  },
+  {
+    "name": "golang.org/x/net 0.64.0, html, idna, http/httpproxy and internal/socks (followed in src/msgextras, src/gohttp, src/uploads/httpproxy.rs and src/music/lk/ws.rs)",
+    "licence": "BSD-3-Clause",
+    "source": "https://go.googlesource.com/net",
+    "texts": "LICENSE-GO-CRYPTO"
+  }
+]
