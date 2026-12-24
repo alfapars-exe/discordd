@@ -728,7 +728,11 @@ impl Messages {
                 .map_err(|e| internal("read source sequence", e))?;
         message.source_sequence = seq.ok_or_else(|| internal("read source sequence", "NULL"))?;
         if !req.has_files {
-            sqlx::query("UPDATE channel_delivery_outbox SET ready=TRUE WHERE message_id=$1")
+            // No index has message_id, and the table keeps seven days of
+            // events. This transaction's rows cannot be published yet, so
+            // `published_at IS NULL` finds the same ones through the partial
+            // index of pending events; Go reads the whole table.
+            sqlx::query("UPDATE channel_delivery_outbox SET ready=TRUE WHERE message_id=$1 AND published_at IS NULL")
                 .bind(&message.id)
                 .execute(&mut *tx)
                 .await
@@ -748,7 +752,7 @@ impl Messages {
                 .execute(&mut *tx)
                 .await?;
             sqlx::query(
-                "UPDATE channel_delivery_outbox SET ready=TRUE WHERE message_id=$1 AND NOT ready",
+                "UPDATE channel_delivery_outbox SET ready=TRUE WHERE message_id=$1 AND NOT ready AND published_at IS NULL",
             )
             .bind(&m.id)
             .execute(&mut *tx)

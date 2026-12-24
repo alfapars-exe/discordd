@@ -26,6 +26,9 @@ const cfg = {
   SENDERS: Number(process.env.SENDERS ?? 20),
   SEND_INTERVAL_MS: Number(process.env.SEND_INTERVAL_MS ?? 600),
   FANOUT_SECONDS: Number(process.env.FANOUT_SECONDS ?? 60),
+  // Delivered events already in the outbox, as on a server that keeps seven
+  // days of them.
+  OUTBOX_ROWS: Number(process.env.OUTBOX_ROWS ?? 0),
 };
 const container = process.env.HICHAT_E2E_PG_CONTAINER;
 if (!container) throw new Error("set HICHAT_E2E_PG_CONTAINER");
@@ -91,6 +94,15 @@ const phase = (from, to) => {
     cpuSeconds: +((s.at(-1).cpu - s[0].cpu) / 1000).toFixed(2), avgCpuPercentOfOneCore: +((s.at(-1).cpu - s[0].cpu) / (s.at(-1).t - s[0].t) * 100).toFixed(1),
     peakCpuPercentOfOneCore: +peakCpu.toFixed(1), peakThreads: Math.max(...s.map((x) => x.threads)), peakHandles: Math.max(...s.map((x) => x.handles)) };
 };
+// Averages of each full minute, for a long run: what grows and what stays.
+const perMinute = () => {
+  const out = [];
+  for (const x of samples) (out[Math.floor((x.t - samples[0].t) / 60000)] ??= []).push(x);
+  const avg = (s, f) => s.reduce((a, x) => a + f(x), 0) / s.length;
+  return out.slice(0, -1).map((s) => ({ workingSetMB: +(avg(s, (x) => x.ws) / 2 ** 20).toFixed(1), handles: Math.round(avg(s, (x) => x.handles)), threads: Math.round(avg(s, (x) => x.threads)) }));
+};
+// p50 and p95 of each quarter of a phase; the values are in time order.
+const quarters = (a) => [0, 1, 2, 3].map((i) => { const s = a.slice(Math.floor(a.length * i / 4), Math.floor(a.length * (i + 1) / 4)); return [pct(s, 50), pct(s, 95)]; });
 const pct = (arr, p) => { if (!arr.length) return null; const s = [...arr].sort((a, b) => a - b); return +s[Math.min(s.length - 1, Math.ceil(p / 100 * s.length) - 1)].toFixed(2); };
 // No spread over the samples: a fan-out phase records 100k+ of them.
 const dist = (arr) => ({ n: arr.length, p50: pct(arr, 50), p95: pct(arr, 95), p99: pct(arr, 99), max: arr.length ? +arr.reduce((a, b) => (b > a ? b : a), -Infinity).toFixed(2) : null, mean: arr.length ? +(arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(2) : null });
@@ -125,6 +137,9 @@ const auth = (u) => ({ Authorization: `Bearer ${u.token}` });
 // The seeded history goes through the delivery outbox too: let it publish
 // before anything connects, so the fan-out phase measures only its own sends.
 for (let i = 0; i < 600 && q("SELECT count(*) FROM channel_delivery_outbox WHERE published_at IS NULL") !== "0"; i++) await sleep(200);
+if (cfg.OUTBOX_ROWS) q(`INSERT INTO channel_delivery_outbox(channel_id,channel_sequence,message_id,op,payload,published_at)
+ SELECT 't1',last_event_sequence+g,'old'||g,'message_create',jsonb_build_object('id','old'||g,'content',repeat('x',200)),now() FROM channels,generate_series(1,${cfg.OUTBOX_ROWS}) g WHERE id='t1';
+UPDATE channels SET last_event_sequence=last_event_sequence+${cfg.OUTBOX_ROWS} WHERE id='t1'; ANALYZE channel_delivery_outbox;`);
 const seedMs = Date.now() - tSeed;
 // One warm-up request per endpoint.
 await call("GET", "/api/servers/s1/channels/t1/messages?limit=50", undefined, auth(users[0]));
@@ -236,6 +251,7 @@ const fanResult = {
 };
 const all = phase(0, Date.now());
 const out = { label, exe: resolve(exe), config: cfg, seedMs, http: httpResult, fanout: fanResult,
-  process: all && { peakWorkingSetMB: all.peakWorkingSetMB, peakWorkingSetReportedMB: +(Math.max(...samples.map((x) => x.peak)) / 2 ** 20).toFixed(1), cpuSecondsTotal: all.cpuSeconds, peakThreads: all.peakThreads, peakHandles: all.peakHandles } };
+  process: all && { peakWorkingSetMB: all.peakWorkingSetMB, peakWorkingSetReportedMB: +(Math.max(...samples.map((x) => x.peak)) / 2 ** 20).toFixed(1), cpuSecondsTotal: all.cpuSeconds, peakThreads: all.peakThreads, peakHandles: all.peakHandles },
+  trend: { perMinute: perMinute(), fanoutP50P95ByQuarter: quarters(deliveryMs), sendP50P95ByQuarter: quarters(sendMs) } };
 console.log(JSON.stringify(out, null, 1));
 process.exit(0);
