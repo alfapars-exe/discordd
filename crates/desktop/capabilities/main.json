@@ -1,0 +1,23 @@
+{
+  "identifier": "main",
+  "description": "What the main window may call. app://hichat is a remote origin to Tauri, and the second pattern is needed for addresses with a query.",
+  "local": false,
+  "remote": { "urls": ["app://hichat/*", "app://hichat/*?*"] },
+  "windows": ["main"],
+  "permissions": [
+    "allow-get-version",
+    "allow-relaunch",
+    "allow-minimize-window",
+    "allow-maximize-window",
+    "allow-close-window",
+    "allow-subscribe-maximized",
+    "allow-get-app-settings",
+    "allow-set-app-setting",
+    "allow-write-clipboard",
+    "allow-set-badge-count",
+    "allow-flash-frame",
+    "allow-get-display-info",
+    "allow-reserve-api-request",
+    "allow-cancel-api-request"
+  ]
+}
