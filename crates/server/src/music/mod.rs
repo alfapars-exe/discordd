@@ -7,7 +7,8 @@
 //! `music_operation_receipts`), the paused sessions restored at startup, the
 //! requester privacy tombstones, the play/search limiter, yt-dlp metadata
 //! extraction and search with the URL guard, and the in-memory bot state
-//! machine (queue edits, play loop, repeat, seek, idle leave, stop).
+//! machine (queue edits, play loop, repeat, seek, idle leave, stop), the
+//! remote yt-dlp executor ([`worker`]) and the network probe (`probe`).
 //!
 //! Two boundaries sit behind traits:
 //! - [`MusicMedia`]: joining the LiveKit room, publishing the E2EE Opus
@@ -22,8 +23,10 @@ pub(crate) mod lk;
 mod media;
 pub mod metadata;
 mod pipeline;
+mod probe;
 pub mod repo;
 pub mod service;
+pub mod worker;
 
 use crate::gojson::{self, Value};
 use crate::goresp::{GoError, Sentinel, json_string};
@@ -468,17 +471,13 @@ pub struct Music {
     /// limiters.MusicPlay: 5 per minute per user, then a 30-second
     /// cooldown; shared by Search and Play.
     pub play_limiter: crate::ratelimit::MessageRateLimiter,
+    /// The remote executor's broker, with a usable HICHAT_MUSIC_WORKER_TOKEN.
+    pub worker: Option<Arc<worker::Broker>>,
 }
 
 impl Music {
     /// NewMusicBotService (loads the paused sessions) and the limiter.
     pub async fn new(pool: sqlx::PgPool) -> Music {
-        if std::env::var("HICHAT_MUSIC_WORKER_TOKEN").is_ok_and(|v| !v.is_empty()) {
-            // startMusicWorkerBridge: the remote executor bridge is not ported.
-            eprintln!(
-                "WARN service.musicbot HICHAT_MUSIC_WORKER_TOKEN is set but the remote music executor is not ported; yt-dlp runs locally"
-            );
-        }
         let service =
             service::Service::new(pool, Arc::new(LiveVoice), Arc::new(media::LiveKitMedia)).await;
         // voiceService.SetMusicBotHook: the last listener leaving stops the
@@ -500,6 +499,7 @@ impl Music {
                 std::time::Duration::from_secs(60),
                 std::time::Duration::from_secs(30),
             ),
+            worker: worker::broker_from_env(),
         }
     }
 
@@ -512,6 +512,7 @@ impl Music {
 /// `ffmpeg -version` run as exec.Command(…).Output() does; their first
 /// line, strconv.Quote'd, or the error.
 pub fn log_deps() {
+    probe::start();
     for (tool, flag) in [("yt-dlp", "--version"), ("ffmpeg", "-version")] {
         match version_of(tool, flag) {
             Ok(out) => {

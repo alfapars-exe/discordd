@@ -187,7 +187,6 @@ order; the build before differs in 7 of them.
   SYN retransmission off for it), Rust after about 2 s. A stop within those
   2 s therefore cuts the metrics collector's first collection in Rust, which
   ends without `stopped`, as Go's does when it is cut there.
-- HICHAT_MUSIC_WORKER_TOKEN's bridge is not ported.
 
 ## Startup database work
 

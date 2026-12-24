@@ -426,6 +426,13 @@ impl Rec {
     pub fn log(self) {
         self.handle(true);
     }
+    /// The message and its attributes as text, for tests of a record.
+    #[cfg(test)]
+    pub fn shown(&self) -> String {
+        self.attrs.iter().fold(self.message.clone(), |s, a| {
+            format!("{s} {}={}", a.key, a.value.plain())
+        })
+    }
     /// Forwards the record without printing it (the caller prints its own
     /// line).
     pub fn forward(self) {

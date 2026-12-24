@@ -25,6 +25,12 @@
 //! - close: like `Conn.Close` it sends no close frame; over TLS a
 //!   close_notify goes out first.
 //!
+//! A [`Conn`] also comes from an upgraded request ([`Conn::server`], for the
+//! music worker's two sockets), as gorilla's `Upgrader` makes one: frames go
+//! out unmasked and must come in masked, a message past the read limit is
+//! answered with a 1009 close, and the read deadline is moved by a pong
+//! alone.
+//!
 //! The framing is written here rather than taken from tokio-tungstenite
 //! because tungstenite echoes the close reason and checks UTF-8, where
 //! gorilla does neither.
@@ -816,29 +822,7 @@ impl Dialer {
         }) {
             return Err(DialError::new("websocket: invalid compression negotiation"));
         }
-        let (r, w) = tokio::io::split(io);
-        let (closed_tx, closed_rx) = watch::channel(false);
-        let writer = Writer(Arc::new(WriterInner {
-            io: Mutex::new(Some(w)),
-            message: Mutex::new(()),
-            err: std::sync::Mutex::new(None),
-            addrs,
-            closed: closed_tx,
-        }));
-        Ok(Conn {
-            reader: Reader {
-                io: r,
-                buf: rest,
-                pos: 0,
-                addrs,
-                writer: writer.clone(),
-                closed: closed_rx,
-                err: None,
-                read_final: true,
-                read_length: 0,
-            },
-            writer,
-        })
+        Ok(Conn::new(io, rest, addrs, None))
     }
 }
 
@@ -890,6 +874,69 @@ pub struct Conn {
     pub writer: Writer,
 }
 
+/// What Conn.SetReadLimit, SetReadDeadline and SetPongHandler set on the
+/// server's side.
+#[derive(Clone, Copy)]
+pub struct ServerRead {
+    /// The most bytes a message may have.
+    pub limit: i64,
+    /// Reading ends this long after the start or the last pong.
+    pub idle: Option<Duration>,
+}
+
+impl Conn {
+    fn new(io: BoxIo, rest: Vec<u8>, addrs: Addrs, server: Option<ServerRead>) -> Conn {
+        let (r, w) = tokio::io::split(io);
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let writer = Writer(Arc::new(WriterInner {
+            io: Mutex::new(Some(w)),
+            message: Mutex::new(()),
+            err: std::sync::Mutex::new(None),
+            addrs,
+            closed: closed_tx,
+            server: server.is_some(),
+        }));
+        let idle = server.and_then(|s| s.idle);
+        Conn {
+            reader: Reader {
+                io: r,
+                buf: rest,
+                pos: 0,
+                addrs,
+                writer: writer.clone(),
+                closed: closed_rx,
+                err: None,
+                read_final: true,
+                read_length: 0,
+                limit: server.map(|s| s.limit),
+                mask: None,
+                idle,
+                deadline: idle.map(|d| Instant::now() + d),
+            },
+            writer,
+        }
+    }
+
+    /// A client's connection whose handshake the test made itself.
+    #[cfg(test)]
+    pub fn client(io: impl Io + 'static) -> Conn {
+        let addrs = Addrs {
+            local: None,
+            remote: None,
+        };
+        Conn::new(Box::new(io), Vec::new(), addrs, None)
+    }
+
+    /// Upgrader.Upgrade's connection, once the 101 is out.
+    pub fn server(io: impl Io + 'static, read: ServerRead) -> Conn {
+        let addrs = Addrs {
+            local: None,
+            remote: None,
+        };
+        Conn::new(Box::new(io), Vec::new(), addrs, Some(read))
+    }
+}
+
 struct WriterInner {
     io: Mutex<Option<WriteHalf<BoxIo>>>,
     /// Held for a whole message: the SDK's SendMessage lock.
@@ -899,6 +946,8 @@ struct WriterInner {
     err: std::sync::Mutex<Option<String>>,
     addrs: Addrs,
     closed: watch::Sender<bool>,
+    /// The server's side: its frames are not masked.
+    server: bool,
 }
 
 /// The writing side: a message's frames together (the SDK's SendMessage
@@ -915,17 +964,27 @@ fn mask_key() -> [u8; 4] {
 
 /// One client frame, masked.
 fn frame(fin: bool, op: u8, payload: &[u8]) -> Vec<u8> {
+    frame_as(false, fin, op, payload)
+}
+
+/// One frame: masked from a client, as it is from a server.
+fn frame_as(server: bool, fin: bool, op: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 14);
     out.push(op | if fin { 0x80 } else { 0 });
     let n = payload.len();
+    let bit = if server { 0 } else { 0x80 };
     if n >= 65536 {
-        out.push(0x80 | 127);
+        out.push(bit | 127);
         out.extend((n as u64).to_be_bytes());
     } else if n > 125 {
-        out.push(0x80 | 126);
+        out.push(bit | 126);
         out.extend((n as u16).to_be_bytes());
     } else {
-        out.push(0x80 | n as u8);
+        out.push(bit | n as u8);
+    }
+    if server {
+        out.extend(payload);
+        return out;
     }
     let key = mask_key();
     out.extend(key);
@@ -1031,9 +1090,53 @@ impl Writer {
 
     /// WriteControl: errors are the caller's to ignore.
     async fn write_control(&self, op: u8, payload: &[u8]) -> Result<(), String> {
-        let f = frame(true, op, payload);
-        self.write_frame(op, &f, Some(Instant::now() + Duration::from_secs(1)))
+        self.write_control_within(op, payload, Duration::from_secs(1))
             .await
+    }
+
+    async fn write_control_within(
+        &self,
+        op: u8,
+        payload: &[u8],
+        limit: Duration,
+    ) -> Result<(), String> {
+        let f = frame_as(self.0.server, true, op, payload);
+        self.write_frame(op, &f, Some(Instant::now() + limit)).await
+    }
+
+    /// WriteControl(PingMessage, nil, now + limit).
+    pub async fn ping(&self, limit: Duration) -> Result<(), String> {
+        self.write_control_within(PING, &[], limit).await
+    }
+
+    /// The server's SetWriteDeadline(now + limit) and one text message.
+    /// `json`: written as WriteJSON does, through the write buffer, where a
+    /// payload past twice the buffer (its 14 bytes of head counted) goes
+    /// out as it is, in a frame that an empty last one follows. Otherwise
+    /// as WriteMessage: one frame.
+    pub async fn write_text(&self, data: &[u8], json: bool, limit: Duration) -> Result<(), String> {
+        let _message = self.0.message.lock().await;
+        let deadline = Some(Instant::now() + limit);
+        let frames: Vec<&[u8]> = if !json || data.len() <= WRITE_CHUNK {
+            vec![data]
+        } else if data.len() > 2 * (WRITE_CHUNK + 14) {
+            vec![data, &[]]
+        } else {
+            data.chunks(WRITE_CHUNK).collect()
+        };
+        let last = frames.len() - 1;
+        for (i, f) in frames.into_iter().enumerate() {
+            let op = if i == 0 { TEXT } else { 0 };
+            let bytes = frame_as(self.0.server, i == last, op, f);
+            self.write_frame(op, &bytes, deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// Conn.Close from where nothing can be awaited: reads and writes end
+    /// at once. The connection itself goes with `close` or its last owner.
+    pub fn kill(&self) {
+        self.0.closed.send_replace(true);
     }
 
     /// Conn.Close: no close frame; TLS sends close_notify, then the
@@ -1125,6 +1228,13 @@ pub struct Reader {
     read_final: bool,
     /// gorilla's readLength: the bytes the current message's frames claim.
     read_length: i64,
+    /// The server's side: the read limit. None: a client, without one.
+    limit: Option<i64>,
+    /// The key of the frame being read, and how far it is used.
+    mask: Option<([u8; 4], usize)>,
+    /// How far a pong moves the read deadline.
+    idle: Option<Duration>,
+    deadline: Option<Instant>,
 }
 
 impl Reader {
@@ -1139,7 +1249,19 @@ impl Reader {
             let have = self.buf.len();
             let want = (n - have).clamp(4096, 65536);
             self.buf.resize(have + want, 0);
+            let deadline = self.deadline;
+            let late = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            };
             let read = tokio::select! {
+                biased;
+                _ = late => {
+                    self.buf.truncate(have);
+                    return Err(ReadError::Other(self.addrs.op("read", "i/o timeout")));
+                }
                 r = self.io.read(&mut self.buf[have..]) => r,
                 _ = self.closed.wait_for(|c| *c) => {
                     self.buf.truncate(have);
@@ -1177,11 +1299,23 @@ impl Reader {
                 self.fill(1).await?;
             }
             let k = ((self.buf.len() - self.pos) as u64).min(left) as usize;
+            let from = out.len();
             out.extend_from_slice(&self.buf[self.pos..self.pos + k]);
+            self.unmask(&mut out[from..]);
             self.pos += k;
             left -= k as u64;
         }
         Ok(())
+    }
+
+    /// maskBytes: the frame's payload in turn.
+    fn unmask(&mut self, bytes: &mut [u8]) {
+        if let Some((key, at)) = &mut self.mask {
+            for b in bytes {
+                *b ^= key[*at % 4];
+                *at += 1;
+            }
+        }
     }
 
     async fn take(&mut self, n: usize) -> Result<Vec<u8>, ReadError> {
@@ -1239,7 +1373,7 @@ impl Reader {
                 }
                 _ => errors.push(format!("bad opcode {op}")),
             }
-            if masked {
+            if masked != self.limit.is_some() {
                 errors.push("bad MASK".into());
             }
             if !errors.is_empty() {
@@ -1256,6 +1390,10 @@ impl Reader {
                     return Err(ReadError::Other("websocket: read limit exceeded".into()));
                 }
             }
+            if self.limit.is_some() {
+                let key = self.take(4).await?;
+                self.mask = Some((key.try_into().expect("4 bytes"), 0));
+            }
             if matches!(op, TEXT | BINARY | 0) {
                 // NextReader starts a message at zero; a sum past int64 is
                 // ErrReadLimit (conn.go advanceFrame, step 5).
@@ -1266,11 +1404,23 @@ impl Reader {
                     .read_length
                     .checked_add(len as i64)
                     .ok_or_else(|| ReadError::Other("websocket: read limit exceeded".into()))?;
+                if self.limit.is_some_and(|limit| self.read_length > limit) {
+                    // FormatCloseMessage(CloseMessageTooBig, "").
+                    let code = 1009u16.to_be_bytes();
+                    let _ = self.writer.write_control(CLOSE, &code).await;
+                    return Err(ReadError::Other("websocket: read limit exceeded".into()));
+                }
                 return Ok((op, fin, len));
             }
-            let payload = self.take(len as usize).await?;
+            let mut payload = self.take(len as usize).await?;
+            self.unmask(&mut payload);
             match op {
-                PONG => continue,
+                PONG => {
+                    if let Some(idle) = self.idle {
+                        self.deadline = Some(Instant::now() + idle);
+                    }
+                    continue;
+                }
                 PING => {
                     let _ = self.writer.write_control(PONG, &payload).await;
                     continue;
@@ -2111,6 +2261,7 @@ mod tests {
             err: std::sync::Mutex::new(None),
             addrs,
             closed,
+            server: false,
         }));
         (writer, b)
     }
@@ -2512,5 +2663,98 @@ mod tests {
             "websocket: close 1000 (normal): bye"
         );
         assert_eq!(close_text(4000, ""), "websocket: close 4000");
+    }
+
+    /// A server connection on one end of a pipe.
+    fn served(read: ServerRead) -> (Conn, tokio::io::DuplexStream) {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        (Conn::server(a, read), b)
+    }
+
+    async fn exact(io: &mut tokio::io::DuplexStream, n: usize) -> Vec<u8> {
+        let mut b = vec![0; n];
+        io.read_exact(&mut b).await.unwrap();
+        b
+    }
+
+    #[tokio::test]
+    async fn the_servers_side_reads_masked_frames_within_its_limit() {
+        let read = ServerRead {
+            limit: 10,
+            idle: None,
+        };
+        let (mut c, mut peer) = served(read);
+        let mut wire = frame(false, BINARY, b"01234");
+        wire.extend(frame(true, PING, b"hi"));
+        wire.extend(frame(true, 0, b"56789"));
+        peer.write_all(&wire).await.unwrap();
+        let got = c.reader.read_message().await.unwrap();
+        assert_eq!(got, (BINARY, b"0123456789".to_vec()));
+        // The pong, unmasked.
+        assert_eq!(exact(&mut peer, 4).await, [0x8a, 2, b'h', b'i']);
+        // One byte more, over two frames: 1009 without a text.
+        let mut wire = frame(false, TEXT, b"01234");
+        wire.extend(frame(true, 0, b"567890"));
+        peer.write_all(&wire).await.unwrap();
+        let e = c.reader.read_message().await.unwrap_err();
+        assert_eq!(e.text(), "websocket: read limit exceeded");
+        assert_eq!(exact(&mut peer, 4).await, [0x88, 2, 0x03, 0xf1]);
+
+        let (mut c, mut peer) = served(read);
+        peer.write_all(&[0x82, 1, 7]).await.unwrap();
+        let e = c.reader.read_message().await.unwrap_err();
+        assert_eq!(e.text(), "websocket: bad MASK");
+        assert_eq!(exact(&mut peer, 4).await, [0x88, 10, 0x03, 0xea]);
+        assert_eq!(exact(&mut peer, 8).await, b"bad MASK");
+    }
+
+    #[tokio::test]
+    async fn the_servers_frames_split_like_gorillas() {
+        let limit = Duration::from_secs(10);
+        let (c, mut peer) = served(ServerRead {
+            limit: 10,
+            idle: None,
+        });
+        for (len, json, frames) in [
+            (3, true, vec![(0x81, 3)]),
+            (4096, true, vec![(0x81, 4096)]),
+            (8220, true, vec![(0x01, 4096), (0x00, 4096), (0x80, 28)]),
+            (8221, true, vec![(0x01, 8221), (0x80, 0)]),
+            (8221, false, vec![(0x81, 8221)]),
+        ] {
+            let text = vec![b'x'; len];
+            c.writer.write_text(&text, json, limit).await.unwrap();
+            for (first, size) in frames {
+                let h = exact(&mut peer, 2).await;
+                let n = match h[1] {
+                    126 => {
+                        let l = exact(&mut peer, 2).await;
+                        usize::from(u16::from_be_bytes([l[0], l[1]]))
+                    }
+                    n => usize::from(n),
+                };
+                assert_eq!((h[0], n), (first, size), "{len} {json}");
+                exact(&mut peer, n).await;
+            }
+        }
+        c.writer.kill();
+        assert!(c.writer.write_text(b"x", false, limit).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_pong_moves_the_servers_read_deadline() {
+        let (mut c, mut peer) = served(ServerRead {
+            limit: 100,
+            idle: Some(Duration::from_secs(45)),
+        });
+        let started = Instant::now();
+        let reading = tokio::spawn(async move { c.reader.read_message().await });
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        peer.write_all(&frame(true, PONG, b"")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        peer.write_all(&frame(true, PING, b"")).await.unwrap();
+        let e = reading.await.unwrap().unwrap_err();
+        assert_eq!(e.text(), "read tcp: i/o timeout");
+        assert_eq!(started.elapsed().as_secs(), 75);
     }
 }

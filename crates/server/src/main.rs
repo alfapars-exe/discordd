@@ -691,6 +691,9 @@ async fn run() {
         logx::warn("boot", pprof::BOOT_MESSAGE, &[]);
         eprintln!("WARN boot {}", pprof::BOOT_NOTE);
     }
+    // startMusicWorkerBridge; its two routes came with the broker.
+    let music_bridge = music::worker::Bridge::start(app.music.worker.as_ref())
+        .unwrap_or_else(|e| fatal("music worker setup failed", e));
     if has_client {
         logx::Rec::info("boot", "embedded frontend detected, SPA serving enabled").log();
     } else {
@@ -758,9 +761,11 @@ async fn run() {
     logx::Rec::info("boot", "shutting down").log();
 
     // Music bots first: the grace period of a container stop is short.
-    // svcs.MusicBot.StopAll keeps the queues as paused sessions. (The remote
-    // music worker bridge, musicBridge.Close, is not ported.)
+    // svcs.MusicBot.StopAll keeps the queues as paused sessions.
     app.music.service.stop_all().await;
+    if let Some(bridge) = music_bridge {
+        bridge.close();
+    }
 
     runtime_stats.stop();
     maintenance_sweeper.stop().await;

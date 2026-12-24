@@ -441,7 +441,7 @@ pub async fn play(
         }
         return Err(tool_missing(format!(
             "yt-dlp not available: {}",
-            not_found("yt-dlp")
+            not_found(super::worker::ytdlp_name())
         )));
     };
     let Some(ff_bin) = metadata::ffmpeg_path() else {
@@ -480,6 +480,7 @@ pub async fn play(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut yt_cmd = Command::new(&yt_bin);
+    super::worker::pass_socket(&mut yt_cmd);
     yt_cmd
         .args(metadata::play_args(&track.url, offset_seconds))
         .stdin(Stdio::null())
