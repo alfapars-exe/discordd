@@ -33,8 +33,7 @@ component starts with `service.applog` / `app_log.`.
   `category`, `event_code` (`event_code`, else `event`, else
   `APP_<LEVEL>`), with a request context `operation`, `path`,
   `duration_ms`, then `user_id`, then the other metadata.
-- `Rec::log` prints and forwards. `Rec::forward` only forwards; `music/`
-  alone still uses it, next to lines it prints itself.
+- `Rec::log` prints and forwards.
 - `logx::stdlog`: a line net/http gives the standard logger, through the
   bridge's slogWriter (Info, no component, `via_stdlog=true`).
 - `logx::db_err_text` / `err_text`: the text Go's driver gives an error
@@ -74,8 +73,9 @@ component starts with `service.applog` / `app_log.`.
   warnings, refused connections, mute check failures, voice op field and
   permission warnings (see `applog-copy.mjs`), and `WebSocket unexpected
   close` for close codes 1006 (EOF without a close frame), 1011 and 1012
-  with gorilla's CloseError text. The other unexpected codes are an info
-  event in Go and are not written.
+  with gorilla's CloseError text. The other unexpected codes but 1000 and
+  1001 are an Info line (`ws.dispatch` `unexpected websocket close`); the
+  info row Go also gives them in `app_logs` is not written.
 - `service.member` `failed to notify profile update` with Go's err text
   (errors.Join of the recipients' failures, encoding/json's
   UnmarshalTypeError for a non-bool flag).
@@ -139,11 +139,10 @@ Different from Go, on purpose:
 - The init warning names what is wrong with the DSN without quoting it. A
   key with unprintable characters is refused there (Go accepts it and then
   fails every request).
-- A line `music/` prints without a `Rec` is not an event.
 
-## No line outside the log (branch `server/w14-log-records`)
+## No line outside the log (branches `server/w14-log-records`, `-2`)
 
-Outside `music/`, `src/` has no `eprintln!` (one test prints a timing):
+`src/` has no `eprintln!` (one test prints a timing):
 what the server reports is a record in LOG_FORMAT, at LOG_LEVEL, and from
 Warn up in app_logs and, for an Error, in Sentry.
 
@@ -157,15 +156,54 @@ Warn up in app_logs and, for an Error, in Sentry.
   leaves no trace, as in Go.
 - The rest: a print next to a `Rec` is gone, a print alone became Go's
   record, and where Go says nothing (the unsubscribe page's 503) so does
-  Rust. `boot` `pprof: Go runtime profiles do not exist…` (Info) is the
-  one record Go does not have.
+  Rust. Records Go does not have: `boot` `pprof: Go runtime profiles do
+  not exist…` (Info), and two Warns of `service.musicbot`: `a peer
+  connection has stopped, reconnecting` and the unavailable `turns:`
+  relay.
 - The app log's own failures (`service.applog`: failed batch, purge,
   dropped entries) are records too. Go gives them no `skip_app_log`
   attribute; its sink leaves the component out, and so does `logx`.
 - `contract/parity/error-records.mjs <server-exe> <port> [all]` renames a
   table away under requests of every module and compares the answer, the
   printed record and the app_logs row. `all` breaks each table in turn
-  under each request.
+  under each request; `all <regexp>` does so for some of them and starts
+  the server again when a rate limit answers, `all <regexp> cold` before
+  every request.
+
+### The LiveKit client's lines (`music/lk/`)
+
+Go's SDK and pion log through stdr and the standard logger, which the
+bridge makes Info records (`via_stdlog=true`), errors too. `lk/logs.rs`
+writes the same text through `logx::stdlog`, and is the sink of the `log`
+crate for the WebRTC stack at the level pion prints. What the SDK logs at a
+higher verbosity Go does not print, and neither does Rust.
+
+Not written:
+
+- The whole `httpResponse` of a failed validation. Go's text has the
+  request's `Authorization` header in it; Rust writes the status code only.
+- `no publisher peer connection`, `could not find track to unpublish`,
+  `error creating validate request`, `could not add transceiver`, `music
+  access validator panicked`, the write-deadline Warns of the music handler
+  and the region discovery lines: no such step or failure in Rust.
+- pion's own Info lines where webrtc-rs says nothing or something else.
+
+### Go's Info records
+
+Every `Info` call of `server/` outside the tests has its record in Rust,
+but these:
+
+- SQLite: `using local SQLite`, `connected and migrations applied`,
+  `migration applied`; the snapshot, upload, prune, restore and final
+  shutdown lines of `service.backup`. Go does none of this on PostgreSQL.
+- `auth` `password reset completed`: on the path of old constructors only;
+  the running Go server returns before it.
+- `cmd/resize_avatars` and `cmd/music-worker`: programs of their own.
+- `audit entry persisted`: `actor_id` and `target_id` are pointers in Go,
+  so its line has their memory addresses. Rust writes the ids.
+
+The `voice` Debug lines (`voice move credentials`, the lock timings) are not
+written at LOG_LEVEL=debug.
 
 ## Parity scripts
 
@@ -231,18 +269,17 @@ with SQL but not covered), panics.
   logged the raw path.
 - With `server_members` gone, `PATCH /api/servers/reorder` fails at the
   first UPDATE, Go at preparing it: the inner text differs.
-- With `member_timeouts` gone, `PATCH …/members/{id}/roles` answers 200;
-  Go's transaction is aborted by a read it ignores and its COMMIT is a
-  500. Older than these notes, and not a matter of logging.
-- Info records of Go that Rust has never written (most services' `audit
-  event emitted`, many `voice` lines, the unexpected close codes above).
+- `DELETE …/bans/{id}`, `GET` and `PUT …/applications` with `roles` gone:
+  a permission cache that is still warm answers as if nothing had happened,
+  one that has expired is a 500. With both servers started right before the
+  request both answer 500 with the same record.
 - Not routed (no Rust code path, or Go logs before `SetAppSink` / after
   it is cleared): startup repair and dependency warnings, owner-wait,
   JoinChannel cleanup and MoveUser
   `logError` rows, hub marshal errors, the preview worker panic, DM
   outbox completion, the channel notification actor lookup, the ban
   notification e-mail, `handler.auth` media token failure (the Rust signer cannot
-  fail), `connectBotToRoom` (media connection not ported).
+  fail).
 - `voice state fanout online recipient limit exceeded` can be written
   once per channel run rather than once per batch; yt-dlp search reports
   `validation_ms` 0; the e-mail batch timeout logs `delivered=0`.
