@@ -184,7 +184,11 @@ pub async fn upload_prekeys(
         .bind(k.prekey_id)
         .bind(&k.public_key)
         .execute(&mut *db)
-        .await?;
+        .await
+        .map_err(crate::db::wrap(format!(
+            "failed to upload prekey {}",
+            k.prekey_id
+        )))?;
     }
     Ok(())
 }

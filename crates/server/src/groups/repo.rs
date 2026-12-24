@@ -7,7 +7,7 @@
 use super::{Attachment, Group, GroupResult, Message, Reaction, ReadState, SendOp, bare, db};
 use crate::auth::user::go_bool;
 use crate::epoch_micros;
-use crate::goresp::{GoError, Sentinel};
+use crate::goresp::{GoError, Sentinel, Wrap};
 use crate::messages::PublicUser;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
@@ -291,20 +291,20 @@ pub async fn create(
     .bind(&g.call_room_key)
     .execute(&mut *tx)
     .await
-    .map_err(db)?;
+    .wrap("create group")?;
     for id in members {
         sqlx::query("INSERT INTO group_dm_members(group_id,user_id) VALUES($1,$2)")
             .bind(&g.id)
             .bind(id)
             .execute(&mut *tx)
             .await
-            .map_err(db)?;
+            .wrap("add group member")?;
         sqlx::query("INSERT INTO group_dm_reads(group_id,user_id) VALUES($1,$2)")
             .bind(&g.id)
             .bind(id)
             .execute(&mut *tx)
             .await
-            .map_err(db)?;
+            .wrap("create group read state")?;
     }
     tx.commit().await.map_err(db)?;
     let r = sqlx::query(concat!(

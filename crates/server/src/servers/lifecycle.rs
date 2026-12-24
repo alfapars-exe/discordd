@@ -1082,6 +1082,12 @@ impl Servers {
         self.hub.to_user(owner_id, "server_create", || {
             server_list_item(&server, audience)
         });
+        crate::logx::Rec::info("service.server", "created server")
+            .str("server_id", &server.id)
+            .str("name", &server.name)
+            .str("owner_id", owner_id)
+            .str("host_type", &req.host_type)
+            .log();
         Ok(server.to_json())
     }
 }

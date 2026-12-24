@@ -997,7 +997,10 @@ async fn pump(
                         let answer = match read_failure(&e.to_string()) {
                             ReadFailure::Protocol(text) => Some(Some((1002, text))),
                             ReadFailure::TooBig => Some(Some((1009, String::new()))),
-                            ReadFailure::EmptyClose => Some(None),
+                            ReadFailure::EmptyClose => {
+                                unexpected_close(client, 1005, "");
+                                Some(None)
+                            }
                             ReadFailure::Eof => {
                                 unexpected_close(client, 1006, "unexpected EOF");
                                 None
