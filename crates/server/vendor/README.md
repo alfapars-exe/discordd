@@ -72,4 +72,9 @@ To see the patch, unpack the `.crate` elsewhere and run
   private to the crate. Without it the server compiles and works, but every
   checkout costs a round trip again; the test
   `only_a_settled_connection_goes_back_at_once` fails then.
+- And `commit()` in `src/transaction.rs`: the COMMIT of a transaction in which
+  a statement failed is an error, as in pgx. PostgreSQL rolls such a
+  transaction back and reports no error, and upstream returns `Ok`: a request
+  that passed over the failed statement answered 200 with nothing stored. The
+  test `a_commit_that_rolled_back_is_an_error` (`src/db.rs`) fails without it.
 - To redo it on another version: as above, with this crate's name.

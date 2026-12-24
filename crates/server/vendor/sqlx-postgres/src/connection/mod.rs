@@ -146,6 +146,11 @@ impl PgConnection {
             TransactionStatus::Error | TransactionStatus::Idle => false,
         }
     }
+
+    // HiChat: a statement of the open transaction failed (`transaction.rs`).
+    pub(crate) fn transaction_failed(&self) -> bool {
+        matches!(self.inner.transaction_status, TransactionStatus::Error)
+    }
 }
 
 impl Debug for PgConnection {

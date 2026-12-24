@@ -39,10 +39,22 @@ impl TransactionManager for PgTransactionManager {
 
     async fn commit(conn: &mut PgConnection) -> Result<(), Error> {
         if conn.inner.transaction_depth > 0 {
+            // HiChat: PostgreSQL answers the COMMIT of a transaction in which
+            // a statement failed with a ROLLBACK and no error. Upstream calls
+            // that a success; pgx says ErrTxCommitRollback.
+            conn.wait_until_ready().await?;
+            let failed = conn.inner.transaction_depth == 1 && conn.transaction_failed();
+
             conn.execute(commit_ansi_transaction_sql(conn.inner.transaction_depth))
                 .await?;
 
             conn.inner.transaction_depth -= 1;
+
+            if failed {
+                return Err(Error::AnyDriverError(
+                    "commit unexpectedly resulted in rollback".into(),
+                ));
+            }
         }
 
         Ok(())

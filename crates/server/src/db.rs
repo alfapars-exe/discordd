@@ -947,6 +947,35 @@ pub(crate) mod tests {
         assert_eq!(failure_code(&err), "network_connection", "{err:?}");
     }
 
+    /// PostgreSQL answers the COMMIT of a failed transaction with a ROLLBACK
+    /// and no error; the caller must not take that for stored
+    /// (`vendor/README.md`, sqlx-postgres).
+    #[tokio::test]
+    async fn a_commit_that_rolled_back_is_an_error() {
+        let Some(pool) = crate::export::pgcancel::tests::test_pool(1).await else {
+            return;
+        };
+        let mut tx = pool.begin().await.unwrap();
+        assert!(sqlx::query("SELECT 1/0").execute(&mut *tx).await.is_err());
+        let err = tx.commit().await.expect_err("the transaction was undone");
+        assert_eq!(
+            crate::logx::db_err_text(&err),
+            "commit unexpectedly resulted in rollback"
+        );
+        // The connection is usable again, and a failure a savepoint undid
+        // does not count.
+        let mut tx = pool.begin().await.unwrap();
+        let mut inner = sqlx::Connection::begin(&mut *tx).await.unwrap();
+        assert!(
+            sqlx::query("SELECT 1/0")
+                .execute(&mut *inner)
+                .await
+                .is_err()
+        );
+        inner.rollback().await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
     #[test]
     fn pings_only_after_a_second_idle() {
         assert!(!needs_ping(Duration::ZERO));
