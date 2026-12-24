@@ -195,7 +195,8 @@ but these:
 
 - SQLite: `using local SQLite`, `connected and migrations applied`,
   `migration applied`; the snapshot, upload, prune, restore and final
-  shutdown lines of `service.backup`. Go does none of this on PostgreSQL.
+  shutdown lines of `service.backup`. Go does none of this on PostgreSQL,
+  and nothing calls its restore.
 - `auth` `password reset completed`: on the path of old constructors only;
   the running Go server returns before it.
 - `cmd/resize_avatars` and `cmd/music-worker`: programs of their own.
