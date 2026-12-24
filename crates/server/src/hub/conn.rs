@@ -162,7 +162,7 @@ fn url_host(s: &str) -> Option<String> {
 }
 
 /// Upgrader.Upgrade's refusals, in its order; None when it would upgrade.
-fn handshake_refusal(parts: &Parts) -> Option<Response<Body>> {
+pub(crate) fn handshake_refusal(parts: &Parts) -> Option<Response<Body>> {
     handshake_error(parts).map(|(res, _)| res)
 }
 

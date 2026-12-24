@@ -56,6 +56,9 @@ impl Ctx {
 
 pub struct App {
     pub mux: Mux,
+    /// What a mux index stands for: routes_table::ROUTES, then the routes
+    /// the environment turns on.
+    routes: Vec<&'static Route>,
     pub handlers: HashMap<&'static str, Handler>,
     pub cors: Cors,
     pub csp: String,
@@ -114,13 +117,19 @@ impl App {
         state: crate::state::State,
         domains: Domains,
     ) -> Self {
-        let mut table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
+        let mut routes: Vec<&'static Route> = ROUTES.iter().collect();
         // registerPprofRoutes: on the mux only with HICHAT_PPROF=1.
         if domains.frontend.pprof {
-            table.extend(crate::pprof::ROUTES.iter().map(|r| (r.method, r.pattern)));
+            routes.extend(crate::pprof::ROUTES);
         }
+        // startMusicWorkerBridge: only with a worker token.
+        if domains.music.worker.is_some() {
+            routes.extend(crate::music::worker::ROUTES);
+        }
+        let table: Vec<(&str, &str)> = routes.iter().map(|r| (r.method, r.pattern)).collect();
         App {
             mux: Mux::new(&table),
+            routes,
             handlers,
             cors,
             csp: content_security_policy(livekit_url),
@@ -767,9 +776,7 @@ async fn route(app: Arc<App>, mut request: Request, request_id: String) -> Respo
             finish_unread(&mut request, res).await
         }
         Outcome::Route(index, params) => {
-            let route = ROUTES
-                .get(index)
-                .unwrap_or_else(|| crate::pprof::route_at(index - ROUTES.len()));
+            let route = app.routes[index];
             crate::logx::set_route(route.method, route.pattern);
             let ctx = Ctx {
                 request,

@@ -70,7 +70,7 @@ Other limits:
 
 Per-route exceptions: `music` play (45 s, two places) and search (25 s) move the write deadline (`linger::set_write_deadline`), as `ResponseController.SetWriteDeadline` does in `handlers/music.go:103,193` and `music_control.go:126`. A hijacked connection (101) has no HTTP deadline; the hub's own ping (30 s), pong (90 s) and write (10 s) deadlines apply.
 
-Go's other `http.Server`s (the `HICHAT_MAINTENANCE` listener with ReadHeaderTimeout 5 s, the music worker bridges) are not ported, so they have no deadlines to port.
+Go's `HICHAT_MAINTENANCE` listener (ReadHeaderTimeout 5 s) is not ported, so it has no deadlines to port. The music worker bridge came in w14; its limits are in `music.md`.
 
 ### Unread request bodies
 

@@ -149,8 +149,9 @@ covers the same work was not compared here.
 SQLite only: `database/retry.go`, and the limits for snapshot, restore,
 integrity check and pruning in `services/backup_service_*.go`. Run by hand:
 `cmd/`, `database/thread_channel_migration_remote.go`. The separate music
-worker and its bridges: `musicworker/`, `musicjs/`, `music_worker_bridge.go`,
-`services/music_worker_runner.go`, `music_network_probe.go`.
+worker, which stays a Go program: `musicworker/worker.go`, `musicjs/`,
+`services/music_worker_runner.go`. (The server's side of it, and the limits
+there, came later: `music.md`.)
 `services/auth_maintenance.go` (hourly) starts nothing in Go either: sessions
 are kept in the database (`auth_service.go:312`). Of the stop:
 `logx.Flush` (Sentry) and `main.go:556` (a last backup, SQLite). Idle timers of

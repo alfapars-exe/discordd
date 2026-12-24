@@ -290,10 +290,13 @@ fn may_execute(_path: &std::path::Path) -> Option<bool> {
     None
 }
 
-/// ytDlpPath: resolved once for the process.
+/// ytDlpPath: resolved once for the process, at the first use, which is
+/// after the worker bridge has started: with it, the remote executor's
+/// helper in yt-dlp's place.
 pub fn ytdlp_path() -> Option<PathBuf> {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    PATH.get_or_init(|| look_path("yt-dlp")).clone()
+    PATH.get_or_init(|| look_path(super::worker::ytdlp_name()))
+        .clone()
 }
 
 /// ffmpegPath: resolved once for the process.
@@ -496,7 +499,9 @@ fn run_blocking(
     if let Some(e) = ctx.err() {
         return failed(e.to_string());
     }
-    let child = Command::new(bin)
+    let mut cmd = Command::new(bin);
+    super::worker::pass_socket(&mut cmd);
+    let child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -55,7 +55,7 @@ drives `linger::Handle`, which is `http.Server.Shutdown` / `Close`. The
 | `svcs.OnlineFriendNotifier.Stop()` | `notifications::online_friends::stop()` |
 | "shutting down" | the same line |
 | `svcs.MusicBot.StopAll()` | `music.service.stop_all()`: every live bot's queue is kept as a paused session. At this base no bot can be live until the music-audio branch is merged; the call is in Go's position. |
-| `musicBridge.Close()` | not ported: the remote music worker bridge does not exist in Rust (`music.md`). |
+| `musicBridge.Close()` | ported in w14: `main.rs` closes the bridge after `stop_all` (`music.md`). |
 | `stopRuntimeStats()` | `runtime_stats.stop()` |
 | `stopMaintenance()` | the maintenance sweeper's task, cancelled and joined |
 | `StopArchiveWorker` (3 min, warning on failure) | `export::archive::installed().stop(180 s)`, same warning |

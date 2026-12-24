@@ -685,5 +685,6 @@ pub fn registry() -> HashMap<&'static str, Handler> {
         crate::bots::games::revoke_game_grant,
     );
     crate::pprof::register(&mut map);
+    crate::music::worker::register(&mut map);
     map
 }

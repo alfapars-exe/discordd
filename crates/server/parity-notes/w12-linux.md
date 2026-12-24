@@ -225,9 +225,8 @@ Stages:
      the secrets.
    - `hichat-music-worker` and `hichat-js-exec` make up the split music worker
      (`deploy/music-worker/`).
-   - `hichat-media-exec` is used by Go's remote yt-dlp executor. The Rust
-     server does not port that executor (parity-notes/music.md), so no Rust
-     code calls this binary.
+   - `hichat-media-exec` is what the server runs in place of yt-dlp when the
+     remote executor is on (`HICHAT_MUSIC_WORKER_TOKEN`; parity-notes/music.md).
 
    Keeping all four makes the image hold every program the Go image holds.
 3. **backend:** `rust:1.99.1-bookworm`, the toolchain CI pins, on the
@@ -310,8 +309,6 @@ Still to verify, once disk allows:
   gracefully` lines (another agent's task: src/main.rs, src/shutdown.rs).
 - Music audio (libwebrtc) merged, with its build step and run-time libraries
   added at the marked places.
-- The remote yt-dlp executor (`HICHAT_MUSIC_WORKER_TOKEN`), if production uses
-  it. Its Go helper binaries are already in the image.
 - arm64: `./Dockerfile` is built multi-arch on release tags
   (build-desktop.yml). Building the Rust stage under qemu works but is slow.
   Cross-compiling would need a target toolchain in stage 3. Not tried.

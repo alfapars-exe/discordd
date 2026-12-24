@@ -606,8 +606,7 @@ None of these differences came from this change.
 ## Differences
 
 - **Write timeout.** Go raises the per-response write deadline to 45 s for Play and 25 s for Search, over its global 15 s WriteTimeout. The Rust server has no write timeout, so there is nothing to raise and the behavior is the same.
-- **Remote yt-dlp executor.** The executor in `music_worker_bridge.go` and `musicworker/` is used only when `HICHAT_MUSIC_WORKER_TOKEN` is set, through the WS routes `/api/internal/music-worker/control` and `/job`, with the `hichat-media-exec` helper. It is not ported. When the token is set, Rust logs a warning and runs yt-dlp locally. With no token set, neither server routes those paths; the script compares both answers. The executor only moves yt-dlp and never touches LiveKit, so keeping its protocol would not add audio to the Rust build.
-- **Network probe.** The HF-Space diagnostics in `music_network_probe.go` are not ported. They are log-only.
+- **Remote yt-dlp executor.** The differences that remain are listed under "Remote yt-dlp executor and network probe".
 - **`AnonymizeMusicRequester`.** Called now on account deletion and on application removal, with Go's two five-second limits on the publication (`w8-admin.md`). The limit of the audience broadcast is inside `broadcast_audience`, as in Go, so it holds for every caller, and a broadcast cut off after it reached a listener counts as published. The live-bot branch is covered by a unit test; no parity script deletes an account while a bot plays.
 - **`started_at`.** Written with the local offset, as Go's `time.Now()` marshals (the audio script compares its form).
 - **LiveKit Cloud regions.** Both SDKs ask a `*.livekit.cloud` host for its regions; not run.
@@ -619,6 +618,30 @@ None of these differences came from this change.
 - **Permission cache.** Permissions are read uncached (`servers::overrides::resolve_channel`). Go's `requirePerm` reads through the 30 s cache, which every permission write through the API invalidates. The results are the same, except that a change made outside the API (raw SQL) shows at once in Rust and within 30 s in Go.
 - **Logs.** The stderr lines are not in slog's format. The `service.musicbot` records reach `app_logs` with Go's messages and keys (`logging.md`).
 
+## Remote yt-dlp executor and network probe
+
+**Who runs what.** With `HICHAT_MUSIC_WORKER_TOKEN` the server spawns `hichat-media-exec` where it otherwise spawns yt-dlp. That helper sends the job over a private Unix socket to the server's broker, and the broker passes it to `music-worker` over the worker's own outbound WebSockets.
+
+| Go | Rust |
+|---|---|
+| `music_worker_bridge.go`, `musicworker/broker.go`, `api.go` | in the server: `src/music/worker/{mod,broker,private}.rs`; the WebSocket framing is `lk/ws.rs` in the server's role |
+| `services/music_worker_lifecycle.go` | in the server: ported before (`src/music/{ctx,service}.rs`) |
+| `music_network_probe.go` and its `.py` | in the server: `src/music/probe.rs`, with the same script (a test holds the two equal) |
+| `cmd/hichat-media-exec` (`music_worker_executor.go`, `musicworker/client.go`) | stays the Go program, as `Dockerfile.rust` ships it |
+| `cmd/music-worker` (`music_worker_{runner,cookies,process_*}.go`, `musicworker/worker.go`) | stays the Go program; it runs on another host, and the cookies never reach the server |
+
+**Compared.** `contract/parity/music-worker.mjs` runs both servers with the real Go helpers and a stand-in yt-dlp: refusals of both routes, frames as they are cut, results and codes, limits, close codes, both slots, a lost caller, a lost control connection, the 10 s without a collector, the 15 s keepalive and ping, a search over HTTP through all four programs, shutdown, the four startup errors, no token, the log records, and that neither token nor cookie shows anywhere. The outputs are identical. The rules of Go's `musicworker` tests are in `src/music/worker/tests.rs`.
+
+**On Linux, by hand** (2026-12-24, Debian 12 containers on an internal network, LiveKit v1.13.11; not a committed script): the real `music-worker` and `hichat-media-exec` with a stand-in yt-dlp, ffmpeg and python3, Go against Rust. Audio from the start and from 30 s, metadata, and a whole Play over HTTP until 1,000,000 bytes had reached ffmpeg unchanged; the yt-dlp command lines; the modes of the socket and its directory (0600, 0700); SIGTERM; the log lines of the probe for a fixed report. The outputs are identical but for the socket variable, which ffmpeg inherits from Go only (below). In both servers ffmpeg and python3 inherit `HICHAT_MUSIC_WORKER_TOKEN`: Go never removes it. The probe script itself asks the network and was not run.
+
+**Differences.**
+
+- The private socket has one client, `hichat-media-exec`, which sends one request with a Content-Length on each connection. The Rust side therefore closes after every answer, refuses a chunked request body with 400 and sends no Date header.
+- A job cancelled before its first byte answers 502 `network`; Go's write deadline often breaks that connection instead. The helper reports `network` for both.
+- gorilla refuses a client that sends frames before it has the 101; here they are read afterwards. A result message whose `request` field has the wrong type is taken as a result. The Go worker does neither.
+- The socket's path is given to the two yt-dlp spawns only. Go puts it in its own environment, so ffmpeg inherits it too.
+- The probe's script asks the network, so no test runs it: its runs are tested with a shell in Python's place.
+
 ## HUB / VOICE spots
 
 The music audience is voice participants only (`broadcastMusicAudience`). The frames `music_bot_state` and `music_bot_error` go out through `crate::hub::publish::to_users` to each participant who is still a member with View rights. Before the voice port the list was always empty. Now `music::LiveVoice` reads the voice module, and `voice-gaps.mjs` compares the frames the voice audience receives. The three former `// VOICE:` spots are wired:
@@ -629,4 +652,4 @@ The music audience is voice participants only (`broadcastMusicAudience`). The fr
 
 ## What stays 501
 
-Nothing: all 14 music routes are registered. The only music paths without a Rust route are the music-worker WS paths, and Go does not register them either unless the worker token is set.
+Nothing: all 14 music routes are registered. The two music-worker WS paths are routed, as in Go, only when the worker token is set.

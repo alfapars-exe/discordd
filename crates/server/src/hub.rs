@@ -21,6 +21,7 @@ mod inbound;
 mod presence;
 pub mod waker;
 
+pub(crate) use conn::handshake_refusal;
 pub use conn::{handle_bot_connection, handle_connection};
 
 use crate::goresp::Obj;

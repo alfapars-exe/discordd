@@ -49,11 +49,6 @@ pub static ROUTES: &[Route] = &[
     route("GET", "/debug/pprof/mutex", "pprof.Handler"),
 ];
 
-/// The route a mux index past routes_table::ROUTES stands for.
-pub fn route_at(index: usize) -> &'static Route {
-    &ROUTES[index]
-}
-
 pub fn register(map: &mut HashMap<&'static str, Handler>) {
     map.insert("pprof.Index", index);
     map.insert("pprof.Cmdline", cmdline);
@@ -187,7 +182,7 @@ mod tests {
         let table: Vec<(&str, &str)> = ROUTES.iter().map(|r| (r.method, r.pattern)).collect();
         let mux = Mux::new(&table);
         let handler = |m: &str, p: &str| match mux.find(m, p, None) {
-            Outcome::Route(i, _) => Some(route_at(i).handler),
+            Outcome::Route(i, _) => Some(ROUTES[i].handler),
             _ => None,
         };
         assert_eq!(handler("GET", "/debug/pprof/"), Some("pprof.Index"));
