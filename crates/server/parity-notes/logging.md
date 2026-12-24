@@ -257,13 +257,19 @@ with SQL but not covered), panics.
   own wording (a pool or connection failure); stored data that does not
   decode has a fixed text where Go shows encoding/json's or time.Parse's
   (requester queue, preferences, game activity settings, join
-  preferences, event times);
+  preferences, event times); a column that is NULL or of the wrong type
+  gives sqlx's decoding text, in places without Go's `failed to scan …
+  row` or `failed to get channel by id` in front, and an unknown
+  profile audience is called `invalid target preferences`;
   Rust I/O errors add `(os error N)`; e-mail errors use Rust's text;
   JWT/protojson verification texts in the webhook are not reproduced
   (only a missing secret is told apart).
 - `invalid message from client` and the legacy `WS connect: invalid
   token` write Rust's error text for syntax/field-type errors (as
   before).
+- The info rows the hub writes to `app_logs` (`user fully disconnected (all
+  tabs closed)` and the unexpected closes) are not written; the printed
+  Info lines are.
 - `HTTP_PANIC`'s `panic_type`/`stack` are not Go's (`stack` is empty). The
   `path` attribute is the decoded path on both servers
   (`logx::unescape_path`); an earlier version of this note said Rust
