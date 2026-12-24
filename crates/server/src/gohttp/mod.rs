@@ -28,6 +28,16 @@ mod transport;
 #[cfg(windows)]
 pub use transport::fail_fast_on_loopback;
 pub(crate) use transport::resolve;
+
+/// `TcpStream::try_clone` for a handle no child process gets. On Windows
+/// the copy std makes is inheritable: a child started meanwhile keeps the
+/// connection open after it was closed here, and resets it when it exits.
+pub(crate) fn dup(sock: &TcpStream) -> std::io::Result<TcpStream> {
+    let copy = sock.try_clone()?;
+    #[cfg(windows)]
+    socket2::SockRef::from(&copy).set_no_inherit(true)?;
+    Ok(copy)
+}
 pub use transport::{Body, DialFn, ProxySource, Transport, default_dial};
 
 use crate::msgextras::gourl::Url;
@@ -66,7 +76,7 @@ impl Cancel {
     }
 
     fn register(&self, sock: &TcpStream) -> Option<u64> {
-        let clone = sock.try_clone().ok()?;
+        let clone = dup(sock).ok()?;
         let id = self.0.next.fetch_add(1, Ordering::SeqCst);
         let mut socks = self.0.socks.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_canceled() {
@@ -595,5 +605,35 @@ impl Client {
             }
             req = next;
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod dup_tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::windows::io::AsRawSocket;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetHandleInformation(handle: usize, flags: *mut u32) -> i32;
+    }
+
+    #[test]
+    fn a_copied_socket_is_not_inherited() {
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(ln.local_addr().unwrap()).unwrap();
+        let (sock, _) = ln.accept().unwrap();
+        let mut copy = super::dup(&sock).unwrap();
+        let mut flags = u32::MAX;
+        // SAFETY: the socket is open and `flags` outlives the call.
+        let ok = unsafe { GetHandleInformation(copy.as_raw_socket() as usize, &mut flags) };
+        assert_ne!(ok, 0);
+        assert_eq!(flags & 1, 0, "HANDLE_FLAG_INHERIT");
+        copy.write_all(b"x").unwrap();
+        drop((sock, copy));
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"x");
     }
 }

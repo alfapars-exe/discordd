@@ -333,7 +333,7 @@ fn serve_conn(
             .or_default()
             .push(b);
     };
-    let Ok(clone) = c.try_clone() else { return };
+    let Ok(clone) = super::dup(&c) else { return };
     let mut br = BufReader::new(clone);
     if sc.socks {
         let rec = socks(&mut br, &mut c);

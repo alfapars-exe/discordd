@@ -246,7 +246,7 @@ mod tests {
                 let Ok(c) = c else { return };
                 let (reply, heads) = (reply.clone(), heads.clone());
                 std::thread::spawn(move || {
-                    let mut w = c.try_clone().unwrap();
+                    let mut w = gohttp::dup(&c).unwrap();
                     let mut r = BufReader::new(c);
                     while let Some(head) = read_head(&mut r) {
                         if head.starts_with("GET /rtc/validate") {

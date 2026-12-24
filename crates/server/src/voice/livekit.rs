@@ -472,7 +472,7 @@ mod tests {
             for tcp in l.incoming().flatten() {
                 let counter = counter.clone();
                 std::thread::spawn(move || {
-                    let mut r = BufReader::new(tcp.try_clone().expect("clone"));
+                    let mut r = BufReader::new(crate::gohttp::dup(&tcp).expect("clone"));
                     let mut w = tcp;
                     loop {
                         let mut len = 0usize;
@@ -551,7 +551,7 @@ mod tests {
             for (conn, tcp) in l.incoming().flatten().enumerate() {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    let mut r = BufReader::new(tcp.try_clone().expect("clone"));
+                    let mut r = BufReader::new(crate::gohttp::dup(&tcp).expect("clone"));
                     let mut w = tcp;
                     for n in 0.. {
                         let mut head = String::new();

@@ -585,8 +585,8 @@ async fn tunnels_through_a_proxy_as_go_does() {
             .expect("reply");
         let mut upstream = TcpStream::connect(target).expect("connect");
         let (mut client_in, mut upstream_in) = (
-            client.try_clone().expect("clone"),
-            upstream.try_clone().expect("clone"),
+            crate::gohttp::dup(&client).expect("clone"),
+            crate::gohttp::dup(&upstream).expect("clone"),
         );
         std::thread::spawn(move || std::io::copy(&mut client_in, &mut upstream));
         let _ = std::io::copy(&mut upstream_in, &mut client);
@@ -1173,7 +1173,8 @@ fn relay(mut client: TcpStream, target: SocketAddr, reply: &[u8]) {
     let Ok(mut upstream) = TcpStream::connect(target) else {
         return;
     };
-    let (Ok(mut client_in), Ok(mut upstream_in)) = (client.try_clone(), upstream.try_clone())
+    let (Ok(mut client_in), Ok(mut upstream_in)) =
+        (crate::gohttp::dup(&client), crate::gohttp::dup(&upstream))
     else {
         return;
     };

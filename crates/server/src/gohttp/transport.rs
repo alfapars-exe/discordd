@@ -1938,9 +1938,8 @@ impl Transport {
         let ctl = Arc::new(Ctl::default());
         ctl.set_deadline(ctx.deadline);
         *ctl.cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.cancel.clone());
-        let clone = sock
-            .try_clone()
-            .map_err(|e| Cause::new(format!("dial tcp: {}", os_text(&e))))?;
+        let clone =
+            super::dup(&sock).map_err(|e| Cause::new(format!("dial tcp: {}", os_text(&e))))?;
         // The steps below are cancellable through the socket too.
         let dialing = ctx.cancel.register(&sock);
         let built = self.build_stream(cm, clone, &ctl, &host, ctx);

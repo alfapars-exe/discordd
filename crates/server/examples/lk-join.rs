@@ -140,6 +140,8 @@ mod routes;
 #[rustfmt::skip]
 #[path = "../src/routes_table.rs"]
 mod routes_table;
+#[path = "../src/sentry.rs"]
+mod sentry;
 #[path = "../src/servecontent.rs"]
 mod servecontent;
 #[path = "../src/servers/mod.rs"]
