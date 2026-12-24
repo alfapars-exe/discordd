@@ -48,7 +48,7 @@ use super::proto::{
 use super::pump::ReadyGate;
 use super::remotes::Remotes;
 use super::track::MusicTrack;
-use super::{url, validate, ws};
+use super::{logs, url, validate, ws};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
@@ -62,8 +62,6 @@ use webrtc::peer_connection::{
     RTCIceTransportPolicy, RTCPeerConnectionState, RTCSessionDescription,
 };
 use webrtc::rtp_transceiver::RtpSender;
-
-const LOG: &str = "service.musicbot";
 
 /// ErrConnectionTimeout (errors.go).
 pub const ERR_CONNECTION_TIMEOUT: &str = "could not connect after timeout";
@@ -112,6 +110,19 @@ pub enum State {
     Closed,
 }
 
+impl State {
+    /// connectionManagerState.String.
+    fn name(self) -> &'static str {
+        match self {
+            State::Initial => "INITIAL",
+            State::Connected => "CONNECTED",
+            State::Resuming => "RESUMING",
+            State::Reconnecting => "RECONNECTING",
+            State::Closed => "CLOSED",
+        }
+    }
+}
+
 /// Room.ConnectionState (room.go:534-549).
 #[allow(dead_code)] // tests: Go's three states; the gate reads `State` itself
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +156,24 @@ struct ManagerInner {
 }
 
 impl ManagerInner {
+    /// updateState (:373-387). The regions are logged through the
+    /// protocol's Proto wrapper, of which stdr writes `{}`.
+    fn update_state(&mut self, state: State) {
+        if self.state == state {
+            return;
+        }
+        logs::info(
+            "connection manager state change",
+            &[
+                ("old", &logs::q(self.state.name())),
+                ("new", &logs::q(state.name())),
+                ("regionSettings", logs::EMPTY),
+                ("connectedRegion", logs::EMPTY),
+            ],
+        );
+        self.state = state;
+    }
+
     /// setResumingLocked (connection_manager.go:221-247).
     fn set_resuming(&mut self, regions: Option<Vec<RegionInfo>>) {
         match self.state {
@@ -155,7 +184,7 @@ impl ManagerInner {
             }
             State::Connected => {
                 self.region_settings = regions;
-                self.state = State::Resuming;
+                self.update_state(State::Resuming);
             }
             State::Closed | State::Reconnecting | State::Initial => {}
         }
@@ -168,7 +197,7 @@ impl ManagerInner {
             State::Reconnecting if regions.is_none() => {}
             _ => {
                 self.region_settings = regions;
-                self.state = State::Reconnecting;
+                self.update_state(State::Reconnecting);
             }
         }
     }
@@ -230,7 +259,7 @@ impl ConnectionManager {
         }
         m.region_settings = None;
         m.connected_region = Some(region.clone());
-        m.state = State::Connected;
+        m.update_state(State::Connected);
         self.publish_state(&m);
     }
 
@@ -242,7 +271,7 @@ impl ConnectionManager {
         }
         m.region_settings = None;
         m.connected_region = Some(region.clone());
-        m.state = State::Connected;
+        m.update_state(State::Connected);
         self.publish_state(&m);
     }
 
@@ -294,7 +323,7 @@ impl ConnectionManager {
     pub fn set_closed(&self) {
         let mut m = lock(&self.0);
         m.region_settings = None;
-        m.state = State::Closed;
+        m.update_state(State::Closed);
         self.publish_state(&m);
     }
 
@@ -307,7 +336,21 @@ impl ConnectionManager {
         let mut regions = match m.state {
             State::Initial => Vec::new(),
             State::Resuming | State::Reconnecting => match &m.region_settings {
-                Some(r) => r.clone(),
+                Some(r) => {
+                    if m.state == State::Resuming
+                        && let (Some(first), Some(connected)) = (r.first(), &m.connected_region)
+                        && first.url != connected.url
+                    {
+                        logs::info(
+                            "first region in settings does not match connected region for resume",
+                            &[
+                                ("firstRegion", logs::EMPTY),
+                                ("connectedRegion", logs::EMPTY),
+                            ],
+                        );
+                    }
+                    r.clone()
+                }
                 None => m.connected_region.iter().cloned().collect(),
             },
             State::Connected | State::Closed => return Err("invalid state".to_string()),
@@ -409,9 +452,24 @@ impl Signal {
         url: &str,
         token: &str,
     ) -> Result<Option<Response>, String> {
+        let started = Instant::now();
         let conn = tokio::select! {
-            c = self.dialer.dial(url, token, ctx.deadline) => c.map_err(|e| e.text)?,
-            e = ctx.done() => return Err(e.to_string()),
+            c = self.dialer.dial(url, token, ctx.deadline) => c,
+            e = ctx.done() => Err(ws::DialError::from(e.to_string())),
+        };
+        let conn = match conn {
+            Ok(c) => c,
+            Err(e) => {
+                let took = logs::q(&crate::duration::format_go(started.elapsed()));
+                let status = e.status.map(|s| s.to_string());
+                let body = logs::q(&crate::gojson::go_lossy(&e.body));
+                let mut kv = vec![("duration", took.as_str())];
+                if let Some(s) = &status {
+                    kv.extend([("status", s.as_str()), ("response", body.as_str())]);
+                }
+                logs::error("error establishing signal connection", &e.text, &kv);
+                return Err(e.text);
+            }
         };
         self.close().await;
         let mut reader = conn.reader;
@@ -663,6 +721,14 @@ impl Engine {
                     info: published,
                     track: track.clone(),
                 });
+                logs::info(
+                    "published track",
+                    &[
+                        ("name", &logs::q("music")),
+                        ("source", &logs::q("MICROPHONE")),
+                        ("trackID", &logs::q(&info.sid)),
+                    ],
+                );
                 Ok(info)
             }
             // The sender of the listener is dropped with the engine only.
@@ -677,9 +743,9 @@ impl Engine {
             return;
         };
         if let Err(e) = self.publish_track(&p.track).await {
-            eprintln!(
-                "WARN {LOG} could not republish track err={e:?} track={}",
-                p.sid
+            logs::info(
+                "could not republish track",
+                &[("track", &logs::q(&p.sid)), ("error", &logs::q(&e))],
             );
         }
     }
@@ -749,6 +815,10 @@ impl Engine {
         if let Some(p) = publication {
             p.track.close();
         }
+        logs::info(
+            "unpublished track",
+            &[("name", &logs::q("music")), ("trackID", &logs::q(sid))],
+        );
         removed
     }
 
@@ -788,8 +858,13 @@ impl Engine {
             .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case("audio/opus"));
         match opus {
             Some(c) => track.bind(c.payload_type, &self.gate),
-            // ErrUnsupportedCodec of pion's Bind: the track stays unbound.
-            None => eprintln!("DEBUG {LOG} the answer has no codec for the track"),
+            // pion's Bind fails, and SetRemoteDescription with it; the track
+            // stays unbound.
+            None => logs::error(
+                "could not set remote description",
+                "unable to start track, codec is not supported by remote",
+                &[],
+            ),
         }
     }
 
@@ -837,11 +912,40 @@ impl Engine {
         }
     }
 
+    fn attempting(&self, msg: &str) {
+        logs::info(
+            msg,
+            &[
+                ("attempt", logs::EMPTY),
+                ("connParams", &conn_params(self.params.connect_timeout)),
+            ],
+        );
+    }
+
+    /// The Infow after a failed step of an attempt.
+    fn attempt_failed(&self, msg: &str, err: &str, timeout: Option<Duration>) {
+        let (err, params) = (logs::q(err), conn_params(self.params.connect_timeout));
+        let timeout = timeout.map(|t| logs::q(&crate::duration::format_go(t)));
+        let mut kv = vec![
+            ("error", err.as_str()),
+            ("attempt", logs::EMPTY),
+            ("connParams", params.as_str()),
+        ];
+        if let Some(t) = &timeout {
+            kv.push(("timeout", t));
+        }
+        logs::info(msg, &kv);
+    }
+
     /// join (engine.go:207-345).
     pub async fn join(self: &Arc<Self>, ctx: &CallerCtx) -> Result<(), JoinError> {
-        let plan = self.manager.plan().map_err(plain)?;
+        let plan = self.manager.plan().map_err(|e| {
+            logs::error("could not get connection plan to join", &e, &[]);
+            plain(e)
+        })?;
         let mut report: Option<JoinError> = None;
         for attempt in plan {
+            self.attempting("attempting join plan");
             let background = CallerCtx::default();
             let ctx = if attempt.under_caller {
                 ctx
@@ -865,8 +969,11 @@ impl Engine {
                 deadline: Some(deadline),
             };
             if let Err(e) = self.signal_join(&join_ctx, &attempt).await {
-                eprintln!("DEBUG {LOG} signal transport join failed err={e:?}");
+                self.attempt_failed("signal transport join failed", &e, None);
                 let v = validate::validate(attempt.region.url.clone(), attempt.token.clone()).await;
+                if let Err(e) = &v {
+                    self.attempt_failed("signal transport validate failed", &e.text, None);
+                }
                 report = Some(validate::attempt_error(v));
                 self.cleanup_connection().await;
                 continue;
@@ -874,6 +981,11 @@ impl Engine {
             let left = deadline.saturating_duration_since(Instant::now());
             if let Err(e) = self.wait_until_connected(left).await {
                 self.cleanup_connection().await;
+                self.attempt_failed(
+                    "waiting for connection establishment failed",
+                    &e,
+                    Some(left),
+                );
                 report = Some(plain(e));
                 continue;
             }
@@ -963,9 +1075,9 @@ impl Engine {
                     Ok(None) => {}
                     Err(e) => {
                         if !e.quiet {
-                            eprintln!(
-                                "INFO {LOG} error while reading from signal client err={:?}",
-                                e.text
+                            logs::info(
+                                "error while reading from signal client",
+                                &[("error", &logs::q(&e.text))],
                             );
                         }
                         break;
@@ -989,7 +1101,12 @@ impl Engine {
             Response::Answer(sd) => self.on_answer(sd).await,
             Response::Offer(sd) => self.on_offer(sd).await,
             Response::Trickle(t) => {
-                let init = CandidateInit::parse(&t.candidate_init)?;
+                let init = CandidateInit::parse(&t.candidate_init).inspect_err(|e| {
+                    logs::info(
+                        "could not unmarshal ICE candidate",
+                        &[("error", &logs::q(e))],
+                    );
+                })?;
                 self.on_trickle(init, t.target).await;
             }
             Response::TrackPublished(cid, track) => {
@@ -1007,12 +1124,16 @@ impl Engine {
                     Response::Mute(sid, muted) => self.track_remote_muted(sid, *muted),
                     Response::TrackUnpublished(sid) => {
                         if let Err(e) = self.unpublish_track(sid).await {
-                            eprintln!(
-                                "ERROR {LOG} could not unpublish track err={e:?} track_id={sid}"
+                            logs::error(
+                                "could not unpublish track",
+                                &e,
+                                &[("trackID", &logs::q(sid))],
                             );
                         }
                     }
                     Response::RoomMoved(m) => {
+                        let name = m.room.as_ref().map_or("", |r| r.name.as_str());
+                        logs::info("room moved", &[("newRoom", &logs::q(name))]);
                         self.manager.set_token(&m.token);
                         lock(&self.remotes).clear();
                         if let Some(p) = &m.participant {
@@ -1032,7 +1153,7 @@ impl Engine {
     async fn on_join_response(self: &Arc<Self>, join: JoinResponse) {
         let restarting = self.manager.is_reconnecting();
         if let Err(e) = self.configure(&join).await {
-            eprintln!("DEBUG {LOG} could not configure err={e:?}");
+            logs::info("could not configure", &[("error", &logs::q(&e))]);
             return;
         }
         if let Some(p) = &join.participant {
@@ -1112,6 +1233,7 @@ impl Engine {
             // webrtc-rs' generator has no such input.
             on_rtt: Arc::new(|_| {}),
             extra_interceptors: self.params.extra_interceptors.clone(),
+            transport: target_name(target),
             events: Arc::new(Callbacks {
                 engine: Arc::downgrade(self),
                 target,
@@ -1131,7 +1253,13 @@ impl Engine {
                     target,
                     final_: false,
                 });
-                let _ = e.signal.send(&msg).await;
+                if let Err(err) = e.signal.send(&msg).await {
+                    logs::error(
+                        "could not send ICE candidate",
+                        &err,
+                        &[("transport", &logs::q(target_name(target)))],
+                    );
+                }
             }
         });
         let engine = Arc::downgrade(self);
@@ -1143,7 +1271,7 @@ impl Engine {
                     e.has_publish.store(true, Ordering::SeqCst);
                     let msg = proto::offer(&description("offer", sd.sdp));
                     if let Err(err) = e.signal.send(&msg).await {
-                        eprintln!("DEBUG {LOG} could not send offer for publisher pc err={err:?}");
+                        logs::error("could not send offer for publisher pc", &err, &[]);
                     }
                 })
             }));
@@ -1158,9 +1286,7 @@ impl Engine {
                     let answer = t.create_answer().await?;
                     let msg = proto::answer(&description("answer", answer.sdp));
                     if let Err(err) = e.signal.send(&msg).await {
-                        eprintln!(
-                            "DEBUG {LOG} could not send answer for subscriber pc err={err:?}"
-                        );
+                        logs::error("could not send answer for subscriber pc", &err, &[]);
                     }
                     Ok(())
                 })
@@ -1233,7 +1359,13 @@ impl Engine {
             }
             *lock(&self.stopped_generation) = Some(generation);
         }
-        eprintln!("ERROR {LOG} a peer connection has stopped, reconnecting target={target}");
+        // webrtc-rs only: Go has no line, as it has no such task.
+        crate::logx::Rec::warn(
+            "service.musicbot",
+            "a peer connection has stopped, reconnecting",
+        )
+        .str("transport", target_name(target))
+        .log();
         self.handle_disconnect(true, None);
     }
 
@@ -1258,12 +1390,15 @@ impl Engine {
         let c = rtc_configuration(&r.ice_servers, r.client_configuration.as_ref());
         let pcs = self.pcs.lock().await;
         if let Some(p) = &pcs.publisher
-            && p.set_configuration(c.clone()).await.is_err()
+            && let Err(e) = p.set_configuration(c.clone()).await
         {
+            logs::error("could not set rtc configuration for publisher", &e, &[]);
             return;
         }
-        if let Some(s) = &pcs.subscriber {
-            let _ = s.set_configuration(c).await;
+        if let Some(s) = &pcs.subscriber
+            && let Err(e) = s.set_configuration(c).await
+        {
+            logs::error("could not set rtc configuration for subscriber", &e, &[]);
         }
     }
 
@@ -1304,16 +1439,23 @@ impl Engine {
         if let Some(t) = transport
             && let Err(e) = t.add_ice_candidate(init).await
         {
-            eprintln!("DEBUG {LOG} could not add ICE candidate err={e:?}");
+            logs::error("could not add ICE candidate", &e, &[]);
         }
     }
 
     /// OnLeave (engine.go:1626-1648).
     fn on_leave(self: &Arc<Self>, l: LeaveRequest) {
         self.leave_read.notify_one();
+        if l.action as u64 != proto::DISCONNECT {
+            logs::info("received leave request", &[("leave", logs::EMPTY)]);
+        }
         match l.action as u64 {
             proto::DISCONNECT => {
                 self.close();
+                logs::info(
+                    "server initiated leave",
+                    &[("reason", &logs::q(&l.reason_name()))],
+                );
                 self.disconnected(l.reason);
             }
             proto::RECONNECT => self.handle_disconnect(true, l.regions),
@@ -1351,7 +1493,11 @@ impl Engine {
     /// resumeConnection (engine.go:926-1029).
     async fn resume_connection(self: &Arc<Self>) -> Result<(), String> {
         let mut report = None;
-        for attempt in self.manager.plan()? {
+        let plan = self.manager.plan().inspect_err(|e| {
+            logs::error("could not get connection plan to resume connection", e, &[]);
+        })?;
+        for attempt in plan {
+            self.attempting("attempting resume plan");
             tokio::time::sleep(attempt.backoff_wait).await;
             let deadline = Instant::now() + self.params.connect_timeout;
             let ctx = CallerCtx {
@@ -1359,8 +1505,11 @@ impl Engine {
                 ..CallerCtx::default()
             };
             if let Err(e) = self.signal_reconnect(&ctx, &attempt).await {
-                eprintln!("INFO {LOG} signal transport resume failed err={e:?}");
+                self.attempt_failed("signal transport resume failed", &e, None);
                 let v = validate::validate(attempt.region.url.clone(), attempt.token.clone()).await;
+                if let Err(e) = &v {
+                    self.attempt_failed("signal transport validate failed", &e.text, None);
+                }
                 report = Some(validate::attempt_error(v).text);
                 continue;
             }
@@ -1374,7 +1523,13 @@ impl Engine {
                 p.create_and_send_offer(true).await?;
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            self.wait_until_connected(left).await?;
+            self.wait_until_connected(left).await.inspect_err(|e| {
+                self.attempt_failed(
+                    "waiting for connection establishment failed in resume",
+                    e,
+                    Some(left),
+                );
+            })?;
             // Nothing if a full reconnect was asked for meanwhile.
             self.manager.set_resumed(&attempt.region);
             self.send_sync_state().await;
@@ -1435,12 +1590,9 @@ impl Engine {
             data_channels,
             track_sids_disabled: Vec::new(),
         };
-        let sent = match proto::sync_state(&state) {
-            Ok(m) => self.signal.send(&m).await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = sent {
-            eprintln!("DEBUG {LOG} could not send sync state err={e:?}");
+        // Room.sendSyncState drops the engine's error, and so does its caller.
+        if let Ok(m) = proto::sync_state(&state) {
+            let _ = self.signal.send(&m).await;
         }
     }
 
@@ -1559,22 +1711,28 @@ async fn recover(e: &impl Recovery) -> bool {
             if count == 0 {
                 e.restarting();
             }
-            eprintln!("INFO {LOG} restarting connection... reconnect_count={count}");
+            logs::info(
+                "restarting connection...",
+                &[("reconnectCount", &count.to_string())],
+            );
             match e.restart().await {
                 Ok(()) if e.should_continue() => {
                     count = 1;
                     continue;
                 }
                 Ok(()) => return true,
-                Err(err) => eprintln!("ERROR {LOG} restart connection failed err={err:?}"),
+                Err(err) => logs::error("restart connection failed", &err, &[]),
             }
         } else {
-            eprintln!("INFO {LOG} resuming connection... reconnect_count={count}");
+            logs::info(
+                "resuming connection...",
+                &[("reconnectCount", &count.to_string())],
+            );
             match e.resume().await {
                 Ok(()) if !e.should_continue() => return true,
                 Ok(()) => {}
                 Err(err) => {
-                    eprintln!("ERROR {LOG} resume connection failed err={err:?}");
+                    logs::error("resume connection failed", &err, &[]);
                     e.escalate();
                 }
             }
@@ -1586,6 +1744,13 @@ async fn recover(e: &impl Recovery) -> bool {
             break;
         }
         if count < MAX_RECONNECT_COUNT - 1 {
+            logs::info(
+                "reconnecting...",
+                &[
+                    ("reconnectCount", &count.to_string()),
+                    ("delay", &logs::q(&crate::duration::format_go(delay))),
+                ],
+            );
             tokio::time::sleep(delay).await;
         }
         count += 1;
@@ -1622,7 +1787,12 @@ async fn apply(t: &Arc<PcTransport>, sd: SessionDescription) -> bool {
         "offer" => RTCSessionDescription::offer(sd.sdp),
         "answer" => RTCSessionDescription::answer(sd.sdp),
         other => {
-            eprintln!("DEBUG {LOG} unexpected session description type {other:?}");
+            // pion refuses the type inside SetRemoteDescription.
+            logs::error(
+                "could not set remote description",
+                &format!("unexpected session description type {other:?}"),
+                &[],
+            );
             return false;
         }
     };
@@ -1631,9 +1801,34 @@ async fn apply(t: &Arc<PcTransport>, sd: SessionDescription) -> bool {
         Err(e) => Err(e.to_string()),
     };
     if let Err(e) = &r {
-        eprintln!("DEBUG {LOG} could not set remote description err={e:?}");
+        logs::error("could not set remote description", e, &[]);
     }
     r.is_ok()
+}
+
+/// The connParams of every line about an attempt, as stdr writes the bot's:
+/// ConnectParams' exported fields.
+fn conn_params(timeout: Duration) -> String {
+    let timeout = crate::duration::format_go(timeout);
+    format!(
+        "{{\"AutoSubscribe\"=true \"Reconnect\"=false \"DisableRegionDiscovery\"=false \
+         \"ConnectTimeout\"={} \"RetransmitBufferSize\"=0 \"Metadata\"=\"\" \
+         \"Attributes\"={{}} \"Pacer\"=null \"Interceptors\"=[] \
+         \"IncludeDefaultInterceptors\"=false \"ICETransportPolicy\"=\"all\" \
+         \"DisableTURN\"=false \"IPv6Only\"=false \"DTLSEllipticCurves\"=[] \
+         \"DataEncryptionKeyProvider\"=null \"UseSinglePeerConnection\"=false \
+         \"Codecs\"=[] \"Logger\"=null}}",
+        logs::q(&timeout)
+    )
+}
+
+/// livekit.SignalTarget.String.
+fn target_name(target: u64) -> &'static str {
+    if target == proto::PUBLISHER {
+        "PUBLISHER"
+    } else {
+        "SUBSCRIBER"
+    }
 }
 
 /// ToProtoSessionDescription(sd, 0, nil).
@@ -1802,6 +1997,15 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(","),
         }
+    }
+
+    /// Written by server-sdk-go v2.19.0 for a join with the bot's options.
+    #[test]
+    fn conn_params_look_like_gos() {
+        assert_eq!(
+            conn_params(Duration::from_secs(5)),
+            r#"{"AutoSubscribe"=true "Reconnect"=false "DisableRegionDiscovery"=false "ConnectTimeout"="5s" "RetransmitBufferSize"=0 "Metadata"="" "Attributes"={} "Pacer"=null "Interceptors"=[] "IncludeDefaultInterceptors"=false "ICETransportPolicy"="all" "DisableTURN"=false "IPv6Only"=false "DTLSEllipticCurves"=[] "DataEncryptionKeyProvider"=null "UseSinglePeerConnection"=false "Codecs"=[] "Logger"=null}"#
+        );
     }
 
     #[test]
@@ -2159,6 +2363,7 @@ mod tests {
                         configuration: RTCConfigurationBuilder::new().build(),
                         on_rtt: Arc::new(|_| {}),
                         extra_interceptors: None,
+                        transport: "SERVER",
                         events: Arc::new(ServerPc {
                             target,
                             out: tx.clone(),

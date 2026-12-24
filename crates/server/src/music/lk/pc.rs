@@ -29,6 +29,7 @@
 //!
 //! Vectors: the `neg` and `sdp` lines of tests/lk_engine_go_vectors.txt.
 
+use super::logs;
 use super::proto::CandidateInit;
 use super::unread::Unread;
 use super::xr::{OnRtt, RttFromXr};
@@ -99,6 +100,8 @@ pub struct PcParams {
     /// given to (a no-op on the publisher, engine-side on the subscriber).
     pub on_rtt: OnRtt,
     pub extra_interceptors: Option<RegistryHook>,
+    /// The signal target, for the log.
+    pub transport: &'static str,
     pub events: Arc<dyn PcEvents>,
 }
 
@@ -286,7 +289,9 @@ fn setting_engine() -> SettingEngine {
         Ok(c) => b = b.with_turn_tls(c),
         // No system roots: only a turns: server is lost, as pion's TLS
         // dial would fail.
-        Err(e) => eprintln!("WARN service.musicbot turns: is unavailable err=\"{e}\""),
+        Err(e) => crate::logx::Rec::warn("service.musicbot", "turns: is unavailable")
+            .err("err", &e)
+            .log(),
     }
     b.build()
 }
@@ -295,6 +300,7 @@ fn setting_engine() -> SettingEngine {
 
 /// What the callbacks and the transport share.
 struct Shared {
+    target: &'static str,
     events: Arc<dyn PcEvents>,
     ice: StdMutex<RTCIceConnectionState>,
     /// ICEGatheringState() == Gathering: set when a local description
@@ -483,6 +489,7 @@ impl PcTransport {
         let (me, registry) =
             media_and_interceptors(params.on_rtt, params.extra_interceptors.as_ref())?;
         let shared = Arc::new(Shared {
+            target: params.transport,
             events: params.events,
             ice: StdMutex::new(RTCIceConnectionState::New),
             gathering: StdMutex::new(false),
@@ -575,20 +582,23 @@ impl PcTransport {
         Ok(())
     }
 
+    /// Errorw of the transport's logger.
+    fn log_error(&self, msg: &str, err: &str) {
+        logs::error(msg, err, &[("transport", &logs::q(self.shared.target))]);
+    }
+
     /// onICEGatheringStateChange, on Complete (transport.go:263-290).
     async fn after_gathering(self: Arc<Self>) {
         let mut inner = self.inner.lock().await;
         if inner.restart_after_gathering {
             drop(inner);
             if let Err(e) = self.create_and_send_offer(true).await {
-                eprintln!("DEBUG service.musicbot could not restart ICE err=\"{e}\"");
+                self.log_error("could not restart ICE", &e);
             }
         } else if let Some(offer) = inner.pending_restart_ice_offer.take() {
             drop(inner);
             if let Err(e) = self.set_remote_description(offer).await {
-                eprintln!(
-                    "DEBUG service.musicbot could not accept remote restart ICE offer err=\"{e}\""
-                );
+                self.log_error("could not accept remote restart ICE offer", &e);
             }
         }
     }
@@ -616,7 +626,9 @@ impl PcTransport {
         let mut credential = String::new();
         let mut restart = false;
         if sd.sdp_type == RTCSdpType::Offer {
-            credential = ice_credential(&sd.sdp)?;
+            credential = ice_credential(&sd.sdp).inspect_err(|e| {
+                self.log_error("check remote offer restart ICE failed", e);
+            })?;
             restart = !inner.current_offer_ice_credential.is_empty()
                 && inner.current_offer_ice_credential != credential;
         }
@@ -656,8 +668,11 @@ impl PcTransport {
             .pc
             .create_answer(None)
             .await
-            .map_err(|e| e.to_string())?;
-        self.set_local(&mut inner, answer.clone()).await?;
+            .map_err(|e| e.to_string())
+            .inspect_err(|e| logs::error("could not create answer", e, &[]))?;
+        self.set_local(&mut inner, answer.clone())
+            .await
+            .inspect_err(|e| logs::error("could not set subscriber local description", e, &[]))?;
         Ok(answer)
     }
 
@@ -708,7 +723,8 @@ impl PcTransport {
             .pc
             .create_offer(options)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+            .inspect_err(|e| self.log_error("could not negotiate", e))?;
         if ice_restart {
             self.shared.events.on_ice_restart(false);
         }
@@ -716,6 +732,7 @@ impl PcTransport {
             if ice_restart {
                 self.shared.events.on_ice_restart(self.has_path());
             }
+            self.log_error("could not set local description", &e);
             return Err(e);
         }
         inner.restart_after_gathering = false;
@@ -873,6 +890,7 @@ mod tests {
             configuration: RTCConfigurationBuilder::new().build(),
             on_rtt,
             extra_interceptors,
+            transport: "PUBLISHER",
             events: seen.clone(),
         };
         let t = PcTransport::with_engine(params, engine).await.unwrap();

@@ -147,14 +147,17 @@ impl Servers {
         event: &'static str,
         metadata: String,
     ) {
-        self.audit.write(crate::audit::Entry {
-            server_id: server.to_string(),
-            actor_user_id: Some(actor.to_string()),
-            target_user_id: Some(target.to_string()),
-            event_type: event,
-            metadata,
-            ..Default::default()
-        });
+        self.audit.emit(
+            "service.member",
+            crate::audit::Entry {
+                server_id: server.to_string(),
+                actor_user_id: Some(actor.to_string()),
+                target_user_id: Some(target.to_string()),
+                event_type: event,
+                metadata,
+                ..Default::default()
+            },
+        );
     }
 
     /// memberService.removeFromServer: voice, member_leave, server_delete

@@ -167,10 +167,13 @@ impl PumpLog {
                     .log();
             }
             PumpLog::CleanEof { samples_written } => {
-                eprintln!("INFO {LOG} pumpOggToTrack: clean EOF samples_written={samples_written}");
+                crate::logx::Rec::info(LOG, "pumpOggToTrack: clean EOF")
+                    .raw("samples_written", samples_written)
+                    .log();
             }
             PumpLog::FirstSample => {
-                eprintln!("INFO {LOG} pumpOggToTrack: first sample written successfully");
+                crate::logx::Rec::info(LOG, "pumpOggToTrack: first sample written successfully")
+                    .log();
             }
         }
     }

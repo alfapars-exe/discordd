@@ -395,12 +395,8 @@ async fn read_head(
                     .await
                     .map_err(|e| addrs.op("read", &io_text(&e)))?;
                 if n == 0 {
-                    return Err(if buf.is_empty() {
-                        "EOF"
-                    } else {
-                        "unexpected EOF"
-                    }
-                    .to_string());
+                    // http.ReadResponse: a clean EOF too
+                    return Err("unexpected EOF".to_string());
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }

@@ -12,8 +12,7 @@
 //! the request id the pipeline appends from it; the request is the task
 //! local `Request` that `web::entry` installs (RequestLogger's context).
 //!
-//! `Rec::log` prints the record and forwards it; `Rec::forward` only
-//! forwards it, for callers that keep their own stderr line.
+//! `Rec::log` prints the record and forwards it.
 
 use crate::admin::applog::{AppLog, Level, is_secret_key, safe_log_string};
 use crate::goresp::json_string;
@@ -424,7 +423,7 @@ impl Rec {
     }
     /// Prints the record and forwards it.
     pub fn log(self) {
-        self.handle(true);
+        self.handle();
     }
     /// The message and its attributes as text, for tests of a record.
     #[cfg(test)]
@@ -434,17 +433,11 @@ impl Rec {
         })
     }
 
-    /// Forwards the record without printing it: only for `music/`, which
-    /// still prints a line of its own next to it.
-    pub fn forward(self) {
-        self.handle(false);
-    }
-
     /// pipelineHandler.Enabled, then Handle: the message and string attributes bounded,
     /// secret keys masked, a Warn or Error record's attributes kept within
     /// the JSON budget, the request id appended; then the app sink (Warn and
     /// above) and the output handler.
-    fn handle(self, print: bool) {
+    fn handle(self) {
         let sev = self.level;
         // slog.Logger asks Enabled first: a record below the configured
         // level reaches neither the output nor the app sink.
@@ -510,9 +503,7 @@ impl Rec {
             consume_record(sink, level, &message, meta, &request_id);
         }
         report(now, sev, &message, &kept);
-        if print {
-            write_record(now, sev, self.src, &message, &kept);
-        }
+        write_record(now, sev, self.src, &message, &kept);
     }
 }
 

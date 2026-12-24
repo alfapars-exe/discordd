@@ -626,7 +626,7 @@ fn interrupted(
         return MusicErr::Internal(message);
     }
     let reason = classify("context deadline exceeded", false, false, true, stderr);
-    log_failure(operation, validation, run_time, true, reason, stderr, true);
+    log_failure(operation, validation, run_time, true, reason, stderr);
     MusicErr::Playback {
         reason: Reason::Network,
         deadline: true,
@@ -832,17 +832,6 @@ async fn run_extract(
     let parsed = parse_metadata(&run.stdout, requester_id, requester_name)?;
     let saw = parsed.saw_skipped || run.saw_error || run.run_err.is_some();
     if parsed.tracks.is_empty() {
-        eprintln!(
-            "WARN service.musicbot yt-dlp metadata diagnostic operation=extraction reason={}",
-            classify(
-                run.run_err.as_deref().unwrap_or(""),
-                false,
-                false,
-                false,
-                &run.stderr
-            )
-            .as_str()
-        );
         let reason = classify(
             run.run_err.as_deref().unwrap_or(""),
             false,
@@ -857,7 +846,6 @@ async fn run_extract(
             false,
             reason,
             &run.stderr,
-            false,
         );
         if let Some(e) = &run.run_err {
             return Err(MusicErr::Playback {
@@ -878,8 +866,7 @@ async fn run_extract(
     })
 }
 
-/// logMusicMetadataFailure: the "yt-dlp metadata diagnostic" warning
-/// (printed here only when the caller has no line of its own).
+/// logMusicMetadataFailure: the "yt-dlp metadata diagnostic" warning.
 fn log_failure(
     operation: &str,
     validation: Duration,
@@ -887,7 +874,6 @@ fn log_failure(
     deadline: bool,
     reason: Reason,
     stderr: &str,
-    print: bool,
 ) {
     let rec = crate::logx::Rec::warn("service.musicbot", "yt-dlp metadata diagnostic")
         .str("operation", operation)
@@ -896,11 +882,7 @@ fn log_failure(
         .raw("deadline", deadline)
         .str("reason", reason.as_str())
         .str("stderr_tail", &metadata_diagnostic(stderr));
-    if print {
-        rec.log();
-    } else {
-        rec.forward();
-    }
+    rec.log();
 }
 
 /// musicMetadataDiagnostic: only provider WARNING:/ERROR: lines, with URLs,
@@ -989,19 +971,7 @@ async fn run_search(
             false,
             &run.stderr,
         );
-        eprintln!(
-            "WARN service.musicbot yt-dlp metadata diagnostic operation=search reason={}",
-            reason.as_str()
-        );
-        log_failure(
-            "search",
-            validation,
-            run_time,
-            false,
-            reason,
-            &run.stderr,
-            false,
-        );
+        log_failure("search", validation, run_time, false, reason, &run.stderr);
         return Err(MusicErr::Playback {
             reason,
             deadline: false,

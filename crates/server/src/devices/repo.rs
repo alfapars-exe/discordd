@@ -184,7 +184,11 @@ pub async fn upload_prekeys(
         .bind(k.prekey_id)
         .bind(&k.public_key)
         .execute(&mut *db)
-        .await?;
+        .await
+        .map_err(crate::db::wrap(format!(
+            "failed to upload prekey {}",
+            k.prekey_id
+        )))?;
     }
     Ok(())
 }
@@ -217,7 +221,8 @@ async fn consume_prekey(
     .bind(user)
     .bind(device)
     .fetch_optional(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to consume prekey"))?;
     let Some(r) = row else { return Ok(None) };
     // The whole row is scanned, created_at included.
     let _: String = r.try_get(0)?;
@@ -239,7 +244,8 @@ pub async fn prekey_bundles(db: &mut PgConnection, user: &str) -> DbResult<Vec<B
     )
     .bind(user)
     .fetch_all(&mut *db)
-    .await?;
+    .await
+    .map_err(wrap("failed to list devices for bundles"))?;
     let mut bundles = rows
         .iter()
         .map(|r| {
@@ -257,7 +263,11 @@ pub async fn prekey_bundles(db: &mut PgConnection, user: &str) -> DbResult<Vec<B
         })
         .collect::<DbResult<Vec<Bundle>>>()?;
     for b in &mut bundles {
-        if let Some((id, key)) = consume_prekey(db, user, &b.device_id).await? {
+        let key = consume_prekey(db, user, &b.device_id).await;
+        if let Some((id, key)) = key.map_err(wrap(format!(
+            "failed to consume prekey for device {}",
+            b.device_id
+        )))? {
             b.one_time_prekey_id = Some(id);
             b.one_time_prekey = Some(key);
         }

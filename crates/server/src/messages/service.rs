@@ -1081,22 +1081,21 @@ impl Messages {
         }
         if moderator && !server.is_empty() {
             let preview = message_preview(message.content.as_deref().unwrap_or(""));
-            crate::logx::Rec::info("service.message", "audit event emitted")
-                .str("event_type", "message_delete")
-                .str("server_id", server)
-                .log();
-            self.audit.write(crate::audit::Entry {
-                server_id: server.to_string(),
-                actor_user_id: Some(user.to_string()),
-                target_user_id: Some(message.user_id.clone()),
-                event_type: "message_delete",
-                metadata: format!(
-                    "{{\"channel_name\":{},\"content_preview\":{}}}",
-                    crate::social::go_quote(&channel.name),
-                    crate::social::go_quote(&preview)
-                ),
-                ..Default::default()
-            });
+            self.audit.emit(
+                "service.message",
+                crate::audit::Entry {
+                    server_id: server.to_string(),
+                    actor_user_id: Some(user.to_string()),
+                    target_user_id: Some(message.user_id.clone()),
+                    event_type: "message_delete",
+                    metadata: format!(
+                        "{{\"channel_name\":{},\"content_preview\":{}}}",
+                        crate::social::go_quote(&channel.name),
+                        crate::social::go_quote(&preview)
+                    ),
+                    ..Default::default()
+                },
+            );
         }
         Ok(())
     }

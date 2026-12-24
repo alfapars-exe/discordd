@@ -40,10 +40,6 @@ fn go_error(ctx: &Ctx, err: &MusicErr) -> Res {
     match err {
         MusicErr::Go(g) => goresp::error(g, &ctx.request_id),
         other => {
-            eprintln!(
-                "ERROR handler.music request_id={} err={other:?}",
-                ctx.request_id
-            );
             crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &other.text());
             goresp::error(&GoError::bare(Sentinel::Internal), &ctx.request_id)
         }
@@ -86,10 +82,6 @@ fn is_deadline(err: &MusicErr) -> bool {
 fn music_failure(ctx: &Ctx, err: &MusicErr, operation: &str) -> Option<Res> {
     let code = music_code(err);
     if is_deadline(err) {
-        eprintln!(
-            "ERROR handler.music operation={operation} request_id={} timeout err={err:?}",
-            ctx.request_id
-        );
         diagnostic_code(
             504,
             code.as_deref().unwrap_or("MUSIC_NETWORK"),
@@ -105,10 +97,6 @@ fn music_failure(ctx: &Ctx, err: &MusicErr, operation: &str) -> Option<Res> {
         ));
     }
     let code = code?;
-    eprintln!(
-        "ERROR handler.music operation={operation} request_id={} upstream err={err:?}",
-        ctx.request_id
-    );
     diagnostic_code(502, &code, "upstream", err, operation);
     Some(goresp::write_error(
         StatusCode::BAD_GATEWAY,
@@ -146,15 +134,11 @@ fn diagnostic_code(status: u16, code: &str, kind: &str, err: &MusicErr, operatio
         .str("component", "music")
         .str("operation", operation)
         .ctx()
-        .forward();
+        .log();
 }
 
 /// pkg.ErrorCtx(ctx, w, 500, msg, err).
 fn internal(ctx: &Ctx, message: &str, err: &MusicErr) -> Res {
-    eprintln!(
-        "ERROR handler.music request_id={} {message} err={err:?}",
-        ctx.request_id
-    );
     crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &err.text());
     goresp::write_error(
         StatusCode::INTERNAL_SERVER_ERROR,

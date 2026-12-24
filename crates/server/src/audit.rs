@@ -89,8 +89,17 @@ impl Audit {
         Audit { inner }
     }
 
+    /// A service's `audit` helper: its own logger's line, then Write.
+    pub fn emit(&self, component: &'static str, entry: Entry) {
+        crate::logx::Rec::info(component, "audit event emitted")
+            .str("event_type", entry.event_type)
+            .str("server_id", &entry.server_id)
+            .log();
+        self.write(entry);
+    }
+
     /// auditLogService.Write.
-    pub fn write(&self, mut entry: Entry) {
+    fn write(&self, mut entry: Entry) {
         if self.inner.stopped.load(Ordering::SeqCst) {
             return;
         }
@@ -201,6 +210,13 @@ async fn snapshot(
     })
 }
 
+/// A *string attribute.
+fn opt_id(rec: crate::logx::Rec, key: &str, id: Option<&str>) -> crate::logx::Rec {
+    // Go passes the pointer, so its line has the address of the string; the
+    // id itself is written here.
+    rec.str(key, id.unwrap_or("<nil>"))
+}
+
 /// persistAndBroadcast.
 async fn persist(pool: &PgPool, mut entry: Entry) {
     let deadline = tokio::time::Instant::now() + SNAPSHOT_TIMEOUT;
@@ -257,6 +273,14 @@ async fn persist(pool: &PgPool, mut entry: Entry) {
         None => crate::gotime::rfc3339_nanos(crate::gotime::now_nanos()),
     };
     let viewers = allowed_viewers(pool, &entry.server_id).await;
+    let rec = crate::logx::Rec::info("service.auditlog", "audit entry persisted")
+        .str("id", &id)
+        .str("event_type", entry.event_type)
+        .str("server_id", &entry.server_id);
+    let rec = opt_id(rec, "actor_id", entry.actor_user_id.as_deref());
+    opt_id(rec, "target_id", entry.target_user_id.as_deref())
+        .raw("viewers", viewers.len())
+        .log();
     if viewers.is_empty() {
         return;
     }

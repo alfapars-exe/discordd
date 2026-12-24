@@ -347,6 +347,14 @@ pub(crate) fn add_client(
             status: status.clone(),
         },
     );
+    crate::logx::Rec::info("ws.hub", "client connected")
+        .str("user_id", &user)
+        .str("status", &status)
+        .raw(
+            "total_connections",
+            st.clients.get(&user).map_or(0, |m| m.len()),
+        )
+        .log();
     if first {
         HUB.serial
             .submit(&user, presence::first_connect(user.clone(), status));
@@ -381,10 +389,21 @@ pub(crate) fn remove_client(client: &Arc<Client>) {
         st.clients.remove(&user);
         st.invisible.remove(&user);
         st.infos.remove(&user);
+        crate::logx::Rec::info("ws.hub", "user fully disconnected")
+            .str("user_id", &user)
+            .log();
         HUB.serial
             .submit(&user, presence::fully_disconnected(user.clone()));
     } else {
         let aggregate = st.aggregate(&user);
+        crate::logx::Rec::info("ws.hub", "client disconnected")
+            .str("user_id", &user)
+            .raw(
+                "remaining_connections",
+                st.clients.get(&user).map_or(0, |m| m.len()),
+            )
+            .str("aggregate_status", &aggregate)
+            .log();
         HUB.serial.submit(
             &user,
             presence::manual_update(user.clone(), aggregate, true),

@@ -269,7 +269,7 @@ pub async fn resolve_channel_bulk_policy(
             .await
             .map_err(|e| {
                 format!(
-                    "failed to get channel overrides for bulk resolution: {e}",
+                    "failed to get channel overrides for bulk resolution: failed to get channel permissions: {e}",
                     e = err_text(&e)
                 )
             })?;

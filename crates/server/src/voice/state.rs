@@ -47,6 +47,22 @@ pub struct VoiceState {
     pub session: u64,
 }
 
+/// voiceJoinSlowDBPhase, voiceMoveSlowDBPhase.
+const SLOW_DB_PHASE: Duration = Duration::from_millis(250);
+
+/// JoinChannel's deferred line about a slow database phase.
+struct SlowJoin(Duration);
+
+impl Drop for SlowJoin {
+    fn drop(&mut self) {
+        if self.0 > SLOW_DB_PHASE {
+            crate::logx::Rec::info("voice", "voice join database phase slow")
+                .dur("db_phase", self.0)
+                .log();
+        }
+    }
+}
+
 impl VoiceState {
     /// models.VoiceState's JSON (GET /voice/states).
     pub fn to_json(&self) -> String {
@@ -169,6 +185,20 @@ fn viewer_json(
         .finish()
 }
 
+fn room_line(message: &str, room: &str) {
+    crate::logx::Rec::info("voice", message)
+        .str("room_name", room)
+        .log();
+}
+
+/// voiceLogger.Info(message, "user_id", user, "channel_id", channel).
+pub(super) fn user_line(message: &str, user: &str, channel: &str) {
+    crate::logx::Rec::info("voice", message)
+        .str("user_id", user)
+        .str("channel_id", channel)
+        .log();
+}
+
 fn random_passphrase() -> String {
     let mut raw = [0u8; 32];
     let _ = getrandom::fill(&mut raw);
@@ -286,6 +316,7 @@ impl Locked<'_> {
                 self.st.passphrases.insert(room.to_string(), p.clone());
                 self.ensure_context(room, &p);
                 self.st.key_versions.insert(room.to_string(), 0);
+                room_line("created E2EE passphrase for room", room);
                 p
             }
         };
@@ -311,6 +342,7 @@ impl Locked<'_> {
             self.st.passphrases.remove(&room);
             self.st.key_versions.remove(&room);
             self.st.key_contexts.remove(&room);
+            room_line("cleaned up E2EE passphrase for room", &room);
         }
     }
 
@@ -338,6 +370,10 @@ impl Locked<'_> {
             *v = v.wrapping_add(1);
             let epoch = *v;
             let context = self.st.key_contexts.get(&room).cloned().unwrap_or_default();
+            room_line(
+                "rotated E2EE passphrase for room (within-session forward secrecy)",
+                &room,
+            );
             out.push((room, fresh, epoch, context));
         }
         out
@@ -509,7 +545,12 @@ impl Voice {
     /// The force-move grant consumption of GenerateToken.
     pub fn consume_grant(&self, user: &str, channel: &str) -> bool {
         let mut l = self.lock();
-        matches!(l.st.grants.remove(user), Some((c, exp)) if c == channel && Instant::now() < exp)
+        let consumed = matches!(l.st.grants.remove(user), Some((c, exp)) if c == channel && Instant::now() < exp);
+        drop(l);
+        if consumed {
+            user_line("force-move grant consumed", user, channel);
+        }
+        consumed
     }
 
     pub fn room_media_key(&self, room: &str) -> (String, u32, String) {
@@ -601,6 +642,7 @@ impl Voice {
         pending_id: u64,
         delete_epoch: u64,
     ) -> Result<(), GoError> {
+        let db_start = Instant::now();
         // loadVoiceJoin: the token access read, else the plain admission.
         let access = super::repo::token_access(&self.pool, user, channel).await;
         let (admission, instance) = match access {
@@ -636,6 +678,8 @@ impl Voice {
             .map(|i| (i.id, i.is_platform_managed))
             .unwrap_or_default();
 
+        // Dropped after the lock, on every way out from here.
+        let _slow = SlowJoin(db_start.elapsed());
         let mut l = self.lock();
         let pending = l.st.pending.get(&pending_id);
         if pending.is_some_and(|p| p.departed.contains(&server)) {
@@ -675,6 +719,7 @@ impl Voice {
                     s.last_activity = Instant::now();
                 }
                 l.bump();
+                user_line("same-channel rejoin (no broadcast)", user, channel);
                 return Ok(());
             }
             l.st.grants.remove(user);
@@ -779,7 +824,9 @@ impl Voice {
             if old_channel_empty {
                 super::music_stop_all_for_channel(&o.channel_id);
             }
+            user_line("user left voice channel", user, &o.channel_id);
         }
+        user_line("user joined voice channel", user, channel);
         Ok(())
     }
 
@@ -848,6 +895,7 @@ impl Voice {
         if d.channel_empty {
             super::music_stop_all_for_channel(&d.channel);
         }
+        user_line("user left voice channel", user, &d.channel);
     }
 
     // ------------------------------------------------------------ update
@@ -1143,11 +1191,14 @@ impl Voice {
             target_snapshot: None,
         };
         if mute_changed {
-            self.audit.write(entry(if s.is_server_muted {
-                "server_mute"
-            } else {
-                "server_unmute"
-            }));
+            self.audit.emit(
+                "voice",
+                entry(if s.is_server_muted {
+                    "server_mute"
+                } else {
+                    "server_unmute"
+                }),
+            );
             if s.is_server_muted {
                 let (v, c, t) = (self.clone(), s.channel_id.clone(), target.to_string());
                 lifecycle::spawn_child(
@@ -1156,12 +1207,21 @@ impl Voice {
             }
         }
         if deafen_changed {
-            self.audit.write(entry(if s.is_server_deafened {
-                "server_deafen"
-            } else {
-                "server_undeafen"
-            }));
+            self.audit.emit(
+                "voice",
+                entry(if s.is_server_deafened {
+                    "server_deafen"
+                } else {
+                    "server_undeafen"
+                }),
+            );
         }
+        crate::logx::Rec::info("voice", "admin updated server voice state")
+            .str("admin_id", admin)
+            .str("target_id", target)
+            .raw("muted", s.is_server_muted)
+            .raw("deafened", s.is_server_deafened)
+            .log();
         Ok(())
     }
 
@@ -1194,15 +1254,23 @@ impl Voice {
         if let Some(late) = late {
             late.run().await;
         }
-        self.audit.write(crate::audit::Entry {
-            server_id: server,
-            actor_user_id: Some(actor.to_string()),
-            target_user_id: Some(target.to_string()),
-            event_type: "voice_kick",
-            metadata: format!("{{\"channel_id\":{}}}", go_quote(&channel)),
-            actor_snapshot: None,
-            target_snapshot: None,
-        });
+        self.audit.emit(
+            "voice",
+            crate::audit::Entry {
+                server_id: server,
+                actor_user_id: Some(actor.to_string()),
+                target_user_id: Some(target.to_string()),
+                event_type: "voice_kick",
+                metadata: format!("{{\"channel_id\":{}}}", go_quote(&channel)),
+                actor_snapshot: None,
+                target_snapshot: None,
+            },
+        );
+        crate::logx::Rec::info("voice", "admin disconnected user from voice channel")
+            .str("admin_id", actor)
+            .str("target_id", target)
+            .str("channel_id", &channel)
+            .log();
         Ok(())
     }
 
@@ -1229,6 +1297,7 @@ impl Voice {
             self.user_state(target).map(|s| s.channel_id)
         };
         let read_at = Instant::now();
+        let db_start = read_at;
         let read = super::repo::token_access(&self.pool, target, target_channel);
         let access = crate::db::by(deadline, sqlx::Error::PoolTimedOut, read)
             .await
@@ -1343,6 +1412,7 @@ impl Voice {
             }
             needs_grant = !perm::has(admission.permissions, CONNECT_VOICE);
         }
+        let db_phase = db_start.elapsed();
         let (state, new_generation, target_server, source_server, rotated, remaining) = {
             let mut l = self.lock();
             let same = l.st.states.get(target).is_some_and(|s| {
@@ -1428,6 +1498,14 @@ impl Voice {
             );
         }
         // moveCredentials.
+        let not_embedded = |err: &str| {
+            crate::logx::Rec::warn("voice", "voice move credentials not embedded")
+                .str("channel_id", target_channel)
+                .err("err", err)
+                .log();
+        };
+        let mint_start = Instant::now();
+        let mut credentials = "snapshot";
         let mut voice_json = None;
         if let Some(mut inst) = instance {
             let mut adm = admission.clone();
@@ -1447,8 +1525,17 @@ impl Voice {
                         inst = i;
                         used = u;
                         snapshot_at = Instant::now();
+                        credentials = "refreshed";
                     }
-                    _ => ok = false,
+                    Ok(Err(e)) => {
+                        not_embedded(&err_text(&e));
+                        ok = false;
+                    }
+                    Err(_) => {
+                        not_embedded("context deadline exceeded");
+                        ok = false;
+                    }
+                    Ok(Ok(_)) => ok = false,
                 }
             }
             if ok
@@ -1459,6 +1546,7 @@ impl Voice {
                     && inst.auto_switch_enabled
                     && super::token::near_quota(&inst, used))
                 && let Ok((key, secret)) = super::token::credentials(self, target, &inst)
+                    .inspect_err(|e| not_embedded(&e.message()))
             {
                 let resp = super::token::issue(
                     self,
@@ -1473,7 +1561,8 @@ impl Voice {
                         secret: &secret,
                         permissions: adm.permissions,
                     },
-                );
+                )
+                .inspect_err(|e| not_embedded(&e.message()));
                 let placed = self.lock().st.states.get(target).is_some_and(|s| {
                     s.session == session && s.channel_generation == new_generation
                 });
@@ -1485,6 +1574,7 @@ impl Voice {
                 }
             }
         }
+        let mint_time = mint_start.elapsed();
         let superseded = self
             .lock()
             .st
@@ -1507,6 +1597,15 @@ impl Voice {
                 },
             );
         }
+        if db_phase > SLOW_DB_PHASE {
+            let embedded = voice_json.is_some();
+            crate::logx::Rec::info("voice", "voice move database phase slow")
+                .dur("db_phase", db_phase)
+                .raw("credentials_embedded", embedded)
+                .str("credentials", if embedded { credentials } else { "none" })
+                .dur("credentials_mint", mint_time)
+                .log();
+        }
         if remaining.is_empty() {
             super::music_stop_all_for_channel(&source);
         }
@@ -1518,20 +1617,29 @@ impl Voice {
         );
         lifecycle::spawn_child(async move { lifecycle::remove_departed(&v, &ss, &sc, &t).await });
         if !self_move {
-            self.audit.write(crate::audit::Entry {
-                server_id: target_server,
-                actor_user_id: Some(mover.to_string()),
-                target_user_id: Some(target.to_string()),
-                event_type: "voice_move",
-                metadata: format!(
-                    "{{\"from_channel_id\":{},\"to_channel_id\":{}}}",
-                    go_quote(&source),
-                    go_quote(target_channel)
-                ),
-                actor_snapshot: None,
-                target_snapshot: None,
-            });
+            self.audit.emit(
+                "voice",
+                crate::audit::Entry {
+                    server_id: target_server,
+                    actor_user_id: Some(mover.to_string()),
+                    target_user_id: Some(target.to_string()),
+                    event_type: "voice_move",
+                    metadata: format!(
+                        "{{\"from_channel_id\":{},\"to_channel_id\":{}}}",
+                        go_quote(&source),
+                        go_quote(target_channel)
+                    ),
+                    actor_snapshot: None,
+                    target_snapshot: None,
+                },
+            );
         }
+        crate::logx::Rec::info("voice", "user moved another user between voice channels")
+            .str("mover_id", mover)
+            .str("target_id", target)
+            .str("from_channel", &source)
+            .str("to_channel", target_channel)
+            .log();
         Ok(())
     }
 
@@ -1649,20 +1757,29 @@ impl Voice {
         // waits for. Once refused (a late deletion) the caller owns them;
         // the caller is synchronous here, so they run in a task that is
         // not counted.
-        let _operation = lifecycle::begin();
+        let operation = lifecycle::begin();
         if server.is_empty() || channel.is_empty() {
             return;
         }
         let ended = SystemTime::now();
         let removed = self.detach_channel(server, channel);
+        let count = removed.len();
         let v = self.clone();
-        let channel = channel.to_string();
+        let gone = channel.to_string();
         lifecycle::spawn_child(async move {
             for s in &removed {
                 v.credit_detached(s, ended).await;
             }
-            v.finish_detached(&channel, &removed).await;
+            v.finish_detached(&gone, &removed).await;
         });
+        // Go returns before this line when admission was closed.
+        if operation.is_some() {
+            crate::logx::Rec::info("voice", "removed voice state for deleted channel")
+                .str("server_id", server)
+                .str("channel_id", channel)
+                .raw("participant_count", count)
+                .log();
+        }
     }
 
     /// detachVoiceChannel: fences joins and takes the channel's sessions.
@@ -1823,6 +1940,15 @@ impl Voice {
             );
             l.close_out_screen_share(&id, &s.channel_id, &s.server_id, s.is_streaming);
             l.cleanup_passphrase_if_empty(&s.channel_id);
+            let offline = now.duration_since(since);
+            crate::logx::Rec::info("voice", "orphan cleanup: removed stale voice state")
+                .str("user_id", &id)
+                .str("channel_id", &s.channel_id)
+                .dur(
+                    "offline_for",
+                    Duration::from_secs((offline.as_millis() as u64 + 500) / 1000),
+                )
+                .log();
             out.push((
                 Departure {
                     channel_empty: l.channel_empty(&s.channel_id),
@@ -1834,7 +1960,7 @@ impl Voice {
                     cloud: s.livekit_is_cloud,
                     joined_at: s.joined_at,
                 },
-                now.duration_since(since),
+                offline,
             ));
         }
         let stale: Vec<String> =

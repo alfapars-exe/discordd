@@ -190,8 +190,24 @@ async fn select_instance(v: &Voice, server: &str, inst: Instance, used: i64) -> 
     match super::repo::next_auto_switch(&v.pool, &inst.id).await {
         Ok(Some(next)) => {
             match crate::admin::livekit::migrate_one(&v.pool, server, &next.id).await {
-                Ok(()) => next,
-                Err(_) => inst,
+                Ok(()) => {
+                    crate::logx::Rec::info("voice", "auto-switch LiveKit instance")
+                        .str("server_id", server)
+                        .str("from_instance", &inst.id)
+                        .str("to_instance", &next.id)
+                        .raw("used_seconds", used)
+                        .raw("quota_seconds", inst.monthly_quota_minutes * 60)
+                        .raw("threshold_seconds", inst.switch_threshold_minutes * 60)
+                        .log();
+                    next
+                }
+                Err(e) => {
+                    crate::logx::Rec::error("voice", "auto-switch migrate failed")
+                        .str("server_id", server)
+                        .err("err", &e.message())
+                        .log();
+                    inst
+                }
             }
         }
         _ => inst,

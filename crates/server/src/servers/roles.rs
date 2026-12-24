@@ -194,6 +194,7 @@ impl Servers {
         self.hub
             .to_server(server_id, "role_create", || json.clone());
         self.audit_event(
+            "service.role",
             server_id,
             actor,
             "role_create",
@@ -378,6 +379,7 @@ impl Servers {
             Obj::new().str("id", role_id).finish()
         });
         self.audit_event(
+            "service.role",
             server_id,
             actor,
             "role_delete",

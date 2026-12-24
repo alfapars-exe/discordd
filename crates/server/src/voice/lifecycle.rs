@@ -629,6 +629,11 @@ async fn attempt_mute(
                 ("muted", muted_text),
             ]);
             if not_found(&e) {
+                voice_info(
+                    "applyServerMute: participant not in LiveKit room (not found)",
+                    user,
+                    room,
+                );
                 log(
                     v,
                     Level::Info,
@@ -685,6 +690,11 @@ async fn attempt_mute(
             ("muted", muted_text),
         ]);
         if not_found(&e) {
+            voice_info(
+                "applyServerMute: participant already gone (not found)",
+                user,
+                room,
+            );
             log(
                 v,
                 Level::Info,
@@ -708,6 +718,11 @@ async fn attempt_mute(
         );
         return Err(text);
     }
+    crate::logx::Rec::info("voice", "applyServerMute: updated LiveKit publish grant")
+        .str("user_id", user)
+        .str("room", room)
+        .raw("muted", muted)
+        .log();
     if !muted {
         return Ok(());
     }
@@ -805,11 +820,27 @@ pub async fn enforce_on_join(v: &Arc<Voice>, server: &str, channel: &str, user: 
         }
     }
     if moderated {
+        crate::logx::Rec::info(
+            "voice",
+            "EnforceModerationOnJoin: evicting moderated participant",
+        )
+        .str("server_id", server)
+        .str("channel_id", channel)
+        .str("user_id", user)
+        .log();
         let (v, c, u) = (v.clone(), channel.to_string(), user.to_string());
         spawn_child(async move { remove_with_screen_share(&v, &c, &u).await });
         return;
     }
     if v.current_server_mute(user, server) {
+        crate::logx::Rec::info(
+            "voice",
+            "EnforceModerationOnJoin: re-applying server-mute grant on join",
+        )
+        .str("server_id", server)
+        .str("channel_id", channel)
+        .str("user_id", user)
+        .log();
         let (v, c, u) = (v.clone(), channel.to_string(), user.to_string());
         spawn_child(async move { apply_server_mute(&v, &c, &u).await });
     }
@@ -900,8 +931,8 @@ async fn sweep_afk(v: &Arc<Voice>) {
     if candidates.is_empty() {
         return;
     }
-    // channel -> (timeout, channel name, server name)
-    let mut policies: HashMap<String, (Duration, String, String)> = HashMap::new();
+    // channel -> (timeout, server, channel name, server name)
+    let mut policies: HashMap<String, (Duration, String, String, String)> = HashMap::new();
     let mut kick = Vec::new();
     for (user, channel, idle_since) in candidates {
         if !policies.contains_key(&channel) {
@@ -923,20 +954,26 @@ async fn sweep_afk(v: &Arc<Voice>) {
                 channel.clone(),
                 (
                     Duration::from_secs(minutes.max(0) as u64 * 60),
+                    server,
                     name,
                     server_name,
                 ),
             );
         }
-        let (timeout, name, server_name) = policies[&channel].clone();
+        let (timeout, server, name, server_name) = policies[&channel].clone();
         if timeout.is_zero() {
             continue;
         }
         if now.duration_since(idle_since) >= timeout {
-            kick.push((user, channel, name, server_name));
+            kick.push((user, channel, server, name, server_name));
         }
     }
-    for (user, channel, name, server_name) in kick {
+    for (user, channel, server, name, server_name) in kick {
+        crate::logx::Rec::info("voice", "AFK kick: idle too long")
+            .str("user_id", &user)
+            .str("channel_id", &channel)
+            .str("server_id", &server)
+            .log();
         crate::hub::publish::to_user(
             &user,
             crate::hub::Frame {

@@ -133,18 +133,22 @@ async fn own_channel(conn: &mut PgConnection, server_id: &str, id: &str) -> Serv
 impl Servers {
     pub(super) fn audit_event(
         &self,
+        component: &'static str,
         server_id: &str,
         actor: &str,
         event_type: &'static str,
         metadata: String,
     ) {
-        self.audit.write(audit::Entry {
-            server_id: server_id.to_string(),
-            actor_user_id: Some(actor.to_string()),
-            event_type,
-            metadata,
-            ..Default::default()
-        });
+        self.audit.emit(
+            component,
+            audit::Entry {
+                server_id: server_id.to_string(),
+                actor_user_id: Some(actor.to_string()),
+                event_type,
+                metadata,
+                ..Default::default()
+            },
+        );
     }
 
     /// channelService.Create.
@@ -191,6 +195,7 @@ impl Servers {
         self.hub
             .to_server(server_id, "channel_create", || "null".to_string());
         self.audit_event(
+            "service.channel",
             server_id,
             actor,
             "channel_create",
@@ -256,6 +261,7 @@ impl Servers {
             .channel_to_viewers(server_id, &channel.id, "channel_update", || json.clone());
         if old_name != channel.name {
             self.audit_event(
+                "service.channel",
                 server_id,
                 actor,
                 "channel_rename",
@@ -325,6 +331,7 @@ impl Servers {
             Obj::new().str("id", id).finish()
         });
         self.audit_event(
+            "service.channel",
             server_id,
             actor,
             "channel_delete",
