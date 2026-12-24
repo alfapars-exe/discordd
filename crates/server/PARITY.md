@@ -1,145 +1,181 @@
 # Rust server parity with the Go server
 
-## Open differences (as of 2026-12-22)
+## Open differences (as of 2026-12-24)
 
-This is the one list of what still differs from Go at commit 95968634.
+This is the one list of what still differs from Go at commit c3d03537.
 Every route in the route table has a Rust handler (350 registrations, 350
 handlers in `src/handlers/mod.rs`). Each line names the file that explains
-it; a bare file name is in `parity-notes/`.
+it; a bare file name is in `parity-notes/`. The list was checked by reading
+the code; no test was run for it. The lines on the music bot's packets, on
+malformed WebSocket frames, on time limits and on unrouted `app_logs`
+records rest on their notes.
 
 ### Requests that answer 501
 
-- Feedback with a multipart body (`Feedback.CreateTicket`, `AddReply`,
-  `AdminReply`). JSON bodies work. (`admin.md`)
-- `Report.CreateReport` with a multipart body, and a report whose source
-  kind is `dm` or `group`. (`admin.md`)
-- `Gif.Trending` and `Gif.Search` when `KLIPY_API_KEY` is set. (`uploads.md`)
-- `/api/uploads/...` read with an `hb_` bot token in `Authorization`.
-  (`uploads.md`)
+- The Go runtime profiles under `/debug/pprof/` (index, `profile`, `symbol`,
+  `trace`, `heap`, `goroutine`, `allocs`, `block`, `mutex`, `threadcreate`),
+  with `HICHAT_PPROF=1` and for a platform admin only. By design: Rust has
+  no such data. `cmdline` answers as in Go. (`w8-frontend.md`, `w13-web.md`)
 
 ### Go features with no Rust counterpart
 
-- **The remote yt-dlp executor** (`HICHAT_MUSIC_WORKER_TOKEN`, the two
-  music-worker WebSocket routes) and the music network probe. (`music.md`)
-- **P2P calls.** The `p2p_call_*` and `p2p_signal` ops are accepted,
-  rate-limited and dropped. (`hub.md`)
-- **The online-friend notifier** (inbox notification when a friend comes
-  online). (`hub.md`)
-- **The runtime stats logger and its `runtime_telemetry` rollup.**
-  (`admin.md`)
-- **The backup service.** (`admin.md`)
-- **The embedded web client** (`serveFrontend`), the invite page for
-  crawlers (`serveInviteOG`) and the `/debug/` pprof routes
-  (`HICHAT_PPROF=1`). (`files.md`)
-- **Hetzner metrics.** `HETZNER_API_TOKEN` is ignored. (`voice.md`)
-- **The platform-ban notice e-mail** is not sent. (`admin.md`)
-- **Admin user and server lists** do not raise `last_activity` to "now" for
-  users and servers in a voice call. (`admin.md`)
+- **The remote yt-dlp executor** (`HICHAT_MUSIC_WORKER_TOKEN`, the WebSocket
+  routes `/api/internal/music-worker/control` and `/job`). Rust logs a
+  warning and runs yt-dlp on its own host. Being ported. (`music.md`)
+- **The music network probe**, which only logs, and only on a Hugging Face
+  Space. Being ported. (`music.md`)
+- **Sentry.** Go sends its error records to `SENTRY_DSN` (with `RELEASE`);
+  Rust ignores both and logs no warning. (`server/pkg/logx/sentry.go`)
+- **`LIVEKIT_INSECURE_TLS`.** Deliberately not ported: Rust always verifies
+  the certificate, so the metrics of a LiveKit server with a self-signed one
+  cannot be read. (`w9-outbound.md`)
 
 ### Same request, different result
 
 HTTP and JSON:
 
-- A body past a handler's size limit: Go adds `Connection: close`, Rust
-  does not. (this file, "Known differences")
-- A message edit's `edited_at` in the response is in UTC; Go prints local
-  time. (this file)
-- `%q` in "user … not found" keeps unassigned code points; Go escapes
-  them. (this file)
-- An audit snapshot reads fewer user columns than Go. (this file)
-- `POSTGRES_MAX_IDLE_CONNS` is validated but not applied. (this file)
-- A path id that is invalid UTF-8 reaches PostgreSQL as NUL bytes. The
-  answers match; the logged error text does not. (`logging.md`)
+- A request target over 65534 bytes is refused earlier, by hyper: 414 with
+  an empty body. Go serves it (404). (`w13-web.md`)
+- A `Connection` or `Host` value of over about 400 KB is a 431. Read from
+  the code, not measured. (`w13-web.md`)
+- A client that leaves during a request: Go cancels the handler at its next
+  database call, Rust runs it to its end. The stored state and the status in
+  the access line can differ. Accepted. (`w6-conn.md`, `w13-web.md`)
+- A multipart body just past its limit, with about 256 KiB unread: Go
+  closes the connection, Rust may read the rest and keep it. (`w8-forms.md`)
+- How a connection ends after its last answer (FIN or reset, and an
+  `Expect: 100-continue` whose body never comes), and a chunked body with
+  broken framing. (`w13-web.md`)
+- Invalid UTF-8 in a path id or a form field reaches PostgreSQL as NUL
+  bytes, and in some query values it is decoded lossily. The answers match;
+  the logged error text does not. (`logging.md`, `w8-forms.md`,
+  `messages-extras.md`)
 
 Caches, pool and speed:
 
-- sqlx pings a connection each time it returns to the pool. (`perf.md`)
-- Voice and music permission reads skip the 30-second cache that Go uses
-  for some of them. (`perf.md`, `music.md`)
+- Measured on 2026-12-24, three runs each
+  (`implementation/verification/phase2-load-2026-12-24.md`):
+
+  | | Go | Rust |
+  | --- | ---: | ---: |
+  | HTTP requests/s | 1366–1382 | 1372–1460 |
+  | HTTP p50 ms | 21.3–21.4 | 21.7–23.1 |
+  | HTTP p95 ms | 50.9–51.8 | 28.6–31.3 |
+  | history p50 ms | 37.4–37.6 | 25.0–26.7 |
+  | server list p50 ms | 6.9 | 18.6–19.7 |
+  | HTTP CPU, % of one core | 175–196 | 129–140 |
+  | WebSocket connect p50 ms | 17.1–19.4 | 26.3–32.1 |
+  | WebSocket connect p95 ms | 28.6–31.6 | 34.4–47.6 |
+  | send p50 ms | 15.6–18.8 | 15.9–21.4 |
+  | fan-out p50 ms | 22.5–31.7 | 22.7–35.9 |
+  | fan-out p95 ms | 51.0–89.6 | 44.6–84.5 |
+  | peak RSS MB | 65.3–66.5 | 46.9–59.9 |
+
+  The server list and the WebSocket connect are still slower than in Go.
+- The pool hands out the longest-idle connection, Go the newest. A lightly
+  loaded Rust server pings on more checkouts, uses more database sessions
+  and does not shrink its pool. (`perf.md`)
+- A request waits at most 30 s for a pool connection; Go waits until the
+  client leaves. (`w13-limits.md`)
+- Voice and music permission reads, and the hub's choice of who sees a
+  channel, skip the 30-second cache that Go uses. Only a change made by
+  direct SQL shows it: Rust sees it at once. (`perf.md`, `music.md`)
 - When the channel permission resolver gives up after three superseded
   reads, Go can answer 403 and Rust answers 500. (`perf.md`)
-- Rust clones the cached user; Go shares one pointer. (`perf.md`)
-- Under load Rust serves fewer HTTP requests per second than Go: 835–956
-  against 1185–1229 in the runs after w5-perf. WebSocket fan-out matched
-  Go in the undisturbed runs. (`w4-gate.md`, `perf.md`,
-  `implementation/verification/phase2-load-2026-12-21.md`)
+
+PostgreSQL connection string:
+
+- Some settings that Go accepts are refused at start, among them
+  `sslnegotiation=direct`, `require_auth`, `channel_binding=require`,
+  `service`, `sslrootcert=system`, an encrypted client key and all but one
+  `default_query_exec_mode`. SCRAM has no channel binding. The full list is
+  in `w13-pg-pem.md`.
 
 Uploads and files:
 
 - Re-encoded image bytes differ; format, size and frames match.
-  (`uploads.md`)
-- The cleanup status times and an expression's `created_at` print in UTC;
-  Go uses local time. (`uploads.md`)
-- A cleanup pass that hits its 30 s bound reports an empty `last_result`.
   (`uploads.md`)
 - The soundboard and entrance multipart reader buffers the whole body,
   does not join RFC 2231 continuations, and simplifies header and
   quoted-printable reading. (`media.md`)
 - A landing file name that is invalid UTF-8 is decoded lossily, and
   `ParseMediaType` is reduced. (`w3-bots.md`)
-- Export archives have no zip64 (4 GiB limit), and the archive worker is
-  not stopped on shutdown. (`w2-misc.md`)
+- On Unix, directory and certificate settings that are not UTF-8 are not
+  read as Go reads them. (`w13-startup.md`)
+- `HICHAT_FRONTEND_DIR` serves the web client from a directory read at
+  start; Go only has the client built into it. (`w8-frontend.md`)
 
 Outbound requests:
 
-- Link preview fetch: no gzip, the webpki root set, no punycode, its own
-  HTTP/1.1 client. `PREVIEW_STOPPING` cannot be reached, and a panic
-  answers 502. (`messages-extras.md`)
-- E-mail (Resend) client: HTTP/1.1 with `Connection: close`, no redirects,
-  only plain `http://` proxies. (`email-notify-export.md`)
-- Diagnostics e-mail: a timeout's error text differs. (`w2-misc.md`)
-- The music bot joins and publishes as Go's does (w13); what differs in the
-  packets and the timing, and `turns:` over UDP, is in `music.md`.
+- Resend and Klipy are called over HTTP/1.1 only; Go offers HTTP/2.
+  (`w9-outbound.md`, `w8-gif.md`)
+- The TLS hello, some TLS and gzip error texts, numeric host forms and the
+  order of addresses differ. (`w9-outbound.md`)
+- `SSL_CERT_FILE` is always honoured on Windows and macOS; Go does so there
+  only with a debug setting. (`w9-outbound.md`)
+- Diagnostics e-mail: the text for a 409 "immutable" answer lacks Go's
+  `Post "<url>": ` prefix. (`src/diagnostics/mod.rs`)
+- Hetzner answers are checked only for the fields that are read.
+  (`w8-ops.md`)
+
+Voice and music:
+
+- When a session is revoked or an account is deleted, Go finishes the voice
+  disconnect before it goes on; Rust starts it and goes on. (`w8-admin.md`)
+- A Play that is queued behind a song took 20 to 100 ms longer to answer when
+  it was measured. Part of the cause is fixed since; it was not measured
+  again. (`music.md`)
+- The music bot's packets, timing, WebRTC details and failure texts differ
+  in small ways, and `turns:` over UDP is not possible. Real YouTube, a
+  browser listener and LiveKit Cloud were not tested. (`music.md`,
+  `signal.md`)
+- The object grants (video, SIP, agent) of a LiveKit webhook token are not
+  checked for their type. (`json-depth.md`)
 
 WebSocket:
 
-- A notification frame is the row read back, not Go's in-memory struct.
-  (`hub-rest.md`)
-- Group notifications are published after the commit; Go publishes just
-  before it. (`multipart-sends.md`)
+- A text message that is not UTF-8 closes the connection; Go keeps it. A
+  client that sends over 32768 bytes sees close code 1009; from the Go
+  server it usually sees none. HiChat's own client sends neither.
+  (`hub.md`)
+- The close reason for some malformed frames differs. (`hub.md`)
 - Game activity revision numbers follow sorted order; Go's follow map
   order. (`game.md`)
 
 Logs and operations:
 
-- `app_logs`: some `err` texts differ, Go's info rows are not written, and
-  some records are not routed. (`logging.md`)
+- About 200 `eprintln!` lines print `LEVEL component message` on stderr
+  where Go writes a log record on stdout, so `LOG_FORMAT` and `LOG_LEVEL` do
+  not reach them. (`w13-startup.md`)
+- `app_logs`: some `err` texts differ, and some records are not routed.
+  Three info rows of the hub are not written: "user fully disconnected",
+  "WebSocket unexpected close" for codes other than 1006, 1011 and 1012,
+  and the use of the legacy `?token=`. A panic record has no stack.
+  (`logging.md`)
 - Metadata trim ties: Go drops a random longest value, Rust the first by
   key order. (`admin.md`)
-- Voice history cutoff and quota month use UTC outside Windows; Go uses
-  local time. (`voice.md`)
-- Backend ownership: Rust exits later on a lost lock, and the mid-query
-  deadline text differs. (`w4-gate.md`)
-
-### Confirmed by the 2026-12-22 review, still open
-
-Findings 1 to 9, 12, 17 and 18 are fixed (`w6-cache.md`, `hub.md`, and the
-file-write commits of w6-files). Remove a line when its fix is merged.
-
-10. A client disconnect during a request can still cancel a handler between
-    its steps. The file writes themselves now finish or clean up as one
-    blocking step.
-11. A client disconnect can cancel a handler between a committed delete
-    and its WebSocket event, audit row or cache invalidation.
-13. Every pool checkout costs one hidden round trip, and a gated request
-    checks out two or three times.
-14. No HTTP read or idle timeout and no TCP keep-alive on accepted
-    connections.
-15. sqlx hands out the longest-idle connection, so a lightly loaded server
-    pings on most checkouts and never shrinks its pool.
-16. Accepted sockets keep Nagle on; Go sets `TCP_NODELAY`.
-19. A client disconnect can cancel the tail of a message or channel delete
-    (the moderator audit row, the `channel_delete` broadcast).
+- Runtime stats: the goroutine and heap values have a Rust meaning, and the
+  pool wait, pool delta and unregister queue values are 0. (`w8-ops.md`)
+- Time limits: a cut-off statement is cancelled one second later over a
+  database session of its own, an AFK sweep stops after 10 s, the Hetzner
+  call in the admin live metrics after 15 s. What is kept or dropped at
+  shutdown differs in a few cases. (`w13-limits.md`, `w13-stop.md`)
 
 ### Stale text this pass did not fix
 
-- `parity-notes/hub.md` and `parity-notes/perf.md` were not part of this
-  pass. At 95968634 `hub.md` still says that `audit_event` and
-  `profile_audience_invalidated` are not sent and that game activity is
-  not ported, and it lists hub TODOs that are done.
-- Some module comments in `src/` still say "not ported" for things that
-  are (for example `audit.rs`, `auth/mod.rs`, `groups/mod.rs`,
-  `admin/users.rs`). The code is right; the comments are old.
+- Several notes still call things open that are done since: `hub.md`
+  (`audit_event`, `profile_audience_invalidated`, P2P, game activity, the
+  notifier, the TODO table), `admin.md`, `uploads.md`, `voice.md`,
+  `hub-rest.md`, `multipart-sends.md`, `messages-extras.md`,
+  `email-notify-export.md`, `w2-misc.md`, `logging.md`, `w8-admin.md`,
+  `w8-frontend.md` (the two `OPTIONS *` cases), `music.md` (the write
+  timeout) and `w13-pg-pem.md` (`HICHAT_MAINTENANCE`). A later note wins over an earlier
+  one, and this list over both.
+- Some module comments in `src/` still say "not ported" or 501 for things
+  that are ported (`audit.rs`, `main.rs`, `admin/badges.rs`,
+  `admin/hard_delete.rs`, `auth/mod.rs`, `groups/handlers.rs`,
+  `groups/mod.rs`, `media/voice_usage.rs`, `servers/events.rs`,
+  `startup.rs`, `users/mod.rs`). The code is right; the comments are old.
 
 ## How the contract suites run
 
@@ -658,9 +694,11 @@ enough to move the rate-limit windows the auth suite measures.
     Go on the Rust database leaves the ledger at 56 and the schema unchanged.
 - **The PostgreSQL 18 check** passed on the same runs.
 - **Pool rules:** `POSTGRES_MAX_OPEN_CONNS` and the idle timeout are applied.
-  `POSTGRES_MAX_IDLE_CONNS` is validated like Go but not applied, because sqlx
-  has no idle-count cap. A pooled connection is pinged on checkout only
-  after more than a second idle, as pgx does (`parity-notes/perf.md`).
+  `POSTGRES_MAX_IDLE_CONNS` is applied by closing the connections over it
+  (`src/db.rs`, `parity-notes/w13-startup.md`). A pooled connection is pinged
+  on checkout only after more than a second idle, as pgx does
+  (`parity-notes/perf.md`), and a settled one returns to the pool without a
+  round trip (`vendor/README.md`).
 
 Surface suite: **638 / 638** exchanges match. Auth suite: **43 / 43**. These
 are the numbers `parity-notes/perf.md` records for commit 5c6f6b63; they
@@ -674,41 +712,18 @@ differences that have no note of their own.
 
 ### What still answers 501
 
-| Request | Go | Rust | Explained in |
-|---|---|---|---|
-| Feedback create and replies with a multipart body | ticket or reply with attachments | 501 after the limiter | `parity-notes/admin.md` |
-| `Report.CreateReport` with a multipart body | report with evidence files | 501 | `parity-notes/admin.md` |
-| `Report.CreateReport` with source kind `dm` or `group` | report | 501 | `parity-notes/admin.md` |
-| `Gif.Trending` and `Gif.Search` with `KLIPY_API_KEY` set | Klipy results | 501 (400 for a search without `q`, as in Go) | `parity-notes/uploads.md` |
-| `/api/uploads/...` with an `hb_` bot token in `Authorization` | the file, when the bot may read it | 501 | `parity-notes/uploads.md` |
+Only the Go runtime profiles under `/debug/pprof/`, for a platform admin with
+`HICHAT_PPROF=1` (`parity-notes/w8-frontend.md`).
 
 A 501 is deliberate: an unported path never answers with a guess.
 
 ### Differences not visible in the contract
 
-- **Audit snapshots** read the user with the auth repository's column list,
-  which is narrower than Go's userRepo.GetByID; a user row with a NULL that
-  only Go scans would give Go no snapshot and Rust one.
-- **A message edit's `edited_at` in the response** is Go's in-memory
-  `time.Now()`, printed in the process's local time zone with nanoseconds.
-  Rust prints the same instant in UTC (`Z`). The stored value, and every
-  later read, are identical. The Docker image runs in UTC, where the two
-  forms are the same.
 - **Audit and 5xx log rows** (ported 2026-12-21, `contract/parity/applog-http.mjs`,
   `applog-copy.mjs`): failed and suspended logins, token reuse, wrong
   current passwords, the 5xx "server error" records and the service
   warn/error lines reach `app_logs` as in Go. The `err` text can still
   differ; see `parity-notes/logging.md`.
-- **A body past a MaxBytesReader limit** makes Go close the connection after
-  the reply (`Connection: close`), whatever the status: the 413s and, for
-  example, the 400 of an e-mail verification body over 4 KiB. A Rust
-  handler does not add that header. Rust adds it only where a gate, the
-  router or the E2EE group-session limiter answers while the body is still
-  unread (`web::finish_unread`,
-  `parity-notes/w2-misc.md`).
-- **`%q` in "user … not found"** escapes what `unicode.IsPrint` rejects;
-  Rust's table covers controls, separators, format and private-use
-  characters but keeps unassigned code points, which Go escapes.
 - **Row-lock contention** (the NOWAIT retry in role update and role
   assignment) is ported but not exercised by a parity script.
 
@@ -738,10 +753,20 @@ now; the files in brackets are in `parity-notes/`.
   (`uploads.md`), multipart message sends (`multipart-sends.md`), file
   serving (`files.md`).
 - The LiveKit webhook, voice tokens and the LiveKit admin routes
-  (`voice.md`), the music routes without audio (`music.md`).
+  (`voice.md`), the music routes and the bot's audio (`music.md`).
 - Data export with its archive worker, hard deletes, ownership transfer,
   application removal, diagnostics, campaigns, E2EE and the spam inbox
   (`w2-misc.md`).
+- Multipart feedback and reports, and reports from direct and group messages
+  (`w8-forms.md`); GIF search (`w8-gif.md`); bot tokens on uploads
+  (`src/uploads/access.rs`).
+- P2P calls (`w9-p2p.md`) and the online-friend notifier (`w9-notifier.md`).
+- Runtime stats, the backup service and Hetzner metrics (`w8-ops.md`); the
+  embedded web client, the invite page and the pprof gate
+  (`w8-frontend.md`); the platform-ban e-mail and `last_activity` in the
+  admin lists (`w8-admin.md`).
+- Audit snapshot columns, the local time of `edited_at` and zip64 archives
+  (`w9-export-time.md`), and the `%q` table (`src/strconv_print.rs`).
 
 ## Background jobs
 
@@ -751,12 +776,12 @@ limiter and cache sweeps, the queue waker, channel and DM delivery, the DM
 upload cleanup, the channel message notification worker, message
 reminders, server event notifications, friend anniversaries, e-mail
 delivery, the account asset cleanup, the voice usage delivery worker, the
-LiveKit metrics collector and the game activity ticker. The voice module
-runs the orphan sweep and the AFK checker (`parity-notes/voice.md`), and
+LiveKit metrics collector, the game activity ticker, the runtime stats
+logger with its telemetry rollup and the backup service
+(`parity-notes/w8-ops.md`). The hub calls the online-friend notifier
+(`parity-notes/w9-notifier.md`). The voice module runs the orphan sweep and the AFK checker (`parity-notes/voice.md`), and
 the export module runs the archive worker (`parity-notes/w2-misc.md`).
 
-Go jobs with no Rust counterpart: the runtime stats logger with its
-telemetry rollup, the backup service (`parity-notes/admin.md`), the music
-worker bridge and the music network probe (`parity-notes/music.md`), and
-the online-friend notifier (`parity-notes/hub.md`). Decide each one before
-cutover; none may be dropped silently.
+Go jobs with no Rust counterpart: the music worker bridge and the music
+network probe (`parity-notes/music.md`). Decide each one before cutover; none
+may be dropped silently.
