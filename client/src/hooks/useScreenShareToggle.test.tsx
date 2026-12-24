@@ -25,7 +25,7 @@ const h = vi.hoisted(() => ({
   token: vi.fn(),
   startNative: vi.fn(),
   stopNative: vi.fn(),
-  display: { width: 2560, height: 1440, refreshRate: 144, monitorCount: 1 },
+  display: { width: 2560, height: 1440, refreshRate: 144, monitorCount: 1 } as { width: number; height: number; refreshRate: number; monitorCount: number } | null,
   startAudio: vi.fn(), stopAudio: vi.fn(), toast: vi.fn(), log: vi.fn(),
 }));
 vi.mock("../stores/voiceStore", async () => {
@@ -179,6 +179,7 @@ beforeEach(() => {
     getVideoTracks() { return this.tracks.filter(track => track.kind === "video"); }
   });
   vi.spyOn(LocalAudioTrack.prototype, "checkForSilence").mockResolvedValue(false);
+  h.display = { width: 2560, height: 1440, refreshRate: 144, monitorCount: 1 };
   h.electron = false;
   h.capacitor = false;
   h.listenNative.mockReset();
@@ -527,6 +528,36 @@ describe("guild screen share across reconnect and rekey", () => {
     expect(f.participant.setScreenShareEnabled.mock.calls.filter(([enabled]) => enabled)).toHaveLength(1);
     expect(voice.getState().isStreaming).toBe(true);
     expect(streamingSends()).toEqual([true, true, true]);
+  });
+
+  it.each([
+    ["Max FPS", { screenShareQuality: "1440p", screenShareFps: -1 }],
+    ["native quality", { screenShareQuality: "native", screenShareFps: 60 }],
+  ])("does not republish an adopted %s share while display metrics reload", async (_name, settings) => {
+    h.display = { width: 2560, height: 1440, refreshRate: 240, monitorCount: 1 };
+    voice.setState({ ...settings, screenShareLowLatency: true });
+    const f = fixture();
+    await tick(500);
+    const publication = f.publications.get(Track.Source.ScreenShare);
+    f.participant.publishTrack.mockClear(); f.participant.unpublishTrack.mockClear(); f.raw.applyConstraints.mockClear();
+    suspend(f);
+    // The remounted owner loads display metrics again; they arrive late.
+    h.display = null;
+    const view = resume(f);
+    await tick(500);
+    h.display = { width: 2560, height: 1440, refreshRate: 240, monitorCount: 1 };
+    view.rerender();
+    await tick(500);
+    expect(f.participant.unpublishTrack).not.toHaveBeenCalled();
+    expect(f.participant.publishTrack).not.toHaveBeenCalled();
+    expect(f.raw.applyConstraints).not.toHaveBeenCalled();
+    expect(f.publications.get(Track.Source.ScreenShare)).toBe(publication);
+    expect(f.raw.readyState).toBe("live");
+    expect(voice.getState().isStreaming).toBe(true);
+    // A real change after adoption still applies.
+    change({ screenShareQuality: "720p", screenShareFps: 30 });
+    await tick(200);
+    expect(f.raw.applyConstraints).toHaveBeenLastCalledWith(expect.objectContaining({ width: { ideal: 1280 } }));
   });
 
   it("restarts Electron native screen audio on the adopted video stream", async () => {

@@ -15,6 +15,8 @@ type Paused = { media: MediaStreamTrack; enabled: boolean; source: Track.Source 
 type Binding = {
   room: Room; scope: string; active: boolean; admitted: boolean; ready: boolean;
   keyScope: string; revision: number; error: unknown; paused: Map<LocalTrack, Paused>; pending: Set<LocalTrack | MediaStreamTrack>; captureLease:ReturnType<typeof registerCaptureAdmission>;
+  /** Admission revision each SDK-captured track may be published under. */
+  captureVersions: WeakMap<object, number>;
 };
 type Options = {
   enabled: boolean; token: string; scope: string; keyScope: string; keyReady: boolean; keyError: unknown;
@@ -58,7 +60,7 @@ export function useEncryptedRoomAdmission(options: Options) {
       return reportSetupFailure(error);
     }
     const record: Binding = { room,
-      scope, active: true, admitted: false, ready: false, keyScope: "", revision: 0, error: null, paused: new Map(), pending: new Set(), captureLease:registerCaptureAdmission(room.localParticipant,()=>record.active&&record.ready&&!record.error&&latest.current.keyReady&&latest.current.keyScope===record.keyScope&&JSON.stringify(getAuthSessionSnapshot())===authScope&&latest.current.isCurrentSource?.()!==false) };
+      scope, active: true, admitted: false, ready: false, keyScope: "", revision: 0, error: null, paused: new Map(), pending: new Set(), captureVersions: new WeakMap(), captureLease:registerCaptureAdmission(room.localParticipant,()=>record.active&&record.ready&&!record.error&&latest.current.keyReady&&latest.current.keyScope===record.keyScope&&JSON.stringify(getAuthSessionSnapshot())===authScope&&latest.current.isCurrentSource?.()!==false) };
     const pause = (publication: LocalTrackPublication) => {
       const track = publication.track;
       if (!track) return;
@@ -72,7 +74,7 @@ export function useEncryptedRoomAdmission(options: Options) {
     // Unmount cannot cancel SDK getUserMedia. Fence capture completion and
     // publication on this exact Room, including work started before rekey.
     const participant = room.localParticipant;
-    const captureVersions = new WeakMap<object, number>();
+    const { captureVersions } = record;
     const publicationCurrent = (version: number) => record.active && record.ready && !record.error
       && record.revision === version && latest.current.keyReady && latest.current.keyScope === record.keyScope
       && JSON.stringify(getAuthSessionSnapshot()) === authScope && latest.current.isCurrentSource?.() !== false;
@@ -222,7 +224,12 @@ export function useEncryptedRoomAdmission(options: Options) {
       for (const [track, paused] of record.paused) {
         const stillPublished = [...record.room.localParticipant.trackPublications.values()].some((publication) => publication.track === track);
         if (stillPublished && track.mediaStreamTrack === paused.media && paused.media.readyState !== "ended"
-          && !track.isMuted && (latest.current.allowRestore?.(paused.source) ?? true)) paused.media.enabled = paused.enabled;
+          && (latest.current.allowRestore?.(paused.source) ?? true)) {
+          // Admitted again under this revision: its owner may republish the same
+          // capture. Any other earlier capture keeps its stale, denied revision.
+          if (record.captureVersions.has(track)) record.captureVersions.set(track, revision);
+          if (!track.isMuted) paused.media.enabled = paused.enabled;
+        }
       }
       record.paused.clear(); changed((value) => value + 1);
     }).catch((error: unknown) => {
