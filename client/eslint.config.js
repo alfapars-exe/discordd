@@ -34,4 +34,17 @@ export default defineConfig([
       ],
     },
   },
+  {
+    files: ['src/**/*.{ts,tsx}'],
+    ignores: ['src/platform/**', 'src/**/*.test.{ts,tsx}', 'src/test/**'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...["Identifier[name='electronAPI']", "Literal[value='electronAPI']"].map((selector) => ({
+          selector,
+          message: 'Use getDesktopApi() from src/platform/desktop instead of window.electronAPI.',
+        })),
+      ],
+    },
+  },
 ])

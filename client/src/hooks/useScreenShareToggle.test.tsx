@@ -43,7 +43,7 @@ vi.mock("./useSystemAudioCapture", () => ({
   useSystemAudioCapture: () => ({ start: h.startAudio, stop: h.stopAudio, isCapturing: h.electron }),
 }));
 vi.mock("../utils/constants", () => ({
-  isElectron: () => h.electron, isCapacitor: () => h.capacitor, isMobileBrowser: () => false, canBrowserScreenShare: () => true,
+  isElectron: () => h.electron, isDesktopShell: () => h.electron, isCapacitor: () => h.capacitor, isMobileBrowser: () => false, canBrowserScreenShare: () => true,
 }));
 vi.mock("../utils/nativePlugins", () => ({ startNativeScreenShare: h.startNative, stopNativeScreenShare: h.stopNative, onNativeScreenShareStopped: h.listenNative }));
 vi.mock("../api/voice", () => ({ getScreenShareToken: h.token }));

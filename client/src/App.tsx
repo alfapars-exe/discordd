@@ -5,12 +5,13 @@ import { useAuthStore } from "./stores/authStore";
 import { useSettingsStore } from "./stores/settingsStore";
 import CustomTitleBar from "./components/layout/CustomTitleBar";
 import UpdateBanner from "./components/shared/UpdateBanner";
-import { isElectron, isNativeApp } from "./utils/constants";
+import { isDesktopShell, isNativeApp } from "./utils/constants";
 import { logToServer } from "./api/clientLog";
 import { ALL_NAMESPACES, ensureNamespaces } from "./i18n";
 import StartupPreview from "./components/shared/StartupPreview";
 import { readStartupCache } from "./utils/startupCache";
 import { usePreferencesSync } from "./hooks/usePreferencesSync";
+import { getDesktopApi } from "./platform/desktop";
 
 // Lazy-load route components so each path bundles separately. The
 // initial JS that has to ship before the first paint is just App.tsx +
@@ -69,8 +70,8 @@ function App() {
   // metadata blob to learn what actually died. Prefix stays
   // `electron_crash:` so existing greps still match.
   useEffect(() => {
-    if (!user || !isElectron()) return;
-    const api = window.electronAPI;
+    if (!user || !isDesktopShell()) return;
+    const api = getDesktopApi();
     if (!api?.consumeLastCrash) return;
     api
       .consumeLastCrash()
@@ -125,7 +126,7 @@ function App() {
       </div>
     );
 
-    if (isElectron()) {
+    if (isDesktopShell()) {
       return (
         <div className="electron-app-wrapper">
           <CustomTitleBar />
@@ -213,7 +214,7 @@ function App() {
 
   const wrappedRoutes = <Suspense fallback={lazyFallback}>{routes}</Suspense>;
 
-  if (isElectron()) {
+  if (isDesktopShell()) {
     return (
       <div className="electron-app-wrapper">
         <CustomTitleBar />

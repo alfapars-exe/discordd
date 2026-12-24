@@ -13,7 +13,7 @@ vi.mock("../../stores/settingsStore", () => ({ useSettingsStore: (select: (value
 vi.mock("../../stores/authStore", () => ({ useAuthStore: (select: (value: typeof state.auth) => unknown) => select(state.auth) }));
 vi.mock("../../stores/serverStore", () => ({ useServerStore: (select: (value: typeof state.server) => unknown) => select(state.server) }));
 vi.mock("../../stores/memberStore", () => ({ useActiveMembers: () => state.members }));
-vi.mock("../../utils/constants", () => ({ isElectron: () => false, SERVER_URL: "https://test.example" }));
+vi.mock("../../utils/constants", () => ({ isElectron: () => false, isDesktopShell: () => false, SERVER_URL: "https://test.example" }));
 vi.mock("../../utils/uiShell", () => ({ UI_SHELL_V2: true }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }), initReactI18next: { type: "3rdParty", init: () => {} } }));
 vi.mock("./SettingsNav", () => ({ default: () => <button>First nav</button> }));

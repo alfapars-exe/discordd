@@ -1,4 +1,4 @@
-import {isElectron}from "../../utils/constants";
+import {isDesktopShell}from "../../utils/constants";
 import { useTranslation } from "react-i18next";
 import { useVoiceStore } from "../../stores/voiceStore";
 export default function PrivateScreenQualityControls({audio}:{audio?:{enabled:boolean;disabled?:boolean;onChange:(value:boolean)=>void}}={}) {
@@ -12,6 +12,6 @@ export default function PrivateScreenQualityControls({audio}:{audio?:{enabled:bo
   <label>FPS<select aria-label={t("privateScreenFps")} value={fps} onChange={event=>setFps(Number(event.target.value) as typeof fps)}><option value={30}>30</option><option value={60}>60</option><option value={120}>120</option>{fps===-1&&<option value={-1}>{t("privateScreenNativeRate")}</option>}</select></label>
   <label>{t("screenShareMode",{ns:"settings"})}<select value={mode} onChange={event=>setMode(event.target.value as typeof mode)}><option value="motion">{t("screenShareModeMotion",{ns:"settings"})}</option><option value="detail">{t("screenShareModeDetail",{ns:"settings"})}</option></select></label>
   <label title={t("screenShareLowLatencyHint",{ns:"settings"})}><input type="checkbox" checked={lowLatency} onChange={event=>setLowLatency(event.target.checked)}/>{t("screenShareLowLatency",{ns:"settings"})}</label>
-  {audio?<label><input type="checkbox" checked={audio.enabled} disabled={audio.disabled} onChange={event=>audio.onChange(event.target.checked)}/>{t(isElectron()?"privateScreenAudioWindowsConsent":"privateScreenAudioBrowserConsent")}</label>:null}
+  {audio?<label><input type="checkbox" checked={audio.enabled} disabled={audio.disabled} onChange={event=>audio.onChange(event.target.checked)}/>{t(isDesktopShell()?"privateScreenAudioWindowsConsent":"privateScreenAudioBrowserConsent")}</label>:null}
  </span>;
 }

@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { useUpdateChecker } from "./useUpdateChecker";
 
 const platform = vi.hoisted(() => ({ electron: true }));
-vi.mock("../utils/constants", () => ({ isElectron: () => platform.electron }));
+vi.mock("../utils/constants", () => ({ isElectron: () => platform.electron, isDesktopShell: () => platform.electron }));
 
 afterEach(() => { platform.electron = true; delete window.electronAPI; vi.useRealTimers(); });
 

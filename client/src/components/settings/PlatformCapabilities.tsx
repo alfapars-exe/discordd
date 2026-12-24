@@ -1,12 +1,13 @@
 import { useTranslation } from "react-i18next";
-import { isElectron } from "../../utils/constants";
+import { isDesktopShell } from "../../utils/constants";
 import { useEffect, useState } from "react";
+import { getDesktopApi } from "../../platform/desktop";
 
 /** Inspect availability only; opening settings must never request permissions. */
 export default function PlatformCapabilities() {
   const { t } = useTranslation("settings");
-  const desktop = isElectron();
-  const bridge = window.electronAPI;
+  const desktop = isDesktopShell();
+  const bridge = getDesktopApi();
   const [helperAvailable, setHelperAvailable] = useState<boolean | null>(desktop && bridge?.getSystemCaptureStatus ? null : false);
   useEffect(() => {
     let active = true;

@@ -33,6 +33,7 @@ const platform = vi.hoisted(() => ({ electron: false }));
 
 vi.mock("../utils/constants", () => ({
   isElectron: () => platform.electron,
+  isDesktopShell: () => platform.electron,
 }));
 
 vi.mock("../stores/voiceStore", () => {

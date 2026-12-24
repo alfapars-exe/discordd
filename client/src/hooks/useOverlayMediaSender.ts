@@ -6,6 +6,7 @@ import {useAuthStore} from "../stores/authStore";
 import {getAuthSessionSnapshot,subscribeAuthOwnerChanges,subscribeAuthGenerationChanges} from "../api/authSessionEvents";
 import {parseOverlayAvailability,type OverlayAvailability} from "../utils/overlayMediaUIContract";
 import type {VideoViewportLease} from "../video/videoVisibilityCoordinator";
+import { getDesktopApi } from "../platform/desktop";
 const ids=new WeakMap<object,number>();let nextId=0;
 function identity(value:object){if(!ids.has(value))ids.set(value,++nextId);return ids.get(value);}
 /** One selected authorized call only. Broker readiness precedes any cloning. */
@@ -15,13 +16,13 @@ export function useOverlayMediaSender(connected:boolean){
  const owner=useAuthStore(s=>s.user?.id),auth=getAuthSessionSnapshot();
  const availabilityListeners=useRef(new Set<()=>void>());
  const [availability,setAvailability]=useState<OverlayAvailability|null>(null),liveAvailability=useRef<OverlayAvailability|null>(null);
- useEffect(()=>{const api=window.electronAPI;let active=true,revision=0;const receive=(raw:unknown)=>{if(!active)return;revision++;const value=parseOverlayAvailability(raw);liveAvailability.current=value;availabilityListeners.current.forEach(fn=>fn());setAvailability(previous=>JSON.stringify(previous)===JSON.stringify(value)?previous:value)};const off=api?.onOverlayMediaAvailability?.(receive);const captured=revision;void api?.getOverlayMediaAvailability?.().then(value=>{if(active&&revision===captured)receive(value)},()=>{if(active&&revision===captured)receive(null)});return()=>{active=false;off?.();liveAvailability.current=null}},[]);
+ useEffect(()=>{const api=getDesktopApi();let active=true,revision=0;const receive=(raw:unknown)=>{if(!active)return;revision++;const value=parseOverlayAvailability(raw);liveAvailability.current=value;availabilityListeners.current.forEach(fn=>fn());setAvailability(previous=>JSON.stringify(previous)===JSON.stringify(value)?previous:value)};const off=api?.onOverlayMediaAvailability?.(receive);const captured=revision;void api?.getOverlayMediaAvailability?.().then(value=>{if(active&&revision===captured)receive(value)},()=>{if(active&&revision===captured)receive(null)});return()=>{active=false;off?.();liveAvailability.current=null}},[]);
  const context=registry.selected;
  const candidates=(context?.sources??[]).filter(source=>(source.kind==="camera"?video:streams)&&availability?.allowedKinds.includes(source.kind));
  const count={camera:0,screen:0};const sources=candidates.filter(source=>++count[source.kind]<=2);
  const sourceKey=sources.map(source=>identity(source)).join(":");
  useEffect(()=>{
-  const api=window.electronAPI,scope=getAuthSessionSnapshot(),windowGeneration=availability?.windowGeneration;
+  const api=getDesktopApi(),scope=getAuthSessionSnapshot(),windowGeneration=availability?.windowGeneration;
   if(!connected||!enabled||!owner||scope.ownerId!==owner||!availability?.ready||!availability.visible||!context||!sources.length||!api?.openOverlayMediaLease||!api.sendOverlayMedia||!api.onOverlayMedia||!api.onOverlayMediaViewport)return;
   let active=true,retired=false,bridge:OverlayMediaBridge|null=null;const viewports=new Map<string,VideoViewportLease>();
   const session=crypto.randomUUID(),revision=1;

@@ -80,9 +80,9 @@ function electronIpc() {
 }
 
 function electronApi() {
-  if (!exists("client/src/types/electron.d.ts")) return [];
-  const src = read("client/src/types/electron.d.ts");
-  const start = src.indexOf("interface ElectronAPI");
+  if (!exists("client/src/platform/desktopApi.ts")) return [];
+  const src = read("client/src/platform/desktopApi.ts");
+  const start = src.indexOf("interface DesktopAPI");
   if (start < 0) return [];
   const body = src.slice(start, src.indexOf("\n}", start));
   return uniqueSorted([...body.matchAll(/^\s{2}([a-zA-Z0-9_]+)\??\s*[:(]/gm)].map((m) => m[1]));

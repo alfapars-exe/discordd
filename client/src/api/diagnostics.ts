@@ -16,9 +16,10 @@
  */
 
 import { apiClient } from "./client";
-import { isElectron } from "../utils/constants";
+import { isDesktopShell } from "../utils/constants";
 import { serializeDiagnostics } from "./diagnosticBuffer";
 import { createFeedbackTicket } from "./feedback";
+import { getDesktopApi } from "../platform/desktop";
 
 function stamp(): string {
   const d = new Date();
@@ -46,8 +47,9 @@ function webSystemInfo(): Record<string, unknown> {
 
 /** Build the diagnostics bundle as a File ready to attach to a feedback ticket. */
 export async function buildDiagnosticsFile(): Promise<File> {
-  if (isElectron() && window.electronAPI?.buildDiagnosticUpload) {
-    const { filename, data } = await window.electronAPI.buildDiagnosticUpload();
+  const api = getDesktopApi();
+  if (isDesktopShell() && api?.buildDiagnosticUpload) {
+    const { filename, data } = await api.buildDiagnosticUpload();
     // `data` is a Uint8Array (Node Buffer marshalled over IPC). Copy into a
     // plain ArrayBuffer-backed view so it satisfies BlobPart (TS 5.7+ widens the
     // IPC type to Uint8Array<ArrayBufferLike>, which Blob/File reject).
@@ -108,8 +110,9 @@ export async function exportDiagnostics(): Promise<{
   path?: string;
   dumpCopied?: boolean;
 }> {
-  if (isElectron() && window.electronAPI?.exportDiagnostics) {
-    return window.electronAPI.exportDiagnostics();
+  const api = getDesktopApi();
+  if (isDesktopShell() && api?.exportDiagnostics) {
+    return api.exportDiagnostics();
   }
   const file = await buildDiagnosticsFile();
   const url = URL.createObjectURL(file);
@@ -128,7 +131,8 @@ export async function exportDiagnostics(): Promise<{
 
 /** Open the folder holding the rolling logs (Electron only; no-op elsewhere). */
 export async function openLogsFolder(): Promise<void> {
-  if (isElectron() && window.electronAPI?.openLogsDir) {
-    await window.electronAPI.openLogsDir();
+  const api = getDesktopApi();
+  if (isDesktopShell() && api?.openLogsDir) {
+    await api.openLogsDir();
   }
 }

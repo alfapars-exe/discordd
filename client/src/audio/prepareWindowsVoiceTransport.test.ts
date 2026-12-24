@@ -3,7 +3,7 @@ import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const platform = vi.hoisted(() => ({ electron: true }));
-vi.mock("../utils/constants", () => ({ isElectron: () => platform.electron }));
+vi.mock("../utils/constants", () => ({ isElectron: () => platform.electron, isDesktopShell: () => platform.electron }));
 const deferred = () => {
   let resolve!: (value: { supported: boolean }) => void;
   let reject!: (error: Error) => void;

@@ -6,7 +6,7 @@
  *
  * Two environments:
  *
- *   1. Electron — invokes `electronAPI.getDisplayInfo()` which reads
+ *   1. Electron — invokes `getDesktopApi().getDisplayInfo()` which reads
  *      `screen.getDisplayMatching(window.bounds)` in the main process.
  *      Returns physical pixels (scaleFactor-applied) + native refresh rate.
  *
@@ -26,6 +26,7 @@
  */
 
 import { useEffect, useState } from "react";
+import { getDesktopApi } from "../platform/desktop";
 
 export type DisplayInfo = {
   width: number;
@@ -51,8 +52,9 @@ export function useDisplayInfo(): DisplayInfo | null {
   useEffect(() => {
     let cancelled = false;
 
-    if (window.electronAPI?.getDisplayInfo) {
-      window.electronAPI
+    const api = getDesktopApi();
+    if (api?.getDisplayInfo) {
+      api
         .getDisplayInfo()
         .then((d) => {
           if (cancelled) return;

@@ -3,12 +3,13 @@ import {useEffect,useRef,useState} from "react";
 import {useTranslation} from "react-i18next";
 import {createOverlayMediaReceiver,type OverlayMediaBridge,type OverlayReceivedVideo} from "../../../video/overlayMediaBridge";
 import {parseOverlayLease,type OverlayLease,type OverlayTile} from "../../../utils/overlayMediaUIContract";
+import { getDesktopApi } from "../../../platform/desktop";
 function VideoTile({tile,track,lease}:{tile:OverlayTile;track?:MediaStreamTrack;lease:OverlayLease}){
  const {t}=useTranslation("settings"),root=useRef<HTMLDivElement>(null),video=useRef<HTMLVideoElement>(null);
  const [failedTrack,setFailedTrack]=useState<MediaStreamTrack|null>(null);
  useEffect(()=>{const element=video.current;if(!element||!track)return;const stream=new MediaStream([track]);let active=true;element.muted=true;element.srcObject=stream;void element.play().catch(()=>{if(active)setFailedTrack(track)});return()=>{active=false;element.pause();element.srcObject=null}},[track]);
  useEffect(()=>{
-  const element=root.current,api=window.electronAPI;if(!element||!api?.sendOverlayMediaViewport)return;let active=true,intersecting=false;
+  const element=root.current,api=getDesktopApi();if(!element||!api?.sendOverlayMediaViewport)return;let active=true,intersecting=false;
   const send=()=>{if(!active)return;const box=element.getBoundingClientRect(),visible=failedTrack!==track&&document.visibilityState==="visible"&&intersecting&&box.width>0&&box.height>0;void api.sendOverlayMediaViewport!({session:lease.session,revision:lease.revision,tileId:tile.tileId,visible,width:visible?Math.min(1920,Math.ceil(box.width)):0,height:visible?Math.min(1080,Math.ceil(box.height)):0,fps:visible?30:0}).catch(()=>{})};
   const resize=typeof ResizeObserver!=="undefined"?new ResizeObserver(send):null;
   const intersection=typeof IntersectionObserver!=="undefined"?new IntersectionObserver(entries=>{intersecting=entries.some(entry=>entry.target===element&&entry.isIntersecting);send()}):null;
@@ -26,7 +27,7 @@ function VideoTile({tile,track,lease}:{tile:OverlayTile;track?:MediaStreamTrack;
 export default function OverlayMediaPanel({video,streams,height,bottom}:{video:boolean;streams:boolean;height:number;bottom:number}){
  const {t}=useTranslation("settings"),[lease,setLease]=useState<OverlayLease|null>(null),[videos,setVideos]=useState<OverlayReceivedVideo[]>([]),[failed,setFailed]=useState(false);
  useEffect(()=>{
-  const api=window.electronAPI;if(!api?.onOverlayMedia||!api.onOverlayMediaLease||!api.setOverlayMediaReceiverReady||!api.sendOverlayMedia){return;}
+  const api=getDesktopApi();if(!api?.onOverlayMedia||!api.onOverlayMediaLease||!api.setOverlayMediaReceiverReady||!api.sendOverlayMedia){return;}
   let active=true,bridge:OverlayMediaBridge|null=null,owned:OverlayLease|null=null,hadVideo=false;const retired=new Set<string>();const listeners=new Set<()=>void>();
   const retire=()=>{if(owned){retired.add(`${owned.session}:${owned.revision}`);if(retired.size>16)retired.delete(retired.values().next().value!)}owned=null;hadVideo=false;bridge?.dispose();bridge=null;if(active){setLease(null);setVideos([])}};
   const offLease=api.onOverlayMediaLease(raw=>{const next=parseOverlayLease(raw);if(!active||next&&retired.has(`${next.session}:${next.revision}`))return;if(next&&owned?.session===next.session&&next.revision<=owned.revision)return;retire();if(!next||next.tiles.some(tile=>tile.kind==="camera"?!video:!streams)){setFailed(true);return;}owned=next;setLease(next);setFailed(false);
@@ -40,6 +41,6 @@ export default function OverlayMediaPanel({video,streams,height,bottom}:{video:b
  },[video,streams]);
  const allowedLease=lease&&lease.tiles.every(tile=>tile.kind==="camera"?video:streams)?lease:null;
  return <section aria-label={t("voiceOverlayMediaTitle")} style={{position:"absolute",bottom,left:8,right:8,height:Math.min(320,height),maxHeight:320,overflow:"hidden",pointerEvents:"none",background:"rgba(12,14,20,.94)"}}>
-  {allowedLease?<div style={{display:"grid",height:"100%",gridTemplateColumns:allowedLease.tiles.length>1?"1fr 1fr":"1fr",gridTemplateRows:allowedLease.tiles.length>2?"1fr 1fr":"1fr",gap:2}}>{allowedLease.tiles.map(tile=><VideoTile key={`${allowedLease.session}:${allowedLease.revision}:${tile.tileId}`} tile={tile} track={videos.find(item=>item.tileId===tile.tileId&&item.kind===tile.kind)?.track} lease={allowedLease}/>)}</div>:<p role="status">{t(failed||!window.electronAPI?.setOverlayMediaReceiverReady?"voiceOverlayMediaUnavailable":"voiceOverlayMediaEmpty")}</p>}
+  {allowedLease?<div style={{display:"grid",height:"100%",gridTemplateColumns:allowedLease.tiles.length>1?"1fr 1fr":"1fr",gridTemplateRows:allowedLease.tiles.length>2?"1fr 1fr":"1fr",gap:2}}>{allowedLease.tiles.map(tile=><VideoTile key={`${allowedLease.session}:${allowedLease.revision}:${tile.tileId}`} tile={tile} track={videos.find(item=>item.tileId===tile.tileId&&item.kind===tile.kind)?.track} lease={allowedLease}/>)}</div>:<p role="status">{t(failed||!getDesktopApi()?.setOverlayMediaReceiverReady?"voiceOverlayMediaUnavailable":"voiceOverlayMediaEmpty")}</p>}
  </section>;
 }

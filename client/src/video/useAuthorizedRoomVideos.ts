@@ -3,8 +3,8 @@ import {ConnectionState,RemoteVideoTrack,RoomEvent,Track,TrackPublication,type R
 import {captureAdmissionCurrent,subscribeCaptureAdmission}from "../audio/microphoneAdmission";
 import {bindAuthorizedVideoSources,setPublicationVideoSource,type AuthorizedVideoSource,type VideoSourceOwner}from "./authorizedVideoSources";
 import {VideoVisibilityCoordinator}from "./videoVisibilityCoordinator";
-import {isElectron}from "../utils/constants";
-export const manualNativeVideo=()=>isElectron()&&/Windows/i.test(navigator.userAgent);
+import {isDesktopShell}from "../utils/constants";
+export const manualNativeVideo=()=>isDesktopShell()&&/Windows/i.test(navigator.userAgent);
 type Options={room:Room|null;nonce:string;owner:VideoSourceOwner;label:string;keyContext:string;keyEpoch:number;admitted:boolean;current:()=>boolean;authorized:(participant:RemoteParticipant,publication:RemoteTrackPublication)=>boolean;subscribe:(changed:()=>void)=>()=>void;presented?:()=>boolean};
 /** No new subscription authority. Only exact already-subscribed admitted remote
  * publications become sources; all main views share their publication lease. */

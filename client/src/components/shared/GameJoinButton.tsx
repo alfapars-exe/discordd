@@ -6,6 +6,7 @@ import { useAuthStore } from "../../stores/authStore";
 import { useVoiceStore } from "../../stores/voiceStore";
 import { nativeGameJoinScope, revokeNativeGameJoinScope } from "../../utils/nativeGameJoinScope";
 import { dispatchConsumedGameJoin, validJoinTicket } from "../../utils/gameJoin";
+import { getDesktopApi } from "../../platform/desktop";
 
 /** A supported game marker offers an eligibility check, never a claim that joining is permitted. */
 export default function GameJoinButton({ userId, serverId }: { userId: string; serverId?: string }) {
@@ -66,8 +67,8 @@ export default function GameJoinButton({ userId, serverId }: { userId: string; s
       }
       // Consume each ticket once. A failed dispatch requires a fresh authorization, never automatic navigation.
       setTicket(null);
-      if (window.electronAPI) {
-        const api = window.electronAPI;
+      const api = getDesktopApi();
+      if (api) {
         if (!api.syncGameJoinContext || !api.launchCS2GameJoin) throw new Error("unsupported");
         const scopeNonce = await nativeGameJoinScope(ownerId, generation);
         if (!current() || !scopeNonce) return;

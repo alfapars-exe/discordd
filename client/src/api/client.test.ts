@@ -34,6 +34,7 @@ vi.mock("../utils/constants", () => ({
   API_BASE_URL: "https://api.test.local/api",
   SERVER_URL: "https://api.test.local",
   isElectron: () => platform.electron,
+  isDesktopShell: () => platform.electron,
   isCapacitor: () => platform.capacitor,
   isAppProtocolPage: () => platform.appProtocolPage,
 }));
