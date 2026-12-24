@@ -215,7 +215,10 @@ with SQL but not covered), panics.
   PostgreSQL's refusal says `0x00` where Go's names the bytes (`0xff`,
   `0xc3`, `0xe2 0x82 0x20`).
 - `err` texts: sqlx error texts that are not PostgreSQL errors keep their
-  own wording (a pool or connection failure);
+  own wording (a pool or connection failure); stored data that does not
+  decode has a fixed text where Go shows encoding/json's or time.Parse's
+  (requester queue, preferences, game activity settings, join
+  preferences, event times);
   Rust I/O errors add `(os error N)`; e-mail errors use Rust's text;
   JWT/protojson verification texts in the webhook are not reproduced
   (only a missing secret is told apart).
@@ -226,9 +229,16 @@ with SQL but not covered), panics.
   `path` attribute is the decoded path on both servers
   (`logx::unescape_path`); an earlier version of this note said Rust
   logged the raw path.
+- With `server_members` gone, `PATCH /api/servers/reorder` fails at the
+  first UPDATE, Go at preparing it: the inner text differs.
+- With `member_timeouts` gone, `PATCH …/members/{id}/roles` answers 200;
+  Go's transaction is aborted by a read it ignores and its COMMIT is a
+  500. Older than these notes, and not a matter of logging.
+- Info records of Go that Rust has never written (most services' `audit
+  event emitted`, many `voice` lines, the unexpected close codes above).
 - Not routed (no Rust code path, or Go logs before `SetAppSink` / after
   it is cleared): startup repair and dependency warnings, owner-wait,
-  directory creation, p2p calls, JoinChannel cleanup and MoveUser
+  JoinChannel cleanup and MoveUser
   `logError` rows, hub marshal errors, the preview worker panic, DM
   outbox completion, the channel notification actor lookup, the ban
   notification e-mail, `handler.auth` media token failure (the Rust signer cannot
