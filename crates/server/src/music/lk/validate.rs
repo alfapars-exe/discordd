@@ -18,6 +18,7 @@
 //! so no `reconnect=1` and no `sid` (signalling.go ConnectQueryParams adds
 //! them only when Reconnect is set).
 
+use super::logs;
 use crate::gohttp::{self, Cancel, Ctx};
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
@@ -132,15 +133,29 @@ pub fn validate_blocking(
         )));
     }
     let req = gohttp::Request::get(url, &[("Authorization", auth.as_bytes())]);
-    let mut resp = client.do_(req, ctx).map_err(|e| ValidateError {
-        text: e.text(),
-        deadline: e.cause.timeout && ctx.deadline.is_some_and(|d| Instant::now() >= d),
-        canceled: e.cause.canceled,
+    let mut resp = client.do_(req, ctx).map_err(|e| {
+        let text = e.text();
+        logs::error(
+            "error getting validation",
+            &text,
+            &[("httpResponse", "null")],
+        );
+        ValidateError {
+            text,
+            deadline: e.cause.timeout && ctx.deadline.is_some_and(|d| Instant::now() >= d),
+            canceled: e.cause.canceled,
+        }
     })?;
     let mut text = match resp.status {
-        200 => return Ok(()),
+        200 => {
+            logs::info("validate succeeded", &[]);
+            return Ok(());
+        }
         401 => "unauthorized: ".to_string(),
-        404 => return Err(ValidateError::plain("not found")),
+        404 => {
+            logs::error("validation error", "not found", &[]);
+            return Err(ValidateError::plain("not found"));
+        }
         503 => "unavailable: ".to_string(),
         _ => String::new(),
     };
@@ -149,6 +164,10 @@ pub fn validate_blocking(
         // DecodeErrorResponse: string(body), bytes kept as they are.
         text.push_str(&crate::gojson::go_lossy(&body));
     }
+    // Go writes the whole http.Response, the request's Authorization header
+    // with the room token in it included; here only the status.
+    let response = format!("{{\"StatusCode\"={}}}", resp.status);
+    logs::error("validation error", &text, &[("httpResponse", &response)]);
     Err(ValidateError::plain(text))
 }
 

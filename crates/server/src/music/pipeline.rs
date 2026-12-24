@@ -495,9 +495,13 @@ pub async fn play(
                 StartError::YtDlp(e) => ("yt-dlp", e),
             };
             if ended_on_purpose() {
-                eprintln!(
-                    "INFO {LOG} playTrack: {tool} start interrupted by skip/stop channel_id={channel_id} err={e}"
-                );
+                crate::logx::Rec::info(
+                    LOG,
+                    &format!("playTrack: {tool} start interrupted by skip/stop"),
+                )
+                .str("channel_id", &channel_id)
+                .err("err", &e.to_string())
+                .log();
                 return Ok(());
             }
             crate::logx::Rec::error(
@@ -516,11 +520,10 @@ pub async fn play(
     } = started;
     let procs = kill_on_drop.0.clone();
     let pid = |c: &Mutex<Child>| c.lock().unwrap_or_else(|e| e.into_inner()).id();
-    eprintln!(
-        "INFO {LOG} playTrack: pipeline started ytdlp_pid={} ffmpeg_pid={}",
-        pid(&procs.yt),
-        pid(&procs.ff)
-    );
+    crate::logx::Rec::info(LOG, "playTrack: pipeline started")
+        .raw("ytdlp_pid", pid(&procs.yt))
+        .raw("ffmpeg_pid", pid(&procs.ff))
+        .log();
     let tails = [
         copy_tail(yt_stderr, yt_tail.clone()),
         copy_tail(ff_stderr, ff_tail.clone()),

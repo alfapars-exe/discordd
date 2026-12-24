@@ -157,10 +157,10 @@ pub(super) async fn connect_with(
             });
         }
     };
-    eprintln!(
-        "INFO {LOG} connectBotToRoom: livekit instance resolved url={} self_hosted={}",
-        instance.url, !instance.is_platform_managed
-    );
+    crate::logx::Rec::info(LOG, "connectBotToRoom: livekit instance resolved")
+        .str("url", &instance.url)
+        .raw("self_hosted", !instance.is_platform_managed)
+        .log();
 
     // musicBotRoomToken.
     let api_key = match crate::voice::token::decrypt(&voice, &instance.api_key) {
@@ -202,10 +202,10 @@ pub(super) async fn connect_with(
     )
     .map_err(|e| failed(format!("jwt: {e}")))?;
 
-    eprintln!(
-        "INFO {LOG} connectBotToRoom: dialing livekit url={} room={}",
-        instance.url, req.room_name
-    );
+    crate::logx::Rec::info(LOG, "connectBotToRoom: dialing livekit")
+        .str("url", &instance.url)
+        .str("room", &req.room_name)
+        .log();
     // RecheckMusicAccess before the join; a refusal leaves a room that was
     // never joined (Go's room.Disconnect() then writes nothing).
     (req.recheck)().await.map_err(ConnectErr::Access)?;
@@ -230,10 +230,9 @@ pub(super) async fn connect_with(
             deadline: e.deadline,
         });
     }
-    eprintln!(
-        "INFO {LOG} connectBotToRoom: livekit connected room={}",
-        req.room_name
-    );
+    crate::logx::Rec::info(LOG, "connectBotToRoom: livekit connected")
+        .str("room", &req.room_name)
+        .log();
     recheck_or_leave(&req.recheck, &engine).await?;
 
     // NewLocalSampleTrack: it cannot fail for Opus, so Go's `track create`

@@ -8,6 +8,7 @@
 //! (remotepublication.go IsSubscribed: `track != nil`) and its publication
 //! was known by then, or within 5 s after it.
 
+use super::logs;
 use super::proto::ParticipantInfo;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -21,9 +22,9 @@ const METADATA_WAIT: Duration = Duration::from_secs(5);
 struct Remote {
     sid: String,
     version: u32,
-    /// Track sid to IsSubscribed. Go ranges over a sync.Map; the order in
-    /// the message is free.
-    tracks: BTreeMap<String, bool>,
+    /// Track sid to IsSubscribed and the TrackType. Go ranges over a
+    /// sync.Map; the order in the message is free.
+    tracks: BTreeMap<String, (bool, i32)>,
 }
 
 /// Media without its publication yet.
@@ -62,6 +63,14 @@ impl Remotes {
         if !(r.sid == p.sid && r.version > p.version) {
             if r.sid != p.sid {
                 let old = std::mem::replace(&mut r.sid, p.sid.clone());
+                logs::info(
+                    "participant sid update",
+                    &[
+                        ("participant", &logs::q(&p.identity)),
+                        ("sid-old", &logs::q(&old)),
+                        ("sid-new", &logs::q(&p.sid)),
+                    ],
+                );
                 self.early
                     .retain(|e| e.participant != old || e.until.is_some());
             }
@@ -69,13 +78,40 @@ impl Remotes {
             r.tracks
                 .retain(|sid, _| p.tracks.iter().any(|t| t.sid == *sid));
             for t in &p.tracks {
-                r.tracks.entry(t.sid.clone()).or_insert(false);
+                r.tracks.entry(t.sid.clone()).or_insert((false, t.kind));
             }
         }
         // clearParticipantDefers: a deferred track the update does not name.
+        let mut updates = 0;
         self.early.retain(|e| {
-            e.until.is_some() || e.participant != p.sid || p.tracks.iter().any(|t| t.sid == e.track)
+            if e.until.is_some() || e.participant != p.sid {
+                return true;
+            }
+            let named = p.tracks.iter().any(|t| t.sid == e.track);
+            if named {
+                updates += 1;
+            } else {
+                logs::info(
+                    "deleting deferred update for participant",
+                    &[
+                        ("participant", &logs::q(&p.identity)),
+                        ("participantID", &logs::q(&p.sid)),
+                        ("trackID", &logs::q(&e.track)),
+                    ],
+                );
+            }
+            named
         });
+        if updates > 0 {
+            logs::info(
+                "running deferred updates for participant",
+                &[
+                    ("participant", &logs::q(&p.identity)),
+                    ("participantID", &logs::q(&p.sid)),
+                    ("numUpdates", &updates.to_string()),
+                ],
+            );
+        }
         self.settle();
     }
 
@@ -88,6 +124,16 @@ impl Remotes {
         } else {
             track_id
         };
+        if !self.known.values().any(|r| r.sid == participant) {
+            logs::info(
+                "could not find participant, deferring track update",
+                &[
+                    ("participantID", &logs::q(participant)),
+                    ("trackID", &logs::q(track)),
+                    ("streamID", &logs::q(stream)),
+                ],
+            );
+        }
         self.early.push(Early {
             participant: participant.to_string(),
             track: track.to_string(),
@@ -100,15 +146,23 @@ impl Remotes {
         let now = Instant::now();
         let known = &mut self.known;
         self.early.retain_mut(|e| {
-            let Some(r) = known.values_mut().find(|r| r.sid == e.participant) else {
+            let Some((identity, r)) = known.iter_mut().find(|(_, r)| r.sid == e.participant) else {
                 return e.until.is_none_or(|t| now < t);
             };
             if now >= *e.until.get_or_insert(now + METADATA_WAIT) {
                 return false;
             }
             match r.tracks.get_mut(&e.track) {
-                Some(subscribed) => {
+                Some((subscribed, kind)) => {
                     *subscribed = true;
+                    logs::info(
+                        "track subscribed",
+                        &[
+                            ("participant", &logs::q(identity)),
+                            ("trackID", &logs::q(&e.track)),
+                            ("kind", &logs::q(if *kind == 1 { "video" } else { "audio" })),
+                        ],
+                    );
                     false
                 }
                 None => true,
@@ -128,7 +182,7 @@ impl Remotes {
         let mut sids: Vec<String> = self
             .known
             .values()
-            .flat_map(|r| r.tracks.iter().filter(|(_, s)| !**s))
+            .flat_map(|r| r.tracks.iter().filter(|(_, s)| !s.0))
             .map(|(sid, _)| sid.clone())
             .collect();
         sids.sort();
