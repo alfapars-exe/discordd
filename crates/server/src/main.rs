@@ -13,8 +13,9 @@
 //! (default 0.0.0.0), SERVER_PORT (default 9090), JWT_SECRET (>= 32 chars),
 //! LIVEKIT_URL / LIVEKIT_API_KEY / LIVEKIT_API_SECRET, CORS settings,
 //! ENCRYPTION_KEY (64 hex chars), TRUSTED_PROXIES, JWT_ACCESS_EXPIRY_MINUTES
-//! (default 1440), JWT_REFRESH_EXPIRY_DAYS (default 7), and
-//! HICHAT_BACKEND_OWNER_WAIT as a Go duration (default 3m, max 30m).
+//! (default 1440), JWT_REFRESH_EXPIRY_DAYS (default 7),
+//! HICHAT_BACKEND_OWNER_WAIT as a Go duration (default 3m, max 30m), and
+//! SENTRY_DSN (off when empty) with ENVIRONMENT and RELEASE (sentry.rs).
 
 mod admin;
 mod audit;
@@ -74,6 +75,7 @@ mod pprof;
 mod ratelimit;
 mod redact;
 mod routes;
+mod sentry;
 mod servecontent;
 mod startup;
 mod strconv_print;
@@ -324,6 +326,23 @@ async fn run() {
     }
     // 1b. logx.Init: from here records go to stdout at the configured level.
     logx::init(&log_level, &log_format);
+    let release = env("RELEASE").unwrap_or_default();
+    match sentry::init(
+        &env("SENTRY_DSN").unwrap_or_default(),
+        &environment,
+        &release,
+    ) {
+        Ok(false) => {}
+        Ok(true) => logx::Rec::bare(logx::Sev::Info, "sentry error tracking enabled")
+            .str("environment", &environment)
+            .log(),
+        Err(e) => logx::Rec::bare(
+            logx::Sev::Warn,
+            "sentry init failed; continuing without error tracking",
+        )
+        .str("error", &e)
+        .log(),
+    }
     logx::Rec::bare(logx::Sev::Info, "structured logging initialised")
         .str("log_level", &log_level)
         .str("log_format", &log_format)
@@ -826,7 +845,8 @@ async fn run() {
     app_log.stop().await;
     audit.stop().await;
     backup.shutdown().await;
-    // logx.Flush(2s) flushes Sentry, which is not ported.
+    // logx.Flush: the wait is a blocking one.
+    let _ = tokio::task::spawn_blocking(|| sentry::flush(Duration::from_secs(2))).await;
 
     // stopOwnerWatch, then db.Close.
     owner_watch.stop().await;

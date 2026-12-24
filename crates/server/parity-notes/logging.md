@@ -109,6 +109,37 @@ component starts with `service.applog` / `app_log.`.
   permission failures are AppLogger rows in Go (not pipeline records)
   and are written the same way.
 
+## Error reporting to Sentry (`src/sentry.rs`)
+
+Go's `pkg/logx/sentry.go`: off without `SENTRY_DSN`; a DSN that does not
+parse is a warning and the server runs without it. `logx` hands over every
+`Rec` (and `logx::line`) at Error whose `event_kind` is not `http_access`,
+after the redaction and the size limits of the log record. An event is the
+message, level, tags (`component`, `event_code`, `error_kind`, `category`),
+fingerprint, `contexts.attributes`, environment and release. Rows that go
+to `AppLog` directly (`music playback failed`, for one) are not events, as
+in Go.
+
+- No `sentry` crate: the event is one small POST, sent with `gohttp` (the
+  client and TLS roots the server already has).
+- One thread sends, from a queue of 1000 events; an event that finds it
+  full is dropped. 429, `Retry-After` and `X-Sentry-Rate-Limits` pause it.
+  A clean stop and `logx::fatal` wait for it for at most 2 s.
+- Script: `contract/parity/sentry.mjs <server-exe> <port>`.
+
+Different from Go, on purpose:
+
+- Not sent: the host name (`server_name`), module list, device, OS, runtime
+  and trace contexts, the DSN in the envelope header, client reports, a
+  stack trace. `platform` is `native` and the SDK is `hichat.rust`. The
+  release is `RELEASE` or the SDK's environment variables, never a guess
+  from the version control system.
+- A redirect is not followed.
+- The init warning names what is wrong with the DSN without quoting it. A
+  key with unprintable characters is refused there (Go accepts it and then
+  fails every request).
+- An `eprintln!("ERROR …")` without a `Rec` is not an event.
+
 ## Parity scripts
 
 - `contract/parity/applog-copy.mjs`: the hub records (unchanged).

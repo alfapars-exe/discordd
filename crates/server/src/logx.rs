@@ -443,6 +443,7 @@ impl Rec {
         if sev < min_level() {
             return;
         }
+        let now = crate::gotime::now_nanos();
         let message = safe_log_string(&self.message, 1024);
         let mut budget = 6500usize.saturating_sub(json_string(&message).len());
         let mut kept: Vec<(String, Val)> = Vec::with_capacity(self.attrs.len() + 2);
@@ -500,10 +501,40 @@ impl Rec {
             let meta = kept.iter().map(|(k, v)| (k.clone(), v.plain())).collect();
             consume_record(sink, level, &message, meta, &request_id);
         }
+        report(now, sev, &message, &kept);
         if print {
-            write_record(sev, self.src, &message, &kept);
+            write_record(now, sev, self.src, &message, &kept);
         }
     }
+}
+
+/// sentryHandler, between the app sink and the output: a record at Error
+/// that is not an access line goes to Sentry when that is configured. What
+/// keeps a record out of app_logs (`skip_app_log`, the app log's own, a
+/// cleared sink) does not keep it from here, as in Go.
+fn report(now: i128, sev: Sev, message: &str, kept: &[(String, Val)]) {
+    if reportable(sev, kept) {
+        #[cfg(test)]
+        REPORTED.with_borrow_mut(|r| r.push((message.to_string(), kept.to_vec())));
+        crate::sentry::capture(now, message, kept);
+    }
+}
+
+#[cfg(test)]
+type Reported = (String, Vec<(String, Val)>);
+
+#[cfg(test)]
+thread_local! {
+    /// What this test thread handed to Sentry.
+    static REPORTED: std::cell::RefCell<Vec<Reported>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn reportable(sev: Sev, kept: &[(String, Val)]) -> bool {
+    sev >= Sev::Error
+        && !kept
+            .iter()
+            .any(|(k, v)| k == "event_kind" && v.plain() == "http_access")
 }
 
 // ---------------------------------------------------------------- output
@@ -547,9 +578,8 @@ fn min_level() -> Sev {
 }
 
 /// One record, in one write, under the handler's lock.
-fn write_record(sev: Sev, src: &str, message: &str, attrs: &[(String, Val)]) {
+fn write_record(now: i128, sev: Sev, src: &str, message: &str, attrs: &[(String, Val)]) {
     use std::io::Write;
-    let now = crate::gotime::now_nanos();
     let out = OUTPUT.lock().unwrap_or_else(|p| p.into_inner());
     if sev < out.min {
         return;
@@ -885,7 +915,7 @@ fn encoding_json_string(out: &mut String, s: &str) {
 /// (values plain or quoted with Rust's `{:?}`): the trailing key=value
 /// tokens become attributes (numbers and booleans unquoted), the rest is
 /// the message. Printed only: Go logs these before logx.SetAppSink or at
-/// Info, so nothing is copied into app_logs.
+/// Info, so nothing is copied into app_logs. An Error would go to Sentry.
 pub fn line(sev: impl Into<Sev>, component: &str, text: &str) {
     let (message, attrs) = split_line(text);
     let mut kept = vec![("component".to_string(), Val::Str(component.to_string()))];
@@ -898,7 +928,31 @@ pub fn line(sev: impl Into<Sev>, component: &str, text: &str) {
         let value = safe_value(&key, value);
         kept.push((key, value));
     }
-    write_record(sev.into(), "", &safe_log_string(&message, 1024), &kept);
+    let now = crate::gotime::now_nanos();
+    let sev = sev.into();
+    let message = safe_log_string(&message, 1024);
+    if sev >= Sev::Error {
+        report(now, sev, &message, &within_budget(&message, &kept));
+    }
+    write_record(now, sev, "", &message, &kept);
+}
+
+/// The attributes that fit the pipeline's JSON budget, as `handle` keeps
+/// them.
+fn within_budget(message: &str, attrs: &[(String, Val)]) -> Vec<(String, Val)> {
+    let mut budget = 6500usize.saturating_sub(json_string(message).len());
+    attrs
+        .iter()
+        .filter(|(key, value)| {
+            let encoded = json_string(key).len() + value.marshal_len() + 3;
+            let fits = encoded <= budget;
+            if fits {
+                budget -= encoded;
+            }
+            fits
+        })
+        .cloned()
+        .collect()
 }
 
 /// "message k=v k2=\"x y\"" → ("message", [(k, v), (k2, "x y")]): the
@@ -991,8 +1045,8 @@ fn unquote_debug(q: &str) -> Option<String> {
     Some(out)
 }
 
-/// logx.Fatal(component, message, err): the record at Error, then exit 1.
-/// (Its Flush is Sentry's, which is not ported.)
+/// logx.Fatal(component, message, err): the record at Error, up to two
+/// seconds for Sentry to take it, then exit 1.
 pub fn fatal(component: &str, message: &str, err: Option<&str>) -> ! {
     let message = crate::redact::redact_secrets(message);
     let mut rec = Rec::error(component, &message).at("fatal.go:21");
@@ -1000,6 +1054,7 @@ pub fn fatal(component: &str, message: &str, err: Option<&str>) -> ! {
         rec = rec.err("err", e);
     }
     rec.log();
+    crate::sentry::flush(std::time::Duration::from_secs(2));
     std::process::exit(1);
 }
 
@@ -1280,6 +1335,55 @@ mod tests {
         assert_eq!(rfc3339_millis_at(t, 10800), "2026-12-19T15:34:56.789+03:00");
         let json = json_line(None, Sev::Warn, "m", &attrs);
         assert!(json.contains(":56.789123"), "{json}");
+    }
+
+    #[test]
+    fn errors_reach_sentry_as_the_pipeline_left_them() {
+        let taken = |rec: Rec| {
+            REPORTED.with_borrow_mut(Vec::clear);
+            rec.forward();
+            REPORTED.with_borrow_mut(std::mem::take)
+        };
+        assert!(taken(Rec::warn("ws", "w")).is_empty());
+        assert!(taken(Rec::error("http", "m").str("event_kind", "http_access")).is_empty());
+        // Kept out of app_logs, not out of Sentry.
+        assert_eq!(
+            taken(Rec::error("service.applog", "m").raw("skip_app_log", true)).len(),
+            1
+        );
+        let got = taken(
+            Rec::error(
+                "x",
+                "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789",
+            )
+            .str("password", "hunter2hunter2")
+            .str("note", "postgres://user:s3cretpw@db/x")
+            .str("big", &"a".repeat(4000))
+            .str("dropped", &"b".repeat(4000)),
+        );
+        let text = format!("{got:?}");
+        for secret in ["abcdefghijklmnop", "hunter2", "s3cretpw", "dropped"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert!(text.contains("\"password\", Str(\"***\")"), "{text}");
+        // Lines some module formats itself take the same way.
+        REPORTED.with_borrow_mut(Vec::clear);
+        line(Sev::Info, "c", "fine a=1");
+        line(
+            Sev::Error,
+            "c",
+            &format!(
+                "broke token=abc a=1 b={} c={}",
+                "x".repeat(4000),
+                "y".repeat(4000)
+            ),
+        );
+        let got = REPORTED.with_borrow_mut(std::mem::take);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "broke");
+        let keys: Vec<&str> = got[0].1.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["component", "token", "a", "b"]);
+        assert_eq!(got[0].1[1].1, Val::Str("***".into()));
     }
 
     #[test]
