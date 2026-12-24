@@ -38,7 +38,7 @@ impl Servers {
         let mut conn = self.pool.acquire().await.map_err(internal)?;
         let max = repo::category_max_position(&mut conn, server_id)
             .await
-            .map_err(internal)?;
+            .map_err(|e| crate::goresp::internal("failed to get max position", e))?;
         let mut category = Category {
             id: crate::auth::repo::random_hex(8),
             server_id: server_id.to_string(),
@@ -48,7 +48,7 @@ impl Servers {
         };
         repo::create_category(&mut conn, &mut category)
             .await
-            .map_err(internal)?;
+            .map_err(|e| crate::goresp::internal("failed to create category", e))?;
         let json = category.to_json();
         self.hub
             .to_server(server_id, "category_create", || json.clone());

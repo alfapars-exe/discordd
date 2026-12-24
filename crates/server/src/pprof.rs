@@ -63,7 +63,7 @@ pub const BOOT_MESSAGE: &str =
     "pprof debug endpoints enabled (HICHAT_PPROF=1) \u{2014} gated behind platform-admin auth";
 
 /// What an operator of this server has to know on top of that; printed
-/// next to it, not recorded.
+/// after it, a record of the Rust server alone.
 pub const BOOT_NOTE: &str = "pprof: Go runtime profiles do not exist in the Rust server; /debug/pprof/cmdline answers, the profile routes answer 501";
 
 /// runtime/pprof's predefined profiles: the names pprof.Lookup knows.

@@ -1,6 +1,7 @@
 //! handlers/clip_recording.go and services/clip_recording_service.go: the
 //! consent snapshot of a voice channel (who allowed their voice in clips)
 //! and the in-memory recording sessions, logged to app_logs.
+use crate::logx::err_text;
 
 use crate::admin::applog::Level;
 use crate::auth::handlers::{body_limit, query_get, read_body};
@@ -115,7 +116,10 @@ async fn snapshot(
                 .fetch_optional(&app.media.pool)
                 .await
                 .map_err(|e| {
-                    GoError::chain(Sentinel::Internal, format!("read preferences: {e}"))
+                    GoError::chain(
+                        Sentinel::Internal,
+                        format!("read preferences: {e}", e = err_text(&e)),
+                    )
                 })?;
         let consented = match data {
             None => false,

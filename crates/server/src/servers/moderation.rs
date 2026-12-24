@@ -1,6 +1,7 @@
 //! memberService's moderation (services/member_moderation.go): kick, ban,
 //! unban, the ban list and timeouts, with the hierarchy check they share,
 //! the audit metadata builder and the post-removal seams.
+use crate::logx::err_text;
 
 use super::repo::{self, Role};
 use super::{Servers, ServersResult, internal, json_array};
@@ -64,7 +65,7 @@ async fn check_hierarchy(
 ) -> ServersResult<()> {
     let target_roles = repo::member_roles(db, target, server)
         .await
-        .map_err(|e| fail(format!("failed to get target roles: {e}")))?;
+        .map_err(|e| fail(format!("failed to get target roles: {e}", e = err_text(&e))))?;
     if target_roles.iter().any(|r| r.is_owner) {
         return Err(GoError::new(
             Sentinel::Forbidden,
@@ -73,7 +74,7 @@ async fn check_hierarchy(
     }
     let actor_roles = repo::member_roles(db, actor, server)
         .await
-        .map_err(|e| fail(format!("failed to get actor roles: {e}")))?;
+        .map_err(|e| fail(format!("failed to get actor roles: {e}", e = err_text(&e))))?;
     if highest_position(&actor_roles) <= highest_position(&target_roles) {
         return Err(GoError::new(
             Sentinel::Forbidden,
@@ -187,7 +188,7 @@ impl Servers {
                     "failed to kick user: not found",
                 ));
             }
-            Err(e) => return Err(fail(format!("failed to kick user: {e}"))),
+            Err(e) => return Err(fail(format!("failed to kick user: {e}", e = err_text(&e)))),
         }
         // invalidateUserPerms: the voice access recheck.
         drop(conn);
@@ -219,7 +220,12 @@ impl Servers {
                     "failed to get target user: not found",
                 ));
             }
-            Err(e) => return Err(fail(format!("failed to get target user: {e}"))),
+            Err(e) => {
+                return Err(fail(format!(
+                    "failed to get target user: {e}",
+                    e = err_text(&e)
+                )));
+            }
         };
         sqlx::query(
             "INSERT INTO bans (server_id, user_id, username, reason, banned_by, expires_at) \
@@ -235,19 +241,13 @@ impl Servers {
         .bind(expires_secs.map(sql_seconds))
         .execute(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to create ban: failed to create ban: {e}")))?;
+        .map_err(|e| fail(format!("failed to create ban: failed to create ban: {e}", e = err_text(&e))))?;
         match remove_member(&mut conn, server, target).await {
             Ok(true) => {}
             Ok(false) => {
-                eprintln!(
-                    "ERROR service.member failed to remove member after ban server_id={server} target_id={target} err=not found"
-                );
                 ban_remove_failed(server, target, "not found");
             }
             Err(e) => {
-                eprintln!(
-                    "ERROR service.member failed to remove member after ban server_id={server} target_id={target} err={e}"
-                );
                 ban_remove_failed(server, target, &crate::logx::err_text(&e));
             }
         }
@@ -273,7 +273,7 @@ impl Servers {
             .bind(target)
             .execute(&mut *conn)
             .await
-            .map_err(|e| fail(format!("failed to delete ban: {e}")))?;
+            .map_err(|e| fail(format!("failed to delete ban: {e}", e = err_text(&e))))?;
         if done.rows_affected() == 0 {
             return Err(GoError::bare(Sentinel::NotFound));
         }
@@ -295,12 +295,12 @@ impl Servers {
         .bind(server)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to get bans by server: {e}")))?;
+        .map_err(|e| fail(format!("failed to get bans by server: {e}", e = err_text(&e))))?;
         let items = rows
             .iter()
             .map(ban_json)
             .collect::<sqlx::Result<Vec<String>>>()
-            .map_err(|e| fail(format!("scan ban: {e}")))?;
+            .map_err(|e| fail(format!("scan ban: {e}", e = err_text(&e))))?;
         Ok(json_array(items))
     }
 
@@ -334,7 +334,7 @@ impl Servers {
         .bind(reason)
         .execute(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to apply timeout: upsert member_timeout: {e}")))?;
+        .map_err(|e| fail(format!("failed to apply timeout: upsert member_timeout: {e}", e = err_text(&e))))?;
         self.hub.member_sanctioned(server, target);
         self.hub.to_server(server, "member_timeout", || {
             Obj::new()
@@ -375,7 +375,7 @@ impl Servers {
             .bind(target)
             .execute(&mut *conn)
             .await
-            .map_err(|e| fail(format!("delete member_timeout: {e}")))?;
+            .map_err(|e| fail(format!("delete member_timeout: {e}", e = err_text(&e))))?;
         self.hub.to_server(server, "member_timeout_remove", || {
             Obj::new()
                 .str("server_id", server)
@@ -399,7 +399,7 @@ fn ban_remove_failed(server: &str, target: &str, err: &str) {
         .str("server_id", server)
         .str("target_id", target)
         .err("err", err)
-        .forward();
+        .log();
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ pub mod handlers;
 use crate::devices::decode::{self, Slice};
 use crate::epoch_micros;
 use crate::gojson::Value;
+use crate::goresp::internal;
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime;
 use crate::servers::{perm, repo::channel_by_id};
@@ -25,11 +26,6 @@ pub type SpamResult<T> = Result<T, GoError>;
 
 pub struct Spam {
     pool: PgPool,
-}
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.spam {context}: {e}");
-    GoError::bare(Sentinel::Internal)
 }
 
 fn not_found(detail: Option<&str>) -> GoError {
@@ -257,11 +253,7 @@ impl Spam {
     /// SpamInboxService.source: the reference's current revision; fills the
     /// entry's server (channels) and author.
     async fn source(&self, user: &str, e: &mut Entry) -> SpamResult<String> {
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|err| internal("conn", err))?;
+        let mut conn = self.pool.acquire().await.map_err(|err| internal("", err))?;
         let (edited, author): (Option<i64>, String) = match e.source_kind.as_str() {
             "channel" => {
                 let row = sqlx::query(concat!(
@@ -272,7 +264,7 @@ impl Spam {
                 .bind(&e.message_id)
                 .fetch_optional(&mut *conn)
                 .await
-                .map_err(|err| internal("get message", err))?
+                .map_err(|err| internal("failed to get message by id", err))?
                 .ok_or_else(|| not_found(None))?;
                 let channel: String = row.try_get(0).map_err(|err| internal("scan", err))?;
                 let author: Option<String> = row.try_get(1).map_err(|err| internal("scan", err))?;
@@ -282,12 +274,12 @@ impl Spam {
                 }
                 let ch = channel_by_id(&mut conn, &e.channel_id)
                     .await
-                    .map_err(|err| internal("get channel", err))?
+                    .map_err(|err| internal("", err))?
                     .ok_or_else(|| not_found(None))?;
                 e.server_id = ch.server_id;
                 let p = crate::permcache::channel(&mut conn, user, &e.channel_id)
                     .await
-                    .map_err(|err| internal("resolve channel permissions", err))?;
+                    .map_err(|err| internal("", err))?;
                 if !can_read(p) {
                     return Err(GoError::bare(Sentinel::Forbidden));
                 }
@@ -304,7 +296,7 @@ impl Spam {
                 .bind(&e.message_id)
                 .fetch_optional(&mut *conn)
                 .await
-                .map_err(|err| internal("get DM message", err))?
+                .map_err(|err| internal("failed to get DM message", err))?
                 .ok_or_else(|| not_found(Some("DM message not found")))?;
                 let channel: String = row.try_get(0).map_err(|err| internal("scan", err))?;
                 let author: Option<String> = row.try_get(1).map_err(|err| internal("scan", err))?;
@@ -317,7 +309,7 @@ impl Spam {
                     .bind(&e.channel_id)
                     .fetch_optional(&mut *conn)
                     .await
-                    .map_err(|err| internal("get DM channel", err))?
+                    .map_err(|err| internal("failed to get DM channel", err))?
                     .ok_or_else(|| not_found(Some("DM channel not found")))?;
                 let u1: String = row.try_get(0).map_err(|err| internal("scan", err))?;
                 let u2: String = row.try_get(1).map_err(|err| internal("scan", err))?;
@@ -334,7 +326,7 @@ impl Spam {
                 .bind(user)
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|err| internal("group membership", err))?;
+                .map_err(|err| internal("", err))?;
                 if n == 0 {
                     return Err(not_found(None));
                 }
@@ -347,7 +339,7 @@ impl Spam {
                 .bind(&e.channel_id)
                 .fetch_optional(&mut *conn)
                 .await
-                .map_err(|err| internal("get group message", err))?
+                .map_err(|err| internal("", err))?
                 .ok_or_else(|| not_found(None))?;
                 let author: Option<String> = row.try_get(0).map_err(|err| internal("scan", err))?;
                 let edited: Option<i64> = row.try_get(1).map_err(|err| internal("scan", err))?;
@@ -407,7 +399,7 @@ impl Spam {
             Err(e) if e.to_string().contains("spam_inbox_limit") => {
                 Err(GoError::new(Sentinel::BadRequest, "spam_inbox_limit"))
             }
-            Err(e) => Err(internal("record", e)),
+            Err(e) => Err(internal("", e)),
         }
     }
 
@@ -432,7 +424,7 @@ impl Spam {
         .bind(&entry.revision)
         .execute(&self.pool)
         .await
-        .map_err(|e| internal("decide", e))?
+        .map_err(|e| internal("", e))?
         .rows_affected();
         if n == 0 {
             return Err(GoError::bare(Sentinel::NotFound));
@@ -519,10 +511,7 @@ impl Spam {
         if let Some(a) = &anchor {
             q = q.bind(&a[0]).bind(&a[1]).bind(&a[2]);
         }
-        let rows = q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| internal("page", e))?;
+        let rows = q.fetch_all(&self.pool).await.map_err(|e| internal("", e))?;
         let mut entries = Vec::with_capacity(rows.len());
         for r in &rows {
             let scan = |e: sqlx::Error| internal("scan", e);

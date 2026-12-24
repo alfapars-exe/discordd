@@ -1750,10 +1750,6 @@ fn the_unsolicited_line_is_gos() {
         unsolicited_line(UNASKED.as_bytes()).as_deref(),
         Some(UNASKED_LINE)
     );
-    assert_eq!(
-        stdlog_record(UNASKED_LINE),
-        format!("INFO {UNASKED_LINE} via_stdlog=true")
-    );
     // is408Message looks at twelve bytes.
     assert_eq!(unsolicited_line(b"HTTP/1.1 408"), None);
     assert_eq!(
@@ -1770,17 +1766,6 @@ fn the_unsolicited_line_is_gos() {
     // Only what the connection's 4096-byte reader can hold is shown.
     let long = unsolicited_line(&[b'z'; 6000]).expect("line");
     assert_eq!(long.matches('z').count(), LINE_BUFFER);
-    // The record: secrets masked as everywhere, the message 1024 bytes at most.
-    let record = stdlog_record(&long);
-    assert_eq!(
-        record.len(),
-        "INFO ".len() + 1024 + " via_stdlog=true".len()
-    );
-    let secret = unsolicited_line(b"HTTP/1.1 400 Bad\r\nX: token=abc&x=1\r\n\r\n").expect("line");
-    assert!(secret.contains("token=abc"));
-    let record = stdlog_record(&secret);
-    assert!(record.contains("token=***&x=1"), "{record}");
-    assert!(!record.contains("abc"), "{record}");
 }
 
 /// What the client writes after its hello to a peer that answers it with

@@ -5,6 +5,7 @@
 //! year and recipient, and an inbox row when the recipient keeps
 //! `notifications.friendAnniversaryNotifications` on. Each drain is bounded
 //! to 10 seconds and 20 pages of 100.
+use crate::logx::err_text;
 
 use crate::gotime::{fixed_nanos, now_nanos, utc_year};
 use crate::notifications::server_events::notice_enabled;
@@ -28,7 +29,7 @@ fn month_day(nanos: i128) -> String {
 }
 
 fn db(e: sqlx::Error) -> String {
-    e.to_string()
+    err_text(&e)
 }
 
 struct Candidate {
@@ -73,7 +74,7 @@ async fn due_candidates(
         .bind(PAGE)
         .fetch_all(pool)
         .await
-        .map_err(|e| format!("friend anniversary candidates: {e}"))?;
+        .map_err(|e| format!("friend anniversary candidates: {e}", e = err_text(&e)))?;
     let mut out = Vec::new();
     for r in &rows {
         let accepted: Option<i64> = r.try_get(3).map_err(db)?;
@@ -343,26 +344,20 @@ pub fn start(pool: PgPool) -> tokio::task::JoinHandle<()> {
             ticker.tick().await;
             match tokio::time::timeout(TIMEOUT, drain(&pool, &mut cursor)).await {
                 Ok(Err(e)) => {
-                    eprintln!(
-                        "WARN friend_anniversary_notifications friend anniversary delivery failed err={e}"
-                    );
                     crate::logx::Rec::warn(
                         "friend_anniversary_notifications",
                         "friend anniversary delivery failed",
                     )
                     .err("err", &crate::logx::err_text(&e))
-                    .forward();
+                    .log();
                 }
                 Err(_) => {
-                    eprintln!(
-                        "WARN friend_anniversary_notifications friend anniversary delivery failed err=context deadline exceeded"
-                    );
                     crate::logx::Rec::warn(
                         "friend_anniversary_notifications",
                         "friend anniversary delivery failed",
                     )
                     .err("err", "context deadline exceeded")
-                    .forward();
+                    .log();
                 }
                 Ok(Ok(())) => {}
             }

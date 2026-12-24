@@ -21,6 +21,7 @@ mod repo;
 
 use crate::auth::validate::contains_steering_chars;
 use crate::gojson::{self, Value};
+use crate::goresp::internal;
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime::{ZERO_TIME, rfc3339_nano};
 use sha2::{Digest, Sha256};
@@ -31,11 +32,6 @@ pub struct Devices {
 }
 
 type DevResult<T> = Result<T, GoError>;
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.device {context}: {e}");
-    GoError::bare(Sentinel::Internal)
-}
 
 fn time_json(micros: Option<i64>) -> String {
     format!(
@@ -338,9 +334,12 @@ pub async fn read_roster(db: &mut PgConnection, members: &[String]) -> DevResult
         members: Vec::with_capacity(members.len()),
     };
     for member in members {
-        let devices = repo::list_by_user(db, member)
-            .await
-            .map_err(|e| internal("failed to read conversation device roster", e))?;
+        let devices = repo::list_by_user(db, member).await.map_err(|e| {
+            internal(
+                "failed to read conversation device roster: failed to list devices",
+                e,
+            )
+        })?;
         let mut refs: Vec<(String, String)> = devices
             .iter()
             .map(|d| {
@@ -532,9 +531,6 @@ impl Devices {
                 }
             }
             Err(e) => {
-                eprintln!(
-                    "ERROR service.device failed to list user servers for device broadcast user_id={user} err=failed to get member server ids: {e}"
-                );
                 crate::logx::Rec::error(
                     "service.device",
                     "failed to list user servers for device broadcast",
@@ -547,7 +543,7 @@ impl Devices {
                         crate::logx::db_err_text(&e)
                     ),
                 )
-                .forward();
+                .log();
             }
         }
     }
@@ -558,7 +554,6 @@ impl Devices {
         let devices = match repo::list_by_user(c, user).await {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("ERROR service.device failed to list devices for prekey check err={e}");
                 crate::logx::Rec::error(
                     "service.device",
                     "failed to list devices for prekey check",
@@ -567,7 +562,7 @@ impl Devices {
                     "err",
                     &format!("failed to list devices: {}", crate::logx::err_text(&e)),
                 )
-                .forward();
+                .log();
                 return;
             }
         };
@@ -583,17 +578,13 @@ impl Devices {
                 ),
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!(
-                        "ERROR service.device failed to count prekeys for device device_id={} err={e}",
-                        d.device_id
-                    );
                     crate::logx::Rec::error("service.device", "failed to count prekeys for device")
                         .str("device_id", &d.device_id)
                         .err(
                             "err",
                             &format!("failed to count prekeys: {}", crate::logx::err_text(&e)),
                         )
-                        .forward();
+                        .log();
                 }
             }
         }

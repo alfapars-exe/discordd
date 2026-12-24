@@ -98,14 +98,13 @@ impl Audit {
             entry.metadata = "{}".to_string();
         }
         if let Err(e) = self.inner.tx.try_send(entry) {
-            eprintln!("WARN service.auditlog buffer full, dropping event");
             let event_type = match &e {
                 tokio::sync::mpsc::error::TrySendError::Full(en)
                 | tokio::sync::mpsc::error::TrySendError::Closed(en) => en.event_type,
             };
             crate::logx::Rec::warn("service.auditlog", "buffer full, dropping event")
                 .str("event_type", event_type)
-                .forward();
+                .log();
         }
     }
 
@@ -166,15 +165,12 @@ async fn writer(pool: PgPool, mut rx: mpsc::Receiver<Entry>, inner: Arc<Inner>) 
             dropped += 1;
         }
         if dropped > 0 {
-            eprintln!(
-                "WARN service.auditlog audit shutdown deadline exceeded, dropping queued events count={dropped}"
-            );
             crate::logx::Rec::warn(
                 "service.auditlog",
                 "audit shutdown deadline exceeded, dropping queued events",
             )
             .raw("count", dropped)
-            .forward();
+            .log();
         }
     }
 }
@@ -235,12 +231,6 @@ async fn persist(pool: &PgPool, mut entry: Entry) {
     .execute(pool)
     .await;
     if let Err(e) = inserted {
-        eprintln!(
-            "ERROR service.auditlog failed to insert audit entry err={} event_type={} server_id={}",
-            crate::redact::redact_secrets(&e.to_string()),
-            entry.event_type,
-            entry.server_id
-        );
         crate::logx::Rec::error("service.auditlog", "failed to insert audit entry")
             .err(
                 "err",
@@ -248,7 +238,7 @@ async fn persist(pool: &PgPool, mut entry: Entry) {
             )
             .str("event_type", entry.event_type)
             .str("server_id", &entry.server_id)
-            .forward();
+            .log();
         return;
     }
     // The best-effort created_at read-back; a failed read falls back to now.
@@ -326,14 +316,10 @@ async fn allowed_viewers(pool: &PgPool, server: &str) -> Vec<String> {
     let rows = match rows {
         Ok(r) => r,
         Err(e) => {
-            eprintln!(
-                "ERROR service.auditlog bulk role resolve failed server_id={server} err={}",
-                crate::redact::redact_secrets(&e.to_string())
-            );
             crate::logx::Rec::error("service.auditlog", "bulk role resolve failed")
                 .str("server_id", server)
                 .err("err", &crate::logx::err_text(&e))
-                .forward();
+                .log();
             return Vec::new();
         }
     };

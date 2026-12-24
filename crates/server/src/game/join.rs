@@ -638,8 +638,8 @@ fn join_prefs(data: &[u8]) -> Option<JoinPrefs> {
     ok.then_some(p)
 }
 
-fn internal<E>(_: E) -> JoinError {
-    sentinel(Sentinel::Internal)
+fn internal(e: sqlx::Error) -> JoinError {
+    JoinError::Go(GoError::from(e))
 }
 
 /// The account gates for one side: present, human, not suspended, not
@@ -691,7 +691,12 @@ pub async fn authorize(viewer: &str, c: &JoinContext) -> Result<Admission, JoinE
     let mut target_join = false;
     for id in [viewer, target] {
         let data = privacy::preferences(&pool, id).await?;
-        let prefs = join_prefs(data.as_bytes()).ok_or_else(|| internal(()))?;
+        let prefs = join_prefs(data.as_bytes()).ok_or_else(|| {
+            JoinError::Go(GoError::chain(
+                Sentinel::Internal,
+                "invalid join preferences",
+            ))
+        })?;
         let other = if id == viewer { target } else { viewer };
         if prefs.ignored.get(other) == Some(&true) {
             return deny();
@@ -720,7 +725,7 @@ pub async fn authorize(viewer: &str, c: &JoinContext) -> Result<Admission, JoinE
             .bind(&c.server_id)
             .fetch_optional(&pool)
             .await
-            .map_err(internal)?;
+            .map_err(|e| JoinError::Go(crate::goresp::internal("failed to get server", e)))?;
     match community {
         None => return Err(sentinel(Sentinel::NotFound)),
         Some(1) => return deny(),
@@ -751,7 +756,7 @@ pub async fn authorize(viewer: &str, c: &JoinContext) -> Result<Admission, JoinE
     for id in [viewer, target] {
         let p = crate::servers::overrides::resolve_channel(&mut conn, id, &c.channel_id)
             .await
-            .map_err(internal)?;
+            .map_err(|e| JoinError::Go(GoError::chain(Sentinel::Internal, e)))?;
         if !perm::has(p, perm::VIEW_CHANNEL) || !perm::has(p, connect) {
             return deny();
         }

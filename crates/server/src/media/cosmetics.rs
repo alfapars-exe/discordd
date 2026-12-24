@@ -596,7 +596,7 @@ impl Media {
         )))
         .fetch_all(&mut *conn)
         .await
-        .map_err(db("list builtin cosmetics"))?;
+        .map_err(db("list builtin cosmetics: failed to list cosmetic items"))?;
         let server_items = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {} FROM cosmetic_items ci WHERE ci.server_id IS NOT NULL \
              AND EXISTS (SELECT 1 FROM server_members sm WHERE sm.server_id = ci.server_id AND sm.user_id = $1) \
@@ -609,20 +609,16 @@ impl Media {
         .bind(user)
         .fetch_all(&mut *conn)
         .await
-        .map_err(db("list server cosmetics"))?;
+        .map_err(db("list server cosmetics: failed to list cosmetic items"))?;
         let mut items = Vec::new();
         for row in builtin.iter().chain(server_items.iter()) {
             let item = scan_item(row).map_err(db("failed to scan cosmetic item"))?;
             match item.canonical_asset() {
                 Some(asset) => items.push(item.to_json(&asset)),
                 None => {
-                    eprintln!(
-                        "WARN service.cosmetic skipping invalid cosmetic item item_id={}",
-                        item.id
-                    );
                     crate::logx::Rec::warn("service.cosmetic", "skipping invalid cosmetic item")
                         .str("item_id", &item.id)
-                        .forward();
+                        .log();
                 }
             }
         }
@@ -636,7 +632,7 @@ impl Media {
         .bind(user)
         .fetch_all(&mut *conn)
         .await
-        .map_err(db("list cosmetic grants"))?;
+        .map_err(db("list cosmetic grants: failed to list cosmetic grants"))?;
         let mut grants = Vec::new();
         for r in &grant_rows {
             let scan = || -> Result<String, sqlx::Error> {
@@ -670,7 +666,7 @@ impl Media {
                     .str("granted_at", &rfc3339_nano(granted))
                     .finish())
             };
-            grants.push(scan().map_err(db("failed to scan cosmetic grant"))?);
+            grants.push(scan().map_err(db("list cosmetic grants: failed to scan cosmetic grant"))?);
         }
         let rows = list_equipped(&mut conn, user).await?;
         let global = scope_slots(&rows, "");
@@ -690,7 +686,7 @@ impl Media {
         .bind(user)
         .fetch_all(&mut *conn)
         .await
-        .map_err(db("list plain servers"))?;
+        .map_err(db("list plain servers: failed to list plain servers"))?;
         let mut servers_obj = Obj::new();
         for (id, slots) in &servers {
             servers_obj = servers_obj.raw(id, &slots_json(slots));
@@ -758,11 +754,11 @@ impl Media {
         .bind(id)
         .fetch_optional(&mut *conn)
         .await
-        .map_err(db("failed to get cosmetic item"))?;
+        .map_err(db("get cosmetic item: failed to get cosmetic item"))?;
         let Some(row) = row else {
             return Err(CosmeticErr::NotFound.into());
         };
-        let item = scan_item(&row).map_err(db("failed to get cosmetic item"))?;
+        let item = scan_item(&row).map_err(db("get cosmetic item: failed to get cosmetic item"))?;
         if item.kind != kind {
             return Err(CosmeticErr::SlotMismatch.into());
         }
@@ -773,9 +769,9 @@ impl Media {
         }
         // everyoneEntitlements.CanWear.
         if let Some(server) = &item.server_id {
-            let member = is_member(conn, server, user)
-                .await
-                .map_err(db("check cosmetic server membership"))?;
+            let member = is_member(conn, server, user).await.map_err(db(
+                "check cosmetic entitlement: check cosmetic server membership",
+            ))?;
             let ok = member
                 && (item.availability == "free"
                     || {
@@ -786,7 +782,7 @@ impl Media {
                     .bind(&item.id)
                     .fetch_one(&mut *conn)
                     .await
-                    .map_err(db("check cosmetic grant"))?;
+                    .map_err(db("check cosmetic entitlement: check cosmetic grant: failed to check cosmetic grant"))?;
                         n
                     });
             if !ok {
@@ -794,7 +790,11 @@ impl Media {
             }
         }
         let Some(asset) = item.canonical_asset() else {
-            return Err(internal("equip", "stored cosmetic item has an invalid asset").into());
+            return Err(internal(
+                "",
+                format!("stored cosmetic item {} has an invalid asset", item.id),
+            )
+            .into());
         };
         Ok(EquipRow {
             item_id: item.id,
@@ -835,7 +835,7 @@ impl Media {
             .execute(&mut *conn)
             .await
         }
-        .map_err(db("set plain server"))?;
+        .map_err(db("set plain server: failed to set plain server"))?;
         drop(conn);
         if done.rows_affected() > 0 {
             broadcast_server(&self.pool, crate::db::broadcast_deadline(), user, server).await;
@@ -868,15 +868,16 @@ impl Media {
         for id in &unique {
             q = q.bind(*id);
         }
-        let rows = q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db("failed to list equipped cosmetics"))?;
+        let rows = q.fetch_all(&self.pool).await.map_err(db(
+            "lookup global cosmetics: failed to list equipped cosmetics",
+        ))?;
         let rows = rows
             .iter()
             .map(scan_equipped)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(db("failed to scan equipped cosmetic"))?;
+            .map_err(db(
+                "lookup global cosmetics: failed to scan equipped cosmetic",
+            ))?;
         Ok(Obj::new().raw("users", &resolve_by_user(rows, "")).finish())
     }
 
@@ -897,12 +898,16 @@ impl Media {
         .bind(server)
         .fetch_all(&self.pool)
         .await
-        .map_err(db("failed to list equipped cosmetics"))?;
+        .map_err(db(
+            "list server cosmetics: failed to list equipped cosmetics",
+        ))?;
         let rows = rows
             .iter()
             .map(scan_equipped)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(db("failed to scan equipped cosmetic"))?;
+            .map_err(db(
+                "list server cosmetics: failed to scan equipped cosmetic",
+            ))?;
         Ok(Obj::new()
             .str("server_id", server)
             .raw("users", &resolve_by_user(rows, server))
@@ -939,16 +944,13 @@ async fn broadcast_equip(pool: &PgPool, user: &str, scope: &str) {
     let rows = match crate::db::by(deadline, late, read).await {
         Ok(rows) => rows,
         Err(e) => {
-            eprintln!(
-                "WARN service.cosmetic cosmetics broadcast: list equipped failed user_id={user}"
-            );
             crate::logx::Rec::warn(
                 "service.cosmetic",
                 "cosmetics broadcast: list equipped failed",
             )
             .str("user_id", user)
             .err("err", &e.message())
-            .forward();
+            .log();
             return;
         }
     };
@@ -970,16 +972,13 @@ async fn broadcast_equip(pool: &PgPool, user: &str, scope: &str) {
     {
         Ok(servers) => servers,
         Err(e) => {
-            eprintln!(
-                "WARN service.cosmetic cosmetics broadcast: list servers failed user_id={user}"
-            );
             crate::logx::Rec::warn(
                 "service.cosmetic",
                 "cosmetics broadcast: list servers failed",
             )
             .str("user_id", user)
             .err("err", &crate::logx::db_err_text(&e))
-            .forward();
+            .log();
             return;
         }
     };
@@ -1022,9 +1021,6 @@ async fn broadcast_server(pool: &PgPool, deadline: tokio::time::Instant, user: &
     let (slots, plain) = match crate::db::by(deadline, sqlx::Error::PoolTimedOut, read).await {
         Ok(v) => v,
         Err(e) => {
-            eprintln!(
-                "WARN service.cosmetic cosmetics broadcast: resolve slots failed user_id={user} server_id={server}"
-            );
             crate::logx::Rec::warn(
                 "service.cosmetic",
                 "cosmetics broadcast: resolve slots failed",
@@ -1032,7 +1028,7 @@ async fn broadcast_server(pool: &PgPool, deadline: tokio::time::Instant, user: &
             .str("user_id", user)
             .str("server_id", server)
             .err("err", &crate::logx::db_err_text(&e))
-            .forward();
+            .log();
             return;
         }
     };
@@ -1054,11 +1050,13 @@ async fn list_equipped(conn: &mut PgConnection, user: &str) -> MediaResult<Vec<E
     .bind(user)
     .fetch_all(&mut *conn)
     .await
-    .map_err(db("failed to list equipped cosmetics"))?;
+    .map_err(db("list equipped cosmetics: failed to list equipped cosmetics"))?;
     rows.iter()
         .map(scan_equipped)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(db("failed to scan equipped cosmetic"))
+        .map_err(db(
+            "list equipped cosmetics: failed to scan equipped cosmetic",
+        ))
 }
 
 /// time.Now().UTC().Format("2006-01-02 15:04:05").
@@ -1085,6 +1083,7 @@ async fn apply_equip(
     set: &[(&str, EquipRow)],
     unset: &[&str],
 ) -> Result<bool, sqlx::Error> {
+    use crate::db::wrap;
     use sqlx::Connection;
     let mut tx = conn.begin().await?;
     let rows = sqlx::query(
@@ -1094,7 +1093,8 @@ async fn apply_equip(
     .bind(user)
     .bind(scope)
     .fetch_all(&mut *tx)
-    .await?;
+    .await
+    .map_err(wrap("failed to read equipped cosmetics"))?;
     let mut current: BTreeMap<String, EquipRow> = BTreeMap::new();
     for r in &rows {
         current.insert(
@@ -1129,7 +1129,8 @@ async fn apply_equip(
         .bind(&want.snapshot)
         .bind(&now)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(wrap("failed to equip cosmetic"))?;
         changed = true;
     }
     for kind in unset {
@@ -1143,7 +1144,8 @@ async fn apply_equip(
         .bind(scope)
         .bind(*kind)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(wrap("failed to unequip cosmetic"))?;
         changed = true;
     }
     tx.commit().await?;

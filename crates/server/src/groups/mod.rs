@@ -19,6 +19,7 @@ mod report;
 mod service;
 mod uploads;
 
+use crate::goresp::internal;
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime::{ZERO_TIME, rfc3339_nano};
 use crate::messages::PublicUser;
@@ -64,13 +65,8 @@ impl Groups {
     }
 }
 
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.group_dm {context}: {e}");
-    GoError::bare(Sentinel::Internal)
-}
-
 pub(crate) fn db(e: sqlx::Error) -> GoError {
-    internal("database", e)
+    internal("", e)
 }
 
 fn bare(s: Sentinel) -> GoError {

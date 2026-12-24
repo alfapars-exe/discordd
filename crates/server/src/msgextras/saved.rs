@@ -4,6 +4,7 @@
 //! every read.
 
 use super::{ExtrasResult, MsgExtras, bad_request, forbidden, generate_id, internal, not_found};
+use crate::db::wrap;
 use crate::epoch_micros;
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime::rfc3339_nano;
@@ -253,7 +254,11 @@ async fn query(
     for a in args {
         q = q.bind(*a);
     }
-    let rows = q.bind(limit).fetch_all(db).await?;
+    let rows = q
+        .bind(limit)
+        .fetch_all(db)
+        .await
+        .map_err(wrap("failed to list saved messages"))?;
     rows.iter().map(scan).collect()
 }
 
@@ -334,9 +339,6 @@ impl MsgExtras {
                 let ok = match crate::permcache::channel(conn, user, &channel).await {
                     Ok(p) => can_read(p),
                     Err(e) => {
-                        eprintln!(
-                            "WARN service.saved saved permission resolve failed, serving stub user_id={user} channel_id={channel} err={e}"
-                        );
                         crate::logx::Rec::warn(
                             "service.saved",
                             "saved permission resolve failed, serving stub",
@@ -344,7 +346,7 @@ impl MsgExtras {
                         .str("user_id", user)
                         .str("channel_id", &channel)
                         .err("err", &crate::logx::err_text(&e))
-                        .forward();
+                        .log();
                         false
                     }
                 };
@@ -414,7 +416,12 @@ impl MsgExtras {
                 .bind(user)
                 .fetch_all(&self.pool)
                 .await
-                .map_err(|e| internal("failed to list saved message ids", e))?;
+                .map_err(|e| {
+                    internal(
+                        "failed to list saved message ids: failed to list saved message ids",
+                        e,
+                    )
+                })?;
         let (mut messages, mut dms) = (Vec::new(), Vec::new());
         for row in &rows {
             let m: Option<String> = row.try_get(0).map_err(|e| internal("scan", e))?;
@@ -570,7 +577,7 @@ impl MsgExtras {
         }
         let mut row = by_id(&mut conn, user, id)
             .await
-            .map_err(|e| internal("failed to list saved messages", e))?
+            .map_err(|e| internal("", e))?
             .ok_or_else(|| not_found("saved message not found"))?;
         Self::apply_read_check(&mut conn, user, &mut row, &mut HashMap::new()).await;
         Ok(row.to_json())

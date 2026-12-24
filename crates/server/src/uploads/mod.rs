@@ -1,6 +1,7 @@
 //! The upload directory's shared rules: pkg.SafeJoin (server/pkg/safepath.go)
 //! and removeUploadFilesByURL (services/upload_cleanup.go), which deletes the
 //! files of `/api/uploads/...` URLs once their rows are gone.
+use crate::logx::err_text;
 
 use std::path::{MAIN_SEPARATOR, PathBuf};
 
@@ -140,35 +141,28 @@ fn remove_files_by_url_blocking(upload_dir: &str, file_urls: &[String]) {
     }
     for url in file_urls {
         let Some(rel) = url.strip_prefix(UPLOAD_URL_PREFIX) else {
-            eprintln!("WARN service.upload_cleanup skipping non-upload file_url url={url}");
             crate::logx::Rec::warn("service.upload_cleanup", "skipping non-upload file_url")
                 .str("url", url)
-                .forward();
+                .log();
             continue;
         };
         if rel.is_empty() {
-            eprintln!(
-                "WARN service.upload_cleanup skipping empty file_url after prefix strip url={url}"
-            );
             crate::logx::Rec::warn(
                 "service.upload_cleanup",
                 "skipping empty file_url after prefix strip",
             )
             .str("url", url)
-            .forward();
+            .log();
             continue;
         }
         let Some(full) = safe_join(upload_dir, rel) else {
-            eprintln!(
-                "WARN service.upload_cleanup refusing to remove file outside upload dir url={url}"
-            );
             crate::logx::Rec::warn(
                 "service.upload_cleanup",
                 "refusing to remove file outside upload dir",
             )
             .str("url", url)
             .err("err", &format!("safejoin: {rel:?} escapes {upload_dir:?}"))
-            .forward();
+            .log();
             continue;
         };
         // os.Remove: a file, else an (empty) directory.
@@ -177,13 +171,13 @@ fn remove_files_by_url_blocking(upload_dir: &str, file_urls: &[String]) {
                 continue;
             }
             if std::fs::remove_dir(&full).is_err() {
-                eprintln!(
-                    "WARN service.upload_cleanup failed to remove upload file url={url} err={e}"
-                );
                 crate::logx::Rec::warn("service.upload_cleanup", "failed to remove upload file")
                     .str("url", url)
-                    .err("err", &format!("remove {}: {e}", full.display()))
-                    .forward();
+                    .err(
+                        "err",
+                        &format!("remove {}: {e}", full.display(), e = err_text(&e)),
+                    )
+                    .log();
             }
         }
     }

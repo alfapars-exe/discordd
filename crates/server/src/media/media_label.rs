@@ -111,7 +111,7 @@ impl Media {
     /// SpamInboxService.source: the reference's current revision, through
     /// the same read gate as the spam inbox.
     async fn recipient_revision(&self, user: &str, e: &MediaLabel) -> MediaResult<String> {
-        let mut conn = self.pool.acquire().await.map_err(|e| internal("conn", e))?;
+        let mut conn = self.pool.acquire().await.map_err(|e| internal("", e))?;
         let (edited, author): (Option<i64>, String) = match e.source_kind.as_str() {
             "channel" => {
                 // messageRepo.GetByID, then the channel and the read check.
@@ -123,7 +123,7 @@ impl Media {
                 .bind(&e.message_id)
                 .fetch_optional(&mut *conn)
                 .await
-                .map_err(|err| internal("get message", err))?
+                .map_err(|err| internal("failed to get message by id", err))?
                 .ok_or_else(|| not_found(None))?;
                 let (channel, author, edited) = scan_message(&row)?;
                 if channel != e.channel_id {
@@ -131,11 +131,11 @@ impl Media {
                 }
                 channel_by_id(&mut conn, &e.channel_id)
                     .await
-                    .map_err(|err| internal("get channel", err))?
+                    .map_err(|err| internal("", err))?
                     .ok_or_else(|| not_found(None))?;
                 let p = crate::permcache::channel(&mut conn, user, &e.channel_id)
                     .await
-                    .map_err(|err| internal("resolve channel permissions", err))?;
+                    .map_err(|err| internal("", err))?;
                 if !can_read(p) {
                     return Err(GoError::bare(Sentinel::Forbidden));
                 }
@@ -150,7 +150,7 @@ impl Media {
                 .bind(&e.message_id)
                 .fetch_optional(&mut *conn)
                 .await
-                .map_err(|err| internal("get DM message", err))?
+                .map_err(|err| internal("failed to get DM message", err))?
                 .ok_or_else(|| not_found(Some("DM message not found")))?;
                 let channel: String = row.try_get(0).map_err(|err| internal("scan", err))?;
                 let author: Option<String> = row.try_get(1).map_err(|err| internal("scan", err))?;
@@ -163,7 +163,7 @@ impl Media {
                     .bind(&e.channel_id)
                     .fetch_optional(&mut *conn)
                     .await
-                    .map_err(|err| internal("get DM channel", err))?
+                    .map_err(|err| internal("failed to get DM channel", err))?
                     .ok_or_else(|| not_found(Some("DM channel not found")))?;
                 let u1: String = row.try_get(0).map_err(|err| internal("scan", err))?;
                 let u2: String = row.try_get(1).map_err(|err| internal("scan", err))?;
@@ -180,7 +180,7 @@ impl Media {
                 .bind(user)
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|err| internal("group membership", err))?;
+                .map_err(|err| internal("", err))?;
                 if n == 0 {
                     return Err(not_found(None));
                 }
@@ -193,7 +193,7 @@ impl Media {
                 .bind(&e.channel_id)
                 .fetch_optional(&mut *conn)
                 .await
-                .map_err(|err| internal("get group message", err))?
+                .map_err(|err| internal("", err))?
                 .ok_or_else(|| not_found(None))?;
                 let author: Option<String> = row.try_get(0).map_err(|err| internal("scan", err))?;
                 let edited: Option<i64> = row.try_get(1).map_err(|err| internal("scan", err))?;
@@ -257,7 +257,7 @@ impl Media {
         .bind(&e.fingerprint)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|err| internal("get media label", err))?;
+        .map_err(|err| internal("", err))?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -315,7 +315,7 @@ impl Media {
             Err(err) if err.to_string().contains("media_label_limit") => {
                 return Err(GoError::new(Sentinel::BadRequest, "media_label_limit"));
             }
-            Err(err) => return Err(internal("set media label", err)),
+            Err(err) => return Err(internal("", err)),
         };
         if done.rows_affected() == 0 {
             return Err(GoError::bare(Sentinel::Conflict));
@@ -355,7 +355,7 @@ impl Media {
             let done = q
                 .execute(&self.pool)
                 .await
-                .map_err(|err| internal("delete media label", err))?;
+                .map_err(|err| internal("", err))?;
             if e.expected_version.is_some() && done.rows_affected() == 0 {
                 return Err(GoError::bare(Sentinel::Conflict));
             }

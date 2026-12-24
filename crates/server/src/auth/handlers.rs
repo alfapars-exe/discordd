@@ -410,11 +410,10 @@ async fn logout_all_devices(app: &App, user_id: &str) -> Result<(), AuthError> {
             crate::permcache::invalidate_user(user_id);
             crate::hub::publish::disconnect_user(user_id);
         }
-        Err(e) => {
-            eprintln!("WARN failed to revoke logical sessions: {e}");
+        Err(_) => {
             crate::logx::Rec::warn("auth", "failed to revoke logical sessions")
                 .str("user_id", user_id)
-                .forward();
+                .log();
         }
     }
     let done =
@@ -821,9 +820,6 @@ pub fn forgot_password(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             // (src/email/recovery.rs); its failures still answer 200.
             Err(AuthError::NotPorted(_)) => {
                 if app.email.forgot_password(&f[0].string()).await.is_err() {
-                    eprintln!(
-                        "ERROR auth AUTH_RECOVERY_FAILED password recovery attempt could not complete"
-                    );
                     crate::logx::diagnostic_error(
                         200,
                         "AUTH_RECOVERY_FAILED",
@@ -1253,10 +1249,10 @@ pub fn email_verification_request(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture 
                             "email delivery was not confirmed; refresh status before retrying",
                             "EMAIL_DELIVERY_FAILED",
                         ),
-                        Err(VerificationSend::Internal(e)) => {
-                            eprintln!("ERROR email verification reserve failed: {e}");
-                            go_error(&ctx, goresp::Sentinel::Internal)
-                        }
+                        Err(VerificationSend::Internal(e)) => goresp::error(
+                            &goresp::GoError::chain(goresp::Sentinel::Internal, e),
+                            &ctx.request_id,
+                        ),
                     }
                 }
                 Ok(Err(RequestRefusal::Unavailable)) => error_code(

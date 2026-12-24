@@ -441,7 +441,7 @@ async fn dir_list(req: Req<'_>, dir: &Path, modtime: Option<i64>) -> Response<Bo
     let entries = match entries {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("http: error reading directory: {e}");
+            crate::logx::stdlog(&format!("http: error reading directory: {e}"));
             let mut res =
                 goresp::http_error(StatusCode::INTERNAL_SERVER_ERROR, "Error reading directory");
             for (k, v) in &headers {

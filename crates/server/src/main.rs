@@ -708,7 +708,7 @@ async fn run() {
 
     if pprof_on {
         logx::warn("boot", pprof::BOOT_MESSAGE, &[]);
-        eprintln!("WARN boot {}", pprof::BOOT_NOTE);
+        logx::Rec::info("boot", pprof::BOOT_NOTE).log();
     }
     // startMusicWorkerBridge; its two routes came with the broker.
     let music_bridge = music::worker::Bridge::start(app.music.worker.as_ref())

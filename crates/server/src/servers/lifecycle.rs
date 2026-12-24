@@ -2,6 +2,7 @@
 //! server_service_membership.go and server_service_livekit.go: reorder,
 //! leave, delete and the LiveKit settings read, with the delete cascade of
 //! repository/server_cascade.go.
+use crate::logx::err_text;
 
 use super::positions::PositionUpdate;
 use super::{Servers, ServersResult, internal, json_array, repo};
@@ -10,8 +11,7 @@ use crate::goresp::{GoError, Obj, Sentinel};
 use sqlx::{Acquire, PgConnection, Row};
 
 fn fail(text: String) -> GoError {
-    eprintln!("ERROR service.server {text}");
-    GoError::bare(Sentinel::Internal)
+    GoError::chain(Sentinel::Internal, text)
 }
 
 fn bad_request(detail: &str) -> GoError {
@@ -92,7 +92,8 @@ pub(crate) async fn delete_cascade(
     db: &mut PgConnection,
     server: &str,
 ) -> Result<(), CascadeError> {
-    let failed = |what: &str, e: sqlx::Error| CascadeError::Failed(format!("{what}: {e}"));
+    let failed =
+        |what: &str, e: sqlx::Error| CascadeError::Failed(format!("{what}: {e}", e = err_text(&e)));
     sqlx::query("SELECT pg_advisory_xact_lock_shared(7341982002)")
         .execute(&mut *db)
         .await
@@ -209,7 +210,12 @@ async fn leave_member(db: &mut PgConnection, server: &str, user: &str) -> Result
         .bind(user)
         .execute(&mut *tx)
         .await
-        .map_err(|e| LeaveError::Wrapped(format!("failed to remove server member: {e}")))?;
+        .map_err(|e| {
+            LeaveError::Wrapped(format!(
+                "failed to remove server member: {e}",
+                e = err_text(&e)
+            ))
+        })?;
     if done.rows_affected() == 0 {
         return Err(LeaveError::NotFound);
     }
@@ -223,7 +229,8 @@ async fn leave_member(db: &mut PgConnection, server: &str, user: &str) -> Result
     .await
     .map_err(|e| {
         LeaveError::Wrapped(format!(
-            "failed to clean up event RSVPs on member removal: {e}"
+            "failed to clean up event RSVPs on member removal: {e}",
+            e = err_text(&e)
         ))
     })?;
     sqlx::query("DELETE FROM user_roles WHERE user_id = $1 AND server_id = $2")
@@ -233,7 +240,8 @@ async fn leave_member(db: &mut PgConnection, server: &str, user: &str) -> Result
         .await
         .map_err(|e| {
             LeaveError::Wrapped(format!(
-                "failed to clean up user roles on member removal: {e}"
+                "failed to clean up user roles on member removal: {e}",
+                e = err_text(&e)
             ))
         })?;
     tx.commit().await.map_err(LeaveError::Db)?;
@@ -249,7 +257,7 @@ impl Servers {
     ) -> ServersResult<repo::Server> {
         repo::server_by_id(db, server_id)
             .await
-            .map_err(|e| fail(format!("failed to get server: {e}")))?
+            .map_err(internal)?
             .ok_or_else(|| GoError::bare(Sentinel::NotFound))
     }
 
@@ -261,10 +269,12 @@ impl Servers {
     ) -> ServersResult<String> {
         validate_reorder(items)?;
         let mut conn = self.pool.acquire().await.map_err(internal)?;
-        let mut tx = conn
-            .begin()
-            .await
-            .map_err(|e| fail(format!("failed to update server positions: {e}")))?;
+        let mut tx = conn.begin().await.map_err(|e| {
+            fail(format!(
+                "failed to update server positions: failed to begin transaction: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         for item in items {
             sqlx::query(
                 "UPDATE server_members SET position = $1 WHERE server_id = $2 AND user_id = $3",
@@ -276,17 +286,24 @@ impl Servers {
             .await
             .map_err(|e| {
                 fail(format!(
-                    "failed to update position for server {}: {e}",
-                    item.id
+                    "failed to update server positions: failed to update position for server {}: {e}",
+                    item.id,
+                    e = err_text(&e)
                 ))
             })?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| fail(format!("failed to commit position update: {e}")))?;
-        let list = repo::user_servers(&mut conn, user)
-            .await
-            .map_err(|e| fail(format!("failed to reload servers after reorder: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            fail(format!(
+                "failed to update server positions: failed to commit position update: {e}",
+                e = err_text(&e)
+            ))
+        })?;
+        let list = repo::user_servers(&mut conn, user).await.map_err(|e| {
+            fail(format!(
+                "failed to reload servers after reorder: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         Ok(json_array(list))
     }
 
@@ -312,7 +329,12 @@ impl Servers {
                     format!("failed to remove member: forbidden: {owner_msg}"),
                 ));
             }
-            Err(LeaveError::Db(e)) => return Err(fail(format!("failed to remove member: {e}"))),
+            Err(LeaveError::Db(e)) => {
+                return Err(fail(format!(
+                    "failed to remove member: {e}",
+                    e = err_text(&e)
+                )));
+            }
             Err(LeaveError::Wrapped(t)) => {
                 return Err(fail(format!("failed to remove member: {t}")));
             }
@@ -354,22 +376,20 @@ impl Servers {
         let file_urls = match server_file_urls(&mut conn, server).await {
             Ok(urls) => urls,
             Err(e) => {
-                eprintln!(
-                    "ERROR service.server failed to fetch file urls before server delete: {e}"
-                );
                 crate::logx::Rec::error(
                     "service.server",
                     "failed to fetch file urls before server delete",
                 )
                 .str("server_id", server)
                 .err("err", &crate::logx::err_text(&e))
-                .forward();
+                .log();
                 Vec::new()
             }
         };
         let mut tx = conn.begin().await.map_err(|e| {
             fail(format!(
-                "failed to delete server: failed to begin transaction: {e}"
+                "failed to delete server: failed to begin transaction: {e}",
+                e = err_text(&e)
             ))
         })?;
         match delete_cascade(&mut tx, server).await {
@@ -388,7 +408,8 @@ impl Servers {
         }
         tx.commit().await.map_err(|e| {
             fail(format!(
-                "failed to delete server: failed to commit transaction: {e}"
+                "failed to delete server: failed to commit transaction: {e}",
+                e = err_text(&e)
             ))
         })?;
         self.hub.to_server(server, "server_delete", || {
@@ -409,9 +430,12 @@ impl Servers {
                 "this server has no LiveKit instance",
             ));
         };
-        let found = livekit_instance(&mut conn, &instance)
-            .await
-            .map_err(|e| fail(format!("failed to get livekit instance: {e}")))?;
+        let found = livekit_instance(&mut conn, &instance).await.map_err(|e| {
+            fail(format!(
+                "failed to get livekit instance: failed to get livekit instance: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         let Some(inst) = found else {
             return Err(GoError::chain(
                 Sentinel::NotFound,
@@ -530,7 +554,8 @@ impl Servers {
         .await
         .map_err(|e| {
             fail(format!(
-                "failed to update server: failed to update server: {e}"
+                "failed to update server: failed to update server: {e}",
+                e = err_text(&e)
             ))
         })?;
         if done.rows_affected() == 0 {
@@ -545,7 +570,12 @@ impl Servers {
             };
             let found = livekit_instance(&mut conn, instance_id)
                 .await
-                .map_err(|e| fail(format!("failed to get livekit instance: {e}")))?;
+                .map_err(|e| {
+                    fail(format!(
+                        "failed to get livekit instance: failed to get livekit instance: {e}",
+                        e = err_text(&e)
+                    ))
+                })?;
             let Some(instance) = found else {
                 return Err(GoError::chain(
                     Sentinel::NotFound,
@@ -577,8 +607,7 @@ impl Servers {
             .await
             .map_err(|e| {
                 fail(format!(
-                    "failed to update livekit instance: failed to update livekit instance: {e}"
-                ))
+                    "failed to update livekit instance: failed to update livekit instance: {e}", e = err_text(&e)))
             })?;
             if done.rows_affected() == 0 {
                 return Err(GoError::chain(
@@ -717,7 +746,8 @@ async fn insert_server(
     server: &mut repo::Server,
     audience: bool,
 ) -> Result<(), String> {
-    let e = |what: &'static str| move |err: sqlx::Error| format!("{what}: {err}");
+    let e =
+        |what: &'static str| move |err: sqlx::Error| format!("{what}: {err}", err = err_text(&err));
     sqlx::query(
         "INSERT INTO servers (id, name, icon_url, owner_id, invite_required, e2ee_enabled, livekit_instance_id, is_community) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -900,7 +930,12 @@ async fn owned_managed_servers(db: &mut PgConnection, owner: &str) -> ServersRes
     .bind(owner)
     .fetch_one(db)
     .await
-    .map_err(|e| fail(format!("failed to count owned servers: {e}")))
+    .map_err(|e| {
+        fail(format!(
+            "failed to count owned servers: {e}",
+            e = err_text(&e)
+        ))
+    })
 }
 
 impl Servers {
@@ -926,7 +961,8 @@ impl Servers {
                 }
                 Err(e) => {
                     return Err(fail(format!(
-                        "failed to get user: failed to get user by id: {e}"
+                        "failed to get user: failed to get user by id: {e}",
+                        e = err_text(&e)
                     )));
                 }
             };
@@ -953,25 +989,27 @@ impl Servers {
             .bind(&secret)
             .execute(&mut *conn)
             .await
-            .map_err(|e| fail(format!("failed to create livekit instance: {e}")))?;
+            .map_err(|e| fail(format!("failed to create livekit instance: failed to create livekit instance: {e}", e = err_text(&e))))?;
             sqlx::query("SELECT created_at FROM livekit_instances WHERE id = $1")
                 .bind(&id)
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|e| fail(format!("failed to create livekit instance: {e}")))?;
+                .map_err(|e| {
+                    fail(format!(
+                        "failed to create livekit instance: failed to create livekit instance: {e}",
+                        e = err_text(&e)
+                    ))
+                })?;
             instance = Some(id);
         } else {
             match least_loaded_platform_instance(&mut conn).await {
                 None => {
-                    eprintln!(
-                        "WARN service.server no platform livekit instance available, creating server without voice"
-                    );
                     crate::logx::Rec::warn(
                         "service.server",
                         "no platform livekit instance available, creating server without voice",
                     )
                     .err("err", "not found")
-                    .forward();
+                    .log();
                 }
                 Some(id) => {
                     let done = sqlx::query(
@@ -980,7 +1018,7 @@ impl Servers {
                     .bind(&id)
                     .execute(&mut *conn)
                     .await
-                    .map_err(|e| fail(format!("failed to increment server count: {e}")))?;
+                    .map_err(|e| fail(format!("failed to increment server count: {e}", e = err_text(&e))))?;
                     if done.rows_affected() == 0 {
                         return Err(GoError::chain(
                             Sentinel::NotFound,
@@ -1010,7 +1048,8 @@ impl Servers {
         };
         let mut tx = conn.begin().await.map_err(|e| {
             fail(format!(
-                "failed to create server (transaction): failed to begin transaction: {e}"
+                "failed to create server (transaction): failed to begin transaction: {e}",
+                e = err_text(&e)
             ))
         })?;
         if let Err(t) = insert_server(&mut tx, &mut server, audience).await {
@@ -1018,7 +1057,8 @@ impl Servers {
         }
         tx.commit().await.map_err(|e| {
             fail(format!(
-                "failed to create server (transaction): failed to commit transaction: {e}"
+                "failed to create server (transaction): failed to commit transaction: {e}",
+                e = err_text(&e)
             ))
         })?;
         self.hub.membership_added(&server.id, owner_id);
@@ -1042,12 +1082,12 @@ async fn join_tx(
     default_role: Option<&str>,
     audience: &str,
 ) -> Result<(), Option<String>> {
-    let mut tx = db.begin().await.map_err(|e| Some(e.to_string()))?;
+    let mut tx = db.begin().await.map_err(|e| Some(err_text(&e)))?;
     let locked = sqlx::query("UPDATE servers SET id=id WHERE id=$1")
         .bind(server)
         .execute(&mut *tx)
         .await
-        .map_err(|e| Some(e.to_string()))?;
+        .map_err(|e| Some(err_text(&e)))?;
     if locked.rows_affected() == 0 {
         return Err(None);
     }
@@ -1055,7 +1095,7 @@ async fn join_tx(
         .bind(server)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| Some(e.to_string()))?;
+        .map_err(|e| Some(err_text(&e)))?;
     let allowed = match audience {
         "all" => true,
         "small" => count < 200,
@@ -1071,7 +1111,7 @@ async fn join_tx(
     .bind(i32::from(allowed))
     .execute(&mut *tx)
     .await
-    .map_err(|e| Some(format!("failed to add member: {e}")))?;
+    .map_err(|e| Some(format!("failed to add member: {e}", e = err_text(&e))))?;
     if let Some(role) = default_role {
         sqlx::query(
             "INSERT INTO user_roles (user_id, role_id, server_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
@@ -1081,9 +1121,9 @@ async fn join_tx(
         .bind(server)
         .execute(&mut *tx)
         .await
-        .map_err(|e| Some(format!("failed to assign default role: {e}")))?;
+        .map_err(|e| Some(format!("failed to assign default role: {e}", e = err_text(&e))))?;
     }
-    tx.commit().await.map_err(|e| Some(e.to_string()))?;
+    tx.commit().await.map_err(|e| Some(err_text(&e)))?;
     Ok(())
 }
 
@@ -1106,7 +1146,7 @@ impl Servers {
         let server = invite.server_id;
         if repo::is_member(&mut conn, &server, user)
             .await
-            .map_err(|e| fail(format!("failed to check membership: {e}")))?
+            .map_err(|e| fail(format!("failed to check membership: {e}", e = err_text(&e))))?
         {
             return Err(bad_request("already a member of this server"));
         }
@@ -1118,7 +1158,7 @@ impl Servers {
         .bind(user)
         .fetch_optional(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to check ban status: {e}")))?;
+        .map_err(|e| fail(format!("failed to check ban status: {e}", e = err_text(&e))))?;
         if banned.is_some() {
             return Err(GoError::new(
                 Sentinel::Forbidden,
@@ -1141,14 +1181,13 @@ impl Servers {
             other => {
                 let why = match other {
                     Ok(None) => "not found".to_string(),
-                    Ok(Some(Err(e))) | Err(e) => e.to_string(),
+                    Ok(Some(Err(e))) | Err(e) => err_text(&e),
                     Ok(Some(Ok(_))) => unreachable!(),
                 };
-                eprintln!("ERROR service.server failed to get default role for server {server}: {why}");
                 crate::logx::Rec::error("service.server", "failed to get default role for server")
                     .str("server_id", &server)
                     .err("err", &why)
-                    .forward();
+                    .log();
                 None
             }
         };
@@ -1168,17 +1207,16 @@ impl Servers {
         crate::voice::permissions_invalidated(user).await;
         self.hub.membership_added(&server, user);
         let unmarked = |e: &sqlx::Error| {
-            eprintln!("ERROR service.server failed to mark invite used: {e}");
             crate::logx::Rec::error("service.server", "failed to mark invite used")
                 .str("server_id", &server)
                 .err("err", &crate::logx::err_text(e))
-                .forward();
+                .log();
         };
         // Without a connection both statements fail; only GetByID's error
         // is the answer (server_service_membership.go:124-131).
         let mut conn = self.pool.acquire().await.map_err(|e| {
             unmarked(&e);
-            fail(format!("failed to get server: {e}"))
+            fail(format!("failed to get server: {e}", e = err_text(&e)))
         })?;
         if let Err(e) = sqlx::query("UPDATE invites SET uses = uses + 1 WHERE code = $1")
             .bind(code)
@@ -1195,7 +1233,7 @@ impl Servers {
                     "failed to get server: not found",
                 ));
             }
-            Err(e) => return Err(fail(format!("failed to get server: {e}"))),
+            Err(e) => return Err(internal(e)),
         };
         let snapshot: Option<Option<i32>> = sqlx::query_scalar(
             "SELECT game_activity_audience FROM server_members WHERE server_id=$1 AND user_id=$2",

@@ -53,8 +53,7 @@ pub enum AuthError {
 
 impl From<sqlx::Error> for AuthError {
     fn from(e: sqlx::Error) -> Self {
-        eprintln!("ERROR auth database error: {e}");
-        AuthError::Go(GoError::bare(Sentinel::Internal))
+        AuthError::Go(e.into())
     }
 }
 
@@ -284,8 +283,14 @@ impl Auth {
             crate::bcrypt::hash(password.as_bytes(), BCRYPT_COST)
         })
         .await
-        .map_err(|_| bare(Sentinel::Internal))?
-        .map_err(|_| bare(Sentinel::Internal))?;
+        .map_err(|e| e.to_string())
+        .and_then(|hash| hash.map_err(|e| e.to_string()))
+        .map_err(|e| {
+            AuthError::Go(crate::goresp::GoError::chain(
+                Sentinel::Internal,
+                format!("failed to hash password: {e}"),
+            ))
+        })?;
         let mut conn = self.pool.acquire().await?;
         if repo::is_email_platform_banned(&mut conn, &req.email).await? {
             return Err(go(Sentinel::Forbidden, "this email is not allowed"));
@@ -365,7 +370,6 @@ impl Auth {
             return Err(go(Sentinel::Unauthorized, "invalid username or password"));
         };
         if !bcrypt_verify(user.password_hash.clone(), password.to_string()).await {
-            eprintln!("WARN Login failed: invalid password (user_id {})", user.id);
             auth_warn(
                 &user.id,
                 "Login failed: invalid password",
@@ -374,10 +378,6 @@ impl Auth {
             return Err(go(Sentinel::Unauthorized, "invalid username or password"));
         }
         if user.is_platform_banned {
-            eprintln!(
-                "WARN Login blocked: account suspended (user_id {})",
-                user.id
-            );
             auth_warn(
                 &user.id,
                 "Login blocked: account suspended",
@@ -511,9 +511,6 @@ impl Auth {
                         return Err(AuthError::RefreshSuperseded);
                     }
                 }
-                eprintln!(
-                    "ERROR Refresh token reuse detected; all sessions invalidated (user_id {user_id})"
-                );
                 // logError: claims the request's error, then EmitAppEvent.
                 if crate::logx::claim_request_error() {
                     let now = std::time::SystemTime::now();
@@ -543,18 +540,17 @@ impl Auth {
                             ("original_used", &original),
                         ],
                     )
-                    .forward();
+                    .log();
                 }
                 match repo::revoke_all(&self.pool, &user_id, now_unix()).await {
                     Ok(()) => {
                         crate::permcache::invalidate_user(&user_id);
                         crate::hub::publish::disconnect_user(&user_id);
                     }
-                    Err(e) => {
-                        eprintln!("WARN failed to revoke logical sessions: {e}");
+                    Err(_) => {
                         crate::logx::Rec::warn("auth", "failed to revoke logical sessions")
                             .str("user_id", &user_id)
-                            .forward();
+                            .log();
                     }
                 }
                 return Err(go(
@@ -795,7 +791,7 @@ impl Auth {
         }
         let plain =
             crate::gocrypto::decrypt(&record_secret, &mfa_account_key(&self.mfa_key, user_id))
-                .map_err(|_| bare(Sentinel::Internal))?;
+                .map_err(|_| mfa_secret_unavailable())?;
         let plain = String::from_utf8_lossy(&plain).into_owned();
         let ok = match crate::gocrypto::match_totp(&plain, code, now_unix()) {
             Some(step) => repo::mfa_consume_totp(&mut conn, user_id, &record_secret, step).await?,
@@ -839,6 +835,14 @@ fn recovery_hash(user_id: &str, code: &str) -> String {
     repo::hex_lower(&sum)
 }
 
+/// The stored TOTP secret does not open with this server's key.
+fn mfa_secret_unavailable() -> AuthError {
+    AuthError::Go(crate::goresp::GoError::chain(
+        Sentinel::Internal,
+        "MFA secret unavailable",
+    ))
+}
+
 /// authService.logWarn: an auth app event with the request's context.
 pub(crate) fn auth_warn(user_id: &str, message: &str, metadata: &[(&str, &str)]) {
     crate::logx::app_event_ctx(
@@ -849,7 +853,7 @@ pub(crate) fn auth_warn(user_id: &str, message: &str, metadata: &[(&str, &str)])
         message,
         metadata,
     )
-    .forward();
+    .log();
 }
 
 #[cfg(test)]

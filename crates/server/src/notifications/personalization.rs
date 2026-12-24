@@ -4,15 +4,11 @@
 //! and friend nudges that apply.
 
 use crate::gojson::{Value, field_index, parse_document};
+use crate::goresp::internal;
 use crate::goresp::{self, GoError, Sentinel};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::http::StatusCode;
 use std::sync::Arc;
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.personalization {context}: {e}");
-    GoError::bare(Sentinel::Internal)
-}
 
 /// json.Unmarshal into struct{Privacy struct{ExperiencePersonalization bool}}:
 /// Err for a syntax or type error anywhere on that path.

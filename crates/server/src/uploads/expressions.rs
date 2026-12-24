@@ -3,6 +3,7 @@
 //! expression_clone_service.go and expression_files.go, the repositories
 //! (sqlite_emoji.go, sqlite_sticker.go) and the request rules of
 //! models/expression.go, sticker.go and expression_clone.go.
+use crate::logx::err_text;
 
 use super::image::{self, ImageError, Profile};
 use crate::auth::handlers::{read_body, with_retry_after};
@@ -162,7 +163,7 @@ fn internal(text: impl Into<String>) -> ExprError {
 }
 
 fn db(e: sqlx::Error) -> ExprError {
-    internal(e.to_string())
+    internal(err_text(&e))
 }
 
 /// writeEmojiError / writeStickerError, behind writeCloneError's table.
@@ -246,15 +247,7 @@ fn write_error(kind: Kind, err: &ExprError, request_id: &str) -> Response<Body> 
             "EXPRESSION_LICENSE_LOCKED",
         ),
         ExprError::Busy => busy(),
-        ExprError::Go(e) => {
-            if e.sentinel == Sentinel::Internal {
-                eprintln!(
-                    "ERROR server error request_id={request_id} err={}",
-                    e.message()
-                );
-            }
-            goresp::error(e, request_id)
-        }
+        ExprError::Go(e) => goresp::error(e, request_id),
     }
 }
 
@@ -571,7 +564,11 @@ async fn get_one(
     if let Some(s) = server {
         q = q.bind(s);
     }
-    match q.fetch_optional(&mut *conn).await.map_err(db)? {
+    match q
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| internal(format!("failed to get {}: {}", kind.word(), err_text(&e))))?
+    {
         Some(row) => scan(&row),
         None => Err(ExprError::Go(GoError::new(
             Sentinel::NotFound,
@@ -590,7 +587,13 @@ async fn list(conn: &mut PgConnection, kind: Kind, server: &str) -> Result<Vec<E
         .bind(server)
         .fetch_all(&mut *conn)
         .await
-        .map_err(db)?;
+        .map_err(|e| {
+            internal(format!(
+                "failed to list server {}s: {}",
+                kind.word(),
+                err_text(&e)
+            ))
+        })?;
     rows.iter().map(scan).collect()
 }
 
@@ -608,7 +611,13 @@ async fn list_for_user(
         .bind(user)
         .fetch_all(&mut *conn)
         .await
-        .map_err(db)?;
+        .map_err(|e| {
+            internal(format!(
+                "failed to list user {}s: {}",
+                kind.word(),
+                err_text(&e)
+            ))
+        })?;
     rows.iter().map(scan).collect()
 }
 
@@ -669,7 +678,13 @@ async fn insert_with_cap(
     let done = match done {
         Ok(d) => d,
         Err(err) if unique(&err) => return Err(ExprError::NameTaken),
-        Err(err) => return Err(internal(format!("failed to create {}: {err}", kind.word()))),
+        Err(err) => {
+            return Err(internal(format!(
+                "failed to create {}: {err}",
+                kind.word(),
+                err = err_text(&err)
+            )));
+        }
     };
     if done.rows_affected() == 0 {
         return Err(ExprError::LimitReached);
@@ -772,7 +787,10 @@ async fn publish_file(
                 PublishStep::Write => "write",
                 PublishStep::Rename => "publish",
             };
-            internal(format!("failed to {what} expression file: {e}"))
+            internal(format!(
+                "failed to {what} expression file: {e}",
+                e = err_text(&e)
+            ))
         })?;
     Ok(format!("/api/uploads/{subdir}/{name}"))
 }
@@ -793,7 +811,12 @@ async fn precheck(
         .bind(server)
         .fetch_one(&mut *conn)
         .await
-        .map_err(|e| internal(format!("failed to count server emojis: {e}")))?;
+        .map_err(|e| {
+            internal(format!(
+                "failed to count server emojis: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         let s: i64 = row.try_get(0).map_err(db)?;
         let a: i64 = row.try_get(1).map_err(db)?;
         if s >= MAX_STATIC_EMOJIS && a >= MAX_ANIMATED_EMOJIS {
@@ -839,7 +862,13 @@ async fn create(
     let dir = std::path::Path::new(upload_dir).join(kind.subdir());
     crate::gofs::mkdir_all_async(&dir, 0o750)
         .await
-        .map_err(|e| internal(format!("failed to create {} directory: {e}", kind.word())))?;
+        .map_err(|e| {
+            internal(format!(
+                "failed to create {} directory: {e}",
+                kind.word(),
+                e = err_text(&e)
+            ))
+        })?;
     let mut e = Expr {
         id: id.clone(),
         server_id: server.to_string(),
@@ -960,7 +989,13 @@ async fn update(
         }
         Ok(_) => {}
         Err(err) if unique(&err) => return Err(ExprError::NameTaken),
-        Err(err) => return Err(internal(format!("failed to update {}: {err}", kind.word()))),
+        Err(err) => {
+            return Err(internal(format!(
+                "failed to update {}: {err}",
+                kind.word(),
+                err = err_text(&err)
+            )));
+        }
     }
     let json = e.json(kind);
     Hub.to_server(server, kind.ops()[1], || json);
@@ -985,7 +1020,13 @@ async fn delete(
         .bind(server)
         .execute(&mut *conn)
         .await
-        .map_err(|err| internal(format!("failed to delete {}: {err}", kind.word())))?;
+        .map_err(|err| {
+            internal(format!(
+                "failed to delete {}: {err}",
+                kind.word(),
+                err = err_text(&err)
+            ))
+        })?;
     if done.rows_affected() == 0 {
         return Err(ExprError::Go(GoError::new(
             Sentinel::NotFound,
@@ -1219,12 +1260,7 @@ fn delete_handler(kind: Kind, app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 res
             }
             // pkg.Error: the error's own text, never the handler table.
-            Err(ExprError::Go(e)) => {
-                if e.sentinel == Sentinel::Internal {
-                    eprintln!("ERROR server error request_id={rid} err={}", e.message());
-                }
-                goresp::error(&e, &rid)
-            }
+            Err(ExprError::Go(e)) => goresp::error(&e, &rid),
             Err(_) => goresp::error(&GoError::bare(Sentinel::Internal), &rid),
         }
     })
@@ -1264,10 +1300,14 @@ async fn read_own_file(
     let meta = match tokio::fs::metadata(&full).await {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("WARN clone source file missing on disk");
             return Err(ExprError::NotFound);
         }
-        Err(e) => return Err(internal(format!("failed to open expression file: {e}"))),
+        Err(e) => {
+            return Err(internal(format!(
+                "failed to open expression file: {e}",
+                e = err_text(&e)
+            )));
+        }
     };
     if !meta.is_file() || meta.len() > STORED_FILE_MAX {
         return Err(ExprError::Go(GoError::new(
@@ -1275,9 +1315,12 @@ async fn read_own_file(
             "stored expression file is not a regular file within the size cap",
         )));
     }
-    let data = tokio::fs::read(&full)
-        .await
-        .map_err(|e| internal(format!("failed to read expression file: {e}")))?;
+    let data = tokio::fs::read(&full).await.map_err(|e| {
+        internal(format!(
+            "failed to read expression file: {e}",
+            e = err_text(&e)
+        ))
+    })?;
     if data.len() as u64 > STORED_FILE_MAX {
         return Err(ExprError::Go(GoError::new(
             Sentinel::Internal,
@@ -1317,7 +1360,12 @@ async fn clone_expr(
         .servers
         .is_member(&src.server_id, user)
         .await
-        .map_err(|e| internal(format!("failed to check source server membership: {e}")))?;
+        .map_err(|e| {
+            internal(format!(
+                "failed to check source server membership: {e}",
+                e = err_text(&e)
+            ))
+        })?;
     if !member {
         return Err(ExprError::NotFound);
     }
@@ -1365,7 +1413,7 @@ async fn clone_expr(
             "clone source file missing on disk",
         )
         .str("source_id", &src.id)
-        .forward();
+        .log();
     }
     let (static_png, animated) = files?;
     create(
@@ -1544,7 +1592,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(step, PublishStep::Write);
-        assert_eq!(e.to_string(), "no space left on device");
+        assert_eq!(err_text(&e), "no space left on device");
         assert!(names(&dir).is_empty());
         // The temp name is taken: nothing is written and the file that owns
         // the name stays.

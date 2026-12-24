@@ -1,6 +1,7 @@
 //! channelPermService's override CRUD (services/channel_permission_service.go):
 //! list, set and delete one role's allow/deny bits on a channel, with the
 //! scope, hierarchy (N-03) and channel-scoped escalation checks.
+use crate::logx::err_text;
 
 use super::repo::{self, Channel, Role};
 use super::{Servers, ServersResult, internal, perm};
@@ -8,8 +9,7 @@ use crate::goresp::{GoError, Obj, Sentinel};
 use sqlx::{PgConnection, Row};
 
 fn fail(text: String) -> GoError {
-    eprintln!("ERROR service.channel_permission {text}");
-    GoError::bare(Sentinel::Internal)
+    GoError::chain(Sentinel::Internal, text)
 }
 
 /// models.ChannelOverridablePerms: send, read and manage messages, connect,
@@ -71,7 +71,12 @@ async fn scope(
                 "failed to get channel: not found",
             ));
         }
-        Err(e) => return Err(fail(format!("failed to get channel: {e}"))),
+        Err(e) => {
+            return Err(fail(format!(
+                "failed to get channel: {e}",
+                e = err_text(&e)
+            )));
+        }
     };
     if ch.server_id != server {
         return Err(GoError::new(Sentinel::NotFound, "channel not found"));
@@ -87,7 +92,12 @@ async fn scope(
                 "failed to get role: not found",
             ));
         }
-        Err(e) => return Err(fail(format!("failed to get role: read role: {e}"))),
+        Err(e) => {
+            return Err(fail(format!(
+                "failed to get role: read role: {e}",
+                e = err_text(&e)
+            )));
+        }
     };
     if r.server_id != server {
         return Err(GoError::new(Sentinel::NotFound, "role not found"));
@@ -105,7 +115,7 @@ async fn check_hierarchy(
 ) -> ServersResult<()> {
     let roles = repo::member_roles(conn, actor, server)
         .await
-        .map_err(|e| fail(format!("failed to get actor roles: {e}")))?;
+        .map_err(|e| fail(format!("failed to get actor roles: {e}", e = err_text(&e))))?;
     let highest = if roles.iter().any(|r| r.is_owner) {
         i64::from(i32::MAX)
     } else {
@@ -128,7 +138,7 @@ async fn policy_channel(
 ) -> Result<(String, String), String> {
     let channel = repo::channel_by_id(conn, channel_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| err_text(&e))?
         .ok_or_else(|| "not found".to_string())?;
     if channel.kind != "thread" {
         return Ok((channel.server_id, channel.id));
@@ -140,7 +150,7 @@ async fn policy_channel(
         .ok_or_else(|| format!("thread channel {channel_id} has no parent"))?;
     let parent = repo::channel_by_id(conn, &parent_id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| err_text(&e))?
         .ok_or_else(|| "failed to get parent channel: not found".to_string())?;
     if parent.kind != "text" || parent.server_id != channel.server_id {
         return Err(format!("thread channel {channel_id} has invalid parent"));
@@ -171,7 +181,7 @@ pub async fn resolve_channel_policy(
     let (server_id, policy) = policy_channel(conn, channel_id).await?;
     let roles = repo::member_roles(conn, user, &server_id)
         .await
-        .map_err(|e| format!("failed to get user roles: {e}"))?;
+        .map_err(|e| format!("failed to get user roles: {e}", e = err_text(&e)))?;
     let base = roles.iter().fold(0, |acc, r| acc | r.permissions);
     if perm::has(base, perm::ADMIN) {
         return Ok((perm::ALL, policy));
@@ -187,14 +197,19 @@ pub async fn resolve_channel_policy(
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await
-    .map_err(|e| format!("failed to get channel overrides for roles: {e}"))?;
+    .map_err(|e| {
+        format!(
+            "failed to get channel overrides for roles: {e}",
+            e = err_text(&e)
+        )
+    })?;
     if rows.is_empty() {
         return Ok((base, policy));
     }
     let (mut allow, mut deny) = (0i64, 0i64);
     for row in &rows {
-        allow |= row.try_get::<i64, _>(0).map_err(|e| e.to_string())?;
-        deny |= row.try_get::<i64, _>(1).map_err(|e| e.to_string())?;
+        allow |= row.try_get::<i64, _>(0).map_err(|e| err_text(&e))?;
+        deny |= row.try_get::<i64, _>(1).map_err(|e| err_text(&e))?;
     }
     Ok((perm::effective_channel(base, allow, deny), policy))
 }
@@ -225,9 +240,12 @@ pub async fn resolve_channel_bulk_policy(
 ) -> Result<(std::collections::HashMap<String, i64>, String), String> {
     use std::collections::HashMap;
     let mut resolved = HashMap::with_capacity(users.len());
-    let (server_id, policy) = policy_channel(conn, channel_id)
-        .await
-        .map_err(|e| format!("failed to get channel for bulk permission resolution: {e}"))?;
+    let (server_id, policy) = policy_channel(conn, channel_id).await.map_err(|e| {
+        format!(
+            "failed to get channel for bulk permission resolution: {e}",
+            e = err_text(&e)
+        )
+    })?;
     let rows = sqlx::query(
         "SELECT ur.user_id, r.id, r.permissions FROM roles r INNER JOIN user_roles ur ON r.id = ur.role_id \
          WHERE ur.server_id = $1 AND ur.user_id = ANY($2) ORDER BY r.position DESC",
@@ -236,12 +254,12 @@ pub async fn resolve_channel_bulk_policy(
     .bind(users)
     .fetch_all(&mut *conn)
     .await
-    .map_err(|e| format!("failed to get roles for users: {e}"))?;
+    .map_err(|e| format!("failed to get roles for users: {e}", e = err_text(&e)))?;
     let mut roles: HashMap<String, Vec<(String, i64)>> = HashMap::new();
     for row in &rows {
-        let user: String = row.try_get(0).map_err(|e| e.to_string())?;
-        let role: String = row.try_get(1).map_err(|e| e.to_string())?;
-        let bits: i64 = row.try_get(2).map_err(|e| e.to_string())?;
+        let user: String = row.try_get(0).map_err(|e| err_text(&e))?;
+        let role: String = row.try_get(1).map_err(|e| err_text(&e))?;
+        let bits: i64 = row.try_get(2).map_err(|e| err_text(&e))?;
         roles.entry(user).or_default().push((role, bits));
     }
     let rows =
@@ -249,13 +267,18 @@ pub async fn resolve_channel_bulk_policy(
             .bind(&policy)
             .fetch_all(&mut *conn)
             .await
-            .map_err(|e| format!("failed to get channel overrides for bulk resolution: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "failed to get channel overrides for bulk resolution: {e}",
+                    e = err_text(&e)
+                )
+            })?;
     let mut by_role: HashMap<String, (i64, i64)> = HashMap::new();
     for row in &rows {
-        let role: String = row.try_get(0).map_err(|e| e.to_string())?;
+        let role: String = row.try_get(0).map_err(|e| err_text(&e))?;
         let entry = by_role.entry(role).or_default();
-        entry.0 |= row.try_get::<i64, _>(1).map_err(|e| e.to_string())?;
-        entry.1 |= row.try_get::<i64, _>(2).map_err(|e| e.to_string())?;
+        entry.0 |= row.try_get::<i64, _>(1).map_err(|e| err_text(&e))?;
+        entry.1 |= row.try_get::<i64, _>(2).map_err(|e| err_text(&e))?;
     }
     for user in users {
         let held = roles.get(user).map(Vec::as_slice).unwrap_or(&[]);
@@ -314,7 +337,7 @@ impl Servers {
         .bind(channel)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to get channel overrides: {e}")))?;
+        .map_err(|e| fail(format!("failed to get channel overrides: failed to get channel permissions: {e}", e = err_text(&e))))?;
         let items = rows
             .iter()
             .map(|r| -> sqlx::Result<String> {
@@ -326,7 +349,12 @@ impl Servers {
                 ))
             })
             .collect::<sqlx::Result<Vec<String>>>()
-            .map_err(|e| fail(format!("failed to get channel overrides: {e}")))?;
+            .map_err(|e| {
+                fail(format!(
+                    "failed to get channel overrides: failed to get channel permissions: {e}",
+                    e = err_text(&e)
+                ))
+            })?;
         Ok(format!("[{}]", items.join(",")))
     }
 
@@ -341,7 +369,10 @@ impl Servers {
         deny: i64,
     ) -> ServersResult<()> {
         if let Err(e) = validate(allow, deny) {
-            return Err(fail(format!("invalid override request: {e}")));
+            return Err(fail(format!(
+                "invalid override request: {e}",
+                e = err_text(&e)
+            )));
         }
         let mut conn = self.pool.acquire().await.map_err(internal)?;
         let (_, role) = scope(&mut conn, server, channel, role_id).await?;
@@ -351,8 +382,7 @@ impl Servers {
         check_hierarchy(&mut conn, actor, server, &role).await?;
         let actor_perms = resolve_channel(&mut conn, actor, channel).await.map_err(|e| {
             fail(format!(
-                "failed to resolve actor channel permissions: failed to get channel for permission resolution: {e}"
-            ))
+                "failed to resolve actor channel permissions: failed to get channel for permission resolution: {e}", e = err_text(&e)))
         })?;
         if !perm::has(actor_perms, perm::ADMIN) && (allow | deny) & !actor_perms != 0 {
             return Err(GoError::new(
@@ -361,9 +391,12 @@ impl Servers {
             ));
         }
         if allow == 0 && deny == 0 {
-            delete_row(&mut conn, channel, role_id)
-                .await
-                .map_err(|e| fail(format!("failed to reset channel override: {e}")))?;
+            delete_row(&mut conn, channel, role_id).await.map_err(|e| {
+                fail(format!(
+                    "failed to reset channel override: failed to delete channel permission: {e}",
+                    e = err_text(&e)
+                ))
+            })?;
             self.override_deleted(server, channel, role_id);
             return Ok(());
         }
@@ -377,7 +410,7 @@ impl Servers {
         .bind(deny)
         .execute(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to set channel override: {e}")))?;
+        .map_err(|e| fail(format!("failed to set channel override: failed to set channel permission: {e}", e = err_text(&e))))?;
         let json = override_json(channel, role_id, allow, deny);
         self.hub
             .to_server(server, "channel_permission_update", || json.clone());
@@ -408,7 +441,12 @@ impl Servers {
                     "failed to delete channel override: not found: channel permission override",
                 ));
             }
-            Err(e) => return Err(fail(format!("failed to delete channel override: {e}"))),
+            Err(e) => {
+                return Err(fail(format!(
+                    "failed to delete channel override: failed to delete channel permission: {e}",
+                    e = err_text(&e)
+                )));
+            }
         }
         self.override_deleted(server, channel, role_id);
         Ok(())

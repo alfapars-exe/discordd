@@ -130,8 +130,14 @@ async fn bcrypt_hash(password: &str) -> AuthResult<String> {
     let password = password.to_string();
     tokio::task::spawn_blocking(move || crate::bcrypt::hash(password.as_bytes(), BCRYPT_COST))
         .await
-        .map_err(|_| bare(Sentinel::Internal))?
-        .map_err(|_| bare(Sentinel::Internal))
+        .map_err(|e| e.to_string())
+        .and_then(|hash| hash.map_err(|e| e.to_string()))
+        .map_err(|e| {
+            AuthError::Go(crate::goresp::GoError::chain(
+                Sentinel::Internal,
+                format!("failed to hash new password: {e}"),
+            ))
+        })
 }
 
 impl super::Auth {
@@ -240,9 +246,6 @@ impl super::Auth {
         };
         drop(conn);
         if !bcrypt_verify(user.password_hash.clone(), current_password.to_string()).await {
-            eprintln!(
-                "WARN auth password change attempted with wrong current password user_id={user_id}"
-            );
             super::auth_warn(
                 user_id,
                 "password change attempted with wrong current password",
@@ -328,14 +331,10 @@ impl super::Auth {
             .unwrap_or(0);
         if now_micros > reset.expires_at {
             if let Err(e) = repo::delete_reset_token(&mut conn, &reset.id).await {
-                eprintln!(
-                    "WARN auth failed to delete expired reset token token_id={} err={e}",
-                    reset.id
-                );
                 crate::logx::Rec::warn("auth", "failed to delete expired reset token")
                     .str("token_id", &reset.id)
                     .err("err", &crate::logx::err_text(&e))
-                    .forward();
+                    .log();
             }
             return Err(go(Sentinel::BadRequest, "reset token has expired"));
         }
@@ -461,8 +460,10 @@ impl super::Auth {
             Err(AnonymizeError::OwnsServers) => Err(AuthError::DeletionOwnsServers),
             Err(AnonymizeError::OwnsBots) => Err(AuthError::DeletionOwnsBots),
             Err(AnonymizeError::BadMusicQueue) => {
-                eprintln!("ERROR auth anonymize music requester metadata: bad queue JSON");
-                Err(bare(Sentinel::Internal))
+                Err(AuthError::Go(crate::goresp::GoError::chain(
+                    Sentinel::Internal,
+                    "anonymize music requester metadata: invalid queue JSON",
+                )))
             }
             Err(AnonymizeError::Db(e)) => Err(e.into()),
         }
@@ -513,7 +514,12 @@ impl super::Auth {
         self.mfa_attempt(user_id).await?;
         self.mfa_password(user_id, password).await?;
         let mut raw = [0u8; 20];
-        getrandom::fill(&mut raw).map_err(|_| bare(Sentinel::Internal))?;
+        getrandom::fill(&mut raw).map_err(|e| {
+            AuthError::Go(crate::goresp::GoError::chain(
+                Sentinel::Internal,
+                e.to_string(),
+            ))
+        })?;
         let secret = base32_nopad(&raw);
         let encrypted = crate::gocrypto::encrypt(&secret, &mfa_account_key(&self.mfa_key, user_id));
         let setup_id = repo::random_hex(16);
@@ -556,7 +562,7 @@ impl super::Auth {
             &record.pending_secret,
             &mfa_account_key(&self.mfa_key, user_id),
         )
-        .map_err(|_| bare(Sentinel::Internal))?;
+        .map_err(|_| super::mfa_secret_unavailable())?;
         let secret = String::from_utf8_lossy(&secret).into_owned();
         let Some(step) = crate::gocrypto::match_totp(&secret, code, now) else {
             return Err(AuthError::MfaInvalid);

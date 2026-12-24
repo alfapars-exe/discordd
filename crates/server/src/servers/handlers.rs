@@ -1192,9 +1192,8 @@ pub fn list_events(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         }
         // Go hands invalid UTF-8 to PostgreSQL, which refuses it.
         let Ok(before) = std::str::from_utf8(before) else {
-            eprintln!("ERROR server events: before_id is not valid UTF-8");
             return goresp::error(
-                &goresp::GoError::bare(goresp::Sentinel::Internal),
+                &goresp::GoError::chain(goresp::Sentinel::Internal, invalid_utf8_error(before)),
                 &ctx.request_id,
             );
         };
@@ -1286,4 +1285,25 @@ pub fn event_rsvp(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             Err(e) => goresp::error(&e, &ctx.request_id),
         }
     })
+}
+/// PostgreSQL's refusal of a text parameter that is not UTF-8, as pgx prints
+/// it: the bytes of the first character it cannot read.
+fn invalid_utf8_error(raw: &[u8]) -> String {
+    let at = std::str::from_utf8(raw).map_or_else(|e| e.valid_up_to(), |_| raw.len());
+    let rest = &raw[at..];
+    let len = match rest.first() {
+        Some(0xc0..=0xdf) => 2,
+        Some(0xe0..=0xef) => 3,
+        Some(0xf0..=0xf7) => 4,
+        _ => 1,
+    };
+    let bytes: Vec<String> = rest
+        .iter()
+        .take(len)
+        .map(|b| format!("0x{b:02x}"))
+        .collect();
+    format!(
+        "ERROR: invalid byte sequence for encoding \"UTF8\": {} (SQLSTATE 22021)",
+        bytes.join(" ")
+    )
 }

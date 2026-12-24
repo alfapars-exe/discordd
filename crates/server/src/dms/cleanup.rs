@@ -1,6 +1,7 @@
 //! services/dm_upload_cleanup.go: staged DM uploads ("dmstage_<16 hex>_…")
 //! that no attachment references are removed a day after they were written.
 //! Runs at startup and then hourly, 30 seconds at most per run.
+use crate::logx::err_text;
 
 use super::repo;
 use sqlx::PgPool;
@@ -29,8 +30,7 @@ pub fn start(pool: PgPool, upload_dir: String) -> tokio::task::JoinHandle<()> {
             match tokio::time::timeout(Duration::from_secs(30), run).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) | Err(_) => {
-                    eprintln!("ERROR service.dm DM staging cleanup failed");
-                    crate::logx::Rec::error("service.dm", "DM staging cleanup failed").forward();
+                    crate::logx::Rec::error("service.dm", "DM staging cleanup failed").log();
                 }
             }
         }
@@ -41,11 +41,11 @@ async fn cleanup(pool: &PgPool, dir: &str, before: SystemTime) -> Result<(), Str
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(err_text(&e)),
     };
-    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+    while let Some(entry) = entries.next_entry().await.map_err(|e| err_text(&e))? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let kind = entry.file_type().await.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().await.map_err(|e| err_text(&e))?;
         if !staged_name(&name) || kind.is_dir() || kind.is_symlink() {
             continue;
         }
@@ -53,15 +53,15 @@ async fn cleanup(pool: &PgPool, dir: &str, before: SystemTime) -> Result<(), Str
             .metadata()
             .await
             .and_then(|m| m.modified())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
         if modified >= before {
             continue;
         }
         let url = format!("/api/uploads/{name}");
-        let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+        let mut conn = pool.acquire().await.map_err(|e| err_text(&e))?;
         if repo::attachment_exists(&mut conn, &url)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| err_text(&e))?
         {
             continue;
         }

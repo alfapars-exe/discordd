@@ -5,6 +5,7 @@
 //! row unless they turned the notice off, and a queued e-mail when their
 //! address and preferences allow it. Each drain is bounded to 10 seconds
 //! and 20 pages; the cursors survive between ticks.
+use crate::logx::err_text;
 
 use crate::gotime::{fixed_nanos, now_nanos};
 use sqlx::{PgPool, Row};
@@ -57,7 +58,7 @@ pub fn notice_enabled(raw: Option<&str>, key: &str) -> bool {
 }
 
 fn db(e: sqlx::Error) -> String {
-    e.to_string()
+    err_text(&e)
 }
 
 async fn due_candidates(pool: &PgPool, now: i128, after: &str) -> Result<Vec<Candidate>, String> {
@@ -380,26 +381,20 @@ pub fn start(pool: PgPool) -> tokio::task::JoinHandle<()> {
             ticker.tick().await;
             match tokio::time::timeout(TIMEOUT, drain(&pool, &mut cursors)).await {
                 Ok(Err(e)) => {
-                    eprintln!(
-                        "WARN server_event_notifications event notification delivery failed err={e}"
-                    );
                     crate::logx::Rec::warn(
                         "server_event_notifications",
                         "event notification delivery failed",
                     )
                     .err("err", &crate::logx::err_text(&e))
-                    .forward();
+                    .log();
                 }
                 Err(_) => {
-                    eprintln!(
-                        "WARN server_event_notifications event notification delivery failed err=context deadline exceeded"
-                    );
                     crate::logx::Rec::warn(
                         "server_event_notifications",
                         "event notification delivery failed",
                     )
                     .err("err", "context deadline exceeded")
-                    .forward();
+                    .log();
                 }
                 Ok(Ok(())) => {}
             }

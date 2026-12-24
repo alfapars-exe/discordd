@@ -2,6 +2,7 @@
 //! list for one member, diffed and written inside the server's ACL fence
 //! (ServerMembershipTransactions.WithServerRoles), with Go's NOWAIT row
 //! locks and wait-and-retry.
+use crate::logx::err_text;
 
 use super::members::{Member, fail, member_by_id};
 use super::repo::{self, Role};
@@ -146,9 +147,12 @@ impl Servers {
                     for a in &wait.args {
                         q = q.bind(a);
                     }
-                    q.execute(&mut *conn)
-                        .await
-                        .map_err(|e| fail(format!("wait for concurrent role write: {e}")))?;
+                    q.execute(&mut *conn).await.map_err(|e| {
+                        fail(format!(
+                            "wait for concurrent role write: {e}",
+                            e = err_text(&e)
+                        ))
+                    })?;
                 }
             }
         };
@@ -212,7 +216,12 @@ impl Servers {
         target: &str,
         role_ids: &[String],
     ) -> ServersResult<Attempt> {
-        let begin = |e: sqlx::Error| fail(format!("failed to begin transaction: {e}"));
+        let begin = |e: sqlx::Error| {
+            fail(format!(
+                "failed to begin transaction: {e}",
+                e = err_text(&e)
+            ))
+        };
         let mut tx = conn.begin().await.map_err(begin)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
@@ -245,7 +254,7 @@ impl Servers {
         }
         let current = repo::member_roles(&mut tx, target, server)
             .await
-            .map_err(|e| fail(format!("load target roles: {e}")))?;
+            .map_err(|e| fail(format!("load target roles: {e}", e = err_text(&e))))?;
         let actor_position = highest_position(&actor_roles);
         if current.iter().any(|r| r.is_owner) {
             return Err(forbidden("cannot modify the server owner's roles".into()));
@@ -257,7 +266,7 @@ impl Servers {
         }
         let available = repo::roles_by_server(&mut tx, server)
             .await
-            .map_err(|e| fail(format!("load server roles: {e}")))?;
+            .map_err(|e| fail(format!("load server roles: {e}", e = err_text(&e))))?;
         let changes =
             replacement_changes(&current, &available, role_ids, actor_position, actor_perms)?;
         for role in &changes.add {
@@ -283,7 +292,12 @@ impl Servers {
             .bind(server)
             .execute(&mut *tx)
             .await
-            .map_err(|e| fail(format!("assign role: failed to assign role to user: {e}")))?;
+            .map_err(|e| {
+                fail(format!(
+                    "assign role: failed to assign role to user: {e}",
+                    e = err_text(&e)
+                ))
+            })?;
         }
         for role in &changes.remove {
             let nowait = concat!(lock_assignment!(), " NOWAIT");
@@ -297,12 +311,20 @@ impl Servers {
                 .bind(&role.id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| fail(format!("remove role: failed to remove role from user: {e}")))?;
+                .map_err(|e| {
+                    fail(format!(
+                        "remove role: failed to remove role from user: {e}",
+                        e = err_text(&e)
+                    ))
+                })?;
         }
         let member = member_by_id(&mut tx, server, target).await?;
-        tx.commit()
-            .await
-            .map_err(|e| fail(format!("failed to commit transaction: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            fail(format!(
+                "failed to commit transaction: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         Ok(Attempt::Done(Box::new((member, changes))))
     }
 }

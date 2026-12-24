@@ -4,12 +4,13 @@
 //! MigrateServerInstance, plus the voice-service routes: Create, Update,
 //! the quota report and settings, and the metrics (live, history and time
 //! series).
+use crate::logx::err_text;
 
 use super::internal;
 use crate::auth::handlers::{body_limit, query_get, query_get_bytes, read_body};
 use crate::epoch_micros;
 use crate::gojson::{self, Kind};
-use crate::goresp::{self, GoError, Obj, Sentinel, error_code, error_message};
+use crate::goresp::{self, GoError, Obj, Sentinel, Wrap, error_code, error_message};
 use crate::gotime;
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::http::StatusCode;
@@ -74,10 +75,10 @@ async fn by_id(pool: &PgPool, id: &str) -> Result<Instance, GoError> {
     .bind(id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| internal("get livekit instance", e))?;
+    .map_err(|e| internal("failed to get livekit instance", e))?;
     match row {
         None => Err(GoError::bare(Sentinel::NotFound)),
-        Some(r) => scan(&r).map_err(|e| internal("get livekit instance", e)),
+        Some(r) => scan(&r).map_err(|e| internal("failed to get livekit instance", e)),
     }
 }
 
@@ -104,7 +105,10 @@ pub fn list(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Ok(r) => r,
             Err(e) => {
                 return goresp::error(
-                    &internal("failed to list platform instances", e),
+                    &internal(
+                        "failed to list platform instances: failed to list livekit instances",
+                        e,
+                    ),
                     &ctx.request_id,
                 );
             }
@@ -115,7 +119,10 @@ pub fn list(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 Ok(i) => items.push(i.json),
                 Err(e) => {
                     return goresp::error(
-                        &internal("failed to list platform instances", e),
+                        &internal(
+                            "failed to list platform instances: failed to list livekit instances",
+                            e,
+                        ),
                         &ctx.request_id,
                     );
                 }
@@ -398,7 +405,7 @@ pub fn create(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             let wrap = |e: sqlx::Error| {
                 internal(
                     "failed to create livekit instance",
-                    format!("failed to create livekit instance: {e}"),
+                    format!("failed to create livekit instance: {e}", e = err_text(&e)),
                 )
             };
             sqlx::query(
@@ -551,7 +558,7 @@ pub fn update(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .map_err(|e| {
                 internal(
                     "failed to update livekit instance",
-                    format!("failed to update livekit instance: {e}"),
+                    format!("failed to update livekit instance: {e}", e = err_text(&e)),
                 )
             })?;
             if r.rows_affected() == 0 {
@@ -588,16 +595,16 @@ async fn quota_views(pool: &PgPool) -> Result<Vec<(String, String)>, GoError> {
     .await
     .map_err(|e| {
         internal(
-            "failed to list instances with quota",
-            format!("failed to list instances with quota: {e}"),
+            "",
+            format!("failed to list instances with quota: {e}", e = err_text(&e)),
         )
     })?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
         let inst = scan(r).map_err(|e| {
             internal(
-                "failed to list instances with quota",
-                format!("failed to scan instance with quota: {e}"),
+                "",
+                format!("failed to scan instance with quota: {e}", e = err_text(&e)),
             )
         })?;
         let id: String = r.try_get(0).unwrap_or_default();
@@ -624,7 +631,10 @@ async fn quota_views(pool: &PgPool) -> Result<Vec<(String, String)>, GoError> {
 /// GET /api/admin/livekit/quota.
 pub fn quota_report(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
-        match quota_views(&voice().pool).await {
+        match quota_views(&voice().pool)
+            .await
+            .wrap("failed to list instances with quota")
+        {
             // make([]..., len(instances)): [] when there is none.
             Ok(v) => {
                 let items: Vec<String> = v.into_iter().map(|(_, j)| j).collect();
@@ -690,8 +700,8 @@ pub fn quota_settings(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 }
                 let r = q.bind(&id).execute(&pool).await.map_err(|e| {
                     internal(
-                        "failed to update quota settings",
-                        format!("failed to update quota settings: {e}"),
+                        "",
+                        format!("failed to update quota settings: {e}", e = err_text(&e)),
                     )
                 })?;
                 if r.rows_affected() == 0 {
@@ -894,7 +904,10 @@ pub fn metrics_history(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let row = match row {
             Ok(r) => r,
             Err(e) => {
-                let e = internal("failed to get metrics history summary", e);
+                let e = internal(
+                    "failed to get metrics history summary: failed to get metrics summary",
+                    e,
+                );
                 return goresp::error(&e, &ctx.request_id);
             }
         };
@@ -966,7 +979,10 @@ pub fn metrics_timeseries(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let rows = match rows {
             Ok(r) => r,
             Err(e) => {
-                let e = internal("failed to get metrics time series", e);
+                let e = internal(
+                    "failed to get metrics time series: failed to get metrics time series",
+                    e,
+                );
                 return goresp::error(&e, &ctx.request_id);
             }
         };

@@ -55,10 +55,6 @@ pub fn serve(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let decision = match access::authorize(&app, &creds, &file_url).await {
             Ok(d) => d,
             Err(access::Failure::Db(e)) => {
-                eprintln!(
-                    "ERROR media access lookup failed request_id={} err={e}",
-                    ctx.request_id
-                );
                 crate::logx::diagnostic_error(
                     500,
                     "HTTP_INTERNAL",
@@ -172,13 +168,7 @@ async fn serve_file(upload_dir: &str, req: Req<'_>, name: &str) -> Response<Body
         _ => return not_found(),
     };
     let read_failed = |msg: &str, e: std::io::Error| {
-        eprintln!("ERROR {msg} request_id={} err={e}", req.request_id);
-        goresp::write_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            msg,
-            "INTERNAL",
-            req.request_id,
-        )
+        crate::web::error_ctx_500_text(req.request_id, msg, &crate::logx::err_text(&e))
     };
     let head = match crate::servecontent::read_sniff(&mut file).await {
         Ok(h) => h,

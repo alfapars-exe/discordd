@@ -6,6 +6,7 @@
 //! group DM attachments, DM attachments, report attachments, feedback
 //! attachments, then the public asset columns and the public path prefixes.
 //! The caller is resolved only once an attachment row is found.
+use crate::logx::err_text;
 
 use crate::db::Conn;
 use crate::web::{App, Ctx};
@@ -141,7 +142,7 @@ async fn first(
         .bind(arg)
         .fetch_optional(&mut *conn)
         .await
-        .map_err(|e| Failure::Db(e.to_string()))?;
+        .map_err(|e| Failure::Db(err_text(&e)))?;
     Ok(row.map(|r| r.try_get::<Option<String>, _>(0).ok().flatten()))
 }
 
@@ -163,7 +164,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
         .pool
         .acquire()
         .await
-        .map_err(|e| Failure::Db(e.to_string()))?;
+        .map_err(|e| Failure::Db(err_text(&e)))?;
 
     // Channel attachments: READ_MESSAGES in the message's channel.
     if let Some(message) = first(
@@ -228,7 +229,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
         .bind(&user)
         .fetch_one(&mut *conn)
         .await
-        .map_err(|e| Failure::Db(e.to_string()))?;
+        .map_err(|e| Failure::Db(err_text(&e)))?;
         return Ok(if n > 0 {
             Decision::Allowed
         } else {
@@ -349,7 +350,7 @@ pub async fn authorize(app: &App, creds: &Creds, file_url: &str) -> Result<Decis
     .bind(file_url)
     .fetch_one(&mut *conn)
     .await
-    .map_err(|e| Failure::Db(e.to_string()))?;
+    .map_err(|e| Failure::Db(err_text(&e)))?;
     if public {
         return Ok(Decision::Public);
     }

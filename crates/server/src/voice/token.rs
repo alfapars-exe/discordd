@@ -1,5 +1,6 @@
 //! voice_token.go: the LiveKit access tokens of voice, screen share and
 //! group calls, with the room's E2EE key.
+use crate::logx::err_text;
 
 use super::Voice;
 use super::livekit::{self, VideoGrant};
@@ -77,7 +78,7 @@ pub fn credentials(v: &Voice, user: &str, i: &Instance) -> Result<(String, Strin
         );
         GoError::chain(
             Sentinel::Internal,
-            format!("failed to decrypt livekit api key: {e}"),
+            format!("failed to decrypt livekit api key: {e}", e = err_text(&e)),
         )
     })?;
     let secret = decrypt(v, &i.api_secret).map_err(|e| {
@@ -92,7 +93,10 @@ pub fn credentials(v: &Voice, user: &str, i: &Instance) -> Result<(String, Strin
         );
         GoError::chain(
             Sentinel::Internal,
-            format!("failed to decrypt livekit api secret: {e}"),
+            format!(
+                "failed to decrypt livekit api secret: {e}",
+                e = err_text(&e)
+            ),
         )
     })?;
     Ok((key, secret))
@@ -171,7 +175,7 @@ pub fn issue(v: &Voice, i: Issue<'_>) -> Result<String, GoError> {
         );
         GoError::chain(
             Sentinel::Internal,
-            format!("failed to generate livekit token: {e}"),
+            format!("failed to generate livekit token: {e}", e = err_text(&e)),
         )
     })?;
     Ok(response(&token, i.url, i.channel, v.room_media_key(&room)))
@@ -206,7 +210,7 @@ pub async fn generate_timed(
 ) -> Result<String, GoError> {
     let access = super::repo::token_access(&v.pool, user, channel).await;
     mark("token_lookup");
-    let access = access.map_err(|e| GoError::chain(Sentinel::Internal, e.to_string()))?;
+    let access = access.map_err(|e| GoError::chain(Sentinel::Internal, err_text(&e)))?;
     let Some((admission, instance, used)) = access else {
         return Err(GoError::bare(Sentinel::NotFound));
     };
@@ -265,7 +269,7 @@ pub async fn screen_share(
     let internal = |e: String| GoError::chain(Sentinel::Internal, e);
     let Some((server, kind, _)) = super::repo::channel(&v.pool, channel)
         .await
-        .map_err(|e| internal(format!("failed to get channel: {e}")))?
+        .map_err(|e| internal(format!("failed to get channel: {e}", e = err_text(&e))))?
     else {
         return Err(GoError::bare(Sentinel::NotFound));
     };
@@ -275,7 +279,7 @@ pub async fn screen_share(
     if !server.is_empty() {
         let active = super::repo::timed_out(&v.pool, &server, user)
             .await
-            .map_err(|e| internal(format!("check timeout: {e}")))?;
+            .map_err(|e| internal(format!("check timeout: {e}", e = err_text(&e))))?;
         if active {
             return Err(GoError::new(
                 Sentinel::Forbidden,
@@ -313,7 +317,8 @@ pub async fn screen_share(
         }
         Err(e) => {
             return Err(internal(format!(
-                "failed to get livekit instance for server {server}: {e}"
+                "failed to get livekit instance for server {server}: {e}",
+                e = err_text(&e)
             )));
         }
     };
@@ -341,7 +346,12 @@ pub async fn screen_share(
         &grant,
         livekit::VOICE_TOKEN_TTL,
     )
-    .map_err(|e| internal(format!("failed to generate screen share token: {e}")))?;
+    .map_err(|e| {
+        internal(format!(
+            "failed to generate screen share token: {e}",
+            e = err_text(&e)
+        ))
+    })?;
     Ok(response(
         &token,
         &instance.url,
@@ -367,7 +377,7 @@ pub async fn group_call(v: &Arc<Voice>, group: &str, user: &str) -> Result<Strin
             .bind(group)
             .fetch_optional(&v.pool)
             .await
-            .map_err(|e| internal(e.to_string()))?;
+            .map_err(|e| internal(err_text(&e)))?;
     let Some((room_key, epoch)) = row else {
         return Err(GoError::bare(Sentinel::NotFound));
     };
@@ -376,7 +386,7 @@ pub async fn group_call(v: &Arc<Voice>, group: &str, user: &str) -> Result<Strin
             .bind(user)
             .fetch_optional(&v.pool)
             .await
-            .map_err(|e| internal(e.to_string()))?;
+            .map_err(|e| internal(err_text(&e)))?;
     let (username, display) = names.unwrap_or_default();
     let name = display.filter(|d| !d.is_empty()).unwrap_or(username);
     let grant = VideoGrant {
@@ -395,7 +405,12 @@ pub async fn group_call(v: &Arc<Voice>, group: &str, user: &str) -> Result<Strin
         &grant,
         livekit::VOICE_TOKEN_TTL,
     )
-    .map_err(|e| internal(format!("failed to generate group call token: {e}")))?;
+    .map_err(|e| {
+        internal(format!(
+            "failed to generate group call token: {e}",
+            e = err_text(&e)
+        ))
+    })?;
     let passphrase = hmac_b64(&v.key, &format!("group-dm-media-v1:{group}:{epoch}"));
     let context = hmac_b64(
         &v.key,

@@ -133,8 +133,11 @@ async fn remove_application_tx(
         Ok(()) => {}
         Err(AnonymizeError::Db(e)) => return Err(e.into()),
         Err(AnonymizeError::BadMusicQueue) => {
-            eprintln!("ERROR auth anonymize music requester metadata: bad queue JSON");
-            return Err(bare(Sentinel::Internal).into());
+            return Err(AuthError::Go(goresp::GoError::chain(
+                Sentinel::Internal,
+                "anonymize music requester metadata: invalid queue JSON",
+            ))
+            .into());
         }
         Err(_) => return Err(bare(Sentinel::Internal).into()),
     }
@@ -281,7 +284,6 @@ async fn transfer_tx(
             .fetch_all(&mut *tx)
             .await?;
     let [owner_role] = roles.as_slice() else {
-        eprintln!("ERROR auth ownership role invariant unavailable server_id={server}");
         return Err(AuthError::Go(goresp::GoError::chain(
             Sentinel::Internal,
             "ownership role invariant unavailable",

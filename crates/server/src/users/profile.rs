@@ -12,7 +12,7 @@ use crate::auth::repo::{random_hex, user_by_id, user_by_username};
 use crate::auth::user::User;
 use crate::auth::validate::contains_steering_chars;
 use crate::gojson::{self, Value};
-use crate::goresp::{GoError, Obj, Sentinel};
+use crate::goresp::{GoError, Obj, Sentinel, Wrap};
 use crate::gotime::{ZERO_TIME, rfc3339_nano};
 use crate::hub::{Frame, publish};
 use crate::notifications::push as notify;
@@ -337,7 +337,9 @@ impl Users {
         target: &str,
     ) -> UsersResult<bool> {
         if viewer.is_empty() || target.is_empty() {
-            return Err(internal());
+            return Err(internal(
+                "profile audience: viewer and target IDs are required",
+            ));
         }
         if viewer == target {
             return Ok(true);
@@ -346,7 +348,8 @@ impl Users {
             return Ok(false);
         }
         let (data, _) = Self::read_preferences(db, target).await?;
-        let audience = prefs::profile_audience(data.as_bytes()).ok_or_else(internal)?;
+        let audience = prefs::profile_audience(data.as_bytes())
+            .ok_or_else(|| internal("profile audience: invalid target preferences"))?;
         if let Some(f) = social::by_pair(db, viewer, target).await?
             && f.status == "accepted"
         {
@@ -355,8 +358,8 @@ impl Users {
         if audience == "friends_only" {
             return Ok(false);
         }
-        let viewer_servers = social::member_server_ids(db, viewer).await?;
-        let target_servers = social::member_server_ids(db, target).await?;
+        let viewer_servers = social::user_server_ids(db, viewer).await?;
+        let target_servers = social::user_server_ids(db, target).await?;
         for server in viewer_servers.iter().filter(|s| target_servers.contains(s)) {
             if audience == "all_servers" {
                 return Ok(true);
@@ -365,7 +368,8 @@ impl Users {
                 sqlx::query_scalar("SELECT COUNT(*) FROM server_members WHERE server_id = $1")
                     .bind(server)
                     .fetch_one(&mut *db)
-                    .await?;
+                    .await
+                    .wrap("failed to get member count")?;
             if count <= SMALL_SERVER_MAX {
                 return Ok(true);
             }
@@ -384,7 +388,8 @@ impl Users {
         let current;
         let modes = if modes.is_empty() {
             let (data, _) = Self::read_preferences(db, target).await?;
-            current = [prefs::profile_audience(data.as_bytes()).ok_or_else(internal)?];
+            current = [prefs::profile_audience(data.as_bytes())
+                .ok_or_else(|| internal("profile audience: invalid target preferences"))?];
             &current[..]
         } else {
             modes
@@ -395,7 +400,7 @@ impl Users {
                 "all_servers" => (all, friends) = (true, true),
                 "small_servers" => (small, friends) = (true, true),
                 "friends_only" => friends = true,
-                _ => return Err(internal()),
+                _ => return Err(internal("profile audience: unknown invalidation audience")),
             }
         }
         let mut eligible = std::collections::BTreeSet::new();
@@ -407,14 +412,15 @@ impl Users {
             }
         }
         if all || small {
-            for server in social::member_server_ids(db, target).await? {
+            for server in social::user_server_ids(db, target).await? {
                 if !all {
                     let count: i64 = sqlx::query_scalar(
                         "SELECT COUNT(*) FROM server_members WHERE server_id = $1",
                     )
                     .bind(&server)
                     .fetch_one(&mut *db)
-                    .await?;
+                    .await
+                    .wrap("failed to get member count")?;
                     if count > SMALL_SERVER_MAX {
                         continue;
                     }
@@ -423,7 +429,8 @@ impl Users {
                     sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id = $1")
                         .bind(&server)
                         .fetch_all(&mut *db)
-                        .await?;
+                        .await
+                        .wrap("failed to list member ids")?;
                 eligible.extend(members.into_iter().filter(|m| m != target));
             }
         }
@@ -440,7 +447,8 @@ impl Users {
             .bind(target)
             .bind(batch)
             .fetch_all(&mut *db)
-            .await?;
+            .await
+            .wrap("list profile audience blocks")?;
             for row in rows {
                 let (blocker, blocked_id): (String, String) = (row.try_get(0)?, row.try_get(1)?);
                 blocked.insert(if blocker == target {
@@ -481,7 +489,8 @@ impl Users {
             return Ok(empty);
         };
         let raw: String = row.try_get(0)?;
-        let mut out = showcase::unmarshal(raw.as_bytes()).ok_or_else(internal)?;
+        let mut out = showcase::unmarshal(raw.as_bytes())
+            .ok_or_else(|| internal("invalid profile showcase document"))?;
         showcase::normalize(&mut out);
         out.scope_server_id = scope.into();
         out.version = row.try_get(1)?;
@@ -604,11 +613,15 @@ impl Users {
         let mut user = user_by_id(&mut conn, user_id)
             .await?
             .ok_or_else(|| GoError::bare(Sentinel::NotFound))?;
-        let viewers = Self::audience_viewers(&mut conn, user_id, &[]).await?;
+        let viewers = Self::audience_viewers(&mut conn, user_id, &[])
+            .await
+            .wrap("resolve profile update recipients")?;
         if let Some(name) = &req.username
             && !name.eq_ignore_ascii_case(&user.username)
         {
-            if let Some(existing) = user_by_username(&mut conn, name).await?
+            if let Some(existing) = user_by_username(&mut conn, name)
+                .await
+                .wrap("failed to check username availability")?
                 && existing.id != user_id
             {
                 return Err(GoError::new(
@@ -665,7 +678,8 @@ impl Users {
         .bind(&user.accent_color)
         .bind(user_id)
         .execute(&mut *conn)
-        .await?;
+        .await
+        .wrap("failed to update user profile: failed to update user")?;
         if updated.rows_affected() == 0 {
             return Err(GoError::chain(
                 Sentinel::NotFound,

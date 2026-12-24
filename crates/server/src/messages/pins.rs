@@ -9,6 +9,7 @@ use super::repo::message_by_id;
 use super::service::{can_read, channel_in_server};
 use super::shared::{channel_perms, message_json, no_user, user_id};
 use super::{Message, Messages, MessagesResult, PublicUser, internal, time_json};
+use crate::db::wrap;
 use crate::epoch_micros;
 use crate::goresp::{self, GoError, Obj, Sentinel, error_message};
 use crate::servers::perm;
@@ -130,7 +131,8 @@ async fn pins_by_channel(conn: &mut PgConnection, channel: &str) -> Result<Vec<P
     ))
     .bind(channel)
     .fetch_all(conn)
-    .await?;
+    .await
+    .map_err(wrap("failed to get pinned messages"))?;
     rows.iter().map(scan_pin).collect()
 }
 
@@ -187,7 +189,7 @@ impl Messages {
         let m = match message_by_id(conn, message).await {
             Ok(Some(m)) => m,
             Ok(None) => return Err(GoError::bare(Sentinel::NotFound)),
-            Err(e) => return Err(internal("failed to get message by id", e)),
+            Err(e) => return Err(internal("", e)),
         };
         if m.channel_id != channel {
             return Err(GoError::new(
@@ -214,7 +216,7 @@ impl Messages {
         }
         let pins = pins_by_channel(&mut conn, channel)
             .await
-            .map_err(|e| internal("failed to get pinned messages", e))?;
+            .map_err(|e| internal("", e))?;
         let items: Vec<String> = pins.iter().map(Pin::to_json).collect();
         Ok(format!("[{}]", items.join(",")))
     }
@@ -240,7 +242,12 @@ impl Messages {
                 .bind(channel)
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|e| internal("failed to check pin count", e))?;
+                .map_err(|e| {
+                    internal(
+                        "failed to check pin count: failed to count pinned messages",
+                        e,
+                    )
+                })?;
         if count >= MAX_PINS {
             return Err(GoError::new(
                 Sentinel::BadRequest,
@@ -290,9 +297,11 @@ impl Messages {
                 ..Default::default()
             },
         );
-        eprintln!(
-            "INFO service.pin message pinned message_id={message} channel_id={channel} pinned_by={user}"
-        );
+        crate::logx::Rec::info("service.pin", "message pinned")
+            .str("message_id", message)
+            .str("channel_id", channel)
+            .str("pinned_by", user)
+            .log();
         Ok(json)
     }
 
@@ -334,7 +343,10 @@ impl Messages {
                 ..Default::default()
             },
         );
-        eprintln!("INFO service.pin message unpinned message_id={message} channel_id={channel}");
+        crate::logx::Rec::info("service.pin", "message unpinned")
+            .str("message_id", message)
+            .str("channel_id", channel)
+            .log();
         Ok(())
     }
 }

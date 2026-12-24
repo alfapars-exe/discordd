@@ -8,6 +8,7 @@
 //! (`multipart::parse_limited_n_spooled`), so a file is in memory or a
 //! section of the form's temp file, and is copied from there to the upload
 //! directory without a second copy in memory.
+use crate::logx::err_text;
 
 use crate::goresp::{GoError, Sentinel};
 use crate::uploads::multipart::{Form, SpooledFile};
@@ -214,7 +215,7 @@ fn write_upload_file<D: Dest>(
         Err(CopyError::Read(e)) => {
             let text = match src_path {
                 Some(path) => path_error("read", path, &e),
-                None => e.to_string(),
+                None => err_text(&e),
             };
             return Err(format!("failed to save file: {text}"));
         }
@@ -260,7 +261,7 @@ pub(super) async fn store_image(
         .unwrap_or_else(|e| {
             Err(StoreError::Upload(GoError::chain(
                 Sentinel::Internal,
-                format!("failed to save file: {e}"),
+                format!("failed to save file: {e}", e = err_text(&e)),
             )))
         })
 }
@@ -275,7 +276,7 @@ fn store(
     let mut src = part.open().map_err(|e| {
         StoreError::Open(match temp {
             Some(path) => path_error("open", path, &e),
-            None => e.to_string(),
+            None => err_text(&e),
         })
     })?;
     let refuse = |text: String| StoreError::Upload(GoError::new(Sentinel::BadRequest, text));
@@ -298,8 +299,12 @@ fn store(
     }
     let internal = |text: String| StoreError::Upload(GoError::chain(Sentinel::Internal, text));
     let mut raw = [0u8; 8];
-    getrandom::fill(&mut raw)
-        .map_err(|e| internal(format!("failed to generate random filename: {e}")))?;
+    getrandom::fill(&mut raw).map_err(|e| {
+        internal(format!(
+            "failed to generate random filename: {e}",
+            e = err_text(&e)
+        ))
+    })?;
     let prefix: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     let filename = sniff::sanitize_filename(&part.filename);
     let disk = format!("{prefix}_{filename}");

@@ -86,7 +86,7 @@ pub fn register_game_identity(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     .finish(),
             ),
             Ok(_) => go_err(&ctx, GoError::bare(Sentinel::NotFound)),
-            Err(e) => internal(&ctx, "register game identity", e),
+            Err(e) => internal(&ctx, e),
         }
     })
 }
@@ -114,7 +114,7 @@ pub fn list_game_grants(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                         .finish(),
                 )
             }
-            Err(e) => internal(&ctx, "list game grants", e),
+            Err(e) => internal(&ctx, e),
         }
     })
 }
@@ -256,7 +256,7 @@ fn change_game_grant(app: Arc<App>, mut ctx: Ctx, revoke: bool) -> HandlerFuture
             Ok(json) => success(StatusCode::OK, &json),
             Err(TxError::NotFound) => go_err(&ctx, GoError::bare(Sentinel::NotFound)),
             Err(TxError::Conflict) => go_err(&ctx, GoError::bare(Sentinel::Conflict)),
-            Err(TxError::Db(e)) => internal(&ctx, "change game grant", e),
+            Err(TxError::Db(e)) => internal(&ctx, e),
         }
     })
 }

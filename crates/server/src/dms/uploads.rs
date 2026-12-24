@@ -3,6 +3,7 @@
 //! idempotent send commits the rows with the message; the legacy send adds
 //! them after it), and a staged file is only discarded while no row names it.
 //! The startup cleanup (cleanup.rs) reconciles what a lost commit leaves.
+use crate::logx::err_text;
 
 use super::repo::game_mutation_guard;
 use super::{Attachment, Dms, DmsResult, Fail, internal};
@@ -54,14 +55,13 @@ pub fn failure_text(e: &GoError) -> String {
     if e.sentinel == Sentinel::BadRequest {
         return e.message();
     }
-    eprintln!("WARN dm attachment upload failed err={}", e.message());
     crate::logx::Rec::bare(
         crate::admin::applog::Level::Warn,
         "dm attachment upload failed",
     )
     .err("err", &e.message())
     .ctx()
-    .forward();
+    .log();
     "upload failed".into()
 }
 
@@ -91,7 +91,10 @@ async fn write_staged(dest: std::path::PathBuf, data: Vec<u8>) -> DmsResult<()> 
             StageStep::Create => "create",
             StageStep::Save => "save",
         };
-        GoError::chain(Sentinel::Internal, format!("failed to {what} file: {e}"))
+        GoError::chain(
+            Sentinel::Internal,
+            format!("failed to {what} file: {e}", e = err_text(&e)),
+        )
     })
 }
 
@@ -250,7 +253,7 @@ pub async fn create_attachment(db: &mut PgConnection, a: &mut Attachment) -> Res
     .bind(a.upload_index)
     .execute(&mut *db)
     .await
-    .map_err(|e| Fail::Db(format!("failed to create DM attachment: {e}")))?;
+    .map_err(|e| Fail::Db(format!("failed to create DM attachment: {e}", e = err_text(&e))))?;
     if let Ok(Some(t)) = sqlx::query_scalar::<_, Option<i64>>(concat!(
         "SELECT ",
         crate::epoch_micros!("created_at"),
@@ -325,7 +328,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(step, StageStep::Save);
-        assert_eq!(e.to_string(), "no space left on device");
+        assert_eq!(err_text(&e), "no space left on device");
         assert_eq!(count(&dir), 0);
 
         // A failed fsync counts as a failed write, as Go's Sync does.

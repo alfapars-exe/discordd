@@ -3,6 +3,7 @@
 //! webhook.ReceiveWebhookEvent: an HS256 JWT in Authorization whose sha256
 //! claim is the body's digest); events about a room must come from the
 //! instance that room's server uses.
+use crate::logx::err_text;
 
 use super::Voice;
 use crate::admin::applog::Level;
@@ -73,7 +74,12 @@ async fn key_provider(v: &Voice) -> Result<Provider, String> {
         sqlx::query_as("SELECT id, api_key, api_secret FROM livekit_instances")
             .fetch_all(&v.pool)
             .await
-            .map_err(|e| format!("list instances: list all livekit instances: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "list instances: list all livekit instances: {e}",
+                    e = err_text(&e)
+                )
+            })?;
     let mut p = Provider {
         credentials: HashMap::new(),
         ambiguous: HashSet::new(),
@@ -83,16 +89,13 @@ async fn key_provider(v: &Voice) -> Result<Provider, String> {
         let key = match crate::gocrypto::decrypt(&key, &v.key) {
             Ok(k) => k,
             Err(e) => {
-                eprintln!(
-                    "ERROR handler.livekit_webhook failed to decrypt key for instance instance_id={id}"
-                );
                 crate::logx::Rec::error(
                     "handler.livekit_webhook",
                     "failed to decrypt key for instance",
                 )
                 .str("instance_id", &id)
                 .err("err", &e)
-                .forward();
+                .log();
                 continue;
             }
         };
@@ -105,16 +108,13 @@ async fn key_provider(v: &Voice) -> Result<Provider, String> {
         let secret = match crate::gocrypto::decrypt(&secret, &v.key) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "ERROR handler.livekit_webhook failed to decrypt secret for instance instance_id={id}"
-                );
                 crate::logx::Rec::error(
                     "handler.livekit_webhook",
                     "failed to decrypt secret for instance",
                 )
                 .str("instance_id", &id)
                 .err("err", &e)
-                .forward();
+                .log();
                 continue;
             }
         };
@@ -305,10 +305,9 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         let provider = match key_provider(&v).await {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("ERROR handler.livekit_webhook failed to load keys err={e:?}");
                 crate::logx::Rec::error("handler.livekit_webhook", "failed to load keys")
                     .err("err", &crate::logx::err_text(&e))
-                    .forward();
+                    .log();
                 return error_message(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
             }
         };
@@ -319,12 +318,11 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .map(|h| String::from_utf8_lossy(h.as_bytes()).into_owned())
             .unwrap_or_default();
         let invalid_issuer = || {
-            eprintln!("WARN handler.livekit_webhook verification failed: invalid issuer token");
             crate::logx::Rec::warn(
                 "handler.livekit_webhook",
                 "verification failed: invalid issuer token",
             )
-            .forward();
+            .log();
             unauthorized()
         };
         let Some((token, api_key)) = parse_unverified(&auth) else {
@@ -334,25 +332,19 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             return invalid_issuer();
         }
         let Some(issuer) = provider.instance_for(&api_key) else {
-            eprintln!(
-                "WARN handler.livekit_webhook verification failed: unknown or ambiguous issuer"
-            );
             crate::logx::Rec::warn(
                 "handler.livekit_webhook",
                 "verification failed: unknown or ambiguous issuer",
             )
-            .forward();
+            .log();
             return unauthorized();
         };
         // webhook.Receive: the body under http.MaxBytesReader(64 KiB).
         let body = read_body(&mut ctx, MAX_BODY + 1).await;
         if body.len() > MAX_BODY {
-            eprintln!(
-                "ERROR handler.livekit_webhook verification failed err=\"http: request body too large\""
-            );
             crate::logx::Rec::error("handler.livekit_webhook", "verification failed")
                 .err("err", "http: request body too large")
-                .forward();
+                .log();
             return unauthorized();
         }
         let secret = provider.secret(&api_key);
@@ -364,7 +356,6 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .filter(|c| c.as_bytes() == digest.as_bytes())
             .and_then(|_| parse_event(&body))
         else {
-            eprintln!("ERROR handler.livekit_webhook verification failed");
             // webhook.ReceiveWebhookEvent's error: Rust only tells the
             // missing secret from the rest.
             let err = if secret.is_empty() {
@@ -374,7 +365,7 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             };
             crate::logx::Rec::error("handler.livekit_webhook", "verification failed")
                 .err("err", err)
-                .forward();
+                .log();
             return unauthorized();
         };
         if matches!(
@@ -392,24 +383,18 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             match bound {
                 Ok(()) => {}
                 Err(true) => {
-                    eprintln!(
-                        "WARN handler.livekit_webhook rejected webhook room-instance binding err=\"webhook room binding lookup failed\""
-                    );
                     crate::logx::Rec::warn(
                         "handler.livekit_webhook",
                         "rejected webhook room-instance binding",
                     )
                     .err("err", "webhook room binding lookup failed")
-                    .forward();
+                    .log();
                     return error_message(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "temporarily unavailable",
                     );
                 }
                 Err(false) => {
-                    eprintln!(
-                        "WARN handler.livekit_webhook rejected webhook room-instance binding"
-                    );
                     let err = if event.room.as_deref().and_then(split_room).is_none() {
                         "webhook room name malformed"
                     } else {
@@ -420,7 +405,7 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                         "rejected webhook room-instance binding",
                     )
                     .err("err", err)
-                    .forward();
+                    .log();
                     return unauthorized();
                 }
             }
@@ -435,15 +420,12 @@ pub fn handle(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             if let Err(e) =
                 super::stream::notify_screen_share_start(&v, &publication, &issuer).await
             {
-                eprintln!(
-                    "ERROR handler.livekit_webhook failed to process stream start notification err={e:?}"
-                );
                 crate::logx::Rec::error(
                     "handler.livekit_webhook",
                     "failed to process stream start notification",
                 )
                 .err("err", &crate::logx::err_text(&e))
-                .forward();
+                .log();
                 return error_message(StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable");
             }
         }
@@ -481,15 +463,12 @@ async fn log_event(v: &Arc<Voice>, request_id: &str, e: &Event) {
                 super::lifecycle::enforce_on_join(v, server, channel, user).await;
             }
             _ => {
-                eprintln!(
-                    "ERROR handler.livekit_webhook enforceModerationOnJoin: unparseable room name room={room:?}"
-                );
                 crate::logx::Rec::error(
                     "handler.livekit_webhook",
                     "enforceModerationOnJoin: unparseable room name",
                 )
                 .str("room", &room)
-                .forward();
+                .log();
             }
         }
         format!("participant joined room {room}")

@@ -2,6 +2,7 @@
 //! on PostgreSQL): one JSON document per user, replaced by each request and
 //! kept for 24 hours. A job with attachments is handed to the archive worker
 //! (archive.rs), which builds the ZIP that DownloadAttachments serves.
+use crate::logx::err_text;
 
 pub mod archive;
 pub mod handlers;
@@ -207,19 +208,19 @@ impl Cell {
 fn cells(row: &PgRow) -> Result<BTreeMap<String, Cell>, String> {
     let mut out = BTreeMap::new();
     for (i, col) in row.columns().iter().enumerate() {
-        let raw = row.try_get_raw(i).map_err(|e| e.to_string())?;
+        let raw = row.try_get_raw(i).map_err(|e| err_text(&e))?;
         let cell = if raw.is_null() {
             Cell::Null
         } else {
             match col.type_info().name() {
                 "TEXT" | "VARCHAR" | "NAME" | "BPCHAR" => {
-                    Cell::Str(row.try_get::<String, _>(i).map_err(|e| e.to_string())?)
+                    Cell::Str(row.try_get::<String, _>(i).map_err(|e| err_text(&e))?)
                 }
-                "INT8" => Cell::Int(row.try_get::<i64, _>(i).map_err(|e| e.to_string())?),
-                "INT4" => Cell::Int(row.try_get::<i32, _>(i).map_err(|e| e.to_string())? as i64),
-                "INT2" => Cell::Int(row.try_get::<i16, _>(i).map_err(|e| e.to_string())? as i64),
+                "INT8" => Cell::Int(row.try_get::<i64, _>(i).map_err(|e| err_text(&e))?),
+                "INT4" => Cell::Int(row.try_get::<i32, _>(i).map_err(|e| err_text(&e))? as i64),
+                "INT2" => Cell::Int(row.try_get::<i16, _>(i).map_err(|e| err_text(&e))? as i64),
                 "TIMESTAMPTZ" => {
-                    let bytes = raw.as_bytes().map_err(|e| e.to_string())?;
+                    let bytes = raw.as_bytes().map_err(|e| err_text(&e))?;
                     let b: [u8; 8] = bytes.try_into().map_err(|_| "timestamptz width")?;
                     Cell::Time(i64::from_be_bytes(b) + PG_EPOCH_MICROS)
                 }
@@ -354,7 +355,7 @@ pub enum CreateError {
 
 impl From<sqlx::Error> for CreateError {
     fn from(e: sqlx::Error) -> Self {
-        CreateError::Internal(e.to_string())
+        CreateError::Internal(err_text(&e))
     }
 }
 
@@ -421,19 +422,18 @@ impl Exports {
             if *name == "friendships" {
                 q = q.bind(&user.id);
             }
-            let rows = q
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| CreateError::Internal(format!("export {name}: {e}")))?;
+            let rows = q.fetch_all(&self.pool).await.map_err(|e| {
+                CreateError::Internal(format!("export {name}: {e}", e = err_text(&e)))
+            })?;
             let mut items = Vec::new();
             for row in &rows {
-                let mut map =
-                    cells(row).map_err(|e| CreateError::Internal(format!("export {name}: {e}")))?;
+                let mut map = cells(row).map_err(|e| {
+                    CreateError::Internal(format!("export {name}: {e}", e = err_text(&e)))
+                })?;
                 if name.ends_with("_attachments") {
-                    attachments.push(
-                        attachment_json(name, &map)
-                            .map_err(|e| CreateError::Internal(format!("export {name}: {e}")))?,
-                    );
+                    attachments.push(attachment_json(name, &map).map_err(|e| {
+                        CreateError::Internal(format!("export {name}: {e}", e = err_text(&e)))
+                    })?);
                     map.remove("encryption_version");
                 }
                 items.push(J::Obj(
@@ -522,7 +522,7 @@ impl Exports {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| CreateError::Internal(format!("export music queues: {e}")))?;
+        .map_err(|e| CreateError::Internal(format!("export music queues: {e}", e = err_text(&e))))?;
         let mut items = Vec::new();
         for r in &rows {
             let channel: String = r.try_get(0)?;

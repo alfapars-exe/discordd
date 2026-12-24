@@ -2,6 +2,7 @@
 //! (voice_callback_wiring.go), the moderation pre-check
 //! (voice_authorizer.go) and the voice activity writer
 //! (voice_activity_writer.go).
+use crate::logx::err_text;
 
 use super::Voice;
 use super::state::{DEAFEN_MEMBERS, MOVE_MEMBERS, MUTE_MEMBERS};
@@ -55,10 +56,9 @@ impl Op {
     /// field specs), or None for what Go drops before the callback.
     pub fn from_fields(op: &str, user: &str, f: &[Field]) -> Option<Op> {
         let warn = |msg: &str| {
-            eprintln!("WARN ws.dispatch {msg} user_id={user}");
             crate::logx::Rec::warn("ws.dispatch", msg)
                 .str("user_id", user)
-                .forward();
+                .log();
         };
         Some(match op {
             "voice_join" => {
@@ -146,17 +146,13 @@ async fn authorized(v: &Voice, actor: &str, target: &str, action: &str) -> bool 
 }
 
 /// The voice callbacks' error record (voice_callback_wiring.go: hubLogger,
-/// component "server"); `fields` is the stderr text, `attrs` the record's.
-fn log_err(what: &str, fields: &str, attrs: &[(&str, &str)], e: &crate::goresp::GoError) {
-    eprintln!(
-        "ERROR ws.hub {what} area=voice {fields} err={:?}",
-        e.message()
-    );
+/// component "server").
+fn log_err(what: &str, attrs: &[(&str, &str)], e: &crate::goresp::GoError) {
     crate::logx::Rec::error("server", what)
         .str("area", "voice")
         .strs(attrs)
         .err("err", &e.message())
-        .forward();
+        .log();
 }
 
 /// Runs the op's callback (inside the user's ordered dispatch).
@@ -183,7 +179,6 @@ pub async fn run(user: String, info: crate::hub::UserInfo, op: Op) {
                 Ok(()) => enqueue_activity(&user, &channel),
                 Err(e) => log_err(
                     "voice join failed",
-                    &format!("user_id={user} channel_id={channel}"),
                     &[("user_id", &user), ("channel_id", &channel)],
                     &e,
                 ),
@@ -197,12 +192,7 @@ pub async fn run(user: String, info: crate::hub::UserInfo, op: Op) {
             streaming,
         } => {
             if let Err(e) = v.update_state(&user, muted, deafened, streaming).await {
-                log_err(
-                    "voice state update failed",
-                    &format!("user_id={user}"),
-                    &[("user_id", &user)],
-                    &e,
-                );
+                log_err("voice state update failed", &[("user_id", &user)], &e);
             }
         }
         Op::AdminState {
@@ -211,22 +201,18 @@ pub async fn run(user: String, info: crate::hub::UserInfo, op: Op) {
             deafened,
         } => {
             if !authorized(&v, &user, &target, "mute").await {
-                eprintln!(
-                    "WARN ws.dispatch voice_admin_state_update denied: insufficient perms actor_id={user} target_id={target}"
-                );
                 crate::logx::Rec::warn(
                     "ws.dispatch",
                     "voice_admin_state_update denied: insufficient perms",
                 )
                 .str("actor_id", &user)
                 .str("target_id", &target)
-                .forward();
+                .log();
                 return;
             }
             if let Err(e) = v.admin_update_state(&user, &target, muted, deafened).await {
                 log_err(
                     "voice admin state update failed",
-                    &format!("admin_user_id={user} target_user_id={target}"),
                     &[("admin_user_id", &user), ("target_user_id", &target)],
                     &e,
                 );
@@ -234,19 +220,15 @@ pub async fn run(user: String, info: crate::hub::UserInfo, op: Op) {
         }
         Op::Move { target, channel } => {
             if !authorized(&v, &user, &target, "move").await {
-                eprintln!(
-                    "WARN ws.dispatch voice_move_user denied: insufficient perms actor_id={user} target_id={target}"
-                );
                 crate::logx::Rec::warn("ws.dispatch", "voice_move_user denied: insufficient perms")
                     .str("actor_id", &user)
                     .str("target_id", &target)
-                    .forward();
+                    .log();
                 return;
             }
             if let Err(e) = v.move_user(&user, &target, &channel).await {
                 log_err(
                     "voice move user failed",
-                    &format!("mover_user_id={user} target_user_id={target} channel_id={channel}"),
                     &[
                         ("mover_user_id", &user),
                         ("target_user_id", &target),
@@ -258,22 +240,18 @@ pub async fn run(user: String, info: crate::hub::UserInfo, op: Op) {
         }
         Op::Disconnect { target } => {
             if !authorized(&v, &user, &target, "disconnect").await {
-                eprintln!(
-                    "WARN ws.dispatch voice_disconnect_user denied: insufficient perms actor_id={user} target_id={target}"
-                );
                 crate::logx::Rec::warn(
                     "ws.dispatch",
                     "voice_disconnect_user denied: insufficient perms",
                 )
                 .str("actor_id", &user)
                 .str("target_id", &target)
-                .forward();
+                .log();
                 return;
             }
             if let Err(e) = v.admin_disconnect(&user, &target).await {
                 log_err(
                     "voice admin disconnect user failed",
-                    &format!("disconnecter_user_id={user} target_user_id={target}"),
                     &[("disconnecter_user_id", &user), ("target_user_id", &target)],
                     &e,
                 );
@@ -501,7 +479,10 @@ async fn activity_write(
     let ended =
         |c: &crate::shutdown::Cancel| c.is_cancelled() || tokio::time::Instant::now() >= deadline;
     if let Err(e) = under(pool, &mut cancel, deadline, Stmt::User(user)).await {
-        let err = format!("failed to update user voice activity: {e}");
+        let err = format!(
+            "failed to update user voice activity: {e}",
+            e = err_text(&e)
+        );
         crate::logx::Rec::error("server", "failed to update user voice activity")
             .str("area", "voice")
             .str("user_id", user)
@@ -516,7 +497,7 @@ async fn activity_write(
         other => {
             // GetByID: pkg.ErrNotFound as it is, anything else wrapped.
             let err = match other {
-                Err(e) => format!("failed to get channel by id: {e}"),
+                Err(e) => format!("failed to get channel by id: {e}", e = err_text(&e)),
                 Ok(_) => "not found".to_string(),
             };
             crate::logx::Rec::error("server", "channel lookup for activity tracking failed")
@@ -531,7 +512,10 @@ async fn activity_write(
         return;
     }
     if let Err(e) = under(pool, &mut cancel, deadline, Stmt::Server(&server)).await {
-        let err = format!("failed to update last voice activity: {e}");
+        let err = format!(
+            "failed to update last voice activity: {e}",
+            e = err_text(&e)
+        );
         crate::logx::Rec::error("server", "failed to update server voice activity")
             .str("area", "voice")
             .str("server_id", &server)

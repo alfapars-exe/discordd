@@ -21,6 +21,7 @@ pub mod reminders;
 pub mod saved;
 pub mod search;
 
+use crate::goresp::internal;
 use crate::goresp::{GoError, Sentinel};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -43,11 +44,6 @@ impl MsgExtras {
     pub fn pool(&self) -> PgPool {
         self.pool.clone()
     }
-}
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.msgextras {context}: {e}");
-    GoError::bare(Sentinel::Internal)
 }
 
 fn bad_request(detail: impl Into<String>) -> GoError {

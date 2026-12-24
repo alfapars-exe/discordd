@@ -301,7 +301,7 @@ impl MsgExtras {
         .bind(user)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| internal("list reminders", e))?;
+        .map_err(|e| internal("", e))?;
         let mut items = Vec::new();
         for row in &rows {
             items.push(
@@ -358,7 +358,7 @@ impl MsgExtras {
         .bind(user)
         .execute(&self.pool)
         .await
-        .map_err(|e| internal("cancel reminder", e))?;
+        .map_err(|e| internal("", e))?;
         if res.rows_affected() == 0 {
             return Err(not_found("scheduled reminder not found"));
         }

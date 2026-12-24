@@ -17,6 +17,7 @@
 //! Go also wakes the worker from a PostgreSQL LISTEN (the queue waker, not
 //! ported): here the idle poll alone (200 ms, doubling to 5 s while idle)
 //! picks the jobs up.
+use crate::logx::err_text;
 
 use super::prefs_decode;
 use crate::export::pgcancel::CallCtx;
@@ -377,7 +378,10 @@ async fn fail_batch(conn: &mut PgConnection, job: &Job) -> DbResult<()> {
 async fn failed(ctx: &mut CallCtx<'_>, job: &Job, cause: String) -> String {
     match ctx.call(async |c| fail_batch(c, job).await).await {
         Ok(()) => cause,
-        Err(e) => format!("{cause} (also failed to schedule retry: {e})"),
+        Err(e) => format!(
+            "{cause} (also failed to schedule retry: {e})",
+            e = err_text(&e)
+        ),
     }
 }
 
@@ -402,7 +406,10 @@ pub async fn process_next_batch(ctx: &mut CallCtx<'_>) -> Result<bool, String> {
                 return Err(failed(
                     ctx,
                     &job,
-                    format!("read channel notification preferences: {e}"),
+                    format!(
+                        "read channel notification preferences: {e}",
+                        e = err_text(&e)
+                    ),
                 )
                 .await);
             }
@@ -413,7 +420,10 @@ pub async fn process_next_batch(ctx: &mut CallCtx<'_>) -> Result<bool, String> {
                 return Err(failed(
                     ctx,
                     &job,
-                    format!("read channel notification suppression state: {e}"),
+                    format!(
+                        "read channel notification suppression state: {e}",
+                        e = err_text(&e)
+                    ),
                 )
                 .await);
             }

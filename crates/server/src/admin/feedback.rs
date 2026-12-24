@@ -4,6 +4,7 @@
 //! in all; the "files" ones are stored as image attachments, and one that
 //! fails is logged to the app log and left out without failing the
 //! request.
+use crate::logx::err_text;
 
 use super::forms::{self, MAX_FILES, StoreError, form_value};
 use super::internal;
@@ -73,7 +74,7 @@ async fn upload(
         .map_err(|e| {
             internal(
                 "failed to create feedback attachment record",
-                format!("failed to create feedback attachment: {e}"),
+                format!("failed to create feedback attachment: {e}", e = err_text(&e)),
             )
         })
     })
@@ -254,6 +255,7 @@ async fn list_tickets(
     filter: &[(&str, String)],
     limit: i64,
     offset: i64,
+    count_error: &str,
 ) -> Result<String, GoError> {
     let mut wh = String::new();
     for (i, (col, _)) in filter.iter().enumerate() {
@@ -268,7 +270,7 @@ async fn list_tickets(
     let total = count
         .fetch_one(pool)
         .await
-        .map_err(|e| internal("failed to count feedback", e))?;
+        .map_err(|e| internal(count_error, e))?;
     let n = filter.len();
     let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {TICKET_COLS} FROM feedback_tickets t JOIN users u ON u.id = t.user_id WHERE 1=1{wh} ORDER BY t.created_at DESC LIMIT ${} OFFSET ${}",
@@ -535,7 +537,15 @@ pub fn list_mine(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             limit = 20;
         }
         let filter = [("t.user_id", user_id)];
-        match list_tickets(&app.admin.pool, &filter, limit, offset).await {
+        match list_tickets(
+            &app.admin.pool,
+            &filter,
+            limit,
+            offset,
+            "failed to count user feedback",
+        )
+        .await
+        {
             Ok(json) => goresp::success(StatusCode::OK, &json),
             Err(e) => goresp::error(&e, &ctx.request_id),
         }
@@ -714,7 +724,15 @@ pub fn admin_list(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             filter.push(("t.type", kind));
         }
         let (limit, offset) = pagination(&ctx);
-        match list_tickets(&app.admin.pool, &filter, limit, offset).await {
+        match list_tickets(
+            &app.admin.pool,
+            &filter,
+            limit,
+            offset,
+            "failed to count feedback",
+        )
+        .await
+        {
             Ok(json) => goresp::success(StatusCode::OK, &json),
             Err(e) => goresp::error(&e, &ctx.request_id),
         }
@@ -776,7 +794,7 @@ pub fn admin_status(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .await
             .map_err(|e| internal("failed to update feedback status", e))?;
             if r.rows_affected() == 0 {
-                return Err(internal("update", "feedback ticket not found"));
+                return Err(internal("", "feedback ticket not found"));
             }
             Ok(())
         }

@@ -3,6 +3,7 @@
 //! DM acceptance of sqlite_dm_channels.go, on PostgreSQL.
 
 use crate::auth::repo::{DbResult, random_hex};
+use crate::db::wrap;
 use crate::epoch_micros;
 use crate::goresp::{Obj, json_string};
 use crate::gotime::rfc3339_nano;
@@ -104,7 +105,8 @@ pub async fn by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<Friendshi
     let row = sqlx::query(AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(db)
-        .await?;
+        .await
+        .map_err(wrap("friendship get by id"))?;
     row.as_ref().map(Friendship::from_row).transpose()
 }
 
@@ -123,7 +125,8 @@ pub async fn by_pair(db: &mut PgConnection, a: &str, b: &str) -> DbResult<Option
         .bind(a)
         .bind(a)
         .fetch_optional(db)
-        .await?;
+        .await
+        .map_err(wrap("friendship get by pair"))?;
     row.as_ref().map(Friendship::from_row).transpose()
 }
 
@@ -138,13 +141,15 @@ async fn views(
     sql: &str,
     user: &str,
     binds: usize,
+    context: &'static str,
 ) -> DbResult<Vec<FriendView>> {
     let mut q = sqlx::query(AssertSqlSafe(sql.to_string()));
     for _ in 0..binds {
         q = q.bind(user);
     }
     q.fetch_all(db)
-        .await?
+        .await
+        .map_err(wrap(context))?
         .iter()
         .map(FriendView::from_row)
         .collect()
@@ -159,7 +164,7 @@ pub async fn list_friends(db: &mut PgConnection, user: &str) -> DbResult<Vec<Fri
          WHERE f.friend_id = $2 AND f.status = 'accepted' \
          ORDER BY created_at DESC"
     );
-    views(db, &sql, user, 2).await
+    views(db, &sql, user, 2, "friendship list friends").await
 }
 
 /// ListIncoming, ListOutgoing and ListBlocked.
@@ -174,7 +179,7 @@ pub async fn list_by(
         "SELECT {VIEW_COLUMNS} FROM friendships f JOIN users u ON u.id = f.{join_on} \
          WHERE f.{match_col} = $1 AND f.status = '{status}' ORDER BY f.created_at DESC"
     );
-    views(db, &sql, user, 1).await
+    views(db, &sql, user, 1, "friendship list").await
 }
 
 pub async fn create(db: &mut PgConnection, f: &Friendship, now_micros: i64) -> DbResult<()> {
@@ -191,7 +196,7 @@ pub async fn create(db: &mut PgConnection, f: &Friendship, now_micros: i64) -> D
     .bind(&f.status)
     .bind(now_micros)
     .execute(db)
-    .await?;
+    .await.map_err(wrap("friendship create"))?;
     Ok(())
 }
 
@@ -220,7 +225,7 @@ pub async fn update_status(
     .bind(day)
     .bind(id)
     .execute(db)
-    .await?;
+    .await.map_err(wrap("friendship update status"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -234,7 +239,8 @@ pub async fn delete(db: &mut PgConnection, id: &str) -> DbResult<bool> {
     let n = sqlx::query("DELETE FROM friendships WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
-        .await?
+        .await
+        .map_err(wrap("friendship delete"))?
         .rows_affected();
     tx.commit().await?;
     Ok(n > 0)
@@ -259,7 +265,7 @@ pub async fn delete_by_pair(db: &mut PgConnection, a: &str, b: &str) -> DbResult
         .bind(b)
         .bind(a)
         .execute(&mut *tx)
-        .await?
+        .await.map_err(wrap("friendship delete by pair"))?
         .rows_affected();
     tx.commit().await?;
     Ok(n > 0)
@@ -370,7 +376,7 @@ pub async fn create_friend_request_notification(
     .bind(actor)
     .bind(&payload)
     .execute(db)
-    .await?;
+    .await.map_err(wrap("failed to create notification"))?;
     Ok((id, payload))
 }
 
@@ -388,7 +394,7 @@ pub async fn mark_request_read(
     .bind(user)
     .bind(reference)
     .fetch_all(&mut *db)
-    .await?;
+    .await.map_err(wrap("failed to find request notifications"))?;
     if ids.is_empty() {
         return Ok(ids);
     }
@@ -401,7 +407,9 @@ pub async fn mark_request_read(
     for id in &ids {
         q = q.bind(id);
     }
-    q.execute(db).await?;
+    q.execute(db)
+        .await
+        .map_err(wrap("failed to mark request notifications as read"))?;
     Ok(ids)
 }
 
@@ -456,7 +464,8 @@ pub async fn preferences_raw(db: &mut PgConnection, user: &str) -> DbResult<Stri
         sqlx::query_scalar("SELECT data FROM user_preferences WHERE user_id = $1")
             .bind(user)
             .fetch_optional(db)
-            .await?;
+            .await
+            .map_err(wrap("read preferences"))?;
     Ok(raw.unwrap_or_else(|| "{}".into()))
 }
 
@@ -465,6 +474,19 @@ pub async fn member_server_ids(db: &mut PgConnection, user: &str) -> DbResult<Ve
         .bind(user)
         .fetch_all(db)
         .await
+        .map_err(wrap("failed to get member server ids"))
+}
+
+/// GetUserServers, for the ids alone.
+pub async fn user_server_ids(db: &mut PgConnection, user: &str) -> DbResult<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT s.id FROM servers s INNER JOIN server_members sm ON s.id = sm.server_id \
+         WHERE sm.user_id = $1 ORDER BY sm.position ASC",
+    )
+    .bind(user)
+    .fetch_all(db)
+    .await
+    .map_err(wrap("failed to get user servers"))
 }
 
 /// A pending DM channel of the pair: (id, user1, user2).
@@ -477,7 +499,7 @@ pub async fn pending_dm(
         .bind(u1)
         .bind(u2)
         .fetch_optional(db)
-        .await?;
+        .await.map_err(wrap("failed to get DM channel"))?;
     let Some(r) = row else { return Ok(None) };
     let status: String = r.try_get(3)?;
     if status != "pending" {
@@ -498,6 +520,7 @@ pub async fn is_blocked(db: &mut PgConnection, a: &str, b: &str) -> DbResult<boo
     .bind(a)
     .fetch_one(db)
     .await
+    .map_err(wrap("friendship is blocked check"))
 }
 
 /// AcceptPendingUnblocked.

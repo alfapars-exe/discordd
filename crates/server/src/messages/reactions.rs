@@ -176,7 +176,7 @@ impl Messages {
         let message = match message_by_id(&mut conn, message_id).await {
             Ok(Some(m)) => m,
             Ok(None) => return Err(GoError::bare(Sentinel::NotFound)),
-            Err(e) => return Err(internal("failed to get message by id", e)),
+            Err(e) => return Err(internal("", e)),
         };
         let channel = channel_in_server(&mut conn, server, &message.channel_id).await?;
         if !channel.server_id.is_empty() {
@@ -212,7 +212,7 @@ impl Messages {
                 .bind(&emoji)
                 .execute(&mut *conn)
                 .await
-                .map_err(|e| internal("failed to remove reaction", e))?;
+                .map_err(|e| internal("failed to remove reaction: remove reaction", e))?;
             if done.rows_affected() == 0 {
                 return Err(unknown_emoji());
             }
@@ -226,7 +226,7 @@ impl Messages {
             .bind(&emoji)
             .execute(&mut *conn)
             .await
-            .map_err(|e| internal("failed to toggle reaction", e))?;
+            .map_err(|e| internal("failed to toggle reaction: toggle reaction insert", e))?;
             if done.rows_affected() > 0 {
                 added = true;
             } else {
@@ -236,7 +236,9 @@ impl Messages {
                     .bind(&emoji)
                     .execute(&mut *conn)
                     .await
-                    .map_err(|e| internal("failed to toggle reaction", e))?;
+                    .map_err(|e| {
+                        internal("failed to toggle reaction: toggle reaction delete", e)
+                    })?;
             }
         }
         // GetByMessageID: read for the broadcast; its failure fails the call.
@@ -247,20 +249,34 @@ impl Messages {
         .bind(message_id)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| internal("failed to get reactions after toggle", e))?;
+        .map_err(|e| {
+            internal(
+                "failed to get reactions after toggle: get reactions by message",
+                e,
+            )
+        })?;
         let mut groups = Vec::with_capacity(rows.len());
         for row in &rows {
-            let users: String = row
-                .try_get(2)
-                .map_err(|e| internal("failed to get reactions after toggle", e))?;
+            let users: String = row.try_get(2).map_err(|e| {
+                internal(
+                    "failed to get reactions after toggle: get reactions by message",
+                    e,
+                )
+            })?;
             groups.push(
                 super::ReactionGroup {
-                    emoji: row
-                        .try_get(0)
-                        .map_err(|e| internal("failed to get reactions after toggle", e))?,
-                    count: row
-                        .try_get(1)
-                        .map_err(|e| internal("failed to get reactions after toggle", e))?,
+                    emoji: row.try_get(0).map_err(|e| {
+                        internal(
+                            "failed to get reactions after toggle: get reactions by message",
+                            e,
+                        )
+                    })?,
+                    count: row.try_get(1).map_err(|e| {
+                        internal(
+                            "failed to get reactions after toggle: get reactions by message",
+                            e,
+                        )
+                    })?,
                     users: users.split(',').map(str::to_string).collect(),
                 }
                 .to_json(),
@@ -326,10 +342,9 @@ impl Messages {
                 .await;
         let data = match row {
             Err(e) => {
-                eprintln!("WARN service.reaction reaction preference lookup failed err={e}");
                 crate::logx::Rec::warn("service.reaction", "reaction preference lookup failed")
                     .err("err", &crate::logx::err_text(&e))
-                    .forward();
+                    .log();
                 return;
             }
             Ok(None) => "{}".to_string(),
@@ -339,15 +354,12 @@ impl Messages {
                 match (updated, crate::users::prefs::filter(raw.as_bytes())) {
                     (Some(_), Some(filtered)) => filtered,
                     _ => {
-                        eprintln!(
-                            "WARN service.reaction reaction preference lookup failed err=read preferences"
-                        );
                         crate::logx::Rec::warn(
                             "service.reaction",
                             "reaction preference lookup failed",
                         )
                         .err("err", "read preferences")
-                        .forward();
+                        .log();
                         return;
                     }
                 }
@@ -385,9 +397,6 @@ impl Messages {
         .await;
         match done {
             Err(e) => {
-                eprintln!(
-                    "WARN service.reaction reaction notification create failed err=notification create reaction: {e}"
-                );
                 crate::logx::Rec::warn("service.reaction", "reaction notification create failed")
                     .err(
                         "err",
@@ -396,7 +405,7 @@ impl Messages {
                             crate::logx::err_text(&e)
                         ),
                     )
-                    .forward();
+                    .log();
             }
             // The frame is the struct CreateReactionIfAbsent filled: a
             // failed read-back leaves created_at empty and a failed actor

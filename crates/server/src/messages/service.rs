@@ -1,5 +1,6 @@
 //! messageService: the history reads, Create, Update and Delete, with the
 //! mention, role-mention and inbox rules of message_mentions.go.
+use crate::logx::err_text;
 
 use super::repo::{self, NewNotification};
 use super::{Message, Messages, MessagesResult, internal, page_json};
@@ -52,7 +53,7 @@ pub async fn channel_in_server(
 ) -> MessagesResult<Channel> {
     let c = channel_by_id(conn, channel)
         .await
-        .map_err(|e| internal("failed to get channel", e))?
+        .map_err(|e| internal("", e))?
         .ok_or_else(|| GoError::bare(Sentinel::NotFound))?;
     if c.server_id != server {
         return Err(GoError::new(Sentinel::NotFound, "channel not found"));
@@ -378,12 +379,12 @@ impl Messages {
             .map_err(|e| internal("acquire", e))?;
         self.check_read(&mut conn, server, channel, user).await?;
         let limit = if limit <= 0 || limit > 100 { 50 } else { limit };
-        let db = |e: sqlx::Error| internal("failed to get messages", e);
+        let db = |e: sqlx::Error| internal("", e);
         let (messages, has_more, has_more_after) = match cursor {
             Cursor::Before(before) => {
                 let mut rows = repo::history_before(&mut conn, channel, &before, limit + 1)
                     .await
-                    .map_err(db)?;
+                    .map_err(|e| internal("failed to get messages", e))?;
                 let more = rows.len() as i64 > limit;
                 rows.truncate(limit as usize);
                 rows.reverse();
@@ -426,7 +427,7 @@ impl Messages {
         match repo::anchor_exists(conn, channel, id).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(GoError::new(Sentinel::NotFound, "anchor message not found")),
-            Err(e) => Err(internal("failed to resolve anchor message", e)),
+            Err(e) => Err(internal("", e)),
         }
     }
 
@@ -472,10 +473,6 @@ impl Messages {
         for (user, kind) in targets {
             match crate::permcache::channel(conn, &user, &channel.id).await {
                 Err(e) => {
-                    eprintln!(
-                        "WARN service.message notification target permission resolve failed, skipping user_id={user} channel_id={} err={e}",
-                        channel.id
-                    );
                     crate::logx::Rec::warn(
                         "service.message",
                         "notification target permission resolve failed, skipping",
@@ -483,7 +480,7 @@ impl Messages {
                     .str("user_id", &user)
                     .str("channel_id", &channel.id)
                     .err("err", &crate::logx::err_text(&e))
-                    .forward();
+                    .log();
                     continue;
                 }
                 Ok(p) if !can_read(p) => continue,
@@ -513,7 +510,7 @@ impl Messages {
         }
         let active = repo::timeout_active(conn, &channel.server_id, user)
             .await
-            .map_err(|e| internal("check timeout: check member_timeout active", e))?;
+            .map_err(|e| internal("check timeout", e))?;
         if active {
             return Err(forbidden("you are timed out on this server"));
         }
@@ -639,7 +636,7 @@ impl Messages {
             let existing = match repo::message_by_id(&mut conn, &id).await {
                 Ok(Some(m)) => m,
                 Ok(None) => return Err(GoError::bare(Sentinel::NotFound)),
-                Err(e) => return Err(internal("failed to get message by id", e)),
+                Err(e) => return Err(internal("", e)),
             };
             let mut hydrated = hydrate(&mut conn, vec![existing]).await?;
             let mut existing = hydrated.remove(0);
@@ -707,7 +704,7 @@ impl Messages {
                 .bind(&req.client_message_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| internal("record send operation", e))?;
+                .map_err(|e| internal("", e))?;
         }
         for (index, name) in req.file_names.iter().enumerate() {
             sqlx::query(
@@ -718,15 +715,15 @@ impl Messages {
             .bind(name)
             .execute(&mut *tx)
             .await
-            .map_err(|e| internal("insert attachment job", e))?;
+            .map_err(|e| internal("", e))?;
         }
         let seq: Option<i64> =
             sqlx::query_scalar("SELECT source_sequence FROM messages WHERE id=$1")
                 .bind(&message.id)
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| internal("read source sequence", e))?;
-        message.source_sequence = seq.ok_or_else(|| internal("read source sequence", "NULL"))?;
+                .map_err(|e| internal("", e))?;
+        message.source_sequence = seq.ok_or_else(|| internal("", "NULL"))?;
         if !req.has_files {
             // No index has message_id, and the table keeps seven days of
             // events. This transaction's rows cannot be published yet, so
@@ -736,7 +733,7 @@ impl Messages {
                 .bind(&message.id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| internal("ready outbox", e))?;
+                .map_err(|e| internal("", e))?;
         }
         Ok(())
     }
@@ -764,12 +761,11 @@ impl Messages {
         };
         let result = crate::db::within(PERSIST_TIMEOUT, sqlx::Error::PoolTimedOut, work).await;
         if result.is_err() {
-            eprintln!("ERROR channel send completion deferred to recovery");
             crate::logx::Rec::bare(
                 crate::admin::applog::Level::Error,
                 "channel send completion deferred to recovery",
             )
-            .forward();
+            .log();
         }
     }
 
@@ -794,14 +790,13 @@ impl Messages {
             Ok(s) => s,
             Err(e) if e.sentinel == Sentinel::BadRequest => return Err(e.message()),
             Err(e) => {
-                eprintln!("WARN message attachment upload failed err={}", e.message());
                 crate::logx::Rec::bare(
                     crate::admin::applog::Level::Warn,
                     "message attachment upload failed",
                 )
                 .err("err", &e.message())
                 .ctx()
-                .forward();
+                .log();
                 return Err("upload failed".into());
             }
         };
@@ -845,9 +840,6 @@ impl Messages {
             }),
             Err(e) => {
                 crate::uploads::storage::discard(&self.upload_dir, &stored).await;
-                eprintln!(
-                    "WARN message attachment upload failed err=failed to create attachment record: {e}"
-                );
                 crate::logx::Rec::bare(
                     crate::admin::applog::Level::Warn,
                     "message attachment upload failed",
@@ -860,7 +852,7 @@ impl Messages {
                     ),
                 )
                 .ctx()
-                .forward();
+                .log();
                 Err("upload failed".into())
             }
         }
@@ -889,12 +881,11 @@ impl Messages {
             .execute(&self.pool);
         let result = crate::db::within(PERSIST_TIMEOUT, sqlx::Error::PoolTimedOut, work).await;
         if result.is_err() {
-            eprintln!("ERROR channel attachment state persistence failed");
             crate::logx::Rec::bare(
                 crate::admin::applog::Level::Error,
                 "channel attachment state persistence failed",
             )
-            .forward();
+            .log();
         }
     }
 
@@ -916,12 +907,11 @@ impl Messages {
                 )
                 .await;
                 if !matches!(refresh, Ok(Ok(_))) {
-                    eprintln!("WARN channel preparation heartbeat failed");
                     crate::logx::Rec::warn(
                         "service.message",
                         "channel preparation heartbeat failed",
                     )
-                    .forward();
+                    .log();
                 }
             }
         }))
@@ -944,7 +934,7 @@ impl Messages {
         let mut message = match repo::message_by_id(&mut conn, id).await {
             Ok(Some(m)) => m,
             Ok(None) => return Err(GoError::bare(Sentinel::NotFound)),
-            Err(e) => return Err(internal("failed to get message by id", e)),
+            Err(e) => return Err(internal("", e)),
         };
         if message.user_id != user {
             return Err(forbidden("you can only edit your own messages"));
@@ -995,11 +985,11 @@ impl Messages {
             .map_err(|e| internal("failed to begin transaction", e))?;
         let found = repo::update_message(&mut tx, &message, &stored)
             .await
-            .map_err(|e| internal("failed to update message", e))?;
+            .map_err(|e| internal("", e))?;
         if !found {
             return Err(GoError::bare(Sentinel::NotFound));
         }
-        let fail = |e: sqlx::Error| internal("update mentions", e);
+        let fail = |e: sqlx::Error| internal("", e);
         repo::delete_mentions(&mut tx, id).await.map_err(fail)?;
         repo::delete_role_mentions(&mut tx, id)
             .await
@@ -1036,14 +1026,14 @@ impl Messages {
         let message = match repo::message_by_id(&mut conn, id).await {
             Ok(Some(m)) => m,
             Ok(None) => return Err(GoError::bare(Sentinel::NotFound)),
-            Err(e) => return Err(internal("failed to get message by id", e)),
+            Err(e) => return Err(internal("", e)),
         };
         let channel = channel_in_server(&mut conn, server, &message.channel_id).await?;
         let moderator = message.user_id != user;
         if moderator {
             let p = crate::permcache::channel(&mut conn, user, &message.channel_id)
                 .await
-                .map_err(|e| internal("resolve channel permissions", e))?;
+                .map_err(|e| internal("", e))?;
             if !can_read(p) || !has(p, "PermManageMessages") {
                 return Err(forbidden("you can only delete your own messages"));
             }
@@ -1051,16 +1041,13 @@ impl Messages {
         let attachments = match repo::attachments_by_message(&mut conn, id).await {
             Ok(a) => a,
             Err(e) => {
-                eprintln!(
-                    "ERROR service.message failed to fetch attachments before message delete message_id={id} err={e}"
-                );
                 crate::logx::Rec::error(
                     "service.message",
                     "failed to fetch attachments before message delete",
                 )
                 .str("message_id", id)
                 .err("err", &crate::logx::err_text(&e))
-                .forward();
+                .log();
                 Vec::new()
             }
         };
@@ -1070,17 +1057,17 @@ impl Messages {
             .begin()
             .await
             .map_err(|e| internal("failed to begin transaction", e))?;
-        let fail = |e: sqlx::Error| internal("delete message", e);
+        let fail = |e: sqlx::Error| internal("", e);
         repo::delete_mentions(&mut tx, id).await.map_err(fail)?;
         repo::delete_role_mentions(&mut tx, id)
             .await
             .map_err(fail)?;
         repo::delete_notifications(&mut tx, id)
             .await
-            .map_err(|e| internal("delete message", e))?;
+            .map_err(|e| internal("", e))?;
         let found = repo::delete_message(&mut tx, id)
             .await
-            .map_err(|e| internal("delete message", e))?;
+            .map_err(|e| internal("", e))?;
         if !found {
             return Err(GoError::bare(Sentinel::NotFound));
         }
@@ -1094,9 +1081,10 @@ impl Messages {
         }
         if moderator && !server.is_empty() {
             let preview = message_preview(message.content.as_deref().unwrap_or(""));
-            eprintln!(
-                "INFO service.message audit event emitted event_type=message_delete server_id={server}"
-            );
+            crate::logx::Rec::info("service.message", "audit event emitted")
+                .str("event_type", "message_delete")
+                .str("server_id", server)
+                .log();
             self.audit.write(crate::audit::Entry {
                 server_id: server.to_string(),
                 actor_user_id: Some(user.to_string()),
@@ -1124,7 +1112,7 @@ async fn claim_send(
     if req.client_message_id.is_empty() {
         return Ok(None);
     }
-    let fail = |e: sqlx::Error| internal("claim channel send", e);
+    let fail = |e: sqlx::Error| internal("", e);
     let done = sqlx::query("INSERT INTO channel_send_operations(user_id,channel_id,client_message_id,request_hash) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
         .bind(user)
         .bind(channel)
@@ -1189,7 +1177,7 @@ pub async fn hydrate(
     }
     let meta = repo::delivery_metadata(conn, &ids)
         .await
-        .map_err(|e| internal("delivery metadata", e))?;
+        .map_err(|e| internal("", e))?;
     for (id, seq, server) in meta {
         // A missing id lands on position 0, as Go's map lookup does.
         let i = messages.iter().position(|m| m.id == id).unwrap_or(0);
@@ -1198,7 +1186,7 @@ pub async fn hydrate(
     }
     let states = repo::attachment_states_by_messages(conn, &ids)
         .await
-        .map_err(|e| internal("attachment states", e))?;
+        .map_err(|e| internal("", e))?;
     for (id, state, attachment) in states {
         let i = messages.iter().position(|m| m.id == id).unwrap_or(0);
         apply_preparation_index(&mut messages[i], state.index, attachment.as_deref());
@@ -1269,7 +1257,7 @@ pub async fn hydrate_one_payload(
     let mut m = match repo::message_by_id(conn, id).await {
         Ok(Some(m)) => m,
         Ok(None) => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(err_text(&e)),
     };
     let members = match gojson::parse_document(snapshot.as_bytes()) {
         Some(Value::Object(members)) => members,
@@ -1300,7 +1288,7 @@ pub async fn hydrate_one_payload(
             reformat_time(&t).ok_or("message snapshot edited_at")?
         )),
     };
-    let db = |e: sqlx::Error| e.to_string();
+    let db = |e: sqlx::Error| err_text(&e);
     m.attachments = repo::attachments_by_message(conn, id).await.map_err(db)?;
     m.mentions = Some(repo::mentioned_user_ids(conn, id).await.map_err(db)?);
     let mut roles = repo::role_mentions_by_messages(conn, &[id.to_string()])

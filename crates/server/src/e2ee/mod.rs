@@ -6,6 +6,7 @@
 //! HMAC (HKDF subkey of ENCRYPTION_KEY) that is checked on every read; a
 //! Sender Key distribution is one sealed envelope per recipient device, and a
 //! device only ever reads the envelopes sealed for itself.
+use crate::logx::err_text;
 
 pub mod handlers;
 
@@ -35,7 +36,6 @@ pub struct E2ee {
 }
 
 fn internal(text: String) -> GoError {
-    eprintln!("ERROR service.e2ee {text}");
     GoError::chain(Sentinel::Internal, text)
 }
 
@@ -196,7 +196,7 @@ impl E2ee {
         self.pool
             .acquire()
             .await
-            .map_err(|e| internal(format!("acquire: {e}")))
+            .map_err(|e| internal(format!("acquire: {e}", e = err_text(&e))))
     }
 
     // ------------------------------------------------------------ key backup
@@ -234,8 +234,7 @@ impl E2ee {
         .await
         .map_err(|e| {
             internal(format!(
-                "failed to upsert key backup: failed to upsert key backup: {e}"
-            ))
+                "failed to upsert key backup: failed to upsert key backup: {e}", e = err_text(&e)))
         })?;
         Ok(())
     }
@@ -255,7 +254,8 @@ impl E2ee {
         .await
         .map_err(|e| {
             internal(format!(
-                "failed to get key backup: failed to get key backup: {e}"
+                "failed to get key backup: failed to get key backup: {e}",
+                e = err_text(&e)
             ))
         })?;
         let Some(row) = row else {
@@ -263,7 +263,8 @@ impl E2ee {
         };
         let scan = |e: sqlx::Error| {
             internal(format!(
-                "failed to get key backup: failed to get key backup: {e}"
+                "failed to get key backup: failed to get key backup: {e}",
+                e = err_text(&e)
             ))
         };
         let id: String = row.try_get(0).map_err(scan)?;
@@ -292,15 +293,12 @@ impl E2ee {
                 &salt,
             )
         {
-            eprintln!(
-                "ERROR service.e2ee SECURITY: key backup HMAC mismatch, refusing tampered blob user_id={user}"
-            );
             crate::logx::Rec::error(
                 "service.e2ee",
                 "SECURITY: key backup HMAC mismatch, refusing tampered blob",
             )
             .str("user_id", user)
-            .forward();
+            .log();
             return Err(GoError::new(
                 Sentinel::Internal,
                 "key backup failed integrity check",
@@ -328,7 +326,8 @@ impl E2ee {
             .await
             .map_err(|e| {
                 internal(format!(
-                    "failed to delete key backup: failed to delete key backup: {e}"
+                    "failed to delete key backup: failed to delete key backup: {e}",
+                    e = err_text(&e)
                 ))
             })?;
         Ok(())
@@ -347,11 +346,7 @@ impl E2ee {
     ) -> E2eeResult<()> {
         let ch = channel_by_id(conn, channel)
             .await
-            .map_err(|e| {
-                internal(format!(
-                    "failed to get channel: failed to get channel by id: {e}"
-                ))
-            })?
+            .map_err(|e| internal(format!("failed to get channel: {e}", e = err_text(&e))))?
             .ok_or_else(|| {
                 GoError::chain(Sentinel::NotFound, "failed to get channel: not found")
             })?;
@@ -360,7 +355,12 @@ impl E2ee {
         }
         let p = crate::permcache::channel(conn, user, channel)
             .await
-            .map_err(|e| internal(format!("failed to resolve channel permissions: {e}")))?;
+            .map_err(|e| {
+                internal(format!(
+                    "failed to resolve channel permissions: {e}",
+                    e = err_text(&e)
+                ))
+            })?;
         if !can_read(p) {
             return Err(GoError::new(
                 Sentinel::Forbidden,
@@ -387,7 +387,8 @@ impl E2ee {
         .await
         .map_err(|e| {
             internal(format!(
-                "failed to verify device ownership: failed to get device: {e}"
+                "failed to verify device ownership: failed to get device: {e}",
+                e = err_text(&e)
             ))
         })?;
         if found.is_none() {
@@ -413,7 +414,8 @@ impl E2ee {
                 .await
                 .map_err(|e| {
                     internal(format!(
-                        "failed to list server members: failed to list member ids: {e}"
+                        "failed to list server members: failed to list member ids: {e}",
+                        e = err_text(&e)
                     ))
                 })?;
         // ResolveChannelPermissionsBulk: one probe and one batched read for
@@ -422,7 +424,12 @@ impl E2ee {
         // ones, and a cold cache costs three statements, not three a member.
         let perms = crate::permcache::channel_bulk(conn, channel, &members)
             .await
-            .map_err(|e| internal(format!("failed to resolve channel permissions: {e}")))?;
+            .map_err(|e| {
+                internal(format!(
+                    "failed to resolve channel permissions: {e}",
+                    e = err_text(&e)
+                ))
+            })?;
         Ok(readers_in_order(members, &perms))
     }
 
@@ -482,7 +489,7 @@ impl E2ee {
         let mut tx = conn
             .begin()
             .await
-            .map_err(|e| format!("failed to begin transaction: {e}"))?;
+            .map_err(|e| format!("failed to begin transaction: {e}", e = err_text(&e)))?;
         for env in &req.envelopes {
             sqlx::query(
                 "INSERT INTO channel_sender_key_envelopes \
@@ -507,8 +514,7 @@ impl E2ee {
             .map_err(|e| {
                 format!(
                     "failed to upsert envelope for recipient {}/{}: {e}",
-                    env.recipient_user_id, env.recipient_device_id
-                )
+                    env.recipient_user_id, env.recipient_device_id, e = err_text(&e))
             })?;
         }
         sqlx::query(
@@ -531,10 +537,15 @@ impl E2ee {
         .bind(device)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("failed to prune old envelope generations: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "failed to prune old envelope generations: {e}",
+                e = err_text(&e)
+            )
+        })?;
         tx.commit()
             .await
-            .map_err(|e| format!("failed to commit envelope upsert: {e}"))
+            .map_err(|e| format!("failed to commit envelope upsert: {e}", e = err_text(&e)))
     }
 
     /// GetGroupSessions: the envelopes sealed for the caller's device.
@@ -562,14 +573,14 @@ impl E2ee {
         .await
         .map_err(|e| {
             internal(format!(
-                "failed to get group sessions: failed to get sender key envelopes: {e}"
-            ))
+                "failed to get group sessions: failed to get sender key envelopes: {e}", e = err_text(&e)))
         })?;
         let mut items = Vec::with_capacity(rows.len());
         for r in &rows {
             let scan = |e: sqlx::Error| {
                 internal(format!(
-                    "failed to get group sessions: failed to scan sender key envelope: {e}"
+                    "failed to get group sessions: failed to scan sender key envelope: {e}",
+                    e = err_text(&e)
                 ))
             };
             let created: Option<i64> = r.try_get(6).map_err(scan)?;
@@ -625,13 +636,15 @@ impl E2ee {
             .await
             .map_err(|e| {
                 internal(format!(
-                    "failed to get prekey bundles for user {member}: {e}"
+                    "failed to get prekey bundles for user {member}: {e}",
+                    e = err_text(&e)
                 ))
             })?;
             for r in &rows {
                 let scan = |e: sqlx::Error| {
                     internal(format!(
-                        "failed to get prekey bundles for user {member}: {e}"
+                        "failed to get prekey bundles for user {member}: {e}",
+                        e = err_text(&e)
                     ))
                 };
                 let device_id: String = r.try_get(0).map_err(scan)?;

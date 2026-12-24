@@ -1,6 +1,7 @@
 //! handlers/badge.go over services/badge_service.go and
 //! repository/sqlite_badge.go. The icon upload (multipart) waits for the
 //! uploads domain and stays 501.
+use crate::logx::err_text;
 
 use super::internal;
 use crate::auth::handlers::{body_limit, read_body};
@@ -79,8 +80,8 @@ async fn badge_by_id(pool: &PgPool, id: &str) -> Result<Option<Badge>, String> {
     .bind(id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| format!("get badge by id: {e}"))?;
-    row.map(|r| Badge::scan(&r, 0).map_err(|e| format!("get badge by id: {e}")))
+    .map_err(|e| format!("get badge by id: {e}", e = err_text(&e)))?;
+    row.map(|r| Badge::scan(&r, 0).map_err(|e| format!("get badge by id: {e}", e = err_text(&e))))
         .transpose()
 }
 
@@ -213,7 +214,7 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .bind(gotime::rfc3339_nano(now.div_euclid(1000) as i64))
             .execute(&app.admin.pool)
             .await
-            .map_err(|e| internal("create badge", format!("create badge: {e}")))?;
+            .map_err(|e| internal("create badge", format!("create badge: {e}", e = err_text(&e))))?;
             Ok(badge)
         }
         .await;
@@ -328,7 +329,7 @@ pub fn assign(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     .bind(&user_id)
                     .fetch_one(pool)
                     .await
-                    .map_err(|e| internal("assign badge count", e))?;
+                    .map_err(|e| internal("assign badge count: count user badges", e))?;
             if count >= MAX_PER_USER {
                 return Err(GoError::new(
                     Sentinel::BadRequest,
@@ -405,10 +406,16 @@ pub fn unassign(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             }
             // sql.ErrNoRows carries no sentinel: 500.
             Ok(_) => goresp::error(
-                &internal("unassign badge", "sql: no rows in result set"),
+                &internal(
+                    "unassign badge: unassign badge",
+                    "sql: no rows in result set",
+                ),
                 &ctx.request_id,
             ),
-            Err(e) => goresp::error(&internal("unassign badge", e), &ctx.request_id),
+            Err(e) => goresp::error(
+                &internal("unassign badge: unassign badge", e),
+                &ctx.request_id,
+            ),
         }
     })
 }

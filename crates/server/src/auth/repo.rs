@@ -4,6 +4,7 @@
 //! sqlite_account_lifecycle.go and sqlite_mfa.go.
 
 use super::user::{User, user_columns};
+use crate::db::wrap;
 use crate::epoch_micros;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row};
@@ -34,7 +35,11 @@ pub async fn user_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<User
         epoch_micros!("last_seen_at"),
         " FROM users WHERE id = $1"
     );
-    let row = sqlx::query(sql).bind(id).fetch_optional(db).await?;
+    let row = sqlx::query(sql)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(wrap("failed to get user by id"))?;
     row.map(|r| User::from_row(&r, true)).transpose()
 }
 
@@ -44,7 +49,11 @@ pub async fn user_by_username(db: &mut PgConnection, username: &str) -> DbResult
         user_columns!(),
         " FROM users WHERE hichat_ascii_lower(username) = hichat_ascii_lower($1)"
     );
-    let row = sqlx::query(sql).bind(username).fetch_optional(db).await?;
+    let row = sqlx::query(sql)
+        .bind(username)
+        .fetch_optional(db)
+        .await
+        .map_err(wrap("failed to get user by username"))?;
     row.map(|r| User::from_row(&r, false)).transpose()
 }
 
@@ -54,7 +63,8 @@ pub async fn is_email_platform_banned(db: &mut PgConnection, email: &str) -> DbR
     )
     .bind(email)
     .fetch_one(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to check email platform ban"))?;
     Ok(n > 0)
 }
 
@@ -174,7 +184,7 @@ pub async fn create_refresh_session(db: &mut PgConnection, s: &mut RefreshSessio
     .bind(&s.auth_session_id)
     .bind(s.token_version)
     .execute(db)
-    .await?;
+    .await.map_err(wrap("failed to create session"))?;
     Ok(())
 }
 
@@ -190,7 +200,8 @@ pub async fn session_by_refresh_token(
     let row = sqlx::query(sql)
         .bind(hash_refresh_token(token))
         .fetch_optional(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to get session by refresh token"))?;
     row.map(|r| {
         let micros: i64 = r.try_get(2)?;
         Ok(RefreshSession {
@@ -209,7 +220,8 @@ pub async fn delete_session(db: &mut PgConnection, id: &str) -> DbResult<()> {
     sqlx::query("DELETE FROM sessions WHERE id = $1")
         .bind(id)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete session"))?;
     Ok(())
 }
 
@@ -686,7 +698,8 @@ pub async fn reset_token_by_hash(
     ))
     .bind(hash)
     .fetch_optional(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to get password reset token"))?;
     row.map(|r| {
         Ok(ResetToken {
             id: r.try_get(0)?,
@@ -701,7 +714,8 @@ pub async fn delete_reset_token(db: &mut PgConnection, id: &str) -> DbResult<()>
     sqlx::query("DELETE FROM password_reset_tokens WHERE id = $1")
         .bind(id)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete password reset token"))?;
     Ok(())
 }
 

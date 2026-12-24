@@ -1,5 +1,6 @@
 //! handlers/voice.go: the voice and screen-share tokens and the server's
 //! visible voice states.
+use crate::logx::err_text;
 
 use super::state::VoiceState;
 use crate::auth::handlers::{body_limit, read_body};
@@ -141,7 +142,7 @@ async fn visible_channels(
     .bind(viewer)
     .fetch_optional(&v.pool)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| err_text(&e))?;
     let mut allowed = HashSet::new();
     if member.is_none() {
         return Ok(allowed);
@@ -151,7 +152,7 @@ async fn visible_channels(
             .bind(server)
             .fetch_all(&v.pool)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
     for (id,) in &channels {
         if !needed.contains(id.as_str()) {
             continue;
@@ -226,17 +227,11 @@ pub fn voice_states(_app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 let items: Vec<String> = list.iter().map(VoiceState::to_json).collect();
                 goresp::success(StatusCode::OK, &format!("[{}]", items.join(",")))
             }
-            (_, Some(e)) => {
-                eprintln!(
-                    "ERROR failed to resolve voice state visibility request_id={} err={e:?}",
-                    ctx.request_id
-                );
-                crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &e);
-                error_message(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to resolve voice state visibility",
-                )
-            }
+            (_, Some(e)) => crate::web::error_ctx_500_text(
+                &ctx.request_id,
+                "failed to resolve voice state visibility",
+                &e,
+            ),
         }
     })
 }
@@ -260,30 +255,24 @@ pub(crate) async fn states_sync(viewer: &str, servers: &[String]) -> String {
     let states = match read {
         Ok((list, err)) => {
             if let Some(e) = err {
-                eprintln!(
-                    "ERROR ws.handler voice state snapshot visibility filtering failed user_id={viewer} err={e:?}"
-                );
                 crate::logx::Rec::error(
                     "ws.handler",
                     "voice state snapshot visibility filtering failed",
                 )
                 .str("user_id", viewer)
                 .err("err", &e)
-                .forward();
+                .log();
             }
             list
         }
         Err(_) => {
-            eprintln!(
-                "ERROR ws.handler voice state snapshot visibility filtering failed user_id={viewer} err=\"context deadline exceeded\""
-            );
             crate::logx::Rec::error(
                 "ws.handler",
                 "voice state snapshot visibility filtering failed",
             )
             .str("user_id", viewer)
             .err("err", "context deadline exceeded")
-            .forward();
+            .log();
             Vec::new()
         }
     };

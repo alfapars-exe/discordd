@@ -33,6 +33,17 @@ pub enum BcryptError {
     Malformed,
 }
 
+/// Go's text of what hashing a password can fail with; the rest is never
+/// shown.
+impl std::fmt::Display for BcryptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PasswordTooLong => f.write_str("bcrypt: password length exceeds 72 bytes"),
+            other => write!(f, "crypto/bcrypt: {other:?}"),
+        }
+    }
+}
+
 fn engine() -> GeneralPurpose {
     let alphabet =
         Alphabet::new("./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")

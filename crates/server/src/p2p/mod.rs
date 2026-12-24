@@ -365,8 +365,9 @@ fn failed(message: &str, attrs: &[(&str, &str)], err: &str) {
 /// p2pLogger.Info: the service's own lines. They are below the level the
 /// application log takes, on both servers.
 fn info(message: &str, attrs: &[(&str, &str)]) {
-    let line: String = attrs.iter().map(|(k, v)| format!(" {k}={v:?}")).collect();
-    eprintln!("INFO service.p2p_call {message}{line}");
+    crate::logx::Rec::info("service.p2p_call", message)
+        .strs(attrs)
+        .log();
 }
 
 // ---------------------------------------------------------------- database

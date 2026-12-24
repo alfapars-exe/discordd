@@ -72,12 +72,13 @@ enum RepoError {
     NotFound,
     Expired,
     AudienceFull,
+    /// Everything else: Go's service answers it with a fixed text and drops
+    /// the cause.
     Db,
 }
 
 impl From<sqlx::Error> for RepoError {
-    fn from(e: sqlx::Error) -> Self {
-        eprintln!("ERROR email campaign query: {e}");
+    fn from(_: sqlx::Error) -> Self {
         RepoError::Db
     }
 }
@@ -362,8 +363,8 @@ async fn publish_tx(
 // ------------------------------------------------------------ handlers
 
 /// pkg.Error of a plain (non-sentinel) error: a 500.
-fn internal(ctx: &Ctx) -> Response<Body> {
-    goresp::error(&GoError::bare(Sentinel::Internal), &ctx.request_id)
+fn internal(ctx: &Ctx, text: &str) -> Response<Body> {
+    goresp::error(&GoError::chain(Sentinel::Internal, text), &ctx.request_id)
 }
 
 fn bad_request(ctx: &Ctx, detail: Option<&str>) -> Response<Body> {
@@ -473,9 +474,8 @@ pub fn create_draft(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         .bind(campaign_time(now))
         .execute(&app.email.pool)
         .await;
-        if let Err(e) = stored {
-            eprintln!("ERROR email campaign draft: {e}");
-            return internal(&ctx);
+        if stored.is_err() {
+            return internal(&ctx, "email campaign draft unavailable");
         }
         goresp::success(StatusCode::CREATED, &c.to_json())
     })
@@ -492,14 +492,14 @@ pub fn preview(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             return bad_request(&ctx, None);
         }
         let Ok(mut conn) = app.email.pool.acquire().await else {
-            return internal(&ctx);
+            return internal(&ctx, "email campaign lookup failed");
         };
         let c = match get(&mut conn, &id).await {
             Ok(c) => c,
             Err(RepoError::NotFound) => {
                 return goresp::error(&GoError::bare(Sentinel::NotFound), &ctx.request_id);
             }
-            Err(_) => return internal(&ctx),
+            Err(_) => return internal(&ctx, "email campaign lookup failed"),
         };
         let mut count = c.recipient_count;
         if c.status == "draft" {
@@ -508,7 +508,7 @@ pub fn preview(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 Err(RepoError::AudienceFull) => {
                     return bad_request(&ctx, Some("eligible audience exceeds campaign limit"));
                 }
-                Err(_) => return internal(&ctx),
+                Err(_) => return internal(&ctx, "email campaign audience lookup failed"),
             };
         }
         let body = Obj::new()
@@ -544,11 +544,11 @@ pub fn publish(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Ok(c) => {
                 let c = if c.published_at.is_none() {
                     let Ok(mut conn) = app.email.pool.acquire().await else {
-                        return internal(&ctx);
+                        return internal(&ctx, "email campaign publish failed");
                     };
                     match get(&mut conn, &id).await {
                         Ok(c) => c,
-                        Err(_) => return internal(&ctx),
+                        Err(_) => return internal(&ctx, "email campaign publish failed"),
                     }
                 } else {
                     c
@@ -568,7 +568,7 @@ pub fn publish(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Err(RepoError::AudienceFull) => {
                 bad_request(&ctx, Some("eligible audience exceeds campaign limit"))
             }
-            Err(RepoError::Db) => internal(&ctx),
+            Err(RepoError::Db) => internal(&ctx, "email campaign publish failed"),
         }
     })
 }

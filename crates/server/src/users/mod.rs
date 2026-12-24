@@ -15,7 +15,7 @@ pub mod showcase;
 use crate::auth::validate::contains_steering_chars;
 use crate::epoch_micros;
 use crate::gojson::Value;
-use crate::goresp::{GoError, Obj, Sentinel};
+use crate::goresp::{GoError, Obj, Sentinel, Wrap};
 use crate::gotime::rfc3339_nano;
 use crate::hub::Hub;
 use sqlx::{AssertSqlSafe, Connection, PgPool, Row};
@@ -34,8 +34,8 @@ fn bad_request(detail: &str) -> GoError {
     GoError::new(Sentinel::BadRequest, detail)
 }
 
-fn internal() -> GoError {
-    GoError::bare(Sentinel::Internal)
+fn internal(detail: &str) -> GoError {
+    GoError::chain(Sentinel::Internal, detail)
 }
 
 /// models.NormalizeNote.
@@ -65,7 +65,7 @@ fn note_json(note: &str, updated_micros: Option<i64>) -> String {
 /// the document, a RawMessage inside those two objects, is too deep to write.
 fn prefs_json(user: &str, data: &str, updated_micros: Option<i64>) -> UsersResult<String> {
     if !crate::gojson::marshals_within(data.as_bytes(), 2) {
-        return Err(internal());
+        return Err(internal("json: exceeded max depth"));
     }
     let json = Obj::new()
         .raw("schema_version", "1")
@@ -112,7 +112,8 @@ impl Users {
         .bind(owner)
         .bind(target)
         .fetch_optional(&self.pool)
-        .await?;
+        .await
+        .wrap("failed to get user note: failed to get user note")?;
         Ok(match row {
             Some(r) => note_json(&r.get::<String, _>(0), Some(r.get(1))),
             None => note_json("", None),
@@ -136,7 +137,8 @@ impl Users {
                 .bind(owner)
                 .bind(target)
                 .execute(&mut *conn)
-                .await?;
+                .await
+                .wrap("failed to clear user note: failed to delete user note")?;
             return Ok(note_json("", None));
         }
         let updated: i64 = sqlx::query_scalar(AssertSqlSafe(concat!(
@@ -150,7 +152,8 @@ impl Users {
         .bind(target)
         .bind(&normalized)
         .fetch_one(&mut *conn)
-        .await?;
+        .await
+        .wrap("failed to store user note: failed to upsert user note")?;
         Ok(note_json(&normalized, Some(updated)))
     }
 
@@ -169,37 +172,52 @@ impl Users {
         )))
         .bind(user)
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .wrap("read preferences")?;
         let Some(row) = row else {
             return Ok(("{}".into(), None));
         };
         let stored: String = row.get(0);
-        let data = prefs::filter(stored.as_bytes()).ok_or_else(internal)?;
+        let data = prefs::filter(stored.as_bytes())
+            .ok_or_else(|| internal("read preferences: invalid stored preferences"))?;
         Ok((data, Some(row.get(1))))
     }
 
     pub async fn get_preferences(&self, user: &str) -> UsersResult<String> {
         let mut conn = self.conn().await?;
-        let (data, updated) = Self::read_preferences(&mut conn, user).await?;
-        let data = prefs::filter(data.as_bytes()).ok_or_else(internal)?;
+        let (data, updated) = Self::read_preferences(&mut conn, user)
+            .await
+            .wrap("get preferences")?;
+        let data = prefs::filter(data.as_bytes())
+            .ok_or_else(|| internal("get preferences: invalid stored preferences"))?;
         prefs_json(user, &data, updated)
     }
 
     /// preferencesService.Update and the PostgreSQL upsert. The handler has
     /// already validated `partial`.
     pub async fn update_preferences(&self, user: &str, partial: &[u8]) -> UsersResult<String> {
-        let filtered = prefs::filter(partial).ok_or_else(internal)?;
+        let filtered = prefs::filter(partial)
+            .ok_or_else(|| internal("filter preferences: invalid preferences"))?;
         let mut conn = self.conn().await?;
         let mut viewers = Vec::new();
         if prefs::updates_profile_audience(&filtered) {
             // The old and the new audience must both read, or the update
             // fails before anything is written.
-            let (old, _) = Self::read_preferences(&mut conn, user).await?;
-            let old = prefs::profile_audience(old.as_bytes()).ok_or_else(internal)?;
-            let new = prefs::profile_audience(filtered.as_bytes()).ok_or_else(internal)?;
-            viewers = Self::audience_viewers(&mut conn, user, &[old, new]).await?;
+            let (old, _) = Self::read_preferences(&mut conn, user)
+                .await
+                .wrap("read profile audience before update")?;
+            let old = prefs::profile_audience(old.as_bytes()).ok_or_else(|| {
+                internal("read profile audience before update: invalid stored preferences")
+            })?;
+            let new = prefs::profile_audience(filtered.as_bytes())
+                .ok_or_else(|| internal("validate profile audience update: invalid preferences"))?;
+            viewers = Self::audience_viewers(&mut conn, user, &[old, new])
+                .await
+                .wrap("resolve profile audience invalidation recipients")?;
         }
-        let (data, updated) = Self::upsert_preferences(&mut conn, user, partial).await?;
+        let (data, updated) = Self::upsert_preferences(&mut conn, user, partial)
+            .await
+            .wrap("update preferences")?;
         // Go's transaction has given its connection back here. PolicyChanged
         // takes one of its own: as many updates as the pool has connections
         // would each hold one and wait for another
@@ -211,7 +229,8 @@ impl Users {
         self.hub
             .to_user(user, "preferences_changed", || changed.clone());
         profile::audience_invalidated(&viewers, user);
-        let data = prefs::filter(data.as_bytes()).ok_or_else(internal)?;
+        let data = prefs::filter(data.as_bytes())
+            .ok_or_else(|| internal("read preferences: invalid stored preferences"))?;
         prefs_json(user, &data, Some(updated))
     }
 
@@ -224,38 +243,43 @@ impl Users {
         let limit = || {
             GoError::chain(
                 Sentinel::BadRequest,
-                "update preferences: preferences storage limit exceeded: bad request",
+                "preferences storage limit exceeded: bad request",
             )
         };
         if !prefs::validate(partial) {
             return Err(GoError::chain(
                 Sentinel::BadRequest,
-                "update preferences: invalid preferences data: bad request",
+                "invalid preferences data: bad request",
             ));
         }
-        let filtered = prefs::filter(partial).ok_or_else(internal)?;
+        let filtered = prefs::filter(partial)
+            .ok_or_else(|| internal("filter preferences: invalid preferences"))?;
         if filtered.len() > prefs::MAX_STORED_BYTES {
             return Err(limit());
         }
-        let patch = prefs::decode_object(filtered.as_bytes()).ok_or_else(internal)?;
-        let mut tx = conn.begin().await?;
+        let patch = prefs::decode_object(filtered.as_bytes())
+            .ok_or_else(|| internal("filter preferences: invalid preferences"))?;
+        let mut tx = conn.begin().await.wrap("upsert preferences")?;
         sqlx::query("INSERT INTO user_preferences(user_id,data) VALUES($1,'{}') ON CONFLICT(user_id) DO NOTHING")
             .bind(user)
             .execute(&mut *tx)
-            .await?;
+            .await
+            .wrap("upsert preferences")?;
         let stored: String =
             sqlx::query_scalar("SELECT data FROM user_preferences WHERE user_id=$1 FOR UPDATE")
                 .bind(user)
                 .fetch_one(&mut *tx)
-                .await?;
-        let mut object = prefs::decode_object(stored.as_bytes()).ok_or_else(internal)?;
+                .await
+                .wrap("upsert preferences")?;
+        let mut object = prefs::decode_object(stored.as_bytes())
+            .ok_or_else(|| internal("filter preferences: invalid preferences"))?;
         prefs::merge(&mut object, patch);
         let encoded = prefs::filter(prefs::marshal(&Value::Object(object)).as_bytes())
-            .ok_or_else(internal)?;
+            .ok_or_else(|| internal("filter preferences: invalid preferences"))?;
         if encoded.len() > prefs::MAX_STORED_BYTES {
             return Err(GoError::chain(
                 Sentinel::BadRequest,
-                "update preferences: upsert preferences: preferences storage limit exceeded: bad request",
+                "upsert preferences: preferences storage limit exceeded: bad request",
             ));
         }
         let row = sqlx::query(AssertSqlSafe(concat!(
@@ -265,8 +289,9 @@ impl Users {
         .bind(&encoded)
         .bind(user)
         .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
+        .await
+            .wrap("upsert preferences")?;
+        tx.commit().await.wrap("upsert preferences")?;
         Ok((row.get(0), row.get(1)))
     }
 }
@@ -285,7 +310,7 @@ mod tests {
         };
         assert!(prefs_json("u", &doc(9998), None).is_ok());
         let e = prefs_json("u", &doc(9999), None).unwrap_err();
-        assert_eq!(e.message(), internal().message());
+        assert_eq!(e.sentinel, Sentinel::Internal);
     }
 
     #[test]

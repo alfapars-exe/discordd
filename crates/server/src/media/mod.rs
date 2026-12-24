@@ -21,7 +21,8 @@ pub mod soundboard;
 pub mod voice_usage;
 pub mod wav;
 
-use crate::goresp::{GoError, Sentinel};
+use crate::goresp::GoError;
+use crate::goresp::internal;
 use crate::ratelimit::{LoginRateLimiter, MessageRateLimiter};
 use crate::web::Ctx;
 use axum::body::Body;
@@ -54,10 +55,13 @@ impl Media {
             }
             let dir = std::path::Path::new(&upload_dir).join(sub);
             if let Err(e) = crate::gofs::mkdir_all(&dir, 0o750) {
-                eprintln!(
-                    "WARN service.{sub} failed to create {sub} dir dir={} err={e}",
-                    dir.display()
-                );
+                crate::logx::Rec::warn(
+                    &format!("service.{sub}"),
+                    &format!("failed to create {sub} dir"),
+                )
+                .str("dir", &dir.display().to_string())
+                .err("err", &crate::logx::err_text(&e))
+                .log();
             }
         }
         Media {
@@ -77,11 +81,6 @@ impl Media {
         self.cosmetic_limiter.cleanup();
         self.game_join_limiter.cleanup();
     }
-}
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.media {context}: {e}");
-    GoError::bare(Sentinel::Internal)
 }
 
 /// r.URL.Query().Get(key) with Go's raw bytes: an invalid UTF-8 byte

@@ -3,6 +3,7 @@
 //! the per-room E2EE keys, the screen-share viewers and the force-move
 //! grants, all under one mutex, with a revision bumped on every change a
 //! snapshot can see.
+use crate::logx::err_text;
 
 use super::{Voice, fanout, lifecycle};
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
@@ -390,7 +391,7 @@ pub(crate) async fn bulk_perms(
     channel: &str,
 ) -> Result<HashMap<String, i64>, String> {
     let read = async {
-        let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+        let mut conn = pool.acquire().await.map_err(|e| err_text(&e))?;
         crate::servers::overrides::resolve_channel_bulk(&mut conn, channel, users).await
     };
     let deadline = crate::db::broadcast_deadline();
@@ -1067,7 +1068,7 @@ impl Voice {
                     self.perm_resolve_failed(actor, failure, target, channel, &e);
                     GoError::chain(
                         Sentinel::Internal,
-                        format!("failed to resolve permissions: {e}"),
+                        format!("failed to resolve permissions: {e}", e = err_text(&e)),
                     )
                 })?;
             allowed(perms).map_err(|e| GoError::new(Sentinel::Forbidden, e))?;
@@ -1232,7 +1233,10 @@ impl Voice {
         let access = crate::db::by(deadline, sqlx::Error::PoolTimedOut, read)
             .await
             .map_err(|e| {
-                GoError::chain(Sentinel::Internal, format!("load voice move access: {e}"))
+                GoError::chain(
+                    Sentinel::Internal,
+                    format!("load voice move access: {e}", e = err_text(&e)),
+                )
             })?;
         let (admission, instance, used) = match access {
             Some((a, i, u)) => (Some(a), Some(i), u),
@@ -1244,7 +1248,10 @@ impl Voice {
                 )
                 .await
                 .map_err(|e| {
-                    GoError::chain(Sentinel::Internal, format!("load voice move access: {e}"))
+                    GoError::chain(
+                        Sentinel::Internal,
+                        format!("load voice move access: {e}", e = err_text(&e)),
+                    )
                 })?,
                 None,
                 0,
@@ -1301,7 +1308,10 @@ impl Voice {
             let source_perms = resolve(source.clone()).await.map_err(|e| {
                 GoError::chain(
                     Sentinel::Internal,
-                    format!("failed to resolve source channel permissions: {e}"),
+                    format!(
+                        "failed to resolve source channel permissions: {e}",
+                        e = err_text(&e)
+                    ),
                 )
             })?;
             if !perm::has(source_perms, MOVE_MEMBERS) {
@@ -1313,7 +1323,10 @@ impl Voice {
             let target_perms = resolve(target_channel.to_string()).await.map_err(|e| {
                 GoError::chain(
                     Sentinel::Internal,
-                    format!("failed to resolve target channel permissions: {e}"),
+                    format!(
+                        "failed to resolve target channel permissions: {e}",
+                        e = err_text(&e)
+                    ),
                 )
             })?;
             if !perm::has(target_perms, MOVE_MEMBERS) {

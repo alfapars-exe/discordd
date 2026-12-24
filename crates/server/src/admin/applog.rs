@@ -8,6 +8,7 @@
 //! Go also feeds every slog warn/error record into this service
 //! (logx.SetAppSink); the Rust server logs to stderr, so only the explicit
 //! producers (client log, feedback, diagnostics) reach it.
+use crate::logx::err_text;
 
 use crate::goresp::{self, Obj};
 use crate::gotime;
@@ -347,7 +348,9 @@ async fn writer(
                     _ = watchdog.tick() => {
                         let n = inner.counters.dropped.swap(0, Ordering::SeqCst);
                         if n > 0 {
-                            eprintln!("WARN app log entries dropped component=service.applog count={n}");
+                            crate::logx::Rec::warn("service.applog", "app log entries dropped")
+                                .raw("count", n)
+                                .log();
                         }
                         None
                     }
@@ -474,24 +477,23 @@ async fn flush(inner: &Inner, pending: Vec<Pending>, timeout: Duration) {
                 Ordering::SeqCst,
             );
         }
-        Ok(Err(e)) => {
-            c.write_failures.fetch_add(1, Ordering::SeqCst);
-            c.failed_events.fetch_add(total, Ordering::SeqCst);
-            eprintln!(
-                "ERROR failed to write log batch component=service.applog count={} written_rows=0 failed_events={total} err={}",
-                rows.len(),
-                crate::redact::redact_secrets(&format!("insert app log batch: {e}"))
-            );
-        }
-        Err(_) => {
-            c.write_failures.fetch_add(1, Ordering::SeqCst);
-            c.failed_events.fetch_add(total, Ordering::SeqCst);
-            eprintln!(
-                "ERROR failed to write log batch component=service.applog count={} written_rows=0 failed_events={total} err=context deadline exceeded",
-                rows.len()
-            );
-        }
+        Ok(Err(e)) => write_failed(c, rows.len(), total, &err_text(&e)),
+        Err(_) => write_failed(c, rows.len(), total, "context deadline exceeded"),
     }
+}
+
+/// flush's failed write. The app log's own records never come back into it
+/// (the pipeline keeps "service.applog" out of the sink), so a database that
+/// is down does not feed itself.
+fn write_failed(c: &Counters, rows: usize, events: u64, err: &str) {
+    c.write_failures.fetch_add(1, Ordering::SeqCst);
+    c.failed_events.fetch_add(events, Ordering::SeqCst);
+    crate::logx::Rec::error("service.applog", "failed to write log batch")
+        .raw("count", rows)
+        .raw("written_rows", 0)
+        .raw("failed_events", events)
+        .err("err", &format!("insert app log batch: {err}"))
+        .log();
 }
 
 /// InsertBatch: owners deleted meanwhile are filtered inside the statement.
@@ -579,9 +581,7 @@ async fn purge_expired(pool: &PgPool) {
             .await
             {
                 Err(e) => {
-                    eprintln!(
-                        "WARN app log purge failed component=service.applog err=delete old app logs: {e}"
-                    );
+                    purge_failed(&err_text(&e));
                     return;
                 }
                 Ok(r) if r.rows_affected() < 1000 => return,
@@ -590,10 +590,14 @@ async fn purge_expired(pool: &PgPool) {
         }
     };
     if tokio::time::timeout(WRITE_TIMEOUT, work).await.is_err() {
-        eprintln!(
-            "WARN app log purge failed component=service.applog err=delete old app logs: context deadline exceeded"
-        );
+        purge_failed("context deadline exceeded");
     }
+}
+
+fn purge_failed(err: &str) {
+    crate::logx::Rec::warn("service.applog", "app log purge failed")
+        .err("err", &format!("delete old app logs: {err}"))
+        .log();
 }
 
 // ---------------------------------------------------------------- reads
@@ -690,7 +694,7 @@ pub async fn list(pool: &PgPool, mut f: Filter) -> Result<(String, i64), String>
     let total = q
         .fetch_one(pool)
         .await
-        .map_err(|e| format!("count app logs: {e}"))?;
+        .map_err(|e| format!("count app logs: {e}", e = err_text(&e)))?;
     let limit = if f.limit <= 0 || f.limit > 100 {
         50
     } else {
@@ -715,7 +719,7 @@ pub async fn list(pool: &PgPool, mut f: Filter) -> Result<(String, i64), String>
         .bind(offset)
         .fetch_all(pool)
         .await
-        .map_err(|e| format!("list app logs: {e}"))?;
+        .map_err(|e| format!("list app logs: {e}", e = err_text(&e)))?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let scan = || -> Result<String, sqlx::Error> {
@@ -745,7 +749,7 @@ pub async fn list(pool: &PgPool, mut f: Filter) -> Result<(String, i64), String>
                 .str("last_seen_at", &gotime::rfc3339_nano(last))
                 .finish())
         };
-        items.push(scan().map_err(|e| format!("scan app log: {e}"))?);
+        items.push(scan().map_err(|e| format!("scan app log: {e}", e = err_text(&e)))?);
     }
     let logs = if items.is_empty() {
         "null".to_string()
@@ -761,7 +765,7 @@ pub async fn clear(pool: &PgPool) -> Result<(), String> {
         .execute(pool)
         .await
         .map(|_| ())
-        .map_err(|e| format!("clear app logs: {e}"))
+        .map_err(|e| format!("clear app logs: {e}", e = err_text(&e)))
 }
 
 #[cfg(test)]

@@ -22,7 +22,8 @@ pub(crate) mod service;
 mod shared;
 pub mod threads;
 
-use crate::goresp::{GoError, Obj, Sentinel, json_string};
+use crate::goresp::internal;
+use crate::goresp::{GoError, Obj, json_string};
 use crate::gotime::rfc3339_nano;
 use crate::ratelimit::MessageRateLimiter;
 use sqlx::PgPool;
@@ -73,11 +74,6 @@ impl Messages {
         self.limiter.cleanup();
         self.upload_limiter.cleanup();
     }
-}
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.message {context}: {e}");
-    GoError::bare(Sentinel::Internal)
 }
 
 /// Go's zero time.Time as JSON.
