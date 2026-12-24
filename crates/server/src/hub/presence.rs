@@ -5,6 +5,7 @@
 //! it when (after the status is persisted and broadcast).
 
 use super::{Frame, HUB, pool, presence_json, publish};
+use crate::db::wrap;
 use crate::notifications::online_friends;
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -136,7 +137,8 @@ async fn update_status(pool: &PgPool, user: &str, status: &str) -> Result<bool, 
         .bind(status)
         .bind(user)
         .execute(pool)
-        .await?;
+        .await
+        .map_err(wrap("failed to update user status"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -158,7 +160,7 @@ async fn update_manual_presence(
     .bind(user)
     .bind(status)
     .execute(pool)
-    .await?;
+    .await.map_err(wrap("failed to update manual presence"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -175,9 +177,6 @@ pub(super) async fn first_connect(user: String, _status: String) {
         let pref = match user_statuses(&pool, &user).await {
             Ok(Some(p)) => p,
             other => {
-                eprintln!(
-                    "ERROR server failed to get user for first-connect presence area=presence user_id={user}"
-                );
                 let err = match &other {
                     Err(e) => crate::logx::db_err_text(e),
                     _ => "not found".to_string(),
@@ -186,7 +185,7 @@ pub(super) async fn first_connect(user: String, _status: String) {
                     .str("area", "presence")
                     .str("user_id", &user)
                     .err("err", &err)
-                    .forward();
+                    .log();
                 return false;
             }
         };
@@ -198,17 +197,18 @@ pub(super) async fn first_connect(user: String, _status: String) {
         if target == "offline" {
             broadcast_presence(&user, "offline", false);
             // init_callbacks.go:175.
-            eprintln!(
-                "INFO server user connected as invisible (pref_status=offline) area=presence user_id={user}"
-            );
+            crate::logx::Rec::info(
+                "server",
+                "user connected as invisible (pref_status=offline)",
+            )
+            .str("area", "presence")
+            .str("user_id", &user)
+            .log();
             return false;
         }
         match update_status(&pool, &user, &target).await {
             Ok(true) => {}
             other => {
-                eprintln!(
-                    "ERROR server failed to update status on first connect area=presence user_id={user}"
-                );
                 let err = match &other {
                     Err(e) => crate::logx::db_err_text(e),
                     _ => "not found".to_string(),
@@ -217,7 +217,7 @@ pub(super) async fn first_connect(user: String, _status: String) {
                     .str("area", "presence")
                     .str("user_id", &user)
                     .err("err", &err)
-                    .forward();
+                    .log();
                 return false;
             }
         }
@@ -233,9 +233,11 @@ pub(super) async fn first_connect(user: String, _status: String) {
     }
     // init_callbacks.go:199, after the notifier.
     if let Some(status) = announced {
-        eprintln!(
-            "INFO server user connected with status from pref_status area=presence user_id={user} status={status}"
-        );
+        crate::logx::Rec::info("server", "user connected with status from pref_status")
+            .str("area", "presence")
+            .str("user_id", &user)
+            .str("status", &status)
+            .log();
     }
 }
 
@@ -249,15 +251,11 @@ pub(super) async fn fully_disconnected(user: String) {
         && v.user_state(&user).is_some_and(|s| s.is_streaming)
         && let Err(e) = v.update_state(&user, None, None, Some(false)).await
     {
-        eprintln!(
-            "ERROR ws.hub failed to clear streaming on disconnect area=voice user_id={user} err={:?}",
-            e.message()
-        );
         crate::logx::Rec::error("server", "failed to clear streaming on disconnect")
             .str("area", "voice")
             .str("user_id", &user)
             .err("err", &e.message())
-            .forward();
+            .log();
     }
     crate::p2p::handle_disconnect(&user).await;
 }
@@ -301,9 +299,6 @@ pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
                 Ok(Some(p)) if p.is_empty() || p == "online" => {}
                 Ok(Some(_)) => return false,
                 other => {
-                    eprintln!(
-                        "ERROR server failed to load preferred status for auto presence area=presence user_id={user}"
-                    );
                     let err = match &other {
                         Err(e) => crate::logx::db_err_text(e),
                         _ => "not found".to_string(),
@@ -315,13 +310,16 @@ pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
                     .str("area", "presence")
                     .str("user_id", &user)
                     .err("err", &err)
-                    .forward();
+                    .log();
                     return false;
                 }
             }
             matches!(update_status(&pool, &user, &status).await, Ok(true))
         } else {
-            matches!(update_manual_presence(&pool, &user, &status).await, Ok(true))
+            matches!(
+                update_manual_presence(&pool, &user, &status).await,
+                Ok(true)
+            )
         }
     })
     .await

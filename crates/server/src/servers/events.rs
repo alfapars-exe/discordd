@@ -133,8 +133,10 @@ fn time_db(nanos: i128) -> ServersResult<String> {
     if (0..=9999).contains(&gotime::utc_year(nanos)) {
         Ok(gotime::fixed_nanos(nanos))
     } else {
-        eprintln!("ERROR server event: invalid RFC3339 event time");
-        Err(GoError::bare(Sentinel::Internal))
+        Err(GoError::chain(
+            Sentinel::Internal,
+            "invalid RFC3339 event time",
+        ))
     }
 }
 
@@ -256,10 +258,7 @@ impl Servers {
         }
         let p = crate::permcache::channel(conn, actor, channel_id)
             .await
-            .map_err(|e| {
-                eprintln!("ERROR server event channel permissions: {e}");
-                GoError::bare(Sentinel::Internal)
-            })?;
+            .map_err(|e| GoError::chain(Sentinel::Internal, e))?;
         if !can_read_channel(p) {
             return Err(GoError::bare(Sentinel::Forbidden));
         }
@@ -327,10 +326,7 @@ impl Servers {
         .bind(&n.channel_id)
         .execute(&mut *conn)
         .await
-        .map_err(|e| {
-            eprintln!("ERROR create server event: {e}");
-            GoError::bare(Sentinel::Internal)
-        })?;
+        .map_err(|e| crate::goresp::internal("create server event", e))?;
         let mut event = event_by_id(&mut conn, server_id, &id).await?;
         Self::event_for_viewer(&mut conn, actor, server_id, &mut event).await?;
         Ok(event.to_json())

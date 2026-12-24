@@ -63,14 +63,11 @@ pub fn submit(server: &str, channel: &str, op: &'static str, data: String, revis
         })
         .is_err()
     {
-        eprintln!(
-            "WARN service.voice voice state fanout queue full; event dropped server_id={server} channel_id={channel} op={op}"
-        );
         crate::logx::Rec::warn("voice", "voice state fanout queue full; event dropped")
             .str("server_id", server)
             .str("channel_id", channel)
             .str("op", op)
-            .forward();
+            .log();
     }
 }
 
@@ -142,14 +139,13 @@ async fn deliver_server(pool: &sqlx::PgPool, run: &[Item]) {
             match read {
                 Ok(Ok(v)) => visible = Some(v),
                 other => {
-                    eprintln!("WARN service.voice voice visibility query failed");
                     let err = match &other {
                         Ok(Err(e)) => crate::logx::db_err_text(e),
                         _ => "context deadline exceeded".to_string(),
                     };
                     crate::logx::Rec::warn("voice", "voice visibility query failed")
                         .err("err", &err)
-                        .forward();
+                        .log();
                     i = end;
                     continue;
                 }

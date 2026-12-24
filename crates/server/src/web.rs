@@ -1075,7 +1075,6 @@ async fn check_permission(
         Err(e) => Err(error_ctx_500_text(
             &request_id,
             "failed to get user roles",
-            &e,
             &e.to_string(),
         )),
     }
@@ -1083,7 +1082,7 @@ async fn check_permission(
 
 /// pkg.ErrorCtx with a 5xx status: the given message, code INTERNAL.
 pub(crate) fn error_ctx_500(request_id: &str, message: &str, err: &sqlx::Error) -> Response<Body> {
-    error_ctx_500_text(request_id, message, err, &crate::logx::db_err_text(err))
+    error_ctx_500_text(request_id, message, &crate::logx::db_err_text(err))
 }
 
 /// error_ctx_500 for an error that is not a bare database error: `log_text`
@@ -1091,10 +1090,8 @@ pub(crate) fn error_ctx_500(request_id: &str, message: &str, err: &sqlx::Error) 
 pub(crate) fn error_ctx_500_text(
     request_id: &str,
     message: &str,
-    err: &dyn std::fmt::Display,
     log_text: &str,
 ) -> Response<Body> {
-    eprintln!("ERROR {message} request_id={request_id} err={err}");
     crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", log_text);
     goresp::write_error(
         StatusCode::INTERNAL_SERVER_ERROR,

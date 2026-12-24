@@ -136,17 +136,13 @@ pub fn start(app: Arc<App>) -> tokio::task::JoinHandle<()> {
                 }
             });
             if failed || result.retry > 0 {
-                eprintln!(
-                    "WARN personal asset cleanup incomplete; durable retry remains component=account_asset_cleanup retry_count={} database_or_root_error={failed}",
-                    result.retry
-                );
                 crate::logx::Rec::warn(
                     "account_asset_cleanup",
                     "personal asset cleanup incomplete; durable retry remains",
                 )
                 .raw("retry_count", result.retry)
                 .raw("database_or_root_error", failed)
-                .forward();
+                .log();
             }
         }
     })

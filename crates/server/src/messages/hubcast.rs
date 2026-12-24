@@ -85,16 +85,13 @@ pub(crate) async fn settle_read(conn: &mut sqlx::PgConnection, user: &str, ids: 
     match crate::notifications::counts(conn, user).await {
         Ok((unread, badge)) => notification_read(user, ids, false, unread, Some(badge)),
         Err(e) => {
-            eprintln!(
-                "ERROR service.notification failed to count unread after settling request notifications user_id={user}"
-            );
             crate::logx::Rec::error(
                 "service.notification",
                 "failed to count unread after settling request notifications",
             )
             .str("user_id", user)
             .err("err", &e.message())
-            .forward();
+            .log();
         }
     }
 }
@@ -115,13 +112,10 @@ pub(crate) async fn refresh_inbox(conn: &mut sqlx::PgConnection, user: &str) {
                 .finish(),
         ),
         Err(e) => {
-            eprintln!(
-                "ERROR service.group_dm committed group inbox refresh skipped user_id={user}"
-            );
             crate::logx::Rec::error("service.group_dm", "committed group inbox refresh skipped")
                 .str("user_id", user)
                 .err("err", &e.message())
-                .forward();
+                .log();
         }
     }
 }

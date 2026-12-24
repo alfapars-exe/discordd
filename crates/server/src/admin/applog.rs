@@ -348,7 +348,9 @@ async fn writer(
                     _ = watchdog.tick() => {
                         let n = inner.counters.dropped.swap(0, Ordering::SeqCst);
                         if n > 0 {
-                            eprintln!("WARN app log entries dropped component=service.applog count={n}");
+                            crate::logx::Rec::warn("service.applog", "app log entries dropped")
+                                .raw("count", n)
+                                .log();
                         }
                         None
                     }
@@ -475,27 +477,23 @@ async fn flush(inner: &Inner, pending: Vec<Pending>, timeout: Duration) {
                 Ordering::SeqCst,
             );
         }
-        Ok(Err(e)) => {
-            c.write_failures.fetch_add(1, Ordering::SeqCst);
-            c.failed_events.fetch_add(total, Ordering::SeqCst);
-            eprintln!(
-                "ERROR failed to write log batch component=service.applog count={} written_rows=0 failed_events={total} err={}",
-                rows.len(),
-                crate::redact::redact_secrets(&format!(
-                    "insert app log batch: {e}",
-                    e = err_text(&e)
-                ))
-            );
-        }
-        Err(_) => {
-            c.write_failures.fetch_add(1, Ordering::SeqCst);
-            c.failed_events.fetch_add(total, Ordering::SeqCst);
-            eprintln!(
-                "ERROR failed to write log batch component=service.applog count={} written_rows=0 failed_events={total} err=context deadline exceeded",
-                rows.len()
-            );
-        }
+        Ok(Err(e)) => write_failed(c, rows.len(), total, &err_text(&e)),
+        Err(_) => write_failed(c, rows.len(), total, "context deadline exceeded"),
     }
+}
+
+/// flush's failed write. The app log's own records never come back into it
+/// (the pipeline keeps "service.applog" out of the sink), so a database that
+/// is down does not feed itself.
+fn write_failed(c: &Counters, rows: usize, events: u64, err: &str) {
+    c.write_failures.fetch_add(1, Ordering::SeqCst);
+    c.failed_events.fetch_add(events, Ordering::SeqCst);
+    crate::logx::Rec::error("service.applog", "failed to write log batch")
+        .raw("count", rows)
+        .raw("written_rows", 0)
+        .raw("failed_events", events)
+        .err("err", &format!("insert app log batch: {err}"))
+        .log();
 }
 
 /// InsertBatch: owners deleted meanwhile are filtered inside the statement.
@@ -583,9 +581,7 @@ async fn purge_expired(pool: &PgPool) {
             .await
             {
                 Err(e) => {
-                    eprintln!(
-                        "WARN app log purge failed component=service.applog err=delete old app logs: {e}"
-                    );
+                    purge_failed(&err_text(&e));
                     return;
                 }
                 Ok(r) if r.rows_affected() < 1000 => return,
@@ -594,10 +590,14 @@ async fn purge_expired(pool: &PgPool) {
         }
     };
     if tokio::time::timeout(WRITE_TIMEOUT, work).await.is_err() {
-        eprintln!(
-            "WARN app log purge failed component=service.applog err=delete old app logs: context deadline exceeded"
-        );
+        purge_failed("context deadline exceeded");
     }
+}
+
+fn purge_failed(err: &str) {
+    crate::logx::Rec::warn("service.applog", "app log purge failed")
+        .err("err", &format!("delete old app logs: {err}"))
+        .log();
 }
 
 // ---------------------------------------------------------------- reads

@@ -1056,24 +1056,22 @@ impl Hub {
                 Ok(None) => false,
                 Err(_) => return,
             };
-            let perms = match crate::servers::overrides::resolve_channel_bulk(&mut conn, &channel, &online)
-                .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!(
-                        "ERROR service.channel channel event permission lookup failed channel_id={channel} error={e}"
-                    );
-                    crate::logx::Rec::error(
-                        "service.channel",
-                        "channel event permission lookup failed",
-                    )
-                    .str("channel_id", &channel)
-                    .err("error", &crate::logx::err_text(&e))
-                    .forward();
-                    return;
-                }
-            };
+            let perms =
+                match crate::servers::overrides::resolve_channel_bulk(&mut conn, &channel, &online)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        crate::logx::Rec::error(
+                            "service.channel",
+                            "channel event permission lookup failed",
+                        )
+                        .str("channel_id", &channel)
+                        .err("error", &crate::logx::err_text(&e))
+                        .log();
+                        return;
+                    }
+                };
             let mut visible = Vec::new();
             for user in online {
                 let p = perms.get(&user).copied().unwrap_or(0);
@@ -1170,9 +1168,6 @@ impl Hub {
             let u = match crate::auth::repo::user_by_id(&mut conn, &user).await {
                 Ok(Some(u)) => u,
                 other => {
-                    eprintln!(
-                        "ERROR service.server failed to get user for member_join broadcast user_id={user}"
-                    );
                     let err = match &other {
                         Err(e) => crate::logx::err_text(e),
                         _ => "not found".to_string(),
@@ -1183,7 +1178,7 @@ impl Hub {
                     )
                     .str("user_id", &user)
                     .err("err", &err)
-                    .forward();
+                    .log();
                     return;
                 }
             };

@@ -35,12 +35,12 @@ fn random_hex(n: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn server_error(ctx: &Ctx, msg: &str, e: impl std::fmt::Display) -> axum::response::Response {
-    eprintln!(
-        "ERROR handler.badge {msg}: {e} request_id={}",
-        ctx.request_id
-    );
-    crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &e.to_string());
+fn server_error<E: std::fmt::Display + 'static>(
+    ctx: &Ctx,
+    msg: &str,
+    e: E,
+) -> axum::response::Response {
+    crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &crate::logx::err_text(&e));
     // pkg.ErrorCtx with a 5xx: the caller's message, code INTERNAL.
     goresp::write_error(
         StatusCode::INTERNAL_SERVER_ERROR,

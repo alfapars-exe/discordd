@@ -34,14 +34,17 @@ fn voice_error(msg: &str, attrs: &[(&str, &str)], err: &str) {
     crate::logx::Rec::error("voice", msg)
         .strs(attrs)
         .err("err", err)
-        .forward();
+        .log();
 }
 
 /// voiceLogger.Info(msg, "user_id", identity, "room", room): the process
 /// log only (an info record never reaches app_logs). These are the lines a
 /// stop prints for each voice session it evicts.
 fn voice_info(msg: &str, identity: &str, room: &str) {
-    eprintln!("INFO voice {msg} user_id={identity} room={room}");
+    crate::logx::Rec::info("voice", msg)
+        .str("user_id", identity)
+        .str("room", room)
+        .log();
 }
 
 /// voiceLogger.Error("credit usage failed", …).
@@ -50,7 +53,7 @@ fn credit_failed(instance: &str, seconds: i64, err: &str) {
         .str("instance_id", instance)
         .raw("seconds", seconds)
         .err("err", err)
-        .forward();
+        .log();
 }
 
 /// creditUsageSession through the durable credit (enqueue, then record).
@@ -86,15 +89,9 @@ pub async fn credit(
     match tokio::time::timeout(Duration::from_secs(10), run).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            eprintln!(
-                "ERROR service.voice credit usage failed instance_id={instance} seconds={seconds} err={e}"
-            );
             credit_failed(instance, seconds, &e);
         }
         Err(_) => {
-            eprintln!(
-                "ERROR service.voice credit usage failed instance_id={instance} seconds={seconds} err=context deadline exceeded"
-            );
             credit_failed(instance, seconds, "context deadline exceeded");
         }
     }
@@ -600,7 +597,7 @@ pub async fn apply_server_mute(v: &Arc<Voice>, channel: &str, user: &str) {
     .str("room", &room)
     .raw("attempts", UNMUTE_BACKOFFS.len() + 1)
     .err("err", &last)
-    .forward();
+    .log();
     log(
         v,
         Level::Error,

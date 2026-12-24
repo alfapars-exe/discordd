@@ -1822,16 +1822,6 @@ fn unsolicited_line(buffered: &[u8]) -> Option<String> {
     ))
 }
 
-/// A line of the standard logger as pkg/logx records it: an INFO record
-/// with via_stdlog, its message with secrets masked and cut to 1024 bytes.
-/// INFO records are printed and not stored.
-fn stdlog_record(line: &str) -> String {
-    format!(
-        "INFO {} via_stdlog=true",
-        crate::admin::applog::safe_log_string(line, 1024)
-    )
-}
-
 impl Transport {
     fn new(roots: rustls::RootCertStore, route: Route) -> Self {
         Transport {
@@ -1864,7 +1854,7 @@ impl Transport {
         let Some(line) = unsolicited_line(buffered) else {
             return;
         };
-        eprintln!("{}", stdlog_record(&line));
+        crate::logx::stdlog(&line);
         #[cfg(test)]
         self.logged.lock().expect("logged").push(line);
     }

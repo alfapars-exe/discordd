@@ -245,15 +245,9 @@ impl Servers {
         match remove_member(&mut conn, server, target).await {
             Ok(true) => {}
             Ok(false) => {
-                eprintln!(
-                    "ERROR service.member failed to remove member after ban server_id={server} target_id={target} err=not found"
-                );
                 ban_remove_failed(server, target, "not found");
             }
             Err(e) => {
-                eprintln!(
-                    "ERROR service.member failed to remove member after ban server_id={server} target_id={target} err={e}"
-                );
                 ban_remove_failed(server, target, &crate::logx::err_text(&e));
             }
         }
@@ -405,7 +399,7 @@ fn ban_remove_failed(server: &str, target: &str, err: &str) {
         .str("server_id", server)
         .str("target_id", target)
         .err("err", err)
-        .forward();
+        .log();
 }
 
 #[cfg(test)]

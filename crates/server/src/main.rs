@@ -708,7 +708,7 @@ async fn run() {
 
     if pprof_on {
         logx::warn("boot", pprof::BOOT_MESSAGE, &[]);
-        eprintln!("WARN boot {}", pprof::BOOT_NOTE);
+        logx::Rec::info("boot", pprof::BOOT_NOTE).log();
     }
     if has_client {
         logx::Rec::info("boot", "embedded frontend detected, SPA serving enabled").log();

@@ -426,8 +426,9 @@ impl Rec {
     pub fn log(self) {
         self.handle(true);
     }
-    /// Forwards the record without printing it (the caller prints its own
-    /// line).
+
+    /// Forwards the record without printing it: only for `music/`, which
+    /// still prints a line of its own next to it.
     pub fn forward(self) {
         self.handle(false);
     }
@@ -911,6 +912,16 @@ fn encoding_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// A line of the standard logger behind the bridge logx.Init installs
+/// (slogWriter): an Info record without a component, marked `via_stdlog`.
+/// Such a line is Info unless it begins with a level's name, which none of
+/// net/http's does.
+pub fn stdlog(line: &str) {
+    Rec::bare(Sev::Info, &crate::redact::redact_secrets(line))
+        .raw("via_stdlog", true)
+        .log();
+}
+
 /// A record some module still formats as one line, "message key=value…"
 /// (values plain or quoted with Rust's `{:?}`): the trailing key=value
 /// tokens become attributes (numbers and booleans unquoted), the rest is
@@ -1269,6 +1280,8 @@ pub fn db_err_text(e: &sqlx::Error) -> String {
             }
             None => d.to_string(),
         },
+        // `db::Wrapped`.
+        sqlx::Error::AnyDriverError(e) => e.to_string(),
         other => other.to_string(),
     }
 }
@@ -1341,7 +1354,7 @@ mod tests {
     fn errors_reach_sentry_as_the_pipeline_left_them() {
         let taken = |rec: Rec| {
             REPORTED.with_borrow_mut(Vec::clear);
-            rec.forward();
+            rec.log();
             REPORTED.with_borrow_mut(std::mem::take)
         };
         assert!(taken(Rec::warn("ws", "w")).is_empty());

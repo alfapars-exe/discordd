@@ -806,9 +806,10 @@ pub async fn collector_fetch(
             Some(cores) => {
                 let cores = if cores > 0 { cores } else { 1 };
                 cache.insert(id, cores);
-                eprintln!(
-                    "INFO service.metrics cached vCPU count for Hetzner server server_id={id} cores={cores}"
-                );
+                crate::logx::Rec::info("service.metrics", "cached vCPU count for Hetzner server")
+                    .raw("server_id", id)
+                    .raw("cores", cores)
+                    .log();
                 cores
             }
         },

@@ -55,10 +55,13 @@ impl Media {
             }
             let dir = std::path::Path::new(&upload_dir).join(sub);
             if let Err(e) = crate::gofs::mkdir_all(&dir, 0o750) {
-                eprintln!(
-                    "WARN service.{sub} failed to create {sub} dir dir={} err={e}",
-                    dir.display()
-                );
+                crate::logx::Rec::warn(
+                    &format!("service.{sub}"),
+                    &format!("failed to create {sub} dir"),
+                )
+                .str("dir", &dir.display().to_string())
+                .err("err", &crate::logx::err_text(&e))
+                .log();
             }
         }
         Media {

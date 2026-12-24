@@ -247,15 +247,7 @@ fn write_error(kind: Kind, err: &ExprError, request_id: &str) -> Response<Body> 
             "EXPRESSION_LICENSE_LOCKED",
         ),
         ExprError::Busy => busy(),
-        ExprError::Go(e) => {
-            if e.sentinel == Sentinel::Internal {
-                eprintln!(
-                    "ERROR server error request_id={request_id} err={}",
-                    e.message()
-                );
-            }
-            goresp::error(e, request_id)
-        }
+        ExprError::Go(e) => goresp::error(e, request_id),
     }
 }
 
@@ -572,7 +564,11 @@ async fn get_one(
     if let Some(s) = server {
         q = q.bind(s);
     }
-    match q.fetch_optional(&mut *conn).await.map_err(db)? {
+    match q
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| internal(format!("failed to get {}: {}", kind.word(), err_text(&e))))?
+    {
         Some(row) => scan(&row),
         None => Err(ExprError::Go(GoError::new(
             Sentinel::NotFound,
@@ -591,7 +587,13 @@ async fn list(conn: &mut PgConnection, kind: Kind, server: &str) -> Result<Vec<E
         .bind(server)
         .fetch_all(&mut *conn)
         .await
-        .map_err(db)?;
+        .map_err(|e| {
+            internal(format!(
+                "failed to list server {}s: {}",
+                kind.word(),
+                err_text(&e)
+            ))
+        })?;
     rows.iter().map(scan).collect()
 }
 
@@ -609,7 +611,13 @@ async fn list_for_user(
         .bind(user)
         .fetch_all(&mut *conn)
         .await
-        .map_err(db)?;
+        .map_err(|e| {
+            internal(format!(
+                "failed to list user {}s: {}",
+                kind.word(),
+                err_text(&e)
+            ))
+        })?;
     rows.iter().map(scan).collect()
 }
 
@@ -1252,12 +1260,7 @@ fn delete_handler(kind: Kind, app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 res
             }
             // pkg.Error: the error's own text, never the handler table.
-            Err(ExprError::Go(e)) => {
-                if e.sentinel == Sentinel::Internal {
-                    eprintln!("ERROR server error request_id={rid} err={}", e.message());
-                }
-                goresp::error(&e, &rid)
-            }
+            Err(ExprError::Go(e)) => goresp::error(&e, &rid),
             Err(_) => goresp::error(&GoError::bare(Sentinel::Internal), &rid),
         }
     })
@@ -1297,7 +1300,6 @@ async fn read_own_file(
     let meta = match tokio::fs::metadata(&full).await {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("WARN clone source file missing on disk");
             return Err(ExprError::NotFound);
         }
         Err(e) => {
@@ -1411,7 +1413,7 @@ async fn clone_expr(
             "clone source file missing on disk",
         )
         .str("source_id", &src.id)
-        .forward();
+        .log();
     }
     let (static_png, animated) = files?;
     create(

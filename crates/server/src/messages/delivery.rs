@@ -226,7 +226,7 @@ impl Messages {
         )
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| internal("channel delivery health", e))?;
+        .map_err(|e| internal("", e))?;
         Ok(Obj::new()
             .raw("pending", &pending.to_string())
             .raw("preparing", &preparing.to_string())
@@ -272,8 +272,7 @@ pub async fn recover(pool: &PgPool) {
     let limit = Duration::from_secs(10);
     let result = crate::db::within(limit, sqlx::Error::PoolTimedOut, work).await;
     if result.is_err() {
-        eprintln!("ERROR service.message channel preparation recovery failed");
-        crate::logx::Rec::error("service.message", "channel preparation recovery failed").forward();
+        crate::logx::Rec::error("service.message", "channel preparation recovery failed").log();
     }
 }
 

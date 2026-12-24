@@ -881,10 +881,6 @@ fn unexpected_close(client: &Client, code: u16, text: &str) {
         err.push_str(text);
     }
     let err = crate::redact::redact_secrets(&err);
-    eprintln!(
-        "WARN ws.hub WebSocket unexpected close user_id={} error={err}",
-        client.user_id
-    );
     crate::logx::app_event(
         "ws.hub",
         Level::Warn,

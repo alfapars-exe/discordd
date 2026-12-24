@@ -674,19 +674,14 @@ fn typing(client: &Client, data: &Option<String>) {
                 .ok()??;
             let online = publish::online_user_ids_for_server(&ch.server_id);
             let perms: HashMap<String, i64> =
-                match crate::permcache::channel_bulk(&mut conn, &channel, &online)
-                    .await
-                {
+                match crate::permcache::channel_bulk(&mut conn, &channel, &online).await {
                     Ok(p) => p,
                     Err(e) => {
-                        eprintln!(
-                            "ERROR server typing bulk permission resolve failed area=typing channel_id={channel} err={e}"
-                        );
                         crate::logx::Rec::error("server", "typing bulk permission resolve failed")
                             .str("area", "typing")
                             .str("channel_id", &channel)
                             .err("err", &crate::logx::err_text(&e))
-                            .forward();
+                            .log();
                         return None;
                     }
                 };
@@ -741,13 +736,10 @@ fn sender_resolve_failure(channel: &str, sender: &str, err: &str) -> [(&'static 
 
 fn sender_resolve_failed(channel: &str, sender: &str, err: &str) {
     let attrs = sender_resolve_failure(channel, sender, err);
-    eprintln!(
-        "ERROR server typing sender permission resolve failed area=typing channel_id={channel} user_id={sender} err={err}"
-    );
     let attrs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     crate::logx::Rec::error("server", "typing sender permission resolve failed")
         .strs(&attrs)
-        .forward();
+        .log();
 }
 
 /// handleDMTyping and dmTypingCallback: to the conversation's other member.

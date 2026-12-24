@@ -25,12 +25,9 @@ pub fn start(pool: PgPool) -> tokio::task::JoinHandle<()> {
                         Ok(true) => continue,
                         Ok(false) => break,
                         Err(e) => {
-                            eprintln!(
-                                "WARN service.voice_usage voice usage delivery failed err={e}"
-                            );
                             crate::logx::Rec::warn("voice", "pending usage application failed")
                                 .err("err", &crate::logx::err_text(&e))
-                                .forward();
+                                .log();
                             break;
                         }
                     }

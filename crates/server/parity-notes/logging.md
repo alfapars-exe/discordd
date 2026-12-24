@@ -33,9 +33,10 @@ component starts with `service.applog` / `app_log.`.
   `category`, `event_code` (`event_code`, else `event`, else
   `APP_<LEVEL>`), with a request context `operation`, `path`,
   `duration_ms`, then `user_id`, then the other metadata.
-- `Rec::log` prints and forwards; `Rec::forward` only forwards, so every
-  existing `eprintln!` line keeps its format and the copy is added next
-  to it.
+- `Rec::log` prints and forwards. `Rec::forward` only forwards; `music/`
+  alone still uses it, next to lines it prints itself.
+- `logx::stdlog`: a line net/http gives the standard logger, through the
+  bridge's slogWriter (Info, no component, `via_stdlog=true`).
 - `logx::db_err_text` / `err_text`: the text Go's driver gives an error
   (`ERROR: <message> (SQLSTATE <code>)` for a PostgreSQL error, `sql: no
   rows in result set`), for `err` attributes.
@@ -138,7 +139,33 @@ Different from Go, on purpose:
 - The init warning names what is wrong with the DSN without quoting it. A
   key with unprintable characters is refused there (Go accepts it and then
   fails every request).
-- An `eprintln!("ERROR …")` without a `Rec` is not an event.
+- A line `music/` prints without a `Rec` is not an event.
+
+## No line outside the log (branch `server/w14-log-records`)
+
+Outside `music/`, `src/` has no `eprintln!` (one test prints a timing):
+what the server reports is a record in LOG_FORMAT, at LOG_LEVEL, and from
+Warn up in app_logs and, for an Error, in Sentry.
+
+- One `server error` record per 5xx answer, with the cause. The helpers
+  (`From<sqlx::Error> for GoError`, each module's `fail` / `internal`)
+  used to print the cause and answer with a bare "internal error". The
+  text now travels in the `GoError` (`goresp::internal`, `goresp::Wrap`
+  for `fmt.Errorf("…: %w", err)`, `db::wrap` for the repositories' own
+  contexts) and only `goresp::error` writes it, redacted. The answer is
+  still "internal server error"; an error that is swallowed on the way
+  leaves no trace, as in Go.
+- The rest: a print next to a `Rec` is gone, a print alone became Go's
+  record, and where Go says nothing (the unsubscribe page's 503) so does
+  Rust. `boot` `pprof: Go runtime profiles do not exist…` (Info) is the
+  one record Go does not have.
+- The app log's own failures (`service.applog`: failed batch, purge,
+  dropped entries) are records too. Go gives them no `skip_app_log`
+  attribute; its sink leaves the component out, and so does `logx`.
+- `contract/parity/error-records.mjs <server-exe> <port> [all]` renames a
+  table away under requests of every module and compares the answer, the
+  printed record and the app_logs row. `all` breaks each table in turn
+  under each request.
 
 ## Parity scripts
 
@@ -186,12 +213,9 @@ with SQL but not covered), panics.
 
 - Invalid UTF-8 path ids: Rust's mux sends NUL instead of the bytes, so
   PostgreSQL's refusal says `0x00` where Go's names the bytes (`0xff`,
-  `0xc3`, `0xe2 0x82 0x20`); Go's repository wrappers (`failed to delete
-  device: …`) are mostly not reproduced.
-- `err` texts: where the Rust code holds only a `GoError` (most domain
-  `internal(...)` helpers), the 5xx record's `err` is that error's text
-  (often `internal error`) rather than Go's wrapped driver text; sqlx
-  error texts that are not PostgreSQL errors keep their own wording;
+  `0xc3`, `0xe2 0x82 0x20`).
+- `err` texts: sqlx error texts that are not PostgreSQL errors keep their
+  own wording (a pool or connection failure);
   Rust I/O errors add `(os error N)`; e-mail errors use Rust's text;
   JWT/protojson verification texts in the webhook are not reproduced
   (only a missing secret is told apart).

@@ -2,7 +2,6 @@
 //! handlers/email_unsubscribe.go): issuing a proof bound to the queued
 //! job's address, the public confirm page and the form post that turns the
 //! category off in `email_preferences`.
-use crate::logx::err_text;
 
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
@@ -23,12 +22,13 @@ const MAX_PREFERENCES_STORED: i64 = 256 * 1024;
 pub enum UnsubError {
     /// ErrEmailUnsubscribeInvalid / ErrEmailUnsubscribeIneligible.
     Invalid,
-    Db(String),
+    /// Anything else. Go drops the cause too: a 503 page and no record.
+    Db,
 }
 
 impl From<sqlx::Error> for UnsubError {
-    fn from(e: sqlx::Error) -> Self {
-        UnsubError::Db(err_text(&e))
+    fn from(_: sqlx::Error) -> Self {
+        UnsubError::Db
     }
 }
 
@@ -73,7 +73,7 @@ pub async fn issue_for_address(
         return Err(UnsubError::Invalid);
     }
     let mut secret = [0u8; 32];
-    getrandom::fill(&mut secret).map_err(|e| UnsubError::Db(err_text(&e)))?;
+    getrandom::fill(&mut secret).map_err(|_| UnsubError::Db)?;
     let raw = URL_SAFE_NO_PAD.encode(secret);
     let hash = hex_sha(&secret);
     let mut tx = sqlx::Connection::begin(conn).await?;
@@ -205,13 +205,11 @@ async fn consume(pool: &PgPool, raw: &str, now: i64) -> Result<(), UnsubError> {
         .bind(&category)
         .bind(MAX_PREFERENCES_STORED)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| UnsubError::Db(format!("update email preferences: {e}", e = err_text(&e))))?
+        .await?
         .rows_affected();
     if changed != 1 {
-        return Err(UnsubError::Db(
-            "email preference update exceeded storage limit".into(),
-        ));
+        // Go: "email preference update exceeded storage limit".
+        return Err(UnsubError::Db);
     }
     let changed = sqlx::query(
         "UPDATE email_unsubscribe_tokens SET used_at=$1 WHERE token_hash=$2 AND used_at IS NULL AND expires_at>$3 AND email_generation=$4",
@@ -422,10 +420,7 @@ pub fn confirm(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let token = &tokens[0];
         match inspect(&app.email.pool, token, now_unix()).await {
             Err(UnsubError::Invalid) => page_error(StatusCode::BAD_REQUEST),
-            Err(UnsubError::Db(e)) => {
-                eprintln!("WARN email unsubscribe unavailable err={e}");
-                page_error(StatusCode::SERVICE_UNAVAILABLE)
-            }
+            Err(UnsubError::Db) => page_error(StatusCode::SERVICE_UNAVAILABLE),
             Ok((_, true)) => {
                 render("\n  <p>This unsubscribe link has already been used.</p>\n  ".into())
             }
@@ -517,10 +512,7 @@ pub fn unsubscribe(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         }
         match consume(&app.email.pool, &values[0], now_unix()).await {
             Err(UnsubError::Invalid) => page_error(StatusCode::BAD_REQUEST),
-            Err(UnsubError::Db(e)) => {
-                eprintln!("WARN email unsubscribe unavailable err={e}");
-                page_error(StatusCode::SERVICE_UNAVAILABLE)
-            }
+            Err(UnsubError::Db) => page_error(StatusCode::SERVICE_UNAVAILABLE),
             Ok(()) => render("\n  <p>Your email preference has been updated.</p>\n  ".into()),
         }
     })

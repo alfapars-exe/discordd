@@ -489,17 +489,13 @@ impl LinkPreviews {
             text(&p.site_name),
             text(&p.favicon_url),
         ) else {
-            eprintln!(
-                "WARN service.link_preview preview cache write failed event_code=PREVIEW_CACHE_WRITE error_kind=database host={} err=invalid byte sequence for encoding \"UTF8\"",
-                String::from_utf8_lossy(host)
-            );
             crate::logx::Rec::warn("service.link_preview", "preview cache write failed")
                 .str("event_code", "PREVIEW_CACHE_WRITE")
                 .str("error_kind", "database")
                 .str("host", &String::from_utf8_lossy(host))
                 .err("err", "invalid byte sequence for encoding \"UTF8\"")
                 .ctx()
-                .forward();
+                .log();
             return;
         };
         let write = sqlx::query(
@@ -536,17 +532,13 @@ impl LinkPreviews {
         if Instant::now() >= deadline || ctx.cancel.is_canceled() {
             return;
         }
-        eprintln!(
-            "WARN service.link_preview preview cache write failed event_code=PREVIEW_CACHE_WRITE error_kind=database host={} err={err}",
-            String::from_utf8_lossy(host)
-        );
         crate::logx::Rec::warn("service.link_preview", "preview cache write failed")
             .str("event_code", "PREVIEW_CACHE_WRITE")
             .str("error_kind", "database")
             .str("host", &String::from_utf8_lossy(host))
             .err("err", &err)
             .ctx()
-            .forward();
+            .log();
     }
 
     /// loadPreview.
@@ -562,7 +554,6 @@ impl LinkPreviews {
         let cached = match lookup {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
-                eprintln!("ERROR service.link_preview cache read: {e}");
                 return Err(failure(500, "PREVIEW_CACHE_READ", "database", &e));
             }
             Err(_) => {
