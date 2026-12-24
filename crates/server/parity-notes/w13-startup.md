@@ -180,9 +180,8 @@ order; the build before differs in 7 of them.
 
 ## Left as it is
 
-- About 200 `eprintln!` lines of other modules (runtime errors, not in any
-  scenario above) still print `LEVEL component msg` on stderr where Go logs
-  a record on stdout. They are outside this branch's files.
+- The printed `LEVEL component msg` lines of the other modules became records
+  on 2026-12-24 (`logging.md`).
 - Go refuses a dial to a dead loopback port at once on Windows (net turns
   SYN retransmission off for it), Rust after about 2 s. A stop within those
   2 s therefore cuts the metrics collector's first collection in Rust, which

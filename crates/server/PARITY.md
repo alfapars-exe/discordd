@@ -140,14 +140,15 @@ WebSocket:
 
 Logs and operations:
 
-- About 200 `eprintln!` lines print `LEVEL component message` on stderr
-  where Go writes a log record on stdout, so `LOG_FORMAT` and `LOG_LEVEL` do
-  not reach them. (`w13-startup.md`)
-- `app_logs`: some `err` texts differ, and some records are not routed.
-  Three info rows of the hub are not written: "user fully disconnected",
-  "WebSocket unexpected close" for codes other than 1006, 1011 and 1012,
-  and the use of the legacy `?token=`. A panic record has no stack.
+- A failed LiveKit validation: Go logs the whole HTTP response, the bearer
+  token of the request in it; Rust logs the status code only. (`logging.md`)
+- `audit entry persisted` has the user ids where Go prints memory addresses,
+  and the voice Debug lines are not written at `LOG_LEVEL=debug`.
   (`logging.md`)
+- `app_logs`: some `err` texts differ, and three info rows of the hub are not
+  written: "user fully disconnected", "WebSocket unexpected close" for codes
+  other than 1006, 1011 and 1012, and the use of the legacy `?token=`. A
+  panic record has no stack. (`logging.md`)
 - Metadata trim ties: Go drops a random longest value, Rust the first by
   key order. (`admin.md`)
 - Runtime stats: the goroutine and heap values have a Rust meaning, and the
