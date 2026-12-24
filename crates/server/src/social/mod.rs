@@ -281,18 +281,13 @@ impl Social {
                 notify::create(&target.id, &n.to_json());
             }
             Err(e) => {
-                // notificationRepo.Create wraps its insert error.
-                let err = format!(
-                    "failed to create notification: {}",
-                    crate::logx::err_text(&e)
-                );
                 crate::logx::Rec::error(
                     "service.friendship",
                     "failed to write friend_request notification",
                 )
                 .str("target_id", &target.id)
                 .str("friendship_id", &friendship.id)
-                .err("err", &err)
+                .err("err", &crate::logx::err_text(&e))
                 .log();
             }
         }
