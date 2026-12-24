@@ -246,7 +246,6 @@ CI runs the tests in debug mode, where overflow panics. The new arithmetic:
   process exits without waiting for the thread (`std::process::exit`).
 - **Proxies for the Hetzner client:** see `w8-ops.md`. The one-shot proxy
   support in `email/resend.rs` is another agent's area.
-- **musicBridge.Close:** this component is not ported.
 - **A Hetzner body that fails partway** reads `Get "<url>": <cause>` in
   Rust (`ops/hetzner.rs` `once`, the `net` wrapper around
   `resend::exchange`). Go returns the bare read error (hcloud-go

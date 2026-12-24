@@ -2,7 +2,7 @@
 
 ## Open differences (as of 2026-12-24)
 
-This is the one list of what still differs from Go at commit c3d03537.
+This is the one list of what still differs from Go after the w14 branches.
 Every route in the route table has a Rust handler (350 registrations, 350
 handlers in `src/handlers/mod.rs`). Each line names the file that explains
 it; a bare file name is in `parity-notes/`. The list was checked by reading
@@ -19,11 +19,6 @@ records rest on their notes.
 
 ### Go features with no Rust counterpart
 
-- **The remote yt-dlp executor** (`HICHAT_MUSIC_WORKER_TOKEN`, the WebSocket
-  routes `/api/internal/music-worker/control` and `/job`). Rust logs a
-  warning and runs yt-dlp on its own host. Being ported. (`music.md`)
-- **The music network probe**, which only logs, and only on a Hugging Face
-  Space. Being ported. (`music.md`)
 - **Parts of Sentry's events.** Rust reports error records to `SENTRY_DSN` as
   Go does, without the host name, the runtime contexts and a stack trace.
   (`logging.md`)
