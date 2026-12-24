@@ -353,13 +353,20 @@ impl Servers {
             Obj::new().str("id", server).finish()
         });
         self.hub.membership_removed(server, user);
-        self.audit.write(crate::audit::Entry {
-            server_id: server.to_string(),
-            actor_user_id: Some(user.to_string()),
-            target_user_id: Some(user.to_string()),
-            event_type: "member_leave",
-            ..Default::default()
-        });
+        self.audit.emit(
+            "service.server",
+            crate::audit::Entry {
+                server_id: server.to_string(),
+                actor_user_id: Some(user.to_string()),
+                target_user_id: Some(user.to_string()),
+                event_type: "member_leave",
+                ..Default::default()
+            },
+        );
+        crate::logx::Rec::info("service.server", "user left server")
+            .str("user_id", user)
+            .str("server_id", server)
+            .log();
         Ok(())
     }
 
@@ -417,6 +424,10 @@ impl Servers {
         });
         self.hub.server_deleted(server);
         crate::uploads::remove_files_by_url(&self.upload_dir, &file_urls).await;
+        crate::logx::Rec::info("service.server", "deleted server")
+            .str("server_id", server)
+            .str("user_id", user)
+            .log();
         Ok(())
     }
 
@@ -615,6 +626,9 @@ impl Servers {
                     "failed to update livekit instance: not found",
                 ));
             }
+            crate::logx::Rec::info("service.server", "livekit credentials updated")
+                .str("server_id", server)
+                .log();
         }
         let json = row.to_json();
         self.hub.to_server(server, "server_update", || json.clone());
@@ -1251,13 +1265,20 @@ impl Servers {
             server_list_item(&row, audience_snapshot)
         });
         self.hub.member_joined(&server, user);
-        self.audit.write(crate::audit::Entry {
-            server_id: server.clone(),
-            actor_user_id: Some(user.to_string()),
-            target_user_id: Some(user.to_string()),
-            event_type: "member_join",
-            ..Default::default()
-        });
+        self.audit.emit(
+            "service.server",
+            crate::audit::Entry {
+                server_id: server.clone(),
+                actor_user_id: Some(user.to_string()),
+                target_user_id: Some(user.to_string()),
+                event_type: "member_join",
+                ..Default::default()
+            },
+        );
+        crate::logx::Rec::info("service.server", "user joined server via invite")
+            .str("user_id", user)
+            .str("server_id", &server)
+            .log();
         Ok(row.to_json())
     }
 }

@@ -353,6 +353,9 @@ impl super::Auth {
             return Err(bare(Sentinel::Unauthorized));
         }
         after_bound_session_revocation(&reset.user_id).await;
+        crate::logx::Rec::info("auth", "password reset completed")
+            .str("user_id", &reset.user_id)
+            .log();
         Ok(())
     }
 

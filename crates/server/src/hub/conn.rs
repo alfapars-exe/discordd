@@ -864,15 +864,25 @@ async fn write(socket: &mut WebSocket, msg: Message) -> bool {
 }
 
 /// ReadPump's IsUnexpectedCloseError(err, GoingAway, NormalClosure) →
-/// logUnexpectedClose for the warn codes (1006, 1011, 1012). The other
-/// codes are an info event in Go, which is not copied here.
+/// logUnexpectedClose: an event for the warn codes (1006, 1011, 1012), an
+/// Info line for the others. (Go also gives those an info row in app_logs,
+/// which is not copied here.)
 fn unexpected_close(client: &Client, code: u16, text: &str) {
-    if !matches!(code, 1006 | 1011 | 1012) {
+    if matches!(code, 1000 | 1001) {
         return;
     }
+    // CloseError.Error.
     let name = match code {
+        1002 => " (protocol error)",
+        1003 => " (unsupported data)",
+        1005 => " (no status)",
         1006 => " (abnormal closure)",
+        1007 => " (invalid payload data)",
+        1008 => " (policy violation)",
+        1009 => " (message too big)",
+        1010 => " (mandatory extension missing)",
         1011 => " (internal server error)",
+        1015 => " (TLS handshake error)",
         _ => "",
     };
     let mut err = format!("websocket: close {code}{name}");
@@ -881,6 +891,13 @@ fn unexpected_close(client: &Client, code: u16, text: &str) {
         err.push_str(text);
     }
     let err = crate::redact::redact_secrets(&err);
+    if !matches!(code, 1006 | 1011 | 1012) {
+        crate::logx::Rec::info("ws.dispatch", "unexpected websocket close")
+            .str("user_id", &client.user_id)
+            .err("err", &err)
+            .log();
+        return;
+    }
     crate::logx::app_event(
         "ws.hub",
         Level::Warn,

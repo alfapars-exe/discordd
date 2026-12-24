@@ -182,14 +182,17 @@ impl Servers {
                 .map(|r| ("role_assign", r))
                 .chain(changes.remove.iter().map(|r| ("role_remove", r)));
             for (event, role) in events {
-                self.audit.write(crate::audit::Entry {
-                    server_id: server.to_string(),
-                    actor_user_id: Some(actor.id.clone()),
-                    target_user_id: Some(target.to_string()),
-                    event_type: event,
-                    metadata: format!("{{\"role_name\":{}}}", go_quote(&role.name)),
-                    ..Default::default()
-                });
+                self.audit.emit(
+                    "service.member",
+                    crate::audit::Entry {
+                        server_id: server.to_string(),
+                        actor_user_id: Some(actor.id.clone()),
+                        target_user_id: Some(target.to_string()),
+                        event_type: event,
+                        metadata: format!("{{\"role_name\":{}}}", go_quote(&role.name)),
+                        ..Default::default()
+                    },
+                );
             }
             let mut public = member.clone();
             public.redact();

@@ -364,9 +364,9 @@ pub fn hard_delete_user(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
 /// DELETE /api/admin/servers/{serverId}.
 pub fn admin_delete_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
-        if ctx.user.is_none() {
+        let Some(admin) = ctx.user.as_ref().map(|u| u.id.clone()) else {
             return error_message(StatusCode::UNAUTHORIZED, "unauthorized");
-        }
+        };
         let server_id = ctx.path_value("serverId");
         if server_id.is_empty() {
             return error_message(StatusCode::BAD_REQUEST, "server id is required");
@@ -454,6 +454,11 @@ pub fn admin_delete_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 .err("err", &e.text())
                 .log();
             }
+            crate::logx::Rec::info("service.admin_server", "admin deleted server")
+                .str("admin_id", &admin)
+                .str("server_id", &server_id)
+                .str("server_name", &server.name)
+                .log();
             Ok(())
         }
         .await;

@@ -649,14 +649,17 @@ impl Servers {
                     crate::social::go_quote(&nickname.replace('"', "\\\""))
                 )
             };
-            self.audit.write(crate::audit::Entry {
-                server_id: server.to_string(),
-                actor_user_id: Some(actor.id.clone()),
-                target_user_id: Some(target.to_string()),
-                event_type: "member_nickname_change",
-                metadata,
-                ..Default::default()
-            });
+            self.audit.emit(
+                "service.member",
+                crate::audit::Entry {
+                    server_id: server.to_string(),
+                    actor_user_id: Some(actor.id.clone()),
+                    target_user_id: Some(target.to_string()),
+                    event_type: "member_nickname_change",
+                    metadata,
+                    ..Default::default()
+                },
+            );
         }
         self.redact_unless_visible(&mut conn, actor, target, server, &mut member)
             .await;

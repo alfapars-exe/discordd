@@ -269,12 +269,43 @@ async fn offline_transition(user: &str, gen_: u64) {
         return;
     }
     let Some(pool) = pool() else { return };
-    let persisted = matches!(
-        tokio::time::timeout(BROADCAST_TIMEOUT, update_status(&pool, user, "offline")).await,
-        Ok(Ok(true))
-    );
+    let failed = |message: &str, e: &sqlx::Error| {
+        crate::logx::Rec::error("server", message)
+            .str("area", "presence")
+            .str("user_id", user)
+            .err("err", &crate::logx::db_err_text(e))
+            .log();
+    };
+    let write = async |status: &str| {
+        let deadline = tokio::time::Instant::now() + BROADCAST_TIMEOUT;
+        let update = update_status(&pool, user, status);
+        let late = wrap("failed to update user status")(sqlx::Error::PoolTimedOut);
+        crate::db::by(deadline, late, update).await
+    };
+    let persisted = match write("offline").await {
+        Ok(true) => true,
+        Ok(false) => {
+            crate::logx::Rec::info(
+                "server",
+                "offline transition skipped: user row gone (hard delete)",
+            )
+            .str("area", "presence")
+            .str("user_id", user)
+            .log();
+            false
+        }
+        Err(e) => {
+            failed("failed to set offline status", &e);
+            false
+        }
+    };
     if !HUB.debouncer.current(user, gen_) {
-        let _ = tokio::time::timeout(BROADCAST_TIMEOUT, update_status(&pool, user, "online")).await;
+        if let Err(e) = write("online").await {
+            failed(
+                "failed to re-assert online after offline/reconnect race",
+                &e,
+            );
+        }
         return;
     }
     // A persisted offline status ends the online-friend epoch: the next
@@ -283,6 +314,11 @@ async fn offline_transition(user: &str, gen_: u64) {
         online_friends::observe_offline(user).await;
     }
     broadcast_presence(user, "offline", false);
+    crate::logx::Rec::info("server", "user disconnected, DB set to offline")
+        .str("area", "presence")
+        .str("user_id", user)
+        .str("grace", &crate::duration::format_go(OFFLINE_GRACE))
+        .log();
 }
 
 /// presenceUpdateCallback (manual updates and the automatic aggregate of a
@@ -293,9 +329,11 @@ pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
         return;
     }
     let Some(pool) = pool() else { return };
-    let persisted = tokio::time::timeout(BROADCAST_TIMEOUT, async {
+    let deadline = tokio::time::Instant::now() + BROADCAST_TIMEOUT;
+    let late = || sqlx::Error::PoolTimedOut;
+    let persisted = async {
         if is_auto {
-            match user_statuses(&pool, &user).await {
+            match crate::db::by(deadline, late(), user_statuses(&pool, &user)).await {
                 Ok(Some(p)) if p.is_empty() || p == "online" => {}
                 Ok(Some(_)) => return false,
                 other => {
@@ -314,16 +352,36 @@ pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
                     return false;
                 }
             }
-            matches!(update_status(&pool, &user, &status).await, Ok(true))
-        } else {
-            matches!(
-                update_manual_presence(&pool, &user, &status).await,
-                Ok(true)
-            )
         }
-    })
-    .await
-    .unwrap_or(false);
+        let (message, done) = if is_auto {
+            let update = update_status(&pool, &user, &status);
+            let late = wrap("failed to update user status")(late());
+            (
+                "failed to set status",
+                crate::db::by(deadline, late, update).await,
+            )
+        } else {
+            let update = update_manual_presence(&pool, &user, &status);
+            let late = wrap("failed to update manual presence")(late());
+            (
+                "failed to set manual presence",
+                crate::db::by(deadline, late, update).await,
+            )
+        };
+        let err = match done {
+            Ok(true) => return true,
+            Ok(false) => "not found".to_string(),
+            Err(e) => crate::logx::db_err_text(&e),
+        };
+        crate::logx::Rec::error("server", message)
+            .str("area", "presence")
+            .str("status", &status)
+            .str("user_id", &user)
+            .err("err", &err)
+            .log();
+        false
+    }
+    .await;
     if !persisted {
         return;
     }
@@ -341,6 +399,12 @@ pub(super) async fn manual_update(user: String, status: String, is_auto: bool) {
             online_friends::notify_online_presence(&pool, &user, visibly_online).await;
         }
     }
+    crate::logx::Rec::info("server", "presence updated")
+        .str("area", "presence")
+        .str("user_id", &user)
+        .str("status", &status)
+        .str("source", if is_auto { "auto" } else { "manual" })
+        .log();
 }
 
 #[cfg(test)]
