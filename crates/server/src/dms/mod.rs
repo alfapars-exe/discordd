@@ -11,6 +11,7 @@
 //! `{event_id:"dm:<id>", dm_sequence, op, d}`. The rest (channel creation,
 //! requests, settings, inbox reads) goes over the hub as Go sends it.
 //! Multipart sends stage their files as `dmstage_*` (uploads.rs).
+use crate::logx::err_text;
 
 pub mod cleanup;
 pub mod delivery;
@@ -22,7 +23,8 @@ mod service;
 mod settings;
 mod uploads;
 
-use crate::goresp::{GoError, Obj, Sentinel, json_string};
+use crate::goresp::internal;
+use crate::goresp::{GoError, Obj, json_string};
 use crate::gotime::rfc3339_nano;
 use crate::messages::PublicUser;
 use sqlx::PgPool;
@@ -71,11 +73,6 @@ impl Dms {
     pub fn sweep(&self) {}
 }
 
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.dm {context}: {e}");
-    GoError::bare(Sentinel::Internal)
-}
-
 /// A failure below the service: a sentinel error the handler maps to its
 /// status, or anything else (a 500).
 #[derive(Debug)]
@@ -86,7 +83,7 @@ pub(crate) enum Fail {
 
 impl From<sqlx::Error> for Fail {
     fn from(e: sqlx::Error) -> Self {
-        Fail::Db(e.to_string())
+        Fail::Db(err_text(&e))
     }
 }
 

@@ -17,6 +17,7 @@
 //!   ALPN: Go leaves HTTP/2 off for a transport with its own DialContext and
 //!   TLSClientConfig unless ForceAttemptHTTP2 is set, and the service sets
 //!   it to false (net/http transport.go, Transport.protocols).
+use crate::logx::err_text;
 
 use super::gourl::{self, Url};
 use crate::gohttp::{self, Cause, Ctx};
@@ -40,8 +41,8 @@ pub enum FetchErr {
 
 pub type FetchResult<T> = Result<T, FetchErr>;
 
-fn upstream(e: impl std::fmt::Display) -> FetchErr {
-    FetchErr::Upstream(e.to_string())
+fn upstream(e: impl std::fmt::Display + 'static) -> FetchErr {
+    FetchErr::Upstream(err_text(&e))
 }
 
 /// The reserved ranges Go adds to net.IP's own checks.
@@ -284,7 +285,7 @@ pub fn read_err(e: &io::Error) -> FetchErr {
     if e.kind() == io::ErrorKind::TimedOut {
         FetchErr::Timeout
     } else {
-        upstream(e)
+        upstream(e.to_string())
     }
 }
 
@@ -356,7 +357,7 @@ mod tests {
                 &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
                 Duration::from_secs(5),
             )
-            .map_err(|e| Cause::new(e.to_string()))
+            .map_err(|e| Cause::new(err_text(&e)))
         });
         let client = Client::with_dial(dial, Duration::from_millis(sc.timeout_ms));
         let url = request_url(fakes.sub(&sc.url).as_bytes()).expect("url");

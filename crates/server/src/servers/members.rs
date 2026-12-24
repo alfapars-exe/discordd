@@ -3,6 +3,7 @@
 //! server-scoped profile audience checks (services/profile_privacy.go
 //! CanViewInServer and CanViewInServerMany) that decide which profile-card
 //! fields a viewer may see.
+use crate::logx::err_text;
 
 use super::repo::{self, Role};
 use super::{Servers, ServersResult, internal};
@@ -119,8 +120,7 @@ impl Member {
 
 /// A 5xx whose wrapped text Go logs and the client never sees.
 pub(super) fn fail(text: String) -> GoError {
-    eprintln!("ERROR service.member {text}");
-    GoError::bare(Sentinel::Internal)
+    GoError::chain(Sentinel::Internal, text)
 }
 
 // ---------------------------------------------------------------- repository
@@ -271,9 +271,12 @@ pub(super) async fn member_by_id(
         .await
         .map_err(internal)?
         .ok_or_else(|| GoError::bare(Sentinel::NotFound))?;
-    let roles = repo::member_roles(db, user, server)
-        .await
-        .map_err(|e| fail(format!("failed to get roles for user: {e}")))?;
+    let roles = repo::member_roles(db, user, server).await.map_err(|e| {
+        fail(format!(
+            "failed to get roles for user: {e}",
+            e = err_text(&e)
+        ))
+    })?;
     let mut member = Member::from_user(&found, roles);
     if let Ok(Some(n)) = nickname(db, server, user).await {
         member.nickname = Some(n);
@@ -404,7 +407,7 @@ async fn can_view_in_server_many(
             .bind(server)
             .fetch_all(&mut *db)
             .await
-            .map_err(|e| fail(format!("failed to list member ids: {e}")))?
+            .map_err(|e| fail(format!("failed to list member ids: {e}", e = err_text(&e))))?
             .into_iter()
             .collect();
     let mut checked: Vec<String> = Vec::new();
@@ -481,13 +484,19 @@ impl Servers {
         let mut conn = self.pool.acquire().await.map_err(internal)?;
         let mut members = member_profiles(&mut conn, server).await.map_err(|e| {
             fail(format!(
-                "failed to list server members: list member profiles: {e}"
+                "failed to list server members: list member profiles: {e}",
+                e = err_text(&e)
             ))
         })?;
         let ids: Vec<String> = members.iter().map(|m| m.id.clone()).collect();
         let mut roles = roles_for_server_members(&mut conn, server, &ids)
             .await
-            .map_err(|e| fail(format!("failed to get roles for server members: {e}")))?;
+            .map_err(|e| {
+                fail(format!(
+                    "failed to get roles for server members: {e}",
+                    e = err_text(&e)
+                ))
+            })?;
         let nicks = nicknames(&mut conn, server).await.unwrap_or_else(|e| {
             eprintln!("ERROR service.member failed to load nicknames for server server_id={server} err={e}");
             crate::logx::Rec::error("service.member", "failed to load nicknames for server")
@@ -599,7 +608,12 @@ impl Servers {
         if actor.id != target {
             let roles = repo::member_roles(&mut conn, &actor.id, server)
                 .await
-                .map_err(|e| fail(format!("failed to resolve actor roles: {e}")))?;
+                .map_err(|e| {
+                    fail(format!(
+                        "failed to resolve actor roles: {e}",
+                        e = err_text(&e)
+                    ))
+                })?;
             let perms = roles.iter().fold(0, |acc, r| acc | r.permissions);
             if !super::perm::has(perms, super::perm::MANAGE_NICKNAMES) {
                 return Err(GoError::new(
@@ -617,7 +631,7 @@ impl Servers {
         .bind(target)
         .execute(&mut *conn)
         .await
-        .map_err(|e| fail(format!("set server nickname: {e}")))?;
+        .map_err(|e| fail(format!("set server nickname: {e}", e = err_text(&e))))?;
         if done.rows_affected() == 0 {
             return Err(GoError::bare(Sentinel::NotFound));
         }

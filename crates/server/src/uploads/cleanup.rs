@@ -3,6 +3,7 @@
 //! are removed once nothing references them. The job runs at start, then
 //! every minute, each pass bounded to 30 s; /api/health reports its status
 //! as `checks.account_asset_cleanup`.
+use crate::logx::err_text;
 
 use crate::export::pgcancel::Session;
 use crate::gotime;
@@ -165,7 +166,7 @@ async fn run_once(
         return Some("upload cleanup is not configured".into());
     }
     match tokio::fs::symlink_metadata(dir).await {
-        Err(e) => return Some(e.to_string()),
+        Err(e) => return Some(err_text(&e)),
         Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
             return Some("upload root must be a real directory".into());
         }
@@ -173,7 +174,7 @@ async fn run_once(
     }
     let urls = match due(db, now).await {
         Ok(u) => u,
-        Err(e) => return Some(e.to_string()),
+        Err(e) => return Some(err_text(&e)),
     };
     for url in urls {
         match process(db, dir, &url, now).await {
@@ -224,7 +225,7 @@ const REFERENCES: &str = "SELECT EXISTS(SELECT 1 FROM users WHERE hichat_ascii_l
 /// Process: claim the URL under the advisory lock, keep it while anything
 /// references it, else retire it, remove the file and mark it complete.
 async fn process(db: &mut Session, dir: &str, url: &str, now: i64) -> Result<Outcome, String> {
-    let s = |e: sqlx::Error| e.to_string();
+    let s = |e: sqlx::Error| err_text(&e);
     let mut tx = db.conn().await.map_err(s)?.begin().await.map_err(s)?;
     sqlx::query("SELECT pg_advisory_xact_lock(7341982002)")
         .execute(&mut *tx)
@@ -264,7 +265,7 @@ async fn process(db: &mut Session, dir: &str, url: &str, now: i64) -> Result<Out
     let (d, u) = (dir.to_string(), url.to_string());
     let removed = tokio::task::spawn_blocking(move || remove_asset(&d, &u))
         .await
-        .unwrap_or_else(|e| Err(e.to_string()));
+        .unwrap_or_else(|e| Err(err_text(&e)));
     if removed.is_err() {
         return Ok(Outcome::Retry);
     }
@@ -278,7 +279,7 @@ async fn process(db: &mut Session, dir: &str, url: &str, now: i64) -> Result<Out
     {
         Ok(_) => Ok(Outcome::Removed),
         // Go returns ("retry", err): the pass stops on the error.
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(err_text(&e)),
     }
 }
 
@@ -311,7 +312,7 @@ fn remove_asset(dir: &str, url: &str) -> Result<(), String> {
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(err_text(&e)),
         };
         if meta.file_type().is_symlink() {
             return Err("symbolic upload path".into());
@@ -321,7 +322,7 @@ fn remove_asset(dir: &str, url: &str) -> Result<(), String> {
         }
     }
     match std::fs::remove_file(&path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(err_text(&e)),
         _ => Ok(()),
     }
 }

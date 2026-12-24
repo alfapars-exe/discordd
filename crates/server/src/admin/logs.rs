@@ -10,7 +10,6 @@ use axum::http::StatusCode;
 use std::sync::Arc;
 
 fn internal(ctx: &Ctx, e: &str) -> axum::response::Response {
-    eprintln!("ERROR {e} request_id={}", ctx.request_id);
     goresp::error(&GoError::chain(Sentinel::Internal, e), &ctx.request_id)
 }
 

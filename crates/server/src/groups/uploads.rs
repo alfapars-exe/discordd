@@ -2,6 +2,7 @@
 //! sqlite_group_send.go: a group file is stored under its claimed type (the
 //! bytes are ciphertext), and a tracked send's file lands only while its
 //! operation is committed, in a free position below its file count.
+use crate::logx::err_text;
 
 use super::{Attachment, Groups};
 use crate::goresp::{GoError, Sentinel, json_string};
@@ -83,7 +84,7 @@ impl Groups {
             let _ = tokio::fs::remove_file(&path).await;
             return Err(GoError::chain(
                 Sentinel::Internal,
-                format!("failed to save file: {e}"),
+                format!("failed to save file: {e}", e = err_text(&e)),
             ));
         }
         let mut a = Attachment {

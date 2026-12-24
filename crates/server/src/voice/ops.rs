@@ -2,6 +2,7 @@
 //! (voice_callback_wiring.go), the moderation pre-check
 //! (voice_authorizer.go) and the voice activity writer
 //! (voice_activity_writer.go).
+use crate::logx::err_text;
 
 use super::Voice;
 use super::state::{DEAFEN_MEMBERS, MOVE_MEMBERS, MUTE_MEMBERS};
@@ -501,7 +502,10 @@ async fn activity_write(
     let ended =
         |c: &crate::shutdown::Cancel| c.is_cancelled() || tokio::time::Instant::now() >= deadline;
     if let Err(e) = under(pool, &mut cancel, deadline, Stmt::User(user)).await {
-        let err = format!("failed to update user voice activity: {e}");
+        let err = format!(
+            "failed to update user voice activity: {e}",
+            e = err_text(&e)
+        );
         crate::logx::Rec::error("server", "failed to update user voice activity")
             .str("area", "voice")
             .str("user_id", user)
@@ -516,7 +520,7 @@ async fn activity_write(
         other => {
             // GetByID: pkg.ErrNotFound as it is, anything else wrapped.
             let err = match other {
-                Err(e) => format!("failed to get channel by id: {e}"),
+                Err(e) => format!("failed to get channel by id: {e}", e = err_text(&e)),
                 Ok(_) => "not found".to_string(),
             };
             crate::logx::Rec::error("server", "channel lookup for activity tracking failed")
@@ -531,7 +535,10 @@ async fn activity_write(
         return;
     }
     if let Err(e) = under(pool, &mut cancel, deadline, Stmt::Server(&server)).await {
-        let err = format!("failed to update last voice activity: {e}");
+        let err = format!(
+            "failed to update last voice activity: {e}",
+            e = err_text(&e)
+        );
         crate::logx::Rec::error("server", "failed to update server voice activity")
             .str("area", "voice")
             .str("server_id", &server)

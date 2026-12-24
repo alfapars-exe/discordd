@@ -1,5 +1,6 @@
 //! repository/voice_access.go (the PostgreSQL branch) and the LiveKit
 //! instance reads of sqlite_livekit_*.go the voice paths use.
+use crate::logx::err_text;
 
 use crate::servers::perm;
 use sqlx::postgres::PgRow;
@@ -260,7 +261,7 @@ pub async fn channel(
 
 /// ResolveChannelPermissions.
 pub async fn channel_perms(pool: &PgPool, user: &str, channel: &str) -> Result<i64, String> {
-    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+    let mut conn = pool.acquire().await.map_err(|e| err_text(&e))?;
     crate::servers::overrides::resolve_channel(&mut conn, user, channel).await
 }
 
@@ -275,6 +276,6 @@ pub async fn channel_perms_fresh(
     let mut conn = pool
         .acquire()
         .await
-        .map_err(|e| crate::permcache::FreshError::Read(e.to_string()))?;
+        .map_err(|e| crate::permcache::FreshError::Read(err_text(&e)))?;
     crate::permcache::channel_fresh(&mut conn, user, channel).await
 }

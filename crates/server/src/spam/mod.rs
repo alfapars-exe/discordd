@@ -13,6 +13,7 @@ pub mod handlers;
 use crate::devices::decode::{self, Slice};
 use crate::epoch_micros;
 use crate::gojson::Value;
+use crate::goresp::internal;
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime;
 use crate::servers::{perm, repo::channel_by_id};
@@ -25,11 +26,6 @@ pub type SpamResult<T> = Result<T, GoError>;
 
 pub struct Spam {
     pool: PgPool,
-}
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.spam {context}: {e}");
-    GoError::bare(Sentinel::Internal)
 }
 
 fn not_found(detail: Option<&str>) -> GoError {

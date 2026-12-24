@@ -8,6 +8,7 @@
 //! Go also feeds every slog warn/error record into this service
 //! (logx.SetAppSink); the Rust server logs to stderr, so only the explicit
 //! producers (client log, feedback, diagnostics) reach it.
+use crate::logx::err_text;
 
 use crate::goresp::{self, Obj};
 use crate::gotime;
@@ -480,7 +481,10 @@ async fn flush(inner: &Inner, pending: Vec<Pending>, timeout: Duration) {
             eprintln!(
                 "ERROR failed to write log batch component=service.applog count={} written_rows=0 failed_events={total} err={}",
                 rows.len(),
-                crate::redact::redact_secrets(&format!("insert app log batch: {e}"))
+                crate::redact::redact_secrets(&format!(
+                    "insert app log batch: {e}",
+                    e = err_text(&e)
+                ))
             );
         }
         Err(_) => {
@@ -690,7 +694,7 @@ pub async fn list(pool: &PgPool, mut f: Filter) -> Result<(String, i64), String>
     let total = q
         .fetch_one(pool)
         .await
-        .map_err(|e| format!("count app logs: {e}"))?;
+        .map_err(|e| format!("count app logs: {e}", e = err_text(&e)))?;
     let limit = if f.limit <= 0 || f.limit > 100 {
         50
     } else {
@@ -715,7 +719,7 @@ pub async fn list(pool: &PgPool, mut f: Filter) -> Result<(String, i64), String>
         .bind(offset)
         .fetch_all(pool)
         .await
-        .map_err(|e| format!("list app logs: {e}"))?;
+        .map_err(|e| format!("list app logs: {e}", e = err_text(&e)))?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let scan = || -> Result<String, sqlx::Error> {
@@ -745,7 +749,7 @@ pub async fn list(pool: &PgPool, mut f: Filter) -> Result<(String, i64), String>
                 .str("last_seen_at", &gotime::rfc3339_nano(last))
                 .finish())
         };
-        items.push(scan().map_err(|e| format!("scan app log: {e}"))?);
+        items.push(scan().map_err(|e| format!("scan app log: {e}", e = err_text(&e)))?);
     }
     let logs = if items.is_empty() {
         "null".to_string()
@@ -761,7 +765,7 @@ pub async fn clear(pool: &PgPool) -> Result<(), String> {
         .execute(pool)
         .await
         .map(|_| ())
-        .map_err(|e| format!("clear app logs: {e}"))
+        .map_err(|e| format!("clear app logs: {e}", e = err_text(&e)))
 }
 
 #[cfg(test)]

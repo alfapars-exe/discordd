@@ -21,6 +21,7 @@
 //! context or its five-second bound ends is not left running on the
 //! server: its statement is cancelled and its connection closed, as pgx
 //! does when a context ends.
+use crate::logx::err_text;
 
 use super::pgcancel::{Session, ended, settle};
 use crate::gojson::{Value, field_index, parse_document};
@@ -87,7 +88,7 @@ pub fn installed() -> Option<Arc<Archive>> {
 type R<T> = Result<T, String>;
 
 fn db(e: sqlx::Error) -> String {
-    e.to_string()
+    err_text(&e)
 }
 
 fn ts(nanos: i128) -> String {
@@ -112,9 +113,9 @@ pub fn ensure_storage(upload_dir: &str, archive_dir: &str) -> R<()> {
     }
     // The *PathError text of os.MkdirAll, with its modes.
     crate::ops::backup::mkdir_all(Path::new(archive_dir), 0o700)
-        .map_err(|e| format!("create export directory: {e}"))?;
+        .map_err(|e| format!("create export directory: {e}", e = err_text(&e)))?;
     let info = std::fs::symlink_metadata(archive_dir)
-        .map_err(|e| format!("stat export directory: {e}"))?;
+        .map_err(|e| format!("stat export directory: {e}", e = err_text(&e)))?;
     if !info.is_dir() || info.file_type().is_symlink() {
         return Err("export directory must be a real directory".into());
     }
@@ -1001,7 +1002,7 @@ impl Archive {
             let (w, id, gen_) = (work.clone(), job.id.clone(), job.worker.clone());
             tokio::task::spawn_blocking(move || me.build(&w, &id, &attachments, &gen_, reservation))
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()))
+                .unwrap_or_else(|e| Err(err_text(&e)))
         };
         let (tmp, size) = match built {
             Ok(Some(b)) => b,
@@ -1194,7 +1195,7 @@ impl Archive {
         let file = crate::gofs::private_file()
             .create_new(true)
             .open(&tmp)
-            .map_err(|e| format!("create export archive: {e}"))?;
+            .map_err(|e| format!("create export archive: {e}", e = err_text(&e)))?;
         let result = self.write_zip(work, file, attachments, limit);
         match result {
             Ok(file) => {
@@ -1229,7 +1230,7 @@ impl Archive {
             limit,
             written: 0,
         });
-        let io = |e: std::io::Error| e.to_string();
+        let io = |e: std::io::Error| err_text(&e);
         let mut total: i64 = 0;
         let mut entries = Vec::with_capacity(attachments.len());
         let mut buf = vec![0u8; 64 * 1024];
@@ -1238,7 +1239,7 @@ impl Archive {
                 return Err("context canceled".into());
             }
             let (mut source, size) = open_owned_upload(&self.upload_dir, &a.file_url)
-                .map_err(|e| format!("open attachment {}: {e}", a.id))?;
+                .map_err(|e| format!("open attachment {}: {e}", a.id, e = err_text(&e)))?;
             let size = size as i64;
             if a.file_size.is_some_and(|s| s != size) {
                 return Err(format!("attachment {} size changed", a.id));
@@ -1291,7 +1292,7 @@ impl Archive {
         zip.finish_entry(crc.sum(), body.len() as u64).map_err(io)?;
         zip.close()
             .map(|w| w.file)
-            .map_err(|e| format!("finalize export archive: {e}"))
+            .map_err(|e| format!("finalize export archive: {e}", e = err_text(&e)))
     }
 
     /// publishArchive.
@@ -1487,7 +1488,7 @@ impl Archive {
         let entries = match list_dir(&self.archive_dir).await {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(err_text(&e)),
         };
         let pairs = |rows: Vec<sqlx::postgres::PgRow>| -> HashSet<String> {
             rows.iter()
@@ -1588,7 +1589,7 @@ impl Archive {
         }
         let remaining: Vec<String> = list_dir(&self.archive_dir)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| err_text(&e))?
             .into_iter()
             .map(|(name, _)| name)
             .collect();

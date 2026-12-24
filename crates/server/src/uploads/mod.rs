@@ -1,6 +1,7 @@
 //! The upload directory's shared rules: pkg.SafeJoin (server/pkg/safepath.go)
 //! and removeUploadFilesByURL (services/upload_cleanup.go), which deletes the
 //! files of `/api/uploads/...` URLs once their rows are gone.
+use crate::logx::err_text;
 
 use std::path::{MAIN_SEPARATOR, PathBuf};
 
@@ -182,7 +183,10 @@ fn remove_files_by_url_blocking(upload_dir: &str, file_urls: &[String]) {
                 );
                 crate::logx::Rec::warn("service.upload_cleanup", "failed to remove upload file")
                     .str("url", url)
-                    .err("err", &format!("remove {}: {e}", full.display()))
+                    .err(
+                        "err",
+                        &format!("remove {}: {e}", full.display(), e = err_text(&e)),
+                    )
                     .forward();
             }
         }

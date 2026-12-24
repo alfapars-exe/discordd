@@ -2,6 +2,7 @@
 //! ListUsers, ListServers (livekit_admin_service.go over the repositories'
 //! ListAll*WithStats), PlatformBanUser, PlatformUnbanUser and
 //! SetUserPlatformAdmin (admin_user_service.go).
+use crate::logx::err_text;
 
 use super::internal;
 use crate::auth::handlers::{body_limit, read_body};
@@ -133,7 +134,7 @@ pub fn list_users(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 return goresp::error(
                     &internal(
                         "failed to list all users",
-                        format!("failed to list all users with stats: {e}"),
+                        format!("failed to list all users with stats: {e}", e = err_text(&e)),
                     ),
                     &ctx.request_id,
                 );
@@ -173,7 +174,10 @@ pub fn list_users(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 Ok(j) => items.push(j),
                 Err(e) => {
                     return goresp::error(
-                        &internal("failed to list all users", format!("scan admin user: {e}")),
+                        &internal(
+                            "failed to list all users",
+                            format!("scan admin user: {e}", e = err_text(&e)),
+                        ),
                         &ctx.request_id,
                     );
                 }
@@ -224,7 +228,10 @@ pub fn list_servers(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 return goresp::error(
                     &internal(
                         "failed to list all servers",
-                        format!("failed to list all servers with stats: {e}"),
+                        format!(
+                            "failed to list all servers with stats: {e}",
+                            e = err_text(&e)
+                        ),
                     ),
                     &ctx.request_id,
                 );
@@ -263,7 +270,7 @@ pub fn list_servers(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                     return goresp::error(
                         &internal(
                             "failed to list all servers",
-                            format!("scan admin server: {e}"),
+                            format!("scan admin server: {e}", e = err_text(&e)),
                         ),
                         &ctx.request_id,
                     );
@@ -304,7 +311,10 @@ pub(crate) async fn target(app: &App, id: &str) -> Result<crate::auth::user::Use
         )),
         Err(e) => Err(internal(
             "target user not found",
-            format!("target user not found: failed to get user by id: {e}"),
+            format!(
+                "target user not found: failed to get user by id: {e}",
+                e = err_text(&e)
+            ),
         )),
     }
 }
@@ -321,7 +331,10 @@ fn affected(
             format!("{wrap}: not found"),
         )),
         Ok(_) => Ok(()),
-        Err(e) => Err(internal(wrap, format!("{wrap}: {repo}: {e}"))),
+        Err(e) => Err(internal(
+            wrap,
+            format!("{wrap}: {repo}: {e}", e = err_text(&e)),
+        )),
     }
 }
 
@@ -391,7 +404,7 @@ pub fn ban(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     if let Err(e) = sqlx::query(sql).bind(&target_id).execute(pool).await {
                         return Err(internal(
                             "failed to delete user messages",
-                            format!("failed to delete user messages: {what}: {e}"),
+                            format!("failed to delete user messages: {what}: {e}", e = err_text(&e)),
                         ));
                     }
                 }

@@ -21,7 +21,8 @@ pub mod soundboard;
 pub mod voice_usage;
 pub mod wav;
 
-use crate::goresp::{GoError, Sentinel};
+use crate::goresp::GoError;
+use crate::goresp::internal;
 use crate::ratelimit::{LoginRateLimiter, MessageRateLimiter};
 use crate::web::Ctx;
 use axum::body::Body;
@@ -77,11 +78,6 @@ impl Media {
         self.cosmetic_limiter.cleanup();
         self.game_join_limiter.cleanup();
     }
-}
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.media {context}: {e}");
-    GoError::bare(Sentinel::Internal)
 }
 
 /// r.URL.Query().Get(key) with Go's raw bytes: an invalid UTF-8 byte

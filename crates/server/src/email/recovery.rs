@@ -2,6 +2,7 @@
 //! authService.ForgotPassword past its configuration check, and
 //! EmailVerificationService.Request past its refusals (the reservation of
 //! the hashed proof, then the link).
+use crate::logx::err_text;
 
 use super::Email;
 use sha2::{Digest, Sha256};
@@ -32,18 +33,18 @@ impl Email {
             return Err("password recovery unavailable".into());
         };
         let identifier = identifier.trim();
-        let mut conn = self.pool.acquire().await.map_err(|e| e.to_string())?;
+        let mut conn = self.pool.acquire().await.map_err(|e| err_text(&e))?;
         let by_email: Option<(String, Option<String>)> =
             sqlx::query_as("SELECT id, email FROM users WHERE email = $1")
                 .bind(identifier)
                 .fetch_optional(&mut *conn)
                 .await
-                .map_err(|e| format!("failed to look up user: {e}"))?;
+                .map_err(|e| format!("failed to look up user: {e}", e = err_text(&e)))?;
         let user = match by_email {
             Some(u) => Some(u),
             None => crate::auth::repo::user_by_username(&mut conn, identifier)
                 .await
-                .map_err(|e| format!("failed to look up user: {e}"))?
+                .map_err(|e| format!("failed to look up user: {e}", e = err_text(&e)))?
                 .map(|u| (u.id, u.email)),
         };
         let Some((user_id, Some(address))) = user else {
@@ -60,7 +61,7 @@ impl Email {
         .bind(&user_id)
         .fetch_optional(&mut *conn)
         .await
-        .map_err(|e| format!("failed to check password reset cooldown: {e}"))?
+        .map_err(|e| format!("failed to check password reset cooldown: {e}", e = err_text(&e)))?
         .flatten();
         if let Some(age) = age
             && RESET_COOLDOWN_SECS - age > 0.0
@@ -98,7 +99,7 @@ impl Email {
         .bind(expires)
         .execute(&mut *conn)
         .await
-        .map_err(|e| format!("failed to store reset token: {e}"))?;
+        .map_err(|e| format!("failed to store reset token: {e}", e = err_text(&e)))?;
         drop(conn);
         sender
             .send_password_reset(&address, &plain)
@@ -134,7 +135,7 @@ impl Email {
         .bind(now - 60)
         .execute(&self.pool)
         .await
-        .map_err(|e| VerificationSend::Internal(e.to_string()))?
+        .map_err(|e| VerificationSend::Internal(err_text(&e)))?
         .rows_affected();
         if reserved != 1 {
             return Err(VerificationSend::Changed);

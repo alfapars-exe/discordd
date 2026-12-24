@@ -59,8 +59,7 @@ impl Servers {
 }
 
 fn internal(e: sqlx::Error) -> GoError {
-    eprintln!("ERROR servers database error: {e}");
-    GoError::bare(Sentinel::Internal)
+    GoError::from(e)
 }
 
 /// json.Marshal of a slice scanRows built: nil (no rows) is `null`.

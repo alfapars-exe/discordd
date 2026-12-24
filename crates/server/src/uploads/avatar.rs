@@ -3,6 +3,7 @@
 //! and the image pipeline), is written as `{16 hex}_{name}` in the flat
 //! upload directory, and replaces the old file only once the row update has
 //! worked.
+use crate::logx::err_text;
 
 use super::expressions::{busy, rate_limited};
 use super::image::{self, ImageError};
@@ -105,7 +106,7 @@ async fn write_upload(upload_dir: &str, name: &str, data: &[u8]) -> Result<Strin
     getrandom::fill(&mut raw).map_err(|e| {
         UploadError::Go(GoError::chain(
             Sentinel::Internal,
-            format!("failed to generate random filename: {e}"),
+            format!("failed to generate random filename: {e}", e = err_text(&e)),
         ))
     })?;
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -116,7 +117,7 @@ async fn write_upload(upload_dir: &str, name: &str, data: &[u8]) -> Result<Strin
     crate::gofs::write_private(&dest, data).await.map_err(|e| {
         UploadError::Go(GoError::chain(
             Sentinel::Internal,
-            format!("failed to save file: {e}"),
+            format!("failed to save file: {e}", e = err_text(&e)),
         ))
     })?;
     Ok(format!("/api/uploads/{disk}"))
@@ -209,10 +210,15 @@ async fn fresh_user(app: &App, id: &str) -> Result<crate::auth::user::User, GoEr
         .pool
         .acquire()
         .await
-        .map_err(|e| GoError::chain(Sentinel::Internal, e.to_string()))?;
+        .map_err(|e| GoError::chain(Sentinel::Internal, err_text(&e)))?;
     crate::auth::repo::user_by_id(&mut conn, id)
         .await
-        .map_err(|e| GoError::chain(Sentinel::Internal, format!("failed to get user: {e}")))?
+        .map_err(|e| {
+            GoError::chain(
+                Sentinel::Internal,
+                format!("failed to get user: {e}", e = err_text(&e)),
+            )
+        })?
         .ok_or_else(|| GoError::bare(Sentinel::NotFound))
 }
 
@@ -310,7 +316,7 @@ async fn update_wallpaper(app: &App, user: &str, url: Option<&str>) -> Result<()
     let wrap = |e: sqlx::Error| {
         GoError::chain(
             Sentinel::Internal,
-            format!("failed to update wallpaper: {e}"),
+            format!("failed to update wallpaper: {e}", e = err_text(&e)),
         )
     };
     let mut conn = app.state.pool.acquire().await.map_err(wrap)?;
@@ -367,7 +373,12 @@ async fn get_server(
 ) -> Result<crate::servers::repo::Server, GoError> {
     crate::servers::repo::server_by_id(conn, id)
         .await
-        .map_err(|e| GoError::chain(Sentinel::Internal, format!("failed to get server: {e}")))?
+        .map_err(|e| {
+            GoError::chain(
+                Sentinel::Internal,
+                format!("failed to get server: {e}", e = err_text(&e)),
+            )
+        })?
         .ok_or_else(|| GoError::bare(Sentinel::NotFound))
 }
 
@@ -396,7 +407,10 @@ async fn update_icon(
     .map_err(|e| {
         GoError::chain(
             Sentinel::Internal,
-            format!("failed to update server icon: failed to update server: {e}"),
+            format!(
+                "failed to update server icon: failed to update server: {e}",
+                e = err_text(&e)
+            ),
         )
     })?;
     if done.rows_affected() == 0 {
@@ -430,7 +444,7 @@ pub fn upload_server_icon(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         let mut conn = match app.state.pool.acquire().await {
             Ok(c) => c,
             Err(e) => {
-                return goresp::error(&GoError::chain(Sentinel::Internal, e.to_string()), &rid);
+                return goresp::error(&GoError::chain(Sentinel::Internal, err_text(&e)), &rid);
             }
         };
         let current = match get_server(&mut conn, &server).await {

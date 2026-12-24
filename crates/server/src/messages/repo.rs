@@ -2,6 +2,7 @@
 //! attachment, mention, role-mention, reaction, notification and timeout
 //! reads and writes the message service makes. database/sql's scan rules
 //! apply: a NULL into a string, int or time.Time fails the row.
+use crate::logx::err_text;
 
 use super::{Attachment, AttachmentState, Message, PublicUser, ReactionGroup, Reference};
 use crate::epoch_micros;
@@ -516,17 +517,27 @@ pub async fn delete_message(db: &mut PgConnection, id: &str) -> Result<bool, Str
         .bind(id)
         .execute(&mut *db)
         .await
-        .map_err(|e| format!("failed to delete message attachments: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "failed to delete message attachments: {e}",
+                e = err_text(&e)
+            )
+        })?;
     sqlx::query("DELETE FROM saved_messages WHERE message_id = $1")
         .bind(id)
         .execute(&mut *db)
         .await
-        .map_err(|e| format!("failed to delete saved references to message: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "failed to delete saved references to message: {e}",
+                e = err_text(&e)
+            )
+        })?;
     let done = sqlx::query("DELETE FROM messages WHERE id = $1")
         .bind(id)
         .execute(&mut *db)
         .await
-        .map_err(|e| format!("failed to delete message: {e}"))?;
+        .map_err(|e| format!("failed to delete message: {e}", e = err_text(&e)))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -608,12 +619,22 @@ pub async fn delete_notifications(db: &mut PgConnection, id: &str) -> Result<(),
         .bind(id)
         .execute(&mut *db)
         .await
-        .map_err(|e| format!("failed to delete channel notification job: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "failed to delete channel notification job: {e}",
+                e = err_text(&e)
+            )
+        })?;
     sqlx::query("DELETE FROM notifications WHERE message_id = $1")
         .bind(id)
         .execute(&mut *db)
         .await
-        .map_err(|e| format!("failed to delete notifications for message: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "failed to delete notifications for message: {e}",
+                e = err_text(&e)
+            )
+        })?;
     Ok(())
 }
 

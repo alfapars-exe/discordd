@@ -4,6 +4,7 @@
 //! in all; the "files" ones are stored as image attachments, and one that
 //! fails is logged to the app log and left out without failing the
 //! request.
+use crate::logx::err_text;
 
 use super::forms::{self, MAX_FILES, StoreError, form_value};
 use super::internal;
@@ -73,7 +74,7 @@ async fn upload(
         .map_err(|e| {
             internal(
                 "failed to create feedback attachment record",
-                format!("failed to create feedback attachment: {e}"),
+                format!("failed to create feedback attachment: {e}", e = err_text(&e)),
             )
         })
     })

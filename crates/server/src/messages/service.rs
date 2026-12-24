@@ -1,5 +1,6 @@
 //! messageService: the history reads, Create, Update and Delete, with the
 //! mention, role-mention and inbox rules of message_mentions.go.
+use crate::logx::err_text;
 
 use super::repo::{self, NewNotification};
 use super::{Message, Messages, MessagesResult, internal, page_json};
@@ -1269,7 +1270,7 @@ pub async fn hydrate_one_payload(
     let mut m = match repo::message_by_id(conn, id).await {
         Ok(Some(m)) => m,
         Ok(None) => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(err_text(&e)),
     };
     let members = match gojson::parse_document(snapshot.as_bytes()) {
         Some(Value::Object(members)) => members,
@@ -1300,7 +1301,7 @@ pub async fn hydrate_one_payload(
             reformat_time(&t).ok_or("message snapshot edited_at")?
         )),
     };
-    let db = |e: sqlx::Error| e.to_string();
+    let db = |e: sqlx::Error| err_text(&e);
     m.attachments = repo::attachments_by_message(conn, id).await.map_err(db)?;
     m.mentions = Some(repo::mentioned_user_ids(conn, id).await.map_err(db)?);
     let mut roles = repo::role_mentions_by_messages(conn, &[id.to_string()])

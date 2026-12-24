@@ -4,6 +4,7 @@
 //! MigrateServerInstance, plus the voice-service routes: Create, Update,
 //! the quota report and settings, and the metrics (live, history and time
 //! series).
+use crate::logx::err_text;
 
 use super::internal;
 use crate::auth::handlers::{body_limit, query_get, query_get_bytes, read_body};
@@ -398,7 +399,7 @@ pub fn create(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             let wrap = |e: sqlx::Error| {
                 internal(
                     "failed to create livekit instance",
-                    format!("failed to create livekit instance: {e}"),
+                    format!("failed to create livekit instance: {e}", e = err_text(&e)),
                 )
             };
             sqlx::query(
@@ -551,7 +552,7 @@ pub fn update(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .map_err(|e| {
                 internal(
                     "failed to update livekit instance",
-                    format!("failed to update livekit instance: {e}"),
+                    format!("failed to update livekit instance: {e}", e = err_text(&e)),
                 )
             })?;
             if r.rows_affected() == 0 {
@@ -589,7 +590,7 @@ async fn quota_views(pool: &PgPool) -> Result<Vec<(String, String)>, GoError> {
     .map_err(|e| {
         internal(
             "failed to list instances with quota",
-            format!("failed to list instances with quota: {e}"),
+            format!("failed to list instances with quota: {e}", e = err_text(&e)),
         )
     })?;
     let mut out = Vec::with_capacity(rows.len());
@@ -597,7 +598,7 @@ async fn quota_views(pool: &PgPool) -> Result<Vec<(String, String)>, GoError> {
         let inst = scan(r).map_err(|e| {
             internal(
                 "failed to list instances with quota",
-                format!("failed to scan instance with quota: {e}"),
+                format!("failed to scan instance with quota: {e}", e = err_text(&e)),
             )
         })?;
         let id: String = r.try_get(0).unwrap_or_default();
@@ -691,7 +692,7 @@ pub fn quota_settings(_app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 let r = q.bind(&id).execute(&pool).await.map_err(|e| {
                     internal(
                         "failed to update quota settings",
-                        format!("failed to update quota settings: {e}"),
+                        format!("failed to update quota settings: {e}", e = err_text(&e)),
                     )
                 })?;
                 if r.rows_affected() == 0 {

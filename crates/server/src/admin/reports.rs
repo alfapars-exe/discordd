@@ -4,6 +4,7 @@
 //! as JSON or as a multipart form whose "files" are stored as image
 //! evidence; its source message is read through the channel, DM or group
 //! reader of the reporter, whichever the source kind names.
+use crate::logx::err_text;
 
 use super::forms::{self, MAX_FILES, form_value};
 use super::internal;
@@ -306,7 +307,7 @@ async fn upload(
             getrandom::fill(&mut raw).map_err(|e| {
                 internal(
                     "failed to create report attachment record",
-                    format!("failed to create report attachment: failed to generate id: {e}"),
+                    format!("failed to create report attachment: failed to generate id: {e}", e = err_text(&e)),
                 )
             })?;
             let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -325,7 +326,7 @@ async fn upload(
             .map_err(|e| {
                 internal(
                     "failed to create report attachment record",
-                    format!("failed to create report attachment: {e}"),
+                    format!("failed to create report attachment: {e}", e = err_text(&e)),
                 )
             })?;
             Ok(id)
@@ -576,7 +577,7 @@ async fn list_reports(
             .fetch_one(pool)
             .await
     }
-    .map_err(|e| wrap(format!("failed to count reports: {e}")))?;
+    .map_err(|e| wrap(format!("failed to count reports: {e}", e = err_text(&e))))?;
     if total == 0 {
         return Ok((Vec::new(), 0));
     }
@@ -613,11 +614,13 @@ async fn list_reports(
         .fetch_all(pool)
         .await
     }
-    .map_err(|e| wrap(format!("failed to list reports: {e}")))?;
+    .map_err(|e| wrap(format!("failed to list reports: {e}", e = err_text(&e))))?;
     let mut reports = Vec::with_capacity(rows.len());
     for row in &rows {
-        reports
-            .push(scan_listed(row).map_err(|e| wrap(format!("failed to scan report row: {e}")))?);
+        reports.push(
+            scan_listed(row)
+                .map_err(|e| wrap(format!("failed to scan report row: {e}", e = err_text(&e))))?,
+        );
     }
     let mut out = Vec::with_capacity(reports.len());
     for mut r in reports {
@@ -702,7 +705,7 @@ pub fn update_status(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             ),
             Err(e) => internal(
                 "failed to update report status",
-                format!("failed to update report status: {e}"),
+                format!("failed to update report status: {e}", e = err_text(&e)),
             ),
         };
         goresp::error(&err, &ctx.request_id)

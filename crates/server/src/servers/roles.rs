@@ -2,6 +2,7 @@
 //! repository/sqlite_role.go: create, update (inside the server's ACL fence,
 //! as ServerMembershipTransactions.WithServerRoles runs it), delete and
 //! reorder, with their audit events and hub seams.
+use crate::logx::err_text;
 
 use super::positions::PositionUpdate;
 use super::repo::{self, Role, RolePatch};
@@ -17,8 +18,7 @@ fn bad_request(text: &str) -> GoError {
 
 /// A 5xx whose wrapped text Go logs and the client never sees.
 fn fail(text: String) -> GoError {
-    eprintln!("ERROR service.role {text}");
-    GoError::bare(Sentinel::Internal)
+    GoError::chain(Sentinel::Internal, text)
 }
 
 fn forbidden(text: &str) -> GoError {
@@ -107,14 +107,14 @@ pub fn validate_update(mut patch: RolePatch) -> Result<RolePatch, GoError> {
 async fn role(db: &mut PgConnection, id: &str) -> ServersResult<Role> {
     repo::role_by_id(db, id)
         .await
-        .map_err(|e| fail(format!("read role: {e}")))?
+        .map_err(|e| fail(format!("read role: {e}", e = err_text(&e))))?
         .ok_or_else(|| GoError::bare(Sentinel::NotFound))
 }
 
 async fn actor_roles(db: &mut PgConnection, actor: &str, server: &str) -> ServersResult<Vec<Role>> {
     repo::member_roles(db, actor, server)
         .await
-        .map_err(|e| fail(format!("failed to get actor roles: {e}")))
+        .map_err(|e| fail(format!("failed to get actor roles: {e}", e = err_text(&e))))
 }
 
 /// The outcome of one attempt inside the ACL fence.
@@ -148,7 +148,7 @@ impl Servers {
         }
         let all = repo::roles_by_server(&mut conn, server_id)
             .await
-            .map_err(|e| fail(format!("failed to get all roles: {e}")))?;
+            .map_err(|e| fail(format!("failed to get all roles: {e}", e = err_text(&e))))?;
         let shifts: Vec<PositionUpdate> = all
             .iter()
             .filter(|r| !r.is_default)
@@ -167,7 +167,12 @@ impl Servers {
                         format!("failed to shift role positions: not found: role {missing}"),
                     ));
                 }
-                Err(e) => return Err(fail(format!("failed to shift role positions: {e}"))),
+                Err(e) => {
+                    return Err(fail(format!(
+                        "failed to shift role positions: {e}",
+                        e = err_text(&e)
+                    )));
+                }
             }
         }
         let mut role = Role {
@@ -184,7 +189,7 @@ impl Servers {
         };
         repo::create_role(&mut conn, &mut role)
             .await
-            .map_err(|e| fail(format!("failed to create role: {e}")))?;
+            .map_err(|e| fail(format!("failed to create role: {e}", e = err_text(&e))))?;
         let json = role.to_json();
         self.hub
             .to_server(server_id, "role_create", || json.clone());
@@ -220,7 +225,12 @@ impl Servers {
                         .bind(role_id)
                         .execute(&mut *conn)
                         .await
-                        .map_err(|e| fail(format!("wait for concurrent role write: {e}")))?;
+                        .map_err(|e| {
+                            fail(format!(
+                                "wait for concurrent role write: {e}",
+                                e = err_text(&e)
+                            ))
+                        })?;
                 }
             }
         };
@@ -245,7 +255,12 @@ impl Servers {
         role_id: &str,
         patch: &RolePatch,
     ) -> ServersResult<Attempt> {
-        let begin = |e: sqlx::Error| fail(format!("failed to begin transaction: {e}"));
+        let begin = |e: sqlx::Error| {
+            fail(format!(
+                "failed to begin transaction: {e}",
+                e = err_text(&e)
+            ))
+        };
         let mut tx = conn.begin().await.map_err(begin)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
@@ -310,11 +325,14 @@ impl Servers {
         }
         let updated = repo::patch_role(&mut tx, server_id, role_id, &patch)
             .await
-            .map_err(|e| fail(format!("read role: {e}")))?
+            .map_err(|e| fail(format!("read role: {e}", e = err_text(&e))))?
             .ok_or_else(|| GoError::bare(Sentinel::NotFound))?;
-        tx.commit()
-            .await
-            .map_err(|e| fail(format!("failed to commit transaction: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            fail(format!(
+                "failed to commit transaction: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         Ok(Attempt::Done(updated))
     }
 
@@ -342,10 +360,12 @@ impl Servers {
                 "cannot delete a role with equal or higher position",
             ));
         }
-        if !repo::delete_role(&mut conn, role_id)
-            .await
-            .map_err(|e| fail(format!("failed to delete role: failed to delete role: {e}")))?
-        {
+        if !repo::delete_role(&mut conn, role_id).await.map_err(|e| {
+            fail(format!(
+                "failed to delete role: failed to delete role: {e}",
+                e = err_text(&e)
+            ))
+        })? {
             return Err(GoError::chain(
                 Sentinel::NotFound,
                 "failed to delete role: not found",
@@ -412,11 +432,21 @@ impl Servers {
                     format!("failed to update role positions: not found: role {missing}"),
                 ));
             }
-            Err(e) => return Err(fail(format!("failed to update role positions: {e}"))),
+            Err(e) => {
+                return Err(fail(format!(
+                    "failed to update role positions: {e}",
+                    e = err_text(&e)
+                )));
+            }
         }
         let all = repo::roles_by_server(&mut conn, server_id)
             .await
-            .map_err(|e| fail(format!("failed to reload roles after reorder: {e}")))?;
+            .map_err(|e| {
+                fail(format!(
+                    "failed to reload roles after reorder: {e}",
+                    e = err_text(&e)
+                ))
+            })?;
         let json = json_array(all.iter().map(Role::to_json));
         self.hub
             .to_server(server_id, "roles_reorder", || json.clone());

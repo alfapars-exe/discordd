@@ -9,6 +9,7 @@
 //! statements that count affected rows answer 404. There is no expiry job:
 //! GetInvocation reports a pending invocation past expires_at as "expired"
 //! without storing it.
+use crate::logx::err_text;
 
 use super::{go_err, human, internal, no_content};
 use crate::auth::repo::random_hex;
@@ -257,10 +258,10 @@ async fn installation(
     .bind(bot_id)
     .fetch_one(pool)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| err_text(&e))?;
     let encoded: String = r.get(3);
     let scopes: Vec<String> = serde_json::from_str::<Option<Vec<String>>>(&encoded)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| err_text(&e))?
         .unwrap_or_default();
     let scopes_json = if encoded.trim() == "null" {
         "null".to_string()
@@ -432,11 +433,11 @@ pub fn put_manifest(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         match stored {
             Ok(()) => {}
             Err(TxError::NotFound) => return not_found(&ctx),
-            Err(TxError::Db(e)) => return internal(&ctx, "put application manifest", e),
+            Err(TxError::Db(e)) => return internal(&ctx, e),
         }
         match manifest_by_bot(pool, &bot_id).await {
             Ok(json) => success(StatusCode::OK, &json),
-            Err(e) => internal(&ctx, "read application manifest", e),
+            Err(e) => internal(&ctx, e),
         }
     })
 }
@@ -469,7 +470,7 @@ pub fn list_manifests(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 StatusCode::OK,
                 &Obj::new().raw("applications", &list_json(items)).finish(),
             ),
-            Err(e) => internal(&ctx, "list application manifests", e),
+            Err(e) => internal(&ctx, e),
         }
     })
 }
@@ -543,7 +544,7 @@ pub fn install(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         match stored {
             Ok(()) => {}
             Err(TxError::NotFound) => return not_found(&ctx),
-            Err(TxError::Db(e)) => return internal(&ctx, "install application", e),
+            Err(TxError::Db(e)) => return internal(&ctx, e),
         }
         let read = installation(pool, &server_id, &bot_id).await;
         // The membership runtime learns of the install once the repository
@@ -553,7 +554,7 @@ pub fn install(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 publish::add_client_server_id(&bot_id, &server_id);
                 success(StatusCode::OK, &json)
             }
-            Err(e) => internal(&ctx, "read application installation", e),
+            Err(e) => internal(&ctx, e),
         }
     })
 }
@@ -570,7 +571,7 @@ pub fn list_installations(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             .bind(&server_id)
             .fetch_all(pool)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
                 out.push(installation(pool, &server_id, &id).await?);
@@ -583,7 +584,7 @@ pub fn list_installations(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 StatusCode::OK,
                 &Obj::new().raw("applications", &list_json(items)).finish(),
             ),
-            Err(e) => internal(&ctx, "list application installations", e),
+            Err(e) => internal(&ctx, e),
         }
     })
 }
@@ -609,7 +610,7 @@ pub fn list_available_actions(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                     )
                     .finish(),
             ),
-            Err(e) => internal(&ctx, "list application actions", e),
+            Err(e) => internal(&ctx, e),
         }
     })
 }
@@ -648,7 +649,7 @@ pub fn revoke_installation(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
                 no_content()
             }
             Err(TxError::NotFound) => not_found(&ctx),
-            Err(TxError::Db(e)) => internal(&ctx, "revoke application installation", e),
+            Err(TxError::Db(e)) => internal(&ctx, e),
         }
     })
 }
@@ -666,7 +667,7 @@ fn resolve_error(ctx: &Ctx, e: &str) -> Response<Body> {
             ),
         )
     } else {
-        internal(ctx, "resolve channel permissions", e.to_string())
+        internal(ctx, e.to_string())
     }
 }
 
@@ -700,7 +701,7 @@ pub fn invoke_action(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let pool = &app.auth.pool;
         let perms = match pool.acquire().await {
             Ok(mut conn) => crate::permcache::channel(&mut conn, &actor.id, &channel_id).await,
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(err_text(&e)),
         };
         let perms = match perms {
             Ok(p) => p,
@@ -725,14 +726,14 @@ pub fn invoke_action(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         .await;
         let row = match found {
             Ok(Some(r)) => r,
-            Ok(None) => return internal(&ctx, "create invocation", "sql: no rows in result set"),
-            Err(e) => return internal(&ctx, "create invocation", e),
+            Ok(None) => return internal(&ctx, "sql: no rows in result set"),
+            Err(e) => return internal(&ctx, e),
         };
         let (bot_id, action_name, encoded, content): (String, String, String, String) =
             (row.get(0), row.get(1), row.get(2), row.get(3));
         let scopes: Vec<String> = match serde_json::from_str::<Option<Vec<String>>>(&encoded) {
             Ok(s) => s.unwrap_or_default(),
-            Err(e) => return internal(&ctx, "create invocation", e),
+            Err(e) => return internal(&ctx, e),
         };
         let has = |s: &str| scopes.iter().any(|x| x == s);
         let id = random_hex(16);
@@ -752,12 +753,12 @@ pub fn invoke_action(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         .execute(pool)
         .await;
         if let Err(e) = inserted {
-            return internal(&ctx, "create invocation", e);
+            return internal(&ctx, e);
         }
         let invocation = match invocation_by_id(pool, &actor.id, &id, false).await {
             Ok(Some(j)) => j,
-            Ok(None) => return internal(&ctx, "read invocation", "sql: no rows in result set"),
-            Err(e) => return internal(&ctx, "read invocation", e),
+            Ok(None) => return internal(&ctx, "sql: no rows in result set"),
+            Err(e) => return internal(&ctx, e),
         };
         let content = has(SCOPE_READ_MESSAGE).then_some(content.as_str());
         deliver(
@@ -792,9 +793,9 @@ pub fn invoke_test(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let action_name = match name {
             Ok(Some(n)) => n,
             Ok(None) => {
-                return internal(&ctx, "create test invocation", "sql: no rows in result set");
+                return internal(&ctx, "sql: no rows in result set");
             }
-            Err(e) => return internal(&ctx, "create test invocation", e),
+            Err(e) => return internal(&ctx, e),
         };
         let id = random_hex(16);
         let inserted = sqlx::query(
@@ -809,12 +810,12 @@ pub fn invoke_test(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         .execute(pool)
         .await;
         if let Err(e) = inserted {
-            return internal(&ctx, "create test invocation", e);
+            return internal(&ctx, e);
         }
         let invocation = match invocation_by_id(pool, &owner.id, &id, false).await {
             Ok(Some(j)) => j,
-            Ok(None) => return internal(&ctx, "read invocation", "sql: no rows in result set"),
-            Err(e) => return internal(&ctx, "read invocation", e),
+            Ok(None) => return internal(&ctx, "sql: no rows in result set"),
+            Err(e) => return internal(&ctx, e),
         };
         deliver(&bot_id, "", &context_json(&invocation, &action_name, None));
         success(StatusCode::ACCEPTED, &invocation)
@@ -831,8 +832,8 @@ pub fn get_invocation(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         let id = ctx.path_value("invocationId");
         match invocation_by_id(&app.auth.pool, &actor.id, &id, true).await {
             Ok(Some(j)) => success(StatusCode::OK, &j),
-            Ok(None) => internal(&ctx, "get invocation", "sql: no rows in result set"),
-            Err(e) => internal(&ctx, "get invocation", e),
+            Ok(None) => internal(&ctx, "sql: no rows in result set"),
+            Err(e) => internal(&ctx, e),
         }
     })
 }
@@ -926,7 +927,7 @@ pub fn complete_invocation(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         match done {
             Ok(r) if r.rows_affected() == 1 => no_content(),
             Ok(_) => not_found(&ctx),
-            Err(e) => internal(&ctx, "complete invocation", e),
+            Err(e) => internal(&ctx, e),
         }
     })
 }

@@ -3,6 +3,7 @@
 //! webhook.ReceiveWebhookEvent: an HS256 JWT in Authorization whose sha256
 //! claim is the body's digest); events about a room must come from the
 //! instance that room's server uses.
+use crate::logx::err_text;
 
 use super::Voice;
 use crate::admin::applog::Level;
@@ -73,7 +74,12 @@ async fn key_provider(v: &Voice) -> Result<Provider, String> {
         sqlx::query_as("SELECT id, api_key, api_secret FROM livekit_instances")
             .fetch_all(&v.pool)
             .await
-            .map_err(|e| format!("list instances: list all livekit instances: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "list instances: list all livekit instances: {e}",
+                    e = err_text(&e)
+                )
+            })?;
     let mut p = Provider {
         credentials: HashMap::new(),
         ambiguous: HashSet::new(),

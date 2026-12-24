@@ -6,6 +6,7 @@
 //! dm_message_tx.go, postgres_search.go, the DM parts of
 //! application_game_grants.go and sqlite_notification.go. database/sql's
 //! scan rules apply: a NULL into a string, int or time.Time fails the row.
+use crate::logx::err_text;
 
 use super::{Attachment, Channel, ChannelView, DmMessage, Fail, LastMessage, Reaction, Reference};
 use crate::auth::repo::random_hex;
@@ -311,25 +312,25 @@ pub async fn decline_pending(
     recipient: &str,
 ) -> Result<Option<(Vec<String>, Vec<String>)>, String> {
     let run = async {
-        let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+        let mut tx = db.begin().await.map_err(|e| err_text(&e))?;
         lock_channel(&mut tx, channel)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
         let row = sqlx::query(
             "SELECT user1_id,user2_id,status,initiated_by FROM dm_channels WHERE id=$1",
         )
         .bind(channel)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| err_text(&e))?;
         let Some(row) = row else {
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| err_text(&e))?;
             return Ok(None);
         };
-        let user1: String = row.try_get(0).map_err(|e| e.to_string())?;
-        let user2: String = row.try_get(1).map_err(|e| e.to_string())?;
-        let status: String = row.try_get(2).map_err(|e| e.to_string())?;
-        let initiator: Option<String> = row.try_get(3).map_err(|e| e.to_string())?;
+        let user1: String = row.try_get(0).map_err(|e| err_text(&e))?;
+        let user2: String = row.try_get(1).map_err(|e| err_text(&e))?;
+        let status: String = row.try_get(2).map_err(|e| err_text(&e))?;
+        let initiator: Option<String> = row.try_get(3).map_err(|e| err_text(&e))?;
         let valid = match &initiator {
             Some(i) => {
                 status == "pending"
@@ -341,7 +342,7 @@ pub async fn decline_pending(
             None => false,
         };
         if !valid {
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| err_text(&e))?;
             return Ok(None);
         }
         let urls: Vec<String> = sqlx::query_scalar(
@@ -350,7 +351,7 @@ pub async fn decline_pending(
         .bind(channel)
         .fetch_all(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| err_text(&e))?;
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM notifications WHERE user_id=$1 AND kind='dm_request' AND dm_channel_id=$2 AND read_at IS NULL",
         )
@@ -358,7 +359,7 @@ pub async fn decline_pending(
         .bind(channel)
         .fetch_all(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| err_text(&e))?;
         for statement in [
             "DELETE FROM email_delivery_jobs WHERE dm_message_id IN (SELECT id FROM dm_messages WHERE dm_channel_id=$1)",
             "DELETE FROM dm_reactions WHERE dm_message_id IN (SELECT id FROM dm_messages WHERE dm_channel_id=$1)",
@@ -373,21 +374,25 @@ pub async fn decline_pending(
                 .bind(channel)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| err_text(&e))?;
         }
         let done = sqlx::query("DELETE FROM dm_channels WHERE id=$1 AND status='pending'")
             .bind(channel)
             .execute(&mut *tx)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
         if done.rows_affected() != 1 {
             return Err("pending DM channel changed during decline".to_string());
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| err_text(&e))?;
         Ok(Some((urls, ids)))
     };
-    run.await
-        .map_err(|e: String| format!("failed to atomically decline DM request: {e}"))
+    run.await.map_err(|e: String| {
+        format!(
+            "failed to atomically decline DM request: {e}",
+            e = err_text(&e)
+        )
+    })
 }
 
 // ------------------------------------------------------------------ messages
@@ -1028,7 +1033,7 @@ pub async fn insert_message(db: &mut PgConnection, m: &mut DmMessage) -> Result<
     .bind(&m.id)
     .fetch_one(db)
     .await
-    .map_err(|e| Fail::Db(format!("read DM append sequence: {e}")))?;
+    .map_err(|e| Fail::Db(format!("read DM append sequence: {e}", e = err_text(&e))))?;
     let created: Option<i64> = row.try_get(0)?;
     let seq: Option<i64> = row.try_get(1)?;
     m.created_at = Some(required(created, "created_at")?);
@@ -1095,7 +1100,12 @@ pub async fn update_message(
         .execute(&mut *tx)
         .await
     }
-    .map_err(|e| Fail::Db(format!("failed to update DM message: {e}")))?;
+    .map_err(|e| {
+        Fail::Db(format!(
+            "failed to update DM message: {e}",
+            e = err_text(&e)
+        ))
+    })?;
     if done.rows_affected() == 0 {
         return Err(Fail::Go(GoError::new(
             Sentinel::NotFound,
@@ -1140,21 +1150,32 @@ pub async fn delete_message(db: &mut PgConnection, id: &str) -> Result<(), Fail>
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| Fail::Db(format!("failed to delete DM message attachments: {e}")))?;
+        .map_err(|e| {
+            Fail::Db(format!(
+                "failed to delete DM message attachments: {e}",
+                e = err_text(&e)
+            ))
+        })?;
     sqlx::query("DELETE FROM saved_messages WHERE dm_message_id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(|e| {
             Fail::Db(format!(
-                "failed to delete saved references to DM message: {e}"
+                "failed to delete saved references to DM message: {e}",
+                e = err_text(&e)
             ))
         })?;
     let done = sqlx::query("DELETE FROM dm_messages WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| Fail::Db(format!("failed to delete DM message: {e}")))?;
+        .map_err(|e| {
+            Fail::Db(format!(
+                "failed to delete DM message: {e}",
+                e = err_text(&e)
+            ))
+        })?;
     if done.rows_affected() == 0 {
         return Err(Fail::Go(GoError::new(
             Sentinel::NotFound,
@@ -1323,7 +1344,7 @@ pub async fn mark_unread_from(
     .bind(channel)
     .execute(&mut *db)
     .await
-    .map_err(|e| Fail::Db(format!("mark DM unread: {e}")))?;
+    .map_err(|e| Fail::Db(format!("mark DM unread: {e}", e = err_text(&e))))?;
     if done.rows_affected() != 1 {
         return Err(Fail::Go(GoError::bare(Sentinel::NotFound)));
     }
@@ -1521,12 +1542,22 @@ pub async fn delete_notifications_by_message(
         .bind(id)
         .execute(&mut *db)
         .await
-        .map_err(|e| format!("failed to delete channel notification job: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "failed to delete channel notification job: {e}",
+                e = err_text(&e)
+            )
+        })?;
     sqlx::query("DELETE FROM notifications WHERE message_id = $1")
         .bind(id)
         .execute(db)
         .await
-        .map_err(|e| format!("failed to delete notifications for message: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "failed to delete notifications for message: {e}",
+                e = err_text(&e)
+            )
+        })?;
     Ok(())
 }
 

@@ -26,8 +26,7 @@ pub type SocialResult<T> = Result<T, GoError>;
 
 impl From<sqlx::Error> for GoError {
     fn from(e: sqlx::Error) -> Self {
-        eprintln!("ERROR social database error: {e}");
-        GoError::bare(Sentinel::Internal)
+        GoError::chain(Sentinel::Internal, crate::logx::db_err_text(&e))
     }
 }
 

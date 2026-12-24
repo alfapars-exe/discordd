@@ -5,6 +5,7 @@
 //! Each event goes to the online members who may read the channel
 //! (crate::hub). The queue waker (crate::hub::waker) wakes the worker on
 //! NOTIFY; the bounded idle poll stays as the fallback.
+use crate::logx::err_text;
 
 use super::service::{can_read, channel_in_server, hydrate_one_payload};
 use super::{Messages, MessagesResult, internal};
@@ -78,7 +79,7 @@ pub(crate) async fn notification_payload(
     .bind(&id)
     .fetch_optional(&mut *conn)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| err_text(&e))?;
     let Some(read_at) = read_at else {
         return Ok(None);
     };
@@ -92,7 +93,7 @@ pub(crate) async fn notification_payload(
         match crate::auth::repo::user_by_id(conn, a).await {
             Ok(Some(u)) => actor = super::PublicUser::from_user(&u).to_json(),
             Ok(None) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(err_text(&e)),
         }
     }
     let mut o = Obj::new()

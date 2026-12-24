@@ -210,6 +210,31 @@ impl GoError {
     }
 }
 
+/// `fmt.Errorf("<context>: %w", err)` around an error without a sentinel: a
+/// 500 whose text only its log record has.
+pub fn internal<E: std::fmt::Display + 'static>(context: &str, e: E) -> GoError {
+    let text = crate::logx::err_text(&e);
+    GoError::chain(Sentinel::Internal, format!("{context}: {text}"))
+}
+
+/// `fmt.Errorf("<context>: %w", err)` on a result.
+pub trait Wrap<T> {
+    fn wrap(self, context: &str) -> Result<T, GoError>;
+}
+
+impl<T> Wrap<T> for Result<T, sqlx::Error> {
+    fn wrap(self, context: &str) -> Result<T, GoError> {
+        self.map_err(|e| internal(context, e))
+    }
+}
+
+impl<T> Wrap<T> for Result<T, GoError> {
+    /// The sentinel stays, and with it the status.
+    fn wrap(self, context: &str) -> Result<T, GoError> {
+        self.map_err(|e| GoError::chain(e.sentinel, format!("{context}: {}", e.message())))
+    }
+}
+
 /// pkg.Error / pkg.ErrorCtxErr inside the request logger: message, code and the
 /// request id as correlation_id; 5xx messages are replaced.
 pub fn error(err: &GoError, request_id: &str) -> Response<Body> {

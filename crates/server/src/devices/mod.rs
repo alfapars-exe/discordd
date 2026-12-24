@@ -21,6 +21,7 @@ mod repo;
 
 use crate::auth::validate::contains_steering_chars;
 use crate::gojson::{self, Value};
+use crate::goresp::internal;
 use crate::goresp::{GoError, Obj, Sentinel, json_string};
 use crate::gotime::{ZERO_TIME, rfc3339_nano};
 use sha2::{Digest, Sha256};
@@ -31,11 +32,6 @@ pub struct Devices {
 }
 
 type DevResult<T> = Result<T, GoError>;
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.device {context}: {e}");
-    GoError::bare(Sentinel::Internal)
-}
 
 fn time_json(micros: Option<i64>) -> String {
     format!(

@@ -12,6 +12,7 @@
 //! most once per online epoch of the actor; the epoch ends when the offline
 //! status is persisted or the user goes invisible by hand, and an idle epoch
 //! is forgotten after 30 minutes.
+use crate::logx::err_text;
 
 use crate::export::pgcancel::Session;
 use crate::gojson::{self, Value};
@@ -397,9 +398,12 @@ async fn notify_online(
         Some((raw, Some(_))) => crate::users::prefs::filter(raw.as_bytes())
             .ok_or_else(|| format!("{prefs_err}invalid stored preferences"))?,
     };
-    let share = SHARES
-        .decode(actor_prefs.as_bytes())
-        .map_err(|e| format!("online friend notifier: read actor privacy preferences: {e}"))?;
+    let share = SHARES.decode(actor_prefs.as_bytes()).map_err(|e| {
+        format!(
+            "online friend notifier: read actor privacy preferences: {e}",
+            e = err_text(&e)
+        )
+    })?;
     if share == Some(false) {
         return Ok(());
     }
@@ -451,7 +455,11 @@ async fn notify_online(
             Err(e) => {
                 counts.failed += 1;
                 first_err.get_or_insert(
-                    format!("online friend notifier: recipient preferences: {e}").into(),
+                    format!(
+                        "online friend notifier: recipient preferences: {e}",
+                        e = err_text(&e)
+                    )
+                    .into(),
                 );
                 continue;
             }
@@ -685,12 +693,18 @@ async fn guarded_insert(
             .await
             .map_err(db)?;
     }
-    let sharing = SHARES
-        .stored(prefs[0].as_deref(), true)
-        .map_err(|e| format!("decode actor online-sharing preference: {e}"))?;
-    let enabled = WANTS
-        .stored(prefs[1].as_deref(), false)
-        .map_err(|e| format!("decode recipient online-notification preference: {e}"))?;
+    let sharing = SHARES.stored(prefs[0].as_deref(), true).map_err(|e| {
+        format!(
+            "decode actor online-sharing preference: {e}",
+            e = err_text(&e)
+        )
+    })?;
+    let enabled = WANTS.stored(prefs[1].as_deref(), false).map_err(|e| {
+        format!(
+            "decode recipient online-notification preference: {e}",
+            e = err_text(&e)
+        )
+    })?;
     if !sharing || !enabled {
         return Ok(None);
     }

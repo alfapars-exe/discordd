@@ -19,7 +19,8 @@ pub mod reports;
 pub mod stats;
 pub mod users;
 
-use crate::goresp::{self, GoError, Sentinel};
+use crate::goresp;
+pub(crate) use crate::goresp::internal;
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
 use sqlx::PgPool;
@@ -52,11 +53,6 @@ impl Admin {
     pub fn sweep(&self) {
         self.feedback_limiter.cleanup();
     }
-}
-
-/// A plain Go error (no sentinel in its chain): pkg.Error answers 500.
-pub(crate) fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    GoError::chain(Sentinel::Internal, format!("{context}: {e}"))
 }
 
 /// `n, _ := strconv.Atoi(s)`: 0 on a syntax error, the clamped bound on a

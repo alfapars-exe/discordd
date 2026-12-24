@@ -1,5 +1,6 @@
 //! services/dm_service.go, dm_channel.go, dm_self.go, dm_message.go,
 //! dm_history.go, dm_request.go, dm_extras.go and server_dm_policy.go.
+use crate::logx::err_text;
 
 use super::repo::{self, Flag};
 use super::{
@@ -340,15 +341,15 @@ impl Dms {
     ) -> Result<bool, String> {
         let raw = social::repo::preferences_raw(db, target)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
         let prefs = social::policy::server_dm_prefs(&raw)
             .map_err(|_| "internal error: invalid stored server-DM preferences".to_string())?;
         let sender_servers = social::repo::member_server_ids(db, sender)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
         let target_servers = social::repo::member_server_ids(db, target)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
         let shared = target_servers.iter().any(|id| sender_servers.contains(id));
         let allowed =
             social::policy::shared_allowed_server(&sender_servers, &target_servers, &prefs);
@@ -697,9 +698,12 @@ impl Dms {
             }
             if server_non_friend && !repo::has_messages(&mut tx, channel_id).await? {
                 repo::lock_preferences(&mut tx, &other).await?;
-                let allowed = Self::can_create(&mut tx, user, &other)
-                    .await
-                    .map_err(|e| Fail::Db(format!("failed to check server DM policy: {e}")))?;
+                let allowed = Self::can_create(&mut tx, user, &other).await.map_err(|e| {
+                    Fail::Db(format!(
+                        "failed to check server DM policy: {e}",
+                        e = err_text(&e)
+                    ))
+                })?;
                 if !allowed {
                     return Err(Fail::Go(forbidden(
                         "this user disabled direct messages from shared servers",
@@ -713,7 +717,10 @@ impl Dms {
                 repo::transition_to_pending(&mut tx, channel_id, user)
                     .await
                     .map_err(|e| {
-                        Fail::Db(format!("failed to transition DM channel to pending: {e}"))
+                        Fail::Db(format!(
+                            "failed to transition DM channel to pending: {e}",
+                            e = err_text(&e)
+                        ))
                     })?;
             }
             repo::insert_message(&mut tx, &mut msg)

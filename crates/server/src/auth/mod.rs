@@ -53,8 +53,7 @@ pub enum AuthError {
 
 impl From<sqlx::Error> for AuthError {
     fn from(e: sqlx::Error) -> Self {
-        eprintln!("ERROR auth database error: {e}");
-        AuthError::Go(GoError::bare(Sentinel::Internal))
+        AuthError::Go(e.into())
     }
 }
 

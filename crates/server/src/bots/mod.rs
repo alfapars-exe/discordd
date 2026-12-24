@@ -27,11 +27,10 @@ fn go_err(ctx: &Ctx, e: GoError) -> Response<Body> {
     goresp::error(&e, &ctx.request_id)
 }
 
-fn internal(ctx: &Ctx, what: &str, e: impl std::fmt::Display + 'static) -> Response<Body> {
-    eprintln!("ERROR {what}: {e}");
-    // pkg.Error(w, err): Go's repository returns the driver error unwrapped.
-    crate::logx::diagnostic_error(500, "HTTP_INTERNAL", "internal", &crate::logx::err_text(&e));
-    go_err(ctx, GoError::bare(Sentinel::Internal))
+/// pkg.Error(w, err): Go's repository returns the driver error unwrapped.
+fn internal(ctx: &Ctx, e: impl std::fmt::Display + 'static) -> Response<Body> {
+    let text = crate::logx::err_text(&e);
+    go_err(ctx, GoError::chain(Sentinel::Internal, text))
 }
 
 /// models.GenerateBotToken: the token and its hash.
@@ -116,7 +115,7 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         });
         if let Err(e) = checked {
             // A plain error: pkg.Error answers 500.
-            return internal(&ctx, "create bot", e);
+            return internal(&ctx, e);
         }
         let (token, hash) = generate_token();
         let bot_id = random_hex(8);
@@ -145,7 +144,7 @@ pub fn create(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         }
         .await;
         if let Err(e) = stored {
-            return internal(&ctx, "create bot and initial token", e);
+            return internal(&ctx, e);
         }
         let bot = User {
             id: bot_id,
@@ -180,7 +179,7 @@ pub fn list(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         .await;
         let rows = match rows {
             Ok(r) => r,
-            Err(e) => return internal(&ctx, "list bots", e),
+            Err(e) => return internal(&ctx, e),
         };
         let games: Result<Vec<String>, _> = sqlx::query_scalar(
             "SELECT g.bot_user_id FROM application_game_identities g \
@@ -191,7 +190,7 @@ pub fn list(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         .await;
         let games = match games {
             Ok(g) => g,
-            Err(e) => return internal(&ctx, "list bot game identities", e),
+            Err(e) => return internal(&ctx, e),
         };
         let bots = if rows.is_empty() {
             "null".to_string()
@@ -262,7 +261,7 @@ pub fn revoke(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         }
         .await;
         match owned {
-            Err(e) => internal(&ctx, "revoke bot tokens", e),
+            Err(e) => internal(&ctx, e),
             Ok(false) => go_err(&ctx, GoError::bare(Sentinel::NotFound)),
             Ok(true) => {
                 publish::disconnect_user(&bot_id);
@@ -367,7 +366,7 @@ pub fn request_transfer(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         match created {
             Ok(()) => {}
             Err(TxError::NotFound) => return go_err(&ctx, GoError::bare(Sentinel::NotFound)),
-            Err(TxError::Db(e)) => return internal(&ctx, "create transfer request", e),
+            Err(TxError::Db(e)) => return internal(&ctx, e),
         }
         let row = sqlx::query(sqlx::AssertSqlSafe(transfer_sql("WHERE tr.id=$1")))
             .bind(&id)
@@ -375,7 +374,7 @@ pub fn request_transfer(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             .await;
         match row {
             Ok(r) => success(StatusCode::CREATED, &transfer_json(&r)),
-            Err(e) => internal(&ctx, "read transfer request", e),
+            Err(e) => internal(&ctx, e),
         }
     })
 }
@@ -396,7 +395,7 @@ pub fn list_incoming_transfers(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
         .await;
         let rows = match rows {
             Ok(r) => r,
-            Err(e) => return internal(&ctx, "list transfer requests", e),
+            Err(e) => return internal(&ctx, e),
         };
         let list = if rows.is_empty() {
             "null".to_string()
@@ -493,7 +492,7 @@ pub fn resolve_transfer(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
         let bot_id = match resolved {
             Ok(b) => b,
             Err(TxError::NotFound) => return go_err(&ctx, GoError::bare(Sentinel::NotFound)),
-            Err(TxError::Db(e)) => return internal(&ctx, "resolve transfer request", e),
+            Err(TxError::Db(e)) => return internal(&ctx, e),
         };
         if !accept {
             return success(StatusCode::OK, &Obj::new().bool("accepted", false).finish());

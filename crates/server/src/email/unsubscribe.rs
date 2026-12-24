@@ -2,6 +2,7 @@
 //! handlers/email_unsubscribe.go): issuing a proof bound to the queued
 //! job's address, the public confirm page and the form post that turns the
 //! category off in `email_preferences`.
+use crate::logx::err_text;
 
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
@@ -27,7 +28,7 @@ pub enum UnsubError {
 
 impl From<sqlx::Error> for UnsubError {
     fn from(e: sqlx::Error) -> Self {
-        UnsubError::Db(e.to_string())
+        UnsubError::Db(err_text(&e))
     }
 }
 
@@ -72,7 +73,7 @@ pub async fn issue_for_address(
         return Err(UnsubError::Invalid);
     }
     let mut secret = [0u8; 32];
-    getrandom::fill(&mut secret).map_err(|e| UnsubError::Db(e.to_string()))?;
+    getrandom::fill(&mut secret).map_err(|e| UnsubError::Db(err_text(&e)))?;
     let raw = URL_SAFE_NO_PAD.encode(secret);
     let hash = hex_sha(&secret);
     let mut tx = sqlx::Connection::begin(conn).await?;
@@ -205,7 +206,7 @@ async fn consume(pool: &PgPool, raw: &str, now: i64) -> Result<(), UnsubError> {
         .bind(MAX_PREFERENCES_STORED)
         .execute(&mut *tx)
         .await
-        .map_err(|e| UnsubError::Db(format!("update email preferences: {e}")))?
+        .map_err(|e| UnsubError::Db(format!("update email preferences: {e}", e = err_text(&e))))?
         .rows_affected();
     if changed != 1 {
         return Err(UnsubError::Db(

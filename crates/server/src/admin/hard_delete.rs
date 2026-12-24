@@ -7,6 +7,7 @@
 //! transaction through the same server cascade the owner's delete uses, and
 //! remove the files only once that committed. A reason, when given, is
 //! e-mailed to the person affected (best effort).
+use crate::logx::err_text;
 
 use super::internal;
 use super::users::{head, target};
@@ -36,21 +37,17 @@ async fn owned_file_urls(conn: &mut PgConnection, user: &str) -> Result<Vec<Stri
         .bind(user)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| format!("failed to query owned servers: {e}"))?;
+        .map_err(|e| format!("failed to query owned servers: {e}", e = err_text(&e)))?;
     let mut urls = Vec::new();
     for id in &ids {
-        urls.extend(
-            server_file_urls(conn, id)
-                .await
-                .map_err(|e| e.to_string())?,
-        );
+        urls.extend(server_file_urls(conn, id).await.map_err(|e| err_text(&e))?);
     }
     let clips: Vec<String> =
         sqlx::query_scalar("SELECT file_url FROM user_entrance_sounds WHERE user_id = $1")
             .bind(user)
             .fetch_all(&mut *conn)
             .await
-            .map_err(|e| format!("failed to query entrance sound urls: {e}"))?;
+            .map_err(|e| format!("failed to query entrance sound urls: {e}", e = err_text(&e)))?;
     urls.extend(clips);
     Ok(urls)
 }
@@ -223,14 +220,14 @@ async fn hard_delete_stmts(
     .bind(user)
     .fetch_one(&mut *conn)
     .await
-    .map_err(|e| plain(e.to_string()))?;
+    .map_err(|e| plain(err_text(&e)))?;
     if retained {
         return Err((Sentinel::Forbidden, "forbidden".into()));
     }
     for (what, sql) in BEFORE_SERVERS {
         exec(conn, sql, user, admin)
             .await
-            .map_err(|e| plain(format!("{what}: {e}")))?;
+            .map_err(|e| plain(format!("{what}: {e}", e = err_text(&e))))?;
     }
     let owned: Vec<String> = sqlx::query_scalar("SELECT id FROM servers WHERE owner_id = $1")
         .bind(user)
@@ -238,7 +235,8 @@ async fn hard_delete_stmts(
         .await
         .map_err(|e| {
             plain(format!(
-                "failed to list owned servers: failed to query owned servers: {e}"
+                "failed to list owned servers: failed to query owned servers: {e}",
+                e = err_text(&e)
             ))
         })?;
     for server in &owned {
@@ -260,7 +258,7 @@ async fn hard_delete_stmts(
     for (what, sql) in AFTER_SERVERS {
         exec(conn, sql, user, admin)
             .await
-            .map_err(|e| plain(format!("{what}: {e}")))?;
+            .map_err(|e| plain(format!("{what}: {e}", e = err_text(&e))))?;
     }
     for sql in [
         "DELETE FROM sessions WHERE user_id=$1",
@@ -268,11 +266,11 @@ async fn hard_delete_stmts(
     ] {
         exec(conn, sql, user, admin)
             .await
-            .map_err(|e| plain(e.to_string()))?;
+            .map_err(|e| plain(err_text(&e)))?;
     }
     let n = exec(conn, "DELETE FROM users WHERE id = $1", user, admin)
         .await
-        .map_err(|e| plain(format!("failed to hard delete user: {e}")))?;
+        .map_err(|e| plain(format!("failed to hard delete user: {e}", e = err_text(&e))))?;
     if n == 0 {
         return Err((Sentinel::NotFound, "not found".into()));
     }
@@ -335,13 +333,13 @@ pub fn hard_delete_user(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
             let mut tx = conn
                 .begin()
                 .await
-                .map_err(|e| internal("failed to delete user", format!("failed to begin transaction: {e}")))?;
+                .map_err(|e| internal("failed to delete user", format!("failed to begin transaction: {e}", e = err_text(&e))))?;
             if let Err((sentinel, text)) = hard_delete_stmts(&mut tx, &target_id, &admin).await {
                 return Err(GoError::chain(sentinel, format!("failed to delete user: {text}")));
             }
             tx.commit()
                 .await
-                .map_err(|e| internal("failed to delete user", format!("failed to commit transaction: {e}")))?;
+                .map_err(|e| internal("failed to delete user", format!("failed to commit transaction: {e}", e = err_text(&e))))?;
             crate::uploads::remove_files_by_url(&app.admin.upload_dir, &urls).await;
             crate::permcache::invalidate_user(&target_id);
             Ok(())
@@ -374,7 +372,7 @@ pub fn admin_delete_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 .map_err(|e| internal("server not found", e))?;
             let server = crate::servers::repo::server_by_id(&mut conn, &server_id)
                 .await
-                .map_err(|e| internal("server not found", format!("failed to get server: {e}")))?
+                .map_err(|e| internal("server not found", format!("failed to get server: {e}", e = err_text(&e))))?
                 .ok_or_else(|| GoError::chain(Sentinel::NotFound, "server not found: not found"))?;
             let urls = match server_file_urls(&mut conn, &server_id).await {
                 Ok(u) => u,
@@ -393,7 +391,7 @@ pub fn admin_delete_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 }
             };
             let mut tx = conn.begin().await.map_err(|e| {
-                internal("failed to delete server", format!("failed to begin transaction: {e}"))
+                internal("failed to delete server", format!("failed to begin transaction: {e}", e = err_text(&e)))
             })?;
             match delete_cascade(&mut tx, &server_id).await {
                 Ok(()) => {}
@@ -411,7 +409,7 @@ pub fn admin_delete_server(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 }
             }
             tx.commit().await.map_err(|e| {
-                internal("failed to delete server", format!("failed to commit transaction: {e}"))
+                internal("failed to delete server", format!("failed to commit transaction: {e}", e = err_text(&e)))
             })?;
             let data = Obj::new().str("id", &server_id).finish();
             publish::to_server(

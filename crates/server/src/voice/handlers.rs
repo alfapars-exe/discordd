@@ -1,5 +1,6 @@
 //! handlers/voice.go: the voice and screen-share tokens and the server's
 //! visible voice states.
+use crate::logx::err_text;
 
 use super::state::VoiceState;
 use crate::auth::handlers::{body_limit, read_body};
@@ -141,7 +142,7 @@ async fn visible_channels(
     .bind(viewer)
     .fetch_optional(&v.pool)
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| err_text(&e))?;
     let mut allowed = HashSet::new();
     if member.is_none() {
         return Ok(allowed);
@@ -151,7 +152,7 @@ async fn visible_channels(
             .bind(server)
             .fetch_all(&v.pool)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
     for (id,) in &channels {
         if !needed.contains(id.as_str()) {
             continue;

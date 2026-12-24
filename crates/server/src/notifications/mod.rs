@@ -14,6 +14,7 @@ pub mod personalization;
 pub mod push;
 pub mod server_events;
 
+use crate::goresp::internal;
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::gotime::{ZERO_TIME, rfc3339_nano};
 use sqlx::{PgConnection, PgPool, Row};
@@ -32,11 +33,6 @@ const GROUP_VISIBLE_T: &str = "(group_dm_channel_id IS NULL OR EXISTS(SELECT 1 F
 
 pub struct Notifications {
     pub(crate) pool: PgPool,
-}
-
-fn internal(context: &str, e: impl std::fmt::Display) -> GoError {
-    eprintln!("ERROR service.notification {context}: {e}");
-    GoError::bare(Sentinel::Internal)
 }
 
 /// models.NotificationPage. A payload is a json.RawMessage: pkg.JSON answers

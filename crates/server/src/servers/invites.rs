@@ -1,6 +1,7 @@
 //! inviteService (services/invite_service.go) and sqliteInviteRepo: list,
 //! create, delete and the public preview. Join's Validate and MarkUsed come
 //! with JoinServer.
+use crate::logx::err_text;
 
 use super::{Servers, ServersResult, internal};
 use crate::goresp::{GoError, Obj, Sentinel};
@@ -9,8 +10,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
 
 fn fail(text: String) -> GoError {
-    eprintln!("ERROR service.invite {text}");
-    GoError::bare(Sentinel::Internal)
+    GoError::chain(Sentinel::Internal, text)
 }
 
 macro_rules! invite_columns {
@@ -60,7 +60,7 @@ fn required<T>(v: Option<T>, column: &str) -> Result<T, String> {
 
 impl Invite {
     fn from_row(row: &PgRow) -> Result<Invite, String> {
-        let get = |e: sqlx::Error| e.to_string();
+        let get = |e: sqlx::Error| err_text(&e);
         Ok(Invite {
             code: required(row.try_get(0).map_err(get)?, "string")?,
             server_id: required(row.try_get(1).map_err(get)?, "string")?,
@@ -107,12 +107,12 @@ pub async fn invite_by_code(conn: &mut PgConnection, code: &str) -> Result<Optio
     .bind(code)
     .fetch_optional(conn)
     .await
-    .map_err(|e| format!("failed to get invite: {e}"))?;
+    .map_err(|e| format!("failed to get invite: {e}", e = err_text(&e)))?;
     match row {
         None => Ok(None),
         Some(r) => Invite::from_row(&r)
             .map(Some)
-            .map_err(|e| format!("failed to get invite: {e}")),
+            .map_err(|e| format!("failed to get invite: {e}", e = err_text(&e))),
     }
 }
 
@@ -151,14 +151,16 @@ impl Servers {
         .await
         .map_err(|e| {
             fail(format!(
-                "failed to list invites: failed to list invites: {e}"
+                "failed to list invites: failed to list invites: {e}",
+                e = err_text(&e)
             ))
         })?;
         let mut items = Vec::with_capacity(rows.len());
         for row in &rows {
             let invite = Invite::from_row(row).map_err(|e| {
                 fail(format!(
-                    "failed to list invites: failed to scan invite: {e}"
+                    "failed to list invites: failed to scan invite: {e}",
+                    e = err_text(&e)
                 ))
             })?;
             let username: String = row.try_get(8).map_err(internal)?;
@@ -195,8 +197,12 @@ impl Servers {
             ));
         }
         let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw)
-            .map_err(|e| fail(format!("failed to generate invite code: {e}")))?;
+        getrandom::fill(&mut raw).map_err(|e| {
+            fail(format!(
+                "failed to generate invite code: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         let code: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let expires = (req.expires_in > 0).then(|| rfc3339_nano(expiry_micros(req.expires_in)));
         let mut conn = self.pool.acquire().await.map_err(internal)?;
@@ -212,7 +218,7 @@ impl Servers {
             .bind(&expires)
             .execute(&mut *conn)
             .await
-            .map_err(|e| fail(format!("failed to create invite: failed to create invite: {e}")))?;
+            .map_err(|e| fail(format!("failed to create invite: failed to create invite: {e}", e = err_text(&e))))?;
         } else {
             let done = sqlx::query(
                 "INSERT INTO invites (code, server_id, created_by, max_uses, uses, expires_at, channel_id) \
@@ -228,7 +234,7 @@ impl Servers {
             .bind(server)
             .execute(&mut *conn)
             .await
-            .map_err(|e| fail(format!("failed to create invite: failed to create invite: {e}")))?;
+            .map_err(|e| fail(format!("failed to create invite: failed to create invite: {e}", e = err_text(&e))))?;
             if done.rows_affected() == 0 {
                 return Err(GoError::chain(
                     Sentinel::BadRequest,
@@ -242,7 +248,10 @@ impl Servers {
                 Sentinel::NotFound,
                 "failed to get created invite: not found",
             )),
-            Err(e) => Err(fail(format!("failed to get created invite: {e}"))),
+            Err(e) => Err(fail(format!(
+                "failed to get created invite: {e}",
+                e = err_text(&e)
+            ))),
         }
     }
 
@@ -255,7 +264,8 @@ impl Servers {
             .await
             .map_err(|e| {
                 fail(format!(
-                    "failed to delete invite: failed to delete invite: {e}"
+                    "failed to delete invite: failed to delete invite: {e}",
+                    e = err_text(&e)
                 ))
             })?;
         if done.rows_affected() == 0 {
@@ -311,7 +321,8 @@ impl Servers {
             }
             Err(e) => {
                 return Err(failed(format!(
-                    "failed to get server for invite preview: {e}"
+                    "failed to get server for invite preview: {e}",
+                    e = err_text(&e)
                 )));
             }
         };
@@ -322,7 +333,8 @@ impl Servers {
                 .await
                 .map_err(|e| {
                     failed(format!(
-                        "failed to get member count for invite preview: {e}"
+                        "failed to get member count for invite preview: {e}",
+                        e = err_text(&e)
                     ))
                 })?;
         let mut o = Obj::new().str("server_name", &server.name);

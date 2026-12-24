@@ -3,6 +3,7 @@
 //!
 //! The worker claims, hydrates, publishes and acknowledges events exactly
 //! as Go does.
+use crate::logx::err_text;
 
 use super::{Channel, DmMessage, Dms, DmsResult, internal, reactions_json, repo};
 use crate::export::pgcancel::{CANCELED, CallCtx};
@@ -328,7 +329,7 @@ async fn payload(
             if let Some(id) = &e.message {
                 let Some(msg) = repo::message_by_id(conn, id)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| err_text(&e))?
                 else {
                     return Ok(None);
                 };
@@ -356,10 +357,10 @@ async fn payload(
             .bind(&ch.id)
             .fetch_optional(&mut *conn)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
             let Some(row) = row else { return Ok(None) };
-            let cursor: Option<String> = row.try_get(0).map_err(|e| e.to_string())?;
-            let count: i64 = row.try_get(1).map_err(|e| e.to_string())?;
+            let cursor: Option<String> = row.try_get(0).map_err(|e| err_text(&e))?;
+            let count: i64 = row.try_get(1).map_err(|e| err_text(&e))?;
             Ok(Some(
                 Obj::new()
                     .str("dm_channel_id", &ch.id)
@@ -388,7 +389,7 @@ async fn message_payload(
     let id = e.message.as_deref().unwrap_or("");
     let Some(msg) = repo::message_by_id(conn, id)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| err_text(&e))?
     else {
         return Ok(None);
     };

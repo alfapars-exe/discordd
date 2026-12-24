@@ -50,7 +50,7 @@ pub fn resolve_error(prefix: &str, e: &str) -> GoError {
             format!("{prefix}failed to get channel for permission resolution: {e}"),
         )
     } else {
-        internal(prefix.trim_end_matches(": "), e)
+        internal(prefix.trim_end_matches(": "), e.to_string())
     }
 }
 

@@ -1,5 +1,6 @@
 //! voice_lifecycle.go: the LiveKit side effects of leaving, moderation and
 //! server mutes, usage credits, the orphan sweep and the AFK checker.
+use crate::logx::err_text;
 
 use super::Voice;
 use super::livekit::{Fields, RoomClient, TwirpError, source_number};
@@ -109,7 +110,7 @@ async fn store_usage(
     seconds: i64,
     apply: bool,
 ) -> Result<(), String> {
-    let e = |e: sqlx::Error| e.to_string();
+    let e = |e: sqlx::Error| err_text(&e);
     let mut tx = v.pool.begin().await.map_err(e)?;
     sqlx::query("INSERT INTO voice_usage_credits(credit_id,instance_id,year,month,seconds) VALUES($1,$2,$3,$4,$5) ON CONFLICT(credit_id) DO NOTHING")
         .bind(id)
@@ -119,7 +120,7 @@ async fn store_usage(
         .bind(seconds)
         .execute(&mut *tx)
         .await
-        .map_err(|err| format!("record usage identity: {err}"))?;
+        .map_err(|err| format!("record usage identity: {err}", err = err_text(&err)))?;
     let row: (String, i64, i64, i64, bool) = sqlx::query_as("SELECT instance_id,year::bigint,month::bigint,seconds::bigint,applied_at IS NOT NULL FROM voice_usage_credits WHERE credit_id=$1 FOR UPDATE")
         .bind(id)
         .fetch_one(&mut *tx)
@@ -140,7 +141,7 @@ async fn store_usage(
         .bind(seconds)
         .execute(&mut *tx)
         .await
-        .map_err(|err| format!("apply usage credit: {err}"))?;
+        .map_err(|err| format!("apply usage credit: {err}", err = err_text(&err)))?;
         sqlx::query(
             "UPDATE voice_usage_credits SET applied_at=CURRENT_TIMESTAMP WHERE credit_id=$1",
         )
@@ -436,7 +437,7 @@ pub async fn remove_in_server(
     let late = TwirpError::transport("failed to do request: context deadline exceeded");
     let call = client.remove_participant(&room, identity);
     if let Err(e) = crate::db::by(deadline, late, call).await {
-        let text = e.to_string();
+        let text = err_text(&e);
         let m = meta(&[("room", &room), ("channel_id", channel), ("error", &text)]);
         if not_found(&e) {
             voice_info(
@@ -623,7 +624,7 @@ async fn attempt_mute(
     let participant = match client.get_participant(room, user).await {
         Ok(p) => p,
         Err(e) => {
-            let text = e.to_string();
+            let text = err_text(&e);
             let m = meta(&[
                 ("room", room),
                 ("channel_id", channel),
@@ -667,7 +668,7 @@ async fn attempt_mute(
         // currentVoicePermissions; Go returns the error as it is.
         let roles = super::repo::channel_perms_fresh(&v.pool, user, channel)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| err_text(&e))?;
         let sources: Vec<u64> = super::token::publish_sources(roles, false)
             .into_iter()
             .map(source_number)
@@ -679,7 +680,7 @@ async fn attempt_mute(
         .update_participant_permission(room, user, &perm)
         .await
     {
-        let text = e.to_string();
+        let text = err_text(&e);
         let m = meta(&[
             ("room", room),
             ("channel_id", channel),

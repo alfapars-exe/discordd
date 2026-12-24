@@ -2,6 +2,7 @@
 //! mutes ("1h", "8h", "7d" or "forever"), with Go's behaviour kept: an
 //! unknown duration is a plain error (500), and a channel mute is not
 //! checked against the server beyond the foreign keys.
+use crate::logx::err_text;
 
 use super::moderation::{now_unix, sql_seconds};
 use super::{Servers, ServersResult, internal};
@@ -9,8 +10,7 @@ use crate::goresp::{GoError, Sentinel};
 use crate::social::go_quote;
 
 fn fail(text: String) -> GoError {
-    eprintln!("ERROR service.mute {text}");
-    GoError::bare(Sentinel::Internal)
+    GoError::chain(Sentinel::Internal, text)
 }
 
 /// validDurations and ParseMutedUntil: Some(None) is "forever"; the bound
@@ -48,7 +48,7 @@ impl Servers {
         .bind(until)
         .execute(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to upsert server mute: {e}")))?;
+        .map_err(|e| fail(format!("failed to upsert server mute: {e}", e = err_text(&e))))?;
         Ok(())
     }
 
@@ -60,7 +60,12 @@ impl Servers {
             .bind(server)
             .execute(&mut *conn)
             .await
-            .map_err(|e| fail(format!("failed to delete server mute: {e}")))?;
+            .map_err(|e| {
+                fail(format!(
+                    "failed to delete server mute: {e}",
+                    e = err_text(&e)
+                ))
+            })?;
         Ok(())
     }
 
@@ -74,7 +79,12 @@ impl Servers {
         .bind(user)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to get muted server ids: {e}")))?;
+        .map_err(|e| {
+            fail(format!(
+                "failed to get muted server ids: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         Ok(ids_json(ids))
     }
 
@@ -101,7 +111,12 @@ impl Servers {
         .bind(until)
         .execute(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to upsert channel mute: {e}")))?;
+        .map_err(|e| {
+            fail(format!(
+                "failed to upsert channel mute: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         Ok(())
     }
 
@@ -113,7 +128,12 @@ impl Servers {
             .bind(channel)
             .execute(&mut *conn)
             .await
-            .map_err(|e| fail(format!("failed to delete channel mute: {e}")))?;
+            .map_err(|e| {
+                fail(format!(
+                    "failed to delete channel mute: {e}",
+                    e = err_text(&e)
+                ))
+            })?;
         Ok(())
     }
 
@@ -127,7 +147,12 @@ impl Servers {
         .bind(user)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to get muted channel ids: {e}")))?;
+        .map_err(|e| {
+            fail(format!(
+                "failed to get muted channel ids: {e}",
+                e = err_text(&e)
+            ))
+        })?;
         Ok(ids_json(ids))
     }
 }

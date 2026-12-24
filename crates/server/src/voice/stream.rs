@@ -4,6 +4,7 @@
 //! actor's accepted friends in that server get a `system` notification
 //! (services/stream_start_notifier.go and
 //! repository/sqlite_stream_start_notification.go, PostgreSQL branch).
+use crate::logx::err_text;
 
 use super::Voice;
 use super::livekit::RoomClient;
@@ -104,14 +105,14 @@ async fn notify(
     }
     if !verify(v, issuer, server, channel, actor, sid)
         .await
-        .map_err(|e| format!("verify current screen share: {e}"))?
+        .map_err(|e| format!("verify current screen share: {e}", e = err_text(&e)))?
     {
         return Ok(());
     }
     let publication = publication_id(issuer, room, sid);
     let recipients = due_recipients(&v.pool, &publication, server, actor)
         .await
-        .map_err(|e| format!("list stream start recipients: {e}"))?;
+        .map_err(|e| format!("list stream start recipients: {e}", e = err_text(&e)))?;
     let mut errors: Vec<String> = Vec::new();
     for recipient in recipients {
         if recipient.is_empty() || recipient == actor {
@@ -124,7 +125,10 @@ async fn notify(
         // that has ended.
         match verify(v, issuer, server, channel, actor, sid).await {
             Err(e) => {
-                errors.push(format!("verify stream before delivery: {e}"));
+                errors.push(format!(
+                    "verify stream before delivery: {e}",
+                    e = err_text(&e)
+                ));
                 break;
             }
             Ok(false) => break,
@@ -145,7 +149,10 @@ async fn notify(
         )
         .await
         {
-            Err(e) => errors.push(format!("deliver stream start notification: {e}")),
+            Err(e) => errors.push(format!(
+                "deliver stream start notification: {e}",
+                e = err_text(&e)
+            )),
             Ok(Some(json)) => {
                 // broadcastNotificationCreate.
                 crate::messages::hubcast::to_user(&recipient, "notification_create", &json);
@@ -191,7 +198,7 @@ async fn verify(
     }
     let ch = super::repo::channel(&v.pool, channel)
         .await
-        .map_err(|e| format!("load voice channel: {e}"))?
+        .map_err(|e| format!("load voice channel: {e}", e = err_text(&e)))?
         .ok_or("load voice channel: not found")?;
     if ch.0 != server || ch.1 != "voice" {
         return Ok(false);
@@ -201,10 +208,10 @@ async fn verify(
             .pool
             .acquire()
             .await
-            .map_err(|e| format!("verify voice server membership: {e}"))?;
+            .map_err(|e| format!("verify voice server membership: {e}", e = err_text(&e)))?;
         if !crate::servers::repo::is_member(&mut conn, server, actor)
             .await
-            .map_err(|e| format!("verify voice server membership: {e}"))?
+            .map_err(|e| format!("verify voice server membership: {e}", e = err_text(&e)))?
         {
             return Ok(false);
         }
@@ -213,7 +220,7 @@ async fn verify(
     // "resolve actor voice permissions: forbidden", as Go wraps it.
     let p = super::repo::channel_perms_fresh(&v.pool, actor, channel)
         .await
-        .map_err(|e| format!("resolve actor voice permissions: {e}"))?;
+        .map_err(|e| format!("resolve actor voice permissions: {e}", e = err_text(&e)))?;
     if !perm::has(p, perm::VIEW_CHANNEL)
         || !perm::has(p, super::state::CONNECT_VOICE)
         || !perm::has(p, super::state::STREAM)
@@ -222,13 +229,13 @@ async fn verify(
     }
     if super::repo::timed_out(&v.pool, server, actor)
         .await
-        .map_err(|e| format!("verify actor timeout status: {e}"))?
+        .map_err(|e| format!("verify actor timeout status: {e}", e = err_text(&e)))?
     {
         return Ok(false);
     }
     if super::repo::banned(&v.pool, server, actor)
         .await
-        .map_err(|e| format!("verify actor ban status: {e}"))?
+        .map_err(|e| format!("verify actor ban status: {e}", e = err_text(&e)))?
     {
         return Ok(false);
     }
@@ -240,7 +247,7 @@ async fn verify(
     }
     let inst = super::repo::instance_by_server(&v.pool, server)
         .await
-        .map_err(|e| format!("load current LiveKit assignment: {e}"))?
+        .map_err(|e| format!("load current LiveKit assignment: {e}", e = err_text(&e)))?
         .ok_or("load current LiveKit assignment: not found")?;
     if inst.id != issuer || inst.url.is_empty() {
         return Ok(false);
@@ -275,7 +282,12 @@ async fn verify(
                 Err(e) if e.code == "not_found" => {
                     return Err("authorized screen share not visible yet".to_string());
                 }
-                Err(e) => return Err(format!("verify {what} LiveKit participant: {e}")),
+                Err(e) => {
+                    return Err(format!(
+                        "verify {what} LiveKit participant: {e}",
+                        e = err_text(&e)
+                    ));
+                }
             }
         }
         Err("authorized screen share not visible yet".to_string())
@@ -302,12 +314,17 @@ async fn due_recipients(
     if publication.trim().is_empty() || server.trim().is_empty() || actor.trim().is_empty() {
         return Err("stream notification requires publication, server, and actor".into());
     }
-    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+    let mut conn = pool.acquire().await.map_err(|e| err_text(&e))?;
     let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM server_members WHERE server_id=$1")
         .bind(server)
         .fetch_one(&mut *conn)
         .await
-        .map_err(|e| format!("stream notification server membership count: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "stream notification server membership count: {e}",
+                e = err_text(&e)
+            )
+        })?;
     if members > MAX_SERVER_MEMBERS {
         return Ok(Vec::new());
     }
@@ -318,14 +335,19 @@ async fn due_recipients(
     .bind(actor)
     .fetch_one(&mut *conn)
     .await
-    .map_err(|e| format!("stream notification actor membership: {e}"))?;
+    .map_err(|e| {
+        format!(
+            "stream notification actor membership: {e}",
+            e = err_text(&e)
+        )
+    })?;
     let active: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS(SELECT 1 FROM users u WHERE u.id=$1 AND {ACTIVE_USER})"
     )))
     .bind(actor)
     .fetch_one(&mut *conn)
     .await
-    .map_err(|e| format!("stream notification actor status: {e}"))?;
+    .map_err(|e| format!("stream notification actor status: {e}", e = err_text(&e)))?;
     if !member || !active {
         return Ok(Vec::new());
     }
@@ -352,11 +374,11 @@ async fn due_recipients(
     .bind(RECIPIENT_LIMIT)
     .fetch_all(&mut *conn)
     .await
-    .map_err(|e| format!("stream notification recipients: {e}"))?;
+    .map_err(|e| format!("stream notification recipients: {e}", e = err_text(&e)))?;
     rows.iter()
         .map(|r| {
             r.try_get::<String, _>(0)
-                .map_err(|e| format!("stream notification recipient scan: {e}"))
+                .map_err(|e| format!("stream notification recipient scan: {e}", e = err_text(&e)))
         })
         .collect()
 }
@@ -492,12 +514,12 @@ async fn deliver(
     {
         return Err("invalid stream notification identity".into());
     }
-    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
-    let mut tx = conn.begin().await.map_err(|e| e.to_string())?;
+    let mut conn = pool.acquire().await.map_err(|e| err_text(&e))?;
+    let mut tx = conn.begin().await.map_err(|e| err_text(&e))?;
     let out = deliver_tx(&mut tx, publication, server, channel, actor, recipient)
         .await
         .map_err(|e| crate::logx::db_err_text(&e))?;
-    tx.commit().await.map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| err_text(&e))?;
     Ok(out)
 }
 

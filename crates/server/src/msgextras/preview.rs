@@ -9,6 +9,7 @@
 //! running flights and joins them. A flight stays in `pending` until its
 //! worker is done, as in Go, so a caller that joins a cancelled flight gets
 //! its cancellation.
+use crate::logx::err_text;
 
 use super::fetch::{self, Client, FetchErr, Limit};
 use super::gourl::{self, Url};
@@ -424,7 +425,7 @@ impl LinkPreviews {
             return Ok(None);
         }
         // PostgreSQL refuses a parameter that is not UTF-8, as it does Go's.
-        let url = std::str::from_utf8(url).map_err(|e| e.to_string())?;
+        let url = std::str::from_utf8(url).map_err(|e| err_text(&e))?;
         let row = sqlx::query(concat!(
             "SELECT url, title, description, image_url, site_name, favicon_url, ",
             epoch_micros!("fetched_at"),
@@ -433,19 +434,19 @@ impl LinkPreviews {
         .bind(url)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| err_text(&e))?;
         let Some(row) = row else {
             return Ok(None);
         };
         let get = |i: usize| -> Result<Option<Vec<u8>>, String> {
             Ok(row
                 .try_get::<Option<String>, _>(i)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| err_text(&e))?
                 .map(String::into_bytes))
         };
-        let fetched: i64 = row.try_get(6).map_err(|e| e.to_string())?;
-        let flag: i64 = row.try_get(7).map_err(|e| e.to_string())?;
-        let url: String = row.try_get(0).map_err(|e| e.to_string())?;
+        let fetched: i64 = row.try_get(6).map_err(|e| err_text(&e))?;
+        let flag: i64 = row.try_get(7).map_err(|e| err_text(&e))?;
+        let url: String = row.try_get(0).map_err(|e| err_text(&e))?;
         Ok(Some((
             Preview {
                 url: url.into_bytes(),
@@ -529,7 +530,7 @@ impl LinkPreviews {
         };
         let err = match res {
             Ok(Ok(_)) => return,
-            Ok(Err(e)) => e.to_string(),
+            Ok(Err(e)) => err_text(&e),
             Err(_) => "context deadline exceeded".to_string(),
         };
         if Instant::now() >= deadline || ctx.cancel.is_canceled() {
@@ -652,7 +653,7 @@ impl LinkPreviews {
             Ok(r) => r,
             // The worker's panic is the flight's.
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Err(e) => Err(FetchErr::Upstream(e.to_string())),
+            Err(e) => Err(FetchErr::Upstream(err_text(&e))),
         };
         // A flight cancelled meanwhile is cancelled, whatever the fetch
         // brought back; nothing is cached.
