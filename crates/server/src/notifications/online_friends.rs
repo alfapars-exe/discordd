@@ -309,6 +309,8 @@ fn settle<T>(out: Result<T, Fail>, mut live: Live) -> Result<T, Fail> {
     let sess = live.0.take().expect("settled once");
     if matches!(&out, Err(f) if f.deadline && f.text.ends_with(CUT)) {
         sess.abort();
+    } else {
+        sess.finish();
     }
     out
 }
@@ -1511,5 +1513,30 @@ mod tests {
         assert_eq!(EPOCHS.lock().get(actor).map(|e| e.refs), Some(0));
         observe_offline("").await;
         assert!(!EPOCHS.lock().contains_key(""));
+    }
+
+    /// A step that was not cut gives its connection back, whether it
+    /// worked or failed: a pool of one still has the same backend. Only a
+    /// cut one is closed.
+    #[tokio::test]
+    async fn a_step_that_ran_keeps_its_connection() {
+        use crate::export::pgcancel::tests::{backend_of, test_pool};
+        let Some(pool) = test_pool(1).await else {
+            return;
+        };
+        let before = backend_of(&pool).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        for out in [Ok(()), Err(Fail::from("a failure"))] {
+            let sess = session(&pool, deadline).await.unwrap();
+            let _ = settle(out, sess);
+            assert_eq!(backend_of(&pool).await, before);
+        }
+        let cut = Err::<(), _>(Fail {
+            text: CUT.to_string(),
+            deadline: true,
+        });
+        let sess = session(&pool, deadline).await.unwrap();
+        let _ = settle(cut, sess);
+        assert_ne!(backend_of(&pool).await, before);
     }
 }

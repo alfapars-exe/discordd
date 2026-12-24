@@ -229,7 +229,10 @@ pub async fn head_in(
         e = ctx.done() => Err(e),
     };
     match out {
-        Ok(r) => r,
+        Ok(r) => {
+            session.finish();
+            r
+        }
         Err(e) => {
             session.abort();
             Err(ended(match e {
@@ -542,5 +545,20 @@ mod tests {
         let (at, past) = (deep(10_000), deep(10_001));
         assert_eq!(eq(&at, &at), Some(true));
         assert_eq!(eq(&at, &past), None);
+    }
+
+    /// A read that was not cut gives its connection back, whether it
+    /// worked or failed: a pool of one still has the same backend.
+    #[tokio::test]
+    async fn a_read_under_a_context_keeps_its_connection() {
+        use crate::export::pgcancel::tests::{backend_of, test_pool};
+        let Some(pool) = test_pool(1).await else {
+            return;
+        };
+        let before = backend_of(&pool).await;
+        let ctx = super::super::service::CallerCtx::default();
+        // The control database has no such table: the statement fails.
+        assert!(head_in(&pool, &ctx, "c1").await.is_err());
+        assert_eq!(backend_of(&pool).await, before);
     }
 }

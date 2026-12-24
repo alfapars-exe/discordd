@@ -410,7 +410,7 @@ pub(crate) async fn ended(cancel: &mut Cancel, deadline: Option<tokio::time::Ins
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Instant;
 
@@ -498,7 +498,7 @@ mod tests {
     /// or None when it is not set: the tests below then pass without
     /// running. They use advisory locks under a random key only, so they
     /// leave nothing behind.
-    async fn test_pool(max: u32) -> Option<PgPool> {
+    pub(crate) async fn test_pool(max: u32) -> Option<PgPool> {
         let dsn = std::env::var("HICHAT_E2E_POSTGRES_DSN").ok()?;
         Some(
             sqlx::postgres::PgPoolOptions::new()
@@ -711,5 +711,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pid, next);
+    }
+
+    /// The backend of the pool's one connection.
+    pub(crate) async fn backend_of(pool: &PgPool) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 }

@@ -12,6 +12,7 @@ use super::inbound::{self, After, RateLimiter};
 use super::{Client, Frame, HUB, Kick, UserInfo, add_client, remove_client};
 use crate::admin::applog::Level;
 use crate::auth::handlers::query_get;
+use crate::db::Conn;
 use crate::goresp::{self, Obj, Sentinel, json_string};
 use crate::web::{App, Ctx, HandlerFuture};
 use axum::body::Body;
@@ -20,7 +21,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use base64::Engine;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -330,20 +331,14 @@ pub fn handle_connection(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             (claims.user_id, claims.token_version, claims.session_id)
         };
 
-        if app
-            .auth
-            .validate_session(&user_id, &session_id)
-            .await
-            .is_err()
-        {
+        // Both reads on one connection: see `db::held_or_acquire`.
+        let Ok(mut conn) = app.auth.validate_session_conn(&user_id, &session_id).await else {
             return http_error(StatusCode::UNAUTHORIZED, "session revoked or expired");
-        }
+        };
 
         // checkUserInfoGates (the server-ban checker is nil in Go's wiring).
-        let user = match app.auth.pool.acquire().await {
-            Ok(mut conn) => crate::auth::repo::user_by_id(&mut conn, &user_id).await,
-            Err(e) => Err(e),
-        };
+        let user = crate::auth::repo::user_by_id(&mut conn, &user_id).await;
+        drop(conn);
         let user = match user {
             Ok(Some(user)) => user,
             other => {
@@ -413,15 +408,37 @@ pub fn handle_connection(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     })
 }
 
+/// One of the reads behind `ready`, on the connection the read before it
+/// left in `held`: a checkout costs a round trip (`db::held_or_acquire`). A
+/// read that failed leaves none, so that the next one takes another, as each
+/// of Go's does.
+async fn on_held<T>(
+    pool: &PgPool,
+    held: &mut Option<Conn>,
+    read: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
+) -> Result<T, sqlx::Error> {
+    let mut conn = crate::db::held_or_acquire(pool, held.take()).await?;
+    let done = read(&mut conn).await?;
+    *held = Some(conn);
+    Ok(done)
+}
+
 /// json.Marshal(ReadyServerItem) for each of GetUserServers' rows, or None
 /// when the lookup fails (ready then carries `"servers":null`).
-async fn ready_servers(pool: &PgPool, user: &str) -> Option<Vec<(String, String)>> {
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT s.id, s.name, s.icon_url FROM servers s INNER JOIN server_members sm ON s.id = sm.server_id \
-         WHERE sm.user_id = $1 ORDER BY sm.position ASC, sm.joined_at ASC",
-    )
-    .bind(user)
-    .fetch_all(pool)
+async fn ready_servers(
+    pool: &PgPool,
+    held: &mut Option<Conn>,
+    user: &str,
+) -> Option<Vec<(String, String)>> {
+    let rows: Vec<(String, String, Option<String>)> = on_held(pool, held, async |conn| {
+        sqlx::query_as(
+            "SELECT s.id, s.name, s.icon_url FROM servers s INNER JOIN server_members sm ON s.id = sm.server_id \
+             WHERE sm.user_id = $1 ORDER BY sm.position ASC, sm.joined_at ASC",
+        )
+        .bind(user)
+        .fetch_all(conn)
+        .await
+    })
     .await
     .ok()?;
     Some(
@@ -440,8 +457,17 @@ async fn ready_servers(pool: &PgPool, user: &str) -> Option<Vec<(String, String)
 
 /// GetMutedServerIDs / GetMutedChannelIDs: `[]` when none or on failure
 /// (logged as `failure`).
-async fn muted(pool: &PgPool, sql: &'static str, user: &str, failure: &str) -> String {
-    let ids: Vec<String> = match sqlx::query_scalar(sql).bind(user).fetch_all(pool).await {
+async fn muted(
+    pool: &PgPool,
+    held: &mut Option<Conn>,
+    sql: &'static str,
+    user: &str,
+    failure: &str,
+) -> String {
+    let read = on_held(pool, held, async |conn| {
+        sqlx::query_scalar(sql).bind(user).fetch_all(conn).await
+    });
+    let ids: Vec<String> = match read.await {
         Ok(ids) => ids,
         Err(e) => {
             crate::logx::Rec::error("ws.handler", failure)
@@ -483,10 +509,12 @@ async fn run_human(
         user.pref_status.clone()
     };
     let (client, rx) = Client::new(user.id.clone(), session_id.clone(), false);
-    let servers = ready_servers(&pool, &user.id).await;
+    let mut held = None;
+    let servers = ready_servers(&pool, &mut held, &user.id).await;
     let server_ids: Vec<String> = servers.iter().flatten().map(|(id, _)| id.clone()).collect();
     let muted_servers = muted(
         &pool,
+        &mut held,
         "SELECT server_id FROM server_mutes WHERE user_id = $1 AND (muted_until IS NULL OR muted_until > CURRENT_TIMESTAMP)",
         &user.id,
         "mute check failed",
@@ -494,11 +522,15 @@ async fn run_human(
     .await;
     let muted_channels = muted(
         &pool,
+        &mut held,
         "SELECT channel_id FROM channel_mutes WHERE user_id = $1 AND (muted_until IS NULL OR muted_until > CURRENT_TIMESTAMP)",
         &user.id,
         "channel mute check failed",
     )
     .await;
+    // The rest may wait for a client or another user's work: not with a
+    // connection in hand.
+    drop(held);
     let profile = UserInfo {
         username: user.username.clone(),
         display_name: user.display_name.clone().unwrap_or_default(),
@@ -639,7 +671,7 @@ pub fn handle_bot_connection(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             Ok(Some(u)) if u.is_bot && !u.is_platform_banned => {}
             _ => return http_error(StatusCode::UNAUTHORIZED, "bot unavailable"),
         }
-        let server_ids: Vec<String> = ready_servers(&pool, &bot_id)
+        let server_ids: Vec<String> = ready_servers(&pool, &mut None, &bot_id)
             .await
             .unwrap_or_default()
             .into_iter()
