@@ -32,6 +32,37 @@ pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, sqlx::E
     }
 }
 
+/// A database error with the text a Go repository puts before it. It is still
+/// a `sqlx::Error`, so what a caller does with a failure is not its concern;
+/// `logx::db_err_text` has the whole text. Not for an error whose SQLSTATE the
+/// caller reads.
+#[derive(Debug)]
+pub struct Wrapped {
+    pub context: std::borrow::Cow<'static, str>,
+    pub source: sqlx::Error,
+}
+
+impl std::fmt::Display for Wrapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source = crate::logx::db_err_text(&self.source);
+        write!(f, "{}: {source}", self.context)
+    }
+}
+
+impl std::error::Error for Wrapped {}
+
+/// `fmt.Errorf("<context>: %w", err)`, for map_err.
+pub fn wrap(
+    context: impl Into<std::borrow::Cow<'static, str>>,
+) -> impl FnOnce(sqlx::Error) -> sqlx::Error {
+    move |source| {
+        sqlx::Error::AnyDriverError(Box::new(Wrapped {
+            context: context.into(),
+            source,
+        }))
+    }
+}
+
 /// `work` under Go's context.WithTimeout: the pool itself waits for a free
 /// connection without a limit. `late` is the deadline's error.
 pub async fn within<T, E>(

@@ -37,7 +37,7 @@ const UNREAD_COUNTS: &str = "SELECT c.id,COUNT(m.id),COUNT(m.id) FILTER(WHERE EX
  WHERE c.server_id=$5 AND c.type IN ('text','voice') GROUP BY c.id";
 
 fn db(e: sqlx::Error) -> GoError {
-    internal("read state", e)
+    internal("", e)
 }
 
 /// models.UnreadInfo.

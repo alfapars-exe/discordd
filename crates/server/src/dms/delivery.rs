@@ -461,7 +461,7 @@ impl Dms {
         .bind(channel)
         .fetch_one(&mut *c)
         .await
-        .map_err(|e| internal("DM event bounds", e))?;
+        .map_err(|e| internal("", e))?;
         if after < 0 || after > latest || after < floor - 1 {
             return Ok(page(&[], latest, false, true));
         }

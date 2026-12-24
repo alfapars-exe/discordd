@@ -1,5 +1,6 @@
 //! repository/voice_access.go (the PostgreSQL branch) and the LiveKit
 //! instance reads of sqlite_livekit_*.go the voice paths use.
+use crate::db::wrap;
 use crate::logx::err_text;
 
 use crate::servers::perm;
@@ -140,7 +141,8 @@ pub async fn instance_by_server(
     )))
     .bind(server)
     .fetch_optional(pool)
-    .await?;
+    .await
+    .map_err(wrap("failed to get livekit instance by server"))?;
     row.as_ref().map(scan_instance).transpose()
 }
 
@@ -175,7 +177,7 @@ pub async fn next_auto_switch(
     .bind(i64::from(month))
     .bind(current)
     .fetch_optional(pool)
-    .await?;
+    .await.map_err(wrap("failed to get next auto-switch instance"))?;
     row.as_ref().map(scan_instance).transpose()
 }
 
@@ -229,7 +231,8 @@ pub async fn timed_out(pool: &PgPool, server: &str, user: &str) -> Result<bool, 
     .bind(server)
     .bind(user)
     .fetch_optional(pool)
-    .await?;
+    .await
+    .map_err(wrap("check member_timeout active"))?;
     Ok(row.is_some())
 }
 
@@ -244,7 +247,8 @@ pub async fn banned(pool: &PgPool, server: &str, user: &str) -> Result<bool, sql
     .bind(server)
     .bind(user)
     .fetch_optional(pool)
-    .await?;
+    .await
+    .map_err(wrap("failed to check ban existence"))?;
     Ok(row.is_some())
 }
 
@@ -257,6 +261,7 @@ pub async fn channel(
         .bind(channel)
         .fetch_optional(pool)
         .await
+        .map_err(wrap("failed to get channel by id"))
 }
 
 /// ResolveChannelPermissions.

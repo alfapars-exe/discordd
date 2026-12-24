@@ -25,7 +25,8 @@ pub mod positions;
 pub mod repo;
 mod roles;
 
-use crate::goresp::{GoError, Sentinel};
+use crate::db::wrap;
+use crate::goresp::{self, GoError, Sentinel};
 use crate::hub::Hub;
 use sqlx::PgPool;
 
@@ -160,7 +161,9 @@ impl Servers {
         user_id: &str,
         server_id: &str,
     ) -> Result<ChannelPermissions, sqlx::Error> {
-        let roles = repo::member_roles(conn, user_id, server_id).await?;
+        let roles = repo::member_roles(conn, user_id, server_id)
+            .await
+            .map_err(wrap("failed to get user roles for channel permission map"))?;
         let base = roles.iter().fold(0, |acc, r| acc | r.permissions);
         if perm::has(base, perm::ADMIN) {
             return Ok(ChannelPermissions {
@@ -171,7 +174,9 @@ impl Servers {
         }
         let ids: Vec<String> = roles.into_iter().map(|r| r.id).collect();
         let mut grouped: std::collections::HashMap<String, (i64, i64)> = Default::default();
-        for (channel, allow, deny) in repo::overrides_by_roles(conn, &ids).await? {
+        for (channel, allow, deny) in repo::overrides_by_roles(conn, &ids).await.map_err(wrap(
+            "failed to get role overrides for channel permission map",
+        ))? {
             let e = grouped.entry(channel).or_default();
             e.0 |= allow;
             e.1 |= deny;
@@ -194,13 +199,13 @@ impl Servers {
         let mut conn = self.pool.acquire().await.map_err(internal)?;
         let categories = repo::categories_by_server(&mut conn, server_id)
             .await
-            .map_err(internal)?;
+            .map_err(|e| goresp::internal("failed to get categories", e))?;
         let channels = repo::channels_by_server(&mut conn, server_id)
             .await
-            .map_err(internal)?;
+            .map_err(|e| goresp::internal("failed to get channels", e))?;
         let perms = Self::channel_permissions(&mut conn, user_id, server_id)
             .await
-            .map_err(internal)?;
+            .map_err(|e| goresp::internal("failed to resolve listed channel permissions", e))?;
         let mut by_category: std::collections::HashMap<String, Vec<String>> = Default::default();
         for ch in &channels {
             let effective = perms.effective(&ch.id);

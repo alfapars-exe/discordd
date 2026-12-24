@@ -287,7 +287,7 @@ impl Messages {
                 Ok(json)
             }
             Ok(None) => Err(not_found()),
-            Err(e) => Err(internal("failed to get channel by id", e)),
+            Err(e) => Err(internal("", e)),
         }
     }
 }

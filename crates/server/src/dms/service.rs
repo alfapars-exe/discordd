@@ -280,7 +280,7 @@ impl Dms {
     ) -> DmsResult<Channel> {
         let ch = repo::channel_by_id(db, channel)
             .await
-            .map_err(|e| internal("get DM channel", e))?
+            .map_err(|e| internal("", e))?
             .ok_or_else(|| not_found("DM channel not found"))?;
         if !ch.is_member(user) {
             return Err(forbidden("not a member of this DM channel"));
@@ -296,7 +296,7 @@ impl Dms {
     ) -> DmsResult<(DmMessage, Channel)> {
         let msg = repo::message_by_id(db, id)
             .await
-            .map_err(|e| internal("get DM message", e))?
+            .map_err(|e| internal("", e))?
             .ok_or_else(|| not_found("DM message not found"))?;
         let ch = Self::membership(db, user, &msg.dm_channel_id).await?;
         Ok((msg, ch))
@@ -486,7 +486,7 @@ impl Dms {
         let mut c = self.conn().await?;
         let views = repo::list_channels(&mut c, user)
             .await
-            .map_err(|e| internal("list DM channels", e))?;
+            .map_err(|e| internal("", e))?;
         Ok(super::list_json(&views, ChannelView::to_json))
     }
 
@@ -502,19 +502,19 @@ impl Dms {
     ) -> DmsResult<String> {
         let mut c = self.conn().await?;
         Self::membership(&mut c, user, channel).await?;
-        let db = |e: sqlx::Error| internal("failed to get DM messages", e);
+        let db = |e: sqlx::Error| internal("", e);
         let anchor = |found: Result<bool, sqlx::Error>| -> DmsResult<()> {
             match found {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(not_found("anchor message not found")),
-                Err(e) => Err(internal("failed to resolve anchor DM message", e)),
+                Err(e) => Err(internal("", e)),
             }
         };
         let (mut messages, has_more, has_more_after) = match cursor {
             Cursor::Before(before) => {
                 let mut rows = repo::history_before(&mut c, channel, &before, limit + 1)
                     .await
-                    .map_err(db)?;
+                    .map_err(|e| internal("failed to get DM messages", e))?;
                 let more = rows.len() as i64 > limit;
                 rows.truncate(limit as usize);
                 rows.reverse();
@@ -583,7 +583,7 @@ impl Dms {
             if let Some(previous) =
                 repo::find_send(&mut c, channel_id, user, &req.client_message_id, &hash)
                     .await
-                    .map_err(|f| f.bare("find DM send"))?
+                    .map_err(|f| f.bare())?
             {
                 return Ok(previous);
             }
@@ -723,9 +723,9 @@ impl Dms {
                         ))
                     })?;
             }
-            repo::insert_message(&mut tx, &mut msg)
-                .await
-                .map_err(|f| Fail::Go(f.wrap("failed to create DM message")))?;
+            repo::insert_message(&mut tx, &mut msg).await.map_err(|f| {
+                Fail::Go(f.wrap("failed to create DM message: failed to create DM message"))
+            })?;
             for staged in &req.staged {
                 let mut attachment = staged.clone();
                 attachment.message_id = msg.id.clone();
@@ -735,7 +735,9 @@ impl Dms {
                     .push(attachment);
             }
             if !is_self {
-                repo::increment_unread(&mut tx, &other, channel_id).await?;
+                repo::increment_unread(&mut tx, &other, channel_id)
+                    .await
+                    .map_err(crate::db::wrap("failed to increment DM unread count"))?;
             }
             if !req.client_message_id.is_empty() {
                 repo::record_send(
@@ -760,7 +762,7 @@ impl Dms {
         }
         .await;
         match outcome {
-            Err(f) => return Err(f.bare("send DM message")),
+            Err(f) => return Err(f.bare()),
             Ok(Some(previous)) => return Ok(previous),
             Ok(None) => {}
         }
@@ -852,7 +854,7 @@ impl Dms {
         }
         repo::update_message(&mut c, id, &req, &now_text())
             .await
-            .map_err(|f| f.bare("failed to update DM message"))?;
+            .map_err(|f| f.bare())?;
         let updated = repo::message_by_id(&mut c, id)
             .await
             .map_err(|e| internal("failed to get DM message", e))?
@@ -874,35 +876,31 @@ impl Dms {
         {
             Ok(m) => m,
             Err(e) => {
-                eprintln!(
-                    "ERROR service.dm failed to fetch DM attachments before message delete: {e}"
-                );
                 crate::logx::Rec::error(
                     "service.dm",
                     "failed to fetch DM attachments before message delete",
                 )
                 .str("message_id", id)
                 .err("err", &crate::logx::err_text(&e))
-                .forward();
+                .log();
                 HashMap::new()
             }
         };
         repo::delete_message(&mut c, id)
             .await
-            .map_err(|f| f.bare("delete DM message"))?;
+            .map_err(|f| f.bare())?;
         if let Some(list) = atts.get(id).filter(|l| !l.is_empty()) {
             let urls: Vec<String> = list.iter().map(|a| a.file_url.clone()).collect();
             crate::uploads::remove_files_by_url(&self.upload_dir, &urls).await;
         }
         if let Err(e) = repo::delete_notifications_by_message(&mut c, id).await {
-            eprintln!("ERROR service.dm failed to delete notifications for DM message: {e}");
             crate::logx::Rec::error(
                 "service.dm",
                 "failed to delete notifications for DM message",
             )
             .str("message_id", id)
             .err("err", &crate::logx::err_text(&e))
-            .forward();
+            .log();
         }
         // dm_message_delete is durable: the delivery worker publishes it.
         Ok(Obj::new()
@@ -933,7 +931,7 @@ impl Dms {
             Ok(ids)
         }
         .await;
-        let ids = result.map_err(|f| f.bare("mark DM read"))?;
+        let ids = result.map_err(|f| f.bare())?;
         hubcast::settle_read(&mut c, user, &ids).await;
         // dm_read is durable: the outbox delivers it.
         Ok(())
@@ -953,7 +951,7 @@ impl Dms {
         }
         .await;
         // dm_read is durable: the outbox delivers it.
-        result.map_err(|f| f.bare("mark DM unread"))
+        result.map_err(|f| f.bare())
     }
 
     // ------------------------------------------------------------ requests
@@ -1006,14 +1004,13 @@ impl Dms {
         match marked {
             Ok(ids) => hubcast::settle_read(&mut c, user, &ids).await,
             Err(e) => {
-                eprintln!("ERROR service.dm mark DM request read: {e}");
                 crate::logx::Rec::error(
                     "service.notification",
                     "failed to mark request notifications as read",
                 )
                 .str("user_id", user)
                 .err("err", &crate::logx::err_text(&e))
-                .forward();
+                .log();
             }
         }
         Ok(())
@@ -1126,10 +1123,9 @@ impl Dms {
         let raw = match social::repo::preferences_raw(db, &msg.user_id).await {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("WARN service.reaction reaction preference lookup failed: {e}");
                 crate::logx::Rec::warn("service.reaction", "reaction preference lookup failed")
                     .err("err", &crate::logx::err_text(&e))
-                    .forward();
+                    .log();
                 return;
             }
         };
@@ -1156,10 +1152,9 @@ impl Dms {
             // The row's notification_create goes out through the DM outbox.
             Ok(_) => {}
             Err(e) => {
-                eprintln!("WARN service.reaction reaction notification create failed: {e}");
                 crate::logx::Rec::warn("service.reaction", "reaction notification create failed")
                     .err("err", &crate::logx::err_text(&e))
-                    .forward();
+                    .log();
             }
         }
     }
@@ -1317,10 +1312,9 @@ async fn enqueue_unread_dm_email(pool: &PgPool, user: &str, message: &str) {
     };
     let result = crate::db::within(UNREAD_EMAIL_TIMEOUT, sqlx::Error::PoolTimedOut, work).await;
     if result.is_err() {
-        eprintln!("ERROR service.dm unread DM email enqueue failed category=communication");
         crate::logx::Rec::error("service.dm", "unread DM email enqueue failed")
             .str("category", "communication")
-            .forward();
+            .log();
     }
 }
 

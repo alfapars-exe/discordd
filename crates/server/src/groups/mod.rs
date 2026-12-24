@@ -66,7 +66,7 @@ impl Groups {
 }
 
 pub(crate) fn db(e: sqlx::Error) -> GoError {
-    internal("database", e)
+    internal("", e)
 }
 
 fn bare(s: Sentinel) -> GoError {

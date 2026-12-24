@@ -290,7 +290,9 @@ impl Media {
         .bind(user)
         .fetch_all(&self.pool)
         .await
-        .map_err(db("list entrance selections"))?;
+        .map_err(db(
+            "list entrance selections: failed to list entrance selections",
+        ))?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let scan = || -> Result<String, sqlx::Error> {
@@ -308,7 +310,9 @@ impl Media {
                     .str("updated_at", &rfc3339_nano(updated))
                     .finish())
             };
-            out.push(scan().map_err(db("list entrance selections"))?);
+            out.push(scan().map_err(db(
+                "list entrance selections: failed to scan entrance selection",
+            ))?);
         }
         Ok(format!("[{}]", out.join(",")))
     }
@@ -320,10 +324,12 @@ impl Media {
         .bind(user)
         .fetch_all(&self.pool)
         .await
-        .map_err(db("list entrance sounds"))?;
+        .map_err(db("list entrance sounds: failed to list entrance sounds"))?;
         let mut sounds = Vec::with_capacity(rows.len());
         for r in &rows {
-            sounds.push(sound_json(r).map_err(db("list entrance sounds"))?);
+            sounds.push(
+                sound_json(r).map_err(db("list entrance sounds: failed to scan entrance sound"))?,
+            );
         }
         let selections = self.entrance_selections(user).await?;
         Ok(Obj::new()

@@ -4,6 +4,7 @@
 //! an error, and a BIGINT becomes a bool only from 0 or 1.
 
 use crate::auth::user::go_bool;
+use crate::db::wrap;
 use crate::epoch_micros;
 use crate::goresp::{Obj, json_string};
 use crate::gotime::rfc3339_nano;
@@ -69,7 +70,12 @@ pub async fn server_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<Se
         epoch_micros!("created_at"),
         ", is_community FROM servers WHERE id = $1"
     );
-    let Some(row) = sqlx::query(sql).bind(id).fetch_optional(db).await? else {
+    let Some(row) = sqlx::query(sql)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(wrap("failed to get server"))?
+    else {
         return Ok(None);
     };
     Ok(Some(Server {
@@ -111,7 +117,8 @@ pub async fn user_servers(db: &mut PgConnection, user_id: &str) -> DbResult<Vec<
     )
     .bind(user_id)
     .fetch_all(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to get user servers"))?;
     rows.iter().map(server_list_item_json).collect()
 }
 
@@ -122,7 +129,8 @@ pub async fn is_member(db: &mut PgConnection, server_id: &str, user_id: &str) ->
             .bind(server_id)
             .bind(user_id)
             .fetch_optional(db)
-            .await?;
+            .await
+            .map_err(wrap("failed to check server membership"))?;
     Ok(row.is_some())
 }
 
@@ -221,7 +229,11 @@ pub async fn roles_by_server(db: &mut PgConnection, server_id: &str) -> DbResult
         role_columns!(""),
         " FROM roles WHERE server_id = $1 ORDER BY position DESC"
     );
-    let rows = sqlx::query(sql).bind(server_id).fetch_all(db).await?;
+    let rows = sqlx::query(sql)
+        .bind(server_id)
+        .fetch_all(db)
+        .await
+        .map_err(wrap("failed to get roles by server"))?;
     rows.iter().map(Role::from_row).collect()
 }
 
@@ -241,7 +253,8 @@ pub async fn member_roles(
         .bind(user_id)
         .bind(server_id)
         .fetch_all(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to get roles by user and server"))?;
     rows.iter().map(Role::from_row).collect()
 }
 
@@ -259,6 +272,7 @@ pub async fn overrides_by_roles(
     .bind(role_ids)
     .fetch_all(db)
     .await
+    .map_err(wrap("failed to get channel permissions by roles"))
 }
 
 // ---------------------------------------------------------------- categories and channels
@@ -301,7 +315,11 @@ pub async fn categories_by_server(
         epoch_micros!("created_at"),
         " FROM categories WHERE server_id = $1 ORDER BY position ASC"
     );
-    let rows = sqlx::query(sql).bind(server_id).fetch_all(db).await?;
+    let rows = sqlx::query(sql)
+        .bind(server_id)
+        .fetch_all(db)
+        .await
+        .map_err(wrap("failed to get categories by server"))?;
     rows.iter().map(category_row).collect()
 }
 
@@ -322,7 +340,11 @@ pub async fn category_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<
         epoch_micros!("created_at"),
         " FROM categories WHERE id = $1"
     );
-    let row = sqlx::query(sql).bind(id).fetch_optional(db).await?;
+    let row = sqlx::query(sql)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(wrap("failed to get category by id"))?;
     row.as_ref().map(category_row).transpose()
 }
 
@@ -332,6 +354,7 @@ pub async fn category_max_position(db: &mut PgConnection, server_id: &str) -> Db
         .bind(server_id)
         .fetch_one(db)
         .await
+        .map_err(wrap("failed to get max category position"))
 }
 
 /// sqliteCategoryRepo.Create, with its best-effort read-back of the
@@ -343,7 +366,8 @@ pub async fn create_category(db: &mut PgConnection, category: &mut Category) -> 
         .bind(&category.name)
         .bind(category.position)
         .execute(&mut *db)
-        .await?;
+        .await
+        .map_err(wrap("failed to create category"))?;
     let sql = concat!(
         "SELECT ",
         epoch_micros!("created_at"),
@@ -364,7 +388,8 @@ pub async fn rename_category(db: &mut PgConnection, id: &str, name: &str) -> DbR
         .bind(name)
         .bind(id)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to update category"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -373,7 +398,8 @@ pub async fn delete_category(db: &mut PgConnection, id: &str) -> DbResult<bool> 
     let done = sqlx::query("DELETE FROM categories WHERE id = $1")
         .bind(id)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete category"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -390,7 +416,11 @@ pub async fn category_positions(
             .bind(item.position)
             .bind(&item.id)
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(wrap(format!(
+                "failed to update position for category {}",
+                item.id
+            )))?;
         if done.rows_affected() == 0 {
             return Ok(Some(item.id.clone()));
         }
@@ -463,7 +493,11 @@ pub async fn channels_by_server(db: &mut PgConnection, server_id: &str) -> DbRes
         epoch_micros!("archived_at"),
         " FROM channels WHERE server_id = $1 AND type <> 'thread' ORDER BY position ASC"
     );
-    let rows = sqlx::query(sql).bind(server_id).fetch_all(db).await?;
+    let rows = sqlx::query(sql)
+        .bind(server_id)
+        .fetch_all(db)
+        .await
+        .map_err(wrap("failed to get channels by server"))?;
     rows.iter().map(channel_row).collect()
 }
 
@@ -495,7 +529,11 @@ pub async fn channel_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<C
         epoch_micros!("archived_at"),
         " FROM channels WHERE id = $1"
     );
-    let row = sqlx::query(sql).bind(id).fetch_optional(db).await?;
+    let row = sqlx::query(sql)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(wrap("failed to get channel by id"))?;
     row.as_ref().map(channel_row).transpose()
 }
 
@@ -506,6 +544,7 @@ pub async fn channel_max_position(db: &mut PgConnection, category_id: &str) -> D
         .bind(category_id)
         .fetch_one(db)
         .await
+        .map_err(wrap("failed to get max channel position"))
 }
 
 /// sqliteChannelRepo.Create, with the best-effort created_at read-back.
@@ -527,7 +566,7 @@ pub async fn create_channel(db: &mut PgConnection, channel: &mut Channel) -> DbR
     .bind(&channel.parent_channel_id)
     .bind(&channel.starter_message_id)
     .execute(&mut *db)
-    .await?;
+    .await.map_err(wrap("failed to create channel"))?;
     let sql = concat!(
         "SELECT ",
         epoch_micros!("created_at"),
@@ -552,7 +591,8 @@ pub async fn update_channel(db: &mut PgConnection, channel: &Channel) -> DbResul
             .bind(&channel.category_id)
             .bind(&channel.id)
             .execute(db)
-            .await?;
+            .await
+            .map_err(wrap("failed to update channel"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -563,7 +603,7 @@ pub async fn channel_file_urls(db: &mut PgConnection, channel_id: &str) -> DbRes
     )
     .bind(channel_id)
     .fetch_all(db)
-    .await
+    .await.map_err(wrap("failed to get file urls by channel id"))
 }
 
 /// sqliteChannelRepo.Delete: saved references and the entrance switch
@@ -572,15 +612,17 @@ pub async fn delete_channel(db: &mut PgConnection, id: &str) -> DbResult<bool> {
     sqlx::query("DELETE FROM saved_messages WHERE message_id IN (SELECT id FROM messages WHERE channel_id = $1)")
         .bind(id)
         .execute(&mut *db)
-        .await?;
+        .await.map_err(wrap("failed to delete saved references for channel"))?;
     sqlx::query("DELETE FROM channel_entrance_disabled WHERE channel_id = $1")
         .bind(id)
         .execute(&mut *db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete entrance settings for channel"))?;
     let done = sqlx::query("DELETE FROM channels WHERE id = $1")
         .bind(id)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete channel"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -589,11 +631,13 @@ pub async fn delete_channel_notifications(db: &mut PgConnection, channel_id: &st
     sqlx::query("DELETE FROM channel_message_notification_jobs WHERE channel_id = $1")
         .bind(channel_id)
         .execute(&mut *db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete channel notification jobs"))?;
     sqlx::query("DELETE FROM notifications WHERE channel_id = $1")
         .bind(channel_id)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete notifications for channel"))?;
     Ok(())
 }
 
@@ -614,15 +658,21 @@ pub async fn channel_positions(
                     .bind((!cat.is_empty()).then_some(cat.as_str()))
                     .bind(&item.id)
                     .execute(&mut *tx)
-                    .await?
+                    .await
+                    .map_err(wrap(format!(
+                        "failed to update position for channel {}",
+                        item.id
+                    )))?
             }
-            None => {
-                sqlx::query("UPDATE channels SET position = $1 WHERE id = $2")
-                    .bind(item.position)
-                    .bind(&item.id)
-                    .execute(&mut *tx)
-                    .await?
-            }
+            None => sqlx::query("UPDATE channels SET position = $1 WHERE id = $2")
+                .bind(item.position)
+                .bind(&item.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(wrap(format!(
+                    "failed to update position for channel {}",
+                    item.id
+                )))?,
         };
         if done.rows_affected() == 0 {
             return Ok(Some(item.id.clone()));
@@ -657,7 +707,7 @@ pub async fn create_role(db: &mut PgConnection, role: &mut Role) -> DbResult<()>
     .bind(i64::from(role.is_owner))
     .bind(i64::from(role.mentionable))
     .execute(&mut *db)
-    .await?;
+    .await.map_err(wrap("failed to create role"))?;
     let sql = concat!(
         "SELECT ",
         epoch_micros!("created_at"),
@@ -677,7 +727,8 @@ pub async fn delete_role(db: &mut PgConnection, id: &str) -> DbResult<bool> {
     let done = sqlx::query("DELETE FROM roles WHERE id = $1 AND is_default = 0")
         .bind(id)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete role"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -694,7 +745,11 @@ pub async fn role_positions(
             .bind(item.position)
             .bind(&item.id)
             .execute(&mut *tx)
-            .await?;
+            .await
+            .map_err(wrap(format!(
+                "failed to update position for role {}",
+                item.id
+            )))?;
         if done.rows_affected() == 0 {
             return Ok(Some(item.id.clone()));
         }

@@ -257,7 +257,7 @@ impl Servers {
     ) -> ServersResult<repo::Server> {
         repo::server_by_id(db, server_id)
             .await
-            .map_err(|e| fail(format!("failed to get server: {e}", e = err_text(&e))))?
+            .map_err(internal)?
             .ok_or_else(|| GoError::bare(Sentinel::NotFound))
     }
 
@@ -271,7 +271,7 @@ impl Servers {
         let mut conn = self.pool.acquire().await.map_err(internal)?;
         let mut tx = conn.begin().await.map_err(|e| {
             fail(format!(
-                "failed to update server positions: {e}",
+                "failed to update server positions: failed to begin transaction: {e}",
                 e = err_text(&e)
             ))
         })?;
@@ -286,7 +286,7 @@ impl Servers {
             .await
             .map_err(|e| {
                 fail(format!(
-                    "failed to update position for server {}: {e}",
+                    "failed to update server positions: failed to update position for server {}: {e}",
                     item.id,
                     e = err_text(&e)
                 ))
@@ -294,7 +294,7 @@ impl Servers {
         }
         tx.commit().await.map_err(|e| {
             fail(format!(
-                "failed to commit position update: {e}",
+                "failed to update server positions: failed to commit position update: {e}",
                 e = err_text(&e)
             ))
         })?;
@@ -376,16 +376,13 @@ impl Servers {
         let file_urls = match server_file_urls(&mut conn, server).await {
             Ok(urls) => urls,
             Err(e) => {
-                eprintln!(
-                    "ERROR service.server failed to fetch file urls before server delete: {e}"
-                );
                 crate::logx::Rec::error(
                     "service.server",
                     "failed to fetch file urls before server delete",
                 )
                 .str("server_id", server)
                 .err("err", &crate::logx::err_text(&e))
-                .forward();
+                .log();
                 Vec::new()
             }
         };
@@ -435,7 +432,7 @@ impl Servers {
         };
         let found = livekit_instance(&mut conn, &instance).await.map_err(|e| {
             fail(format!(
-                "failed to get livekit instance: {e}",
+                "failed to get livekit instance: failed to get livekit instance: {e}",
                 e = err_text(&e)
             ))
         })?;
@@ -575,7 +572,7 @@ impl Servers {
                 .await
                 .map_err(|e| {
                     fail(format!(
-                        "failed to get livekit instance: {e}",
+                        "failed to get livekit instance: failed to get livekit instance: {e}",
                         e = err_text(&e)
                     ))
                 })?;
@@ -992,14 +989,14 @@ impl Servers {
             .bind(&secret)
             .execute(&mut *conn)
             .await
-            .map_err(|e| fail(format!("failed to create livekit instance: {e}", e = err_text(&e))))?;
+            .map_err(|e| fail(format!("failed to create livekit instance: failed to create livekit instance: {e}", e = err_text(&e))))?;
             sqlx::query("SELECT created_at FROM livekit_instances WHERE id = $1")
                 .bind(&id)
                 .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| {
                     fail(format!(
-                        "failed to create livekit instance: {e}",
+                        "failed to create livekit instance: failed to create livekit instance: {e}",
                         e = err_text(&e)
                     ))
                 })?;
@@ -1007,15 +1004,12 @@ impl Servers {
         } else {
             match least_loaded_platform_instance(&mut conn).await {
                 None => {
-                    eprintln!(
-                        "WARN service.server no platform livekit instance available, creating server without voice"
-                    );
                     crate::logx::Rec::warn(
                         "service.server",
                         "no platform livekit instance available, creating server without voice",
                     )
                     .err("err", "not found")
-                    .forward();
+                    .log();
                 }
                 Some(id) => {
                     let done = sqlx::query(
@@ -1190,11 +1184,10 @@ impl Servers {
                     Ok(Some(Err(e))) | Err(e) => err_text(&e),
                     Ok(Some(Ok(_))) => unreachable!(),
                 };
-                eprintln!("ERROR service.server failed to get default role for server {server}: {why}");
                 crate::logx::Rec::error("service.server", "failed to get default role for server")
                     .str("server_id", &server)
                     .err("err", &why)
-                    .forward();
+                    .log();
                 None
             }
         };
@@ -1214,11 +1207,10 @@ impl Servers {
         crate::voice::permissions_invalidated(user).await;
         self.hub.membership_added(&server, user);
         let unmarked = |e: &sqlx::Error| {
-            eprintln!("ERROR service.server failed to mark invite used: {e}");
             crate::logx::Rec::error("service.server", "failed to mark invite used")
                 .str("server_id", &server)
                 .err("err", &crate::logx::err_text(e))
-                .forward();
+                .log();
         };
         // Without a connection both statements fail; only GetByID's error
         // is the answer (server_service_membership.go:124-131).
@@ -1241,7 +1233,7 @@ impl Servers {
                     "failed to get server: not found",
                 ));
             }
-            Err(e) => return Err(fail(format!("failed to get server: {e}", e = err_text(&e)))),
+            Err(e) => return Err(internal(e)),
         };
         let snapshot: Option<Option<i32>> = sqlx::query_scalar(
             "SELECT game_activity_audience FROM server_members WHERE server_id=$1 AND user_id=$2",

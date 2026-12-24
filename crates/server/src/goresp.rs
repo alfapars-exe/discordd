@@ -214,6 +214,9 @@ impl GoError {
 /// 500 whose text only its log record has.
 pub fn internal<E: std::fmt::Display + 'static>(context: &str, e: E) -> GoError {
     let text = crate::logx::err_text(&e);
+    if context.is_empty() {
+        return GoError::chain(Sentinel::Internal, text);
+    }
     GoError::chain(Sentinel::Internal, format!("{context}: {text}"))
 }
 

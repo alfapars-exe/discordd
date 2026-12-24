@@ -2,6 +2,7 @@
 //! attachment, mention, role-mention, reaction, notification and timeout
 //! reads and writes the message service makes. database/sql's scan rules
 //! apply: a NULL into a string, int or time.Time fails the row.
+use crate::db::wrap;
 use crate::logx::err_text;
 
 use super::{Attachment, AttachmentState, Message, PublicUser, ReactionGroup, Reference};
@@ -113,7 +114,8 @@ pub async fn message_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<M
     let row = sqlx::query(concat!(history_select!(), " WHERE m.id = $1"))
         .bind(id)
         .fetch_optional(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to get message by id"))?;
     row.as_ref().map(scan_message).transpose()
 }
 
@@ -160,7 +162,8 @@ pub async fn anchor_exists(db: &mut PgConnection, channel: &str, anchor: &str) -
     .bind(anchor)
     .bind(channel)
     .fetch_optional(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to resolve anchor message"))?;
     match row {
         None => Ok(false),
         // Go scans created_at into a string: NULL fails.
@@ -251,7 +254,8 @@ pub async fn attachments_by_messages(
     ))
     .bind(ids)
     .fetch_all(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to get attachments by message ids"))?;
     rows.iter().map(scan_attachment).collect()
 }
 
@@ -263,7 +267,8 @@ pub async fn attachments_by_message(db: &mut PgConnection, id: &str) -> DbResult
     ))
     .bind(id)
     .fetch_all(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to get attachments by message"))?;
     rows.iter().map(scan_attachment).collect()
 }
 
@@ -271,12 +276,18 @@ async fn pairs_by_messages(
     db: &mut PgConnection,
     sql: &'static str,
     ids: &[String],
+    context: &'static str,
 ) -> DbResult<HashMap<String, Vec<String>>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     if ids.is_empty() {
         return Ok(out);
     }
-    for row in sqlx::query(sql).bind(ids).fetch_all(db).await? {
+    let rows = sqlx::query(sql)
+        .bind(ids)
+        .fetch_all(db)
+        .await
+        .map_err(wrap(context))?;
+    for row in rows {
         out.entry(row.try_get(0)?)
             .or_default()
             .push(row.try_get(1)?);
@@ -293,6 +304,7 @@ pub async fn mentions_by_messages(
         db,
         "SELECT message_id, user_id FROM message_mentions WHERE message_id = ANY($1)",
         ids,
+        "failed to batch get mentions",
     )
     .await
 }
@@ -306,6 +318,7 @@ pub async fn role_mentions_by_messages(
         db,
         "SELECT message_id, role_id FROM message_role_mentions WHERE message_id = ANY($1)",
         ids,
+        "failed to batch get role mentions",
     )
     .await
 }
@@ -315,7 +328,8 @@ pub async fn mentioned_user_ids(db: &mut PgConnection, id: &str) -> DbResult<Vec
     let rows = sqlx::query("SELECT user_id FROM message_mentions WHERE message_id = $1")
         .bind(id)
         .fetch_all(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to get mentions"))?;
     rows.iter().map(|r| r.try_get(0)).collect()
 }
 
@@ -335,7 +349,8 @@ pub async fn reactions_by_messages(
     )
     .bind(ids)
     .fetch_all(db)
-    .await?;
+    .await
+    .map_err(wrap("get reactions by message ids"))?;
     for row in rows {
         let users: Option<String> = row.try_get(3)?;
         let users = required(users, "users")?;
@@ -446,7 +461,8 @@ pub async fn timeout_active(db: &mut PgConnection, server: &str, user: &str) -> 
     .bind(server)
     .bind(user)
     .fetch_optional(db)
-    .await?;
+    .await
+    .map_err(wrap("check member_timeout active"))?;
     Ok(row.is_some())
 }
 
@@ -467,7 +483,8 @@ pub async fn insert_message(db: &mut PgConnection, m: &mut Message) -> DbResult<
     .bind(&m.sender_device_id)
     .bind(&m.e2ee_metadata)
     .execute(&mut *db)
-    .await?;
+    .await
+    .map_err(wrap("failed to create message"))?;
     let created = sqlx::query(concat!(
         "SELECT ",
         epoch_micros!("created_at"),
@@ -498,14 +515,16 @@ pub async fn update_message(db: &mut PgConnection, m: &Message, edited: &str) ->
         .bind(edited)
         .bind(&m.id)
         .execute(db)
-        .await?
+        .await
+        .map_err(wrap("failed to update message"))?
     } else {
         sqlx::query("UPDATE messages SET content = $1, edited_at = $2::timestamptz WHERE id = $3")
             .bind(&m.content)
             .bind(edited)
             .bind(&m.id)
             .execute(db)
-            .await?
+            .await
+            .map_err(wrap("failed to update message"))?
     };
     Ok(done.rows_affected() > 0)
 }
@@ -556,7 +575,12 @@ pub async fn save_pairs(
         .bind(message)
         .bind(ids)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap(if table_sql == SAVE_MENTIONS {
+            "failed to save mentions"
+        } else {
+            "failed to save role mentions"
+        }))?;
     Ok(())
 }
 
@@ -569,7 +593,8 @@ pub async fn delete_mentions(db: &mut PgConnection, id: &str) -> DbResult<()> {
     sqlx::query("DELETE FROM message_mentions WHERE message_id = $1")
         .bind(id)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete mentions"))?;
     Ok(())
 }
 
@@ -577,7 +602,8 @@ pub async fn delete_role_mentions(db: &mut PgConnection, id: &str) -> DbResult<(
     sqlx::query("DELETE FROM message_role_mentions WHERE message_id = $1")
         .bind(id)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete role mentions"))?;
     Ok(())
 }
 
@@ -609,7 +635,7 @@ pub async fn insert_notification(
     .bind(message)
     .bind(&n.payload)
     .execute(db)
-    .await?;
+    .await.map_err(wrap("failed to create notification"))?;
     Ok(())
 }
 

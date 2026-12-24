@@ -337,7 +337,7 @@ impl Servers {
         .bind(channel)
         .fetch_all(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to get channel overrides: {e}", e = err_text(&e))))?;
+        .map_err(|e| fail(format!("failed to get channel overrides: failed to get channel permissions: {e}", e = err_text(&e))))?;
         let items = rows
             .iter()
             .map(|r| -> sqlx::Result<String> {
@@ -351,7 +351,7 @@ impl Servers {
             .collect::<sqlx::Result<Vec<String>>>()
             .map_err(|e| {
                 fail(format!(
-                    "failed to get channel overrides: {e}",
+                    "failed to get channel overrides: failed to get channel permissions: {e}",
                     e = err_text(&e)
                 ))
             })?;
@@ -393,7 +393,7 @@ impl Servers {
         if allow == 0 && deny == 0 {
             delete_row(&mut conn, channel, role_id).await.map_err(|e| {
                 fail(format!(
-                    "failed to reset channel override: {e}",
+                    "failed to reset channel override: failed to delete channel permission: {e}",
                     e = err_text(&e)
                 ))
             })?;
@@ -410,7 +410,7 @@ impl Servers {
         .bind(deny)
         .execute(&mut *conn)
         .await
-        .map_err(|e| fail(format!("failed to set channel override: {e}", e = err_text(&e))))?;
+        .map_err(|e| fail(format!("failed to set channel override: failed to set channel permission: {e}", e = err_text(&e))))?;
         let json = override_json(channel, role_id, allow, deny);
         self.hub
             .to_server(server, "channel_permission_update", || json.clone());
@@ -443,7 +443,7 @@ impl Servers {
             }
             Err(e) => {
                 return Err(fail(format!(
-                    "failed to delete channel override: {e}",
+                    "failed to delete channel override: failed to delete channel permission: {e}",
                     e = err_text(&e)
                 )));
             }

@@ -6,6 +6,7 @@
 //! dm_message_tx.go, postgres_search.go, the DM parts of
 //! application_game_grants.go and sqlite_notification.go. database/sql's
 //! scan rules apply: a NULL into a string, int or time.Time fails the row.
+use crate::db::wrap;
 use crate::logx::err_text;
 
 use super::{Attachment, Channel, ChannelView, DmMessage, Fail, LastMessage, Reaction, Reference};
@@ -75,7 +76,8 @@ pub async fn channel_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<C
     let row = sqlx::query(concat!(channel_select!(), " WHERE id = $1"))
         .bind(id)
         .fetch_optional(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to get DM channel"))?;
     row.as_ref().map(scan_channel).transpose()
 }
 
@@ -92,7 +94,8 @@ pub async fn channel_by_users(
     .bind(user1)
     .bind(user2)
     .fetch_optional(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to get DM channel"))?;
     row.as_ref().map(scan_channel).transpose()
 }
 
@@ -131,7 +134,7 @@ pub async fn list_channels(db: &mut PgConnection, user: &str) -> DbResult<Vec<Ch
     .bind(user)
     .bind(user)
     .fetch_all(db)
-    .await?;
+    .await.map_err(wrap("failed to list DM channels"))?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let created: Option<i64> = row.try_get(4)?;
@@ -243,7 +246,8 @@ pub async fn transition_to_pending(
         .bind(user)
         .bind(channel)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to transition DM channel to pending"))?;
     Ok(())
 }
 
@@ -253,6 +257,7 @@ pub async fn has_messages(db: &mut PgConnection, channel: &str) -> DbResult<bool
         .bind(channel)
         .fetch_one(db)
         .await
+        .map_err(wrap("failed to check DM history"))
 }
 
 /// CountMessagesBySender.
@@ -262,6 +267,7 @@ pub async fn count_by_sender(db: &mut PgConnection, channel: &str, user: &str) -
         .bind(user)
         .fetch_one(db)
         .await
+        .map_err(wrap("failed to count messages"))
 }
 
 /// SetE2EEEnabled: false is pkg.ErrNotFound.
@@ -270,7 +276,8 @@ pub async fn set_e2ee(db: &mut PgConnection, channel: &str, enabled: bool) -> Db
         .bind(i64::from(enabled))
         .bind(channel)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to update DM E2EE"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -496,7 +503,8 @@ pub async fn message_by_id(db: &mut PgConnection, id: &str) -> DbResult<Option<D
     let row = sqlx::query(concat!(history_select!(), " WHERE m.id = $1"))
         .bind(id)
         .fetch_optional(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to get DM message"))?;
     row.as_ref().map(scan_message).transpose()
 }
 
@@ -515,7 +523,8 @@ pub async fn history_before(
         .bind(channel)
         .bind(limit)
         .fetch_all(db)
-        .await?
+        .await
+        .map_err(wrap("failed to get DM messages"))?
     } else {
         sqlx::query(concat!(
             history_select!(),
@@ -528,7 +537,7 @@ pub async fn history_before(
         .bind(channel)
         .bind(limit)
         .fetch_all(db)
-        .await?
+        .await.map_err(wrap("failed to get DM messages"))?
     };
     scan_all(rows)
 }
@@ -541,7 +550,8 @@ pub async fn anchor_exists(db: &mut PgConnection, channel: &str, anchor: &str) -
     .bind(anchor)
     .bind(channel)
     .fetch_optional(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to resolve anchor DM message"))?;
     match set {
         None => Ok(false),
         Some(true) => Ok(true),
@@ -570,7 +580,7 @@ pub async fn history_around(
     .bind(channel)
     .bind(half + 1)
     .fetch_all(&mut *db)
-    .await?;
+    .await.map_err(wrap("failed to get DM messages"))?;
     let older = scan_all(older)?;
     let newer = sqlx::query(concat!(
         history_select!(),
@@ -583,7 +593,7 @@ pub async fn history_around(
     .bind(channel)
     .bind(half + 2)
     .fetch_all(db)
-    .await?;
+    .await.map_err(wrap("failed to get DM messages"))?;
     Ok((older, scan_all(newer)?))
 }
 
@@ -605,7 +615,7 @@ pub async fn history_after(
     .bind(channel)
     .bind(limit)
     .fetch_all(db)
-    .await?;
+    .await.map_err(wrap("failed to get DM messages"))?;
     scan_all(rows)
 }
 
@@ -617,7 +627,8 @@ pub async fn pinned(db: &mut PgConnection, channel: &str) -> DbResult<Vec<DmMess
     ))
     .bind(channel)
     .fetch_all(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to get pinned DM messages"))?;
     scan_all(rows)
 }
 
@@ -662,7 +673,11 @@ pub async fn search(
     for t in &terms {
         count = count.bind(t.clone());
     }
-    let total: i64 = count.bind(channel).fetch_one(&mut *db).await?;
+    let total: i64 = count
+        .bind(channel)
+        .fetch_one(&mut *db)
+        .await
+        .map_err(wrap("failed to count DM search results"))?;
     if total == 0 {
         return Ok((Vec::new(), 0));
     }
@@ -682,7 +697,8 @@ pub async fn search(
         .bind(limit)
         .bind(offset)
         .fetch_all(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to search DM messages"))?;
     Ok((scan_all(rows)?, total))
 }
 
@@ -703,7 +719,8 @@ pub async fn attachments_by_messages(
     ))
     .bind(ids)
     .fetch_all(db)
-    .await?;
+    .await
+    .map_err(wrap("get DM attachments by message ids"))?;
     for row in rows {
         let created: Option<i64> = row.try_get(6)?;
         let a = Attachment {
@@ -730,7 +747,8 @@ pub async fn attachment_exists(db: &mut PgConnection, url: &str) -> DbResult<boo
     ))
     .bind(url)
     .fetch_optional(db)
-    .await?;
+    .await
+    .map_err(wrap("get DM attachment by file_url"))?;
     match row {
         None => Ok(false),
         Some(r) => {
@@ -769,7 +787,8 @@ pub async fn reactions_by_messages(
     )
     .bind(ids)
     .fetch_all(db)
-    .await?;
+    .await
+    .map_err(wrap("get DM reactions by message ids"))?;
     for row in rows {
         let id: String = row.try_get(0)?;
         out.entry(id).or_default().push(scan_reaction(&row, 1)?);
@@ -785,7 +804,8 @@ pub async fn reactions_by_message(db: &mut PgConnection, id: &str) -> DbResult<V
     )
     .bind(id)
     .fetch_all(db)
-    .await?;
+    .await
+    .map_err(wrap("get DM reactions by message"))?;
     rows.iter().map(|r| scan_reaction(r, 0)).collect()
 }
 
@@ -803,7 +823,8 @@ pub async fn remove_reaction(
     .bind(user)
     .bind(emoji)
     .execute(db)
-    .await?;
+    .await
+    .map_err(wrap("remove DM reaction"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -848,7 +869,8 @@ pub async fn pin_as(db: &mut PgConnection, actor: &str, message: &str) -> Result
     let done = sqlx::query("UPDATE dm_messages SET is_pinned = 1 WHERE id = $1")
         .bind(message)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(wrap("failed to pin DM message"))?;
     if done.rows_affected() == 0 {
         return Err(Fail::Go(GoError::new(
             Sentinel::NotFound,
@@ -864,7 +886,8 @@ pub async fn unpin(db: &mut PgConnection, message: &str) -> Result<(), Fail> {
     let done = sqlx::query("UPDATE dm_messages SET is_pinned = 0 WHERE id = $1")
         .bind(message)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to unpin DM message"))?;
     if done.rows_affected() == 0 {
         return Err(Fail::Go(GoError::new(
             Sentinel::NotFound,
@@ -1261,7 +1284,7 @@ pub async fn increment_unread(db: &mut PgConnection, user: &str, channel: &str) 
     .bind(user)
     .bind(channel)
     .execute(db)
-    .await?;
+    .await.map_err(wrap("failed to increment DM unread count"))?;
     Ok(())
 }
 
@@ -1393,7 +1416,7 @@ pub async fn create_request_notification(
     .bind(channel)
     .bind("{}")
     .execute(db)
-    .await?;
+    .await.map_err(wrap("failed to create notification"))?;
     Ok(())
 }
 
@@ -1431,7 +1454,8 @@ pub async fn create_dm_message_notification(
     .bind(user)
     .bind(actor)
     .execute(&mut *db)
-    .await?;
+    .await
+    .map_err(wrap("create DM notification"))?;
     if done.rows_affected() == 0 {
         return Ok(false);
     }
@@ -1529,7 +1553,7 @@ pub async fn create_reaction_notification(
     .bind(message)
     .bind(payload)
     .execute(db)
-    .await?;
+    .await.map_err(wrap("notification create reaction"))?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -1571,22 +1595,25 @@ pub async fn set_flag(
     column: Flag,
     value: bool,
 ) -> DbResult<()> {
-    let sql = match column {
-        Flag::Hidden => {
+    let (sql, context) = match column {
+        Flag::Hidden => (
             "INSERT INTO user_dm_settings (user_id, dm_channel_id, is_hidden) VALUES ($1, $2, $3) \
-             ON CONFLICT(user_id, dm_channel_id) DO UPDATE SET is_hidden = excluded.is_hidden"
-        }
-        Flag::Pinned => {
+             ON CONFLICT(user_id, dm_channel_id) DO UPDATE SET is_hidden = excluded.is_hidden",
+            "failed to set DM hidden",
+        ),
+        Flag::Pinned => (
             "INSERT INTO user_dm_settings (user_id, dm_channel_id, is_pinned) VALUES ($1, $2, $3) \
-             ON CONFLICT(user_id, dm_channel_id) DO UPDATE SET is_pinned = excluded.is_pinned"
-        }
+             ON CONFLICT(user_id, dm_channel_id) DO UPDATE SET is_pinned = excluded.is_pinned",
+            "failed to set DM pinned",
+        ),
     };
     sqlx::query(sql)
         .bind(user)
         .bind(channel)
         .bind(i64::from(value))
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap(context))?;
     Ok(())
 }
 
@@ -1624,7 +1651,7 @@ pub async fn set_muted_until(
     .bind(channel)
     .bind(until)
     .execute(db)
-    .await?;
+    .await.map_err(wrap("failed to set DM muted"))?;
     Ok(())
 }
 
@@ -1636,7 +1663,8 @@ pub async fn delete_mute(db: &mut PgConnection, user: &str, channel: &str) -> Db
     .bind(user)
     .bind(channel)
     .execute(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to delete DM mute"))?;
     Ok(())
 }
 
@@ -1648,6 +1676,7 @@ pub async fn pinned_channel_ids(db: &mut PgConnection, user: &str) -> DbResult<V
     .bind(user)
     .fetch_all(db)
     .await
+    .map_err(wrap("failed to get pinned DM channel ids"))
 }
 
 /// GetMutedChannelIDs.
@@ -1659,6 +1688,7 @@ pub async fn muted_channel_ids(db: &mut PgConnection, user: &str) -> DbResult<Ve
     .bind(user)
     .fetch_all(db)
     .await
+    .map_err(wrap("failed to get muted DM channel ids"))
 }
 
 // -------------------------------------------------------------------- tests

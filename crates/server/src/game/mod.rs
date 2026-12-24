@@ -101,12 +101,17 @@ impl Cx {
     async fn read<T>(&self, work: impl Future<Output = Result<T, GoError>>) -> Result<T, GoError> {
         match self.until {
             None => work.await,
-            Some(_) if self.err() => Err(GoError::bare(Sentinel::Internal)),
+            Some(_) if self.err() => Err(deadline()),
             Some(until) => tokio::time::timeout_at(until, work)
                 .await
-                .unwrap_or_else(|_| Err(GoError::bare(Sentinel::Internal))),
+                .unwrap_or_else(|_| Err(deadline())),
         }
     }
+}
+
+/// context.DeadlineExceeded.
+fn deadline() -> GoError {
+    GoError::chain(Sentinel::Internal, "context deadline exceeded")
 }
 
 /// targetLocks: 64 FNV-32a stripes that serialize one target's updates,

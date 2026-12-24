@@ -329,7 +329,7 @@ pub fn assign(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                     .bind(&user_id)
                     .fetch_one(pool)
                     .await
-                    .map_err(|e| internal("assign badge count", e))?;
+                    .map_err(|e| internal("assign badge count: count user badges", e))?;
             if count >= MAX_PER_USER {
                 return Err(GoError::new(
                     Sentinel::BadRequest,
@@ -406,10 +406,16 @@ pub fn unassign(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
             }
             // sql.ErrNoRows carries no sentinel: 500.
             Ok(_) => goresp::error(
-                &internal("unassign badge", "sql: no rows in result set"),
+                &internal(
+                    "unassign badge: unassign badge",
+                    "sql: no rows in result set",
+                ),
                 &ctx.request_id,
             ),
-            Err(e) => goresp::error(&internal("unassign badge", e), &ctx.request_id),
+            Err(e) => goresp::error(
+                &internal("unassign badge: unassign badge", e),
+                &ctx.request_id,
+            ),
         }
     })
 }

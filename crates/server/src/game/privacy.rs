@@ -4,14 +4,14 @@
 //! denial for the activity service; the join policy propagates it.
 
 use crate::gojson::{self, Value};
-use crate::goresp::{GoError, Sentinel};
+use crate::goresp::{GoError, Sentinel, Wrap};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 
 pub type PResult<T> = Result<T, GoError>;
 
-fn internal<E>(_: E) -> GoError {
-    GoError::bare(Sentinel::Internal)
+fn internal(detail: &str) -> GoError {
+    GoError::chain(Sentinel::Internal, detail)
 }
 
 /// gameActivityPrivacySettings.
@@ -127,16 +127,20 @@ pub async fn preferences(pool: &PgPool, user: &str) -> PResult<String> {
             .bind(user)
             .fetch_optional(pool)
             .await
-            .map_err(internal)?;
+            .wrap("read preferences")?;
     match stored {
         None => Ok("{}".into()),
-        Some(s) => crate::users::prefs::filter(s.as_bytes()).ok_or_else(|| internal(())),
+        Some(s) => crate::users::prefs::filter(s.as_bytes())
+            .ok_or_else(|| internal("read preferences: invalid stored preferences")),
     }
 }
 
 async fn settings(pool: &PgPool, user: &str) -> PResult<Settings> {
-    let data = preferences(pool, user).await?;
-    read_settings(data.as_bytes()).ok_or_else(|| internal(()))
+    let data = preferences(pool, user)
+        .await
+        .wrap("game activity privacy: read preferences")?;
+    read_settings(data.as_bytes())
+        .ok_or_else(|| internal("game activity privacy: decode preferences: invalid settings"))
 }
 
 /// sqliteFriendshipRepo.IsBlocked.
@@ -149,7 +153,7 @@ pub async fn is_blocked(pool: &PgPool, a: &str, b: &str) -> PResult<bool> {
     .bind(b)
     .fetch_one(pool)
     .await
-    .map_err(internal)
+    .wrap("friendship is blocked check")
 }
 
 /// sqliteFriendshipRepo.GetByPair: the status of the pair's row (a block
@@ -165,7 +169,7 @@ pub async fn friendship_status(pool: &PgPool, a: &str, b: &str) -> PResult<Optio
     .bind(b)
     .fetch_optional(pool)
     .await
-    .map_err(internal)
+    .wrap("friendship get by pair")
 }
 
 /// sqliteFriendshipRepo.ListFriends' user ids (accepted, both directions).
@@ -180,7 +184,7 @@ pub async fn accepted_friends(pool: &PgPool, user: &str) -> PResult<Vec<String>>
     .bind(user)
     .fetch_all(pool)
     .await
-    .map_err(internal)
+    .wrap("friendship list friends")
 }
 
 /// GetUserServers' ids, in its order.
@@ -192,7 +196,7 @@ pub async fn user_servers(pool: &PgPool, user: &str) -> PResult<Vec<String>> {
     .bind(user)
     .fetch_all(pool)
     .await
-    .map_err(internal)
+    .wrap("failed to get user servers")
 }
 
 /// ListMemberIDs.
@@ -201,7 +205,7 @@ pub async fn member_ids(pool: &PgPool, server: &str) -> PResult<Vec<String>> {
         .bind(server)
         .fetch_all(pool)
         .await
-        .map_err(internal)
+        .wrap("failed to list member ids")
 }
 
 /// IsMember.
@@ -213,7 +217,7 @@ pub async fn is_member(pool: &PgPool, server: &str, user: &str) -> PResult<bool>
     .bind(user)
     .fetch_optional(pool)
     .await
-    .map_err(internal)?;
+    .wrap("failed to check server membership")?;
     Ok(row.is_some())
 }
 
@@ -227,7 +231,7 @@ pub async fn is_banned(pool: &PgPool, server: &str, user: &str) -> PResult<bool>
     .bind(user)
     .fetch_optional(pool)
     .await
-    .map_err(internal)?;
+    .wrap("failed to check ban existence")?;
     Ok(row.is_some())
 }
 
@@ -241,7 +245,7 @@ async fn member_audience(pool: &PgPool, server: &str, user: &str) -> PResult<Opt
     .bind(user)
     .fetch_optional(pool)
     .await
-    .map_err(internal)?;
+    .wrap("failed to read member game activity snapshot")?;
     match row {
         None => Err(GoError::bare(Sentinel::NotFound)),
         Some(v) => Ok(v.map(|n| n == 1)),
@@ -251,7 +255,9 @@ async fn member_audience(pool: &PgPool, server: &str, user: &str) -> PResult<Opt
 /// gameActivityPrivacyPolicy.CanView.
 pub async fn can_view(pool: &PgPool, viewer: &str, target: &str, server: &str) -> PResult<bool> {
     if viewer.is_empty() || target.is_empty() {
-        return Err(internal(()));
+        return Err(internal(
+            "game activity privacy: viewer and target IDs are required",
+        ));
     }
     if viewer == target {
         return Ok(true);
@@ -263,33 +269,49 @@ pub async fn can_view(pool: &PgPool, viewer: &str, target: &str, server: &str) -
     if !crate::hub::publish::is_visible_online(target) {
         return Ok(false);
     }
-    if is_blocked(pool, viewer, target).await? {
+    if is_blocked(pool, viewer, target)
+        .await
+        .wrap("game activity privacy: check blocks")?
+    {
         return Ok(false);
     }
-    let friendship = friendship_status(pool, viewer, target).await?;
+    let friendship = friendship_status(pool, viewer, target)
+        .await
+        .wrap("game activity privacy: read friendship")?;
     if server.is_empty() {
         return Ok(friendship.as_deref() == Some("accepted"));
     }
-    let viewer_member = is_member(pool, server, viewer).await?;
-    let target_member = is_member(pool, server, target).await?;
+    let viewer_member = is_member(pool, server, viewer)
+        .await
+        .wrap("game activity privacy: check viewer server membership")?;
+    let target_member = is_member(pool, server, target)
+        .await
+        .wrap("game activity privacy: check target server membership")?;
     if !viewer_member || !target_member {
         return Ok(false);
     }
-    let viewer_banned = is_banned(pool, server, viewer).await?;
-    let target_banned = is_banned(pool, server, target).await?;
+    let viewer_banned = is_banned(pool, server, viewer)
+        .await
+        .wrap("game activity privacy: check viewer server ban")?;
+    let target_banned = is_banned(pool, server, target)
+        .await
+        .wrap("game activity privacy: check target server ban")?;
     if viewer_banned || target_banned {
         return Ok(false);
     }
     if let Some(v) = settings.server_overrides.get(server) {
         return Ok(*v);
     }
-    Ok(member_audience(pool, server, target).await? == Some(true))
+    Ok(member_audience(pool, server, target)
+        .await
+        .wrap("game activity privacy: read membership audience snapshot")?
+        == Some(true))
 }
 
 /// gameActivityPrivacyPolicy.CanPublish: opted in and visibly online.
 pub async fn can_publish(pool: &PgPool, target: &str) -> PResult<bool> {
     if target.is_empty() {
-        return Err(internal(()));
+        return Err(internal("game activity privacy: target ID is required"));
     }
     let settings = settings(pool, target).await?;
     if !settings.share {

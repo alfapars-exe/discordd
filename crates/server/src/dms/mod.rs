@@ -95,10 +95,10 @@ impl From<GoError> for Fail {
 
 impl Fail {
     /// The error as Go returns it unwrapped.
-    fn bare(self, context: &str) -> GoError {
+    fn bare(self) -> GoError {
         match self {
             Fail::Go(g) => g,
-            Fail::Db(e) => internal(context, e),
+            Fail::Db(e) => internal("", e),
         }
     }
 

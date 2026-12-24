@@ -19,7 +19,6 @@ fn bare(ctx: &Ctx, s: Sentinel) -> Response<Body> {
 /// user as stored and the account's lifecycle. The user and the session.
 async fn identity(app: &App, authorization: &[u8]) -> Result<(String, String), GoError> {
     let unauthorized = || GoError::bare(Sentinel::Unauthorized);
-    let internal = |_| GoError::bare(Sentinel::Internal);
     let Some(token) = authorization.strip_prefix(b"Bearer ") else {
         return Err(unauthorized());
     };
@@ -40,10 +39,10 @@ async fn identity(app: &App, authorization: &[u8]) -> Result<(String, String), G
             _ => GoError::bare(Sentinel::Internal),
         });
     }
-    let mut conn = app.media.pool.acquire().await.map_err(internal)?;
+    let mut conn = app.media.pool.acquire().await.map_err(GoError::from)?;
     let Some(user) = crate::auth::repo::user_by_id(&mut conn, &claims.user_id)
         .await
-        .map_err(internal)?
+        .map_err(GoError::from)?
     else {
         return Err(GoError::bare(Sentinel::NotFound));
     };
@@ -56,7 +55,7 @@ async fn identity(app: &App, authorization: &[u8]) -> Result<(String, String), G
     .bind(&user.id)
     .fetch_optional(&mut *conn)
     .await
-    .map_err(internal)?;
+    .map_err(GoError::from)?;
     match row {
         Some(None) => Ok((user.id, claims.session_id)),
         Some(Some(_)) => Err(unauthorized()),

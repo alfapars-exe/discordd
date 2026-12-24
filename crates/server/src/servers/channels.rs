@@ -169,7 +169,7 @@ impl Servers {
         }
         let max = repo::channel_max_position(&mut conn, &req.category_id)
             .await
-            .map_err(internal)?;
+            .map_err(|e| crate::goresp::internal("failed to get max position", e))?;
         let mut channel = Channel {
             id: crate::auth::repo::random_hex(8),
             server_id: server_id.to_string(),
@@ -187,7 +187,7 @@ impl Servers {
         };
         repo::create_channel(&mut conn, &mut channel)
             .await
-            .map_err(internal)?;
+            .map_err(|e| crate::goresp::internal("failed to create channel", e))?;
         self.hub
             .to_server(server_id, "channel_create", || "null".to_string());
         self.audit_event(
@@ -284,14 +284,24 @@ impl Servers {
                 "audit channel cannot be deleted",
             ));
         }
-        let file_urls = repo::channel_file_urls(&mut conn, id).await.unwrap_or_else(|e| {
-            eprintln!("ERROR service.channel failed to fetch file urls before channel delete channel_id={id} err={e}");
-            crate::logx::Rec::error("service.channel", "failed to fetch file urls before channel delete")
+        let file_urls = repo::channel_file_urls(&mut conn, id)
+            .await
+            .unwrap_or_else(|e| {
+                crate::logx::Rec::error(
+                    "service.channel",
+                    "failed to fetch file urls before channel delete",
+                )
                 .str("channel_id", id)
-                .err("err", &format!("failed to get file urls by channel id: {}", crate::logx::err_text(&e)))
-                .forward();
-            Vec::new()
-        });
+                .err(
+                    "err",
+                    &format!(
+                        "failed to get file urls by channel id: {}",
+                        crate::logx::err_text(&e)
+                    ),
+                )
+                .log();
+                Vec::new()
+            });
         if !repo::delete_channel(&mut conn, id)
             .await
             .map_err(internal)?
@@ -302,16 +312,13 @@ impl Servers {
             self.hub.voice_channel_deleted(server_id, id);
         }
         if let Err(e) = repo::delete_channel_notifications(&mut conn, id).await {
-            eprintln!(
-                "ERROR service.channel failed to delete notifications for channel channel_id={id} err={e}"
-            );
             crate::logx::Rec::error(
                 "service.channel",
                 "failed to delete notifications for channel",
             )
             .str("channel_id", id)
             .err("err", &crate::logx::err_text(&e))
-            .forward();
+            .log();
         }
         crate::uploads::remove_files_by_url(&self.upload_dir, &file_urls).await;
         self.hub.to_server(server_id, "channel_delete", || {
@@ -344,7 +351,7 @@ impl Servers {
             }
             if let Some(missing) = repo::channel_positions(&mut conn, items)
                 .await
-                .map_err(internal)?
+                .map_err(|e| crate::goresp::internal("failed to update channel positions", e))?
             {
                 return Err(GoError::chain(
                     Sentinel::NotFound,

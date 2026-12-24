@@ -13,7 +13,7 @@ pub mod repo;
 
 use crate::auth::repo::{user_by_id, user_by_username};
 use crate::auth::user::User;
-use crate::goresp::{GoError, Obj, Sentinel};
+use crate::goresp::{GoError, Obj, Sentinel, Wrap};
 use crate::gotime::{now_nanos, rfc3339_nano, rfc3339_nanos};
 use crate::hub::Hub;
 use crate::notifications::push as notify;
@@ -286,7 +286,6 @@ impl Social {
                     "failed to create notification: {}",
                     crate::logx::err_text(&e)
                 );
-                eprintln!("ERROR failed to write friend_request notification: {err}");
                 crate::logx::Rec::error(
                     "service.friendship",
                     "failed to write friend_request notification",
@@ -294,26 +293,53 @@ impl Social {
                 .str("target_id", &target.id)
                 .str("friendship_id", &friendship.id)
                 .err("err", &err)
-                .forward();
+                .log();
             }
         }
         result.to_json()
     }
 
-    /// checkRequestPolicy with RepositoryFriendRequestPolicy.CanSend.
+    /// checkRequestPolicy.
     async fn check_request_policy(
         &self,
         conn: &mut PgConnection,
         sender: &str,
         target: &str,
     ) -> SocialResult<()> {
-        let invalid = |_| GoError::bare(Sentinel::Internal);
-        let raw = repo::preferences_raw(conn, target).await?;
-        let Some(rules) = policy::friend_request_rules(&raw).map_err(invalid)? else {
+        if self
+            .may_request(conn, sender, target)
+            .await
+            .wrap("failed to evaluate friend request policy")?
+        {
             return Ok(());
+        }
+        Err(err(
+            Sentinel::Forbidden,
+            "this user is not accepting friend requests from you",
+        ))
+    }
+
+    /// RepositoryFriendRequestPolicy.CanSend.
+    async fn may_request(
+        &self,
+        conn: &mut PgConnection,
+        sender: &str,
+        target: &str,
+    ) -> SocialResult<bool> {
+        let invalid = |what: &str| {
+            GoError::new(
+                Sentinel::Internal,
+                format!("invalid stored {what} preferences"),
+            )
+        };
+        let raw = repo::preferences_raw(conn, target).await?;
+        let Some(rules) =
+            policy::friend_request_rules(&raw).map_err(|_| invalid("friend-request"))?
+        else {
+            return Ok(true);
         };
         if rules.everyone {
-            return Ok(());
+            return Ok(true);
         }
         if rules.mutual {
             for friend in repo::list_friends(conn, target).await? {
@@ -321,22 +347,19 @@ impl Social {
                     .await?
                     .is_some_and(|f| f.status == "accepted")
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
         if rules.server {
-            let prefs = policy::server_dm_prefs(&raw).map_err(invalid)?;
+            let prefs = policy::server_dm_prefs(&raw).map_err(|_| invalid("server-DM"))?;
             let sender_servers = repo::member_server_ids(conn, sender).await?;
             let target_servers = repo::member_server_ids(conn, target).await?;
             if policy::shared_allowed_server(&sender_servers, &target_servers, &prefs) {
-                return Ok(());
+                return Ok(true);
             }
         }
-        Err(err(
-            Sentinel::Forbidden,
-            "this user is not accepting friend requests from you",
-        ))
+        Ok(false)
     }
 
     /// enqueueFriendshipEmail: failures are logged, never returned. It has
@@ -349,11 +372,13 @@ impl Social {
             repo::enqueue_friend_email(&mut conn, user, friendship_id, event, subject, body).await
         };
         let limit = std::time::Duration::from_secs(3);
-        if let Err(e) = crate::db::within(limit, sqlx::Error::PoolTimedOut, work).await {
-            eprintln!("ERROR failed to enqueue friendship email event={event}: {e}");
+        if crate::db::within(limit, sqlx::Error::PoolTimedOut, work)
+            .await
+            .is_err()
+        {
             crate::logx::Rec::error("service.friendship", "failed to enqueue friendship email")
                 .str("event", event)
-                .forward();
+                .log();
         }
     }
 
@@ -428,7 +453,6 @@ impl Social {
         match repo::mark_request_read(conn, user, "friend_request", "actor_id", actor).await {
             Ok(ids) => notify::settle(conn, user, &ids).await,
             Err(e) => {
-                eprintln!("ERROR failed to mark request notifications as read: {e}");
                 mark_read_failed(user, &e);
             }
         }
@@ -461,7 +485,6 @@ impl Social {
             {
                 Ok(ids) => notify::settle(conn, uid, &ids).await,
                 Err(e) => {
-                    eprintln!("ERROR failed to mark request notifications as read: {e}");
                     mark_read_failed(uid, &e);
                 }
             }
@@ -625,7 +648,7 @@ fn mark_read_failed(user: &str, e: &sqlx::Error) {
             crate::logx::db_err_text(e)
         ),
     )
-    .forward();
+    .log();
 }
 
 #[cfg(test)]

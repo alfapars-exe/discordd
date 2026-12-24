@@ -2,6 +2,7 @@
 //! rules apply: a NULL into a string, int or time.Time fails the row.
 
 use super::{Bundle, Device, OtpKey, PublicDevice, SignedPrekey};
+use crate::db::wrap;
 use crate::epoch_micros;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
@@ -39,7 +40,7 @@ pub async fn register(db: &mut PgConnection, d: &mut Device) -> DbResult<()> {
     .bind(&d.signed_prekey_sig)
     .bind(d.registration_id)
     .execute(&mut *db)
-    .await?;
+    .await.map_err(wrap("failed to register device"))?;
     let row = sqlx::query(concat!(
         "SELECT id, ",
         epoch_micros!("last_seen_at"),
@@ -99,7 +100,8 @@ pub async fn list_by_user(db: &mut PgConnection, user: &str) -> DbResult<Vec<Dev
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(user)
         .fetch_all(db)
-        .await?
+        .await
+        .map_err(wrap("failed to list devices"))?
         .iter()
         .map(scan_device)
         .collect()
@@ -116,7 +118,8 @@ pub async fn list_public_by_user(db: &mut PgConnection, user: &str) -> DbResult<
     ))
     .bind(user)
     .fetch_all(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to list public devices"))?;
     rows.iter()
         .map(|r| {
             Ok(PublicDevice {
@@ -136,7 +139,8 @@ pub async fn delete(db: &mut PgConnection, user: &str, device: &str) -> DbResult
         .bind(user)
         .bind(device)
         .execute(db)
-        .await?;
+        .await
+        .map_err(wrap("failed to delete device"))?;
     Ok(r.rows_affected() > 0)
 }
 
@@ -158,7 +162,8 @@ pub async fn update_signed_prekey(
     .bind(user)
     .bind(device)
     .execute(db)
-    .await?;
+    .await
+    .map_err(wrap("failed to update signed prekey"))?;
     Ok(r.rows_affected() > 0)
 }
 
@@ -193,6 +198,7 @@ pub async fn count_prekeys(db: &mut PgConnection, user: &str, device: &str) -> D
     .bind(device)
     .fetch_one(db)
     .await
+    .map_err(wrap("failed to count prekeys"))
 }
 
 /// ConsumePrekey: the oldest one-time prekey, deleted and returned.

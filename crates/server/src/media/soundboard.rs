@@ -143,9 +143,9 @@ impl Media {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(db("get sound"))?
+        .map_err(db(""))?
         .ok_or_else(|| GoError::new(Sentinel::NotFound, "sound not found"))?;
-        scan(&row).map_err(db("scan sound"))
+        scan(&row).map_err(db(""))
     }
 
     pub async fn sounds(&self, server: &str) -> MediaResult<String> {

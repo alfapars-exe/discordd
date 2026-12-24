@@ -303,10 +303,14 @@ async fn preferences_strict(
         .bind(users)
         .fetch_all(db)
         .await
-        .map_err(internal)?;
+        .map_err(|e| crate::goresp::internal("read preferences batch", e))?;
     for row in &rows {
-        let id: String = row.try_get(0).map_err(internal)?;
-        let raw: String = row.try_get(1).map_err(internal)?;
+        let id: String = row
+            .try_get(0)
+            .map_err(|e| crate::goresp::internal("scan preferences batch", e))?;
+        let raw: String = row
+            .try_get(1)
+            .map_err(|e| crate::goresp::internal("scan preferences batch", e))?;
         let data =
             prefs::filter(raw.as_bytes()).ok_or_else(|| fail("filter preferences batch".into()))?;
         out.insert(id, data);
@@ -493,31 +497,27 @@ impl Servers {
             .await
             .map_err(|e| {
                 fail(format!(
-                    "failed to get roles for server members: {e}",
+                    "failed to get roles for server members: failed to get roles for users: {e}",
                     e = err_text(&e)
                 ))
             })?;
         let nicks = nicknames(&mut conn, server).await.unwrap_or_else(|e| {
-            eprintln!("ERROR service.member failed to load nicknames for server server_id={server} err={e}");
             crate::logx::Rec::error("service.member", "failed to load nicknames for server")
                 .str("server_id", server)
                 .err("err", &crate::logx::err_text(&e))
-                .forward();
+                .log();
             HashMap::new()
         });
         let timeouts: HashMap<String, i64> = match active_timeouts(&mut conn, server).await {
             Ok(list) => list.into_iter().collect(),
             Err(e) => {
-                eprintln!(
-                    "ERROR service.member failed to load active timeouts for server server_id={server} err={e}"
-                );
                 crate::logx::Rec::error(
                     "service.member",
                     "failed to load active timeouts for server",
                 )
                 .str("server_id", server)
                 .err("err", &crate::logx::err_text(&e))
-                .forward();
+                .log();
                 HashMap::new()
             }
         };

@@ -14,6 +14,7 @@ pub mod personalization;
 pub mod push;
 pub mod server_events;
 
+use crate::db::wrap;
 use crate::goresp::internal;
 use crate::goresp::{GoError, Obj, Sentinel};
 use crate::gotime::{ZERO_TIME, rfc3339_nano};
@@ -99,11 +100,12 @@ impl Notifications {
             q = q.bind(before);
         }
         // Fetch limit+1 to see whether another page exists.
-        let rows = q
-            .bind(limit + 1)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| internal("failed to list notifications", e))?;
+        let rows = q.bind(limit + 1).fetch_all(&self.pool).await.map_err(|e| {
+            internal(
+                "failed to list notifications: failed to list notifications",
+                e,
+            )
+        })?;
         let has_more = rows.len() as i64 > limit;
         let mut items = Vec::new();
         for row in rows.iter().take(limit as usize) {
@@ -143,16 +145,13 @@ impl Notifications {
                 push::read(user_id, &[id.to_string()], false, unread, Some(badge))
             }
             Err(e) => {
-                eprintln!(
-                    "ERROR service.notification failed to count unread after mark-read user_id={user_id}"
-                );
                 crate::logx::Rec::error(
                     "service.notification",
                     "failed to count unread after mark-read",
                 )
                 .str("user_id", user_id)
                 .err("err", &e.message())
-                .forward();
+                .log();
             }
         }
         Ok(())
@@ -179,7 +178,7 @@ impl Notifications {
 pub async fn counts(conn: &mut PgConnection, user_id: &str) -> Result<(i64, i64), GoError> {
     unread_summary(conn, user_id)
         .await
-        .map_err(|e| internal("count notification aggregates", e))
+        .map_err(|e| internal("", e))
 }
 
 /// NotificationUnreadSummary: the unread and badge counts from one snapshot.
@@ -195,7 +194,8 @@ pub async fn unread_summary(
         .bind(GROUP_INCOMING)
         .bind(user_id)
         .fetch_one(&mut *conn)
-        .await?;
+        .await
+        .map_err(wrap("count notification aggregates"))?;
     Ok((row.try_get(0)?, row.try_get(1)?))
 }
 

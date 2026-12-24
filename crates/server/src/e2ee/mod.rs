@@ -293,15 +293,12 @@ impl E2ee {
                 &salt,
             )
         {
-            eprintln!(
-                "ERROR service.e2ee SECURITY: key backup HMAC mismatch, refusing tampered blob user_id={user}"
-            );
             crate::logx::Rec::error(
                 "service.e2ee",
                 "SECURITY: key backup HMAC mismatch, refusing tampered blob",
             )
             .str("user_id", user)
-            .forward();
+            .log();
             return Err(GoError::new(
                 Sentinel::Internal,
                 "key backup failed integrity check",
@@ -349,12 +346,7 @@ impl E2ee {
     ) -> E2eeResult<()> {
         let ch = channel_by_id(conn, channel)
             .await
-            .map_err(|e| {
-                internal(format!(
-                    "failed to get channel: failed to get channel by id: {e}",
-                    e = err_text(&e)
-                ))
-            })?
+            .map_err(|e| internal(format!("failed to get channel: {e}", e = err_text(&e))))?
             .ok_or_else(|| {
                 GoError::chain(Sentinel::NotFound, "failed to get channel: not found")
             })?;
