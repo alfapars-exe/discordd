@@ -24,8 +24,9 @@ records rest on their notes.
   warning and runs yt-dlp on its own host. Being ported. (`music.md`)
 - **The music network probe**, which only logs, and only on a Hugging Face
   Space. Being ported. (`music.md`)
-- **Sentry.** Go sends its error records to `SENTRY_DSN` (with `RELEASE`);
-  Rust ignores both and logs no warning. (`server/pkg/logx/sentry.go`)
+- **Parts of Sentry's events.** Rust reports error records to `SENTRY_DSN` as
+  Go does, without the host name, the runtime contexts and a stack trace.
+  (`logging.md`)
 - **`LIVEKIT_INSECURE_TLS`.** Deliberately not ported: Rust always verifies
   the certificate, so the metrics of a LiveKit server with a self-signed one
   cannot be read. (`w9-outbound.md`)

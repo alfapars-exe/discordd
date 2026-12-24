@@ -78,7 +78,7 @@ drives `linger::Handle`, which is `http.Server.Shutdown` / `Close`. The
 | `logx.SetAppSink(nil)` | `logx::clear_app_sink()`: from here records are printed only |
 | `svcs.AppLog.Stop()`, `svcs.AuditLog.Stop()` | `app_log.stop()`, `audit.stop()` |
 | `svcs.Backup.Shutdown(3 min)` | `backup.shutdown()` |
-| `logx.Flush(2 s)` | flushes Sentry, which is not ported; nothing to do |
+| `logx.Flush(2 s)` | flushes Sentry (`src/sentry.rs`), at most 2 s |
 | `stopOwnerWatch()` | the owner watch's task. Dropping its dedicated session gives the ownership lock back. |
 | `db.Close()` | `pool.close()`, bounded at 10 s. sqlx waits for every connection to come back, and a handler that `srv.Close` left running may hold one. Go's Close waits only for the statement in hand. |
 | "server stopped gracefully", return from main | the same line, `exit(0)`. Neither server waits for leftover goroutines or tasks. |
@@ -246,8 +246,7 @@ CI runs the tests in debug mode, where overflow panics. The new arithmetic:
   process exits without waiting for the thread (`std::process::exit`).
 - **Proxies for the Hetzner client:** see `w8-ops.md`. The one-shot proxy
   support in `email/resend.rs` is another agent's area.
-- **musicBridge.Close and Sentry's flush:** these components are not
-  ported.
+- **musicBridge.Close:** this component is not ported.
 - **A Hetzner body that fails partway** reads `Get "<url>": <cause>` in
   Rust (`ops/hetzner.rs` `once`, the `net` wrapper around
   `resend::exchange`). Go returns the bare read error (hcloud-go
