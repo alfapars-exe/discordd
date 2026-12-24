@@ -30,6 +30,7 @@ changed in sqlx-core.
 | **Dial.** `connect_tcp` calls a function of the server's (`DIAL`), which applies the DSN's `connect_timeout`, `TCP_NODELAY` and Go's keep-alive. | `src/net/socket/mod.rs`, `src/net/mod.rs`, `src/rt/mod.rs` |
 | **Pool.** `acquire_timeout` is for the check of an idle connection and for opening one. The wait for a connection to come free has its own limit, `WAIT_LIMIT`, 30 seconds; Go has none there but the request's context (`parity-notes/w13-pg-pem.md`, "The wait for a connection"). Opening is one attempt, whose error goes to the caller, also that of `after_connect`; upstream retries a refused connection until the limit. That is as in Go's database/sql. | `src/pool/inner.rs` |
 | **Cut statements.** A connection that comes back to the pool while its statement still runs has one second to answer (`RETURN_LIMIT`); upstream waits for good and keeps its place taken. Then the pool gives the place up and hands the connection to the server's function (`on_abandoned`), which cancels the statement and closes it. The function finds the backend in the connection's `tag`, two numbers that `after_connect` may set and that stay with the connection. Every close that holds a place has a limit (`bounded`); upstream's have none, and over TLS `close_hard()` can wait for good (`parity-notes/w13-limits.md`). | `src/pool/connection.rs`, `src/pool/options.rs`, `src/pool/inner.rs` |
+| **Return.** A connection with nothing under way (`Connection::is_settled`) is back in the pool when it is dropped, as in database/sql. Upstream spawns a task that sends a Sync and waits for the answer: a round trip for each checkout, and meanwhile the next caller opens another connection. All others are tested as before: a statement that failed or was dropped, an open transaction, a broken connection. Not with an `after_release` callback. | `src/connection.rs`, `src/pool/connection.rs`, and `sqlx-postgres` below |
 
 The server's side is `src/pgconn.rs`, and `src/pgroots.rs` for the rules for a
 CA. `src/pgconfig_tls_tests.rs` fails without them. The trust rule is the first commit on `server/w13-pg-trust`
@@ -61,3 +62,14 @@ means undoing the first statement of `root_store()` by hand.
 
 To see the patch, unpack the `.crate` elsewhere and run
 `git diff --no-index <unpacked> vendor/sqlx-core`.
+
+## sqlx-postgres 0.9.0
+
+- Upstream checksum (`Cargo.lock` before the change):
+  `87a2bdd6e83f6b3ea525ca9fee568030508b58355a43d0b2c1674d5f79dcd65e`
+- Licence: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`)
+- The patch: `is_settled()` in `src/connection/mod.rs`. What it looks at is
+  private to the crate. Without it the server compiles and works, but every
+  checkout costs a round trip again; the test
+  `only_a_settled_connection_goes_back_at_once` fails then.
+- To redo it on another version: as above, with this crate's name.

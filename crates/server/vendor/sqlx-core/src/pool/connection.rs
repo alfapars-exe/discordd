@@ -182,6 +182,22 @@ impl<DB: Database> PoolConnection<DB> {
         }
     }
 
+    /// HiChat: gives a connection with nothing under way back at once, as
+    /// database/sql does. Returns whether it did; all others take the way
+    /// through `return_to_pool()`, which tests them.
+    fn return_settled(&mut self) -> bool {
+        let options = &self.pool.options;
+        let ready = options.after_release.is_none()
+            && !self.pool.is_closed()
+            && self.live.as_ref().is_some_and(|live| {
+                live.raw.is_settled() && !is_beyond_max_lifetime(live, options)
+            });
+        if ready {
+            self.take_live().float(self.pool.clone()).release();
+        }
+        ready
+    }
+
     fn take_and_close(&mut self) -> impl Future<Output = ()> + Send + 'static {
         // float the connection in the pool before we move into the task
         // in case the returned `Future` isn't executed, like if it's spawned into a dying runtime
@@ -228,6 +244,12 @@ impl<DB: Database> Drop for PoolConnection<DB> {
     fn drop(&mut self) {
         if self.close_on_drop {
             crate::rt::spawn(self.take_and_close());
+            return;
+        }
+
+        // HiChat: the usual case, without a task: the connection is there for
+        // whoever asks next.
+        if self.return_settled() {
             return;
         }
 

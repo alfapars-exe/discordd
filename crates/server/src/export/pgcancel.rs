@@ -720,4 +720,46 @@ pub(crate) mod tests {
             .await
             .unwrap()
     }
+
+    /// The patch in vendor/sqlx-core: a connection with nothing under way is
+    /// back in the pool the moment it is dropped, and any other is tested
+    /// first: one whose statement failed, one whose transaction was dropped
+    /// open and one that is gone.
+    #[tokio::test]
+    async fn only_a_settled_connection_goes_back_at_once() {
+        let Some(pool) = test_pool(1).await else {
+            return;
+        };
+        let before = backend_of(&pool).await;
+        assert_eq!(pool.num_idle(), 1);
+
+        let mut conn = pool.acquire().await.unwrap();
+        let failed = sqlx::query("SELECT 1/0").execute(&mut *conn).await;
+        assert!(failed.is_err());
+        drop(conn);
+        assert_eq!(pool.num_idle(), 0, "the server has more to say");
+        assert_eq!(backend_of(&pool).await, before);
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE left_open (n int)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        drop(tx);
+        drop(conn);
+        assert_eq!(pool.num_idle(), 0, "the ROLLBACK is still to be sent");
+        let left: Option<String> = sqlx::query_scalar("SELECT to_regclass('left_open')::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, None);
+        assert_eq!(backend_of(&pool).await, before);
+
+        let mut conn = pool.acquire().await.unwrap();
+        let gone = sqlx::query("SELECT pg_terminate_backend(pg_backend_pid())");
+        assert!(gone.execute(&mut *conn).await.is_err());
+        drop(conn);
+        assert_ne!(backend_of(&pool).await, before);
+    }
 }

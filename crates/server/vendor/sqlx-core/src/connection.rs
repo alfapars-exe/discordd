@@ -45,6 +45,14 @@ pub trait Connection: Send {
     /// Checks if a connection to the database is still valid.
     fn ping(&mut self) -> impl Future<Output = Result<(), Error>> + Send + '_;
 
+    /// HiChat: whether nothing is under way: every answer has been read,
+    /// nothing waits to be sent and no transaction is open. The pool takes
+    /// such a connection back without asking the server.
+    #[doc(hidden)]
+    fn is_settled(&self) -> bool {
+        false
+    }
+
     /// Begin a new transaction or establish a savepoint within the active transaction.
     ///
     /// Returns a [`Transaction`] for controlling and tracking the new transaction.

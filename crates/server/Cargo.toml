@@ -73,6 +73,7 @@ tokio-tungstenite = { version = "0.29", default-features = false }
 # Upstream's source plus a few marked lines: vendor/README.md.
 [patch.crates-io]
 sqlx-core = { path = "vendor/sqlx-core" }
+sqlx-postgres = { path = "vendor/sqlx-postgres" }
 
 [profile.release]
 lto = "thin"

@@ -581,6 +581,19 @@ enough to move the rate-limit windows the auth suite measures.
   database: an MFA secret set up and confirmed through Rust (TOTP and
   recovery-code login, MFA status, disable), a password changed through
   Rust, and one set through Rust's reset-password.
+- **Cutover and rollback rehearsal** (`contract/parity/rollback.mjs`, result in
+  `implementation/verification/phase2-rollback-2026-12-24.json`): Go, Rust and
+  Go again, one after the other on one database and one data directory, each
+  stopped gracefully after it wrote about 65 things (accounts, MFA, uploads,
+  servers with stored LiveKit keys, messages, direct and group messages,
+  moderation, a data export). Before each stop every read (175, then 197) is
+  recorded from the server that wrote the state; its successor gives the same
+  answers, files included, accepts the access and refresh tokens of its
+  predecessors and MFA set up by either, answers 503 during its maintenance
+  run, and leaves the schema and the row counts unchanged. The order Rust, Go,
+  Rust passes as well. 58 tables hold rows in this run. Not in it: music
+  sessions, soundboard, applications, e-mail, voice, and a server that is
+  killed (`lock-handover.mjs` covers the lock).
 - **The scripts behind these runs** are in `contract/parity/`: `rows.mjs`
   (database rows), `mfa-login.mjs` (Go enables MFA, the server under test
   serves it), `account.mjs` (the account-security scenario) and `reverse.mjs`

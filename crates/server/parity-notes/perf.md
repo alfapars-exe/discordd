@@ -381,3 +381,16 @@ Go against Rust at 6a6b3439, identical: `servers`, `server-core`, `members`,
 `lifecycle`, `devices`, `bots`, `ws`, `hub-rest`, `gate-body` and
 `pool-conn`. `path-ids` differs in the same two countdown lines as before
 (31 seconds in Go, 30 in Rust).
+
+### Connections given back (2026-12-24)
+
+- A read that runs under a context (`pgcancel::Session`) ends with `finish()`
+  unless it was cut. Dropping the session closes the connection, and the
+  online-friends step and the music head read did that on every WebSocket
+  connect: the next caller paid for a new connection.
+- The two gates of a WebSocket connect run on one connection.
+- A settled connection goes back to the pool when it is dropped, without the
+  Sync round trip upstream makes (`vendor/README.md`, "Return"). A failed,
+  dropped or open statement still takes upstream's path.
+
+Numbers: `implementation/verification/phase2-load-2026-12-24.md`.

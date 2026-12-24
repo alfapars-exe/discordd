@@ -73,7 +73,8 @@ export async function open(exe, port, opts = {}) {
   await launch();
   // Stops the server and boots it again on the same database, for work
   // that happens at startup, with extra environment for the new run.
-  const restart = async (extraEnv) => { stop(); await sleep(1000); await launch(extraEnv); };
+  // `nextExe`: from here on another server binary (rollback.mjs).
+  const restart = async (extraEnv, nextExe) => { stop(); await sleep(1000); exe = nextExe ?? exe; await launch(extraEnv); };
   const log = () => readFileSync(logFile, "utf8");
 
   // A failed statement throws: a scenario must not run on a setup that did

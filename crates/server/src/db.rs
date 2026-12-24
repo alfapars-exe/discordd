@@ -518,6 +518,8 @@ pub(crate) mod tests {
             .ssl_mode(PgSslMode::Disable);
         sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(30))
+            // As in the server's own pool: only one idle for a while is asked.
+            .test_before_acquire(false)
             .connect_lazy_with(options)
     }
 
