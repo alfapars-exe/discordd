@@ -1,0 +1,6 @@
+hichat_refresh=0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0; Path=/api/auth; Max-Age=2592000; HttpOnly; Secure; SameSite=Strict
+hichat_refresh=abc; Path=/api/auth; Max-Age=2592000; HttpOnly; Secure; SameSite=None
+hichat_refresh=; Path=/api/auth; Max-Age=0; HttpOnly; Secure; SameSite=None
+hichat_refresh=; Path=/api/auth; Max-Age=0; HttpOnly; Secure; SameSite=Strict
+hichat_media=eyJhbGciOiJIUzI1NiJ9.e30.sig-_; Path=/api/uploads; Max-Age=604800; HttpOnly; Secure; SameSite=None
+hichat_media=; Path=/api/uploads; Max-Age=0; HttpOnly; Secure; SameSite=None

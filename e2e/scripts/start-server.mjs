@@ -7,10 +7,15 @@
  * Requires HICHAT_E2E_POSTGRES_DSN for a loopback, verified-mTLS PostgreSQL
  * control database. Each run creates and drops its own database.
  *
- * Why port 9090 is not configurable: client/vite.config.ts hardcodes the dev
- * proxy target as http://localhost:9090 for /api and ws://localhost:9090 for
- * /ws. Changing that would mean editing production source, which this suite
- * deliberately does not do.
+ * Port 9090 is the default because client/vite.config.ts proxies to
+ * http://localhost:9090 when HICHAT_DEV_API_TARGET is unset; Playwright passes
+ * E2E_SERVER_PORT and the Vite target together (HICHAT_E2E_API_PORT moves both).
+ *
+ * Server under test: HICHAT_E2E_SERVER=go (default) builds server/ with
+ * `go build`; HICHAT_E2E_SERVER=rust copies the release build of crates/server
+ * (HICHAT_E2E_RUST_BIN, default crates/server/target/release/hichat-server)
+ * into the same run-local binary path. The fixture and queue probe are Go
+ * tools and are built in both modes.
  *
  * Isolation: every run gets a brand-new PostgreSQL database and uploads dir under
  * e2e/.tmp/<unique-run-id>/, and the child's cwd is that directory so the Go
@@ -18,7 +23,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,6 +35,25 @@ const TMP_ROOT = join(E2E_DIR, ".tmp");
 
 const HOST = "127.0.0.1";
 const PORT = process.env.E2E_SERVER_PORT ?? "9090";
+const CLIENT_PORT = process.env.HICHAT_E2E_CLIENT_PORT || "3030";
+const SERVER_KIND = process.env.HICHAT_E2E_SERVER ?? "go";
+if (SERVER_KIND !== "go" && SERVER_KIND !== "rust") {
+  throw new Error("[e2e-server] HICHAT_E2E_SERVER must be go or rust");
+}
+if (!/^[1-9][0-9]{0,4}$/.test(CLIENT_PORT) || Number(CLIENT_PORT) > 65535) {
+  throw new Error("[e2e-server] HICHAT_E2E_CLIENT_PORT must be a TCP port");
+}
+
+/** The Rust release binary for HICHAT_E2E_SERVER=rust; never built here. */
+function rustBinary() {
+  const exe = process.platform === "win32" ? "hichat-server.exe" : "hichat-server";
+  const path = resolve(process.env.HICHAT_E2E_RUST_BIN || join(REPO_ROOT, "crates", "server", "target", "release", exe));
+  const stat = existsSync(path) ? lstatSync(path) : null;
+  if (!stat?.isFile() || stat.isSymbolicLink()) {
+    throw new Error(`[e2e-server] Rust server binary not found at ${path}; run cargo build --release in crates/server or set HICHAT_E2E_RUST_BIN`);
+  }
+  return path;
+}
 
 /**
  * Fixed test credentials. JWT_SECRET must be >= 32 chars and ENCRYPTION_KEY
@@ -133,17 +157,23 @@ function buildServer(runDir) {
   }
 
   const goBin = resolveGo();
-  console.log(`[e2e-server] ${goBin} build (CGO_ENABLED=0) -> ${binPath}`);
   const started = Date.now();
-  const res = spawnSync(goBin, ["build", "-o", binPath, "."], {
-    cwd: SERVER_DIR,
-    stdio: "inherit",
-    // The product and fixture both use the pure-Go PostgreSQL driver.
-    env: { ...process.env, CGO_ENABLED: "0" },
-  });
-  if (res.error) throw res.error;
-  if (res.status !== 0) {
-    throw new Error(`[e2e-server] go build failed with exit code ${res.status}`);
+  if (SERVER_KIND === "rust") {
+    const source = rustBinary();
+    console.log(`[e2e-server] using Rust server ${source} -> ${binPath}`);
+    copyFileSync(source, binPath, fsConstants.COPYFILE_EXCL);
+  } else {
+    console.log(`[e2e-server] ${goBin} build (CGO_ENABLED=0) -> ${binPath}`);
+    const res = spawnSync(goBin, ["build", "-o", binPath, "."], {
+      cwd: SERVER_DIR,
+      stdio: "inherit",
+      // The product and fixture both use the pure-Go PostgreSQL driver.
+      env: { ...process.env, CGO_ENABLED: "0" },
+    });
+    if (res.error) throw res.error;
+    if (res.status !== 0) {
+      throw new Error(`[e2e-server] go build failed with exit code ${res.status}`);
+    }
   }
   const builtBin = lstatSync(binPath);
   if (!builtBin.isFile() || builtBin.isSymbolicLink() || dirname(realpathSync(binPath)) !== realBinDir) {
@@ -228,7 +258,7 @@ function main() {
     RESEND_API_KEY: process.env.HICHAT_E2E_RECOVERY_MAIL === "1" ? "local-recovery-fixture" : "",
     RESEND_BASE_URL: "http://127.0.0.1:19387/",
     RESEND_FROM: "recovery@example.test",
-    APP_URL: "http://localhost:3030/",
+    APP_URL: `http://localhost:${CLIENT_PORT}/`,
     KLIPY_API_KEY: "",
     ENVIRONMENT: "development",
     // warn, not info: the access-log middleware writes a line per HTTP
@@ -244,7 +274,7 @@ function main() {
   delete env.SPACE_ID;
   delete env.SDK_SPACE;
 
-  console.log(`[e2e-server] starting ${binPath} on http://${HOST}:${PORT}`);
+  console.log(`[e2e-server] starting ${SERVER_KIND} server ${binPath} on http://${HOST}:${PORT}`);
   console.log(`[e2e-server] run dir: ${runDir}`);
 
   const child = spawn(binPath, [], { cwd: runDir, env, stdio: "inherit" });

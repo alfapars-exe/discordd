@@ -1,0 +1,4 @@
+both clean|3000|0|exit 0|exit 0|||0
+both fail|3000|0|exit 1|exit 187|exit status 1|exit status 187|0
+cancelled, both gone|0|1500|exit 0|exit 0|exec: canceling Cmd: TerminateProcess: Erişim engellendi.|exec: canceling Cmd: TerminateProcess: Erişim engellendi.|0
+cancelled, both failed|0|1500|exit 1|exit 1|exit status 1|exit status 1|0

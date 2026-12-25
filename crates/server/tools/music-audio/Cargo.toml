@@ -1,0 +1,61 @@
+# The tools of the music audio test (contract/parity/music-audio.mjs): a
+# crate of its own, so that building, testing and linting the server needs
+# neither cmake nor libopus. Nothing here is part of the server binary.
+[package]
+name = "hichat-music-audio-tools"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "Stand-ins for yt-dlp and ffmpeg and a LiveKit listener, for the music audio parity test."
+
+# Not a member of any workspace: its own Cargo.lock and target directory.
+[workspace]
+
+# The stand-ins carry the names the servers look up on PATH.
+[[bin]]
+name = "yt-dlp"
+path = "yt-dlp.rs"
+
+[[bin]]
+name = "ffmpeg"
+path = "ffmpeg.rs"
+
+# The listener's library: the server's LiveKit modules by path and the
+# listener's own parts. Its tests are in tests/ (lib.rs says why).
+[lib]
+name = "hichat_music_audio_tools"
+path = "lib.rs"
+test = false
+doctest = false
+
+[[bin]]
+name = "music-subscriber"
+path = "subscriber.rs"
+
+[dependencies]
+# The listener: the server's own stack, the same versions and features as
+# in ../../Cargo.toml.
+webrtc = { version = "=0.21.5", features = ["turn-tls"] }
+rtc = { version = "=0.21.5", default-features = false }
+async-trait = "0.1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+webpki-roots = "1"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+socket2 = { version = "0.6", features = ["all"] }
+serde_json = "1"
+aes-gcm = "0.11"
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+base64 = "0.23"
+flate2 = "1.1"
+subtle = "2"
+getrandom = "0.4"
+idna = "1.1"
+log = { version = "0.4", features = ["std"] }
+# libopus: the stand-in ffmpeg encodes Ogg/Opus, the listener decodes
+# (needs cmake).
+opus2 = "0.4.0"

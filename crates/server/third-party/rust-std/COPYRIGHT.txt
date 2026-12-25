@@ -1,0 +1,102 @@
+The Rust Standard Library of rustc 1.99.1 (58cf8f9c3 2026-10-13), which is linked into every Rust program.
+Taken from the toolchain's own share/doc/rust/COPYRIGHT-library.html: its text on the in-tree files, and of its
+out-of-tree crates those that are linked on linux-gnu and windows-msvc.
+
+Short version for non-lawyers
+
+The Rust Standard Library is dual-licensed under Apache 2.0 and MIT terms.
+
+Longer version
+
+Copyrights in the Rust Standard Library are retained by their contributors. No copyright assignment is required to contribute to the Rust project.
+
+Some files include explicit copyright notices and/or license notices. For full authorship information, see the version control history or https://thanks.rust-lang.org.
+
+Except as otherwise noted (below and/or in individual files), the Rust Standard Library is licensed under the Apache License, Version 2.0 or the MIT license, at your option.
+
+This file describes the copyright and licensing information for the source code within The Rust Project git tree related to the Rust Standard Library, and the third-party dependencies used when building the Rust Standard Library.
+
+In-tree files
+
+The following licenses cover the in-tree source files that were used in this release:
+
+File/Directory: .
+
+License: Apache-2.0 OR MIT
+
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+
+Exceptions:
+
+File/Directory: library/core/src/unicode
+
+License: Unicode-3.0
+
+Copyright: 1991-2024 Unicode, Inc
+
+Exceptions:
+
+File/Directory: mod.rs
+
+License: Apache-2.0 OR MIT
+
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+
+File/Directory: library/backtrace
+
+License: Apache-2.0 OR MIT
+
+Copyright: 2014 Alex Crichton
+
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+
+File/Directory: library/std/src/sync/mpmc
+
+License: Apache-2.0 OR MIT
+
+Copyright: 2019 The Crossbeam Project Developers
+
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+
+File/Directory: library/std/src/sys/sync/mutex/fuchsia.rs
+
+License: BSD-2-Clause AND (Apache-2.0 OR MIT)
+
+Copyright: 2016 The Fuchsia Authors
+
+Copyright: The Rust Project Developers (see https://thanks.rust-lang.org)
+
+Out-of-tree crates
+
+cfg-if 1.0.4
+License: MIT OR Apache-2.0
+
+gimli 0.34.0
+License: MIT OR Apache-2.0
+
+hashbrown 0.12.3
+License: MIT OR Apache-2.0
+
+hashbrown 0.15.5
+License: MIT OR Apache-2.0
+
+hashbrown 0.16.1
+License: MIT OR Apache-2.0
+
+hashbrown 0.17.1
+License: MIT OR Apache-2.0
+
+libc 0.2.184
+License: MIT OR Apache-2.0
+
+libc 0.2.189
+License: MIT OR Apache-2.0
+
+memchr 2.8.0
+License: Unlicense OR MIT
+
+rustc-demangle 0.1.28
+License: MIT/Apache-2.0
+
+addr2line, object, miniz_oxide and adler2 are linked with the Linux library too (they read the symbols of a
+backtrace). The toolchain's file does not list them; all four are "Apache-2.0 OR MIT" or offer it as a choice.

@@ -10,7 +10,7 @@ import { useAuthStore } from "../stores/authStore";
 import { getAuthSessionSnapshot } from "../api/authSessionEvents";
 import { UI_SHELL_V2 } from "../utils/uiShell";
 import { observeShortcutDestinationTransition, resetShortcutDestinationHistory } from "../utils/shortcutNavigation";
-import { observeAppRoute, resetAppRouteHistory, stepAppRouteHistory } from "../utils/appRouteHistory";
+import { observeAppRoute, replaceAppRoute, resetAppRouteHistory, stepAppRouteHistory } from "../utils/appRouteHistory";
 
 const homeTypes = new Set<TabType>(["friends", "inbox", "notifications", "saved"]);
 const serverTypes = new Set<TabType>(["text", "voice", "screen", "audit"]);
@@ -106,6 +106,7 @@ export function useNavigationHistory() {
     applyingHistory.current = false;
     const canonical = destinationPath(useUIStore.getState().destination);
     if (canonical !== location.pathname) {
+      replaceAppRoute(canonical);
       writtenPath.current = canonical;
       pathRef.current = canonical;
       void routerNavigate(canonical, { replace: true });

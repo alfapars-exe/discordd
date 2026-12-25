@@ -324,9 +324,12 @@ export function useScreenShareToggle(
     const settings = isMobileBrowser()
       ? { ...state, screenShareQuality: "720p", screenShareFps: 30 }
       : state;
-    const opts = resolveScreenSharePublishDefaults(settings, displayRef.current);
+    // A remounted owner has no metrics until they reload. Resolving "Max"/"native"
+    // without them would republish an adopted share at the wrong rate and size.
+    const display = displayRef.current ?? updater.display;
+    const opts = resolveScreenSharePublishDefaults(settings, display);
     return updater.update({ settings, publish: opts.screenSharePublish,
-      contentHint: opts.screenShareCapture.contentHint, display: displayRef.current }).then(applied => {
+      contentHint: opts.screenShareCapture.contentHint, display }).then(applied => {
         if (screenUpdaterRef.current === updater && !updater.active && useVoiceStore.getState().isStreaming) notifyServerStopped();
         return applied;
       });

@@ -1,0 +1,41 @@
+	bad request: emoji is required
+20	bad request: emoji is required
+090a	bad request: emoji is required
+f09f918d	unicode
+20f09f918d20	unicode
+61	unicode
+3c3a303132333435363738396162636465663e	custom
+3c613a303132333435363738396162636465663e	custom
+203c3a303132333435363738396162636465663e20	custom
+3c3a303132333435363738394142434445463e	bad request: invalid emoji
+3c3a3031323334353637383961626364653e	bad request: invalid emoji
+3c3a30313233343536373839616263646566303e	bad request: invalid emoji
+3c623a303132333435363738396162636465663e	bad request: invalid emoji
+3c3a30313233343536373839616263646566	bad request: invalid emoji
+3c	bad request: invalid emoji
+3c33	bad request: invalid emoji
+783c	unicode
+6161616161616161616161616161616161616161616161616161616161616161	unicode
+616161616161616161616161616161616161616161616161616161616161616161	bad request: emoji too long
+c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9	unicode
+c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9c3a9	bad request: emoji too long
+6107	bad request: invalid emoji
+617f	bad request: invalid emoji
+61c285	unicode
+61e2808e	bad request: invalid emoji
+61e2808f	bad request: invalid emoji
+61d89c	bad request: invalid emoji
+61e280aa	bad request: invalid emoji
+61e280ae	bad request: invalid emoji
+61e281a6	bad request: invalid emoji
+61e281a9	bad request: invalid emoji
+61e2808d	unicode
+61efb88f	unicode
+61e2808b	unicode
+61e280a8	unicode
+f09f91a8e2808df09f91a9e2808df09f91a7	unicode
+c2a078c2a0	unicode
+e3808078	unicode
+78c285	unicode
+3c613a303132333435363738396162636465663e0a	custom
+3c3a303132333435363738396162636465663e00	bad request: invalid emoji

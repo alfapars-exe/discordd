@@ -1,0 +1,15 @@
+join-deadline	deadline	false	livekit connect failed: livekit connect: context deadline exceeded	504	{"success":false,"error":"YouTube request timed out","code":"MUSIC_NETWORK"}
+join-deadline-gone	deadline	true	livekit connect failed: livekit connect: context deadline exceeded	504	{"success":false,"error":"YouTube request timed out","code":"MUSIC_NETWORK"}
+join-canceled	canceled	false	livekit connect failed: livekit connect: context canceled	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
+join-canceled-gone	canceled	true	livekit connect failed: livekit connect: context canceled	0	
+join-timeout	-	false	livekit connect failed: livekit connect: could not connect after timeout	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
+join-text-like-deadline	-	false	livekit connect failed: livekit connect: dial tcp: context deadline exceeded	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
+join-refused	-	false	livekit connect failed: livekit connect: unauthorized: invalid token	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
+publish-timeout	-	false	livekit connect failed: publish track: timed out publishing track	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
+publish-no-connection	-	false	livekit connect failed: publish track: peer connection not established	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
+lookup-deadline	deadline	false	livekit connect failed: livekit instance lookup: failed to get livekit instance by server: context deadline exceeded	504	{"success":false,"error":"YouTube request timed out","code":"MUSIC_NETWORK"}
+lookup-not-found	-	false	livekit connect failed: livekit instance lookup: not found	404	{"success":false,"error":"livekit connect failed: livekit instance lookup: not found","code":"NOT_FOUND"}
+no-key-source	-	false	livekit connect failed: music room E2EE key source is unavailable	500	{"success":false,"error":"failed to queue track","code":"INTERNAL"}
+access-forbidden	-	false	livekit connect failed: forbidden	403	{"success":false,"error":"livekit connect failed: forbidden","code":"FORBIDDEN"}
+access-unauthorized	-	false	livekit connect failed: unauthorized	401	{"success":false,"error":"livekit connect failed: unauthorized","code":"UNAUTHORIZED"}
+access-not-found	-	false	livekit connect failed: not found	404	{"success":false,"error":"livekit connect failed: not found","code":"NOT_FOUND"}

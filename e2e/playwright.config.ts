@@ -26,8 +26,20 @@ import { defineConfig, devices } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
-const CLIENT_PORT = 3030;
-const SERVER_PORT = 9090;
+// Defaults match client/vite.config.ts and CI. A developer whose 3030/9090
+// are taken may move both with HICHAT_E2E_CLIENT_PORT / HICHAT_E2E_API_PORT
+// (loopback only); specs that pin the http://localhost:3030 origin then fail.
+function e2ePort(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  if (!/^[1-9][0-9]{0,4}$/.test(raw) || Number(raw) > 65535) throw new Error(`${name} must be a TCP port`);
+  return Number(raw);
+}
+const CLIENT_PORT = e2ePort("HICHAT_E2E_CLIENT_PORT", 3030);
+const SERVER_PORT = e2ePort("HICHAT_E2E_API_PORT", 9090);
+// HICHAT_E2E_SERVER=go (default) builds the Go server; rust runs the release
+// build of crates/server (scripts/start-server.mjs).
+if (!["go", "rust"].includes(process.env.HICHAT_E2E_SERVER ?? "go")) throw new Error("HICHAT_E2E_SERVER must be go or rust");
 const BASE_URL = `http://localhost:${CLIENT_PORT}`;
 export const E2E_RUN_ID = process.env.HICHAT_E2E_RUN_ID
   ?? `run-${Date.now()}-${process.pid}-${randomBytes(8).toString("hex")}`;
@@ -135,7 +147,7 @@ export default defineConfig({
     {
       command: process.env.HICHAT_E2E_PRODUCTION_CLIENT === "1"
         ? `npm run build -- --base=/ && npm run preview -- --host localhost --port ${CLIENT_PORT} --strictPort`
-        : "npm run dev",
+        : CLIENT_PORT === 3030 ? "npm run dev" : `npm run dev -- --port ${CLIENT_PORT} --strictPort`,
       cwd: join(__dirname, "..", "client"),
       url: BASE_URL,
       // Vite's first cold dep-optimize pass on this client is slow.

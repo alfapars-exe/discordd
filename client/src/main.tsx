@@ -8,6 +8,7 @@ import "./styles/product-navigation.css";
 import "./styles/ui-shell-v2.css";
 import "./styles/voice-settings-shell.css";
 import { UI_SHELL_V2 } from "./utils/uiShell";
+import { SHELL_REDESIGN } from "./utils/uiRedesign";
 import "./utils/screenShareCursorPatch"; // Wire user's cursor preference into getDisplayMedia
 import "./stores/accessibilityStore"; // Side-effect: applyAccessibility(initial) on module load
 import App from "./App";
@@ -28,6 +29,9 @@ void prepareWindowsVoiceTransport();
 // eslint-disable-next-line react-refresh/only-export-components
 const Router = isNativeApp() ? HashRouter : BrowserRouter;
 document.documentElement.classList.toggle("ui-v2", UI_SHELL_V2);
+document.documentElement.classList.toggle("ui-redesign", SHELL_REDESIGN);
+// Load the redesign skin up front so the title bar is right on the login screen too.
+if (SHELL_REDESIGN) void import("./styles/ui-redesign.css");
 
 // Configure mobile-specific UI (safe area insets, status bar, keyboard) — no-op on web/Electron
 configureMobileUI();
