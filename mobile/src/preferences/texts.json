@@ -1,10 +1,12 @@
 {
   "tr": {
     "avatarsStill": "Hareketi Azalt açık; hareketli avatarlar oynatılmaz.",
-    "speechLater": "Telefon henüz mesajları sesli okuyamıyor. Seçimin hesabına kaydedilir ve web ile masaüstünde geçerli olur."
+    "speechLater": "Telefon henüz mesajları sesli okuyamıyor. Seçimin hesabına kaydedilir ve web ile masaüstünde geçerli olur.",
+    "gamesOnComputer": "Oyunları tanıma yalnızca HiChat Windows masaüstü uygulamasında çalışır; oyunlarını oradan kaydedebilirsin."
   },
   "en": {
     "avatarsStill": "Reduce Motion is on, so animated avatars do not play.",
-    "speechLater": "The phone cannot read messages aloud yet. Your choice is saved to your account and applies on the web and desktop."
+    "speechLater": "The phone cannot read messages aloud yet. Your choice is saved to your account and applies on the web and desktop.",
+    "gamesOnComputer": "Games are only recognised by the HiChat desktop app for Windows; register your games there."
   }
 }

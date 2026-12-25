@@ -1,0 +1,65 @@
+import { useEffect, useRef, useState } from 'react';
+import { useNavigation, usePreventRemove } from '@react-navigation/native';
+import { useTranslation } from 'react-i18next';
+import { getAuthGeneration } from '../../../client/src/api/client';
+import { useConfirm } from '../../../client/src/hooks/useConfirm';
+import { useAuthStore } from '../../../client/src/stores/authStore';
+
+/** The requests of one page: one at a time, and only for the account that opened the page. */
+export function useRequests() {
+  const [owner] = useState(() => ({
+    id: useAuthStore.getState().user?.id,
+    generation: getAuthGeneration(),
+  }));
+  const open = useRef(false);
+  const running = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState('');
+  const [notice, setNotice] = useState('');
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
+
+  const isCurrent = () =>
+    open.current &&
+    !!owner.id &&
+    getAuthGeneration() === owner.generation &&
+    useAuthStore.getState().user?.id === owner.id;
+
+  /** `work` throws when it failed; `failure` is then shown. */
+  const run = async (failure: string, work: () => Promise<void>) => {
+    if (running.current || !isCurrent()) return;
+    running.current = true;
+    setBusy(true);
+    setProblem('');
+    setNotice('');
+    try {
+      await work();
+    } catch {
+      if (isCurrent()) setProblem(failure);
+    } finally {
+      running.current = false;
+      if (isCurrent()) setBusy(false);
+    }
+  };
+  return { busy, problem, setProblem, notice, setNotice, isCurrent, run };
+}
+
+/** Asks before the page is left with something on it that would be lost. */
+export function useUnsaved(unsaved: boolean) {
+  const { t } = useTranslation('settings');
+  const navigation = useNavigation();
+  const confirm = useConfirm();
+  usePreventRemove(unsaved, async ({ data }) => {
+    const leave = await confirm({
+      title: t('workspace.unsavedTitle'),
+      message: t('workspace.unsavedMessage'),
+      confirmLabel: t('workspace.discard'),
+      danger: true,
+    });
+    if (leave) navigation.dispatch(data.action);
+  });
+}

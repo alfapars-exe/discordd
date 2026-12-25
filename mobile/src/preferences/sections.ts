@@ -2,8 +2,11 @@
 import '../../../client/src/bootstrapPreferences';
 import type { Section } from '../ui/sections';
 import { Accessibility } from './Accessibility';
+import { ActivityPrivacy } from './ActivityPrivacy';
 import { Appearance } from './Appearance';
+import { Applications } from './Applications';
 import { Developer } from './Developer';
+import { Games } from './Games';
 import { Notifications } from './Notifications';
 import { Privacy } from './Privacy';
 
@@ -15,6 +18,13 @@ export const preferenceSections: Section[] = [
     group: 'settings:accountGroup',
     icon: 'shield',
     component: Privacy,
+  },
+  {
+    id: 'applications',
+    title: 'settings:applications.title',
+    group: 'settings:accountGroup',
+    icon: 'servers',
+    component: Applications,
   },
   {
     id: 'appearance',
@@ -36,6 +46,20 @@ export const preferenceSections: Section[] = [
     group: 'settings:experienceGroup',
     icon: 'bell',
     component: Notifications,
+  },
+  {
+    id: 'activity-privacy',
+    title: 'settings:activityPrivacyTitle',
+    group: 'settings:gamesGroup',
+    icon: 'members',
+    component: ActivityPrivacy,
+  },
+  {
+    id: 'registered-games',
+    title: 'settings:registeredGamesTitle',
+    group: 'settings:gamesGroup',
+    icon: 'screen',
+    component: Games,
   },
   {
     id: 'developer',
