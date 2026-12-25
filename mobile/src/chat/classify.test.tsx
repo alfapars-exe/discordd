@@ -4,7 +4,7 @@ import BlobUtil from 'react-native-blob-util';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
 import { useEmojiStore } from '../../../client/src/stores/emojiStore';
 import { usePreferencesStore } from '../../../client/src/stores/preferencesStore';
-import { message, openChannel, push, signIn } from '../../test/app';
+import { message, openChannel, push, server, signIn } from '../../test/app';
 import { encryptFile } from '../client/crypto/fileEncryption';
 import Classifier from './NativeClassifier';
 
@@ -38,6 +38,7 @@ let verdicts: Record<string, typeof CLEAN>;
 
 const defaults = web.answer;
 beforeEach(async () => {
+  server.answers['GET /users/me/media-label'] = { annotation: null };
   files = {};
   asked = [];
   seen = [];
@@ -204,14 +205,16 @@ test('one clean picture does not clear what stands beside it', async () => {
 
 test('nothing is fetched to look at it from another place, or that could not be cleared', async () => {
   const clean = { 'a.png': png('clean') };
-  await theirs(clean, { content: 'https://static.klipy.com/ii/a.gif' });
-  await theirs(clean, { content: 'https://example.com/page' });
+  await theirs({}, { content: 'https://static.klipy.com/ii/a.gif' });
+  await theirs({}, { content: 'https://example.com/page' });
   await theirs(clean, {}, { file_url: 'https://example.com/api/uploads/a.png' });
   await theirs(clean, {}, { file_url: '/api/uploads/../servers' });
   await theirs(clean, {}, { mime_type: 'video/mp4' });
   await theirs(clean, {}, { file_size: 12 * 1024 * 1024 + 1 });
   await theirs(Object.fromEntries([1, 2, 3, 4, 5].map((name) => [`${name}.png`, png('clean')])));
   await waitFor(() => expect(screen.getAllByTestId('reveal-media').length).toBeGreaterThan(4));
+  // Until every label is known, nothing would be looked at anyway.
+  await act(async () => new Promise((done) => setTimeout(done, 300)));
   expect(screen.queryByTestId('picture-a.png')).toBeNull();
   expect(asked).toEqual([]);
   expect(seen).toEqual([]);
@@ -239,4 +242,19 @@ test('where everything may be shown, nothing is looked at', async () => {
   await theirs({ 'a.png': png('clean') });
   expect(await screen.findByTestId('picture-a.png')).toBeTruthy();
   expect(seen).toEqual([]);
+});
+
+test('a tap while it is looked at does not hold for another try', async () => {
+  const ends: (() => void)[] = [];
+  classify.mockImplementation(
+    () => new Promise((_, fail) => ends.push(() => fail(new Error('E_PICTURE')))),
+  );
+  await theirs({ 'a.png': png('clean') });
+  await waitFor(() => expect(ends).toHaveLength(1));
+  await fireEvent.press(screen.getByTestId('reveal-media'));
+  expect(await screen.findByTestId('picture-a.png')).toBeTruthy();
+  await act(async () => ends[0]!());
+  await fireEvent.press(await screen.findByTestId('analyse-again'));
+  await waitFor(() => expect(ends).toHaveLength(2));
+  await waits();
 });
