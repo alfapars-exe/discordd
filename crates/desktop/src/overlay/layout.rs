@@ -32,7 +32,7 @@ struct Document {
     layouts: Layouts,
 }
 
-/// Clones share one cache.
+/// The file and what was last read from it.
 pub struct Layout {
     path: PathBuf,
     cache: Mutex<Option<Layouts>>,
