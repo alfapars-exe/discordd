@@ -1,6 +1,7 @@
 import type { GroupDMMessage } from "../types/groupDM";
 import type { E2EEPayload } from "./e2eePayload";
 import type { CachedDecryptedMessage } from "./types";
+import { publishForgottenText } from "./cachedMessageDeletions";
 import * as keyStorage from "./keyStorage";
 import {dmSourceSequence} from "../utils/dmSourceOrder";
 
@@ -33,6 +34,7 @@ export async function emptyOutdatedGroupMessage(cached:CachedDecryptedMessage,is
   const now=await keyStorage.getCachedDecryptedMessage(cached.messageId);
   if(!now||now.encryptedSourceTag!==cached.encryptedSourceTag)return;
   await keyStorage.cacheDecryptedMessage({...cached,content:"",fileKeys:undefined,encryptedSourceTag:"group-v1:outdated"},isCurrent);
+  if(isCurrent()&&cached.dmChannelId)publishForgottenText(cached.dmChannelId,cached.messageId);
 }
 
 /** The kept messages a contiguous part of the server's history no longer has: they were deleted.

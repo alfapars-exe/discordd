@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { searchDMMessages } from '../../../client/src/api/dm';
 import { searchMessages } from '../../../client/src/api/search';
+import { subscribeForgottenTexts } from '../../../client/src/crypto/cachedMessageDeletions';
 import type { CachedDecryptedMessage } from '../../../client/src/crypto/types';
 import { useDMStore } from '../../../client/src/stores/dmStore';
 import { useGroupDMStore } from '../../../client/src/stores/groupDMStore';
@@ -96,9 +97,10 @@ export function useSearch(serverId: string | null, channelId: string, encrypted:
         : now,
     );
   };
-  // Results are a snapshot; what is deleted meanwhile leaves it.
+  // Results are a snapshot; what is deleted, or edited unreadably, leaves it.
   useEffect(() => {
     const stops = [
+      subscribeForgottenTexts((_, id) => drop(id)),
       useMessageStore.subscribe(({ lastDeleted }, before) => {
         if (lastDeleted && lastDeleted !== before.lastDeleted) drop(lastDeleted.id);
       }),

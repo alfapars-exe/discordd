@@ -7,6 +7,7 @@ import { useE2EEStore } from "../../stores/e2eeStore";
 import { useOpenAtMessage } from "../../hooks/useOpenAtMessage";
 import { getAuthSessionOwner, subscribeAuthOwnerChanges, getAuthSessionSnapshot, subscribeAuthGenerationChanges } from "../../api/authSessionEvents";
 import { getCachedSearchResetGeneration, subscribeCachedSearchResets } from "../../crypto/cachedSearchEpoch";
+import { subscribeForgottenTexts } from "../../crypto/cachedMessageDeletions";
 import { runCachedSearch, type CachedSearchPage } from "../../crypto/cachedSearchRunner";
 import { useCachedSearchDeletionPool } from "../../hooks/useCachedSearchDeletionPool";
 import type { SearchDeletionPool, SearchDeletionSpool } from "../../crypto/cachedSearchDeletionSpool";
@@ -252,6 +253,10 @@ function ScopedDMSearchPanel({ channelId, onClose, encrypted, keysReady }: Reado
 
     return () => unsubscribe();
   }, [channelId, removeLocalMatch]);
+
+  useEffect(() => subscribeForgottenTexts((scope, id) => {
+    if (scope === channelId) removeLocalMatch(id);
+  }), [channelId, removeLocalMatch]);
 
   /** Scroll to message on result click. Inside the loaded window this is
    *  a plain scroll; outside it, fetch a window around the message. Results
