@@ -84,6 +84,15 @@ function tap(node) {
   const [x1, y1, x2, y2] = node.bounds.match(/\d+/g).map(Number);
   shell(`input tap ${(x1 + x2) >> 1} ${(y1 + y2) >> 1}`);
 }
+/** Goes back through a conversation until a text is on the screen. */
+async function scrollTo(text) {
+  for (let i = 0; i < 8; i++) {
+    const seen = await byText(text, 4).catch(() => undefined);
+    if (seen) return;
+    shell('input swipe 500 700 500 1400 400');
+  }
+  await byText(text, 4);
+}
 async function type(id, text) {
   tap(await byId(id));
   await wait(500);
@@ -268,11 +277,10 @@ try {
   }
   tap(await byId(`channel-${channel.name}`));
   await byText('Telefon kapalıyken');
-  await byText('telefondan-gizli');
-  // The pictures, shown by now, have moved it out of sight.
-  shell('input swipe 500 700 500 1500 400');
-  await byText('Webden şifreli 🔐');
-  shell('input swipe 500 1500 500 500 200');
+  // The pictures below have moved them out of sight.
+  await scrollTo('telefondan-gizli');
+  await scrollTo('Webden şifreli 🔐');
+  for (let i = 0; i < 4; i++) shell('input swipe 500 1500 500 500 200');
   await web.send('Yeniden açılınca');
   await byText('Yeniden açılınca');
   await type('composer', 'hala-gizli');
@@ -284,17 +292,17 @@ try {
 
   const stored = (await api(messages, token)).messages;
   const secret = stored.filter((m) => m.encryption_version === 1);
-  if (secret.length !== 7 || /ifreli|gizli|kapal|Yeniden/.test(JSON.stringify(stored))) {
+  if (secret.length !== 8 || /ifreli|gizli|kapal|Yeniden/.test(JSON.stringify(stored))) {
     throw new Error(`the server holds ${secret.length} encrypted messages, or can read one`);
   }
   const files = secret.flatMap((m) => m.attachments ?? []);
-  if (files.length !== 2) throw new Error(`the server holds ${files.length} files`);
+  if (files.length !== 3) throw new Error(`the server holds ${files.length} files`);
   for (const { file_url: url } of files) {
     const response = await fetch(new URL(url, API), {
       headers: { Authorization: `Bearer ${token}` },
     });
     const bytes = Buffer.from(await response.arrayBuffer());
-    if (!response.ok || !bytes.length || bytes.includes('IHDR')) {
+    if (!response.ok || !bytes.length || /IHDR|GIF89a/.test(bytes.toString('latin1'))) {
       throw new Error(`a stored file is missing or readable: ${response.status}`);
     }
   }
