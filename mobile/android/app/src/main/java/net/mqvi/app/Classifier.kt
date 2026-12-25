@@ -9,16 +9,19 @@ import android.graphics.BitmapFactory
 import android.graphics.ColorSpace
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
 import android.os.Build
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.WritableMap
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToLong
 import net.mqvi.app.spec.NativeClassifierSpec
 
 /** Runs the web's two picture models on the phone, one picture at a time. */
@@ -31,26 +34,84 @@ class Classifier(private val context: ReactApplicationContext) : NativeClassifie
   private var models: Models? = null
   private var closing: ScheduledFuture<*>? = null
 
-  override fun classify(path: String, promise: Promise) {
+  override fun classify(path: String, promise: Promise) =
+    answer(promise) { look(decode(File(path))) }
+
+  /** No decoder since Android 7 gives an exact frame of an animation. */
+  override fun classifyFrame(
+    path: String,
+    index: Double,
+    frameCount: Double,
+    width: Double,
+    height: Double,
+    promise: Promise,
+  ) = promise.reject("E_PICTURE", "Animations cannot be classified")
+
+  override fun videoInfo(path: String, promise: Promise) =
+    answer(promise) {
+      video(path) { video ->
+        fun known(key: Int) = requireNotNull(video.extractMetadata(key)).toDouble()
+        val width = known(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+        val height = known(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+        val turn = video.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+        val sideways = turn == "90" || turn == "270"
+        Arguments.createMap().apply {
+          putDouble("duration", known(MediaMetadataRetriever.METADATA_KEY_DURATION) / 1000)
+          putDouble("width", if (sideways) height else width)
+          putDouble("height", if (sideways) width else height)
+        }
+      }
+    }
+
+  override fun classifyVideoFrame(
+    path: String,
+    seconds: Double,
+    width: Double,
+    height: Double,
+    promise: Promise,
+  ) =
+    answer(promise) {
+      val time = (seconds * 1_000_000).roundToLong()
+      val picture =
+        video(path) {
+          requireNotNull(it.getFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST))
+        }
+      look(picture) { it.width == width.toInt() && it.height == height.toInt() }
+    }
+
+  private fun <T> video(path: String, use: (MediaMetadataRetriever) -> T): T {
+    val video = MediaMetadataRetriever()
+    try {
+      video.setDataSource(path)
+      return use(video)
+    } finally {
+      runCatching { video.release() }
+    }
+  }
+
+  /** What the models say of a picture, which is of no more use then. */
+  private fun look(picture: Bitmap, expected: (Bitmap) -> Boolean = { true }): WritableMap {
+    val (sexual, disturbing) =
+      try {
+        require(expected(picture))
+        run(picture)
+      } finally {
+        picture.recycle()
+      }
+    return Arguments.createMap().apply {
+      putDouble("sexual", sexual.toDouble())
+      putArray(
+        "disturbing",
+        Arguments.createArray().apply { disturbing.forEach { pushDouble(it.toDouble()) } },
+      )
+    }
+  }
+
+  private fun answer(promise: Promise, work: () -> WritableMap) {
     thread.execute {
       closing?.cancel(false)
       try {
-        val picture = decode(File(path))
-        val (sexual, disturbing) =
-          try {
-            run(picture)
-          } finally {
-            picture.recycle()
-          }
-        promise.resolve(
-          Arguments.createMap().apply {
-            putDouble("sexual", sexual.toDouble())
-            putArray(
-              "disturbing",
-              Arguments.createArray().apply { disturbing.forEach { pushDouble(it.toDouble()) } },
-            )
-          }
-        )
+        promise.resolve(work())
       } catch (error: Throwable) {
         // Also too little memory: the picture then stays hidden.
         promise.reject("E_PICTURE", "The picture cannot be classified")

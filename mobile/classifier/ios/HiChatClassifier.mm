@@ -1,10 +1,13 @@
 #import "HiChatClassifier.h"
 
+#import <AVFoundation/AVFoundation.h>
 #import <Accelerate/Accelerate.h>
 #import <ImageIO/ImageIO.h>
 #import <onnxruntime/onnxruntime_cxx_api.h>
 
+#import <algorithm>
 #import <array>
+#import <cmath>
 #import <memory>
 #import <stdexcept>
 #import <vector>
@@ -12,13 +15,16 @@
 static const unsigned long long kMostBytes = 12 * 1024 * 1024;
 static const size_t kMostPixels = 4000000;
 
-/** Red, green, blue, alpha, with the alpha taken out of the colours, as a canvas does. */
-static NSMutableData *Pixels(NSString *path, size_t *width, size_t *height) {
+/** The functions named Create answer with something the caller releases, or NULL. */
+static CGImageSourceRef CreateSource(NSString *path) {
   NSDictionary *about = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
-  if (!about || about.fileSize > kMostBytes) return nil;
-  CGImageSourceRef source =
-      CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
-  if (!source) return nil;
+  if (!about || about.fileSize > kMostBytes) return NULL;
+  return CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+}
+
+static CGImageRef CreatePicture(NSString *path) {
+  CGImageSourceRef source = CreateSource(path);
+  if (!source) return NULL;
   NSDictionary *known =
       CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
   size_t across = [known[(id)kCGImagePropertyPixelWidth] unsignedLongValue];
@@ -33,8 +39,51 @@ static NSMutableData *Pixels(NSString *path, size_t *width, size_t *height) {
     });
   }
   CFRelease(source);
-  if (!image) return nil;
+  return image;
+}
 
+/** One frame of an animation, with what earlier frames left of it. */
+static CGImageRef CreateFrame(NSString *path, size_t index, size_t count) {
+  CGImageSourceRef source = CreateSource(path);
+  if (!source) return NULL;
+  CGImageRef image = NULL;
+  if (index < count && CGImageSourceGetCount(source) == count &&
+      CGImageSourceGetStatusAtIndex(source, index) == kCGImageStatusComplete) {
+    image = CGImageSourceCreateImageAtIndex(source, index, NULL);
+  }
+  CFRelease(source);
+  return image;
+}
+
+/** A video that never loads anything from elsewhere, whatever its file says. */
+static AVURLAsset *Video(NSString *path) {
+  return [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path]
+                             options:@{
+                               AVURLAssetReferenceRestrictionsKey :
+                                   @(AVAssetReferenceRestrictionForbidAll)
+                             }];
+}
+
+static CGImageRef CreateVideoFrame(NSString *path, double seconds) {
+  AVURLAsset *video = Video(path);
+  AVAssetTrack *track = [video tracksWithMediaType:AVMediaTypeVideo].firstObject;
+  if (!track) return NULL;
+  // Sound may start before the picture and last longer; the nearest picture is seen then.
+  double start = CMTimeGetSeconds(track.timeRange.start);
+  double end = CMTimeGetSeconds(CMTimeRangeGetEnd(track.timeRange));
+  if (!std::isfinite(start) || !std::isfinite(end)) return NULL;
+  double time = std::max(start, std::min(seconds, end - 0.001));
+  AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:video];
+  generator.appliesPreferredTrackTransform = YES;
+  generator.requestedTimeToleranceBefore = kCMTimeZero;
+  generator.requestedTimeToleranceAfter = kCMTimeZero;
+  return [generator copyCGImageAtTime:CMTimeMakeWithSeconds(time, 600000)
+                           actualTime:NULL
+                                error:nil];
+}
+
+/** Red, green, blue, alpha, with the alpha taken out of the colours, as a canvas does. */
+static NSMutableData *Pixels(CGImageRef image, size_t *width, size_t *height) {
   *width = CGImageGetWidth(image);
   *height = CGImageGetHeight(image);
   size_t row = *width * 4;
@@ -45,7 +94,6 @@ static NSMutableData *Pixels(NSString *path, size_t *width, size_t *height) {
       (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
   CGColorSpaceRelease(colours);
   if (canvas) CGContextDrawImage(canvas, CGRectMake(0, 0, *width, *height), image);
-  CGImageRelease(image);
   if (!canvas) return nil;
   CGContextRelease(canvas);
   vImage_Buffer all = {pixels.mutableBytes, *height, *width, row};
@@ -89,11 +137,60 @@ static NSArray<NSNumber *> *Numbers(const Ort::Value &value) {
 - (void)classify:(NSString *)path
          resolve:(RCTPromiseResolveBlock)resolve
           reject:(RCTPromiseRejectBlock)reject {
+  [self answer:^{ return [self look:CreatePicture(path)]; } resolve:resolve reject:reject];
+}
+
+- (void)classifyFrame:(NSString *)path
+                index:(double)index
+           frameCount:(double)frameCount
+                width:(double)width
+               height:(double)height
+              resolve:(RCTPromiseResolveBlock)resolve
+               reject:(RCTPromiseRejectBlock)reject {
+  [self answer:^{
+    CGImageRef image = CreateFrame(path, (size_t)index, (size_t)frameCount);
+    return [self look:image width:width height:height];
+  } resolve:resolve reject:reject];
+}
+
+- (void)videoInfo:(NSString *)path
+          resolve:(RCTPromiseResolveBlock)resolve
+           reject:(RCTPromiseRejectBlock)reject {
+  [self answer:^NSDictionary * {
+    AVURLAsset *video = Video(path);
+    AVAssetTrack *track = [video tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    double duration = CMTimeGetSeconds(video.duration);
+    if (!track || !std::isfinite(duration)) return nil;
+    CGRect seen = CGRectApplyAffineTransform(
+        CGRectMake(0, 0, track.naturalSize.width, track.naturalSize.height),
+        track.preferredTransform);
+    return @{
+      @"duration" : @(duration),
+      @"width" : @(std::round(seen.size.width)),
+      @"height" : @(std::round(seen.size.height)),
+    };
+  } resolve:resolve reject:reject];
+}
+
+- (void)classifyVideoFrame:(NSString *)path
+                   seconds:(double)seconds
+                     width:(double)width
+                    height:(double)height
+                   resolve:(RCTPromiseResolveBlock)resolve
+                    reject:(RCTPromiseRejectBlock)reject {
+  [self answer:^{
+    return [self look:CreateVideoFrame(path, seconds) width:width height:height];
+  } resolve:resolve reject:reject];
+}
+
+- (void)answer:(NSDictionary * (^)(void))work
+       resolve:(RCTPromiseResolveBlock)resolve
+        reject:(RCTPromiseRejectBlock)reject {
   dispatch_async(_queue, ^{
     NSDictionary *answer;
     @autoreleasepool {
       try {
-        answer = [self look:path];
+        answer = work();
       } catch (const std::exception &) {
         // The picture then stays hidden.
       }
@@ -119,9 +216,20 @@ static NSArray<NSNumber *> *Numbers(const Ort::Value &value) {
                                         Ort::SessionOptions());
 }
 
-- (NSDictionary *)look:(NSString *)path {
+- (NSDictionary *)look:(CGImageRef)image width:(double)width height:(double)height {
+  if (image && (CGImageGetWidth(image) != width || CGImageGetHeight(image) != height)) {
+    CGImageRelease(image);
+    return nil;
+  }
+  return [self look:image];
+}
+
+/** Releases the picture. */
+- (NSDictionary *)look:(CGImageRef)image {
+  if (!image) return nil;
   size_t width = 0, height = 0;
-  NSMutableData *pixels = Pixels(path, &width, &height);
+  NSMutableData *pixels = Pixels(image, &width, &height);
+  CGImageRelease(image);
   if (!pixels) return nil;
   if (!_environment) _environment = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING);
   if (!_first) _first = [self load:@"sexual"];

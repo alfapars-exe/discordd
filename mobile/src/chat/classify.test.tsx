@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { Platform } from 'react-native';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import BlobUtil from 'react-native-blob-util';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
@@ -8,9 +9,20 @@ import { message, openChannel, push, server, signIn } from '../../test/app';
 import { encryptFile } from '../client/crypto/fileEncryption';
 import Classifier from './NativeClassifier';
 
-jest.mock('./NativeClassifier', () => ({ __esModule: true, default: { classify: jest.fn() } }));
+jest.mock('./NativeClassifier', () => ({
+  __esModule: true,
+  default: {
+    classify: jest.fn(),
+    classifyFrame: jest.fn(),
+    videoInfo: jest.fn(),
+    classifyVideoFrame: jest.fn(),
+  },
+}));
 
-const classify = Classifier!.classify as jest.Mock;
+const { classify, classifyFrame, videoInfo, classifyVideoFrame } = Classifier as unknown as Record<
+  'classify' | 'classifyFrame' | 'videoInfo' | 'classifyVideoFrame',
+  jest.Mock
+>;
 const web = BlobUtil as unknown as {
   answer: (request: { url: string }) => { status: number; bytes: Uint8Array };
 };
@@ -27,6 +39,13 @@ const png = (says: string, ...more: Buffer[]) =>
     chunk('IDAT', says),
     chunk('IEND', ''),
   ]);
+/** As many frames of one pixel as asked for. */
+const gif = (frames: number) =>
+  Buffer.concat([
+    Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00', 'latin1'),
+    ...Array(frames).fill(Buffer.from([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0, 0])),
+    Buffer.from([0x3b]),
+  ]);
 const CLEAN = { sexual: 0.01, disturbing: [0.01, 0.01, 0.98] };
 
 /** What lies on the server, what was asked for, and what the models were given. */
@@ -35,6 +54,10 @@ let asked: string[];
 let seen: string[];
 /** What the models say of a picture that holds this word. */
 let verdicts: Record<string, typeof CLEAN>;
+/** What they say of a frame, by its number or second; null if it cannot be decoded. */
+let frame: (at: number) => typeof CLEAN | null;
+/** What was asked of each frame, without the path. */
+let frames: number[][];
 
 const defaults = web.answer;
 beforeEach(async () => {
@@ -54,6 +77,22 @@ beforeEach(async () => {
     const word = Object.keys(verdicts).find((one) => content.includes(one));
     if (!word) throw new Error('E_PICTURE');
     return verdicts[word];
+  });
+  frame = () => CLEAN;
+  frames = [];
+  const look = async (path: string, at: number, ...expected: number[]) => {
+    expect(existsSync(path)).toBe(true);
+    seen.push(path);
+    frames.push([at, ...expected]);
+    const said = frame(at);
+    if (!said) throw new Error('E_PICTURE');
+    return said;
+  };
+  classifyFrame.mockReset().mockImplementation(look);
+  classifyVideoFrame.mockReset().mockImplementation(look);
+  videoInfo.mockReset().mockImplementation(async (path: string) => {
+    seen.push(path);
+    return { duration: 8, width: 640, height: 360 };
   });
   await signIn();
   await openChannel();
@@ -195,6 +234,170 @@ test('an animation called a picture never reaches the models', async () => {
   expect(seen).toEqual([]);
 });
 
+const GIF = { mime_type: 'image/gif' };
+const MP4 = { mime_type: 'video/mp4' };
+const deleted = () => expect(seen.some((path) => existsSync(path))).toBe(false);
+
+test('a short animation is shown once every frame of it is cleared', async () => {
+  await theirs({ 'a.gif': gif(2) }, {}, GIF);
+  expect(await screen.findByTestId('picture-a.gif')).toBeTruthy();
+  expect(frames).toEqual([
+    [0, 2, 1, 1],
+    [1, 2, 1, 1],
+  ]);
+  deleted();
+
+  frame = (at) => (at === 1 ? { ...CLEAN, sexual: 0.9 } : CLEAN);
+  await theirs({ 'b.gif': gif(5) }, {}, GIF);
+  expect(await screen.findByText(/5 karenin 5 tanesi/)).toBeTruthy();
+  expect(screen.getByTestId('reveal-media')).toBeTruthy();
+  expect(screen.queryByTestId('picture-b.gif')).toBeNull();
+});
+
+test('five clean frames do not clear a longer animation', async () => {
+  await theirs({ 'a.gif': gif(9) }, {}, GIF);
+  expect(await screen.findByText(/9 karenin 5 tanesi/)).toBeTruthy();
+  expect(frames.map(([at]) => at)).toEqual([0, 2, 4, 6, 8]);
+  expect(screen.getByTestId('reveal-media')).toBeTruthy();
+  expect(screen.queryByTestId('picture-a.gif')).toBeNull();
+  await fireEvent.press(screen.getByTestId('reveal-media'));
+  expect(await screen.findByTestId('picture-a.gif')).toBeTruthy();
+});
+
+test('an animation with a frame that cannot be decoded stays hidden', async () => {
+  frame = (at) => (at === 1 ? null : CLEAN);
+  await theirs({ 'a.gif': gif(3) }, {}, GIF);
+  expect(await screen.findByTestId('analyse-again')).toBeTruthy();
+  expect(screen.queryByTestId('picture-a.gif')).toBeNull();
+  expect(frames).toHaveLength(2);
+  deleted();
+});
+
+test('Android cannot decode single frames, so animations stay hidden there', async () => {
+  jest.replaceProperty(Platform, 'OS', 'android');
+  await theirs({ 'a.gif': gif(2) }, {}, GIF);
+  await screen.findByTestId('reveal-media');
+  await act(async () => new Promise((done) => setTimeout(done, 300)));
+  expect(asked).toEqual([]);
+  const size = '\0\0\0\x01';
+  const frameControl = chunk('fcTL', `${size}${size}${size}\0\0\0\0\0\0\0\0`.padEnd(26, '\0'));
+  const moving = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', `${size}${size}`.padEnd(13, '\0')),
+    chunk('acTL', '\0\0\0\x02\0\0\0\0'),
+    frameControl,
+    chunk('IDAT', 'clean'),
+    frameControl,
+    chunk('fdAT', 'clean'),
+    chunk('IEND', ''),
+  ]);
+  await theirs({ 'b.png': moving });
+  expect(await screen.findByTestId('analyse-again')).toBeTruthy();
+  expect(frames).toEqual([]);
+
+  // The same file is looked at where that is possible.
+  jest.replaceProperty(Platform, 'OS', 'ios');
+  await fireEvent.press(screen.getByTestId('analyse-again'));
+  expect(await screen.findByTestId('picture-b.png')).toBeTruthy();
+  expect(frames).toHaveLength(2);
+});
+
+test('a video is looked at in five places, but never cleared', async () => {
+  await theirs({ 'a.mp4': Buffer.from('video') }, {}, MP4);
+  expect(await screen.findByText(/8 saniyelik videoda 5 kare/)).toBeTruthy();
+  expect(frames).toEqual([0, 1.99975, 3.9995, 5.99925, 7.999].map((at) => [at, 640, 360]));
+  expect(screen.getByTestId('reveal-media')).toBeTruthy();
+  expect(seen.every((path) => path.endsWith('/video.mp4'))).toBe(true);
+  deleted();
+});
+
+test('a clean picture beside a video does not clear both', async () => {
+  files['x.png'] = png('clean');
+  files['x.mp4'] = Buffer.from('video');
+  await theirs(
+    {},
+    {
+      attachments: ['png', 'mp4'].map((kind) => ({
+        id: kind,
+        filename: `x.${kind}`,
+        file_url: `/api/uploads/x.${kind}`,
+        file_size: 5,
+        mime_type: kind === 'png' ? 'image/png' : 'video/mp4',
+      })),
+    },
+  );
+  expect(await screen.findByText(/8 saniyelik videoda 5 kare/)).toBeTruthy();
+  expect(screen.queryByTestId('picture-x.png')).toBeNull();
+});
+
+test('a video that is too long, too large or unreadable stays hidden', async () => {
+  const wrong = [
+    { duration: 120.5, width: 640, height: 360 },
+    { duration: 0, width: 640, height: 360 },
+    { duration: NaN, width: 640, height: 360 },
+    { duration: 8, width: 4000, height: 1001 },
+    { duration: 8, width: 0, height: 360 },
+  ];
+  for (const about of wrong) videoInfo.mockResolvedValueOnce(about);
+  for (const [at] of wrong.entries()) {
+    await theirs({ 'a.mp4': Buffer.from('video') }, {}, MP4);
+    await waitFor(() => expect(screen.getAllByTestId('analyse-again')).toHaveLength(at + 1));
+  }
+  expect(frames).toEqual([]);
+  frame = (at) => (at > 5 ? null : CLEAN);
+  await theirs({ 'a.mp4': Buffer.from('video') }, {}, MP4);
+  await waitFor(() =>
+    expect(screen.getAllByTestId('analyse-again')).toHaveLength(wrong.length + 1),
+  );
+  expect(frames).toHaveLength(4);
+  deleted();
+});
+
+test('frames that take more than half a minute count as failed', async () => {
+  let now = 1_000_000;
+  frame = () => {
+    now += 16_000;
+    return CLEAN;
+  };
+  jest.spyOn(Date, 'now').mockImplementation(() => now);
+  await theirs({ 'a.gif': gif(2) }, {}, GIF);
+  expect(await screen.findByTestId('analyse-again')).toBeTruthy();
+  expect(frames).toHaveLength(2);
+  expect(screen.queryByTestId('picture-a.gif')).toBeNull();
+});
+
+test('an iPhone does not fetch a video in a format it cannot decode', async () => {
+  await theirs({ 'a.webm': Buffer.from('video') }, {}, { mime_type: 'video/webm' });
+  await screen.findByTestId('reveal-media');
+  await act(async () => new Promise((done) => setTimeout(done, 300)));
+  expect(asked).toEqual([]);
+  jest.replaceProperty(Platform, 'OS', 'android');
+  await theirs({ 'b.webm': Buffer.from('video') }, {}, { mime_type: 'video/webm' });
+  expect((await screen.findAllByText(/8 saniyelik videoda 5 kare/)).length).toBeGreaterThan(0);
+  expect(seen[0]!.endsWith('/video.webm')).toBe(true);
+});
+
+test('the decrypted copy of an animation is deleted, also on failure', async () => {
+  useE2EEStore.setState({ localDeviceId: 'phone' });
+  const sealed = async (name: string, content: Buffer) => {
+    const { encryptedBlob, meta } = await encryptFile(
+      new File([new Uint8Array(content)], name, { type: 'image/gif' }),
+    );
+    await theirs(
+      { [`${name}.bin`]: Buffer.from(await encryptedBlob.arrayBuffer()) },
+      { encryption_version: 1, content: '', e2ee_file_keys: [meta] },
+      { mime_type: 'application/octet-stream' },
+    );
+  };
+  await sealed('a.gif', gif(2));
+  expect(await screen.findByTestId('picture-a.gif')).toBeTruthy();
+  frame = () => null;
+  await sealed('b.gif', gif(3));
+  expect(await screen.findByTestId('analyse-again')).toBeTruthy();
+  expect(new Set(seen).size).toBe(2);
+  deleted();
+});
+
 test('one clean picture does not clear what stands beside it', async () => {
   verdicts.bad = { ...CLEAN, sexual: 0.9 };
   await theirs({ 'a.png': png('clean'), 'b.png': png('bad') });
@@ -209,7 +412,7 @@ test('nothing is fetched to look at it from another place, or that could not be 
   await theirs({}, { content: 'https://example.com/page' });
   await theirs(clean, {}, { file_url: 'https://example.com/api/uploads/a.png' });
   await theirs(clean, {}, { file_url: '/api/uploads/../servers' });
-  await theirs(clean, {}, { mime_type: 'video/mp4' });
+  await theirs(clean, {}, { mime_type: 'video/quicktime' });
   await theirs(clean, {}, { file_size: 12 * 1024 * 1024 + 1 });
   await theirs(Object.fromEntries([1, 2, 3, 4, 5].map((name) => [`${name}.png`, png('clean')])));
   await waitFor(() => expect(screen.getAllByTestId('reveal-media').length).toBeGreaterThan(4));

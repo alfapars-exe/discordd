@@ -215,6 +215,7 @@ function Pictures({
     : blocked
     ? 'mediaSafetyBlocked'
     : 'mediaSafetyUnknown';
+  const { frameSampling, videoSampling } = analysis ?? {};
   return (
     <>
       {children(shown, openLabel)}
@@ -227,6 +228,22 @@ function Pictures({
             testID="reveal-media"
           />
           {status === 'loading' && <Text style={styles.note}>{t('mediaAnalysisLoading')}</Text>}
+          {frameSampling && (
+            <Text style={styles.note}>
+              {t('mediaAnalysisFramesSampled', {
+                sampled: frameSampling.sampledFrameCount,
+                total: frameSampling.totalFrameCount,
+              })}
+            </Text>
+          )}
+          {videoSampling && (
+            <Text style={styles.note}>
+              {t('mediaAnalysisVideoSampled', {
+                sampled: videoSampling.sampledFrameCount,
+                duration: Math.ceil(videoSampling.durationSeconds),
+              })}
+            </Text>
+          )}
           {status === 'error' && (
             <Notice
               text={t('mediaAnalysisUnknown')}
