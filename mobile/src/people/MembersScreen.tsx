@@ -6,6 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { MemberWithRoles } from '../../../client/src/types';
 import { partitionMembers } from '../../../client/src/components/layout/memberGrouping';
 import { useNowTick } from '../../../client/src/hooks/useNowTick';
+import { useUserCosmetics } from '../../../client/src/hooks/useUserCosmetics';
 import { useMemberStore, useMemberTimeout } from '../../../client/src/stores/memberStore';
 import { lastSeenLabel } from '../../../client/src/utils/dateFormat';
 import type { Routes } from '../routes';
@@ -135,6 +136,7 @@ type RowProps = {
 function MemberRow({ member, serverId, online, now, onPress }: RowProps) {
   const { t, i18n } = useTranslation('common');
   const timeout = useMemberTimeout(serverId, member.id);
+  const worn = useUserCosmetics(member.id, serverId);
   const seen =
     !online && member.last_seen_at
       ? lastSeenLabel(Date.parse(member.last_seen_at), now, i18n.language)
@@ -149,6 +151,7 @@ function MemberRow({ member, serverId, online, now, onPress }: RowProps) {
       status={online ? member.status : 'offline'}
       detail={detail ?? member.custom_status}
       serverId={serverId}
+      worn={worn}
       onPress={onPress}
       testID={`member-${member.id}`}
     />
