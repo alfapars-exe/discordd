@@ -3,7 +3,7 @@ import type { IdentityKeyChange } from '../../../../client/src/crypto/signalProt
 import { PREKEY_BATCH_SIZE, type SignalWireMessage } from '../../../../client/src/crypto/types';
 import { vault } from './vault';
 
-export { fromBase64, toBase64 } from './vault';
+export { fromBase64, toBase64 } from '../bytes';
 
 type IsCurrent = () => boolean;
 const always: IsCurrent = () => true;

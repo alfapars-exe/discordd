@@ -8,6 +8,7 @@ import Clipboard from '@react-native-clipboard/clipboard';
 import { createMMKV } from 'react-native-mmkv';
 import { install } from 'react-native-quick-crypto';
 import { version } from '../../package.json';
+import { downloadLink } from './files';
 
 const web = globalThis as unknown as Record<string, unknown>;
 web.__APP_VERSION__ = version;
@@ -107,7 +108,11 @@ const inFront = () => AppState.currentState !== 'background';
 const page = {
   ...eventTarget(),
   documentElement: unstyled,
-  body: unstyled,
+  body: { ...unstyled, appendChild() {} },
+  createElement(tag: string) {
+    if (tag !== 'a') throw new Error(`No <${tag}> on a phone`);
+    return downloadLink();
+  },
   activeElement: null,
   get hidden() {
     return !inFront();

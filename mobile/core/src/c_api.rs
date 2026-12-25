@@ -28,6 +28,15 @@ pub unsafe extern "C" fn hichat_vault_call(
 }
 
 /// # Safety
+/// `request` is a C string. The answer goes back to `hichat_vault_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hichat_vault_work(request: *const c_char) -> *mut c_char {
+    text(crate::work(
+        &unsafe { CStr::from_ptr(request) }.to_string_lossy(),
+    ))
+}
+
+/// # Safety
 /// `text` came from one of the functions above and is not used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hichat_vault_free(text: *mut c_char) {

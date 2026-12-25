@@ -40,3 +40,16 @@ pub fn native_call<'local>(
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }
+
+#[jni_mangle("net.mqvi.app.Vault")]
+pub fn native_work<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    request: JString<'local>,
+) -> JString<'local> {
+    env.with_env(|env| -> jni::errors::Result<_> {
+        let request = Zeroizing::new(request.try_to_string(env)?);
+        env.new_string(crate::work(&request))
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}

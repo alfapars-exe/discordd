@@ -6,6 +6,7 @@
 extern "C" {
 char *hichat_vault_open(const char *path, const uint8_t *key);
 char *hichat_vault_call(const char *path, const char *request);
+char *hichat_vault_work(const char *request);
 void hichat_vault_free(char *text);
 }
 
@@ -48,6 +49,14 @@ static NSString *take(char *text) {
     }
     return take(hichat_vault_call(path.fileSystemRepresentation, request.UTF8String));
   }
+}
+
+- (void)work:(NSString *)request
+     resolve:(RCTPromiseResolveBlock)resolve
+      reject:(RCTPromiseRejectBlock)reject {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    resolve(take(hichat_vault_work(request.UTF8String)));
+  });
 }
 
 /** The path of the opened vault, or nil and an error code. */

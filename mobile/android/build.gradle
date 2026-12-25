@@ -18,4 +18,11 @@ buildscript {
     }
 }
 
+// Some libraries name an older SDK than their own dependencies ask for.
+subprojects {
+    plugins.withId("com.android.library") {
+        androidComponents.finalizeDsl { it.compileSdk = rootProject.ext.compileSdkVersion }
+    }
+}
+
 apply plugin: "com.facebook.react.rootproject"

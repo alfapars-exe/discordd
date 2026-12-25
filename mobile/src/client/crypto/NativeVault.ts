@@ -7,6 +7,8 @@ export interface Spec extends TurboModule {
    * returns, and no other code runs in between.
    */
   readonly call: (name: string, request: string) => string;
+  /** Long work on files, on another thread. Uses no vault. */
+  readonly work: (request: string) => Promise<string>;
 }
 
 export default TurboModuleRegistry.getEnforcing<Spec>('Vault');

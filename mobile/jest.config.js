@@ -24,6 +24,7 @@ module.exports = {
     '^@capacitor/core$': '<rootDir>/src/client/capacitor.ts',
     '^@capacitor/app$': '<rootDir>/src/client/capacitorApp.ts',
     '^@capacitor/status-bar$': '<rootDir>/src/client/capacitorStatusBar.ts',
+    '^react-native-blob-util$': '<rootDir>/test/blobUtil.js',
     '^react-native-nitro-modules$': '<rootDir>/test/empty.js',
     '^react-native-quick-crypto$': '<rootDir>/test/crypto.js',
     '^@react-native-clipboard/clipboard$':

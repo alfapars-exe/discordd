@@ -9,7 +9,8 @@ import type {
   TrustedIdentity,
 } from '../../../../client/src/crypto/types';
 import type { SenderKeyView } from './senderKeyProtocol';
-import { fromBase64, toBase64, vault } from './vault';
+import { fromBase64, toBase64 } from '../bytes';
+import { vault } from './vault';
 
 type IsCurrent = () => boolean;
 const always: IsCurrent = () => true;

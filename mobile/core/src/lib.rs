@@ -3,6 +3,7 @@
 //!
 //! The platform side opens a vault with a 32-byte key that it keeps in the
 //! Android Keystore or the iOS Keychain, then passes requests through [`call`].
+mod files;
 mod records;
 mod vault;
 
@@ -44,6 +45,17 @@ pub fn call(path: &str, request: &str) -> String {
         vault.call(request)
     }))
     .unwrap_or_else(|_| Err("vault_panicked".into()));
+    respond(answer)
+}
+
+/// Long work on files, for a background thread. Needs no vault and does not
+/// keep one waiting. Answers like [`call`].
+pub fn work(request: &str) -> String {
+    let answer = catch_unwind(|| files::work(request));
+    respond(answer.unwrap_or_else(|_| Err("work_panicked".into())))
+}
+
+fn respond(answer: Result<serde_json::Value, String>) -> String {
     match answer {
         Ok(value) => serde_json::json!({ "value": value }),
         Err(code) => serde_json::json!({ "error": code }),

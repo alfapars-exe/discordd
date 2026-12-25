@@ -5,12 +5,14 @@ import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import com.facebook.react.BaseReactPackage
 import com.facebook.react.bridge.NativeModule
+import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.module.model.ReactModuleInfo
 import com.facebook.react.module.model.ReactModuleInfoProvider
 import java.io.File
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -25,6 +27,8 @@ import org.json.JSONObject
 class Vault(context: ReactApplicationContext) : NativeVaultSpec(context) {
   private val folder = File(context.noBackupFilesDir, "vaults")
   private val opened = HashSet<String>()
+  // One at a time: a large file is held in memory while it is worked on.
+  private val background = Executors.newSingleThreadExecutor()
 
   @Synchronized
   override fun call(name: String, request: String): String {
@@ -42,6 +46,21 @@ class Vault(context: ReactApplicationContext) : NativeVaultSpec(context) {
       opened.add(name)
     }
     return nativeCall(path.path, request)
+  }
+
+  override fun work(request: String, promise: Promise) {
+    background.execute {
+      try {
+        promise.resolve(nativeWork(request))
+      } catch (error: RuntimeException) {
+        promise.reject("work_failed", error)
+      }
+    }
+  }
+
+  override fun invalidate() {
+    background.shutdown()
+    super.invalidate()
   }
 
   private fun open(path: File): String? {
@@ -114,6 +133,8 @@ class Vault(context: ReactApplicationContext) : NativeVaultSpec(context) {
     @JvmStatic private external fun nativeOpen(path: String, key: ByteArray): String?
 
     @JvmStatic private external fun nativeCall(path: String, request: String): String
+
+    @JvmStatic private external fun nativeWork(request: String): String
   }
 }
 

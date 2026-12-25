@@ -23,6 +23,7 @@ const inRust = [
   'keyStorage',
   'keyBackup',
   'legacyKeyArchive',
+  'fileEncryption',
 ];
 /** Client files that need the web bundler or Web Audio. */
 const files = {

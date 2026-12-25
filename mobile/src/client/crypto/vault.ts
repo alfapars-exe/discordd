@@ -22,20 +22,16 @@ function vaultName(): string {
 }
 
 export function vault<T = null>(op: string, fields: object = {}): T {
-  const answer = JSON.parse(NativeVault.call(vaultName(), JSON.stringify({ ...fields, op }))) as {
-    value: T;
-    error?: string;
-  };
+  return read(NativeVault.call(vaultName(), JSON.stringify({ ...fields, op })));
+}
+
+/** Work on files, which takes longer and needs none of the kept keys. */
+export async function vaultWork<T = null>(op: string, fields: object): Promise<T> {
+  return read(await NativeVault.work(JSON.stringify({ ...fields, op })));
+}
+
+function read<T>(text: string): T {
+  const answer = JSON.parse(text) as { value: T; error?: string };
   if (answer.error !== undefined) throw new Error(answer.error);
   return answer.value;
-}
-
-export function toBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-export function fromBase64(text: string): Uint8Array {
-  return Uint8Array.from(atob(text), (character) => character.charCodeAt(0));
 }

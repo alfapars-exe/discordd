@@ -3,7 +3,7 @@
   "compilerOptions": {
     "target": "ES2022",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "types": ["jest"],
+    "types": ["jest", "node"],
     // The shared client code has no node_modules of its own in this app.
     "paths": {
       "@capacitor/core": ["./src/client/capacitor.ts"],

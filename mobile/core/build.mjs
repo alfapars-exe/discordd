@@ -10,6 +10,8 @@ import { join } from 'node:path';
 
 const here = import.meta.dirname;
 const [system, ...rest] = process.argv.slice(2);
+// The processor's own AES where there is one; it is asked at run time.
+const hardware = '--cfg aes_armv8 --cfg polyval_armv8';
 const run = (program, args, env) =>
   execFileSync(program, args, { cwd: here, stdio: 'inherit', env: { ...process.env, ...env } });
 
@@ -38,7 +40,7 @@ if (system === 'android') {
     const folder = build(target, {
       [`CARGO_TARGET_${name}_LINKER`]: clang,
       // Android 7, the oldest version the app supports.
-      [`CARGO_TARGET_${name}_RUSTFLAGS`]: `-Clink-arg=--target=${target.replace(
+      [`CARGO_TARGET_${name}_RUSTFLAGS`]: `${hardware} -Clink-arg=--target=${target.replace(
         'armv7',
         'armv7a',
       )}24`,
@@ -51,9 +53,10 @@ if (system === 'android') {
   }
 } else if (system === 'ios') {
   const library = 'libhichat_mobile_core.a';
-  const phone = join(build('aarch64-apple-ios'), library);
+  const flags = { RUSTFLAGS: hardware };
+  const phone = join(build('aarch64-apple-ios', flags), library);
   const simulators = ['aarch64-apple-ios-sim', 'x86_64-apple-ios'].map((target) =>
-    join(build(target), library),
+    join(build(target, flags), library),
   );
   const both = join(here, 'target', 'simulator');
   mkdirSync(both, { recursive: true });

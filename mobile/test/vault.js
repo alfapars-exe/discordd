@@ -10,18 +10,20 @@ const program = path.join(__dirname, '../core/target/debug/examples/vault');
 const folder = mkdtempSync(path.join(tmpdir(), 'hichat-vault-'));
 process.on('exit', () => rmSync(folder, { recursive: true, force: true }));
 
+function run(options, input) {
+  const { status, stdout, stderr, error } = spawnSync(program, options, {
+    input,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  if (status !== 0) throw error ?? new Error(stderr);
+  return stdout;
+}
+
 module.exports = {
   __esModule: true,
   default: {
-    call(name, input) {
-      const file = path.join(folder, name);
-      const { status, stdout, stderr, error } = spawnSync(program, [file, '07'.repeat(32)], {
-        input,
-        encoding: 'utf8',
-        windowsHide: true,
-      });
-      if (status !== 0) throw error ?? new Error(stderr);
-      return stdout;
-    },
+    call: (name, input) => run([path.join(folder, name), '07'.repeat(32)], input),
+    work: async (input) => run(['work'], input),
   },
 };

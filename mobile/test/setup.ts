@@ -1,3 +1,4 @@
+import './native';
 import '../src/client/globals';
 
 jest.mock(
