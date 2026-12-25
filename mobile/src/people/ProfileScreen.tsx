@@ -25,7 +25,7 @@ import { useSocket } from '../Session';
 import { Button, Heading, IconButton, Row } from '../ui/controls';
 import { SelectRow } from '../ui/inputs';
 import { Page } from '../ui/Screen';
-import { radius, space, themed } from '../ui/theme';
+import { radius, space, themed, useCustomColor } from '../ui/theme';
 import { useAccess, useLoadedMembers } from './access';
 import { friendProblem, openDm, tell, useBusy } from './actions';
 import { BadgeSheet } from './Badges';
@@ -232,6 +232,7 @@ function InServer({ serverId, userId }: { serverId: string; userId: string }) {
   const navigation = useNavigation();
   const confirm = useConfirm();
   const { busy, run } = useBusy();
+  const custom = useCustomColor();
   const { member, me, ...may } = useAccess(serverId, userId);
   const timeout = useMemberTimeout(serverId, userId);
   const [open, setOpen] = useState<Task>();
@@ -279,7 +280,10 @@ function InServer({ serverId, userId }: { serverId: string; userId: string }) {
           <View style={styles.roles} testID="profile-roles">
             {roles.map((role) => (
               <View key={role.id} style={styles.role}>
-                <View style={[styles.dot, !!role.color && { backgroundColor: role.color }]} />
+                <View
+                  style={[styles.dot, !!role.color && { backgroundColor: custom(role.color) }]}
+                  testID={`dot-${role.name}`}
+                />
                 <Text style={styles.roleText}>{role.name}</Text>
               </View>
             ))}

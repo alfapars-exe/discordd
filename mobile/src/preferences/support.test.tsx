@@ -153,6 +153,19 @@ test('diagnostics: the report keeps its text when it fails, and is sent with the
   expect(sent('POST', '/diagnostics-report')).toHaveLength(2);
 });
 
+test('says what the phone can do and what only a computer can', async () => {
+  await signIn();
+  await open('diagnostics');
+  const row = async (name: string) => screen.findByTestId(`capability-${name}`);
+  for (const name of ['media', 'output'])
+    expect(await row(name)).toHaveTextContent(/Destekleniyor/);
+  // On an iPhone, which these tests stand for.
+  expect(await row('screen')).toHaveTextContent(/kullanılamıyor.*henüz ekran paylaşamıyor/);
+  for (const name of ['systemAudio', 'notifications', 'startup', 'tray', 'globalShortcuts'])
+    expect(await row(name)).toHaveTextContent(/kullanılamıyor/);
+  expect(await row('systemHelper')).toHaveTextContent(/Bilgisayardaki HiChat/);
+});
+
 test('diagnostics: the log is saved as a file', async () => {
   jest.replaceProperty(Platform, 'OS', 'android');
   await signIn();

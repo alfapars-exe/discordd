@@ -161,7 +161,7 @@ function Notice({
 const useStyles = themed((theme) => ({
   button: { paddingHorizontal: space[4], paddingVertical: space[2] },
   notice: {
-    minHeight: 64,
+    minHeight: theme.row(64),
     flexDirection: 'row',
     alignItems: 'center',
     gap: space[3],
