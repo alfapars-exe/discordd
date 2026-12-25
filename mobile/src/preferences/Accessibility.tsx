@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAccessibilityStore } from '../../../client/src/stores/accessibilityStore';
 import {
@@ -9,6 +10,7 @@ import { Button, Heading, SwitchRow } from '../ui/controls';
 import { SelectRow, Slider } from '../ui/inputs';
 import { Form, Note, Related, SyncStatus } from './parts';
 import { Preview } from './Preview';
+import { stopSpeaking } from './speech';
 
 const px = (value: number) => `${value} px`;
 const percent = (value: number) => `${value}%`;
@@ -195,6 +197,13 @@ export function TextToSpeech() {
   const { t } = useTranslation('settings');
   const s = useAccessibilityStore();
   const speaks = supportsTextToSpeech();
+  const sampled = useRef(false);
+  useEffect(
+    () => () => {
+      if (sampled.current) stopSpeaking();
+    },
+    [],
+  );
   return (
     <>
       <SwitchRow
@@ -219,7 +228,9 @@ export function TextToSpeech() {
           title={t('acc.ttsPreview')}
           kind="plain"
           disabled={!speaks}
-          onPress={() => previewTextToSpeech(t('acc.ttsPreviewText'))}
+          onPress={() => {
+            sampled.current = previewTextToSpeech(t('acc.ttsPreviewText'));
+          }}
           testID="acc-ttsPreview"
         />
       </Form>
