@@ -13,7 +13,9 @@
       "symbols": "Simgeler",
       "flags": "Bayraklar"
     },
-    "newMessages": "Yeni mesajlar"
+    "newMessages": "Yeni mesajlar",
+    "about": "Kanal hakkında",
+    "channelOptions": "Bildirimler ve kanal seçenekleri"
   },
   "en": {
     "photos": "Photo or video",
@@ -29,6 +31,8 @@
       "symbols": "Symbols",
       "flags": "Flags"
     },
-    "newMessages": "New messages"
+    "newMessages": "New messages",
+    "about": "About this channel",
+    "channelOptions": "Notifications and channel options"
   }
 }
