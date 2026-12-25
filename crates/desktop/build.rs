@@ -1,6 +1,6 @@
 //! Every command the renderer may call. A command missing here is not
 //! reachable even if it is registered; one listed here still needs an entry in
-//! capabilities/main.json for the window that calls it.
+//! capabilities/ for the window that calls it.
 const COMMANDS: &[&str] = &[
     "get_version",
     "relaunch",
@@ -47,6 +47,27 @@ const COMMANDS: &[&str] = &[
     "set_registered_game_overlay",
     "sync_game_join_context",
     "launch_cs2_game_join",
+    "subscribe_overlay",
+    "send_overlay_media",
+    "voice_overlay_snapshot",
+    "clear_overlay_game_notices",
+    "set_overlay_shortcut",
+    "reset_overlay_layout",
+    "open_overlay_media_lease",
+    "get_overlay_media_availability",
+    "confirm_overlay_open_inbox",
+    "confirm_overlay_prepare_notification_reply",
+    "confirm_overlay_open_chat",
+    "resolve_overlay_chat_send",
+    "overlay_voice_action",
+    "overlay_open_inbox",
+    "overlay_prepare_notification_reply",
+    "overlay_open_chat",
+    "overlay_open_chat_composer",
+    "overlay_chat_send",
+    "close_overlay_chat_composer",
+    "send_overlay_media_viewport",
+    "set_overlay_media_receiver_ready",
 ];
 
 fn main() {

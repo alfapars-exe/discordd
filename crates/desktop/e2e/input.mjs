@@ -113,7 +113,7 @@ try {
 
   await check("games are picked by the person and found running, without a path", async () => {
     assert.deepEqual(await page.run("return electronAPI.getRegisteredGames()"),
-      { detection: "available", overlaySupport: "unavailable", backgroundDetectionEnabled: false, games: [] });
+      { detection: "available", overlaySupport: "available", backgroundDetectionEnabled: false, games: [] });
     assert.equal(await page.run("return electronAPI.addRegisteredGame()"), null);
     writeFileSync(`${hooksFile}.pick`, program);
     const game = await page.run("return electronAPI.addRegisteredGame('C:\\\\evil.exe')");

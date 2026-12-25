@@ -996,3 +996,34 @@ fn an_overlay_on_the_desktop_uses_the_primary_screen() {
     rig.toggle();
     assert_eq!(rig.hud.drag_area(), None, "it may go to another screen");
 }
+
+#[test]
+fn a_label_names_one_window_and_nothing_else_does() {
+    for surface in [
+        Surface::Hud,
+        Surface::Actions,
+        Surface::Notifications,
+        Surface::Chat,
+        Surface::Composer,
+    ] {
+        let id = Id {
+            surface,
+            generation: 12,
+        };
+        assert_eq!(Id::parse(&id.to_string()), Some(id));
+    }
+    for label in [
+        "main",
+        "overlay",
+        "overlay-hud",
+        "overlay-hud-",
+        "overlay-hud-01",
+        "overlay-hud-+1",
+        "overlay-other-1",
+        "Overlay-hud-1",
+        "overlay-hud-1-2",
+        "overlay-hud--1",
+    ] {
+        assert_eq!(Id::parse(label), None, "{label}");
+    }
+}

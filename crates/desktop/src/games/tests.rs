@@ -175,7 +175,7 @@ async fn games_are_private_and_the_page_sees_no_path() {
     assert_eq!(
         shown,
         json!({
-            "detection": "available", "overlaySupport": "unavailable", "backgroundDetectionEnabled": false,
+            "detection": "available", "overlaySupport": "available", "backgroundDetectionEnabled": false,
             "games": [{ "id": added.id, "displayName": "SampleGame", "executableName": "SampleGame.exe",
                 "shareAllowed": false, "joinAdapter": "none", "overlayAllowed": false,
                 "availability": "available", "running": true, "lastSeenAt": "2026-10-24T10:00:00.000Z" }],

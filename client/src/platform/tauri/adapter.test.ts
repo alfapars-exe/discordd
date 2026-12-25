@@ -197,6 +197,29 @@ describe("Tauri adapter", () => {
     expect(refused.invoke).toHaveBeenCalledTimes(3);
   });
 
+  it("gives each overlay event to its own listeners, in the order sent", async () => {
+    const { shell, invoke, callbacks } = page();
+    const api = createDesktopApi(shell);
+    const heard: unknown[] = [];
+    const stop = api.onOverlayMedia?.((value) => heard.push(["media", value]));
+    api.onVoiceOverlayUpdate?.((value) => heard.push(["snapshot", value]));
+    await api.setOverlayMediaReceiverReady?.(true);
+    expect(invoke.mock.calls as unknown[][]).toEqual([
+      ["subscribe_overlay", { channel: "__CHANNEL__:0" }],
+      ["set_overlay_media_receiver_ready", { ready: true }],
+    ]);
+
+    callbacks[0]({ message: { channel: "overlay-media", value: 2 }, index: 1 });
+    callbacks[0]({ message: { channel: "overlay-open-chat", value: 0 }, index: 2 });
+    expect(heard).toEqual([]);
+    callbacks[0]({ message: { channel: "voice-overlay-update", value: 1 }, index: 0 });
+    expect(heard.splice(0)).toEqual([["snapshot", 1], ["media", 2]]);
+
+    stop?.();
+    callbacks[0]({ message: { channel: "overlay-media", value: 3 }, index: 3 });
+    expect(heard).toEqual([]);
+  });
+
   it("subscribes again after a refused subscription", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const { shell, invoke } = page();

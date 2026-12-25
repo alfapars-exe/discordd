@@ -3,7 +3,7 @@
 //!
 //! Nothing here touches Windows: each call gets the time, the pointer and the
 //! screen, changes this state and leaves a list of effects, which
-//! windows.rs carries out in the same order. All sizes are
+//! driver.rs carries out in the same order. All sizes are
 //! device-independent pixels.
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -58,6 +58,33 @@ impl Surface {
 pub struct Id {
     pub surface: Surface,
     pub generation: u32,
+}
+
+/// The window's label, which the capability for the overlay matches.
+impl std::fmt::Display for Id {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "overlay-{}-{}", self.surface.name(), self.generation)
+    }
+}
+
+impl Id {
+    pub fn parse(label: &str) -> Option<Self> {
+        let (name, generation) = label.strip_prefix("overlay-")?.rsplit_once('-')?;
+        let surface = [
+            Surface::Hud,
+            Surface::Actions,
+            Surface::Notifications,
+            Surface::Chat,
+            Surface::Composer,
+        ]
+        .into_iter()
+        .find(|surface| surface.name() == name)?;
+        let id = Self {
+            surface,
+            generation: generation.parse().ok()?,
+        };
+        (id.to_string() == label).then_some(id)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

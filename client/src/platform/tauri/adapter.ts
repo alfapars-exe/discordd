@@ -149,6 +149,57 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
     };
   }
 
+  type OverlayEvent = { channel: string; value: unknown };
+  const overlayListeners = new Map<string, Set<(value: never) => void>>();
+  let overlay: Promise<unknown> | null = null;
+
+  /**
+   * One native subscription for every overlay event of this page. For a page
+   * of the overlay it also says that the page is ready for its first snapshot.
+   */
+  function subscribeOverlay(): Promise<unknown> {
+    if (overlay) return overlay;
+    // Large messages are fetched and can be overtaken by small ones.
+    const early = new Map<number, OverlayEvent>();
+    let next = 0;
+    const subscription = (async () => {
+      const id = internals().transformCallback((raw) => {
+        const { message, index } = raw as { message?: OverlayEvent; index: number };
+        if (!message) return;
+        early.set(index, message);
+        for (let event = early.get(next); event; event = early.get(next)) {
+          early.delete(next);
+          next += 1;
+          for (const listener of [...(overlayListeners.get(event.channel) ?? [])]) listener(event.value as never);
+        }
+      });
+      await call("subscribe_overlay", { channel: `__CHANNEL__:${id}` });
+    })();
+    overlay = subscription;
+    subscription.catch((error) => {
+      overlay = null;
+      console.warn("The overlay is not available", error);
+    });
+    return subscription;
+  }
+
+  /** After the subscription, so no event is lost, and in the order asked. */
+  async function callOverlay<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+    await subscribeOverlay();
+    return call<T>(command, args);
+  }
+
+  function listenOverlay<V>(channel: string, listener: (value: V) => void) {
+    const entry = (value: V) => listener(value);
+    const listeners = overlayListeners.get(channel) ?? new Set();
+    overlayListeners.set(channel, listeners);
+    listeners.add(entry);
+    subscribeOverlay().catch(ignore);
+    return () => {
+      listeners.delete(entry);
+    };
+  }
+
   return {
     reserveApiRequest: (binding) => call("reserve_api_request", { binding }),
     cancelApiRequest: (id) => call("cancel_api_request", { id }),
@@ -247,6 +298,41 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
       call("set_registered_game_sharing", { id: id ?? null, allowed: allowed ?? null }),
     setRegisteredGameOverlay: (id, allowed) =>
       call("set_registered_game_overlay", { id: id ?? null, allowed: allowed ?? null }),
+
+    onVoiceOverlayUpdate: (listener) => listenOverlay("voice-overlay-update", listener),
+    sendVoiceOverlaySnapshot: (snapshot) => callOverlay("voice_overlay_snapshot", { snapshot: snapshot ?? null }),
+    clearOverlayGameNotices: () => callOverlay("clear_overlay_game_notices"),
+    setOverlayShortcut: (binding) => callOverlay("set_overlay_shortcut", { binding: binding ?? null }),
+    resetOverlayLayout: () => callOverlay("reset_overlay_layout"),
+    openOverlayMediaLease: (lease) => callOverlay("open_overlay_media_lease", { lease: lease ?? null }),
+    sendOverlayMedia: (envelope) => callOverlay("send_overlay_media", { envelope: envelope ?? null }),
+    sendOverlayMediaViewport: (viewport) => callOverlay("send_overlay_media_viewport", { viewport: viewport ?? null }),
+    setOverlayMediaReceiverReady: (ready) => callOverlay("set_overlay_media_receiver_ready", { ready: ready ?? null }),
+    getOverlayMediaAvailability: () => callOverlay("get_overlay_media_availability"),
+    onOverlayMedia: (listener) => listenOverlay("overlay-media", listener),
+    onOverlayMediaLease: (listener) => listenOverlay("overlay-media-lease", listener),
+    onOverlayMediaViewport: (listener) => listenOverlay("overlay-media-viewport", listener),
+    onOverlayMediaAvailability: (listener) => listenOverlay("overlay-media-availability", listener),
+    sendOverlayVoiceAction: (action, session) =>
+      callOverlay("overlay_voice_action", { action: action ?? null, session: session ?? null }),
+    onOverlayVoiceAction: (listener) => listenOverlay("overlay-voice-action", listener),
+    sendOverlayOpenInbox: (session) => callOverlay("overlay_open_inbox", { session: session ?? null }),
+    confirmOverlayOpenInbox: (session) => callOverlay("confirm_overlay_open_inbox", { session: session ?? null }),
+    onOverlayOpenInbox: (listener) => listenOverlay("overlay-open-inbox", listener),
+    sendOverlayPrepareNotificationReply: (request) =>
+      callOverlay("overlay_prepare_notification_reply", { request: request ?? null }),
+    confirmOverlayPrepareNotificationReply: (request) =>
+      callOverlay("confirm_overlay_prepare_notification_reply", { request: request ?? null }),
+    onOverlayPrepareNotificationReply: (listener) => listenOverlay("overlay-prepare-notification-reply", listener),
+    sendOverlayOpenChat: (session) => callOverlay("overlay_open_chat", { session: session ?? null }),
+    confirmOverlayOpenChat: (session) => callOverlay("confirm_overlay_open_chat", { session: session ?? null }),
+    onOverlayOpenChat: (listener) => listenOverlay("overlay-open-chat", listener),
+    sendOverlayOpenChatComposer: (session) => callOverlay("overlay_open_chat_composer", { session: session ?? null }),
+    sendOverlayChatMessage: (request) => callOverlay("overlay_chat_send", { request: request ?? null }),
+    closeOverlayChatComposer: (session) => callOverlay("close_overlay_chat_composer", { session: session ?? null }),
+    onOverlayChatSend: (listener) => listenOverlay("overlay-chat-send", listener),
+    onOverlayChatComposerClosed: (listener) => listenOverlay("overlay-chat-composer-closed", listener),
+    resolveOverlayChatSend: (request) => callOverlay("resolve_overlay_chat_send", { request: request ?? null }),
 
     syncGameJoinContext: (context) => call("sync_game_join_context", { context: context ?? null }),
     launchCS2GameJoin: (request) => call("launch_cs2_game_join", { request: request ?? null }),

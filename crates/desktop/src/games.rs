@@ -166,7 +166,7 @@ fn is_exe(path: &str) -> bool {
 }
 
 /// The same file under one spelling.
-fn normalized(path: &str) -> String {
+pub fn normalized(path: &str) -> String {
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
     path.replace('/', "\\").to_lowercase()
 }
@@ -410,6 +410,15 @@ impl Games {
         let mut state = self.loaded()?;
         self.start_background(&mut state);
         Ok(())
+    }
+
+    /// The id and the program of each game the overlay may cover.
+    pub async fn overlay_targets(&self) -> Answer<Vec<(String, String)>> {
+        let _turn = self.0.queue.lock().await;
+        let state = self.loaded()?;
+        let allowed = state.games.iter().filter(|game| game.overlay_allowed);
+        let target = |game: &Record| (game.id.clone(), normalized(&game.executable_path));
+        Ok(allowed.map(target).collect())
     }
 
     pub fn dispose(&self) {
@@ -768,10 +777,10 @@ fn due(last: Option<&str>, now: OffsetDateTime) -> bool {
 }
 
 impl Snapshot {
-    /// With what the overlay can do, which is nothing in this shell yet.
+    /// With what the overlay can do: this shell runs on Windows only.
     pub fn answer(self) -> Value {
         let mut answer = json!(self);
-        answer["overlaySupport"] = json!("unavailable");
+        answer["overlaySupport"] = json!("available");
         answer
     }
 }

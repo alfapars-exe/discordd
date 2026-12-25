@@ -49,6 +49,18 @@
     "allow-set-registered-game-sharing",
     "allow-set-registered-game-overlay",
     "allow-sync-game-join-context",
-    "allow-launch-cs2-game-join"
+    "allow-launch-cs2-game-join",
+    "allow-subscribe-overlay",
+    "allow-send-overlay-media",
+    "allow-voice-overlay-snapshot",
+    "allow-clear-overlay-game-notices",
+    "allow-set-overlay-shortcut",
+    "allow-reset-overlay-layout",
+    "allow-open-overlay-media-lease",
+    "allow-get-overlay-media-availability",
+    "allow-confirm-overlay-open-inbox",
+    "allow-confirm-overlay-prepare-notification-reply",
+    "allow-confirm-overlay-open-chat",
+    "allow-resolve-overlay-chat-send"
   ]
 }
