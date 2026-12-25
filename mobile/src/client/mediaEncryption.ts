@@ -182,7 +182,7 @@ class RoomEncryption extends Emitter implements BaseE2EEManager {
       );
       this.senders.set(sender, { track, cryptor });
       cryptor.addEventListener('framecryptorstatechanged', ({ state }) => {
-        if (failed(state)) this.fail(new Error('Media encryption failed'));
+        if (failed(state)) this.fail(new Error(`Media encryption failed: ${state}`));
       });
       // Native calls run in this order, ahead of the coming negotiation.
       cryptor.setKeyIndex(this.keys.index).catch(refuse);
@@ -226,6 +226,8 @@ class RoomEncryption extends Emitter implements BaseE2EEManager {
   private fail = (reason: unknown) => {
     if (this.retired) return;
     const error = reason instanceof Error ? reason : new Error(String(reason));
+    // The room is given up for this; nothing else says why.
+    console.warn('[e2ee]', error.message);
     this.emit(EncryptionEvent.EncryptionError, error, this.room?.localParticipant.identity);
   };
 }

@@ -174,6 +174,7 @@ const phoneDevices = async () => (await api('/devices', token)).map((d) => d.dev
 adb('reverse', 'tcp:9090', 'tcp:9090');
 adb('reverse', 'tcp:7880', 'tcp:7880');
 adb('install', '-r', apk);
+adb('logcat', '-G', '16M');
 adb('logcat', '-c');
 let web;
 try {
@@ -330,9 +331,16 @@ try {
   screenshot('camera-from-web');
   console.log('the phone shows the camera that the web client encrypted');
 
-  await web.camera(false);
-  tap(await byId('voice-camera'));
-  await web.seesVideo();
+  // More than once: a camera that starts while another one stops has ended the call before.
+  for (let round = 1; round <= 4; round++) {
+    await web.camera(false);
+    tap(await byId('voice-camera'));
+    await web.seesVideo();
+    if (round === 4) break;
+    tap(await byId('voice-camera'));
+    await web.camera(true);
+    await wait(2000);
+  }
   screenshot('camera-from-phone');
   await web.screenshot(join(shots, 'camera-from-phone-web.png'));
   console.log("the web client shows the phone's encrypted camera");
@@ -354,6 +362,7 @@ try {
 } catch (error) {
   screenshot('failure');
   await web?.screenshot(join(shots, 'failure-web.png'));
+  writeFileSync(join(shots, 'phone.log'), adb('logcat', '-d'));
   console.error(
     adb('logcat', '-d', '-s', 'ReactNative', 'ReactNativeJS', 'AndroidRuntime')
       .toString()
