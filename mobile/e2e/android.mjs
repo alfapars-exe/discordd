@@ -323,7 +323,8 @@ try {
   }
   shell(`am start -W -n ${APP}/.MainActivity`);
   tap(await byId('voice-leave'));
-  await byId('voice-join');
+  // Leaving closes the page of the room.
+  await byId(`channel-${room.name}`);
   await wait(1000);
   if (/VoiceCallService/.test(shell(`dumpsys activity services ${APP}`))) {
     throw new Error('the call service goes on after leaving');
