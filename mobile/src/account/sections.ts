@@ -1,6 +1,8 @@
 import type { Section } from '../ui/sections';
 import { BlockedUsers } from './BlockedUsers';
 import { Encryption } from './Encryption';
+import { Profile } from './profile/Profile';
+import { Showcase } from './profile/Showcase';
 import { AccountStatus } from './security/AccountStatus';
 import { DataExport } from './security/DataExport';
 import { Deletion } from './security/Deletion';
@@ -16,6 +18,7 @@ const group = 'settings:accountGroup';
 
 /** The account itself: profile, security, encryption, blocked people. */
 export const accountSections: Section[] = [
+  { id: 'profile', title: 'settings:profile', group, icon: 'person', component: Profile },
   { id: 'security', title: 'settings:security', group, icon: 'shield', component: Security },
   { id: 'encryption', title: 'settings:encryption', group, icon: 'lock', component: Encryption },
   {
@@ -59,6 +62,17 @@ export const securityPages: Section[] = [
   },
   { id: 'security-deletion', title: 'settings:deletion.title', icon: 'trash', component: Deletion },
 ].map((page) => ({ ...page, group: 'settings:security' } as Section));
+
+/** The profile's own second page. */
+export const profilePages: Section[] = [
+  {
+    id: 'profile-showcase',
+    title: 'settings:profileShowcase',
+    group: 'settings:profile',
+    icon: 'edit',
+    component: Showcase,
+  },
+];
 
 /** Pages with a long list of their own, which must not sit in another scroll view. */
 export const ownScroll = new Set<string>(['blocked-users']);

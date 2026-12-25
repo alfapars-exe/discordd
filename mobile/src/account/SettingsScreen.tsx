@@ -9,10 +9,10 @@ import { Row } from '../ui/controls';
 import { Page } from '../ui/Screen';
 import { SectionList, SectionPage, type Section } from '../ui/sections';
 import { ExactField, Form, Note } from './parts';
-import { accountSections, ownScroll, securityPages } from './sections';
+import { accountSections, ownScroll, profilePages, securityPages } from './sections';
 
 export const settings: Section[] = [...accountSections, ...preferenceSections];
-const pages = [...settings, ...securityPages];
+const pages = [...settings, ...securityPages, ...profilePages];
 
 /** The list of settings, or the one the route names. */
 export function SettingsScreen() {
