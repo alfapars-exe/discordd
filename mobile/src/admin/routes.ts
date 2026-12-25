@@ -1,9 +1,16 @@
+import i18n from '../../../client/src/i18n';
 import type { Page } from '../routes';
-import { Soon } from '../ui/Soon';
+import { AdminScreen } from './AdminScreen';
 
 export type AdminRoutes = {
-  /** The platform's own administration, for platform admins. */
-  Admin: undefined;
+  /** Platform management; `section` as in the web client's settings, `id` one entry of it. */
+  Admin: { section?: string; id?: string } | undefined;
 };
 
-export const adminPages: Page[] = [{ name: 'Admin', component: Soon }];
+export const adminPages: Page[] = [
+  {
+    name: 'Admin',
+    component: AdminScreen,
+    options: () => ({ title: i18n.t('settings:platformSettings') }),
+  },
+];

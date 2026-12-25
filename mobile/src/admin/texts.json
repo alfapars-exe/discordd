@@ -1,4 +1,20 @@
 {
-  "tr": {},
-  "en": {}
+  "tr": {
+    "noAccess": "Bu sayfayı yalnızca platform yöneticileri görebilir.",
+    "gone": "Bu kayıt artık yok.",
+    "sortBy": "Sıralama",
+    "ascending": "Artan",
+    "descending": "Azalan",
+    "dmFailed": "Sohbet açılamadı",
+    "actions": "İşlemler"
+  },
+  "en": {
+    "noAccess": "Only platform administrators can see this page.",
+    "gone": "This entry no longer exists.",
+    "sortBy": "Sort by",
+    "ascending": "Ascending",
+    "descending": "Descending",
+    "dmFailed": "The conversation could not be opened",
+    "actions": "Actions"
+  }
 }
