@@ -61,7 +61,8 @@
       "area": "servers"
     },
     "p1.voice-binding": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/room.test.tsx: goes on below other pages, and the strip leads back to its channel"
     },
     "p2.password": {
       "area": "account",
@@ -262,7 +263,8 @@
       "done": "dm/group.test.tsx: leaves out the devices of a member who was removed"
     },
     "p4.group-call": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/group/group.test.tsx: shows the own camera and shares the screen, and stops both"
     },
     "p4.invite-search": {
       "area": "servers",
@@ -662,31 +664,37 @@
       "area": "voice"
     },
     "p9.output-level": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/calls/calls.test.tsx: sets how loud the other person is, and hears nobody while deafened"
     },
     "p9.noise-processing": {
       "area": "voice"
     },
     "p9.ptt": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/room.test.tsx: push to talk lets go when the app leaves the screen"
     },
     "p9.camera-preview": {
       "area": "voice"
     },
     "p9.camera-live-switch": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/calls/calls.test.tsx: changes between the front and the back camera, and says so when that fails"
     },
     "p9.camera-cancel": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/people.test.tsx: stays off when the person left before allowing it"
     },
     "p9.screenshare": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/people.test.tsx: starts after the phone said yes, tells the server, and stops"
     },
     "p9.share-audio": {
       "area": "voice"
     },
     "p9.share-quality": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/people.test.tsx: another quality reaches a running share and stays after a loss of the connection"
     },
     "p9.voice-effects": {
       "area": "voice"
@@ -742,7 +750,8 @@
       "done": "voice/music/music.test.tsx: seeks, shuffles and repeats"
     },
     "p10.personal-volume": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/people.test.tsx: the volume of the music bot is only for this listener, and its page opens from the room"
     },
     "p10.queue-persistence": {
       "area": "voice"
@@ -1019,7 +1028,8 @@
       "done": "servers/events.test.tsx: the audit log loads older entries, shows new ones and closes when the right is taken"
     },
     "p3.voice-moderation": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/people.test.tsx: a moderator mutes, deafens, moves and sends out"
     },
     "p3.platform-ban": {
       "area": "admin",
@@ -1038,7 +1048,8 @@
       "done": "admin/admin.test.tsx: a campaign is checked, kept while closed, and published once"
     },
     "p9.mobile-voice-card": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/room.test.tsx: goes on below other pages, and the strip leads back to its channel"
     },
     "p9.mobile-background-call": {
       "area": "voice"
@@ -1047,7 +1058,8 @@
       "area": "voice"
     },
     "p9.mobile-native-voice-drop": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/room.test.tsx: a lost connection comes back by itself, encrypted anew"
     },
     "p9.mobile-audio-interruption": {
       "area": "voice"

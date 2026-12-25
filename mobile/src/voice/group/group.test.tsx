@@ -13,7 +13,7 @@ import { push, sent, server, signIn } from '../../../test/app';
 import { conversations, group, openTalk, page, press, text, toasts } from '../../dm/testing';
 import { navigation } from '../../navigation';
 import { CallButtons } from '../CallButtons';
-import { FakeRoom, media, phone, roomToken, service, settle, setUp } from '../testing';
+import { askedBefore, FakeRoom, media, phone, roomToken, service, settle, setUp } from '../testing';
 
 jest.mock('livekit-client', () => require('../../../test/room').livekit());
 setUp();
@@ -217,6 +217,8 @@ it('joins and leaves with the button of a group', async () => {
   await press('call-group');
   await waitFor(() => expect(FakeRoom.last?.published).toEqual(['microphone']));
   expect(page()).toMatchObject({ name: 'GroupCall', params: { channelId: 'g1', name: 'Tatil' } });
+  // Android gives the service the microphone only if it was allowed by then.
+  await waitFor(() => expect(askedBefore).toEqual([['microphone']]));
   await act(async () => navigation.goBack());
   await press('call-group');
   await waitFor(() => expect(FakeRoom.last.state).toBe('disconnected'));

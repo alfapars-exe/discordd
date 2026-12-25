@@ -3,8 +3,11 @@ import { DisconnectReason, RoomEvent } from 'livekit-client';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { push, sent, server } from '../../test/app';
+import { page } from '../dm/testing';
+import { navigation } from '../navigation';
 import { text } from '../servers/testing';
 import {
+  askedBefore,
   FakeRoom,
   joinVoice,
   media,
@@ -184,5 +187,41 @@ test('push to talk opens the microphone only while the button is held', async ()
   // Muted, the button does nothing.
   await fireEvent.press(screen.getByTestId('voice-mute'));
   expect(screen.getByTestId('voice-talk').props.accessibilityState.disabled).toBe(true);
+  await act(async () => useVoiceStore.getState().setInputMode('voice_activity'));
+});
+
+test('asks for the microphone before the phone keeps the call going', async () => {
+  await joinVoice();
+  await waitFor(() => expect(askedBefore).toEqual([['microphone']]));
+});
+
+test('goes on below other pages, and the strip leads back to its channel', async () => {
+  const room = await joinVoice();
+  expect(screen.queryByTestId('voice-bar')).toBeNull();
+  await act(async () => navigation.navigate('Tabs', { screen: 'Messages' }));
+  expect(page()?.name).not.toBe('Voice');
+  expect(room.state).toBe('connected');
+  expect(media.live.size).toBe(1);
+  await fireEvent.press(await screen.findByTestId('voice-bar-mute'));
+  expect(useVoiceStore.getState().isMuted).toBe(true);
+  expect(screen.getByTestId('voice-bar')).toHaveTextContent(/Salon/);
+  await fireEvent.press(screen.getByTestId('voice-bar'));
+  expect(page()).toMatchObject({ name: 'Voice', params: { serverId: 's1', channelId: 'v1' } });
+  expect(screen.queryByTestId('voice-bar')).toBeNull();
+  expect(FakeRoom.all).toEqual([room]);
+  await act(async () => navigation.navigate('Tabs', { screen: 'Messages' }));
+  await fireEvent.press(await screen.findByTestId('voice-bar-leave'));
+  await allStopped();
+});
+
+test('push to talk lets go when the app leaves the screen', async () => {
+  const room = await joinVoice();
+  const track = room.localParticipant.getTrackPublication('microphone').track;
+  await act(async () => useVoiceStore.getState().setInputMode('push_to_talk'));
+  await fireEvent(await screen.findByTestId('voice-talk'), 'pressIn');
+  await waitFor(() => expect(track.isMuted).toBe(false));
+  // What src/client/globals.ts makes of an app in the background.
+  await act(async () => void window.dispatchEvent(new Event('blur')));
+  await waitFor(() => expect(track.isMuted).toBe(true));
   await act(async () => useVoiceStore.getState().setInputMode('voice_activity'));
 });

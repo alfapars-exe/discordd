@@ -102,10 +102,15 @@ const refused = () => Object.assign(new Error('refused'), { name: 'NotAllowedErr
 const media = {
   live: new Set(),
   asked: [],
+  /** What the person was asked to allow; `answer` holds the answer back. */
+  questions: [],
+  answer: undefined,
   allowed: { microphone: true, camera: true, screen: true },
   reset() {
     this.live.clear();
     this.asked.length = 0;
+    this.questions = [];
+    this.answer = undefined;
     this.allowed = { microphone: true, camera: true, screen: true };
   },
 };
@@ -236,7 +241,11 @@ module.exports = {
       testID: `stream-${props.streamURL}`,
     }),
   permissions: {
-    request: async ({ name }) => media.allowed[name],
+    request: async ({ name }) => {
+      media.questions.push(name);
+      await media.answer;
+      return media.allowed[name];
+    },
     query: async ({ name }) => (media.allowed[name] ? 'granted' : 'denied'),
   },
   broken: false,

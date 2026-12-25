@@ -1,11 +1,13 @@
 /** The voice settings, opened through the whole app. */
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { AppState } from 'react-native';
+import { useP2PCallStore } from '../../../../client/src/stores/p2pCallStore';
 import { useVoiceStore } from '../../../../client/src/stores/voiceStore';
 import { signIn } from '../../../test/app';
 import { openSettings, turn } from '../../account/testHelp';
 import { press, text } from '../../dm/testing';
 import { navigation } from '../../navigation';
+import { useGroupRoom } from '../group/liveGroup';
 import { FakeRoom, joinVoice, media, phone, setUp } from '../testing';
 
 jest.mock('livekit-client', () => require('../../../test/room').livekit());
@@ -88,4 +90,52 @@ it('says how to allow the camera', async () => {
   await press('camera-test');
   await screen.findByText(text('phone:voice.noCamera'));
   expect(screen.queryByTestId('camera-preview')).toBeNull();
+});
+
+it('shows the level of the microphone only while there is one to measure', async () => {
+  const room = await joinVoice();
+  await openSettings('voice');
+  await screen.findByTestId('voice-level');
+  const publication = room.localParticipant.getTrackPublication('microphone');
+  await act(async () => void (await room.localParticipant.unpublishTrack(publication.track)));
+  await waitFor(() => expect(screen.queryByTestId('voice-level')).toBeNull());
+  expect(screen.getByText(text('phone:voice.levelLater'))).toBeOnTheScreen();
+});
+
+it('leaves the camera to whichever call has it on', async () => {
+  await signIn();
+  await openSettings('voice');
+  const free = () => expect(screen.getByTestId('camera-test')).toBeEnabled();
+  const taken = async () => {
+    expect(screen.getByTestId('camera-test')).toBeDisabled();
+    await press('camera-test');
+    expect(media.asked).toEqual([]);
+  };
+  free();
+  await act(async () => useVoiceStore.setState({ isCameraEnabled: true }));
+  await taken();
+  await act(async () => useVoiceStore.setState({ isCameraEnabled: false }));
+  free();
+  await act(async () => useGroupRoom.setState({ wantsCamera: true }));
+  await taken();
+  await act(async () => useGroupRoom.setState({ wantsCamera: false }));
+  free();
+  // A call that only rings, or has sound alone, does not need it.
+  await act(async () => useP2PCallStore.setState({ isVideoOn: true }));
+  free();
+  const activeCall = {
+    id: 'c1',
+    caller_id: 'u1',
+    caller_username: 'ada',
+    receiver_id: 'u2',
+    receiver_username: 'berk',
+    call_type: 'voice',
+    status: 'active',
+  };
+  await act(async () => useP2PCallStore.setState({ activeCall: activeCall as never }));
+  // The page of the call has opened above the settings.
+  await act(async () => navigation.goBack());
+  await taken();
+  await act(async () => useP2PCallStore.setState({ activeCall: null, isVideoOn: false }));
+  free();
 });

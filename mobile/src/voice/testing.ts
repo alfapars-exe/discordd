@@ -63,12 +63,23 @@ export const told = (op: string) =>
 /** Starts and stops of the service that keeps a call going in the background. */
 export const service: string[] = [];
 
+/** Each start of the service, with what the person had been asked until then. */
+export const askedBefore: string[][] = [];
+
+/** Holds the answer to the phone's question back until the returned call. */
+export function waitWithAnswer(): () => Promise<void> {
+  let give = () => {};
+  media.answer = new Promise<void>((resolve) => (give = resolve));
+  return () => act(async () => give());
+}
+
 /** An Android phone that allows everything, and a server with two voice channels. */
 export function setUp() {
   beforeEach(() => {
     FakeRoom.reset();
     media.reset();
     service.length = 0;
+    askedBefore.length = 0;
     phone.sound.length = 0;
     phone.webrtc.broken = false;
     phone.webrtc.log.length = 0;
@@ -76,7 +87,10 @@ export function setUp() {
     jest.spyOn(Platform as { Version: number }, 'Version', 'get').mockReturnValue(34);
     jest.spyOn(PermissionsAndroid, 'request').mockResolvedValue('granted');
     NativeModules.VoiceCallService = {
-      start: async () => void service.push('start'),
+      start: async () => {
+        askedBefore.push([...media.questions]);
+        service.push('start');
+      },
       stop: async () => void service.push('stop'),
     };
     useVoiceStore.setState({ isMuted: false, isDeafened: false });
