@@ -12,7 +12,7 @@ import { useTranslation } from "react-i18next";
 import { ownSubscriptions } from "../../utils/ownSubscriptions";
 import { SHELL_REDESIGN } from "../../utils/uiRedesign";
 import { setTitleBarSlot } from "../../utils/titleBarSlot";
-import { getDesktopApi } from "../../platform/desktop";
+import { getDesktopApi, tellDesktop } from "../../platform/desktop";
 
 function CustomTitleBar() {
   const { t } = useTranslation("settings");
@@ -30,15 +30,15 @@ function CustomTitleBar() {
   }, []);
 
   function handleMinimize() {
-    getDesktopApi()?.minimizeWindow();
+    tellDesktop((api) => api.minimizeWindow());
   }
 
   function handleMaximize() {
-    getDesktopApi()?.maximizeWindow();
+    tellDesktop((api) => api.maximizeWindow());
   }
 
   function handleClose() {
-    getDesktopApi()?.closeWindow();
+    tellDesktop((api) => api.closeWindow());
   }
 
   function handleUpdate() {

@@ -31,7 +31,7 @@ import { getNotificationPreferences, shouldFlashTaskbar } from "../../utils/noti
 import { speakIncomingMessage } from "../../utils/textToSpeech";
 import { resolveMessageSpamDisposition,getMessageSpamDisposition } from "../../utils/messageSpamPolicy";
 import { registerSpamMessage } from "../../utils/registerSpamMessage";
-import { getDesktopApi } from "../../platform/desktop";
+import { tellDesktop } from "../../platform/desktop";
 
 async function refreshChannelAccess(channelId: string, explicitServerId?: string) {
   // Capture the origin before awaiting; the user may switch servers meanwhile.
@@ -186,7 +186,7 @@ export async function handleChannelEvent(msg: WSMessage, isCurrent: () => boolea
         if (!isServerMuted && !isChannelMuted) {
           useReadStateStore.getState().incrementUnread(message.channel_id);
           playNotificationSound();
-          if (shouldFlashTaskbar()) getDesktopApi()?.flashFrame();
+          if (shouldFlashTaskbar()) tellDesktop((api) => api.flashFrame());
           // OS toast — only fires when the window isn't currently focused
           // (notifications.ts handles that gate). Tag = channel id so
           // successive messages in the same channel replace each other
