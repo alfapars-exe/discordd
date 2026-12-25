@@ -281,7 +281,7 @@ const exited = (child) => Promise.race([
 ]);
 let relaunched = null;
 
-try {
+async function shellChecks() {
   let { child, page } = await start();
 
   await check("the page has the app origin, a secure context and a fixed API", async () => {
@@ -616,6 +616,12 @@ try {
     await page.quit();
     assert.equal(await exited(child), 0);
   });
+}
+
+/** Runs the checks, then ends this run's processes and the script. */
+async function run(checks) {
+try {
+  await checks();
 } catch (error) {
   failures += 1;
   console.log(`FAIL  the run stopped: ${error?.stack ?? error}`);
@@ -641,3 +647,11 @@ try {
 }
 console.log(failures ? `${failures} failed` : "all passed");
 process.exit(failures ? 1 : 0);
+}
+
+// The other scripts here use the same server, shell and helpers.
+export {
+  MEDIA, Page, REFRESH, REQUEST, check, exe, exited, home, hooks, hooksFile, launch, children, other,
+  run, seen, settings, start, temp, until, upstream,
+};
+if (process.argv[1] === import.meta.filename) await run(shellChecks);
