@@ -3,6 +3,7 @@ import GroupRemoteVideos from "../../video/GroupRemoteVideos";
 import {useAuthorizedRoomVideos,manualNativeVideo}from "../../video/useAuthorizedRoomVideos";
 import {isPresentedVideoContext,subscribeVideoPresentation}from "../../video/videoPresentation";
 import GroupDMCallCamera from "./GroupDMCallCamera";
+import { mediaEncryption } from "../../audio/mediaEncryption";
 import {ownsP2PCapture}from "../../audio/p2pCaptureOwner";
 import {useMicrophoneCaptureViewStore,latchPrivateCaptureFailure,clearPrivateCaptureFailure,retirePrivateCaptureFailure}from "../../stores/microphoneCaptureViewStore";
 import { useCallback, useMemo, useState, useLayoutEffect, useRef } from "react";
@@ -52,7 +53,7 @@ export default function GroupDMCall({ credentials, onLeave, callSessionNonce, in
     return state.groups.find((group) => group.id === credentials.channel_id)?.key_epoch ?? null;
   });
   const currentMediaEpoch = currentEpoch !== null && currentEpoch === credentials.e2ee_key_epoch;
-  const options = useMemo<RoomOptions | undefined>(() => e2eeWorker ? { e2ee: { keyProvider, worker: e2eeWorker }, adaptiveStream: !manualNativeVideo(), dynacast: true } : undefined, [e2eeWorker, keyProvider]);
+  const options = useMemo<RoomOptions | undefined>(() => e2eeWorker ? { e2ee: mediaEncryption(keyProvider, e2eeWorker), adaptiveStream: !manualNativeVideo(), dynacast: true } : undefined, [e2eeWorker, keyProvider]);
   const admission = useEncryptedRoomAdmission({ enabled: true, token: credentials.token, scope: encryption.ownerScope, keyScope: encryption.keyScope,
     keyReady: encryption.keyReady && currentMediaEpoch, keyError: encryption.keyError, keyProvider, worker: e2eeWorker,
     roomOptions: options ?? {}, isCurrentSource: isCurrentSession, onError: onEncryptionError, allowRestore: (source) => source !== Track.Source.Microphone });
