@@ -6,10 +6,6 @@
 //! For the overlay: `Tracker::start` and `stop` while an overlay may show,
 //! `current` for the newest frame, `subscribe` to be told of changes. The
 //! path stays in this process.
-#![allow(
-    dead_code,
-    reason = "the overlay, which starts the tracker, is not ported yet"
-)]
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};

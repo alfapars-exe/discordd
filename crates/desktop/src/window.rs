@@ -20,7 +20,7 @@ const SAVE_AFTER: Duration = Duration::from_millis(500);
 
 /// Defines window.electronAPI for the client before its own scripts run.
 /// Built from client/src/platform/tauri/adapter.ts.
-const ADAPTER: &str = include_str!("../adapter/adapter.js");
+pub const ADAPTER: &str = include_str!("../adapter/adapter.js");
 
 #[derive(Default)]
 pub struct WindowState {
@@ -268,7 +268,7 @@ fn change_count(window: &WebviewWindow) -> &AtomicU64 {
     &window.state::<Shell>().inner().window.changes
 }
 
-fn screens(app: &AppHandle) -> Vec<Screen> {
+pub fn screens(app: &AppHandle) -> Vec<Screen> {
     app.available_monitors()
         .unwrap_or_default()
         .iter()
@@ -276,7 +276,7 @@ fn screens(app: &AppHandle) -> Vec<Screen> {
         .collect()
 }
 
-fn screen(monitor: &tauri::Monitor) -> Screen {
+pub fn screen(monitor: &tauri::Monitor) -> Screen {
     let area = monitor.work_area();
     Screen {
         origin: (monitor.position().x.into(), monitor.position().y.into()),

@@ -387,7 +387,7 @@ unsafe fn connect(
         webview.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                requested(&args, &env, &cookies, &handle)
+                requested(&args, &env, &cookies, &handle, MAIN)
             })),
             &mut token,
         )?;
@@ -467,11 +467,13 @@ fn permitted(kind: COREWEBVIEW2_PERMISSION_KIND, origin: &str) -> bool {
             || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA)
 }
 
-unsafe fn requested(
+/// `owner` is the label of the window that asks; its requests are its own.
+pub unsafe fn requested(
     args: &ICoreWebView2WebResourceRequestedEventArgs,
     env: &ICoreWebView2Environment,
     cookies: &ICoreWebView2CookieManager,
     app: &AppHandle,
+    owner: &str,
 ) -> Result<()> {
     // SAFETY: event arguments are used on the main thread, within the event
     // or under the deferral.
@@ -513,9 +515,9 @@ unsafe fn requested(
             all.insert(*last, waiting);
             *last
         });
-        let app = app.clone();
+        let (app, owner) = (app.clone(), owner.to_owned());
         tauri::async_runtime::spawn(async move {
-            let reply = answer(&app, uri, method, headers, body, document).await;
+            let reply = answer(&app, &owner, uri, method, headers, body, document).await;
             // Fails only when the event loop has ended.
             let _ = app.run_on_main_thread(move || {
                 if let Err(error) = finish(id, reply) {
@@ -554,6 +556,7 @@ struct Reply {
 /// None is a network error to the page.
 async fn answer(
     app: &AppHandle,
+    owner: &str,
     uri: String,
     method: String,
     headers: Vec<(String, String)>,
@@ -601,7 +604,7 @@ async fn answer(
         shell
             .relay
             .send(
-                MAIN,
+                owner,
                 relay::Request {
                     url,
                     method,

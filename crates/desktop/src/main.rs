@@ -27,6 +27,7 @@ mod leases;
 mod media;
 mod navigation;
 mod old_data;
+mod overlay;
 mod processes;
 mod relay;
 mod settings;
@@ -57,6 +58,7 @@ use hotkeys::Hotkeys;
 use identity::Identity;
 use leases::Leases;
 use media::Media;
+use overlay::Overlay;
 use relay::Relay;
 use settings::Settings;
 use shutdown::{Shutdown, Stop};
@@ -80,6 +82,7 @@ pub struct Shell {
     pub hotkeys: Hotkeys,
     pub games: Games,
     pub cs2: Cs2Join,
+    pub overlay: Overlay,
     pub old_data: old_data::OldData,
     pub media: Media,
     pub updates: Updates,
@@ -104,6 +107,7 @@ impl Shell {
         self.relay.leases.retire(MAIN);
         self.hotkeys.retire();
         self.cs2.retire();
+        self.overlay.main_gone();
         self.media.retire();
     }
 
@@ -166,6 +170,7 @@ pub fn quit(app: &AppHandle) {
     shell.hotkeys.dispose();
     shell.games.dispose();
     shell.cs2.retire();
+    shell.overlay.dispose();
     let (jar, shutdown, app) = (
         Arc::clone(&shell.relay.jar),
         Arc::clone(&shell.shutdown),
@@ -226,6 +231,7 @@ fn setup(app: &AppHandle) -> Result<(), String> {
         Ok(folder) => drop(shell.dumps.set(folder)),
         Err(error) => eprintln!("[crash] no folder for dumps: {error}"),
     }
+    shell.overlay.connect(app, env.clone());
     window::create(app, env).map_err(|e| format!("The window could not be opened: {e}"))?;
     drop(probe);
     tray::create(app).map_err(|e| format!("The tray icon could not be made: {e}"))
@@ -299,6 +305,7 @@ fn main() {
         hotkeys: Hotkeys::new(|bindings| key_listener::create(bindings, identity.hooks.clone())),
         games: Games::new(identity.games.clone(), games::ThisMachine),
         maximized: Mutex::default(),
+        overlay: Overlay::new(&identity),
         media: Media::new(&identity),
         updates: Updates::new(&identity),
         identity,
@@ -351,6 +358,27 @@ fn main() {
             game_commands::set_registered_game_overlay,
             game_commands::sync_game_join_context,
             game_commands::launch_cs2_game_join,
+            overlay::commands::subscribe_overlay,
+            overlay::commands::send_overlay_media,
+            overlay::commands::voice_overlay_snapshot,
+            overlay::commands::clear_overlay_game_notices,
+            overlay::commands::set_overlay_shortcut,
+            overlay::commands::reset_overlay_layout,
+            overlay::commands::open_overlay_media_lease,
+            overlay::commands::get_overlay_media_availability,
+            overlay::commands::confirm_overlay_open_inbox,
+            overlay::commands::confirm_overlay_prepare_notification_reply,
+            overlay::commands::confirm_overlay_open_chat,
+            overlay::commands::resolve_overlay_chat_send,
+            overlay::commands::overlay_voice_action,
+            overlay::commands::overlay_open_inbox,
+            overlay::commands::overlay_prepare_notification_reply,
+            overlay::commands::overlay_open_chat,
+            overlay::commands::overlay_open_chat_composer,
+            overlay::commands::overlay_chat_send,
+            overlay::commands::close_overlay_chat_composer,
+            overlay::commands::send_overlay_media_viewport,
+            overlay::commands::set_overlay_media_receiver_ready,
             media::commands::open_display_capture,
             media::commands::update_display_capture,
             media::commands::stop_display_capture,
@@ -408,6 +436,7 @@ fn main() {
         RunEvent::Exit => {
             media::transport::forget();
             webview::forget_requests();
+            overlay::forget();
             diagnostics::flush();
         }
         _ => {}

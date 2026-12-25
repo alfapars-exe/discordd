@@ -69,7 +69,11 @@ pub async fn remove_registered_game(
 ) -> Answer<bool> {
     trusted(&window)?;
     let id = validate::string(&id, "game id", 64)?;
-    shell.games.remove(id).await
+    let removed = shell.games.remove(id).await?;
+    if removed {
+        shell.overlay.game_removed(id);
+    }
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -123,7 +127,11 @@ pub async fn set_registered_game_overlay(
     trusted(&window)?;
     let id = validate::string(&id, "game id", 64)?;
     let allowed = flag(&allowed, "overlay permission")?;
-    shell.games.set_overlay(id, allowed).await
+    let changed = shell.games.set_overlay(id, allowed).await?;
+    if changed {
+        shell.overlay.games_changed();
+    }
+    Ok(changed)
 }
 
 #[tauri::command]

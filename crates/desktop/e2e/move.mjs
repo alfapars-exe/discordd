@@ -54,6 +54,9 @@ const cut = async (point) => {
 };
 const client = (page) => until("the client", () => page.run("return location.pathname === '/index.html' && document.readyState === 'complete'").catch(() => false), 40_000);
 const text = (page) => page.run("return document.body.innerText");
+const overlay = (page) => page.run("return electronAPI.sendVoiceOverlaySnapshot(args[0])", {
+  enabled: true, participants: [], speakingOpacity: 100, idleOpacity: 35, scale: 100, position: "bottom-left", speakingOnly: false,
+});
 const press = (page, label) => page.run("[...document.querySelectorAll('button')].find((b) => b.textContent === args[0]).click()", label);
 
 async function usable(page, messages) {
@@ -170,6 +173,7 @@ try {
     let { child, page } = await start(undefined, extra());
     await until("the message", async () => (await text(page)).includes("Eski veriler hazır değil"));
     assert.equal(state(), "waiting");
+    assert.equal(await overlay(page), false, "no overlay before the client is there");
     await press(page, "HiChat'i kapat");
     await exited(child);
     // The WebView2 profile exists now; the question must come again.
@@ -179,6 +183,7 @@ try {
     await press(page, "Evet, onlar olmadan başla");
     await client(page);
     assert.equal(state(), "skipped");
+    assert.equal(await overlay(page), true);
     assert.ok(readdirSync(old).includes("IndexedDB"));
     await page.quit();
     await exited(child);

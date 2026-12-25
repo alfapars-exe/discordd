@@ -90,12 +90,15 @@ export function launch(root = dist, extra = {}) {
   return child;
 }
 
+const isOverlay = (url) => new URL(url).pathname === "/overlay.html";
+
 export class Page {
-  static async connect() {
+  /** The main window's page, or the one `wanted` picks by its address. */
+  static async connect(wanted = (url) => !isOverlay(url)) {
     const target = await until("the page", async () => {
       try {
         const list = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
-        return list.find((t) => t.type === "page" && t.url.startsWith("app://hichat/"));
+        return list.find((t) => t.type === "page" && t.url.startsWith("app://hichat/") && wanted(t.url));
       } catch {
         return null;
       }
