@@ -17,6 +17,9 @@ export class GroupScreenShareSession {
   private audioTracks=new Set<LocalTrack>();private nativeAudio:SystemAudioCaptureSession|null=null;private audioNotify:(status:GroupShareAudioStatus)=>void;
   private disposed = false;
   private started = false;
+  private established = false;
+  private suspended = false;
+  private resumeNativeAudio = false;
   private videoUpdates = new Map<LocalVideoTrack, LiveKitScreenShareUpdater>();
   private room: Room;
   private scope: () => boolean;
@@ -24,6 +27,7 @@ export class GroupScreenShareSession {
   constructor(room: Room, scope: () => boolean, display?: ScreenMetrics | null,audioNotify:(status:GroupShareAudioStatus)=>void=()=>{}) { this.room = room; this.scope = scope; this.display = display;this.audioNotify=audioNotify; }
   private current = () => !this.disposed && this.scope() && this.room.state === ConnectionState.Connected
     && this.room.localParticipant.permissions?.canPublish === true && captureAdmissionCurrent(this.room.localParticipant);
+  get isEstablished() { return this.established && !this.disposed; }
   get active() { return this.current() && [...this.videoUpdates.values()].some(updater => updater.active); }
   async start(settings: PrivateScreenQuality, publish: TrackPublishOptions, contentHint: "motion" | "detail",audioRequested=false) {
     if (this.started || !this.current()) return false;
@@ -56,13 +60,46 @@ export class GroupScreenShareSession {
       if(audioRequested&&this.current()){
         this.audioNotify("starting");
         if(isDesktopShell()){
-          const audio=new SystemAudioCaptureSession({kind:"group",source:crypto.randomUUID(),current:this.current,subscribeCurrent:retire=>subscribeCaptureAdmission(this.room.localParticipant,retire),state:status=>{if(status.phase==="failed"&&this.current()){this.stopAudio();this.audioNotify("ended");}}});this.nativeAudio=audio;
-          try{const raw=await audio.start();if(!this.current()){raw.stop();return false;}const track=new LocalAudioTrack(raw,undefined,true);track.source=Track.Source.ScreenShareAudio;await this.publishAudio(track);}catch{if(this.current()){this.stopAudio();this.audioNotify("unavailable");}}
+          await this.startNativeAudio();
         }else if(capturedAudio.length){for(const track of capturedAudio)await this.publishAudio(track);}
         else this.audioNotify("not_returned");
       }else capturedAudio.forEach(track=>track.stop());
-      return this.current();
+      this.established = this.current();
+      return this.established;
     } catch (error) { this.dispose(); throw error; }
+  }
+  private async startNativeAudio(){
+    const audio=new SystemAudioCaptureSession({kind:"group",source:crypto.randomUUID(),current:this.current,subscribeCurrent:retire=>subscribeCaptureAdmission(this.room.localParticipant,retire),state:status=>{if(status.phase==="failed"&&this.nativeAudio===audio&&this.current()){this.stopAudio();this.audioNotify("ended");}}});this.nativeAudio=audio;
+    try{
+      const raw=await audio.start();
+      // Stopped, or replaced by a newer capture after another suspension.
+      if(this.nativeAudio!==audio||!this.current()){raw.stop();return;}
+      const track=new LocalAudioTrack(raw,undefined,true);track.source=Track.Source.ScreenShareAudio;await this.publishAudio(track);
+    }catch{if(this.nativeAudio===audio&&this.current()){this.stopAudio();this.audioNotify("unavailable");}}
+  }
+  /** Admission closed on this live Room (SDK reconnect, key rotation) and has
+   * paused the published tracks in place. Keeps the captured source for resume();
+   * false means there is no established share to keep. */
+  suspend(): boolean {
+    if (this.disposed || !this.established) return false;
+    this.suspended = true;
+    // Native capture ends with admission itself, so it is restarted on resume.
+    if (this.nativeAudio) { this.resumeNativeAudio = true; this.stopAudio(); }
+    return true;
+  }
+  /** Continues the same captured source after admission reopened; never re-enables media itself. */
+  resume(): boolean {
+    if (!this.suspended || !this.current()) return false;
+    const updaters = [...this.videoUpdates.values()];
+    if (updaters.length === 0 || !updaters.every(updater => updater.resume(this.current))) return false;
+    this.suspended = false;
+    if ([...this.audioTracks].some(track => hasEnded(track.mediaStreamTrack))) { this.stopAudio(); this.audioNotify("ended"); }
+    if (this.resumeNativeAudio) {
+      this.resumeNativeAudio = false;
+      this.audioNotify("starting");
+      void this.startNativeAudio();
+    }
+    return true;
   }
   private async publishAudio(track:LocalTrack){
     this.audioTracks.add(track);if(!this.tracks.includes(track))this.tracks.push(track);
@@ -76,7 +113,7 @@ export class GroupScreenShareSession {
       await track.unmute();
       if(!this.audioTracks.has(track))return;if(!this.current()){this.stopAudio();return;}if(hasEnded(track.mediaStreamTrack)){this.stopAudio();this.audioNotify("ended");return;}
       this.audioNotify("shared");
-    }catch{if(this.current()){this.stopAudio();this.audioNotify("unavailable");}}
+    }catch{if(this.current()&&this.audioTracks.has(track)){this.stopAudio();this.audioNotify("unavailable");}}
   }
   ownsAudio(track:LocalTrack|undefined){return !!track&&this.audioTracks.has(track);}
   stopAudio(){const tracks=[...this.audioTracks];this.audioTracks.clear();this.tracks=this.tracks.filter(track=>!tracks.includes(track));this.nativeAudio?.stop();this.nativeAudio=null;for(const track of tracks){track.mediaStreamTrack.enabled=false;track.stop();void this.room.localParticipant.unpublishTrack(track).catch(()=>{});}}
@@ -88,7 +125,11 @@ export class GroupScreenShareSession {
         contentHint: profile.screenShareCapture.contentHint, display: this.display });
     }
   }
-  onEnded(callback: () => void) { for (const track of this.tracks.filter(track=>track.kind===Track.Kind.Video)) track.mediaStreamTrack.addEventListener("ended", callback, { once: true }); }
+  /** The source ended, or its updater retired it (which fires no "ended" event). */
+  onEnded(callback: () => void) {
+    for (const track of this.tracks.filter(track=>track.kind===Track.Kind.Video)) track.mediaStreamTrack.addEventListener("ended", callback, { once: true });
+    for (const updater of this.videoUpdates.values()) updater.onDispose(callback);
+  }
   dispose() {
     if (this.disposed) return;
     this.disposed = true;this.stopAudio();
