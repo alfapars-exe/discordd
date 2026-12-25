@@ -6,6 +6,8 @@ import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useChatContext } from "../../hooks/useChatContext";
 import { useConversationPageShortcut } from "../../hooks/useConversationPageShortcut";
+import { useNewestBeingRead } from "../../hooks/useNewestBeingRead";
+import { useWindowFocused } from "../../hooks/useWindowFocused";
 import { useAuthStore } from "../../stores/authStore";
 import { composerKey, conversationScrollPositions as scrollPositions } from "../../stores/composerDraftStore";
 import { useActiveMembers } from "../../stores/memberStore";
@@ -65,6 +67,10 @@ function MessageList() {
       window.removeEventListener(SERVER_APPLICATIONS_CHANGED_EVENT, onApplicationsChanged);
     };
   }, [mode, serverId]);
+
+  const [atBottom, setAtBottom] = useState(true);
+  const focused = useWindowFocused();
+  useNewestBeingRead(mode === "channel" ? channelId : undefined, focused && atBottom && !isLoading && !hasMoreAfter);
 
   const currentUser = useAuthStore((s) => s.user);
   const scrollKey = composerKey(currentUser?.id, mode, channelId, serverId);
@@ -288,6 +294,7 @@ function MessageList() {
       prevScrollTopRef.current = scrollRef.current.scrollTop;
     }
     prevMessageCountRef.current = messages.length;
+    setAtBottom(stickToBottomRef.current);
   }, [isLoading, channelId, messages.length, scrollKey]);
 
   /** Scroll-to-message effect — shared by reply previews and mention navigation.
@@ -343,6 +350,7 @@ function MessageList() {
       stickToBottomRef.current = true;
     }
     prevScrollTopRef.current = scrollTop;
+    setAtBottom(nearBottom || stickToBottomRef.current);
 
     if (channelId) {
       scrollPositions.set(scrollKey, scrollTop);

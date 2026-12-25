@@ -15,6 +15,7 @@ import { useReadStateStore } from "../../stores/readStateStore";
 import { useAuthStore } from "../../stores/authStore";
 import { getAuthGeneration } from "../../api/client";
 import { getAuthSessionOwner } from "../../api/authSessionEvents";
+import { countMissed, isNewestBeingRead } from "../useNewestBeingRead";
 import { useUIStore } from "../../stores/uiStore";
 import { usePinStore } from "../../stores/pinStore";
 import { useChannelPermissionStore } from "../../stores/channelPermissionStore";
@@ -172,9 +173,10 @@ export async function handleChannelEvent(msg: WSMessage, isCurrent: () => boolea
       if (isViewingThisChannel&&disposition==="allow") {
         const history = useMessageStore.getState();
         if (history.hasMoreAfterByChannel[message.channel_id]) {
-          useReadStateStore.getState().incrementUnread(message.channel_id);
+          countMissed(message.channel_id);
         } else if (history.messagesByChannel[message.channel_id]?.at(-1)?.id === message.id) {
-          useReadStateStore.getState().markAsRead(message.channel_id, message.id);
+          if (isNewestBeingRead(message.channel_id)) useReadStateStore.getState().markAsRead(message.channel_id, message.id);
+          else countMissed(message.channel_id);
         }
         if (getNotificationPreferences().currentChannelSound) playNotificationSound();
       } else if(isViewingThisChannel){

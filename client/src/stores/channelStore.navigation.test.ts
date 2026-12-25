@@ -42,6 +42,31 @@ beforeEach(() => {
 });
 
 describe("origin-scoped channel refresh", () => {
+  it("keeps an open thread through a refresh and closes it when its parent is gone", async () => {
+    const previousOwner = getAuthSessionOwner();
+    const { servers } = useServerStore.getState();
+    publishAuthOwnerChange("thread-reader");
+    useServerStore.setState({ servers, activeServerId: "one" });
+    try {
+      const original = tree("one", "channel-one");
+      const [parent] = original[0].channels;
+      useThreadStore.getState().remember({ ...parent, type: "thread", id: "open-thread", parent_channel_id: parent.id }, "one");
+      useUIStore.setState({ destination: destination("one", "open-thread"), lastChannelByServer: { one: destination("one", "open-thread") } });
+      useChannelStore.setState({ selectedChannelId: "open-thread" });
+      vi.mocked(getChannels).mockResolvedValueOnce({ success: true, data: original });
+      await useChannelStore.getState().fetchChannels("one");
+      expect(useUIStore.getState().destination.channelId).toBe("open-thread");
+      expect(useUIStore.getState().lastChannelByServer.one.channelId).toBe("open-thread");
+      expect(useChannelStore.getState().selectedChannelId).toBe("open-thread");
+      vi.mocked(getChannels).mockResolvedValueOnce({ success: true, data: tree("one", "another") });
+      await useChannelStore.getState().fetchChannels("one");
+      expect(useUIStore.getState().destination.type).toBe("server-home");
+      expect(useChannelStore.getState().selectedChannelId).toBeNull();
+    } finally {
+      publishAuthOwnerChange(previousOwner);
+    }
+  });
+
   it("evicts only the text channel whose read permission was revoked and accepts new events after a grant", async () => {
     const original = tree("one", "channel-one");
     const [channel] = original[0].channels;
