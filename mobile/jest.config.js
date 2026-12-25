@@ -36,6 +36,8 @@ module.exports = {
     '/utils/sounds$': '<rootDir>/src/client/sounds.ts',
     '^\\./sounds$': '<rootDir>/src/client/sounds.ts',
     '/microphonePipeline$': '<rootDir>/src/client/microphonePipeline.ts',
+    '/mediaEncryption$': '<rootDir>/src/client/mediaEncryption.ts',
+    '^@livekit/react-native-webrtc$': '<rootDir>/test/webrtc.js',
   },
   transform: {
     '\\.[jt]sx?$': [

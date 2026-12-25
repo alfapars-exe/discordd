@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Room, RoomEvent, ConnectionState, type LocalTrack, type LocalTrackPublication, type Participant, type RoomOptions, Track } from "livekit-client";
 import type { IndexedVoiceKeyProvider } from "../audio/voiceEncryptionKeys";
 import { mediaTokenSubject } from "../audio/voiceEncryptionKeys";
+import { mediaEncryption } from "../audio/mediaEncryption";
 import { getAuthSessionSnapshot, subscribeAuthOwnerChanges, subscribeAuthGenerationChanges } from "../api/authSessionEvents";
 
 const stopOwnedTrack = (track: LocalTrack | MediaStreamTrack) => {
@@ -55,7 +56,7 @@ export function useEncryptedRoomAdmission(options: Options) {
     }
     let room: Room;
     try {
-      room = new Room({ ...latest.current.roomOptions, e2ee: { keyProvider, worker } });
+      room = new Room({ ...latest.current.roomOptions, e2ee: mediaEncryption(keyProvider, worker) });
     } catch (error) {
       return reportSetupFailure(error);
     }
