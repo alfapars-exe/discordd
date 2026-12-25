@@ -16,6 +16,7 @@ export const user = {
   display_name: 'Ada',
   avatar_url: null,
   status: 'online',
+  has_seen_welcome: true,
 };
 export const channel = { id: 'c1', name: 'genel', type: 'text', category_id: null, position: 0 };
 export const message = (id: string, content: string) => ({
