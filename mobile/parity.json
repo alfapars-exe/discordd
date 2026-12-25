@@ -579,7 +579,8 @@
       "area": "preferences"
     },
     "p7.speech-rate": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/speech.test.tsx: reads new messages aloud at the chosen speed, once that is on"
     },
     "p7.image-descriptions": {
       "area": "preferences",

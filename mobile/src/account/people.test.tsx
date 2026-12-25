@@ -103,7 +103,7 @@ test('says when blocked people or the devices cannot be loaded, and tries again'
   await waitFor(() => expect(useE2EEStore.getState().initStatus).toBe('ready'));
   server.answers['GET /devices'] = failing;
   for (const [section, retry, empty] of [
-    ['blocked-users', 'blocked-retry', 'Kimseyi engellemediğiniz'],
+    ['blocked-users', 'blocked-retry', 'Kimseyi engellemediniz'],
     ['encryption', 'devices-retry', 'Kayıtlı başka cihaz yok'],
   ] as const) {
     broken = true;

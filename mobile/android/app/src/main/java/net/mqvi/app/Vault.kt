@@ -17,6 +17,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import net.mqvi.app.spec.NativeSpeechSpec
 import net.mqvi.app.spec.NativeVaultSpec
 import org.json.JSONObject
 
@@ -142,6 +143,7 @@ class HiChatPackage : BaseReactPackage() {
   override fun getModule(name: String, context: ReactApplicationContext): NativeModule? =
     when (name) {
       NativeVaultSpec.NAME -> Vault(context)
+      NativeSpeechSpec.NAME -> Speech(context)
       VoiceCall.NAME -> VoiceCall(context)
       else -> null
     }
@@ -151,6 +153,7 @@ class HiChatPackage : BaseReactPackage() {
       name to ReactModuleInfo(name, type.name, false, false, false, turbo)
     mapOf(
       info(NativeVaultSpec.NAME, Vault::class.java, true),
+      info(NativeSpeechSpec.NAME, Speech::class.java, true),
       info(VoiceCall.NAME, VoiceCall::class.java, false),
     )
   }

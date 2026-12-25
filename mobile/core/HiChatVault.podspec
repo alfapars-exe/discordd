@@ -9,6 +9,6 @@ Pod::Spec.new do |s|
   s.platforms = { :ios => min_ios_version_supported }
   s.source_files = 'ios/*.{h,mm}'
   s.vendored_frameworks = 'ios/HiChatCore.xcframework'
-  s.frameworks = 'Security'
+  s.frameworks = 'Security', 'AVFoundation'
   install_modules_dependencies(s)
 end

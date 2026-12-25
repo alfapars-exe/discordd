@@ -77,13 +77,14 @@
   "codegenConfig": {
     "name": "HiChatSpec",
     "type": "modules",
-    "jsSrcsDir": "src/client/crypto",
+    "jsSrcsDir": "src",
     "android": {
       "javaPackageName": "net.mqvi.app.spec"
     },
     "ios": {
       "modulesProvider": {
-        "Vault": "HiChatVault"
+        "Vault": "HiChatVault",
+        "Speech": "HiChatSpeech"
       }
     }
   }
