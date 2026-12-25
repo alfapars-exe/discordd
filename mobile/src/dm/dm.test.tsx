@@ -1,7 +1,9 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-native';
+import { cacheDMMessage } from '../../../client/src/crypto/dmMessageCache';
 import { useDMStore } from '../../../client/src/stores/dmStore';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
-import { cacheDecryptedMessage } from '../client/crypto/keyStorage';
+import type { DMMessage } from '../../../client/src/types';
+import { cacheDecryptedMessage, getCachedDecryptedMessage } from '../client/crypto/keyStorage';
 import { push, sent, server, user, type Call } from '../../test/app';
 import {
   berk,
@@ -241,5 +243,25 @@ describe('pins and search', () => {
     expect(await screen.findByText(text('chat:searchResultCount', { count: 1 }))).toBeTruthy();
     expect(screen.queryByTestId('found-old')).toBeNull();
     expect(server.calls.some((call) => /deni/i.test(call.path + call.body))).toBe(false);
+  });
+
+  it('forgets the old words of an encrypted message after an edit it cannot read', async () => {
+    one({ e2ee_enabled: true });
+    await openTalk('d2');
+    await waitFor(() => expect(useE2EEStore.getState().initStatus).toBe('ready'));
+    const version = (ciphertext: string, more: object = {}) =>
+      dmMessage('x1', 'd2', null, {
+        encryption_version: 1,
+        ciphertext,
+        sender_device_id: 'device-u2',
+        ...more,
+      }) as unknown as DMMessage;
+    await cacheDMMessage(version('[1]'), { content: 'Deniz kenarı' }, () => true);
+    await press('open-search');
+    await type('search', 'deniz');
+    await screen.findByTestId('found-x1');
+    await push('dm_message_update', version('[]', { edited_at: '2026-12-20T10:00:00Z' }));
+    await waitFor(() => expect(screen.queryByTestId('found-x1')).toBeNull());
+    expect(await getCachedDecryptedMessage('x1')).toBeNull();
   });
 });

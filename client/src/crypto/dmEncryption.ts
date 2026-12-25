@@ -26,7 +26,7 @@ import * as deviceManager from "./deviceManager";
 import { decodePayload, type E2EEPayload } from "./e2eePayload";
 import { useE2EEStore } from "../stores/e2eeStore";
 import {useComposerDraftStore} from "../stores/composerDraftStore";
-import {cacheDMMessage,readDMMessageCache} from "./dmMessageCache";
+import {cacheDMMessage,forgetOutdatedDMMessage,readDMMessageCache} from "./dmMessageCache";
 import type { EncryptedEnvelope, DMMessage, GroupDMMessage } from "../types";
 import type { SignalWireMessage } from "./types";
 
@@ -881,6 +881,7 @@ export async function decryptDMMessages(
         } else {
           // No envelope found for this device
           result.push({ ...msg, content: null,e2ee_file_keys:undefined });
+          await forgetOutdatedDMMessage(msg,current);
         }
       } catch (err) {
         if(!contextCurrent())return [];
@@ -896,6 +897,7 @@ export async function decryptDMMessages(
           timestamp: Date.now(),
         });
         result.push({ ...msg, content: null,e2ee_file_keys:undefined });
+        await forgetOutdatedDMMessage(msg,current);
       }
     } else {
       // Plaintext message — pass through
