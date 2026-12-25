@@ -1,32 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { View } from 'react-native';
+import { StackActions } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
 import { getAuthGeneration } from '../../../client/src/api/client';
 import { createThread, listThreads, setThreadArchived } from '../../../client/src/api/threads';
 import { useChatContext, type ChatMessage } from '../../../client/src/hooks/useChatContext';
 import { useAuthStore } from '../../../client/src/stores/authStore';
-import { useServerStore } from '../../../client/src/stores/serverStore';
 import { useThreadStore } from '../../../client/src/stores/threadStore';
 import { useToastStore } from '../../../client/src/stores/toastStore';
-import { useUIStore } from '../../../client/src/stores/uiStore';
 import type { Channel } from '../../../client/src/types';
+import { navigation } from '../navigation';
 import { Button, Field, Row } from '../ui/controls';
 import { ListState } from '../ui/ListState';
 import { Sheet } from '../ui/Sheet';
 import { space, themed } from '../ui/theme';
 import { useLoad } from '../ui/useLoad';
 
+/**
+ * Opened as a page and not with `openTab`: the shared `uiStore.navigate` sends
+ * every channel that is not in the tree, so every thread, to the server's start.
+ */
 export function openThread(thread: Channel, serverId: string) {
   useThreadStore.getState().remember(thread, serverId);
-  const server = useServerStore.getState().servers.find((one) => one.id === serverId);
-  useUIStore
-    .getState()
-    .openTab(
-      thread.id,
-      'text',
-      thread.name,
-      server && { serverId, serverName: server.name, serverIconUrl: server.icon_url },
-    );
+  const page = { serverId, channelId: thread.id, name: thread.name };
+  navigation.dispatch(StackActions.push('Chat', page));
 }
 
 /** The thread of a message: start it, open it, close or reopen it. */
