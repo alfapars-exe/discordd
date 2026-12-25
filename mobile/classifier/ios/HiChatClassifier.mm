@@ -2,11 +2,12 @@
 
 #import <Accelerate/Accelerate.h>
 #import <ImageIO/ImageIO.h>
-#if __has_include(<onnxruntime_objc/onnxruntime.h>)
-#import <onnxruntime_objc/onnxruntime.h>
-#else
-#import <onnxruntime.h>
-#endif
+#import <onnxruntime/onnxruntime_cxx_api.h>
+
+#import <array>
+#import <memory>
+#import <stdexcept>
+#import <vector>
 
 static const unsigned long long kMostBytes = 12 * 1024 * 1024;
 static const size_t kMostPixels = 4000000;
@@ -52,22 +53,20 @@ static NSMutableData *Pixels(NSString *path, size_t *width, size_t *height) {
                                                                                         : nil;
 }
 
-static NSArray<NSNumber *> *Numbers(ORTValue *value) {
-  NSMutableData *data = [value tensorDataWithError:nil];
+static NSArray<NSNumber *> *Numbers(const Ort::Value &value) {
+  const float *each = value.GetTensorData<float>();
+  size_t count = value.GetTensorTypeAndShapeInfo().GetElementCount();
   NSMutableArray *numbers = [NSMutableArray array];
-  const float *each = (const float *)data.bytes;
-  for (NSUInteger index = 0; index < data.length / sizeof(float); index++) {
-    [numbers addObject:@(each[index])];
-  }
+  for (size_t index = 0; index < count; index++) [numbers addObject:@(each[index])];
   return numbers;
 }
 
 @implementation HiChatClassifier {
   // Everything below is used on this queue only.
   dispatch_queue_t _queue;
-  ORTEnv *_environment;
-  ORTSession *_first;
-  ORTSession *_second;
+  std::unique_ptr<Ort::Env> _environment;
+  std::unique_ptr<Ort::Session> _first;
+  std::unique_ptr<Ort::Session> _second;
   NSUInteger _uses;
 }
 
@@ -93,7 +92,11 @@ static NSArray<NSNumber *> *Numbers(ORTValue *value) {
   dispatch_async(_queue, ^{
     NSDictionary *answer;
     @autoreleasepool {
-      answer = [self look:path];
+      try {
+        answer = [self look:path];
+      } catch (const std::exception &) {
+        // The picture then stays hidden.
+      }
     }
     if (answer) {
       resolve(answer);
@@ -103,52 +106,42 @@ static NSArray<NSNumber *> *Numbers(ORTValue *value) {
     NSUInteger use = ++self->_uses;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), self->_queue, ^{
       if (use != self->_uses) return;
-      self->_first = nil;
-      self->_second = nil;
+      self->_first.reset();
+      self->_second.reset();
     });
   });
 }
 
-- (ORTSession *)load:(NSString *)name {
+- (std::unique_ptr<Ort::Session>)load:(NSString *)name {
   NSString *path = [NSBundle.mainBundle pathForResource:name ofType:@"onnx"];
-  if (!path) return nil;
-  return [[ORTSession alloc] initWithEnv:_environment
-                               modelPath:path
-                          sessionOptions:nil
-                                   error:nil];
+  if (!path) throw std::runtime_error("The model is missing");
+  return std::make_unique<Ort::Session>(*_environment, path.fileSystemRepresentation,
+                                        Ort::SessionOptions());
 }
 
 - (NSDictionary *)look:(NSString *)path {
   size_t width = 0, height = 0;
   NSMutableData *pixels = Pixels(path, &width, &height);
   if (!pixels) return nil;
-  if (!_environment) {
-    _environment = [[ORTEnv alloc] initWithLoggingLevel:ORTLoggingLevelWarning error:nil];
-  }
-  if (!_environment) return nil;
+  if (!_environment) _environment = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING);
   if (!_first) _first = [self load:@"sexual"];
-  if (!_second) _second = [self load:@"disturbing"];
-  ORTValue *input = [[ORTValue alloc] initWithTensorData:pixels
-                                             elementType:ORTTensorElementDataTypeUInt8
-                                                   shape:@[ @(height), @(width), @4 ]
-                                                   error:nil];
-  if (!_first || !input) return nil;
-  NSDictionary<NSString *, ORTValue *> *found =
-      [_first runWithInputs:@{@"pixels" : input}
-                outputNames:[NSSet setWithObjects:@"sexual", @"image", nil]
-                 runOptions:nil
-                      error:nil];
-  ORTValue *sexual = found[@"sexual"], *image = found[@"image"];
-  NSNumber *share = sexual ? Numbers(sexual).firstObject : nil;
-  if (!share) return nil;
-  ORTValue *rest;
-  if (_second && image) {
-    rest = [_second runWithInputs:@{@"image" : image}
-                      outputNames:[NSSet setWithObject:@"probabilities"]
-                       runOptions:nil
-                            error:nil][@"probabilities"];
+
+  auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  std::array<int64_t, 3> shape = {(int64_t)height, (int64_t)width, 4};
+  auto input = Ort::Value::CreateTensor<uint8_t>(memory, (uint8_t *)pixels.mutableBytes,
+                                                 pixels.length, shape.data(), shape.size());
+  const char *given[] = {"pixels"}, *wanted[] = {"sexual", "image"};
+  auto found = _first->Run(Ort::RunOptions(), given, &input, 1, wanted, 2);
+
+  NSArray *disturbing = @[];
+  try {
+    if (!_second) _second = [self load:@"disturbing"];
+    const char *image[] = {"image"}, *classes[] = {"probabilities"};
+    disturbing = Numbers(_second->Run(Ort::RunOptions(), image, &found[1], 1, classes, 1)[0]);
+  } catch (const std::exception &) {
+    // Without the second answer only the first kind can be cleared.
   }
-  return @{@"sexual" : share, @"disturbing" : rest ? Numbers(rest) : @[]};
+  return @{@"sexual" : Numbers(found[0]).firstObject, @"disturbing" : disturbing};
 }
 
 @end

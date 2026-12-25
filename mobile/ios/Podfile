@@ -23,6 +23,7 @@ system('node', File.join(__dir__, '../classifier/build.mjs'), File.join(__dir__,
 target 'HiChat' do
   pod 'HiChatVault', :path => '../core'
   pod 'HiChatClassifier', :path => '../classifier'
+  pod 'onnxruntime-c', :podspec => '../classifier/onnxruntime-c.podspec'
   # @livekit/react-native-webrtc asks for exactly this one, which CocoaPods' own index lacks.
   pod 'LiveKitWebRTC', :podspec => 'https://raw.githubusercontent.com/livekit/webrtc-xcframework/150.7871.04/LiveKitWebRTC.podspec'
   config = use_native_modules!

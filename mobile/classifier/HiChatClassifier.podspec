@@ -11,6 +11,6 @@ Pod::Spec.new do |s|
   # Made by the Podfile, see build.mjs.
   s.resources = 'models/*'
   s.frameworks = 'Accelerate', 'CoreGraphics', 'ImageIO'
-  s.dependency 'onnxruntime-objc', '1.30.0'
+  s.dependency 'onnxruntime-c', '1.30.0'
   install_modules_dependencies(s)
 end
