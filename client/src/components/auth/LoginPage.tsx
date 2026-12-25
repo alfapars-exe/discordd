@@ -63,7 +63,8 @@ function LoginPage() {
     if (!isDesktopShell()) return;
     let cancelled = false;
     void (async () => {
-      const saved = await getDesktopApi()?.loadCredentials();
+      // A shell without credential storage rejects; the form then stays empty.
+      const saved = await getDesktopApi()?.loadCredentials().catch(() => null);
       if (cancelled || !saved) return;
       setUsername(saved.username);
       setRememberMe(true);

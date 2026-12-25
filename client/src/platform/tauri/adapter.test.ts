@@ -1,0 +1,140 @@
+import { readFileSync } from "node:fs";
+import { afterEach, describe, expect, it, vi } from "vitest";
+// @ts-expect-error -- a build script without types
+import { buildAdapter, output } from "../../../scripts/build-tauri-adapter.mjs";
+import type { DesktopAPI } from "../desktopApi";
+import { createDesktopApi, installDesktopApi, type ShellWindow } from "./adapter";
+import { tauriContract } from "./contract";
+
+type Page = ShellWindow & { electronAPI?: DesktopAPI; hichatDesktopShell?: string };
+
+function page(address = "app://hichat/index.html") {
+  const callbacks: ((message: unknown) => void)[] = [];
+  const invoke = vi.fn(async (): Promise<unknown> => undefined);
+  const { protocol, host } = new URL(address);
+  const shell: Page = {
+    location: { protocol, host },
+    top: null,
+    __TAURI_INTERNALS__: { invoke, transformCallback: (callback) => callbacks.push(callback) - 1 },
+  };
+  shell.top = shell;
+  return { shell, invoke, callbacks };
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("Tauri contract list", () => {
+  const source = readFileSync("src/platform/desktopApi.ts", "utf8").replaceAll("\r\n", "\n");
+  const body = source.split("export interface DesktopAPI {")[1].split("\n}")[0];
+  const members = [...body.matchAll(/^ {2}([A-Za-z0-9_]+)(\??)\s*[:(]/gm)];
+  const names = (status: string) =>
+    Object.entries(tauriContract).filter(([, value]) => value === status).map(([name]) => name);
+
+  it("names every member of the contract", () => {
+    expect(members.length).toBeGreaterThan(100);
+    expect(Object.keys(tauriContract).sort()).toEqual(members.map(([, name]) => name).sort());
+  });
+
+  it("omits only optional members", () => {
+    const optional = new Set(members.filter(([, , mark]) => mark).map(([, name]) => name));
+    expect(names("omitted").filter((name) => !optional.has(name))).toEqual([]);
+  });
+
+  it("matches the adapter", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { shell, invoke } = page();
+    const api = createDesktopApi(shell) as unknown as Record<string, (...args: unknown[]) => unknown>;
+    expect(Object.keys(api).sort()).toEqual([...names("implemented"), ...names("missing")].sort());
+
+    for (const name of names("missing")) {
+      const result = api[name](() => {});
+      if (result instanceof Promise) {
+        await expect(result, name).rejects.toThrow(`${name} is not available in this shell yet`);
+      } else if (name.startsWith("on")) {
+        expect(result, name).toBeTypeOf("function");
+      } else {
+        expect(result, name).toBeUndefined();
+      }
+    }
+    expect(invoke).not.toHaveBeenCalled();
+
+    for (const name of names("implemented")) {
+      invoke.mockClear();
+      api[name](() => {});
+      if (name !== "removeMaximizedListener") expect(invoke, name).toHaveBeenCalledOnce();
+    }
+  });
+});
+
+describe("Tauri adapter", () => {
+  it("is built into the shell in its current form", () => {
+    expect(readFileSync(output, "utf8").replaceAll("\r\n", "\n"), "run: npm run build:tauri-adapter")
+      .toBe(buildAdapter());
+  });
+
+  it("runs as a plain script", () => {
+    const { shell } = page();
+    new Function("window", buildAdapter())(shell);
+    expect(shell.electronAPI?.getVersion).toBeTypeOf("function");
+    expect(shell.hichatDesktopShell).toBe("tauri");
+  });
+
+  it("installs a fixed API on the app's own top page only", () => {
+    const own = page().shell;
+    installDesktopApi(own);
+    expect(Object.isFrozen(own.electronAPI)).toBe(true);
+    expect(() => { own.electronAPI = undefined; }).toThrow(TypeError);
+
+    for (const address of ["https://hichat/", "app://evil/", "app://hichat:1/", "http://ipc.localhost/"]) {
+      const other = page(address).shell;
+      installDesktopApi(other);
+      expect(other.electronAPI, address).toBeUndefined();
+    }
+    const framed = page().shell;
+    framed.top = {};
+    installDesktopApi(framed);
+    expect(framed.electronAPI).toBeUndefined();
+  });
+
+  it("turns the shell's refusals into errors", async () => {
+    const { shell, invoke } = page();
+    invoke.mockRejectedValue("unknown app setting: x");
+    await expect(createDesktopApi(shell).setAppSetting("x", true)).rejects.toThrow(
+      new Error("unknown app setting: x"),
+    );
+    shell.__TAURI_INTERNALS__ = undefined;
+    await expect(createDesktopApi(shell).getVersion()).rejects.toThrow("not connected");
+  });
+
+  it("shares one native subscription and unsubscribes synchronously", () => {
+    const { shell, invoke, callbacks } = page();
+    const api = createDesktopApi(shell);
+    const [first, second] = [vi.fn(), vi.fn()];
+    const stopFirst = api.onMaximizedChange(first);
+    api.onMaximizedChange(second);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("subscribe_maximized", { channel: "__CHANNEL__:0" });
+
+    callbacks[0]({ message: true, index: 0 });
+    stopFirst();
+    callbacks[0]({ message: false, index: 2 });
+    callbacks[0]({ message: true, index: 1 });
+    callbacks[0]({ end: true, index: 3 });
+    expect(first.mock.calls).toEqual([[true]]);
+    expect(second.mock.calls).toEqual([[true], [false]]);
+
+    api.removeMaximizedListener();
+    callbacks[0]({ message: true, index: 4 });
+    expect(second).toHaveBeenCalledTimes(2);
+  });
+
+  it("subscribes again after a refused subscription", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { shell, invoke } = page();
+    invoke.mockRejectedValueOnce("no");
+    const api = createDesktopApi(shell);
+    api.onMaximizedChange(() => {});
+    await vi.waitFor(() => expect(console.warn).toHaveBeenCalled());
+    api.onMaximizedChange(() => {});
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+});
