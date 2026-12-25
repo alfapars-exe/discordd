@@ -179,6 +179,37 @@ pub async fn with_core<T: Send + 'static>(
     result.map_err(|e| e.to_string())
 }
 
+/// While nobody sees the window its page keeps running, a call too, but
+/// WebView2 gives back the memory it can.
+pub fn save_memory(window: &WebviewWindow, on: bool) {
+    let level = if on {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    let result = window.with_webview(move |webview| {
+        // SAFETY: tauri runs this on the main thread.
+        let result = unsafe {
+            let core = webview.controller().CoreWebView2();
+            let core = core.and_then(|core| core.cast::<ICoreWebView2_19>());
+            core.and_then(|core| {
+                let mut now = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL::default();
+                core.MemoryUsageTargetLevel(&mut now)?;
+                if now == level {
+                    return Ok(());
+                }
+                core.SetMemoryUsageTargetLevel(level)
+            })
+        };
+        if let Err(error) = result {
+            eprintln!("[webview] memory level: {error}");
+        }
+    });
+    if let Err(error) = result {
+        eprintln!("[webview] memory level: {error}");
+    }
+}
+
 pub async fn user_agent(window: &WebviewWindow) -> std::result::Result<String, String> {
     with_core(window, |core| {
         // SAFETY: on the main thread.

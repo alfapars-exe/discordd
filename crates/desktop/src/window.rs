@@ -150,7 +150,7 @@ pub fn create(app: &AppHandle, env: ICoreWebView2Environment) -> tauri::Result<W
             match reopen {
                 Reopen::Normal => show(window.app_handle()),
                 Reopen::Unfocused => show_behind(window.app_handle()),
-                Reopen::Hidden => {}
+                Reopen::Hidden => webview::save_memory(&window, true),
             }
         })
         .build()?;
@@ -205,6 +205,7 @@ pub fn show(app: &AppHandle) {
     if window.is_minimized().unwrap_or(false) {
         report(window.unminimize());
     }
+    webview::save_memory(&window, false);
     report(window.show());
     report(window.set_focus());
 }
@@ -235,12 +236,14 @@ fn on_event(window: &WebviewWindow, event: &WindowEvent) {
             let hide = shell.settings().flag("closeToTray") && !shell.updates.ready();
             if !shell.shutdown.quitting() && hide {
                 report(window.hide());
+                webview::save_memory(window, true);
             } else {
                 crate::quit(app);
             }
         }
         WindowEvent::Moved(_) => save_later(window),
         WindowEvent::Resized(_) => {
+            webview::save_memory(window, window.is_minimized().unwrap_or(false));
             let now = window.is_maximized().unwrap_or(false);
             if shell.window.maximized.swap(now, Ordering::SeqCst) != now {
                 shell.send_maximized(now);
