@@ -126,7 +126,8 @@ export function Conversation({
     <KeyboardAvoidingView
       style={styles.screen}
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      keyboardVerticalOffset={headerHeight}
+      // The strip below the message field goes under the keyboard.
+      keyboardVerticalOffset={headerHeight - insets.bottom}
     >
       <ConnectionBanner />
       <View style={styles.list}>

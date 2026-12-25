@@ -9,6 +9,11 @@ import { navigation } from './navigation';
 import { press } from './account/testHelp';
 import { be } from './servers/testing';
 
+jest.mock('@react-navigation/elements', () => ({
+  ...jest.requireActual('@react-navigation/elements'),
+  useHeaderHeight: () => 100,
+}));
+
 const fromBob = (id: string, channelId: string) =>
   push('message_create', {
     ...message(id, 'selam'),
@@ -165,6 +170,8 @@ test('the back button of the phone goes back, and on the first page is left to t
 });
 
 test('the message field moves above the keyboard and down again', async () => {
+  const insets = { top: 47, right: 0, bottom: 34, left: 0 };
+  jest.spyOn(safeArea, 'useSafeAreaInsets').mockReturnValue(insets);
   const listen = jest.spyOn(Keyboard, 'addListener');
   await signIn();
   await openChannel();
@@ -179,7 +186,9 @@ test('the message field moves above the keyboard and down again', async () => {
     });
   const room = () => paddingOf(area().props).paddingBottom;
   await tell('keyboardWillShow', 500);
-  expect(room()).toBeGreaterThanOrEqual(744 - 500);
+  // The page starts below the header; exactly what the keyboard covers is left free.
+  const covered = 100 + layout.height - 500;
+  expect(room() + insets.bottom).toBe(covered);
   await tell('keyboardWillHide', 800);
   expect(room()).toBe(0);
   jest.restoreAllMocks();
