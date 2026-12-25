@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -26,7 +26,7 @@ const exe = join(crate, "target", "debug", "hichat-desktop.exe");
 const clientDist = resolve(crate, "../../client/dist");
 const START_LIMIT = 40_000;
 
-const temp = mkdtempSync(join(tmpdir(), "hichat-desktop-e2e-"));
+const temp = mkdtempSync(join(realpathSync.native(tmpdir()), "hichat-desktop-e2e-"));
 const identity = `net.hichat.app.e2e.${randomUUID()}`;
 const home = join(temp, "data", identity);
 const hooksFile = join(temp, "hooks.txt");
@@ -540,7 +540,14 @@ try {
       assert.deepEqual(await page.run("return [innerWidth, innerHeight]"), [place.width, place.height]);
       assert.deepEqual(settings().windowBounds, place);
     }
-    await page.run("await electronAPI.setAppSetting('closeToTray', true)");
+    await page.quit();
+    assert.equal(await exited(child), 0);
+    const maximized = { ...place, isMaximized: true };
+    writeFileSync(settingsFile, JSON.stringify({ ...settings(), windowBounds: maximized, startMinimized: true }));
+    ({ child, page } = await start());
+    await sleep(1_500);
+    assert.deepEqual(settings().windowBounds, maximized);
+    await page.run("await electronAPI.setAppSetting('startMinimized', false); await electronAPI.setAppSetting('closeToTray', true)");
   });
 
   await check("close hides in the tray", async () => {

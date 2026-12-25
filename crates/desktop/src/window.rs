@@ -25,6 +25,8 @@ const ADAPTER: &str = include_str!("../adapter/adapter.js");
 #[derive(Default)]
 pub struct WindowState {
     maximized: AtomicBool,
+    /// The saved state, until the window is first shown and can take it.
+    maximize_on_show: AtomicBool,
     /// Counts moves and resizes; only the last one is saved.
     changes: AtomicU64,
 }
@@ -85,6 +87,10 @@ pub fn create(app: &AppHandle, env: ICoreWebView2Environment) -> tauri::Result<W
     });
     let shown = AtomicBool::new(false);
     let maximize = restored.is_some_and(|(_, maximized)| maximized);
+    shell
+        .window
+        .maximize_on_show
+        .store(maximize, Ordering::SeqCst);
     let window = builder
         .on_page_load(move |window, load| {
             if load.event() != PageLoadEvent::Finished
@@ -93,9 +99,6 @@ pub fn create(app: &AppHandle, env: ICoreWebView2Environment) -> tauri::Result<W
                 || minimized
             {
                 return;
-            }
-            if maximize {
-                report(window.maximize());
             }
             show(window.app_handle());
         })
@@ -143,6 +146,10 @@ pub fn show(app: &AppHandle) {
     };
     if app.state::<Shell>().identity.hooked("show-window") {
         return;
+    }
+    let maximize = &app.state::<Shell>().inner().window.maximize_on_show;
+    if maximize.swap(false, Ordering::SeqCst) {
+        report(window.maximize());
     }
     if window.is_minimized().unwrap_or(false) {
         report(window.unminimize());
@@ -254,7 +261,9 @@ fn save_bounds(window: &WebviewWindow) -> Result<(), String> {
         return Ok(());
     };
     let rect = screen(&monitor).to_saved(physical);
-    window.state::<Shell>().settings().set_bounds(WindowBounds {
+    let shell = window.state::<Shell>();
+    let is_maximized = is_maximized || shell.window.maximize_on_show.load(Ordering::SeqCst);
+    shell.settings().set_bounds(WindowBounds {
         x: rect.x.round(),
         y: rect.y.round(),
         width: rect.width.round(),
