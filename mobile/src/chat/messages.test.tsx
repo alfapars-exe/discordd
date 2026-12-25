@@ -53,7 +53,7 @@ afterEach(() => {
 });
 
 test('words, code, spoilers, mentions and links are shown as the web shows them', async () => {
-  const web = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
+  const web = jest.spyOn(Linking, 'openURL').mockResolvedValue();
   await open(
     byBora('m2', '**kalın** ||sır|| <@u1> https://example.com/a javascript:alert(1)'),
     byBora('m3', '```\nlet a = 1;\n```'),
