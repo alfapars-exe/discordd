@@ -48,18 +48,25 @@ export function useRequests() {
   return { busy, problem, setProblem, notice, setNotice, isCurrent, run };
 }
 
-/** Asks before the page is left with something on it that would be lost. */
-export function useUnsaved(unsaved: boolean) {
+/**
+ * Asks before the page is left with something on it that would be lost.
+ * `goBack` leads from a part of the page to the part before it.
+ */
+export function useUnsaved(unsaved: boolean, goBack?: () => void) {
   const { t } = useTranslation('settings');
   const navigation = useNavigation();
   const confirm = useConfirm();
-  usePreventRemove(unsaved, async ({ data }) => {
-    const leave = await confirm({
-      title: t('workspace.unsavedTitle'),
-      message: t('workspace.unsavedMessage'),
-      confirmLabel: t('workspace.discard'),
-      danger: true,
-    });
-    if (leave) navigation.dispatch(data.action);
+  usePreventRemove(unsaved || !!goBack, async ({ data }) => {
+    const leave =
+      !unsaved ||
+      (await confirm({
+        title: t('workspace.unsavedTitle'),
+        message: t('workspace.unsavedMessage'),
+        confirmLabel: t('workspace.discard'),
+        danger: true,
+      }));
+    if (!leave) return;
+    if (goBack && ['GO_BACK', 'POP'].includes(data.action.type)) goBack();
+    else navigation.dispatch(data.action);
   });
 }

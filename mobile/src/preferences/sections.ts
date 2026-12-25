@@ -6,6 +6,9 @@ import { ActivityPrivacy } from './ActivityPrivacy';
 import { Appearance } from './Appearance';
 import { Applications } from './Applications';
 import { Developer } from './Developer';
+import { Diagnostics } from './Diagnostics';
+import { EntranceSound } from './EntranceSound';
+import { Feedback } from './Feedback';
 import { Games } from './Games';
 import { Notifications } from './Notifications';
 import { Privacy } from './Privacy';
@@ -48,6 +51,13 @@ export const preferenceSections: Section[] = [
     component: Notifications,
   },
   {
+    id: 'entrance',
+    title: 'settings:entranceSounds',
+    group: 'settings:experienceGroup',
+    icon: 'speaker',
+    component: EntranceSound,
+  },
+  {
     id: 'activity-privacy',
     title: 'settings:activityPrivacyTitle',
     group: 'settings:gamesGroup',
@@ -60,6 +70,20 @@ export const preferenceSections: Section[] = [
     group: 'settings:gamesGroup',
     icon: 'screen',
     component: Games,
+  },
+  {
+    id: 'feedback',
+    title: 'settings:feedback',
+    group: 'settings:supportGroup',
+    icon: 'message',
+    component: Feedback,
+  },
+  {
+    id: 'diagnostics',
+    title: 'phone:preferences.diagnostics',
+    group: 'settings:supportGroup',
+    icon: 'send',
+    component: Diagnostics,
   },
   {
     id: 'developer',
