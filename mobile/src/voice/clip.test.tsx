@@ -1,6 +1,7 @@
 /** Recording the voice channel: only those who agreed are in the clip. */
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { DeviceEventEmitter, NativeModules } from 'react-native';
+import { DisconnectReason } from 'livekit-client';
 import Files from 'react-native-blob-util';
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import { useVoiceStore } from '../../../client/src/stores/voiceStore';
@@ -134,6 +135,18 @@ it('is over and gone when the person leaves the channel', async () => {
   await waitFor(() => expect(heard).toEqual({}));
   expect(useClip.getState()).toMatchObject({ leftOut: undefined, clip: undefined });
   expect(sent('POST', '/servers/s1/voice/clips/r1/stop')).toHaveLength(1);
+});
+
+it('ends with a lost connection, but keeps what was recorded', async () => {
+  const { room } = await recording(['u1', 'u2'], ['u3']);
+  await act(async () => room.drop(DisconnectReason.STATE_MISMATCH));
+  await waitFor(() => expect(useClip.getState().clip).toBeDefined());
+  expect(heard).toEqual({});
+  await waitFor(() => expect(FakeRoom.last).not.toBe(room), { timeout: 2_000 });
+  await waitFor(() => expect(FakeRoom.last.published).toEqual(['microphone']));
+  await screen.findByTestId('clip-save');
+  await fireEvent.press(screen.getByTestId('voice-leave'));
+  await waitFor(() => expect(useClip.getState().clip).toBeUndefined());
 });
 
 it('says so when the server does not allow a recording', async () => {

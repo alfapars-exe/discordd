@@ -221,13 +221,19 @@ export function stopClip() {
 
 const left = new WeakSet<Room>();
 
-/** The channel was left: the recording ends, and what was not saved is gone. */
+/** The connection is gone, perhaps to come back: what was recorded stays. */
 export function leaveClip(room: Room) {
   left.add(room);
+  stopClip();
+}
+
+// The channel was left: what was not saved is gone.
+useVoiceStore.subscribe((now, before) => {
+  if (now.currentVoiceChannelId === before.currentVoiceChannelId) return;
   current?.end();
   current = undefined;
   useClip.setState({ leftOut: undefined, clip: undefined });
-}
+});
 
 /** Plays a clip and answers with the way to stop it. */
 export function playClip(clip: File, ended: () => void) {
