@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { create } from "zustand";
 import { beginShortcutCapture } from "../stores/shortcutCaptureStore";
 const platform = vi.hoisted(() => ({ electron: false }));
-vi.mock("../utils/constants", () => ({ isElectron: () => platform.electron }));
+vi.mock("../utils/constants", () => ({ isElectron: () => platform.electron, isDesktopShell: () => platform.electron }));
 vi.mock("../stores/voiceStore", () => ({ useVoiceStore: create(() => ({ inputMode: "push_to_talk", pttKey: "Space", currentVoiceChannelId: "voice", isMuted: false, isServerMuted: false })) }));
 import { usePushToTalk } from "./usePushToTalk";
 afterEach(() => { platform.electron = false; window.electronAPI = undefined; });

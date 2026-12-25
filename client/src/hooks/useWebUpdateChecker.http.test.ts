@@ -4,7 +4,7 @@ import { useWebUpdateChecker } from "./useWebUpdateChecker";
 
 vi.mock("../utils/constants", () => ({
   API_BASE_URL: "https://api.test.local/api", SERVER_URL: "https://api.test.local",
-  isElectron: () => false, isCapacitor: () => false, isAppProtocolPage: () => false,
+  isElectron: () => false, isDesktopShell: () => false, isCapacitor: () => false, isAppProtocolPage: () => false,
 }));
 const fetchMock = vi.fn();
 const response = (version: string) => new Response(JSON.stringify({ success: true, data: { version } }),

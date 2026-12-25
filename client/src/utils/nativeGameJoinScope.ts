@@ -2,18 +2,19 @@ import { getAuthGeneration } from "../api/client";
 import { subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../api/authSessionEvents";
 import { useAuthStore } from "../stores/authStore";
 import { SERVER_URL } from "./constants";
+import { getDesktopApi } from "../platform/desktop";
 
 let key = "";
 let pending: Promise<string | null> | null = null;
 // Identity notifications revoke the native capability immediately, before React effects run.
 export function revokeNativeGameJoinScope() {
   key = ""; pending = null;
-  void window.electronAPI?.syncGameJoinContext?.(null).catch(() => {});
+  void getDesktopApi()?.syncGameJoinContext?.(null).catch(() => {});
 }
 subscribeAuthGenerationChanges(revokeNativeGameJoinScope);
 subscribeAuthOwnerChanges(revokeNativeGameJoinScope);
 export function nativeGameJoinScope(ownerId: string, generation: number): Promise<string | null> {
-  const api = window.electronAPI;
+  const api = getDesktopApi();
   if (!api?.syncGameJoinContext || useAuthStore.getState().user?.id !== ownerId || getAuthGeneration() !== generation) return Promise.resolve(null);
   let origin: string;
   try { origin = new URL(SERVER_URL || window.location.origin).origin; } catch { return Promise.resolve(null); }

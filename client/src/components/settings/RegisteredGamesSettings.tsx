@@ -1,21 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { ElectronRegisteredGame, ElectronRegisteredGamesSnapshot } from "../../types/electron";
+import type { DesktopRegisteredGame, DesktopRegisteredGamesSnapshot } from "../../platform/desktopApi";
 import { useConfirm } from "../../hooks/useConfirm";
 import { formatDateTime } from "../../utils/dateFormat";
 import FeedbackCreateForm from "./FeedbackCreateForm";
 import CS2JoinOfferPanel from "./CS2JoinOfferPanel";
 import { beginGameActivityMutation } from "../../utils/gameActivityMutation";
+import { getDesktopApi } from "../../platform/desktop";
 
-type Game = ElectronRegisteredGame;
+type Game = DesktopRegisteredGame;
 const invalidName = (name: string) => !name.trim() || name.length > 80 || [...name].some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127 || char === "/" || char === "\\");
-type Detection = ElectronRegisteredGamesSnapshot["detection"] | "web";
+type Detection = DesktopRegisteredGamesSnapshot["detection"] | "web";
 
 function RegisteredGamesSettings() {
   const { t } = useTranslation("settings");
   const [games, setGames] = useState<Game[]>([]);
-  const [detection, setDetection] = useState<Detection>(window.electronAPI ? "unavailable" : "web");
-  const [overlaySupport, setOverlaySupport] = useState<NonNullable<ElectronRegisteredGamesSnapshot["overlaySupport"]> | "unknown">("unknown");
+  const [detection, setDetection] = useState<Detection>(getDesktopApi() ? "unavailable" : "web");
+  const [overlaySupport, setOverlaySupport] = useState<NonNullable<DesktopRegisteredGamesSnapshot["overlaySupport"]> | "unknown">("unknown");
   const [backgroundDetectionEnabled, setBackgroundDetectionEnabled] = useState(false);
   const [loading, setLoading] = useState(true);
   const [registryLoaded, setRegistryLoaded] = useState(false);
@@ -30,7 +31,7 @@ function RegisteredGamesSettings() {
   const confirm = useConfirm();
 
   const refresh = useCallback(async () => {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api?.getRegisteredGames) {
       setDetection("web");
       setLoading(false);
@@ -85,7 +86,7 @@ function RegisteredGamesSettings() {
   }
 
   async function addGame() {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api?.addRegisteredGame || !beginMutation()) return;
     let shouldRefresh = false;
     try {
@@ -103,7 +104,7 @@ function RegisteredGamesSettings() {
   }
 
   async function removeGame(game: Game) {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api?.removeRegisteredGame || busyRef.current) return;
     const accepted = await confirm({ message: t("registeredGamesRemoveConfirm"), danger: true });
     if (!accepted || !beginMutation()) return;
@@ -122,7 +123,7 @@ function RegisteredGamesSettings() {
   }
 
   async function setSharing(game: Game, allowed: boolean) {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api?.setRegisteredGameSharing || !beginMutation()) return;
     const endMutation = beginGameActivityMutation(game.id);
     try {
@@ -139,7 +140,7 @@ function RegisteredGamesSettings() {
   }
 
   async function setJoinAdapter(game: Game, adapter: "none" | "cs2-steam") {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api?.setRegisteredGameJoinAdapter || !beginMutation()) return;
     const endMutation = beginGameActivityMutation(game.id);
     try {
@@ -150,7 +151,7 @@ function RegisteredGamesSettings() {
   }
 
   async function setGameOverlay(game: Game, allowed: boolean) {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api?.setRegisteredGameOverlay || !beginMutation()) return;
     try {
       const updated = await api.setRegisteredGameOverlay(game.id, allowed);
@@ -165,7 +166,7 @@ function RegisteredGamesSettings() {
   }
 
   async function setBackgroundDetection(enabled: boolean) {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api?.setRegisteredGamesBackgroundDetection || !beginMutation()) return;
     const endMutations = enabled ? [] : games.map(game => beginGameActivityMutation(game.id));
     try {
@@ -184,7 +185,7 @@ function RegisteredGamesSettings() {
   async function saveName() {
     const draft = editing;
     const name = draft?.name.trim();
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!draft || !name || invalidName(draft.name) || !api?.setRegisteredGameName || !beginMutation()) return;
     try {
       if (!await api.setRegisteredGameName(draft.id, name)) throw new Error("game name update rejected");
@@ -207,7 +208,7 @@ function RegisteredGamesSettings() {
       <section className="general-setting-row" key={game.id} aria-label={game.displayName}>
         <div className="general-setting-info">
           <strong className="general-setting-label">{game.displayName}</strong>
-          {window.electronAPI?.setRegisteredGameName && (editing?.id === game.id ? <div>
+          {getDesktopApi()?.setRegisteredGameName && (editing?.id === game.id ? <div>
             <label>{t("registeredGamesName")}<input maxLength={80} value={editing.name} disabled={busy} aria-invalid={invalidName(editing.name)} aria-describedby={invalidName(editing.name) ? `game-name-error-${game.id}` : undefined}
               onChange={event => setEditing({ id: game.id, name: event.target.value })} /></label>
             {invalidName(editing.name) && <small id={`game-name-error-${game.id}`}>{t("registeredGamesNameInvalid")}</small>}
@@ -237,13 +238,13 @@ function RegisteredGamesSettings() {
             />
             {t("registeredGamesShare")}
           </label>
-          {window.electronAPI?.setRegisteredGameJoinAdapter && <label>{t("cs2JoinAdapter")}
+          {getDesktopApi()?.setRegisteredGameJoinAdapter && <label>{t("cs2JoinAdapter")}
             <select value={game.joinAdapter ?? "none"} disabled={busy} onChange={event => void setJoinAdapter(game, event.currentTarget.value as "none" | "cs2-steam")}>
               <option value="none">{t("cs2JoinAdapterNone")}</option><option value="cs2-steam">Counter-Strike 2 · Steam</option>
             </select>
           </label>}
           {game.joinAdapter === "cs2-steam" && <CS2JoinOfferPanel gameId={game.id} eligible={game.running === true && game.availability === "available" && game.shareAllowed} />}
-          {window.electronAPI?.setRegisteredGameOverlay && (
+          {getDesktopApi()?.setRegisteredGameOverlay && (
             <>
               <label>
                 <input
@@ -294,7 +295,7 @@ function RegisteredGamesSettings() {
           ) : (
             <FeedbackCreateForm onSubmitted={() => setReportingIssue(false)} onClose={() => setReportingIssue(false)} />
           )}
-          {detection !== "unsupported" && window.electronAPI?.setRegisteredGamesBackgroundDetection && (
+          {detection !== "unsupported" && getDesktopApi()?.setRegisteredGamesBackgroundDetection && (
             <section className="general-setting-row">
               <label className="general-setting-info">
                 <strong className="general-setting-label">{t("registeredGamesBackgroundDetection")}</strong>

@@ -1,4 +1,6 @@
-type CredentialBridge = Pick<NonNullable<Window["electronAPI"]>, "saveCredentials" | "clearCredentials">;
+import type { DesktopAPI } from "../../platform/desktopApi";
+
+type CredentialBridge = Pick<DesktopAPI, "saveCredentials" | "clearCredentials">;
 
 /** Select the native IPC operation without adding an asynchronous boundary.
  * The login handler owns awaiting it, displaying failures and navigation.

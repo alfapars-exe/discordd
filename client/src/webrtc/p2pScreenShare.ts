@@ -1,4 +1,4 @@
-import { isElectron } from "../utils/constants";
+import { isDesktopShell } from "../utils/constants";
 import { mutateOwnedVideoSender, replaceOwnedVideoTrack } from "./videoSenderMutation";
 import { privateScreenConstraints, updatePrivateScreenQuality, type PrivateScreenQuality, type ScreenMetrics } from "../utils/privateScreenQuality";
 import { resolveScreenSharePublishDefaults } from "../utils/screenShareProfile";
@@ -49,7 +49,7 @@ export async function startScreenShare(pc: RTCPeerConnection, options: ScreenSha
     if (options.subscribeScope) { const off = options.subscribeScope(() => { if (!current()) dispose(); }); if (disposed) off(); else scopeOff = off; }
     if (options.subscribeAudioScope) { const off = options.subscribeAudioScope(retireAudio); if (disposed || audioRetired) off(); else audioOff = off; }
     if (!current()) { dispose(); return null; }
-    const captureAudio = options.audioRequested === true && !isElectron() && audioCurrent();
+    const captureAudio = options.audioRequested === true && !isDesktopShell() && audioCurrent();
     stream = await navigator.mediaDevices.getDisplayMedia({ audio: captureAudio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2 } : false, video: privateScreenConstraints(options.settings, options.display) });
     audioTrack = captureAudio ? stream.getTracks().find(candidate => candidate.kind === "audio") ?? null : null;
     // The picker may return an enabled system source. Silence it before any

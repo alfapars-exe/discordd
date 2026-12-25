@@ -1,7 +1,7 @@
 import {bindAuthorizedVideoSources,type AuthorizedVideoSource}from "../video/authorizedVideoSources";
 import {isPresentedVideoContext,subscribeVideoPresentation}from "../video/videoPresentation";
 import { P2PScreenAudioSession, type P2PScreenAudioStatus } from "../webrtc/p2pScreenAudioSession";
-import { isElectron } from "../utils/constants";
+import { isDesktopShell } from "../utils/constants";
 import { validateP2PDescription } from "../webrtc/p2pMediaProtocol";
 import { getP2PMediaController, registerP2PLocalSource } from "../webrtc/p2pMediaController";
 import {P2PCameraSession}from "../webrtc/p2pCamera";
@@ -36,6 +36,7 @@ import { useAuthStore } from "./authStore";
 import { useVoiceStore } from "./voiceStore";
 import { cameraConstraintsFor, cameraErrorKey } from "../utils/cameraCapture";
 import { P2PMicrophoneSession } from "../webrtc/p2pMicrophone";
+import { getDesktopApi } from "../platform/desktop";
 
 function selectedCameraConstraints() {
   const { cameraQuality, cameraFps, cameraDevice } = useVoiceStore.getState();
@@ -358,7 +359,7 @@ export const useP2PCallStore = create<P2PCallStore>((set, get) => {
       void startScreenShare(peerConnection, { audioRequested:requestedAudio, audioCurrent,
         restoreCurrent:()=>screenTicket===null&&!get().isScreenSharing&&!screenRestoring&&get().activeCall===activeCall&&activeCall.status==="active"&&get().peerConnection===peerConnection&&get().localStream===localStream&&useAuthStore.getState().user?.id===auth.ownerId&&getAuthSessionSnapshot().ownerId===auth.ownerId&&getAuthSessionSnapshot().generation===auth.generation,
         subscribeScope:retire=>useP2PCallStore.subscribe(()=>{if(!current())retire();}),
-        subscribeAudioScope:retire=>useP2PCallStore.subscribe(()=>{if(!audioCurrent())retire();}), isCurrent: current, settings, display, getCameraTrack: () => get().isVideoOn ? localStream.getVideoTracks()[0] ?? null : null, getDisplayMetrics: window.electronAPI?.getDisplayInfo ? () => window.electronAPI!.getDisplayInfo() : undefined }).then(result => {
+        subscribeAudioScope:retire=>useP2PCallStore.subscribe(()=>{if(!audioCurrent())retire();}), isCurrent: current, settings, display, getCameraTrack: () => get().isVideoOn ? localStream.getVideoTracks()[0] ?? null : null, getDisplayMetrics: getDesktopApi()?.getDisplayInfo ? () => getDesktopApi()!.getDisplayInfo() : undefined }).then(result => {
         if (!result) { if (current()) {screenTicket = null;retireScreenAudio();set({isScreenSharePending:false});} return; }
         if (!current()) { result.dispose(); return; }
         screenSession = result;
@@ -386,7 +387,7 @@ export const useP2PCallStore = create<P2PCallStore>((set, get) => {
           screenAudioSession=instance;
           set({stopScreenAudio:()=>{if(sourceCurrent())retireScreenAudio();}});
           unsubscribeScreenAudio=useP2PCallStore.subscribe(()=>{if(screenAudioSession===instance&&!sourceCurrent())retireScreenAudio();});
-          void instance.start({native:isElectron(),browserTrack:result.audioTrack});
+          void instance.start({native:isDesktopShell(),browserTrack:result.audioTrack});
         }else if(result.audioTrack){result.audioTrack.enabled=false;result.audioTrack.stop();}
 
       }).catch(error => {

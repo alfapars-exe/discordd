@@ -4,6 +4,7 @@
  */
 
 import { Capacitor } from "@capacitor/core";
+import { getDesktopApi } from "../platform/desktop";
 
 // Single-server deployment: keep the TAYFA server as the only selectable
 // server until multi-server creation is intentionally enabled again.
@@ -11,12 +12,19 @@ export const ALLOW_SERVER_CREATION = false;
 
 // ─── Platform Detection ───
 
+/** Detects if the app is running inside a desktop shell, whichever one it is. */
+export function isDesktopShell(): boolean {
+  return !!getDesktopApi();
+}
+
 /**
- * Detects if the app is running inside an Electron desktop shell.
- * Electron preload script injects window.electronAPI via contextBridge.
+ * Detects the Electron shell itself. Only for behaviour tied to Electron, such
+ * as its app:// API proxy or the client names reported to the server; anything
+ * a desktop shell provides through DesktopAPI belongs under isDesktopShell().
+ * Electron is the only desktop shell today, so both return the same value.
  */
 export function isElectron(): boolean {
-  return typeof window !== "undefined" && !!window.electronAPI;
+  return isDesktopShell();
 }
 
 /**
@@ -35,11 +43,11 @@ export function getCapacitorPlatform(): string {
 }
 
 /**
- * Detects if the app is running in any native shell (Electron or Capacitor).
+ * Detects if the app is running in any native shell (desktop or Capacitor).
  * These environments need absolute server URLs (no Vite proxy).
  */
 export function isNativeApp(): boolean {
-  return isElectron() || isCapacitor();
+  return isDesktopShell() || isCapacitor();
 }
 
 /**
@@ -55,7 +63,7 @@ export function isAppProtocolPage(): boolean {
 
 /**
  * Detects a *mobile browser* — Android Chrome, iOS Safari, Samsung Internet, etc.
- * Specifically: NOT Electron, NOT Capacitor, but a phone-class touch device.
+ * Specifically: NOT a desktop shell, NOT Capacitor, but a phone-class touch device.
  * Used by useScreenShareToggle to clamp resolution constraints (no 1440p on a
  * pixel-limited phone) and by layout code to differentiate from desktop browsers
  * where the existing flow already worked.
@@ -65,7 +73,7 @@ export function isAppProtocolPage(): boolean {
  * stylus or a Windows touchscreen at 1080p doesn't need the mobile clamp.
  */
 export function isMobileBrowser(): boolean {
-  if (isElectron() || isCapacitor()) return false;
+  if (isDesktopShell() || isCapacitor()) return false;
   if (typeof navigator === "undefined") return false;
   return /Android|iPhone|iPad|iPod|Mobile/.test(navigator.userAgent);
 }
@@ -163,8 +171,9 @@ export function publicAsset(filename: string): string {
  * In Electron file:// context, navigator.clipboard doesn't work.
  */
 export async function copyToClipboard(text: string): Promise<void> {
-  if (isElectron() && window.electronAPI?.writeClipboard) {
-    await window.electronAPI.writeClipboard(text);
+  const api = getDesktopApi();
+  if (api?.writeClipboard) {
+    await api.writeClipboard(text);
     return;
   }
 

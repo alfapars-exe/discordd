@@ -11,7 +11,7 @@ import P2PRemoteVideos from "../../video/P2PRemoteVideos";
 
 import { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import { getAuthSessionSnapshot, subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../../api/authSessionEvents";
-import { isElectron } from "../../utils/constants";
+import { isDesktopShell } from "../../utils/constants";
 import { useTranslation } from "react-i18next";
 import { useP2PCallStore } from "../../stores/p2pCallStore";
 import { useVoiceStore } from "../../stores/voiceStore";
@@ -201,7 +201,7 @@ function P2PCallScreen() {
             <label>{tv("p2pMicrophoneVolume")}<input aria-label={tv("p2pMicrophoneVolume")} type="range" min={VOICE_PEER_VOLUME_RANGE[0]} max={VOICE_PEER_VOLUME_RANGE[1]} value={voicePeerVolume(micVolumes, peer)} onChange={event => {if(controlsCurrent())setMicVolume(peer, Number(event.target.value));}} /></label>
             <label>{tv("p2pScreenAudioVolume")}<input aria-label={tv("p2pScreenAudioVolume")} type="range" min={VOICE_PEER_VOLUME_RANGE[0]} max={VOICE_PEER_VOLUME_RANGE[1]} value={voicePeerVolume(shareVolumes, peer)} onChange={event => {if(controlsCurrent())setShareVolume(peer, Number(event.target.value));}} /></label>
             {!peerAudioSupported && <p role="status">{tv("p2pScreenAudioPeerUnsupported")}</p>}
-            <label><input type="checkbox" checked={audioRequested} disabled={!peerAudioSupported || isScreenSharing || screenPending} onChange={event=>{const live=useP2PCallStore.getState();if(controlsCurrent()&&live.peerScreenAudioSupported&&!live.isScreenSharing&&!live.isScreenSharePending)setAudioRequested(event.target.checked);}} />{tv(isElectron()?"privateScreenAudioWindowsConsent":"privateScreenAudioBrowserConsent")}</label>
+            <label><input type="checkbox" checked={audioRequested} disabled={!peerAudioSupported || isScreenSharing || screenPending} onChange={event=>{const live=useP2PCallStore.getState();if(controlsCurrent()&&live.peerScreenAudioSupported&&!live.isScreenSharing&&!live.isScreenSharePending)setAudioRequested(event.target.checked);}} />{tv(isDesktopShell()?"privateScreenAudioWindowsConsent":"privateScreenAudioBrowserConsent")}</label>
             <p role="status">{tv(audioStatus==="starting"?"privateScreenAudioStarting":audioStatus==="shared"?"privateScreenAudioShared":audioStatus==="not_returned"?"privateScreenAudioNotReturned":audioStatus==="unavailable"?"privateScreenAudioUnavailable":audioStatus==="ended"?"p2pScreenAudioEnded":"p2pScreenAudioOff")}</p>
             {(audioStatus==="starting"||audioStatus==="shared") && <button type="button" onClick={()=>{if(controlsCurrent()&&useP2PCallStore.getState().stopScreenAudio===stopAudio)stopAudio();}}>{tv("privateScreenAudioStop")}</button>}
           </div>}

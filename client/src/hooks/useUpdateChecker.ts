@@ -1,8 +1,9 @@
 /** Electron update subscriptions and snooze timer ownership. No-op on the web. */
 import { useReducer, useEffect, useCallback } from "react";
-import { isElectron } from "../utils/constants";
+import { isDesktopShell } from "../utils/constants";
 import { initialUpdateCheckerState, updateCheckerState, type UpdateInfo } from "../utils/updateCheckerState";
 import { ownSubscriptions } from "../utils/ownSubscriptions";
+import { getDesktopApi } from "../platform/desktop";
 
 const DISMISS_SNOOZE_MS = 30 * 60 * 1000;
 type UpdateChecker = {
@@ -16,8 +17,8 @@ type UpdateChecker = {
 export function useUpdateChecker(): UpdateChecker {
   const [state, dispatch] = useReducer(updateCheckerState, initialUpdateCheckerState);
   useEffect(() => {
-    if (!isElectron()) return;
-    const api = window.electronAPI!;
+    if (!isDesktopShell()) return;
+    const api = getDesktopApi()!;
     return ownSubscriptions([
       () => api.onUpdateAvailable(info => dispatch({ type: "available", version: info.version })),
       () => api.onUpdateProgress(info => dispatch({ type: "progress", percent: info.percent })),
@@ -37,8 +38,8 @@ export function useUpdateChecker(): UpdateChecker {
   }, [token]);
 
   const restartAndInstall = useCallback(() => {
-    if (!isElectron()) return;
-    void window.electronAPI!.installUpdate().catch(() => {
+    if (!isDesktopShell()) return;
+    void getDesktopApi()!.installUpdate().catch(() => {
       console.warn("[updater] Install request failed");
     });
   }, []);
