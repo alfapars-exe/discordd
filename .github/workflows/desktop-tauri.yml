@@ -5,6 +5,11 @@ on:
       - 'crates/desktop/**'
       - 'client/src/platform/**'
       - 'client/scripts/build-tauri-adapter.mjs'
+      - 'build/tauri-*'
+      - 'electron/desktop-*'
+      - 'scripts/*tauri*'
+      - 'scripts/third-party-notices.mjs'
+      - 'scripts/update-signing.mjs'
       - 'icons/hlogo.ico'
       - 'package.json'
       - '.github/workflows/desktop-tauri.yml'
@@ -48,3 +53,11 @@ jobs:
           node e2e/check.mjs
           node e2e/account.mjs
           node e2e/input.mjs
+          node e2e/update.mjs
+      # Needs Electron, to make the profile that is moved.
+      - name: Move from Electron and installer
+        working-directory: .
+        run: |
+          npm ci
+          node crates/desktop/e2e/move.mjs
+          node --test scripts/tauri-installer.test.mjs
