@@ -28,7 +28,8 @@
       "done": "account/settings.test.tsx: says so when no setting matches, and shows the list for an unknown section"
     },
     "p1.profile-entry": {
-      "area": "account"
+      "area": "account",
+      "done": "ui/shell.test.tsx: the own page opens the profile to change it"
     },
     "p1.logout": {
       "area": "account",
@@ -39,7 +40,8 @@
       "done": "preferences/look.test.tsx: a theme, the time format and moving avatars are kept on the account"
     },
     "p1.related-links": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/look.test.tsx: a theme, the time format and moving avatars are kept on the account"
     },
     "p1.preferences": {
       "area": "preferences",
@@ -530,16 +532,20 @@
       "area": "preferences"
     },
     "p7.switch-indicators": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "ui/shell.test.tsx: a switch shows a sign for on and off when that is chosen"
     },
     "p7.reduced-motion": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "ui/shell.test.tsx: sheets stand still for whoever wants less motion, here or on the phone"
     },
     "p7.sync-motion": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "ui/shell.test.tsx: sheets stand still for whoever wants less motion, here or on the phone"
     },
     "p7.notification-duration": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "ui/shell.test.tsx: notices stay at least as long as chosen, and longer ones are not cut short"
     },
     "p7.gif-playback": {
       "area": "preferences"
