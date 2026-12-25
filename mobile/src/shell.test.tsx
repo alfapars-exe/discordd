@@ -1,10 +1,13 @@
-import { AppState } from 'react-native';
+import { AppState, BackHandler, Keyboard, StatusBar, StyleSheet } from 'react-native';
+import * as safeArea from 'react-native-safe-area-context';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { Permissions } from '../../client/src/utils/permissions';
 import { usePreferencesStore } from '../../client/src/stores/preferencesStore';
 import { useUIStore } from '../../client/src/stores/uiStore';
-import { message, openChannel, push, signIn, Socket, user } from '../test/app';
+import { message, openChannel, push, sent, server, signIn, Socket, user } from '../test/app';
 import { navigation } from './navigation';
 import { press } from './account/testHelp';
+import { be } from './servers/testing';
 
 const fromBob = (id: string, channelId: string) =>
   push('message_create', {
@@ -69,4 +72,134 @@ test('coming back to the app connects again without a new sign-in', async () => 
   expect(screen.queryByTestId('login-name')).toBeNull();
   await fireEvent.press(screen.getByTestId('channel-genel'));
   expect(await screen.findByText('merhaba')).toBeTruthy();
+});
+
+const page = () => navigation.getCurrentRoute();
+const back = () => act(async () => navigation.goBack());
+/** The nearest view around the message field that `test` is true of. */
+function around(test: (props: Record<string, any>) => boolean) {
+  let view = screen.getByTestId('composer').parent;
+  while (view && !test(view.props)) view = view.parent;
+  return view!;
+}
+const paddingOf = (props: Record<string, any>) => StyleSheet.flatten(props.style) ?? {};
+
+test('the page of a channel carries its name and leads to the channels and the members', async () => {
+  await signIn();
+  await openChannel();
+  expect(navigation.getCurrentOptions()).toMatchObject({ title: '# genel' });
+  await press('chat-more');
+  await press('chat-members');
+  await waitFor(() =>
+    expect(page()).toMatchObject({ name: 'Members', params: { serverId: 's1' } }),
+  );
+  await back();
+  expect(page()?.name).toBe('Chat');
+  await back();
+  expect(await screen.findByTestId('channel-genel')).toBeTruthy();
+});
+
+test('what a server and a channel offer acts on that server and that channel', async () => {
+  be(Permissions.Admin);
+  server.answers['POST /servers/s1/channels/c1/mute'] = { message: 'ok' };
+  await signIn();
+  for (const [button, name] of [
+    ['server-invite', 'InviteFriends'],
+    ['server-members', 'Members'],
+    ['server-settings', 'ServerSettings'],
+  ]) {
+    await press('server-menu');
+    await press(button);
+    await waitFor(() => expect(page()).toMatchObject({ name, params: { serverId: 's1' } }));
+    await back();
+  }
+  await openChannel();
+  const here = { serverId: 's1', channelId: 'c1' };
+  await press('chat-search');
+  await waitFor(() => expect(page()).toMatchObject({ name: 'Search', params: here }));
+  await back();
+  await press('chat-more');
+  await press('chat-pins');
+  await waitFor(() => expect(page()).toMatchObject({ name: 'Pins', params: here }));
+  await back();
+  await press('chat-more');
+  await press('chat-channel');
+  await press('channel-edit');
+  await waitFor(() => expect(page()).toMatchObject({ name: 'ChannelSettings', params: here }));
+  await back();
+  await press('chat-more');
+  await press('chat-channel');
+  await press('channel-mute');
+  await press('channel-mute-1h');
+  await waitFor(() => expect(sent('POST', '/servers/s1/channels/c1/mute')).toHaveLength(1));
+});
+
+test('the back button of the phone goes back, and on the first page is left to the phone', async () => {
+  type Handler = Parameters<typeof BackHandler.addEventListener>[1];
+  const handlers: Handler[] = [];
+  jest.spyOn(BackHandler, 'addEventListener').mockImplementation((_, handler) => {
+    handlers.push(handler);
+    return { remove: () => void handlers.splice(handlers.indexOf(handler), 1) };
+  });
+  /** Whether the app has done something; if not, MainActivity puts it in the background. */
+  const pressBack = async () => {
+    let used = false;
+    await act(async () => {
+      used = [...handlers].reverse().some((handler) => handler({} as never));
+    });
+    return used;
+  };
+  await signIn();
+  await press('tab-inbox');
+  await waitFor(() => expect(page()?.name).toBe('Inbox'));
+  const place = { serverId: 's1', serverName: 'Ev', serverIconUrl: null };
+  await act(async () => useUIStore.getState().openTab('c1', 'text', 'genel', place));
+  await waitFor(() => expect(page()?.name).toBe('Chat'));
+  expect(await pressBack()).toBe(true);
+  expect(page()?.name).toBe('Inbox');
+  expect(await pressBack()).toBe(true);
+  expect(page()?.name).toBe('Servers');
+  expect(await pressBack()).toBe(false);
+  expect(page()?.name).toBe('Servers');
+  jest.restoreAllMocks();
+});
+
+test('the message field moves above the keyboard and down again', async () => {
+  const listen = jest.spyOn(Keyboard, 'addListener');
+  await signIn();
+  await openChannel();
+  const area = () => around((props) => !!props.onLayout && 'paddingBottom' in paddingOf(props));
+  const layout = { x: 0, y: 0, width: 390, height: 744 };
+  await fireEvent(area(), 'layout', { nativeEvent: { layout }, persist: () => {} });
+  const tell = (event: string, screenY: number) =>
+    act(async () => {
+      for (const [name, handler] of listen.mock.calls)
+        if (name === event)
+          handler({ endCoordinates: { screenX: 0, screenY, width: 390, height: 300 } } as never);
+    });
+  const room = () => paddingOf(area().props).paddingBottom;
+  await tell('keyboardWillShow', 500);
+  expect(room()).toBeGreaterThanOrEqual(744 - 500);
+  await tell('keyboardWillHide', 800);
+  expect(room()).toBe(0);
+  jest.restoreAllMocks();
+});
+
+test('nothing lies under the notch or the gesture bar, and the status bar can be read', async () => {
+  const insets = { top: 47, right: 0, bottom: 34, left: 0 };
+  jest.spyOn(safeArea, 'useSafeAreaInsets').mockReturnValue(insets);
+  const statusBar = jest.spyOn(StatusBar, 'pushStackEntry');
+  await signIn();
+  let view = (await screen.findByTestId('server-menu')).parent;
+  while (view && paddingOf(view.props).paddingTop !== insets.top) view = view.parent;
+  expect(view).toBeTruthy();
+  // Light signs on the dark background.
+  expect(statusBar.mock.calls[0]![0]).toMatchObject({ barStyle: 'light-content' });
+  await openChannel();
+  expect(screen.getByTestId('below-composer')).toHaveStyle({ height: insets.bottom });
+  await press('chat-more');
+  let sheet = (await screen.findByTestId('chat-members')).parent;
+  while (sheet && !sheet.props.contentContainerStyle) sheet = sheet.parent;
+  expect(sheet!.props.contentContainerStyle.paddingBottom).toBeGreaterThan(insets.bottom);
+  jest.restoreAllMocks();
 });
