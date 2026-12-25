@@ -399,7 +399,6 @@ export function playWatchStopSound(): void { playVoiceEventSound("watchStop"); }
 export function playNotificationSound(): void {
   const revision = notificationRevision;
   const authorized = () => revision === notificationRevision && notificationsAllowed();
-  const notificationPrefs = getNotificationPreferences();
   if (!authorized()) return;
   const manualStatus = useAuthStore.getState().manualStatus;
   if (manualStatus === "dnd" || manualStatus === "offline") return;
@@ -407,10 +406,20 @@ export function playNotificationSound(): void {
   const { soundsEnabled } = useVoiceStore.getState();
   if (!soundsEnabled || !effectsAllowed()) return;
 
+  playSoundPack(authorized);
+}
+
+/** The chosen sound pack, heard on purpose: ignores DND and the message switch, not global silence. */
+export function previewNotificationSound(): void {
+  const authorized = () => !getNotificationPreferences().muteAllSounds;
+  if (authorized()) playSoundPack(authorized);
+}
+
+function playSoundPack(authorized: () => boolean): void {
   const pct = useAccessibilityStore.getState().notificationSoundVolume;
   const volume = (Math.max(0, Math.min(100, pct)) / 100) * 0.6;
   if (volume <= 0) return;
-  const pack = notificationPrefs.soundPack;
+  const pack = getNotificationPreferences().soundPack;
   const first = pack === "soft" ? 620 : pack === "minimal" ? 760 : 800;
   const second = pack === "soft" ? 720 : pack === "minimal" ? 760 : 1000;
   const duration = pack === "minimal" ? 0.05 : 0.06;

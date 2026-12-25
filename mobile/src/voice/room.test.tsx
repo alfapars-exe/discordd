@@ -6,6 +6,7 @@ import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { push, sent, server } from '../../test/app';
 import { page } from '../dm/testing';
 import { navigation } from '../navigation';
+import { chooseOutput } from './audioOutput';
 import { text } from '../servers/testing';
 import {
   askedBefore,
@@ -252,6 +253,36 @@ test('comes back after a loss as it was, below whatever page is open', async () 
   await fireEvent.press(await screen.findByTestId('voice-bar'));
   expect(page()).toMatchObject({ name: 'Voice', params: { channelId: 'v1' } });
   await act(async () => useVoiceStore.getState().setMicProfile('konusma'));
+});
+
+test('a new connection keeps the devices, the filters and how loud the others are', async () => {
+  const record = jest.spyOn(navigator.mediaDevices, 'getUserMedia');
+  const room = await joinVoice();
+  await act(async () => useVoiceStore.getState().setNoiseReduction(false));
+  await act(async () => void room.enter('u2', 'microphone'));
+  await act(async () => useVoiceStore.getState().setUserVolume('u2', 50));
+  await act(() => chooseOutput('earpiece'));
+  await waitFor(() => expect(media.live.size).toBe(1));
+  const sound = [...phone.sound];
+  expect(sound).toEqual(['start', 'output earpiece']);
+  record.mockClear();
+  await act(async () => room.drop(DisconnectReason.STATE_MISMATCH));
+  await waitFor(() => expect(FakeRoom.last).not.toBe(room), { timeout: 2000 });
+  await waitFor(() => expect(FakeRoom.last.published).toEqual(['microphone']));
+  expect(record.mock.calls.at(-1)![0]!.audio).toMatchObject({ noiseSuppression: false });
+  let bora!: ReturnType<FakeRoom['enter']>;
+  await act(async () => void (bora = FakeRoom.last.enter('u2', 'microphone')));
+  expect(bora.getTrackPublication('microphone').subscribed).toBe(true);
+  await waitFor(() =>
+    expect(bora.volumes.microphone).toBeCloseTo(
+      (useVoiceStore.getState().masterVolume * 50) / 10_000,
+    ),
+  );
+  // The phone's sound was never let go, so it still goes where it was sent.
+  expect(phone.sound).toEqual(sound);
+  expect(service).toEqual(['start']);
+  await act(async () => useVoiceStore.getState().setNoiseReduction(true));
+  await act(async () => useVoiceStore.getState().setUserVolume('u2', 100));
 });
 
 test('an iPhone is in the room as it was asked to be, and says so', async () => {

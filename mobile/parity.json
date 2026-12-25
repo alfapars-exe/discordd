@@ -481,7 +481,8 @@
       "done": "inbox/inbox.test.tsx: says what happened and opens the message that was meant"
     },
     "p6.sound-pack": {
-      "area": "shared"
+      "area": "shared",
+      "done": "preferences/sounds.test.tsx: each sound pack can be heard, and the choice is there again after signing in anew"
     },
     "p6.sound-message": {
       "area": "shared",

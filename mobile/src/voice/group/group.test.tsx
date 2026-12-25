@@ -12,6 +12,7 @@ import * as sounds from '../../../../client/src/utils/sounds';
 import { push, sent, server, signIn } from '../../../test/app';
 import { conversations, group, openTalk, page, press, text, toasts } from '../../dm/testing';
 import { navigation } from '../../navigation';
+import { chooseOutput } from '../audioOutput';
 import { CallButtons } from '../CallButtons';
 import { askedBefore, FakeRoom, media, phone, roomToken, service, settle, setUp } from '../testing';
 
@@ -209,6 +210,50 @@ it('ends when the server puts this person out, and with signing out', async () =
   expect(useGroupCallStore.getState().session).toBeNull();
   await waitFor(() => expect(service.at(-1)).toBe('stop'));
   expect(media.live.size).toBe(0);
+});
+
+it('comes back after an interruption in the same call, below whatever page is open', async () => {
+  const record = jest.spyOn(navigator.mediaDevices, 'getUserMedia');
+  const room = await joined();
+  let berk!: ReturnType<FakeRoom['enter']>;
+  await act(async () => void (berk = room.enter('u2', 'microphone')));
+  await act(async () => useVoiceStore.getState().setUserVolume('u2', 50));
+  await act(async () => useVoiceStore.getState().setNoiseReduction(false));
+  await act(() => chooseOutput('earpiece'));
+  await act(async () => navigation.navigate('Tabs', { screen: 'Servers' }));
+  const before = page();
+  const { nonce } = useGroupCallStore.getState().session!;
+  const sound = [...phone.sound];
+  const volume = (useVoiceStore.getState().masterVolume * 50) / 10_000;
+  const sending = () => [...media.live].filter((track: any) => track.enabled).length;
+  await waitFor(() => expect(sending()).toBe(1));
+
+  record.mockClear();
+  await act(async () => void room.emit(RoomEvent.Reconnecting));
+  expect(sending()).toBe(0);
+  await act(async () => void room.emit(RoomEvent.Reconnected));
+  await waitFor(() => expect(sending()).toBe(1));
+  expect(mine()?.isMuted).toBe(false);
+  expect(record.mock.calls.at(-1)![0]!.audio).toMatchObject({ noiseSuppression: false });
+  expect(useGroupCallStore.getState().session).toMatchObject({ nonce, groupId: 'g1' });
+  expect(page()).toEqual(before);
+  expect(berk.getTrackPublication('microphone').subscribed).toBe(true);
+  expect(berk.volumes.microphone).toBeCloseTo(volume);
+  // The phone's sound was never let go, so it still goes where it was sent.
+  expect(phone.sound).toEqual(sound);
+  expect(service).toEqual(['start']);
+
+  // Muted before, the microphone stays off.
+  await press('group-bar-mute');
+  await waitFor(() => expect(media.live.size).toBe(0));
+  await act(async () => void room.emit(RoomEvent.Reconnecting));
+  await act(async () => void room.emit(RoomEvent.Reconnected));
+  await settle(50);
+  expect(media.live.size).toBe(0);
+  await press('group-bar');
+  expect(page()).toMatchObject({ name: 'GroupCall', params: { channelId: 'g1' } });
+  await act(async () => useVoiceStore.getState().setNoiseReduction(true));
+  await act(async () => useVoiceStore.getState().setUserVolume('u2', 100));
 });
 
 it('joins and leaves with the button of a group', async () => {
