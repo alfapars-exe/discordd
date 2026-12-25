@@ -1,1 +1,0 @@
-{"main":{"identifier":"main","description":"","remote":{"urls":["app://hichat/*","app://hichat/*?*"]},"local":true,"windows":["main"],"permissions":["core:default","allow-report","allow-start-capture","allow-stop-capture","allow-minimise","allow-heard","allow-overlay-trial"]}}
