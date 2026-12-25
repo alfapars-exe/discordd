@@ -4,7 +4,7 @@ import { DEFAULT_ACCESSIBILITY } from '../../../client/src/utils/accessibilityPr
 import { message, openChannel, push, signIn } from '../../test/app';
 import { navigation } from '../navigation';
 import NativeSpeech from './NativeSpeech';
-import { open, press, step, storePreferences, toggle } from './testing';
+import { changes, open, press, step, storePreferences, toggle } from './testing';
 
 jest.mock('./NativeSpeech', () => ({
   __esModule: true,
@@ -34,6 +34,14 @@ test('reads new messages aloud at the chosen speed, once that is on', async () =
   await push('message_create', byBora('m3', 'bak https://example.org/x'));
   expect(speak).toHaveBeenCalledTimes(1);
   expect(speak).toHaveBeenCalledWith('Bora: bak link', 'tr-TR', 1.1);
+  await changes();
+});
+
+test('reads aloud from the start when the account says so', async () => {
+  storePreferences({ accessibility: { ttsEnabled: true, ttsRate: 1.5 } });
+  await signIn();
+  await push('message_create', byBora('m2', 'selam'));
+  expect(speak).toHaveBeenCalledWith('Bora: selam', 'tr-TR', 1.5);
 });
 
 test('a sample replaces what is being said, and ends with the page', async () => {

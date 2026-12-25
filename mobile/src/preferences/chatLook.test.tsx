@@ -214,6 +214,7 @@ const post = () => sent('POST', '/users/me/spam').map(({ body }) => JSON.parse(b
 test('spam is hidden from strangers, from everyone or from nobody', async () => {
   server.answers['GET /friends'] = [friendship('f1', { ...berk, id: 'u2' })];
   server.answers['GET /users/me/spam/decisions'] = { entries: [] };
+  server.answers['POST /users/me/spam'] = {};
   await signIn();
   await openChannel();
   await push('message_create', byBora('m2', SPAM));
@@ -224,7 +225,9 @@ test('spam is hidden from strangers, from everyone or from nobody', async () => 
   expect(await screen.findByText(SPAM)).toBeTruthy();
   await waitFor(() => expect(screen.getAllByTestId('show-message')).toHaveLength(1));
   expect(screen.queryByText(`${SPAM}2`)).toBeNull();
+  // The arriving message and its row each put it there; the server keeps one.
   await waitFor(() => expect(post()).not.toEqual([]));
+  expect(new Set(post().map((entry) => entry.message_id))).toEqual(new Set(['m3']));
   expect(post()[0]).toMatchObject({
     source_kind: 'channel',
     channel_id: 'c1',
