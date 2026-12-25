@@ -149,11 +149,15 @@ describe('members of a server', () => {
 
   it('shows the members of the server it was opened for, not of the active one', async () => {
     withServer([me(), member('u9', 'zeki', [everyone])], 's2');
+    const asset = { v: 1, stops: ['#112233', '#445566'], angle: 90, pattern: 'none' };
+    const nameplate = { item_id: 'p', format: 'css', animated: false, asset };
+    server.answers['GET /servers/s2/cosmetics'] = { users: { u9: { nameplate } } };
     await signIn();
     expect(useServerStore.getState().activeServerId).toBe('s1');
     await go('Members', { serverId: 's2' });
     expect(await screen.findByTestId('member-u9')).toBeTruthy();
     expect(screen.queryByTestId('member-u2')).toBeNull();
+    expect(await screen.findByTestId('nameplate')).toBeTruthy();
   });
 });
 

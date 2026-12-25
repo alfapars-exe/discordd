@@ -3,6 +3,7 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useUIStore } from '../../../client/src/stores/uiStore';
 import { navigation } from '../navigation';
+import { text } from '../servers/testing';
 import { sent, server, signIn, user } from '../../test/app';
 import { adminSections } from './sections';
 
@@ -211,6 +212,8 @@ test('reports past the newest hundred are loaded, filtered and opened', async ()
   await press('report-filter-resolved');
   await waitFor(() => expect(asked()).toContain('status=resolved'));
   await waitFor(() => expect(screen.queryByTestId('report-r0')).toBeNull());
+  // None among the newest, but there are older ones.
+  expect(screen.getByText(text('settings:platformReportNoResults'))).toBeTruthy();
   await press('admin-more');
   expect(await screen.findByTestId('report-r149')).toBeTruthy();
   expect(screen.queryByTestId('admin-more')).toBeNull();

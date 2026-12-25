@@ -107,7 +107,7 @@ function AllReports() {
       rows={data?.reports}
       loading={loading}
       error={error}
-      empty={t('platformReportNoReports')}
+      empty={t(data?.more ? 'platformReportNoResults' : 'platformReportNoReports')}
       noResults={t('platformReportNoResults')}
       onReload={() => void reload()}
       onMore={data?.more ? () => setParts(parts + 1) : undefined}
