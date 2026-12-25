@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { View } from 'react-native';
-import { StackActions } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
 import { getAuthGeneration } from '../../../client/src/api/client';
 import { createThread, listThreads, setThreadArchived } from '../../../client/src/api/threads';
@@ -9,22 +8,12 @@ import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useThreadStore } from '../../../client/src/stores/threadStore';
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import type { Channel } from '../../../client/src/types';
-import { navigation } from '../navigation';
 import { Button, Field, Row } from '../ui/controls';
 import { ListState } from '../ui/ListState';
 import { Sheet } from '../ui/Sheet';
 import { space, themed } from '../ui/theme';
 import { useLoad } from '../ui/useLoad';
-
-/**
- * Opened as a page and not with `openTab`: the shared `uiStore.navigate` sends
- * every channel that is not in the tree, so every thread, to the server's start.
- */
-export function openThread(thread: Channel, serverId: string) {
-  useThreadStore.getState().remember(thread, serverId);
-  const page = { serverId, channelId: thread.id, name: thread.name };
-  navigation.dispatch(StackActions.push('Chat', page));
-}
+import { openThread } from './openMessage';
 
 /** The thread of a message: start it, open it, close or reopen it. */
 export function ThreadSheet({ message, onClose }: { message: ChatMessage; onClose: () => void }) {

@@ -1,7 +1,6 @@
 import { ActivityIndicator, FlatList, Text, View } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useTranslation } from 'react-i18next';
-import { useOpenAtMessage } from '../../../client/src/hooks/useOpenAtMessage';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
 import type { Routes } from '../routes';
@@ -10,6 +9,7 @@ import { ListState } from '../ui/ListState';
 import { space, themed, useTheme } from '../ui/theme';
 import { FoundMessage } from './FoundMessage';
 import { PAGE, useSearch } from './useSearch';
+import { useOpenMessage } from './openMessage';
 
 export function SearchScreen({ route }: NativeStackScreenProps<Routes, 'Search'>) {
   const { serverId } = route.params;
@@ -28,14 +28,14 @@ function Search(props: { serverId: string; channelId: string; encrypted: boolean
   const { serverId, channelId, encrypted } = props;
   const styles = useStyles();
   const { t } = useTranslation(['chat', 'e2ee']);
-  const { openAtMessage } = useOpenAtMessage();
+  const openMessage = useOpenMessage();
   const search = useSearch(serverId, channelId, encrypted);
   const { found, page, searching } = search;
   const total = found?.total_count ?? 0;
 
   const open = async (id: string) => {
     // A message that is gone has been reported; its row goes too.
-    if (!(await openAtMessage(serverId, channelId, id))) search.drop(id);
+    if (!(await openMessage(serverId, channelId, id))) search.drop(id);
   };
   return (
     <View style={styles.fill}>

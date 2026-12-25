@@ -3,7 +3,6 @@ import { FlatList } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useTranslation } from 'react-i18next';
 import { useChannelPermissions } from '../../../client/src/hooks/useChannelPermissions';
-import { useOpenAtMessage } from '../../../client/src/hooks/useOpenAtMessage';
 import { usePinStore } from '../../../client/src/stores/pinStore';
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import { Permissions } from '../../../client/src/utils/permissions';
@@ -11,13 +10,14 @@ import type { Routes } from '../routes';
 import { IconButton } from '../ui/controls';
 import { ListState } from '../ui/ListState';
 import { FoundMessage } from './FoundMessage';
+import { useOpenMessage } from './openMessage';
 
 export function PinsScreen({ route }: NativeStackScreenProps<Routes, 'Pins'>) {
   const { serverId, channelId } = route.params;
   const { t } = useTranslation(['chat', 'common']);
   const pins = usePinStore((s) => s.pins[channelId]);
   const [loading, setLoading] = useState(true);
-  const { openAtMessage } = useOpenAtMessage();
+  const openMessage = useOpenMessage();
   const { authorizationResolved, hasChannelPerm } = useChannelPermissions(channelId, serverId);
   const canUnpin = authorizationResolved && hasChannelPerm(Permissions.ManageMessages);
 
@@ -50,7 +50,7 @@ export function PinsScreen({ route }: NativeStackScreenProps<Routes, 'Pins'>) {
       renderItem={({ item }) => (
         <FoundMessage
           message={{ ...item.message, id: item.message_id }}
-          onPress={() => void openAtMessage(serverId, channelId, item.message_id)}
+          onPress={() => void openMessage(serverId, channelId, item.message_id)}
           end={
             canUnpin && (
               <IconButton

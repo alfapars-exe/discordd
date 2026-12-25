@@ -10,6 +10,7 @@ import {
   type MessageLinkTarget,
 } from '../../../client/src/utils/messageLinks';
 import { INVITE } from './expressions';
+import { useOpenMessage } from './openMessage';
 
 const home = SERVER_URL.replace(/\/+$/, '');
 
@@ -27,13 +28,14 @@ export function messageOf(url: string): MessageLinkTarget | null {
 export function useOpenLink() {
   const { t } = useTranslation('common');
   const navigation = useNavigation();
-  const { openAtMessage, openAtDMMessage } = useOpenAtMessage();
+  const { openAtDMMessage } = useOpenAtMessage();
+  const openMessage = useOpenMessage();
   return (url: string) => {
     const invite = INVITE.exec(url);
     if (invite) return navigation.navigate('Invite', { code: invite[1]! });
     const target = messageOf(url);
     if (target?.kind === 'channel')
-      return void openAtMessage(target.serverId, target.channelId, target.messageId);
+      return void openMessage(target.serverId, target.channelId, target.messageId);
     if (target) return void openAtDMMessage(target.channelId, target.messageId);
     if (!/^(https?:\/\/|mailto:)/i.test(url)) return;
     Linking.openURL(url).catch(() =>

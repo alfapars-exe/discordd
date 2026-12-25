@@ -1,8 +1,12 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { useChannelStore } from '../../../client/src/stores/channelStore';
 import { useComposerDraftStore } from '../../../client/src/stores/composerDraftStore';
+import { useMessageStore } from '../../../client/src/stores/messageStore';
+import { useReadStateStore } from '../../../client/src/stores/readStateStore';
 import { useThreadStore } from '../../../client/src/stores/threadStore';
 import { navigation } from '../navigation';
 import { channel, message, openChannel, push, sent, server, signIn, user } from '../../test/app';
+import { messageLink } from './links';
 
 const BASE = '/servers/s1/channels/c1';
 const WRITE = 0x7fffff;
@@ -20,6 +24,8 @@ const picture = (id: string, filename: string) => ({
   file_size: 9,
   mime_type: 'image/png',
 });
+const isThread = ({ params }: { params?: object }) =>
+  (params as { channelId?: string } | undefined)?.channelId === 't1';
 const other = { ...channel, id: 'c2', name: 'duyuru', effective_permissions: WRITE };
 
 const open = async (...list: object[]) => {
@@ -103,13 +109,24 @@ test('search asks the server, says when it fails, and goes to what it found', as
   };
   await fireEvent.changeText(screen.getByTestId('search'), 'merm');
   const found = await screen.findByTestId('found-m0');
-  server.answers[`GET ${BASE}/messages/m0/context`] = {
-    messages: [byBora('m0', 'eski mermer')],
-    has_more_before: false,
-    has_more_after: true,
-  };
+  server.answers[`GET ${BASE}/messages`] = ({ path }: { path: string }) => [
+    200,
+    path.includes('around=m0')
+      ? { messages: [byBora('m0', 'eski mermer')], has_more: false, has_more_after: true }
+      : { messages: [byBora('m1', 'sonraki')], has_more: false, has_more_after: false },
+  ];
+  const newest = () =>
+    sent('GET', `${BASE}/messages`).filter(({ path }) => !/around=|after=/.test(path)).length;
+  const before = newest();
   await fireEvent.press(found);
   await waitFor(() => expect(navigation.getCurrentRoute()?.name).toBe('Chat'));
+  const rows = await screen.findAllByTestId('message-row-m0');
+  expect(rows.length).toBeGreaterThan(0);
+  expect(screen.getByTestId('jump-to-present')).toBeTruthy();
+  expect(newest()).toBe(before);
+
+  await act(async () => useMessageStore.getState().fetchNewerMessages('c1'));
+  expect(await screen.findByText('sonraki')).toBeTruthy();
 });
 
 test('a thread starts from a message, opens, and is read-only once archived', async () => {
@@ -140,6 +157,32 @@ test('a thread starts from a message, opens, and is read-only once archived', as
   server.answers['GET /servers/s1/channels/t1/messages'] = { messages: [], has_more: false };
   await fireEvent.press(screen.getByTestId('thread-create'));
   expect(await screen.findByTestId('thread-source')).toBeTruthy();
+
+  // Threads are not in the list of channels, and stay open when it is loaded again.
+  await act(async () => useChannelStore.getState().fetchChannels('s1'));
+  const inThread = byBora('t1m', 'konu içinde', { channel_id: 't1' });
+  await push('message_create', inThread);
+  expect(await screen.findByText('konu içinde')).toBeTruthy();
+  await waitFor(() => expect(useReadStateStore.getState().unreadCounts.t1 ?? 0).toBe(0));
+  await waitFor(() =>
+    expect(sent('POST', '/servers/s1/channels/t1/read').at(-1)?.body).toContain('t1m'),
+  );
+
+  server.answers['GET /servers/s1/channels/t1/messages'] = {
+    messages: [inThread],
+    has_more: false,
+  };
+  await push('message_create', {
+    ...inThread,
+    id: 't2m',
+    content: messageLink({ kind: 'channel', serverId: 's1', channelId: 't1', messageId: 't1m' }),
+  });
+  await fireEvent.press(await screen.findByRole('link'));
+  await waitFor(() =>
+    expect(navigation.getRootState()!.routes.filter(isThread).length).toBeGreaterThan(1),
+  );
+  expect(await screen.findByText('konu içinde')).toBeTruthy();
+
   await act(async () =>
     useThreadStore
       .getState()
