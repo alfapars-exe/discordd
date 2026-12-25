@@ -111,7 +111,12 @@ export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = (
       return true;
     }
     case "group_dm_message_update": await useGroupDMStore.getState().handleMessageUpdate(msg.d); notifyGroupDMPinsChanged(msg.d.group_id, isCurrent); return true;
-    case "group_dm_message_delete": useGroupDMStore.getState().handleMessageDelete(msg.d.group_id,msg.d.id); notifyGroupDMPinsChanged(msg.d.group_id, isCurrent); return true;
+    case "group_dm_message_delete": {
+      const forgotten=useGroupDMStore.getState().handleMessageDelete(msg.d.group_id,msg.d.id);
+      notifyGroupDMPinsChanged(msg.d.group_id, isCurrent);
+      await forgotten;
+      return true;
+    }
     case "group_dm_pins_update": notifyGroupDMPinsChanged(msg.d.group_id, isCurrent); return true;
     case "group_dm_reaction_update": useGroupDMStore.getState().handleReactionUpdate(msg.d.group_id,msg.d.message_id,msg.d.reactions); return true;
     case "group_dm_read": {
