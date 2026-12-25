@@ -1,4 +1,6 @@
 import type { Section } from '../ui/sections';
+import { BlockedUsers } from './BlockedUsers';
+import { Encryption } from './Encryption';
 import { AccountStatus } from './security/AccountStatus';
 import { DataExport } from './security/DataExport';
 import { Deletion } from './security/Deletion';
@@ -15,6 +17,14 @@ const group = 'settings:accountGroup';
 /** The account itself: profile, security, encryption, blocked people. */
 export const accountSections: Section[] = [
   { id: 'security', title: 'settings:security', group, icon: 'shield', component: Security },
+  { id: 'encryption', title: 'settings:encryption', group, icon: 'lock', component: Encryption },
+  {
+    id: 'blocked-users',
+    title: 'settings:blockedUsers',
+    group,
+    icon: 'speakerOff',
+    component: BlockedUsers,
+  },
 ];
 
 /** What the web client shows below one another under "security" has a page each here. */
