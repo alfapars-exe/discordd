@@ -16,6 +16,18 @@ const COMMANDS: &[&str] = &[
     "get_display_info",
     "reserve_api_request",
     "cancel_api_request",
+    "open_display_capture",
+    "update_display_capture",
+    "stop_display_capture",
+    "refresh_screen_picker",
+    "answer_screen_picker",
+    "get_desktop_sources",
+    "reserve_system_capture",
+    "start_system_capture",
+    "stop_system_capture",
+    "get_system_capture_status",
+    "start_system_capture_diagnostic",
+    "stop_system_capture_diagnostic",
 ];
 
 fn main() {

@@ -1143,6 +1143,7 @@ name = "hichat-desktop"
 version = "0.1.0"
 dependencies = [
  "cookie",
+ "png",
  "reqwest",
  "rustls",
  "serde",

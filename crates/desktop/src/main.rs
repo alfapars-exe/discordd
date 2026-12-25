@@ -10,6 +10,7 @@ mod dpapi;
 mod files;
 mod identity;
 mod leases;
+mod media;
 mod navigation;
 mod relay;
 mod settings;
@@ -29,6 +30,7 @@ use tauri::{AppHandle, Manager, RunEvent};
 use cookies::Jar;
 use identity::Identity;
 use leases::Leases;
+use media::Media;
 use relay::Relay;
 use settings::Settings;
 use shutdown::{Shutdown, Stop};
@@ -44,6 +46,7 @@ pub struct Shell {
     pub relay: Relay,
     pub shutdown: Arc<Shutdown>,
     pub window: window::WindowState,
+    pub media: Media,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -102,7 +105,12 @@ pub fn quit(app: &AppHandle) {
         app.clone(),
     );
     tauri::async_runtime::spawn(async move {
+        let media = app.clone();
         let owners: Vec<(&'static str, Stop)> = vec![
+            (
+                "capture",
+                Box::pin(async move { media.state::<Shell>().media.shut_down().await }),
+            ),
             (
                 "cookies",
                 Box::pin(async move {
@@ -192,6 +200,7 @@ fn main() {
         shutdown: Arc::default(),
         window: window::WindowState::default(),
         maximized: Mutex::default(),
+        media: Media::new(&identity),
         identity,
     };
     let app = tauri::Builder::default()
@@ -211,6 +220,18 @@ fn main() {
             commands::get_display_info,
             commands::reserve_api_request,
             commands::cancel_api_request,
+            media::commands::open_display_capture,
+            media::commands::update_display_capture,
+            media::commands::stop_display_capture,
+            media::commands::refresh_screen_picker,
+            media::commands::answer_screen_picker,
+            media::commands::get_desktop_sources,
+            media::commands::reserve_system_capture,
+            media::commands::start_system_capture,
+            media::commands::stop_system_capture,
+            media::commands::get_system_capture_status,
+            media::commands::start_system_capture_diagnostic,
+            media::commands::stop_system_capture_diagnostic,
         ])
         .setup(move |app| {
             let app = app.handle().clone();
@@ -238,7 +259,10 @@ fn main() {
             api.prevent_exit();
             quit(app);
         }
-        RunEvent::Exit => webview::forget_requests(),
+        RunEvent::Exit => {
+            media::transport::forget();
+            webview::forget_requests();
+        }
         _ => {}
     });
 }

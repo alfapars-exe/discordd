@@ -17,7 +17,8 @@ use webview2_com::{
     ContentLoadingEventHandler, CoreWebView2CustomSchemeRegistration,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, PermissionRequestedEventHandler,
-    ProcessFailedEventHandler, WebResourceRequestedEventHandler, take_pwstr, wait_with_pump,
+    ProcessFailedEventHandler, ScreenCaptureStartingEventHandler, WebResourceRequestedEventHandler,
+    take_pwstr, wait_with_pump,
 };
 use windows::Win32::Foundation::{E_POINTER, E_UNEXPECTED};
 use windows::Win32::System::Com::{
@@ -30,6 +31,7 @@ use windows_core::{AgileReference, HSTRING, Interface, PCWSTR, PWSTR, Result};
 use crate::Shell;
 use crate::assets::{self, SECURITY_HEADERS};
 use crate::cookies::{Jar, MEDIA_COOKIE, MEDIA_PATH, Mirror, Stored};
+use crate::media;
 use crate::navigation::{APP_START, is_internal};
 use crate::relay;
 use crate::upstream::is_api_url;
@@ -223,6 +225,8 @@ unsafe fn connect(
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                 COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
             )?;
+        media::transport::attach(&webview, env);
+        refuse_own_capture(&webview)?;
         let mut token = 0;
         let (handle, env) = (app.clone(), env.clone());
         webview.add_WebResourceRequested(
@@ -254,7 +258,9 @@ unsafe fn connect(
         let handle = app.clone();
         webview.add_ContentLoading(
             &ContentLoadingEventHandler::create(Box::new(move |_, _| {
-                handle.state::<Shell>().relay.leases.retire(MAIN);
+                let shell = handle.state::<Shell>();
+                shell.relay.leases.retire(MAIN);
+                shell.media.retire();
                 Ok(())
             })),
             &mut token,
@@ -269,13 +275,35 @@ unsafe fn connect(
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                     || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                 {
-                    handle.state::<Shell>().relay.leases.retire(MAIN);
+                    let shell = handle.state::<Shell>();
+                    shell.relay.leases.retire(MAIN);
+                    shell.media.process_failed();
+                } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED {
+                    handle.state::<Shell>().media.gpu_failed();
                 }
                 Ok(())
             })),
             &mut token,
         )?;
         webview.Navigate(&HSTRING::from(APP_START))
+    }
+}
+
+/// The page's getDisplayMedia is HiChat's own picker. WebView2's, which the
+/// page could still reach through an empty frame, stays closed.
+unsafe fn refuse_own_capture(webview: &ICoreWebView2) -> Result<()> {
+    let Ok(webview) = webview.cast::<ICoreWebView2_27>() else {
+        eprintln!("[webview] this WebView2 cannot refuse its own screen picker");
+        return Ok(());
+    };
+    // SAFETY: the caller is on the main thread; the handler runs there too.
+    unsafe {
+        webview.add_ScreenCaptureStarting(
+            &ScreenCaptureStartingEventHandler::create(Box::new(|_, args| {
+                args.map_or(Ok(()), |args| args.SetCancel(true))
+            })),
+            &mut 0,
+        )
     }
 }
 

@@ -18,6 +18,18 @@
     "allow-flash-frame",
     "allow-get-display-info",
     "allow-reserve-api-request",
-    "allow-cancel-api-request"
+    "allow-cancel-api-request",
+    "allow-open-display-capture",
+    "allow-update-display-capture",
+    "allow-stop-display-capture",
+    "allow-refresh-screen-picker",
+    "allow-answer-screen-picker",
+    "allow-get-desktop-sources",
+    "allow-reserve-system-capture",
+    "allow-start-system-capture",
+    "allow-stop-system-capture",
+    "allow-get-system-capture-status",
+    "allow-start-system-capture-diagnostic",
+    "allow-stop-system-capture-diagnostic"
   ]
 }
