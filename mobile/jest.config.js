@@ -33,8 +33,10 @@ module.exports = {
       '@react-native-clipboard/clipboard/jest/clipboard-mock.js',
     '/client/src/i18n$': '<rootDir>/src/client/i18n.ts',
     '/i18n$': '<rootDir>/src/client/i18n.ts',
-    '/utils/sounds$': '<rootDir>/src/client/sounds.ts',
-    '^\\./sounds$': '<rootDir>/src/client/sounds.ts',
+    '/voiceCues$': '<rootDir>/src/client/voiceCues.ts',
+    '^react-native-audio-api$': '<rootDir>/test/audio.js',
+    '^@react-native-community/netinfo$':
+      '@react-native-community/netinfo/jest/netinfo-mock.js',
     '/microphonePipeline$': '<rootDir>/src/client/microphonePipeline.ts',
     '/captureOwnedMicrophone$': '<rootDir>/src/client/captureOwnedMicrophone.ts',
     '/MicrophoneTrackProcessor$': '<rootDir>/src/client/MicrophoneTrackProcessor.ts',
@@ -43,6 +45,7 @@ module.exports = {
     '^@livekit/react-native-webrtc$': '<rootDir>/test/webrtc.js',
   },
   transform: {
+    '\\.m4a$': require.resolve('@react-native/jest-preset/jest/assetFileTransformer.js'),
     '\\.[jt]sx?$': [
       'babel-jest',
       {

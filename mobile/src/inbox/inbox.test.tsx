@@ -1,6 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-native';
 import { launchImageLibrary } from 'react-native-image-picker';
-import { useUIStore } from '../../../client/src/stores/uiStore';
 import { navigation } from '../navigation';
 import { message, sent, server, signIn, user } from '../../test/app';
 
@@ -79,12 +78,12 @@ test('says what happened and opens the message that was meant', async () => {
 
   await fireEvent.press(screen.getByTestId('notification-n6'));
   await waitFor(() =>
-    expect(useUIStore.getState().serverEventsTarget).toMatchObject({
-      serverId: 's1',
-      eventId: 'e1',
+    expect(navigation.getCurrentRoute()).toMatchObject({
+      name: 'ServerEvents',
+      params: { serverId: 's1', eventId: 'e1' },
     }),
   );
-  await act(async () => useUIStore.setState({ serverEventsTarget: null }));
+  await act(async () => navigation.goBack());
 
   await tab();
   await fireEvent.press(await screen.findByTestId('notification-n1'));

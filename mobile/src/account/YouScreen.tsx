@@ -17,6 +17,14 @@ export function YouScreen() {
         onPress={() => navigation.navigate('Settings')}
         testID="settings"
       />
+      {user?.is_platform_admin === true && (
+        <Row
+          title={t('settings:platformSettings')}
+          icon="shield"
+          onPress={() => navigation.navigate('Admin')}
+          testID="open-admin"
+        />
+      )}
       <Row title={t('auth:logout')} danger onPress={() => void logout()} testID="logout" />
     </TabScreen>
   );

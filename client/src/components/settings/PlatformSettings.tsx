@@ -233,7 +233,7 @@ function LiveKitTab() {
           ? t("platformDeleteMigrateConfirm", {
               count: selectedInstance.server_count,
             })
-          : t("platformDeleteConfirm"),
+          : t("platformInstanceDeleteConfirm"),
       danger: true,
     }); } finally { confirming.current = false; }
     if (!ok || !isCurrent() || pending.current || latestDraft.current !== version) return;

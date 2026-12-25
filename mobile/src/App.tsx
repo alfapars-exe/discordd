@@ -5,6 +5,7 @@ import { DarkTheme, DefaultTheme, NavigationContainer } from '@react-navigation/
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { useTranslation } from 'react-i18next';
 import '../../client/src/i18n';
+import '../../client/src/bootstrapPreferences';
 import { usePreferencesSync } from '../../client/src/hooks/usePreferencesSync';
 import { useAuthStore } from '../../client/src/stores/authStore';
 import { initAppLifecycle } from './client/nativePlugins';

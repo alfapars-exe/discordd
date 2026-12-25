@@ -7,11 +7,8 @@ import { useAccessibilityStore } from "../stores/accessibilityStore";
 import { getNotificationPreferences } from "./notificationPreferences";
 import { getAuthSessionSnapshot, subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../api/authSessionEvents";
 
-import joinUrl from "../assets/voice-sounds/join.m4a?url&no-inline";
-import leaveUrl from "../assets/voice-sounds/leave.m4a?url&no-inline";
-import streamStartUrl from "../assets/voice-sounds/streamStart.m4a?url&no-inline";
-import streamStopUrl from "../assets/voice-sounds/streamStop.m4a?url&no-inline";
-import watchStartUrl from "../assets/voice-sounds/watchStart.m4a?url&no-inline";
+import { loadVoiceCue, VOICE_SOUND_ASSETS } from "./voiceCues";
+export { VOICE_SOUND_ASSETS };
 
 /** Lazily initialized — created on first sound play or voice join start, resumed if suspended. */
 let audioCtx: AudioContext | null = null;
@@ -316,7 +313,6 @@ export function playToneAt(
   }
 }
 
-export const VOICE_SOUND_ASSETS = { join: joinUrl, leave: leaveUrl, streamStart: streamStartUrl, streamStop: streamStopUrl, watchStart: watchStartUrl } as const;
 const audioBuffers = new Map<string, Promise<AudioBuffer>>();
 function playRecordedSound(url: string, authorized: () => boolean, audibleWhenDeafened = false): void {
   let source: AudioBufferSourceNode | undefined;
@@ -338,10 +334,7 @@ function playRecordedSound(url: string, authorized: () => boolean, audibleWhenDe
     requests.add(request);
     let buffer = audioBuffers.get(url);
     if (!buffer) {
-      buffer = awaitAudioStep(fetch(url, { signal: AbortSignal.timeout(10000) }).then(response => {
-        if (!response.ok) throw new Error("Voice cue unavailable");
-        return response.arrayBuffer();
-      }).then(data => ctx.decodeAudioData(data)), "Voice cue decode");
+      buffer = awaitAudioStep(loadVoiceCue(ctx, url), "Voice cue decode");
       audioBuffers.set(url, buffer);
       void buffer.catch(() => { audioBuffers.delete(url); });
     }

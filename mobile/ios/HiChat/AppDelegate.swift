@@ -1,3 +1,4 @@
+import AVFoundation
 import UIKit
 import livekit_react_native
 
@@ -9,6 +10,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
   ) -> Bool {
     // Before anything of React Native.
     LivekitReactNative.setup()
+    // Short sounds mix with other apps' music; a call sets its own category.
+    try? AVAudioSession.sharedInstance().setCategory(.ambient)
     return true
   }
 }

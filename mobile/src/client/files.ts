@@ -235,7 +235,8 @@ export function downloadLink() {
     style: {},
     click() {
       const file = addressed.get(this.href);
-      if (file) saveFile(file, this.download).catch((error) => console.error(error));
+      // A failure is nobody's: errors.ts tells the person.
+      if (file) void saveFile(file, this.download);
     },
     remove() {},
   };

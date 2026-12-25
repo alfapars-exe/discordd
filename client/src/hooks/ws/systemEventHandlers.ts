@@ -124,6 +124,7 @@ export async function handleSystemEvent(
       useMemberStore.getState().handleReady(data.online_user_ids);
       usePresenceStore.getState().handleReady(data.online_user_ids);
       useReadStateStore.getState().fetchAllUnreadCounts();
+      useAuditStore.getState().refresh();
       useDMStore.getState().fetchChannels();
       useDMStore.getState().fetchDMSettings();
       useGroupDMStore.getState().fetchGroups();

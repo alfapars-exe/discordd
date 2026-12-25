@@ -28,7 +28,7 @@ const inRust = [
 /** Client files that need the web bundler, Web Audio or a worker. */
 const files = {
   [path.join(shared, 'i18n/index.ts')]: stand('i18n.ts'),
-  [path.join(shared, 'utils/sounds.ts')]: stand('sounds.ts'),
+  [path.join(shared, 'utils/voiceCues.ts')]: stand('voiceCues.ts'),
   [path.join(shared, 'audio/microphonePipeline.ts')]: stand('microphonePipeline.ts'),
   [path.join(shared, 'audio/captureOwnedMicrophone.ts')]: stand('captureOwnedMicrophone.ts'),
   [path.join(shared, 'audio/MicrophoneTrackProcessor.ts')]: stand('MicrophoneTrackProcessor.ts'),

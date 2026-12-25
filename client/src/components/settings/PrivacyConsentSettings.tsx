@@ -113,8 +113,8 @@ export default function PrivacyConsentSettings() {
       <div className="settings-toggle-row" key={id}>
         <span><strong>{id}</strong></span>
         <button type="button" className="settings-btn" onClick={() => {
-          const ignoredUsers = { ...(privacy?.ignoredUsers ?? {}) };
-          delete ignoredUsers[id];
+          // Preferences are merged: a missing entry would stay as it was.
+          const ignoredUsers = { ...privacy?.ignoredUsers, [id]: false };
           usePreferencesStore.getState().set({ privacy: { ...privacy, ignoredUsers } });
         }}>{t("privacyControls.unignore")}</button>
       </div>

@@ -225,6 +225,33 @@ describe("auditStore.fetchInitial", () => {
   });
 });
 
+describe("auditStore across connections and accounts", () => {
+  beforeEach(() => {
+    resetStore();
+    vi.mocked(listServerAudit).mockReset();
+  });
+
+  it("fetches what was missed for a server that was read before", async () => {
+    vi.mocked(listServerAudit).mockResolvedValueOnce({ success: true, data: { entries: [makeEvent()] } });
+    await useAuditStore.getState().fetchInitial("srv-1");
+    const missed = makeEvent({ id: "evt-2", created_at: "2026-05-23T11:00:00Z" });
+    vi.mocked(listServerAudit).mockResolvedValueOnce({ success: true, data: { entries: [missed, makeEvent()] } });
+    useAuditStore.getState().refresh();
+    await vi.waitFor(() =>
+      expect(useAuditStore.getState().eventsByServer["srv-1"].map((e) => e.id)).toEqual(["evt-1", "evt-2"]));
+  });
+
+  it("drops an answer that arrives after signing out", async () => {
+    let answer!: (value: Awaited<ReturnType<typeof listServerAudit>>) => void;
+    vi.mocked(listServerAudit).mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const asked = useAuditStore.getState().fetchInitial("srv-1");
+    useAuditStore.getState().reset();
+    answer({ success: true, data: { entries: [makeEvent()] } });
+    await asked;
+    expect(useAuditStore.getState().eventsByServer).toEqual({});
+  });
+});
+
 describe("auditStore.clearServer", () => {
   beforeEach(resetStore);
 

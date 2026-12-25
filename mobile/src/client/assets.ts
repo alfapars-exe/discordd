@@ -17,7 +17,8 @@ function authorization(url: string): Record<string, string> {
 
 /** For <Image>: attachments need the account's token, which a browser sends as a cookie. */
 export function assetSource(path: string) {
-  const uri = resolveAssetUrl(path);
+  // What a picker just chose is on the phone itself.
+  const uri = /^(file|content):/.test(path) ? path : resolveAssetUrl(path);
   return { uri, headers: authorization(uri) };
 }
 
