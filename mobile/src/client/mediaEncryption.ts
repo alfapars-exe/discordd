@@ -72,10 +72,9 @@ class MediaKeys {
   }
 }
 
-class RoomEncryption
-  extends (EventEmitter as new () => TypedEventEmitter<E2EEManagerCallbacks>)
-  implements BaseE2EEManager
-{
+const Emitter = EventEmitter as new () => TypedEventEmitter<E2EEManagerCallbacks>;
+
+class RoomEncryption extends Emitter implements BaseE2EEManager {
   readonly isEnabled = true;
   // HiChat puts nothing private in LiveKit data messages, on the web either.
   isDataChannelEncryptionEnabled = false;
