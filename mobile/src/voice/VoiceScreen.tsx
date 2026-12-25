@@ -19,6 +19,7 @@ import { mayUse, useVoiceActions } from './actions';
 import { Controls } from './Controls';
 import { useLiveRoom } from './liveRoom';
 import { NowPlaying } from './music';
+import { ClipNotice } from './ClipNotice';
 import { DeniedNotice, VoiceNotices } from './Notice';
 import { PersonSheet } from './PersonSheet';
 import type { VoiceRoutes } from './routes';
@@ -141,6 +142,7 @@ export function VoiceScreen() {
         ListHeaderComponent={
           <>
             {here && <VoiceNotices />}
+            {here && <ClipNotice />}
             {denied && <DeniedNotice device={denied} />}
             {connected && <NowPlaying serverId={serverId} channelId={channelId} />}
             {screens.map((video) => (

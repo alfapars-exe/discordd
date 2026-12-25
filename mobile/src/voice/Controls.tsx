@@ -8,6 +8,7 @@ import { IconButton } from '../ui/controls';
 import { Menu } from '../ui/Menu';
 import { space, themed, useTheme } from '../ui/theme';
 import { mayUse, useVoiceActions } from './actions';
+import { startClip, stopClip, useClip } from './clip';
 import { useLiveRoom } from './liveRoom';
 import { OutputSheet } from './OutputSheet';
 import { SoundboardSheet } from './soundboard';
@@ -32,6 +33,7 @@ export function Controls({ serverId, channelId, onDeniedCamera }: Props) {
   const camera = useVoiceStore((s) => s.isCameraEnabled);
   const streaming = useVoiceStore((s) => s.isStreaming);
   const talk = useVoiceStore((s) => s.inputMode === 'push_to_talk');
+  const recording = useClip((s) => s.leftOut !== undefined);
   const [open, setOpen] = useState<'more' | 'output' | 'soundboard'>();
   const close = () => setOpen(undefined);
   const muted = isMuted || isServerMuted || isDeafened || isServerDeafened;
@@ -136,6 +138,12 @@ export function Controls({ serverId, channelId, onDeniedCamera }: Props) {
             icon: 'speaker',
             onPress: () => setOpen('soundboard'),
             testID: 'voice-soundboard',
+          },
+          !!room && {
+            title: t(recording ? 'clipRecordingStop' : 'clipRecordingStart'),
+            icon: 'mic',
+            onPress: () => (recording ? stopClip() : void startClip(room)),
+            testID: 'voice-record',
           },
           {
             title: t('phone:voice.settings'),

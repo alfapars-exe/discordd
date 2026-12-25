@@ -28,7 +28,10 @@
     "noiseHint": "Arka plan sesini telefonun kendi filtresi azaltır.",
     "level": "Mikrofon seviyesi",
     "levelLater": "Mikrofon seviyen, bir ses kanalında veya grup aramasında mikrofonun açıkken burada görünür.",
-    "outputLater": "Bir ses kanalında veya aramadayken seçebilirsin."
+    "outputLater": "Bir ses kanalında veya aramadayken seçebilirsin.",
+    "clipReady": "Klip hazır. Kanaldan ayrılınca silinir.",
+    "clipPlay": "Klibi dinle",
+    "clipSilence": "Dinlemeyi durdur"
   },
   "en": {
     "noMicrophone": "HiChat may not use the microphone. Allow it in the phone's settings to talk.",
@@ -59,6 +62,9 @@
     "noiseHint": "The phone's own filter reduces background noise.",
     "level": "Microphone level",
     "levelLater": "Your microphone level appears here while your microphone is on in a voice channel or a group call.",
-    "outputLater": "You can choose it while in a voice channel or a call."
+    "outputLater": "You can choose it while in a voice channel or a call.",
+    "clipReady": "The clip is ready. It is deleted when you leave the channel.",
+    "clipPlay": "Play clip",
+    "clipSilence": "Stop playing"
   }
 }
