@@ -243,3 +243,18 @@ test('where everything may be shown, nothing is looked at', async () => {
   expect(await screen.findByTestId('picture-a.png')).toBeTruthy();
   expect(seen).toEqual([]);
 });
+
+test('a tap while it is looked at does not hold for another try', async () => {
+  const ends: (() => void)[] = [];
+  classify.mockImplementation(
+    () => new Promise((_, fail) => ends.push(() => fail(new Error('E_PICTURE')))),
+  );
+  await theirs({ 'a.png': png('clean') });
+  await waitFor(() => expect(ends).toHaveLength(1));
+  await fireEvent.press(screen.getByTestId('reveal-media'));
+  expect(await screen.findByTestId('picture-a.png')).toBeTruthy();
+  await act(async () => ends[0]!());
+  await fireEvent.press(await screen.findByTestId('analyse-again'));
+  await waitFor(() => expect(ends).toHaveLength(2));
+  await waits();
+});

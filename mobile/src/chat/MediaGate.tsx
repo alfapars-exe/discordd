@@ -121,7 +121,7 @@ type PicturesProps = {
   scopes: MediaScope[];
   inputs: LocalMediaInput[];
   revealed?: string;
-  onReveal: (state: string) => void;
+  onReveal: (state?: string) => void;
   /** Says nothing about what is hidden: there is no room for it at a reaction. */
   quiet: boolean;
   label?: UserMediaLabel;
@@ -231,7 +231,10 @@ function Pictures({
             <Notice
               text={t('mediaAnalysisUnknown')}
               button={t('mediaAnalysisRetry')}
-              onPress={retry}
+              onPress={() => {
+                onReveal(undefined);
+                retry();
+              }}
               testID="analyse-again"
             />
           )}
