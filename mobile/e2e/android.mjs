@@ -238,7 +238,8 @@ try {
   screenshot('picture-from-web');
   console.log('the phone clears and shows a picture the web client encrypted');
 
-  // Three frames; the second and third draw only a part of the picture anew.
+  // Three frames; the second and third draw only the middle anew. The models find the whole
+  // frames clean, but not that middle alone.
   await web.sendPicture(join(import.meta.dirname, 'moving.gif'));
   await byId('picture-moving.gif');
   screenshot('animation-from-web');
