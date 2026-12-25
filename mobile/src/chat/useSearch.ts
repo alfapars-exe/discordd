@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
+import { searchDMMessages } from '../../../client/src/api/dm';
 import { searchMessages } from '../../../client/src/api/search';
 import type { CachedDecryptedMessage } from '../../../client/src/crypto/types';
+import { useDMStore } from '../../../client/src/stores/dmStore';
 import { useMessageStore } from '../../../client/src/stores/messageStore';
 import { vault } from '../client/crypto/vault';
 
@@ -8,22 +10,25 @@ export const PAGE = 25;
 
 export type Hit = {
   id: string;
-  channel_id: string;
   user_id: string;
   content: string | null;
   created_at: string;
+  attachments?: { filename: string }[];
 };
 type Found = { messages: Hit[]; total_count: number };
 
-/** What this phone has already read of a channel, newest first. */
-function readHere(channelId: string): Hit[] {
+/** What this phone has already read of a channel or a direct conversation, newest first. */
+function readHere(channelId: string, direct: boolean): Hit[] {
   return vault<[string, CachedDecryptedMessage][]>('entries', { store: 'messages', prefix: '' })
     .map(([, message]) => message)
-    .filter((message) => message.dmChannelId === null && message.channelId === channelId)
+    .filter((message) =>
+      direct
+        ? message.dmChannelId === channelId
+        : message.dmChannelId === null && message.channelId === channelId,
+    )
     .sort((a, b) => b.timestamp - a.timestamp)
     .map((message) => ({
       id: message.messageId,
-      channel_id: message.channelId,
       user_id: message.senderUserId ?? '',
       content: message.content,
       created_at: new Date(message.timestamp).toISOString(),
@@ -31,10 +36,10 @@ function readHere(channelId: string): Hit[] {
 }
 
 /**
- * Searches a channel. The server cannot read encrypted messages and is not told
+ * Searches a channel, or a direct conversation, which has no server id. The server cannot read encrypted messages and is not told
  * what is looked for there: those are searched on this phone.
  */
-export function useSearch(serverId: string, channelId: string, encrypted: boolean) {
+export function useSearch(serverId: string | null, channelId: string, encrypted: boolean) {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
   const [found, setFound] = useState<Found>();
@@ -55,12 +60,14 @@ export function useSearch(serverId: string, channelId: string, encrypted: boolea
     const search = async () => {
       const offset = page * PAGE;
       if (encrypted) {
-        own.current ??= readHere(channelId);
+        own.current ??= readHere(channelId, serverId === null);
         const word = wanted.toLowerCase();
         const hits = own.current.filter((hit) => hit.content?.toLowerCase().includes(word));
         return { messages: hits.slice(offset, offset + PAGE), total_count: hits.length };
       }
-      const answer = await searchMessages(serverId, wanted, channelId, PAGE, offset);
+      const answer = await (serverId === null
+        ? searchDMMessages(channelId, wanted, PAGE, offset)
+        : searchMessages(serverId, wanted, channelId, PAGE, offset));
       return answer.success ? answer.data : undefined;
     };
     const timer = setTimeout(async () => {
@@ -88,13 +95,17 @@ export function useSearch(serverId: string, channelId: string, encrypted: boolea
     );
   };
   // Results are a snapshot; what is deleted meanwhile leaves it.
-  useEffect(
-    () =>
-      useMessageStore.subscribe((now, before) => {
-        if (now.lastDeleted && now.lastDeleted !== before.lastDeleted) drop(now.lastDeleted.id);
+  useEffect(() => {
+    const stops = [
+      useMessageStore.subscribe(({ lastDeleted }, before) => {
+        if (lastDeleted && lastDeleted !== before.lastDeleted) drop(lastDeleted.id);
       }),
-    [],
-  );
+      useDMStore.subscribe(({ lastDeletedDM }, before) => {
+        if (lastDeletedDM && lastDeletedDM !== before.lastDeletedDM) drop(lastDeletedDM.id);
+      }),
+    ];
+    return () => stops.forEach((stop) => stop());
+  }, []);
 
   return {
     query,
