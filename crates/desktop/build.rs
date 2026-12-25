@@ -23,6 +23,15 @@ const COMMANDS: &[&str] = &[
     "unregister_ptt_shortcut",
     "register_mute_hotkey_shortcut",
     "unregister_mute_hotkey_shortcut",
+    "get_registered_games",
+    "get_registered_game_activity",
+    "set_registered_games_background_detection",
+    "add_registered_game",
+    "remove_registered_game",
+    "set_registered_game_name",
+    "set_registered_game_join_adapter",
+    "set_registered_game_sharing",
+    "set_registered_game_overlay",
 ];
 
 fn main() {

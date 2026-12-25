@@ -12,6 +12,8 @@ pub struct Identity {
     pub profile: PathBuf,
     pub cookies: PathBuf,
     pub settings: PathBuf,
+    /// Registered games, in the form electron/ writes them.
+    pub games: PathBuf,
     /// The client build.
     pub dist: PathBuf,
     /// Test runs only: a file that receives what the shell would have done
@@ -57,6 +59,7 @@ impl Identity {
             profile: local.join("WebView2"),
             cookies: local.join("session.bin"),
             settings: folder("APPDATA")?.join("app-settings.json"),
+            games: folder("APPDATA")?.join("registered-games.json"),
             dist,
             hooks: debug_env("HOOKS").map(PathBuf::from),
             browser_args: debug_env("BROWSER_ARGS").unwrap_or_default(),
@@ -71,6 +74,13 @@ impl Identity {
         };
         note(path, action);
         true
+    }
+
+    /// Test runs only: what the person would have picked in a file dialog.
+    pub fn picked_file(&self) -> Option<String> {
+        let mut path = self.hooks.clone()?.into_os_string();
+        path.push(".pick");
+        std::fs::read_to_string(path).ok()
     }
 }
 

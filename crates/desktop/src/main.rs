@@ -8,12 +8,16 @@ mod commands;
 mod cookies;
 mod dpapi;
 mod files;
+mod foreground;
+mod game_commands;
+mod games;
 mod hotkey_commands;
 mod hotkeys;
 mod identity;
 mod key_listener;
 mod leases;
 mod navigation;
+mod processes;
 mod relay;
 mod settings;
 mod shutdown;
@@ -30,6 +34,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, RunEvent};
 
 use cookies::Jar;
+use games::Games;
 use hotkeys::Hotkeys;
 use identity::Identity;
 use leases::Leases;
@@ -49,6 +54,7 @@ pub struct Shell {
     pub shutdown: Arc<Shutdown>,
     pub window: window::WindowState,
     pub hotkeys: Hotkeys,
+    pub games: Games,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -108,6 +114,7 @@ pub fn quit(app: &AppHandle) {
     }
     shell.relay.leases.dispose();
     shell.hotkeys.dispose();
+    shell.games.dispose();
     let (jar, shutdown, app) = (
         Arc::clone(&shell.relay.jar),
         Arc::clone(&shell.shutdown),
@@ -204,6 +211,7 @@ fn main() {
         shutdown: Arc::default(),
         window: window::WindowState::default(),
         hotkeys: Hotkeys::new(|bindings| key_listener::create(bindings, identity.hooks.clone())),
+        games: Games::new(identity.games.clone(), games::ThisMachine),
         maximized: Mutex::default(),
         identity,
     };
@@ -231,12 +239,27 @@ fn main() {
             hotkey_commands::unregister_ptt_shortcut,
             hotkey_commands::register_mute_hotkey_shortcut,
             hotkey_commands::unregister_mute_hotkey_shortcut,
+            game_commands::get_registered_games,
+            game_commands::get_registered_game_activity,
+            game_commands::set_registered_games_background_detection,
+            game_commands::add_registered_game,
+            game_commands::remove_registered_game,
+            game_commands::set_registered_game_name,
+            game_commands::set_registered_game_join_adapter,
+            game_commands::set_registered_game_sharing,
+            game_commands::set_registered_game_overlay,
         ])
         .setup(move |app| {
             let app = app.handle().clone();
             if let Err(message) = setup(&app) {
                 fatal(&app.state::<Shell>().identity, &message);
             }
+            let games = app.state::<Shell>().games.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = games.initialize().await {
+                    eprintln!("[games] {error}");
+                }
+            });
             std::thread::spawn(move || {
                 while wake.wait() {
                     let target = app.clone();
