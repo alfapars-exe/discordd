@@ -23,6 +23,8 @@ jobs:
         working-directory: mobile
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          lfs: true
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
@@ -32,6 +34,8 @@ jobs:
       - run: cargo clippy --locked --all-targets --manifest-path core/Cargo.toml -- -D warnings
       # Includes the web client's encryption against the phone's, both ways.
       - run: npm test
+      # The picture models give the web's results after their conversion.
+      - run: node --test classifier/convert.check.mjs
 
   android:
     runs-on: ubuntu-latest

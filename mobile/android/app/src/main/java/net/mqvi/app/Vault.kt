@@ -17,6 +17,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import net.mqvi.app.spec.NativeClassifierSpec
 import net.mqvi.app.spec.NativeSpeechSpec
 import net.mqvi.app.spec.NativeVaultSpec
 import org.json.JSONObject
@@ -144,6 +145,7 @@ class HiChatPackage : BaseReactPackage() {
     when (name) {
       NativeVaultSpec.NAME -> Vault(context)
       NativeSpeechSpec.NAME -> Speech(context)
+      NativeClassifierSpec.NAME -> Classifier(context)
       VoiceCall.NAME -> VoiceCall(context)
       else -> null
     }
@@ -154,6 +156,7 @@ class HiChatPackage : BaseReactPackage() {
     mapOf(
       info(NativeVaultSpec.NAME, Vault::class.java, true),
       info(NativeSpeechSpec.NAME, Speech::class.java, true),
+      info(NativeClassifierSpec.NAME, Classifier::class.java, true),
       info(VoiceCall.NAME, VoiceCall::class.java, false),
     )
   }

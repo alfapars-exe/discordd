@@ -166,8 +166,8 @@ function Contents({
 }) {
   const styles = useStyles();
   const { t } = useTranslation('chat');
-  const gate = useMediaGate(message);
   const text = readable ? message.content ?? '' : '';
+  const gate = useMediaGate(message, text);
   const links = getMessagePreviewUrls(text);
   const waiting =
     !gate.shown &&
@@ -189,6 +189,17 @@ function Contents({
           button={gate.mode === 'blur' && t('mediaSafetyReveal')}
           onPress={gate.reveal}
           testID="reveal-media"
+        />
+      )}
+      {waiting && gate.status === 'loading' && (
+        <Text style={styles.note}>{t('mediaAnalysisLoading')}</Text>
+      )}
+      {waiting && gate.status === 'error' && (
+        <Notice
+          text={t('mediaAnalysisUnknown')}
+          button={t('mediaAnalysisRetry')}
+          onPress={gate.retry}
+          testID="analyse-again"
         />
       )}
       {(gate.shown || !hasPictures(message)) && (

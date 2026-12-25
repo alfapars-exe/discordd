@@ -84,7 +84,8 @@
     "ios": {
       "modulesProvider": {
         "Vault": "HiChatVault",
-        "Speech": "HiChatSpeech"
+        "Speech": "HiChatSpeech",
+        "Classifier": "HiChatClassifier"
       }
     }
   }

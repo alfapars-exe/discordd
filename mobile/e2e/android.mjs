@@ -222,12 +222,12 @@ try {
   const fromWeb = join(shots, 'webden.png');
   writeFileSync(fromWeb, png(80, [0, 160, 90]));
   await web.sendPicture(fromWeb);
-  tap(await byId('reveal-media'));
+  // Hidden until the phone's own classifier has looked at it and found nothing.
   await byId('picture-webden.png');
   await wait(1000);
   await byId('picture-webden.png'); // Still there: a picture that cannot be drawn becomes a file.
   screenshot('picture-from-web');
-  console.log('the phone opens a picture the web client encrypted');
+  console.log('the phone clears and shows a picture the web client encrypted');
 
   const fromPhone = join(shots, 'telefondan.png');
   writeFileSync(fromPhone, png(90, [220, 60, 60]));

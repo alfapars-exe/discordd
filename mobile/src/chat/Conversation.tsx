@@ -127,9 +127,10 @@ export function Conversation({
 
   return (
     <KeyboardAvoidingView
-      style={[styles.screen, { paddingBottom: insets.bottom }]}
+      style={styles.screen}
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      keyboardVerticalOffset={headerHeight}
+      // The strip below the message field goes under the keyboard.
+      keyboardVerticalOffset={headerHeight - insets.bottom}
     >
       <ConnectionBanner />
       <View style={styles.list}>
@@ -217,6 +218,8 @@ export function Conversation({
       ) : (
         <Composer kind={kind} placeholder={placeholder} editing={editing} onEdited={finishEdit} />
       )}
+      {/* Not padding of the page, which on an iPhone is the keyboard's. */}
+      <View style={{ height: insets.bottom }} testID="below-composer" />
       <MessageMenu acting={acting} setActing={setActing} onEdit={setEditing} actions={actions} />
     </KeyboardAvoidingView>
   );

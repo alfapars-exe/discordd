@@ -110,6 +110,8 @@ dependencies {
     implementation("com.facebook.fresco:animated-gif:3.9.0")
     implementation("com.facebook.fresco:animated-webp:3.9.0")
     implementation("com.facebook.fresco:webpsupport:3.9.0")
+    // Looks at pictures on the phone (Classifier.kt); the same version as the web's.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.30.0")
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
@@ -129,3 +131,11 @@ def buildVault = tasks.register("buildVault", Exec) {
 // A plain folder: the Android plugin takes no Provider here, preBuild fills it.
 android.sourceSets.main.jniLibs.srcDir(vaultLibraries.get().asFile)
 preBuild.dependsOn(buildVault)
+
+// The web's two picture models with their licences (mobile/classifier).
+def classifierAssets = layout.buildDirectory.dir("hichat-classifier").get().asFile
+def buildClassifier = tasks.register("buildClassifier", Exec) {
+    commandLine("node", file("../../classifier/build.mjs").path, new File(classifierAssets, "classifier").path)
+}
+android.sourceSets.main.assets.srcDir(classifierAssets)
+preBuild.dependsOn(buildClassifier)

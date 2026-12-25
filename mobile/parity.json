@@ -486,7 +486,8 @@
       "done": "preferences/sounds.test.tsx: a new message sounds as chosen: elsewhere, in the open channel, or not at all"
     },
     "p6.sound-incoming": {
-      "area": "voice"
+      "area": "voice",
+      "done": "preferences/sounds.test.tsx: a call rings as chosen until it is accepted or declined"
     },
     "p6.sound-mute-all": {
       "area": "shared",
@@ -969,24 +970,28 @@
       "area": "shared"
     },
     "p1.mobile-header": {
-      "area": "shared"
+      "area": "shared",
+      "done": "shell.test.tsx: the page of a channel carries its name and leads to the channels and the members"
     },
     "p1.mobile-tab-bar": {
       "area": "shared",
       "done": "shell.test.tsx: one page at a time: the bar changes places, back returns to where one was"
     },
     "p1.mobile-keyboard-offset": {
-      "area": "shared"
+      "area": "shared",
+      "done": "shell.test.tsx: the message field moves above the keyboard and down again"
     },
     "p1.mobile-safe-area": {
-      "area": "shared"
+      "area": "shared",
+      "done": "shell.test.tsx: nothing lies under the notch or the gesture bar, and the status bar can be read"
     },
     "p1.mobile-app-resume": {
       "area": "shared",
       "done": "shell.test.tsx: coming back to the app connects again without a new sign-in"
     },
     "p1.mobile-back-button": {
-      "area": "shared"
+      "area": "shared",
+      "done": "shell.test.tsx: the back button of the phone goes back, and on the first page is left to the phone"
     },
     "p1.admin-platform-access": {
       "area": "admin",
