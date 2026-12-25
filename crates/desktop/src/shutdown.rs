@@ -57,6 +57,11 @@ impl Shutdown {
                 report(name, "timeout");
             }
         }
+    }
+
+    /// The process may end. Until then the end of the last window does not end
+    /// it: a waiting update still has to be started.
+    pub fn finish(&self) {
         self.0.store(FINISHED, Ordering::SeqCst);
     }
 }
@@ -66,7 +71,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    async fn run(owners: Vec<(&'static str, Stop)>) -> (Vec<String>, Shutdown) {
+    async fn run(owners: Vec<(&'static str, Stop)>) -> Vec<String> {
         let shutdown = Shutdown::default();
         let reports = Mutex::new(Vec::new());
         assert!(shutdown.begin());
@@ -78,7 +83,7 @@ mod tests {
                     .push(format!("{name} {reason}"));
             })
             .await;
-        (reports.into_inner().expect("lock"), shutdown)
+        reports.into_inner().expect("lock")
     }
 
     #[tokio::test]
@@ -89,6 +94,11 @@ mod tests {
         assert!(shutdown.quitting() && !shutdown.finished());
         assert!(!shutdown.begin());
         shutdown.clean_up(Vec::new(), |_, _| {}).await;
+        assert!(
+            !shutdown.finished(),
+            "an update may still have to be started"
+        );
+        shutdown.finish();
         assert!(shutdown.finished());
         assert!(!shutdown.begin());
     }
@@ -107,11 +117,10 @@ mod tests {
                 Box::pin(async move { sent.send(()).map_err(|e| e.to_string()) }),
             ),
         ];
-        let (mut reports, shutdown) = run(owners).await;
+        let mut reports = run(owners).await;
         reports.sort();
         assert_eq!(reports, ["bad failed", "panics failed"]);
         assert!(stopped.try_recv().is_ok());
-        assert!(shutdown.finished());
     }
 
     #[tokio::test(start_paused = true)]
@@ -121,9 +130,8 @@ mod tests {
             ("done", Box::pin(async { Ok(()) })),
             ("hangs", Box::pin(std::future::pending())),
         ];
-        let (reports, shutdown) = run(owners).await;
+        let reports = run(owners).await;
         assert_eq!(reports, ["hangs timeout"]);
         assert_eq!(started.elapsed(), LIMIT);
-        assert!(shutdown.finished());
     }
 }

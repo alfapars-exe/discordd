@@ -203,6 +203,7 @@ pub fn quit(app: &AppHandle) {
             })
             .await;
         update_commands::finish(&app).await;
+        app.state::<Shell>().shutdown.finish();
         app.exit(0);
     });
 }
