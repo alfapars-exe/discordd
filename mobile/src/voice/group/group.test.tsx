@@ -290,3 +290,49 @@ it('says so when a call cannot be joined from the button of a group', async () =
   expect(toasts()).toContain(text('common:somethingWentWrong'));
   expect(sent('GET', '/group-dms')).toEqual([]);
 });
+
+it('runs a whole call: joined by its button, with people, sound, camera, screen and an end', async () => {
+  await openTalk('g1', 'group-dm');
+  await waitFor(() => expect(useE2EEStore.getState().initStatus).toBe('ready'));
+  await press('call-group');
+  await waitFor(() => expect(FakeRoom.last?.published).toEqual(['microphone']));
+  const room = FakeRoom.last;
+  expect(room.connections).toHaveLength(1);
+  await act(async () => void room.enter('u2', 'microphone', 'camera'));
+  await screen.findByTestId('person-berk');
+  await screen.findByTestId('video-u2-camera');
+  // Muted, the phone's microphone is off altogether.
+  await press('call-mute');
+  await waitFor(() => expect(mine()?.isMuted ?? true).toBe(true));
+  await press('call-mute');
+  await waitFor(() => expect(mine()?.isMuted).toBe(false));
+  await press('call-camera');
+  await waitFor(() => expect(room.published).toContain('camera'));
+  await press('call-screen');
+  await waitFor(() => expect(room.published).toContain('screen_share'));
+  expect(media.live.size).toBe(3);
+  await act(async () => {
+    room.remoteParticipants.delete('u2');
+    room.emit(RoomEvent.ParticipantDisconnected);
+  });
+  await waitFor(() => expect(screen.queryByTestId('person-berk')).toBeNull());
+  await press('call-end');
+  await waitFor(() => expect(room.state).toBe('disconnected'));
+  expect(media.live.size).toBe(0);
+
+  // Taken out of the group while in its call: out at once, and no way back in.
+  await press('call-group');
+  await waitFor(() => expect(FakeRoom.last).not.toBe(room));
+  await waitFor(() => expect(FakeRoom.last.published).toEqual(['microphone']));
+  server.answers[CALL] = () => [403, 'not a member'];
+  await act(async () => FakeRoom.last.drop(DisconnectReason.PARTICIPANT_REMOVED));
+  expect(media.live.size).toBe(0);
+  const rooms = FakeRoom.all.length;
+  await act(async () => void useGroupCallStore.getState().join('g1'));
+  await waitFor(() => expect(useGroupCallStore.getState().session?.phase).toBe('error'));
+  expect(useGroupCallStore.getState().session?.credentials).toBeFalsy();
+  expect(FakeRoom.all).toHaveLength(rooms);
+  await act(async () => {
+    useGroupCallStore.getState().leave(useGroupCallStore.getState().session!.nonce);
+  });
+});

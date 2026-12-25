@@ -8,6 +8,8 @@ import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { push, sent, server } from '../../test/app';
 import { toBase64 } from '../client/bytes';
 import { useClip } from './clip';
+import { text } from '../servers/testing';
+import { decodeAs, played } from './soundboard/testing';
 import { FakeRoom, joinVoice, settle, setUp, state } from './testing';
 
 const BlobUtil = Files as unknown as { saved: { mime: string; content: Buffer }[] };
@@ -157,4 +159,57 @@ it('says so when the server does not allow a recording', async () => {
   expect(heard).toEqual({});
   expect(screen.queryByTestId('clip-stop')).toBeNull();
   expect(useVoiceStore.getState().currentVoiceChannelId).toBe('v1');
+});
+
+it('makes a clip of those who agree, plays it to its end or until stopped, and drops it', async () => {
+  await recording(['u1', 'u2'], ['u3']);
+  const undo = decodeAs(2);
+  try {
+    await speak('mic-u2', 200, 5);
+    await speak('mic-u3', 7000, 5);
+    server.answers[PATH] = consent(['u1', 'u3'], ['u2']);
+    await waitFor(() => expect(Object.values(heard)).toContain('mic-u3'), { timeout: 3_000 });
+    await speak('mic-u2', 5000, 5);
+    await speak('mic-u3', 300, 5);
+    await settle(100);
+    await fireEvent.press(screen.getByTestId('clip-stop'));
+    expect(heard).toEqual({});
+    const bytes = await useClip.getState().clip!.arrayBuffer();
+    expect([...new Set(new Int16Array(bytes.slice(44)))].sort()).toEqual([0, 200, 300]);
+
+    await fireEvent.press(await screen.findByTestId('clip-play'));
+    await waitFor(() => expect(played[0]?.start).toHaveBeenCalled());
+    const label = (key: string) => text(`phone:voice.${key}`);
+    expect(screen.getByTestId('clip-play')).toHaveTextContent(label('clipSilence'));
+    await act(async () => played[0]!.onended!());
+    expect(screen.getByTestId('clip-play')).toHaveTextContent(label('clipPlay'));
+
+    await fireEvent.press(screen.getByTestId('clip-play'));
+    await waitFor(() => expect(played[1]?.start).toHaveBeenCalled());
+    await fireEvent.press(screen.getByTestId('clip-play'));
+    expect(screen.getByTestId('clip-play')).toHaveTextContent(label('clipPlay'));
+    expect(played).toHaveLength(2);
+    await fireEvent.press(screen.getByTestId('voice-leave'));
+    await waitFor(() => expect(useClip.getState().clip).toBeUndefined());
+  } finally {
+    undo();
+  }
+});
+
+it('says so when a clip cannot be played', async () => {
+  await recording(['u1'], ['u2', 'u3']);
+  const undo = decodeAs(2);
+  try {
+    await fireEvent.press(screen.getByTestId('clip-stop'));
+    await screen.findByTestId('clip-play');
+    jest.spyOn(useClip.getState().clip!, 'arrayBuffer').mockRejectedValue(new Error('gone'));
+    await fireEvent.press(screen.getByTestId('clip-play'));
+    await waitFor(() =>
+      expect(useToastStore.getState().toasts.at(-1)?.message).toBe(
+        text('soundboard:playbackFailed'),
+      ),
+    );
+  } finally {
+    undo();
+  }
 });

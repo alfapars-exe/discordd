@@ -225,6 +225,8 @@ test('goes on with the queue that a restart of the server paused', async () => {
   server.answers[`POST ${base}/restore`] = accept(playing({ queue: [track('c')] }));
   expect(await screen.findByTestId('music-restored')).toBeTruthy();
   expect(screen.getByText(text('music:restoredDescription', { count: 2 }))).toBeTruthy();
+  // Nothing plays until someone here wants it to.
+  expect(sent('POST', `${base}/restore`)).toEqual([]);
   await press('music-restore');
   expect(await screen.findByTestId('now-playing')).toBeTruthy();
   expect(screen.queryByTestId('music-restored')).toBeNull();

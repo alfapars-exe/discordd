@@ -29,6 +29,7 @@
     "level": "Mikrofon seviyesi",
     "levelLater": "Mikrofon seviyen, bir ses kanalında veya grup aramasında mikrofonun açıkken burada görünür.",
     "outputLater": "Bir ses kanalında veya aramadayken seçebilirsin.",
+    "hearSounds": "Arama seslerini dinle",
     "clipReady": "Klip hazır. Kanaldan ayrılınca silinir.",
     "clipPlay": "Klibi dinle",
     "clipSilence": "Dinlemeyi durdur"
@@ -63,6 +64,7 @@
     "level": "Microphone level",
     "levelLater": "Your microphone level appears here while your microphone is on in a voice channel or a group call.",
     "outputLater": "You can choose it while in a voice channel or a call.",
+    "hearSounds": "Hear the call sounds",
     "clipReady": "The clip is ready. It is deleted when you leave the channel.",
     "clipPlay": "Play clip",
     "clipSilence": "Stop playing"

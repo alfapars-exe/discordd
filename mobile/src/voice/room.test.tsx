@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { Platform } from 'react-native';
 import { DisconnectReason, RoomEvent } from 'livekit-client';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useVoiceStore } from '../../../client/src/stores/voiceStore';
@@ -224,4 +225,64 @@ test('push to talk lets go when the app leaves the screen', async () => {
   await act(async () => void window.dispatchEvent(new Event('blur')));
   await waitFor(() => expect(track.isMuted).toBe(true));
   await act(async () => useVoiceStore.getState().setInputMode('voice_activity'));
+});
+
+test('comes back after a loss as it was, below whatever page is open', async () => {
+  await joinVoice();
+  await act(async () => useVoiceStore.getState().setMicProfile('muzik'));
+  await fireEvent.press(screen.getByTestId('voice-mute'));
+  await act(async () => navigation.navigate('Tabs', { screen: 'Messages' }));
+  const before = page();
+  const room = FakeRoom.last;
+  await act(async () => room.drop(DisconnectReason.STATE_MISMATCH));
+  expect(await screen.findByText(/Yeniden bağlanıyoruz/)).toBeTruthy();
+  await waitFor(() => expect(FakeRoom.last).not.toBe(room), { timeout: 2000 });
+  await waitFor(() => expect(FakeRoom.last.state).toBe('connected'));
+  await waitFor(() => expect(screen.queryByText(/Yeniden bağlanıyoruz/)).toBeNull());
+  await settle(50);
+  expect(page()).toEqual(before);
+  expect(useVoiceStore.getState()).toMatchObject({
+    currentVoiceChannelId: 'v1',
+    micProfile: 'muzik',
+    isMuted: true,
+  });
+  // Muted before, nothing is sent after it either.
+  const microphone = FakeRoom.last.localParticipant.getTrackPublication('microphone');
+  expect(microphone?.isMuted ?? true).toBe(true);
+  await fireEvent.press(await screen.findByTestId('voice-bar'));
+  expect(page()).toMatchObject({ name: 'Voice', params: { channelId: 'v1' } });
+  await act(async () => useVoiceStore.getState().setMicProfile('konusma'));
+});
+
+test('an iPhone is in the room as it was asked to be, and says so', async () => {
+  jest.replaceProperty(Platform, 'OS', 'ios');
+  useVoiceStore.setState({ isMuted: true, isDeafened: true });
+  await openVoice();
+  await waitFor(() => expect(FakeRoom.last?.state).toBe('connected'));
+  const room = FakeRoom.last;
+  let bora!: ReturnType<FakeRoom['enter']>;
+  await act(async () => void (bora = room.enter('u2', 'microphone')));
+  const sending = () => {
+    const mine = room.localParticipant.getTrackPublication('microphone');
+    return !!mine && !mine.isMuted;
+  };
+  await settle(50);
+  expect(sending()).toBe(false);
+  await waitFor(() => expect(bora.volumes.microphone).toBe(0));
+  await fireEvent.press(screen.getByTestId('voice-deafen'));
+  await waitFor(() => expect(bora.volumes.microphone).toBeGreaterThan(0));
+  if (useVoiceStore.getState().isMuted) await fireEvent.press(screen.getByTestId('voice-mute'));
+  await waitFor(() => expect(sending()).toBe(true));
+  await push('voice_state_update', {
+    ...state('u1', 'ada', { is_server_muted: true }),
+    action: 'update',
+  });
+  await waitFor(() => expect(sending()).toBe(false));
+  await act(async () => navigation.navigate('Tabs', { screen: 'Messages' }));
+  expect(await screen.findByText(text('voice:voiceConnected'))).toBeTruthy();
+  await fireEvent.press(screen.getByTestId('voice-bar-leave'));
+  await waitFor(() => expect(room.state).toBe('disconnected'));
+  expect(media.live.size).toBe(0);
+  // Android's service has no part in it.
+  expect(service).toEqual([]);
 });

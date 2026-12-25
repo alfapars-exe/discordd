@@ -9,6 +9,7 @@ import { ScreenQuality } from '../calls/ScreenQuality';
 import { OutputSheet } from '../OutputSheet';
 import { CameraSettings } from './CameraSettings';
 import { MicrophoneLevel } from './MicrophoneLevel';
+import { SoundPreviews } from './SoundPreviews';
 
 const percent = (value: number) => `${value}%`;
 
@@ -87,6 +88,7 @@ export function VoiceSettings() {
         onChange={setSoundsEnabled}
         testID="voice-sounds"
       />
+      <SoundPreviews />
 
       <CameraSettings />
 
