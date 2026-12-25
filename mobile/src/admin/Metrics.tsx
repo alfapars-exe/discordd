@@ -8,7 +8,7 @@ import {
 } from '../../../client/src/api/admin';
 import type { MetricsTimeSeriesPoint } from '../../../client/src/types';
 import { formatDate, formatTime } from '../../../client/src/utils/dateFormat';
-import { ListState } from '../inbox/ListState';
+import { ListState } from '../ui/ListState';
 import { Button, Heading } from '../ui/controls';
 import { Segments } from '../ui/inputs';
 import { space, themed, useTheme } from '../ui/theme';

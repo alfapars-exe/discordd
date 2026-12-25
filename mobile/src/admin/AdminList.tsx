@@ -3,7 +3,7 @@ import { FlatList, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useTableFilter } from '../../../client/src/hooks/useTableFilter';
 import { useTableSort } from '../../../client/src/hooks/useTableSort';
-import { ListState } from '../inbox/ListState';
+import { ListState } from '../ui/ListState';
 import { Button, Field } from '../ui/controls';
 import { SelectRow } from '../ui/inputs';
 import { space, themed } from '../ui/theme';

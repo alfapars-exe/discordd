@@ -1,7 +1,7 @@
 import { Platform } from 'react-native';
-import type { IconName } from '../ui/Icon';
-import { Row } from '../ui/controls';
-import { Sheet } from '../ui/Sheet';
+import type { IconName } from './Icon';
+import { Row } from './controls';
+import { Sheet } from './Sheet';
 
 export type MenuItem = {
   title: string;

@@ -30,6 +30,8 @@ const paths = {
   close: 'M6 6l12 12M18 6L6 18',
   back: 'M15 5l-7 7 7 7',
   forward: 'M9 5l7 7-7 7',
+  up: 'M5 15l7-7 7 7',
+  down: 'M5 9l7 7 7-7',
   check: 'M5 13l4 4L19 7',
   search: 'M4 11a7 7 0 1014 0a7 7 0 10-14 0M21 21l-5-5',
   more: 'M5 12h.01M12 12h.01M19 12h.01',

@@ -7,7 +7,7 @@ import { useBadgeStore } from '../../../client/src/stores/badgeStore';
 import type { Badge } from '../../../client/src/types';
 import { BADGE_ICONS } from '../../../client/src/utils/badgeIcons';
 import { pickPictures } from '../client/pick';
-import { ListState } from '../inbox/ListState';
+import { ListState } from '../ui/ListState';
 import { Button, Field, Heading, Row, SwitchRow } from '../ui/controls';
 import { Icon } from '../ui/Icon';
 import { Segments } from '../ui/inputs';

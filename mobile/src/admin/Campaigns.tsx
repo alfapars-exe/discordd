@@ -15,7 +15,7 @@ import type {
 } from '../../../client/src/types/emailCampaign';
 import { SERVER_URL } from '../../../client/src/utils/constants';
 import { formatDateTime } from '../../../client/src/utils/dateFormat';
-import { DateField } from '../inbox/DateField';
+import { DateField } from '../ui/DateField';
 import { Button, Field, Heading } from '../ui/controls';
 import { SelectRow } from '../ui/inputs';
 import { Page } from '../ui/Screen';

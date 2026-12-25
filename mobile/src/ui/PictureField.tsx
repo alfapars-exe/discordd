@@ -2,8 +2,8 @@ import { useState } from 'react';
 import { Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { pickPictures } from '../client/pick';
-import { Button, IconButton } from '../ui/controls';
-import { space, themed } from '../ui/theme';
+import { Button, IconButton } from './controls';
+import { space, themed } from './theme';
 
 const MAX = 4;
 const TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);

@@ -7,7 +7,7 @@ import type {
   UpdateLiveKitQuotaSettingsRequest,
 } from '../../../client/src/types';
 import { formatDate } from '../../../client/src/utils/adminFormat';
-import { ListState } from '../inbox/ListState';
+import { ListState } from '../ui/ListState';
 import { Field, Row, SwitchRow } from '../ui/controls';
 import { Icon } from '../ui/Icon';
 import { Page } from '../ui/Screen';

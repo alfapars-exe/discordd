@@ -11,7 +11,7 @@ import type { Routes } from '../routes';
 import { Button, Field, Heading, IconButton, Row, SwitchRow } from '../ui/controls';
 import { Page } from '../ui/Screen';
 import { radius, space, target, themed } from '../ui/theme';
-import { Menu } from './Menu';
+import { Menu } from '../ui/Menu';
 import { neighbour } from './order';
 import { managers, Notice, ServerPage, tell, useMe, usePermission, useTitle } from './shared';
 

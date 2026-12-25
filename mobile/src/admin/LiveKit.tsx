@@ -10,7 +10,7 @@ import {
 } from '../../../client/src/api/admin';
 import { useConfirm } from '../../../client/src/hooks/useConfirm';
 import type { LiveKitInstanceAdmin, UpdateLiveKitInstanceRequest } from '../../../client/src/types';
-import { ListState } from '../inbox/ListState';
+import { ListState } from '../ui/ListState';
 import { Button, Field, Heading, Row } from '../ui/controls';
 import { Icon } from '../ui/Icon';
 import { SelectRow } from '../ui/inputs';

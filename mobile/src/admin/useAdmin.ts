@@ -7,7 +7,7 @@ import { useToastStore } from '../../../client/src/stores/toastStore';
 import { useUIStore } from '../../../client/src/stores/uiStore';
 import type { APIResponse } from '../../../client/src/types';
 import { showApiError } from '../../../client/src/utils/apiError';
-import { useLoad } from '../inbox/useLoad';
+import { useLoad } from '../ui/useLoad';
 
 /** Like useLoad, and asks again when the person comes back to the page. */
 export function useFreshLoad<T>(load: () => Promise<APIResponse<T>>) {

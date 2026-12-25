@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { apiClient } from '../../../client/src/api/client';
-import { ListState } from '../inbox/ListState';
+import { ListState } from '../ui/ListState';
 import { Button } from '../ui/controls';
 import { Page } from '../ui/Screen';
 import { Facts } from './Facts';

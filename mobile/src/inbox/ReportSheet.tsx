@@ -9,7 +9,7 @@ import { Button, Field, Row } from '../ui/controls';
 import { Icon } from '../ui/Icon';
 import { Sheet } from '../ui/Sheet';
 import { space, themed, useTheme } from '../ui/theme';
-import { PictureField } from './PictureField';
+import { PictureField } from '../ui/PictureField';
 
 const REASONS = [
   ['spam', 'reportReasonSpam'],

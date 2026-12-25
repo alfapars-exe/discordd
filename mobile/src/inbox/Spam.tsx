@@ -11,9 +11,9 @@ import { useUIStore } from '../../../client/src/stores/uiStore';
 import { formatFullDateTime } from '../../../client/src/utils/dateFormat';
 import { Button } from '../ui/controls';
 import { space, themed } from '../ui/theme';
-import { ListState } from './ListState';
+import { ListState } from '../ui/ListState';
 import { ReportSheet } from './ReportSheet';
-import { useLoad } from './useLoad';
+import { useLoad } from '../ui/useLoad';
 
 const keyOf = (entry: SpamEntry) => `${entry.source_kind}:${entry.message_id}`;
 const firstPage = () => listSpam();

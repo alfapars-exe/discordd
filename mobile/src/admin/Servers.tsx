@@ -15,8 +15,8 @@ import {
   formatRelativeTime,
   formatStorage,
 } from '../../../client/src/utils/adminFormat';
-import { ListState } from '../inbox/ListState';
-import { useLoad } from '../inbox/useLoad';
+import { ListState } from '../ui/ListState';
+import { useLoad } from '../ui/useLoad';
 import { Avatar } from '../ui/Avatar';
 import { Heading, Row } from '../ui/controls';
 import { Icon } from '../ui/Icon';

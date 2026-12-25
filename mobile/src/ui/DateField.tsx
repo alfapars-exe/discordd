@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
-import { Field } from '../ui/controls';
-import { space, themed } from '../ui/theme';
+import { Field } from './controls';
+import { space, themed } from './theme';
 
 const two = (value: number) => String(value).padStart(2, '0');
 const dateText = (date: Date) =>

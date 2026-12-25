@@ -3,7 +3,7 @@ import { Text } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useBadgeStore } from '../../../client/src/stores/badgeStore';
 import type { UserBadge } from '../../../client/src/types';
-import { ListState } from '../inbox/ListState';
+import { ListState } from '../ui/ListState';
 import { Heading, Row } from '../ui/controls';
 import { Icon } from '../ui/Icon';
 import { space, themed } from '../ui/theme';

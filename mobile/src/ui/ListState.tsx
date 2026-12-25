@@ -1,7 +1,7 @@
 import { ActivityIndicator, Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
-import { Button } from '../ui/controls';
-import { space, themed, useTheme } from '../ui/theme';
+import { Button } from './controls';
+import { space, themed, useTheme } from './theme';
 
 type Props = {
   loading: boolean;

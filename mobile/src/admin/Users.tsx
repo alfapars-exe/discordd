@@ -9,7 +9,7 @@ import {
   formatRelativeTime,
   formatStorage,
 } from '../../../client/src/utils/adminFormat';
-import { ListState } from '../inbox/ListState';
+import { ListState } from '../ui/ListState';
 import { Avatar } from '../ui/Avatar';
 import { Heading, Row } from '../ui/controls';
 import { Icon } from '../ui/Icon';

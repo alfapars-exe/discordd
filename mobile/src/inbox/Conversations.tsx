@@ -5,7 +5,7 @@ import { useDMStore } from '../../../client/src/stores/dmStore';
 import { Avatar } from '../ui/Avatar';
 import { Badge, Heading } from '../ui/controls';
 import { space, themed } from '../ui/theme';
-import { ListState } from './ListState';
+import { ListState } from '../ui/ListState';
 import { Preview } from './Preview';
 
 /** Message requests first, then the direct conversations, the latest first. */

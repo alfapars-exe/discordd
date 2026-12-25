@@ -10,8 +10,8 @@ import {
 } from '../../../client/src/api/feedback';
 import type { FeedbackReply } from '../../../client/src/types';
 import { formatDate, formatDateTime } from '../../../client/src/utils/dateFormat';
-import { ListState } from '../inbox/ListState';
-import { PictureField } from '../inbox/PictureField';
+import { ListState } from '../ui/ListState';
+import { PictureField } from '../ui/PictureField';
 import { Button, Field, Heading, Row } from '../ui/controls';
 import { Icon } from '../ui/Icon';
 import { SelectRow } from '../ui/inputs';

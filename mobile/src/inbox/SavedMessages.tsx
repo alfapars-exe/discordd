@@ -8,7 +8,7 @@ import { formatRelativePast } from '../../../client/src/utils/dateFormat';
 import { Avatar } from '../ui/Avatar';
 import { Button, Field } from '../ui/controls';
 import { space, themed } from '../ui/theme';
-import { ListState } from './ListState';
+import { ListState } from '../ui/ListState';
 import { Preview } from './Preview';
 
 export function SavedMessages() {

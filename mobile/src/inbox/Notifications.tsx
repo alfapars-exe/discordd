@@ -18,7 +18,7 @@ import {
 import { Avatar } from '../ui/Avatar';
 import { Button, SwitchRow } from '../ui/controls';
 import { space, themed } from '../ui/theme';
-import { ListState } from './ListState';
+import { ListState } from '../ui/ListState';
 
 const KINDS = {
   mention: 'kind.mention',

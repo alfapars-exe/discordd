@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { listAdminReports, updateReportStatus } from '../../../client/src/api/admin';
 import type { AdminReportListItem } from '../../../client/src/types';
 import { formatDateTime } from '../../../client/src/utils/adminFormat';
-import { ListState } from '../inbox/ListState';
+import { ListState } from '../ui/ListState';
 import { Button, Heading, Row } from '../ui/controls';
 import { Icon } from '../ui/Icon';
 import { SelectRow } from '../ui/inputs';

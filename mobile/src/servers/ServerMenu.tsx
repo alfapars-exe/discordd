@@ -5,7 +5,7 @@ import { useConfirm } from '../../../client/src/hooks/useConfirm';
 import { useReadStateStore } from '../../../client/src/stores/readStateStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
 import { Permissions } from '../../../client/src/utils/permissions';
-import { Menu, type MenuItem } from './Menu';
+import { Menu, type MenuItem } from '../ui/Menu';
 import { mutes, neighbour } from './order';
 import { serverAdmin, tell, useMe, usePermission } from './shared';
 

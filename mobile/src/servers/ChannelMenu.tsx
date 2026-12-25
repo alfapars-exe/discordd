@@ -8,7 +8,7 @@ import { useChannelStore } from '../../../client/src/stores/channelStore';
 import { useReadStateStore } from '../../../client/src/stores/readStateStore';
 import type { Category, Channel } from '../../../client/src/types';
 import { Permissions } from '../../../client/src/utils/permissions';
-import { Menu, type MenuItem } from './Menu';
+import { Menu, type MenuItem } from '../ui/Menu';
 import { mutes, neighbour } from './order';
 import { tell, usePermission } from './shared';
 
