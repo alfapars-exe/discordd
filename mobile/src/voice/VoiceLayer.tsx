@@ -5,6 +5,7 @@ import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { useSocket } from '../Session';
 import { VoiceActionsContext } from './actions';
 import { CallLayer } from './calls/CallLayer';
+import { GroupCallLayer } from './group/GroupCallLayer';
 import { AfkNotice } from './Notice';
 import { VoiceRoom } from './VoiceRoom';
 // Without it the entrance sounds of others stay silent.
@@ -28,6 +29,7 @@ export function VoiceLayer({ children }: { children: ReactNode }) {
       <VoiceRoom />
       {children}
       <CallLayer />
+      <GroupCallLayer />
       <AfkNotice />
     </VoiceActionsContext.Provider>
   );

@@ -40,13 +40,21 @@ function ended() {
   if (currentVoiceChannelId) report(false);
 }
 
+type Share = {
+  room: Room;
+  ready: boolean;
+  wanted: boolean;
+  onStart?: () => void;
+  /** Refused, failed, or stopped from the phone's own notification. */
+  onEnd: () => void;
+};
+
 /**
- * Shares the screen for as long as the voice store says so. A short loss of the
- * connection only pauses it (see useEncryptedRoomAdmission): asking for consent
- * again each time would be worse.
+ * Shares the screen for as long as it is wanted. A short loss of the connection
+ * only pauses it (see useEncryptedRoomAdmission): asking for consent again each
+ * time would be worse.
  */
-export function ScreenShare({ room, ready }: { room: Room; ready: boolean }) {
-  const wanted = useVoiceStore((s) => s.isStreaming);
+export function useScreenShare({ room, ready, wanted, onStart, onEnd }: Share) {
   const started = useRef(false);
 
   useEffect(() => {
@@ -54,27 +62,26 @@ export function ScreenShare({ room, ready }: { room: Room; ready: boolean }) {
     started.current = true;
     shareScreen(room.localParticipant).then(
       () => {
-        if (started.current) report(true);
+        if (started.current) onStart?.();
         // Stopped again while the phone was still asking.
         else room.localParticipant.setScreenShareEnabled(false).catch(() => {});
       },
       (error) => {
         if (!started.current) return;
         started.current = false;
-        ended();
+        onEnd();
         // Refusing the phone's own question is an answer, not a failure.
         if (error?.name !== 'NotAllowedError') {
           useToastStore.getState().addToast('error', i18n.t('voice:screenShareFailed'));
         }
       },
     );
-  }, [room, wanted, ready]);
+  }, [room, wanted, ready, onStart, onEnd]);
 
   useEffect(() => {
     if (!wanted) return undefined;
-    // The person can also stop it from the phone's own notification.
     const gone = (publication: LocalTrackPublication) => {
-      if (publication.source === Track.Source.ScreenShare) ended();
+      if (publication.source === Track.Source.ScreenShare) onEnd();
     };
     room.on(RoomEvent.LocalTrackUnpublished, gone);
     return () => {
@@ -82,7 +89,15 @@ export function ScreenShare({ room, ready }: { room: Room; ready: boolean }) {
       started.current = false;
       room.localParticipant.setScreenShareEnabled(false).catch(() => {});
     };
-  }, [room, wanted]);
+  }, [room, wanted, onEnd]);
+}
+
+const began = () => report(true);
+
+/** The screen shared in a voice channel, as the voice store says. */
+export function ScreenShare({ room, ready }: { room: Room; ready: boolean }) {
+  const wanted = useVoiceStore((s) => s.isStreaming);
+  useScreenShare({ room, ready, wanted, onStart: began, onEnd: ended });
   useEffect(() => ended, [room]);
   return null;
 }

@@ -1,15 +1,19 @@
 import { Pressable, Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useChannelStore } from '../../../client/src/stores/channelStore';
+import { useGroupCallAudioControlStore } from '../../../client/src/stores/groupCallAudioControlStore';
+import { useGroupCallStore } from '../../../client/src/stores/groupCallStore';
 import { useP2PCallStore } from '../../../client/src/stores/p2pCallStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
 import { useUIStore } from '../../../client/src/stores/uiStore';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useVoiceStore } from '../../../client/src/stores/voiceStore';
+import { navigation } from '../navigation';
 import { IconButton } from '../ui/controls';
 import { space, target, themed, useTheme } from '../ui/theme';
 import { useVoiceActions } from './actions';
 import { clock, peerOf } from './calls/peer';
+import { useGroupRoom } from './group/liveGroup';
 import { useRecoveryText } from './Notice';
 
 /** The name of a channel whose server may not be the one on screen. */
@@ -81,6 +85,7 @@ export function VoiceBar() {
   return (
     <>
       <CallBar />
+      <GroupBar />
       <ChannelBar />
     </>
   );
@@ -113,6 +118,37 @@ function CallBar() {
       onMute={ringing || deafened || failed ? undefined : toggleMute}
       leave={t('endCall')}
       onLeave={() => (ringing ? declineCall(call.id) : endCall())}
+    />
+  );
+}
+
+function GroupBar() {
+  const theme = useTheme();
+  const { t } = useTranslation(['voice', 'common', 'e2ee']);
+  const session = useGroupCallStore((s) => s.session);
+  const control = useGroupCallAudioControlStore((s) => s.control);
+  const room = useGroupRoom((s) => s.room);
+  const unsafe = useGroupRoom((s) => s.unsafe);
+  const deafened = useVoiceStore((s) => s.isDeafened);
+  if (!session) return null;
+  const { credentials, groupId, label, nonce, phase } = session;
+  const failed = unsafe || phase === 'error';
+  const state = failed
+    ? t(unsafe ? 'e2ee:voiceE2eeError' : 'common:somethingWentWrong')
+    : room
+    ? t('voiceConnected')
+    : t(credentials ? 'reconnectingToVoice' : 'connectingToVoice');
+  return (
+    <Bar
+      id="group-bar"
+      state={state}
+      color={failed ? theme.danger : room ? theme.good : theme.muted}
+      name={label}
+      onOpen={() => navigation.navigate('GroupCall', { channelId: groupId, name: label })}
+      muted={!control || control.manualMuted || control.blocked || deafened}
+      onMute={!room || !control || control.blocked || deafened ? undefined : control.toggle}
+      leave={t('common:leaveCall')}
+      onLeave={() => useGroupCallStore.getState().leave(nonce)}
     />
   );
 }

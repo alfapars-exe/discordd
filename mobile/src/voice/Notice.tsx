@@ -5,7 +5,7 @@ import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { Button } from '../ui/controls';
 import { Sheet } from '../ui/Sheet';
 import { radius, space, themed } from '../ui/theme';
-import { useLiveRoom } from './liveRoom';
+import { useLiveRoom, type Capture } from './liveRoom';
 
 type Action = { title: string; onPress: () => void; testID: string; danger?: boolean };
 
@@ -72,29 +72,16 @@ export function useRecoveryText(): string | undefined {
   });
 }
 
-/** Everything that is wrong with the connection, the microphone or the camera. */
-export function VoiceNotices() {
+/** What stopped the microphone or the camera of a call, and how to try again. */
+export function CaptureNotices({
+  microphoneFailed,
+  retryMicrophone,
+  camera,
+  retryCamera,
+}: Capture) {
   const { t } = useTranslation(['voice', 'settings']);
-  const text = useRecoveryText();
-  const { phase, retry, leave } = useVoiceRecoveryStore();
-  const { microphoneFailed, retryMicrophone, camera, retryCamera } = useLiveRoom();
   return (
     <>
-      {!!text && (
-        <Notice
-          text={text}
-          actions={[
-            phase === 'failed' &&
-              !!retry && { title: t('recoveryRetry'), onPress: retry, testID: 'voice-retry' },
-            !!leave && {
-              title: t('disconnect'),
-              onPress: leave,
-              testID: 'voice-recovery-leave',
-              danger: true,
-            },
-          ]}
-        />
-      )}
       {microphoneFailed && (
         <Notice
           text={t('microphoneCaptureStopped')}
@@ -119,6 +106,34 @@ export function VoiceNotices() {
           ]}
         />
       )}
+    </>
+  );
+}
+
+/** Everything that is wrong with the connection, the microphone or the camera. */
+export function VoiceNotices() {
+  const { t } = useTranslation('voice');
+  const text = useRecoveryText();
+  const { phase, retry, leave } = useVoiceRecoveryStore();
+  const live = useLiveRoom();
+  return (
+    <>
+      {!!text && (
+        <Notice
+          text={text}
+          actions={[
+            phase === 'failed' &&
+              !!retry && { title: t('recoveryRetry'), onPress: retry, testID: 'voice-retry' },
+            !!leave && {
+              title: t('disconnect'),
+              onPress: leave,
+              testID: 'voice-recovery-leave',
+              danger: true,
+            },
+          ]}
+        />
+      )}
+      <CaptureNotices {...live} />
     </>
   );
 }

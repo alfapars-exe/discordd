@@ -1,5 +1,4 @@
 import { useCallback, useEffect } from 'react';
-import { CommonActions } from '@react-navigation/native';
 import { useP2PCall } from '../../../../client/src/hooks/useP2PCall';
 import { useP2PCallStore } from '../../../../client/src/stores/p2pCallStore';
 import {
@@ -7,22 +6,11 @@ import {
   voicePeerVolume,
 } from '../../../../client/src/stores/voicePreferenceMaps';
 import { useVoiceStore } from '../../../../client/src/stores/voiceStore';
-import { followPages, navigation } from '../../navigation';
 import { useCallAudio } from '../callAudio';
 import { useCameraInFront } from '../useMediaControls';
+import { closePages } from './closePages';
 import { IncomingCall } from './IncomingCall';
 import { peerOf } from './peer';
-
-/** Closes the page of a call that is over, wherever it is, and nothing else. */
-function closeCallPage() {
-  if (!navigation.getRootState()?.routes.some(({ name }) => name === 'Call')) return;
-  navigation.dispatch((state) => {
-    const routes = state.routes.filter(({ name }) => name !== 'Call');
-    return CommonActions.reset({ ...state, routes, index: routes.length - 1 });
-  });
-  // Told at once, or the shared code would leave the page below as well.
-  followPages();
-}
 
 type Volume = { _setVolume: (volume: number) => void };
 
@@ -68,7 +56,7 @@ export function CallLayer() {
   useEffect(
     () =>
       useP2PCallStore.subscribe((now, before) => {
-        if (before.activeCall && !now.activeCall) closeCallPage();
+        if (before.activeCall && !now.activeCall) closePages('Call');
       }),
     [],
   );
