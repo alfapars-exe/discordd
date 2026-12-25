@@ -53,6 +53,14 @@ const paths = {
   shield: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z',
   music: 'M9 18V5l11-2v13M3 18a3 3 0 106 0a3 3 0 10-6 0M14 16a3 3 0 106 0a3 3 0 10-6 0',
   bookmark: 'M6 3h12v18l-6-4-6 4z',
+  play: 'M7 4l13 8-13 8z',
+  clock: 'M3 12a9 9 0 1018 0a9 9 0 10-18 0M12 7v5l3 2',
+  thread: 'M4 5h16v11H11l-4 4v-4H4zM8 9h8M8 12h5',
+  copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
+  link: 'M10 14a4 4 0 006 0l3-3a4 4 0 00-6-6l-1 1M14 10a4 4 0 00-6 0l-3 3a4 4 0 006 6l1-1',
+  flag: 'M5 21V4h12l-2 4 2 4H5',
+  star: 'M12 3l2.7 6 6.3.6-4.8 4.3 1.5 6.3-5.7-3.4-5.7 3.4 1.5-6.3L3 9.6 9.3 9z',
+  apps: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
 } as const;
 
 export type IconName = keyof typeof paths;

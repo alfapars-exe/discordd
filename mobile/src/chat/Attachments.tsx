@@ -1,38 +1,27 @@
-import { useEffect, useState } from 'react';
-import { ActivityIndicator, Image, Modal, Pressable, Text, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, Image, Pressable, Text, View } from 'react-native';
+import Video from 'react-native-video';
 import { useTranslation } from 'react-i18next';
-import { getAuthGeneration } from '../../../client/src/api/client';
 import {
   isRenderableImageMime,
   sanitizeAttachmentMimeType,
 } from '../../../client/src/crypto/attachmentMime';
 import type { EncryptedFileMeta } from '../../../client/src/crypto/fileEncryption';
-import {
-  useChatContext,
-  type ChatAttachment,
-  type ChatMessage,
-} from '../../../client/src/hooks/useChatContext';
-import { useAuthStore } from '../../../client/src/stores/authStore';
-import { useFriendStore } from '../../../client/src/stores/friendStore';
-import { usePreferencesStore } from '../../../client/src/stores/preferencesStore';
+import type { ChatAttachment, ChatMessage } from '../../../client/src/hooks/useChatContext';
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import { mimeTypeFromExtension } from '../../../client/src/utils/fileValidation';
-import {
-  strictestMediaMode,
-  unknownMediaMode,
-  type MediaPolicy,
-  type MediaScope,
-} from '../../../client/src/utils/mediaVisibility';
-import { relationshipMediaScopes } from '../../../client/src/utils/relationshipMediaPolicy';
+import { formatFullDateTime } from '../../../client/src/utils/dateFormat';
+import { groupAttachmentKeyIndex } from '../../../client/src/utils/groupAttachmentKeys';
 import { assetSource, download } from '../client/assets';
 import { decryptFile } from '../client/crypto/fileEncryption';
-import { pickedFile, saveFile, uriOf } from '../client/files';
-import { Button, IconButton } from '../ui/controls';
+import { pathOfFile, pickedFile, saveFile, uriOf } from '../client/files';
+import { memberName } from '../people/names';
 import { Icon } from '../ui/Icon';
 import { radius, space, themed, useTheme } from '../ui/theme';
+import { useLook } from './look';
+import { Viewer, type ViewerPicture } from './Viewer';
 
-type Shown = {
+export type Shown = {
   file: ChatAttachment;
   name: string;
   type: string;
@@ -41,9 +30,11 @@ type Shown = {
   encrypted: boolean;
 };
 
-function describe(message: ChatMessage, file: ChatAttachment, index: number): Shown {
+export function describe(message: ChatMessage, file: ChatAttachment, index: number): Shown {
   const encrypted = message.encryption_version === 1;
-  const secret = encrypted ? message.e2ee_file_keys?.[file.file_key_index ?? index] : undefined;
+  const secret = encrypted
+    ? message.e2ee_file_keys?.[groupAttachmentKeyIndex(file, index) ?? -1]
+    : undefined;
   if (secret) {
     return {
       file,
@@ -58,35 +49,44 @@ function describe(message: ChatMessage, file: ChatAttachment, index: number): Sh
   return { file, encrypted, name: file.filename, type };
 }
 
-/** The files of a message. Pictures of others wait for a tap where the settings say so. */
-export function Attachments({ message }: { message: ChatMessage }) {
+/** Pictures and videos wait for the reader's media settings. */
+export const hasPictures = (message: ChatMessage) =>
+  (message.attachments ?? []).some((file, index) =>
+    /^(image|video)\//.test(describe(message, file, index).type),
+  );
+
+type Props = { message: ChatMessage; onForward?: () => void; onLongPress?: () => void };
+
+export function Attachments({ message, onForward, onLongPress }: Props) {
   const styles = useStyles();
-  const { t } = useTranslation('chat');
-  const mode = useMediaMode(message.user_id);
-  const [revealed, setRevealed] = useState(false);
+  const { t, i18n } = useTranslation(['chat', 'e2ee', 'common']);
+  const [large, setLarge] = useState<string>();
   const files = (message.attachments ?? []).map((file, index) => describe(message, file, index));
   const preparing = (message.attachment_states ?? []).filter((state) => state.status !== 'ready');
-  const visual = files.some(({ type }) => /^(image|video)\//.test(type));
-  const hidden = visual && mode !== 'show' && !(mode === 'blur' && revealed);
+  const pictures = files.filter(isPicture);
+  const start = pictures.findIndex(({ file }) => file.id === large);
 
   return (
     <>
-      {hidden ? (
-        <View style={styles.card}>
-          <Text style={styles.note}>
-            {t(mode === 'block' ? 'mediaSafetyBlocked' : 'mediaSafetyUnknown')}
-          </Text>
-          {mode === 'blur' && (
-            <Button
-              kind="plain"
-              title={t('mediaSafetyReveal')}
-              onPress={() => setRevealed(true)}
-              testID="reveal-media"
-            />
-          )}
-        </View>
-      ) : (
-        files.map((shown) => <Attachment key={shown.file.id} {...shown} />)
+      {files.map((shown) => (
+        <Attachment
+          key={shown.file.id}
+          shown={shown}
+          onOpen={() => setLarge(shown.file.id)}
+          onLongPress={onLongPress}
+        />
+      ))}
+      {start >= 0 && (
+        <Viewer
+          pictures={pictures.map((shown) => inViewer(shown, () => void save(shown, t)))}
+          start={start}
+          detail={`${memberName(message.author)} · ${formatFullDateTime(
+            message.created_at,
+            i18n.language,
+          )}`}
+          onForward={onForward}
+          onClose={() => setLarge(undefined)}
+        />
       )}
       {preparing.map((state) => (
         <View key={`preparing-${state.index}`} style={styles.card}>
@@ -102,30 +102,29 @@ export function Attachments({ message }: { message: ChatMessage }) {
   );
 }
 
-/** Nothing looks at pictures on the phone, so all count as unclassified. */
-function useMediaMode(authorId: string) {
-  const { mode } = useChatContext();
-  const privacy = usePreferencesStore((s) =>
-    s.get<{ sensitiveMedia?: MediaPolicy; disturbingMedia?: MediaPolicy }>('privacy'),
-  );
-  const userId = useAuthStore((s) => s.user?.id);
-  const { ownerId, authGeneration, friendsStatus, friends } = useFriendStore();
-  if (authorId === userId) return 'show';
-  const scopes: MediaScope[] =
-    mode === 'dm'
-      ? relationshipMediaScopes(authorId, userId, getAuthGeneration(), {
-          ownerId,
-          authGeneration,
-          friendsStatus,
-          friends,
-        })
-      : ['channels'];
-  return strictestMediaMode(scopes.map((scope) => unknownMediaMode(privacy, scope)));
-}
+const isPicture = ({ encrypted, secret, type }: Shown) =>
+  (!encrypted || !!secret) && isRenderableImageMime(type);
 
-function Attachment(shown: Shown) {
+const opened = async ({ file, secret }: Shown) => ({
+  uri: URL.createObjectURL(await decryptFile(file.file_url, secret!)),
+});
+
+const inViewer = (shown: Shown, onSave: () => void): ViewerPicture => ({
+  key: shown.file.id,
+  name: shown.name,
+  save: onSave,
+  ...(shown.secret
+    ? { open: () => opened(shown), release: ({ uri }) => uri && URL.revokeObjectURL(uri) }
+    : { source: assetSource(shown.file.file_url) }),
+});
+
+type One = { shown: Shown; onOpen: () => void; onLongPress?: () => void };
+
+function Attachment({ shown, onOpen, onLongPress }: One) {
   if (shown.encrypted && !shown.secret) return <Locked name={shown.name} />;
-  return isRenderableImageMime(shown.type) ? <Picture {...shown} /> : <Card {...shown} />;
+  if (isPicture(shown)) return <Picture shown={shown} onOpen={onOpen} onLongPress={onLongPress} />;
+  if (/^(video|audio)\//.test(shown.type)) return <Playable shown={shown} />;
+  return <Card shown={shown} />;
 }
 
 function Locked({ name }: { name: string }) {
@@ -143,120 +142,171 @@ function Locked({ name }: { name: string }) {
 }
 
 /** Downloads the file, opened if it was encrypted. */
-async function fetchFile({ file, name, type, secret }: Shown): Promise<File> {
+export async function fetchFile({
+  file,
+  name,
+  type,
+  secret,
+}: Pick<Shown, 'file' | 'name' | 'type' | 'secret'>): Promise<File> {
   if (secret) return decryptFile(file.file_url, secret);
   const path = await download(file.file_url, name);
   return pickedFile(uriOf(path), { name, type, size: file.file_size ?? 0 });
 }
 
-function Picture(shown: Shown) {
+function Picture({ shown, onOpen, onLongPress }: One) {
   const styles = useStyles();
-  const { t } = useTranslation(['e2ee', 'chat']);
+  const { t } = useTranslation('e2ee');
+  const { showImageDescriptions } = useLook();
   const { file, secret, name } = shown;
-  const [opened, setOpened] = useState<string>();
+  const [own, setOwn] = useState<string>();
   const [failed, setFailed] = useState(false);
-  const [large, setLarge] = useState(false);
+  const [ratio, setRatio] = useState(4 / 3);
 
   useEffect(() => {
     if (!secret) return undefined;
     let wanted = true;
+    let uri: string | undefined;
     decryptFile(file.file_url, secret).then(
-      (result) => wanted && setOpened(URL.createObjectURL(result)),
+      (result) => {
+        if (!wanted) return;
+        uri = URL.createObjectURL(result);
+        setOwn(uri);
+      },
       () => wanted && setFailed(true),
     );
     return () => {
       wanted = false;
+      if (uri) URL.revokeObjectURL(uri);
     };
   }, [file.file_url, secret]);
 
-  if (failed)
-    return secret ? <Card {...shown} note={t('e2ee:fileDecryptFailed')} /> : <Card {...shown} />;
-  const source = secret ? opened && { uri: opened } : assetSource(file.file_url);
-  if (!source) return <Card {...shown} note={t('e2ee:decryptingFile')} />;
+  if (failed) return <Card shown={shown} note={secret && t('fileDecryptFailed')} />;
+  const source = secret ? own && { uri: own } : assetSource(file.file_url);
+  if (!source) return <Card shown={shown} note={t('decryptingFile')} />;
   return (
     <>
       <Pressable
         accessibilityRole="imagebutton"
         accessibilityLabel={name}
-        onPress={() => setLarge(true)}
+        onPress={onOpen}
+        onLongPress={onLongPress}
         testID={`picture-${name}`}
       >
         <Image
           accessibilityIgnoresInvertColors
           source={source}
           resizeMode="contain"
-          style={styles.picture}
+          style={[styles.picture, { aspectRatio: ratio }]}
+          onLoad={({ nativeEvent }) => {
+            const { width, height } = nativeEvent.source ?? {};
+            if (width && height) setRatio(Math.min(3, Math.max(0.6, width / height)));
+          }}
           onError={() => setFailed(true)}
         />
       </Pressable>
-      {large && <Viewer {...shown} source={source} onClose={() => setLarge(false)} />}
+      {showImageDescriptions && <Text style={styles.note}>{name}</Text>}
     </>
   );
 }
 
-function Viewer({ source, onClose, ...shown }: Shown & { source: object; onClose: () => void }) {
+/** A video or a sound. An encrypted one is decrypted into the app's own cache first. */
+function Playable({ shown }: { shown: Shown }) {
   const styles = useStyles();
-  const { t } = useTranslation(['common', 'chat']);
-  const insets = useSafeAreaInsets();
-  const { save, busy } = useSave(shown);
-  return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
-      <View style={[styles.viewer, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-        <View style={styles.line}>
-          <IconButton icon="close" label={t('common:close')} onPress={onClose} />
-          <Text numberOfLines={1} style={[styles.name, styles.grow]}>
-            {shown.name}
-          </Text>
-          <Button kind="plain" title={t('chat:lightboxDownload')} busy={busy} onPress={save} />
-        </View>
-        <Image
-          accessibilityLabel={shown.name}
-          accessibilityIgnoresInvertColors
-          source={source}
-          resizeMode="contain"
-          style={styles.grow}
-        />
-      </View>
-    </Modal>
-  );
-}
-
-function useSave(shown: Shown) {
   const { t } = useTranslation(['e2ee', 'common']);
+  const [source, setSource] = useState<{ uri: string; headers?: Record<string, string> }>();
   const [busy, setBusy] = useState(false);
-  const save = async () => {
+  const [failed, setFailed] = useState(false);
+  const open = async () => {
+    if (!shown.secret) return setSource(assetSource(shown.file.file_url));
     setBusy(true);
-    const { addToast } = useToastStore.getState();
     try {
-      await saveFile(await fetchFile(shown), shown.name);
-      addToast('success', shown.name);
+      const file = await decryptFile(shown.file.file_url, shown.secret);
+      setSource({ uri: uriOf(await pathOfFile(file)) });
     } catch {
-      addToast('error', t(shown.secret ? 'e2ee:fileDecryptFailed' : 'common:somethingWentWrong'));
+      setFailed(true);
     }
     setBusy(false);
   };
-  return { busy, save: () => void save() };
+  if (failed)
+    return (
+      <Card
+        shown={shown}
+        note={t(shown.secret ? 'e2ee:fileDecryptFailed' : 'common:somethingWentWrong')}
+      />
+    );
+  return (
+    <>
+      {source && (
+        <Video
+          source={source}
+          controls
+          resizeMode="contain"
+          onError={() => setFailed(true)}
+          style={shown.type.startsWith('audio/') ? styles.sound : styles.video}
+          testID={`player-${shown.name}`}
+        />
+      )}
+      <Card
+        shown={shown}
+        busy={busy}
+        note={busy ? t('e2ee:decryptingFile') : undefined}
+        onPlay={source ? undefined : () => void open()}
+      />
+    </>
+  );
 }
 
-function Card({ note, ...shown }: Shown & { note?: string }) {
+async function save(shown: Shown, t: (key: string) => string) {
+  const { addToast } = useToastStore.getState();
+  try {
+    await saveFile(await fetchFile(shown), shown.name);
+    addToast('success', shown.name);
+  } catch {
+    addToast('error', t(shown.secret ? 'e2ee:fileDecryptFailed' : 'common:somethingWentWrong'));
+  }
+}
+
+function Card({
+  shown,
+  note,
+  busy: opening,
+  onPlay,
+}: {
+  shown: Shown;
+  note?: string;
+  busy?: boolean;
+  /** Plays instead of saving. */
+  onPlay?: () => void;
+}) {
   const styles = useStyles();
   const theme = useTheme();
-  const { busy, save } = useSave(shown);
+  const { t } = useTranslation(['e2ee', 'common']);
+  const [saving, setSaving] = useState(false);
+  const busy = saving || !!opening;
   const size = shown.file.file_size;
+  const keep = useCallback(async () => {
+    setSaving(true);
+    await save(shown, t);
+    setSaving(false);
+  }, [shown, t]);
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={shown.name}
       accessibilityState={{ busy }}
       disabled={busy}
-      onPress={save}
+      onPress={onPlay ?? (() => void keep())}
       style={[styles.card, styles.line]}
-      testID={`file-${shown.name}`}
+      testID={onPlay ? `play-${shown.name}` : `file-${shown.name}`}
     >
-      {busy ? <ActivityIndicator color={theme.primary} /> : <Icon name="attach" />}
+      {busy ? (
+        <ActivityIndicator color={theme.primary} />
+      ) : (
+        <Icon name={onPlay ? 'play' : 'attach'} />
+      )}
       <View style={styles.grow}>
         <Text style={styles.name}>{shown.name}</Text>
-        {!!(note || size) && <Text style={styles.note}>{note ?? readableSize(size!)}</Text>}
+        {!!(note || size) && <Text style={styles.note}>{note || readableSize(size!)}</Text>}
       </View>
     </Pressable>
   );
@@ -282,10 +332,11 @@ const useStyles = themed((theme) => ({
   note: { color: theme.muted, fontSize: 13 },
   picture: {
     width: 260,
-    height: 200,
+    maxHeight: 340,
     marginTop: space[2],
     borderRadius: radius.control,
     backgroundColor: theme.field,
   },
-  viewer: { flex: 1, backgroundColor: 'rgba(0,0,0,0.95)' },
+  video: { width: 260, height: 180, marginTop: space[2], backgroundColor: theme.background },
+  sound: { height: 72, marginTop: space[2], backgroundColor: theme.field },
 }));
