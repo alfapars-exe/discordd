@@ -1,8 +1,10 @@
+import { launchImageLibrary } from 'react-native-image-picker';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useUIStore } from '../../../client/src/stores/uiStore';
 import { navigation } from '../navigation';
 import { sent, server, signIn, user } from '../../test/app';
+import { adminSections } from './sections';
 
 const token = `x.${btoa(JSON.stringify({ exp: 4102444800, sid: 'session', user_id: 'u1' }))}.x`;
 const created_at = '2026-12-24T09:00:00Z';
@@ -41,12 +43,17 @@ const person = (id: string, username: string, more = {}) => ({
   ...more,
 });
 
-test('only a platform admin sees the page, and only while they are one', async () => {
-  await signIn();
-  await act(async () => navigation.navigate('Admin', { section: 'platform-users' }));
-  expect(await screen.findByTestId('admin-no-access')).toBeTruthy();
-  expect(sent('GET', '/admin/users')).toHaveLength(0);
-});
+test.each(adminSections.map((section) => section.id))(
+  'only a platform admin sees %s',
+  async (section) => {
+    await signIn();
+    const before = server.calls.length;
+    await act(async () => navigation.navigate('Admin', { section }));
+    expect(await screen.findByTestId('admin-no-access')).toBeTruthy();
+    const asked = server.calls.slice(before).map((call) => call.path);
+    expect(asked.filter((path) => /admin|badges|feedback/.test(path))).toEqual([]);
+  },
+);
 
 test('people: search, sort, ban with a reason, unban, make admin, delete', async () => {
   server.answers['GET /admin/users'] = down;
@@ -143,6 +150,37 @@ test('servers: move to another instance, write to the owner, delete', async () =
   await waitFor(() =>
     expect(useUIStore.getState().destination).toMatchObject({ type: 'dm', channelId: 'd1' }),
   );
+});
+
+test('a report past the newest hundred still opens, and stays open when its state changes', async () => {
+  const old = {
+    id: 'r9',
+    reporter_id: 'u3',
+    reported_user_id: 'u2',
+    reason: 'other',
+    description: 'eski',
+    status: 'pending',
+    created_at,
+    reporter_username: 'ece',
+    reported_username: 'can',
+    attachments: [],
+  };
+  server.answers['GET /admin/reports'] = ({ path }: { path: string }) => [
+    200,
+    path.includes('status=pending') ? { reports: [old], total: 1 } : { reports: [], total: 0 },
+  ];
+  await openAdmin('platform-reports');
+  await press('report-filter');
+  await press('report-filter-pending');
+  await press('report-r9');
+  expect(await screen.findByText('eski')).toBeTruthy();
+  server.answers['GET /admin/reports'] = { reports: [], total: 0 };
+  await press('report-status');
+  await press('report-status-dismissed');
+  await press('report-status-save');
+  expect(await screen.findByText('Rapor durumu güncellendi')).toBeTruthy();
+  expect(screen.getByText('eski')).toBeTruthy();
+  expect(screen.queryByTestId('report-status-save')).toBeNull();
 });
 
 test('reports: filter, evidence only when shared, status, ban', async () => {
@@ -498,7 +536,7 @@ test('feedback: filtered, answered, its state changed, and a ticket written', as
   expect(body('POST', '/feedback')).toMatchObject({ type: 'bug', subject: 'Öneri' });
 });
 
-test('badges: made with an own icon, given to a person and taken back', async () => {
+test('badges: made, changed to an own picture, deleted, given to a person and taken back', async () => {
   const badge = (id: string, name = id) => ({
     id,
     name,
@@ -542,6 +580,25 @@ test('badges: made with an own icon, given to a person and taken back', async ()
     color2: null,
   });
   await act(async () => navigation.goBack());
+
+  await press('badge-b2');
+  await press('badge-kind-custom');
+  jest.mocked(launchImageLibrary).mockResolvedValue({
+    assets: [{ uri: 'file:///ikon.png', fileName: 'ikon.png', type: 'image/png', fileSize: 3 }],
+  });
+  server.answers['POST /badges/icon'] = { url: '/api/uploads/badges/ikon.png' };
+  await press('badge-upload');
+  await waitFor(() => expect(sent('POST', '/badges/icon')).toHaveLength(1));
+  server.answers['PATCH /badges/b2'] = badge('b2');
+  await waitFor(() => expect(screen.getByTestId('badge-save')).toBeEnabled());
+  await press('badge-save');
+  await waitFor(() => expect(sent('PATCH', '/badges/b2')).toHaveLength(1));
+  expect(body('PATCH', '/badges/b2')).toMatchObject({
+    icon: '/api/uploads/badges/ikon.png',
+    icon_type: 'custom',
+    color2: '#EB459E',
+  });
+
   await press('badge-b4');
   await press('badge-delete');
   await press('confirm-yes');
@@ -608,4 +665,36 @@ test('a campaign is checked, kept while closed, and published once', async () =>
   await press('confirm-yes');
   expect(await screen.findByText(/Kampanya kuyruğa alındı/)).toBeTruthy();
   expect(screen.queryByTestId('campaign-publish')).toBeNull();
+});
+
+test('losing the right while a campaign waits for the answer publishes nothing', async () => {
+  const id = `ec_${'b'.repeat(32)}`;
+  const campaign = {
+    id,
+    category: 'tips',
+    subject: 'İpucu',
+    body: 'Metin',
+    status: 'draft',
+    expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+    created_by: 'u1',
+    created_at,
+    recipient_count: 0,
+  };
+  server.answers['POST /admin/email-campaigns'] = campaign;
+  server.answers[`GET /admin/email-campaigns/${id}`] = {
+    campaign,
+    body_html: '',
+    eligible_recipients: 1,
+  };
+  await openAdmin('platform-campaigns');
+  await write('campaign-subject', 'İpucu');
+  await write('campaign-body', 'Metin');
+  await press('campaign-create');
+  await press('campaign-publish');
+  await act(async () =>
+    useAuthStore.setState({ user: { ...user, is_platform_admin: false } as never }),
+  );
+  await press('confirm-yes');
+  expect(await screen.findByTestId('admin-no-access')).toBeTruthy();
+  expect(sent('POST', `/admin/email-campaigns/${id}/publish`)).toHaveLength(0);
 });

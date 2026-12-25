@@ -33,7 +33,44 @@ const REASON: Record<string, string> = {
 const reporterOf = (r: AdminReportListItem) => r.reporter_display_name || r.reporter_username;
 const reportedOf = (r: AdminReportListItem) => r.reported_display_name || r.reported_username;
 
+/** The server gives the newest hundred of a state, so an older one is looked for in each. */
+async function findReport(id: string) {
+  for (const status of [undefined, ...Object.keys(STATUS)]) {
+    const answer = await listAdminReports(status);
+    const report = answer.data?.reports.find((one) => one.id === id);
+    if (!answer.success || report) return { ...answer, data: report };
+  }
+  return { success: true, data: undefined };
+}
+
 export function Reports({ id }: AdminProps) {
+  return id ? <OneReport id={id} /> : <AllReports />;
+}
+
+function OneReport({ id }: { id: string }) {
+  const { t } = useTranslation('settings');
+  const load = useCallback(() => findReport(id), [id]);
+  const { data, loading, failed, reload, change } = useFreshLoad(load);
+  if (!data) {
+    return (
+      <ListState
+        loading={loading}
+        error={failed && t('platformReportLoadError')}
+        empty={t('phone:admin.gone')}
+        onRetry={() => void reload()}
+      />
+    );
+  }
+  return (
+    <Report
+      report={data}
+      onStatus={(status) => change((report) => report && { ...report, status })}
+      onPersonChanged={() => void reload()}
+    />
+  );
+}
+
+function AllReports() {
   const { t } = useTranslation('settings');
   const [status, setStatus] = useState('');
   const load = useCallback(() => listAdminReports(status || undefined), [status]);
@@ -41,20 +78,6 @@ export function Reports({ id }: AdminProps) {
   const open = useOpenAdmin();
   const error = failed && t('platformReportLoadError');
 
-  if (id) {
-    const report = data?.reports.find((one) => one.id === id);
-    if (!report) {
-      return (
-        <ListState
-          loading={loading}
-          error={error}
-          empty={t('phone:admin.gone')}
-          onRetry={() => void reload()}
-        />
-      );
-    }
-    return <Report report={report} onChanged={() => void reload()} />;
-  }
   return (
     <AdminList
       rows={data?.reports}
@@ -108,9 +131,13 @@ export function Reports({ id }: AdminProps) {
   );
 }
 
-type ReportProps = { report: AdminReportListItem; onChanged: () => void };
+type ReportProps = {
+  report: AdminReportListItem;
+  onStatus: (status: AdminReportListItem['status']) => void;
+  onPersonChanged: () => void;
+};
 
-function Report({ report, onChanged }: ReportProps) {
+function Report({ report, onStatus, onPersonChanged }: ReportProps) {
   const styles = useStyles();
   const { t } = useTranslation('settings');
   const writeTo = useWriteTo();
@@ -123,7 +150,7 @@ function Report({ report, onChanged }: ReportProps) {
       done: t('platformReportStatusUpdated'),
       failed: 'settings:platformReportStatusUpdateError',
     });
-    if (done) onChanged();
+    if (done) onStatus(status);
     else setStatus(report.status);
   };
 
@@ -201,7 +228,7 @@ function Report({ report, onChanged }: ReportProps) {
           person={{ id: report.reported_user_id, username: report.reported_username }}
           action={asking}
           onClose={() => setAsking(undefined)}
-          onDone={onChanged}
+          onDone={onPersonChanged}
         />
       )}
     </Page>
