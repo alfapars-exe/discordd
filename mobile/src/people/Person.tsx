@@ -53,6 +53,7 @@ type Props = {
   id: string;
   name: string;
   avatarUrl?: string | null;
+  animatedUrl?: string | null;
   /** Left out where it is not known, as for a request. */
   status?: string;
   detail?: string | null;
@@ -63,7 +64,17 @@ type Props = {
 };
 
 /** Someone in a list, with what they play in place of the detail. */
-export function PersonRow({ id, name, avatarUrl, status, detail, serverId, end, ...rest }: Props) {
+export function PersonRow({
+  id,
+  name,
+  avatarUrl,
+  animatedUrl,
+  status,
+  detail,
+  serverId,
+  end,
+  ...rest
+}: Props) {
   const styles = useStyles();
   const { t } = useTranslation('common');
   const game = useGame(id, serverId);
@@ -75,7 +86,7 @@ export function PersonRow({ id, name, avatarUrl, status, detail, serverId, end, 
       detail={playing || detail || undefined}
       start={
         <View>
-          <Avatar name={name} url={avatarUrl} size={40} />
+          <Avatar name={name} url={avatarUrl} animatedUrl={animatedUrl} size={40} />
           {!!status && (
             <View style={styles.dot}>
               <StatusDot status={status} />

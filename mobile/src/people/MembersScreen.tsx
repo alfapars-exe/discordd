@@ -145,6 +145,7 @@ function MemberRow({ member, serverId, online, now, onPress }: RowProps) {
       id={member.id}
       name={memberName(member)}
       avatarUrl={member.avatar_url}
+      animatedUrl={member.avatar_animated_url}
       status={online ? member.status : 'offline'}
       detail={detail ?? member.custom_status}
       serverId={serverId}

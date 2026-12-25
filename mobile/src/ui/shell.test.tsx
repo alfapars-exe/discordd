@@ -4,6 +4,8 @@ import { useAccessibilityStore } from '../../../client/src/stores/accessibilityS
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import { signIn } from '../../test/app';
 import { press } from '../account/testHelp';
+import { useSettingsStore } from '../../../client/src/stores/settingsStore';
+import { Avatar } from './Avatar';
 import { SwitchRow } from './controls';
 import { Sheet } from './Sheet';
 import { Toasts } from './Toasts';
@@ -40,6 +42,17 @@ test('sheets stand still for whoever wants less motion, here or on the phone', a
   expect(motion()).toBe('slide');
   await choose({ reduceMotion: true });
   expect(motion()).toBe('none');
+});
+
+test('a picture moves only for whoever chose that and does not want less motion', async () => {
+  await choose({ reduceMotion: false, syncReducedMotion: false });
+  await render(<Avatar name="Ada" url="/a.webp" animatedUrl="/a.gif" size={40} />);
+  const shown = () => JSON.stringify(screen.toJSON());
+  expect(shown()).toContain('/a.webp');
+  await act(async () => useSettingsStore.setState({ avatarAnimation: 'always' }));
+  expect(shown()).toContain('/a.gif');
+  await choose({ reduceMotion: true });
+  expect(shown()).toContain('/a.webp');
 });
 
 test('notices stay at least as long as chosen, and longer ones are not cut short', async () => {
