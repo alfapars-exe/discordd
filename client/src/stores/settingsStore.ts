@@ -32,7 +32,7 @@ import {
   type AvatarAnimationMode,
   type AppearancePreferences
 } from "./appearancePreferences";
-import { getDesktopApi } from "../platform/desktop";
+import { getDesktopApi, tellDesktop } from "../platform/desktop";
 export { UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_STEP, type AvatarAnimationMode, type AppearancePreferences } from "./appearancePreferences";
 
 const THEME_STORAGE_KEY = "mqvi_theme";
@@ -456,7 +456,7 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     // Sync to Electron app settings (requires restart to take effect)
     const api = getDesktopApi();
     if (api?.setAppSetting) {
-      api.setAppSetting("transparentBackground", enabled);
+      tellDesktop((shell) => shell.setAppSetting("transparentBackground", enabled));
     }
     // Keep the account's wallpaper choice intact; the renderer applies this
     // device-local override, including after server hydration/account switches.

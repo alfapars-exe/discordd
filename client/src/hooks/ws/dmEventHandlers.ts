@@ -30,7 +30,7 @@ import {observeDMMessage} from "../../crypto/dmMessageVersions";
 import {deleteCachedDMMessage} from "../../crypto/keyStorage";
 import { notifyGroupDMPinsChanged } from "../../utils/groupDMPins";
 import { completeMessageDeletion } from "../../utils/completeMessageDeletion";
-import { getDesktopApi } from "../../platform/desktop";
+import { tellDesktop } from "../../platform/desktop";
 
 export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = () => true): Promise<boolean> {
   switch (msg.op) {
@@ -92,7 +92,7 @@ export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = (
         return true;
       }
       playNotificationSound();
-      if(!foreground()&&shouldFlashTaskbar())getDesktopApi()?.flashFrame();
+      if(!foreground()&&shouldFlashTaskbar())tellDesktop((api) => api.flashFrame());
 
       // Detached history never claims to have rendered/read this live source.
       // All delayed deliveries use generic text so pending classification cannot leak a preview.
@@ -224,7 +224,7 @@ export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = (
       const isMuted = dmChannel?.is_muted ?? false;
       if (!isMuted) {
         playNotificationSound();
-        if (shouldFlashTaskbar()) getDesktopApi()?.flashFrame();
+        if (shouldFlashTaskbar()) tellDesktop((api) => api.flashFrame());
         // OS toast for the DM. Same gating contract as channel messages
         // (notifications.ts skips when the window is focused). Tag =
         // dm channel id so successive messages collapse.

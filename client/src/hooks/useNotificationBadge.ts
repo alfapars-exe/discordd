@@ -17,7 +17,7 @@ import { useAuthStore } from "../stores/authStore";
 import { useServerStore } from "../stores/serverStore";
 import { useNotificationStore } from "../stores/notificationStore";
 import { usePreferencesStore } from "../stores/preferencesStore";
-import { getDesktopApi } from "../platform/desktop";
+import { getDesktopApi, tellDesktop } from "../platform/desktop";
 
 const BADGE_COLOR = "#ED4245";
 const BADGE_TEXT_COLOR = "#FFFFFF";
@@ -196,10 +196,10 @@ export function useNotificationBadge(): void {
     const api = getDesktopApi();
     if (api) {
       if (total === 0) {
-        api.setBadgeCount(0, null);
+        tellDesktop((shell) => shell.setBadgeCount(0, null));
       } else {
         const dataURL = renderOverlayIcon(total);
-        api.setBadgeCount(total, dataURL);
+        tellDesktop((shell) => shell.setBadgeCount(total, dataURL));
       }
     }
 

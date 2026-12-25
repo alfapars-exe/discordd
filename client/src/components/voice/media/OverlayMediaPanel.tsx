@@ -9,7 +9,7 @@ function VideoTile({tile,track,lease}:{tile:OverlayTile;track?:MediaStreamTrack;
  const [failedTrack,setFailedTrack]=useState<MediaStreamTrack|null>(null);
  useEffect(()=>{const element=video.current;if(!element||!track)return;const stream=new MediaStream([track]);let active=true;element.muted=true;element.srcObject=stream;void element.play().catch(()=>{if(active)setFailedTrack(track)});return()=>{active=false;element.pause();element.srcObject=null}},[track]);
  useEffect(()=>{
-  const element=root.current,api=getDesktopApi();if(!element||!api?.sendOverlayMediaViewport)return;let active=true,intersecting=false;
+  const element=root.current,api=getDesktopApi();if(!element||!api?.sendOverlayMediaViewport){return;}let active=true,intersecting=false;
   const send=()=>{if(!active)return;const box=element.getBoundingClientRect(),visible=failedTrack!==track&&document.visibilityState==="visible"&&intersecting&&box.width>0&&box.height>0;void api.sendOverlayMediaViewport!({session:lease.session,revision:lease.revision,tileId:tile.tileId,visible,width:visible?Math.min(1920,Math.ceil(box.width)):0,height:visible?Math.min(1080,Math.ceil(box.height)):0,fps:visible?30:0}).catch(()=>{})};
   const resize=typeof ResizeObserver!=="undefined"?new ResizeObserver(send):null;
   const intersection=typeof IntersectionObserver!=="undefined"?new IntersectionObserver(entries=>{intersecting=entries.some(entry=>entry.target===element&&entry.isIntersecting);send()}):null;
@@ -18,8 +18,8 @@ function VideoTile({tile,track,lease}:{tile:OverlayTile;track?:MediaStreamTrack;
   return()=>{active=false;resize?.disconnect();intersection?.disconnect();document.removeEventListener("visibilitychange",send);window.removeEventListener("resize",send);void api.sendOverlayMediaViewport!({session:lease.session,revision:lease.revision,tileId:tile.tileId,visible:false,width:0,height:0,fps:0}).catch(()=>{})};
  },[lease,tile.tileId,failedTrack,track]);
  return <div ref={root} data-overlay-media-kind={tile.kind} style={{minWidth:0,minHeight:0,position:"relative",background:"#0c0e14",overflow:"hidden"}}>
-  {track?<video ref={video} hidden={failedTrack===track} muted autoPlay playsInline aria-label={tile.label||t(tile.kind==="camera"?"voiceOverlayVideo":"voiceOverlayStreams")} style={{width:"100%",height:"100%",objectFit:"contain"}}/>:<p role="status">{t("voiceOverlayMediaConnecting")}</p>}
-  {track&&failedTrack===track&&<p role="status">{t("voiceOverlayMediaUnavailable")}</p>}
+  {track?<video ref={video} hidden={failedTrack===track} muted autoPlay playsInline aria-label={tile.label||t(tile.kind==="camera"?"voiceOverlayVideo":"voiceOverlayStreams")} style={{width:"100%",height:"100%",objectFit:"contain"}}/>:<output style={{display:"block"}}>{t("voiceOverlayMediaConnecting")}</output>}
+  {track&&failedTrack===track&&<output style={{display:"block"}}>{t("voiceOverlayMediaUnavailable")}</output>}
   {tile.label&&<span style={{position:"absolute",bottom:0,left:0,fontSize:11,background:"rgba(0,0,0,.8)",color:"white"}}>{tile.label}</span>}
  </div>;
 }
@@ -41,6 +41,6 @@ export default function OverlayMediaPanel({video,streams,height,bottom}:{video:b
  },[video,streams]);
  const allowedLease=lease&&lease.tiles.every(tile=>tile.kind==="camera"?video:streams)?lease:null;
  return <section aria-label={t("voiceOverlayMediaTitle")} style={{position:"absolute",bottom,left:8,right:8,height:Math.min(320,height),maxHeight:320,overflow:"hidden",pointerEvents:"none",background:"rgba(12,14,20,.94)"}}>
-  {allowedLease?<div style={{display:"grid",height:"100%",gridTemplateColumns:allowedLease.tiles.length>1?"1fr 1fr":"1fr",gridTemplateRows:allowedLease.tiles.length>2?"1fr 1fr":"1fr",gap:2}}>{allowedLease.tiles.map(tile=><VideoTile key={`${allowedLease.session}:${allowedLease.revision}:${tile.tileId}`} tile={tile} track={videos.find(item=>item.tileId===tile.tileId&&item.kind===tile.kind)?.track} lease={allowedLease}/>)}</div>:<p role="status">{t(failed||!getDesktopApi()?.setOverlayMediaReceiverReady?"voiceOverlayMediaUnavailable":"voiceOverlayMediaEmpty")}</p>}
+  {allowedLease?<div style={{display:"grid",height:"100%",gridTemplateColumns:allowedLease.tiles.length>1?"1fr 1fr":"1fr",gridTemplateRows:allowedLease.tiles.length>2?"1fr 1fr":"1fr",gap:2}}>{allowedLease.tiles.map(tile=><VideoTile key={`${allowedLease.session}:${allowedLease.revision}:${tile.tileId}`} tile={tile} track={videos.find(item=>item.tileId===tile.tileId&&item.kind===tile.kind)?.track} lease={allowedLease}/>)}</div>:<output style={{display:"block"}}>{t(failed||!getDesktopApi()?.setOverlayMediaReceiverReady?"voiceOverlayMediaUnavailable":"voiceOverlayMediaEmpty")}</output>}
  </section>;
 }

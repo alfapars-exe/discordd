@@ -19,3 +19,15 @@ export function getDesktopApi(): DesktopAPI | undefined {
 export function isTauriShell(): boolean {
   return typeof window !== "undefined" && window.hichatDesktopShell === "tauri";
 }
+
+/**
+ * Asks the shell for something nobody waits for, such as flashing the taskbar.
+ * A refusal is a warning in the console, not an unhandled rejection.
+ */
+export function tellDesktop(action: (api: DesktopAPI) => Promise<unknown> | undefined): void {
+  const api = getDesktopApi();
+  if (!api) return;
+  Promise.resolve(action(api)).catch((error: unknown) => {
+    console.warn("[desktop] The shell refused a request", error);
+  });
+}
