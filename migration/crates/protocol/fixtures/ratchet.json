@@ -1,5 +1,5 @@
 {
-  "typesSha256": "1fa8f76f5f650bcc77933b62662c9369d482e9fc3a7cf62faf3abc529157c7cc",
+  "typesSha256": "29c48f39504e1ed2b958afb866238710005bd94c5d9c042ff11e528eb9b593c6",
   "sourceSha256": "e705bb291f63968a8ee78dffe1de3589b66f6d65750a225875d3d90ee0fd1d6e",
   "cases": [
     {
@@ -64,7 +64,7 @@
           "previousChainLength": 0,
           "messageNumber": 0
         },
-        "ciphertext": "T8QPbn0oFN2mBd/YGQHYboosSAfpGa4LjmixSa5qqtG5sNutAtGYo2tFDA=="
+        "ciphertext": "Gnq4CIe+IWKTTw0fbFmJINjFHPf3Kljz/5YNkufF+bUxvd4IY/28vEYx5w=="
       }
     },
     {
@@ -129,7 +129,7 @@
           "previousChainLength": 0,
           "messageNumber": 1
         },
-        "ciphertext": "CNrbpBd4+gKi5pAK1rdG8vVObEqskHg8P6K6cVaBBD+Gu2gkwnjorclQQTy44JfiuQ=="
+        "ciphertext": "wN3wYCUvGeJDrB9IQjPU3bWtAx7QAaCQzH1lRLuJZqHATmb8ARRv6hmJeYzM+3R5yw=="
       }
     },
     {
@@ -194,7 +194,7 @@
           "previousChainLength": 0,
           "messageNumber": 2
         },
-        "ciphertext": "WZXcQ9WJUKMUUPuxkcR3rnW0vM2SrzX6Vym5w36UJb2RqaN0HrzPUUNgzzWwcU1Y9N7ZOydP8g=="
+        "ciphertext": "AeLvw+mbhPoc6WcbbtCQFzoUcTfWWKxpJTowi0wae1Ajuu2y7/v+KJsM98FobsZp0/I/B0SEtQ=="
       }
     },
     {
@@ -274,7 +274,7 @@
           "previousChainLength": 0,
           "messageNumber": 2
         },
-        "ciphertext": "WZXcQ9WJUKMUUPuxkcR3rnW0vM2SrzX6Vym5w36UJb2RqaN0HrzPUUNgzzWwcU1Y9N7ZOydP8g=="
+        "ciphertext": "AeLvw+mbhPoc6WcbbtCQFzoUcTfWWKxpJTowi0wae1Ajuu2y7/v+KJsM98FobsZp0/I/B0SEtQ=="
       }
     },
     {
@@ -362,7 +362,7 @@
           "previousChainLength": 0,
           "messageNumber": 0
         },
-        "ciphertext": "T8QPbn0oFN2mBd/YGQHYboosSAfpGa4LjmixSa5qqtG5sNutAtGYo2tFDA=="
+        "ciphertext": "Gnq4CIe+IWKTTw0fbFmJINjFHPf3Kljz/5YNkufF+bUxvd4IY/28vEYx5w=="
       }
     },
     {
@@ -435,7 +435,7 @@
           "previousChainLength": 0,
           "messageNumber": 1
         },
-        "ciphertext": "CNrbpBd4+gKi5pAK1rdG8vVObEqskHg8P6K6cVaBBD+Gu2gkwnjorclQQTy44JfiuQ=="
+        "ciphertext": "wN3wYCUvGeJDrB9IQjPU3bWtAx7QAaCQzH1lRLuJZqHATmb8ARRv6hmJeYzM+3R5yw=="
       }
     },
     {
@@ -500,7 +500,7 @@
           "previousChainLength": 0,
           "messageNumber": 0
         },
-        "ciphertext": "D++xv3PSJgFAr3l9npTGKUpAA0JoY7ZeSiugiN+x3icjY61Evx5AD4NXWTk="
+        "ciphertext": "7ypcfZMEbyUBj1g6HwA+R/EPV+07rKaGFfAwBqwtHc4rARUngvQ0witFzWQ="
       }
     },
     {
@@ -533,20 +533,20 @@
       },
       "next": {
         "rootKey": {
-          "__b64": "Qca+tdfmRgFlX75TXZBZCfAiK1QETwuFPUWaU5pxNvU="
+          "__b64": "eIzv1yRez/mp1bxwbLu4StGRiNb4mnqyXC+6P8KxN8s="
         },
         "sendingChainKey": {
-          "__b64": "cRrpB/cs/0ptMk9+NiKuQ+K5VZyLaVrLJv6xpUDCe18="
+          "__b64": "7MaWGUGCFi8EbdU7qCzEx99yl+LAcPNJJ/wThDm79Xg="
         },
         "receivingChainKey": {
           "__b64": "nqMmUfWWzPGqWG931ZRhpp/unpybKbPt9860PM9E3Lk="
         },
         "sendingRatchetKeyPair": {
           "publicKey": {
-            "__b64": "yQ6lnxPtng5bplapB8zzAXfJskpUA6+oHeizYFGeQzQ="
+            "__b64": "YM+OtFA9jKNtFuR3dWeU8pP3mvL02tNaPlIxXFV8qR0="
           },
           "privateKey": {
-            "__b64": "ocnl4eM2feGzJX+0dfrjif7xGYCOST+VBB9lCxh9jZY="
+            "__b64": "hVwJlnFCqAMGAohh72031MfM1WdwSrbOhp0TrQr9tMM="
           }
         },
         "receivingRatchetKey": {
@@ -565,27 +565,27 @@
           "previousChainLength": 0,
           "messageNumber": 0
         },
-        "ciphertext": "D++xv3PSJgFAr3l9npTGKUpAA0JoY7ZeSiugiN+x3icjY61Evx5AD4NXWTk="
+        "ciphertext": "7ypcfZMEbyUBj1g6HwA+R/EPV+07rKaGFfAwBqwtHc4rARUngvQ0witFzWQ="
       }
     },
     {
       "operation": "encrypt",
       "state": {
         "rootKey": {
-          "__b64": "Qca+tdfmRgFlX75TXZBZCfAiK1QETwuFPUWaU5pxNvU="
+          "__b64": "eIzv1yRez/mp1bxwbLu4StGRiNb4mnqyXC+6P8KxN8s="
         },
         "sendingChainKey": {
-          "__b64": "cRrpB/cs/0ptMk9+NiKuQ+K5VZyLaVrLJv6xpUDCe18="
+          "__b64": "7MaWGUGCFi8EbdU7qCzEx99yl+LAcPNJJ/wThDm79Xg="
         },
         "receivingChainKey": {
           "__b64": "nqMmUfWWzPGqWG931ZRhpp/unpybKbPt9860PM9E3Lk="
         },
         "sendingRatchetKeyPair": {
           "publicKey": {
-            "__b64": "yQ6lnxPtng5bplapB8zzAXfJskpUA6+oHeizYFGeQzQ="
+            "__b64": "YM+OtFA9jKNtFuR3dWeU8pP3mvL02tNaPlIxXFV8qR0="
           },
           "privateKey": {
-            "__b64": "ocnl4eM2feGzJX+0dfrjif7xGYCOST+VBB9lCxh9jZY="
+            "__b64": "hVwJlnFCqAMGAohh72031MfM1WdwSrbOhp0TrQr9tMM="
           }
         },
         "receivingRatchetKey": {
@@ -598,20 +598,20 @@
       },
       "next": {
         "rootKey": {
-          "__b64": "Qca+tdfmRgFlX75TXZBZCfAiK1QETwuFPUWaU5pxNvU="
+          "__b64": "eIzv1yRez/mp1bxwbLu4StGRiNb4mnqyXC+6P8KxN8s="
         },
         "sendingChainKey": {
-          "__b64": "PfQ4T4kXssXaEcGojaO4HMfmwM1kiK32OAobjxpgHTE="
+          "__b64": "XzigwjMRsWVJ1Z6eCg5n4q/YRT2jZGsjgPRdXnId+wo="
         },
         "receivingChainKey": {
           "__b64": "nqMmUfWWzPGqWG931ZRhpp/unpybKbPt9860PM9E3Lk="
         },
         "sendingRatchetKeyPair": {
           "publicKey": {
-            "__b64": "yQ6lnxPtng5bplapB8zzAXfJskpUA6+oHeizYFGeQzQ="
+            "__b64": "YM+OtFA9jKNtFuR3dWeU8pP3mvL02tNaPlIxXFV8qR0="
           },
           "privateKey": {
-            "__b64": "ocnl4eM2feGzJX+0dfrjif7xGYCOST+VBB9lCxh9jZY="
+            "__b64": "hVwJlnFCqAMGAohh72031MfM1WdwSrbOhp0TrQr9tMM="
           }
         },
         "receivingRatchetKey": {
@@ -626,11 +626,11 @@
       "wire": {
         "type": 2,
         "header": {
-          "ratchetKey": "yQ6lnxPtng5bplapB8zzAXfJskpUA6+oHeizYFGeQzQ=",
+          "ratchetKey": "YM+OtFA9jKNtFuR3dWeU8pP3mvL02tNaPlIxXFV8qR0=",
           "previousChainLength": 3,
           "messageNumber": 0
         },
-        "ciphertext": "Zl65fxrjrY97g/ysMfx6eeJSjIx1rmkV86pln8clIsHr3gfhNyS4+STWuYpOXaXUlTNmzA=="
+        "ciphertext": "7VB819EDYjNGYYjgXpMRVggCMDqBadnm2QQHNKvRLR7Rn4z4TApLv46JWRr0o7eP9J5w3Q=="
       }
     },
     {
@@ -663,24 +663,24 @@
       },
       "next": {
         "rootKey": {
-          "__b64": "QbLTU8vG7kXiM8Bwt2OiXSxdgD08C1ekR9woVYAdl3k="
+          "__b64": "SBqkLbl2lATEufS4vyDVu7wXg9BzygkQlU2LJXyXqvY="
         },
         "sendingChainKey": {
-          "__b64": "9FBXDY/kkKvYCiM/pliNlnYJm+97xtloVUrOo3b9dlY="
+          "__b64": "GaD4amH2/w1hiipLmX5/djfnDGWDpoeqVDwZxolQkJQ="
         },
         "receivingChainKey": {
-          "__b64": "PfQ4T4kXssXaEcGojaO4HMfmwM1kiK32OAobjxpgHTE="
+          "__b64": "XzigwjMRsWVJ1Z6eCg5n4q/YRT2jZGsjgPRdXnId+wo="
         },
         "sendingRatchetKeyPair": {
           "publicKey": {
-            "__b64": "hJa9StMlI/5Ko4x8qRsfpk2yRVuN/TPlrhL+I0tg/xs="
+            "__b64": "ACrW9FYl6QPx2GLJZqD8DwpDLAaLCnGT3R5JHOYFE2w="
           },
           "privateKey": {
-            "__b64": "eYESejQ2zNG6Cn+2ROj4gxWr8OHZbGihw7QebiHhltY="
+            "__b64": "waSqu+FaShFDJghnWFKQYzXBVQUfIy7UMnNyAdWXTdo="
           }
         },
         "receivingRatchetKey": {
-          "__b64": "yQ6lnxPtng5bplapB8zzAXfJskpUA6+oHeizYFGeQzQ="
+          "__b64": "YM+OtFA9jKNtFuR3dWeU8pP3mvL02tNaPlIxXFV8qR0="
         },
         "sendMessageNumber": 0,
         "receiveMessageNumber": 1,
@@ -691,11 +691,11 @@
       "wire": {
         "type": 2,
         "header": {
-          "ratchetKey": "yQ6lnxPtng5bplapB8zzAXfJskpUA6+oHeizYFGeQzQ=",
+          "ratchetKey": "YM+OtFA9jKNtFuR3dWeU8pP3mvL02tNaPlIxXFV8qR0=",
           "previousChainLength": 3,
           "messageNumber": 0
         },
-        "ciphertext": "Zl65fxrjrY97g/ysMfx6eeJSjIx1rmkV86pln8clIsHr3gfhNyS4+STWuYpOXaXUlTNmzA=="
+        "ciphertext": "7VB819EDYjNGYYjgXpMRVggCMDqBadnm2QQHNKvRLR7Rn4z4TApLv46JWRr0o7eP9J5w3Q=="
       }
     },
     {
