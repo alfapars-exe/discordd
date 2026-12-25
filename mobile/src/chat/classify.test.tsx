@@ -46,6 +46,21 @@ const gif = (frames: number) =>
     ...Array(frames).fill(Buffer.from([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0, 0])),
     Buffer.from([0x3b]),
   ]);
+/** The same as a WebP. */
+const webp = (frames: number) => {
+  const part = (type: string, content: Buffer) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32LE(content.length);
+    return Buffer.concat([Buffer.from(type), length, content]);
+  };
+  const content = Buffer.concat([
+    Buffer.from('WEBP'),
+    part('VP8X', Buffer.from([2, 0, 0, 0, 0, 0, 0, 0, 0, 0])),
+    part('ANIM', Buffer.alloc(6)),
+    ...Array(frames).fill(part('ANMF', Buffer.alloc(16))),
+  ]);
+  return part('RIFF', content);
+};
 const CLEAN = { sexual: 0.01, disturbing: [0.01, 0.01, 0.98] };
 
 /** What lies on the server, what was asked for, and what the models were given. */
@@ -275,12 +290,24 @@ test('an animation with a frame that cannot be decoded stays hidden', async () =
   deleted();
 });
 
-test('Android cannot decode single frames, so animations stay hidden there', async () => {
+test('Android looks at the frames of a GIF and a WebP', async () => {
   jest.replaceProperty(Platform, 'OS', 'android');
   await theirs({ 'a.gif': gif(2) }, {}, GIF);
-  await screen.findByTestId('reveal-media');
-  await act(async () => new Promise((done) => setTimeout(done, 300)));
-  expect(asked).toEqual([]);
+  expect(await screen.findByTestId('picture-a.gif')).toBeTruthy();
+  await theirs({ 'b.webp': webp(3) }, {}, { mime_type: 'image/webp' });
+  expect(await screen.findByTestId('picture-b.webp')).toBeTruthy();
+  expect(frames).toEqual([
+    [0, 2, 1, 1],
+    [1, 2, 1, 1],
+    [0, 3, 1, 1],
+    [1, 3, 1, 1],
+    [2, 3, 1, 1],
+  ]);
+  deleted();
+});
+
+test('Android cannot decode the frames of a moving PNG, so it stays hidden there', async () => {
+  jest.replaceProperty(Platform, 'OS', 'android');
   const size = '\0\0\0\x01';
   const frameControl = chunk('fcTL', `${size}${size}${size}\0\0\0\0\0\0\0\0`.padEnd(26, '\0'));
   const moving = Buffer.concat([

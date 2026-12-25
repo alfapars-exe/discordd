@@ -8,7 +8,7 @@ export interface Spec extends TurboModule {
   readonly classify: (path: string) => Promise<Answer>;
   /**
    * The same about one frame of an animation, as it is seen then. It fails if the file
-   * does not hold exactly `frameCount` frames of this size. Always fails on Android.
+   * does not hold exactly `frameCount` frames of this size. Android: only GIF and WebP.
    */
   readonly classifyFrame: (
     path: string,

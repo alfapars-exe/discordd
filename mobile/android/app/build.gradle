@@ -109,6 +109,8 @@ dependencies {
     // Moving pictures; the same version as the fresco of react-native itself.
     implementation("com.facebook.fresco:animated-gif:3.9.0")
     implementation("com.facebook.fresco:animated-webp:3.9.0")
+    // Comes with those two anyway; Classifier.kt puts together single frames with it.
+    implementation("com.facebook.fresco:animated-base:3.9.0")
     implementation("com.facebook.fresco:webpsupport:3.9.0")
     // Looks at pictures on the phone (Classifier.kt); the same version as the web's.
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.30.0")

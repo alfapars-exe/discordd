@@ -11,6 +11,17 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import android.os.SystemClock
+import com.facebook.animated.gif.GifImage
+import com.facebook.animated.webp.WebPImage
+import com.facebook.common.references.CloseableReference
+import com.facebook.drawee.backends.pipeline.Fresco
+import com.facebook.imagepipeline.animated.base.AnimatedImage
+import com.facebook.imagepipeline.animated.base.AnimatedImageFrame
+import com.facebook.imagepipeline.animated.base.AnimatedImageResult
+import com.facebook.imagepipeline.animated.impl.AnimatedDrawableBackendImpl
+import com.facebook.imagepipeline.animated.impl.AnimatedImageCompositor
+import com.facebook.imagepipeline.animated.util.AnimatedDrawableUtil
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -37,7 +48,6 @@ class Classifier(private val context: ReactApplicationContext) : NativeClassifie
   override fun classify(path: String, promise: Promise) =
     answer(promise) { look(decode(File(path))) }
 
-  /** No decoder since Android 7 gives an exact frame of an animation. */
   override fun classifyFrame(
     path: String,
     index: Double,
@@ -45,7 +55,78 @@ class Classifier(private val context: ReactApplicationContext) : NativeClassifie
     width: Double,
     height: Double,
     promise: Promise,
-  ) = promise.reject("E_PICTURE", "Animations cannot be classified")
+  ) =
+    answer(promise) {
+      val image = animation(File(path))
+      val picture =
+        try {
+          require(image.frameCount == frameCount.toInt())
+          require(image.width == width.toInt() && image.height == height.toInt())
+          require(image.width.toLong() * image.height <= MOST_PIXELS)
+          frame(image, index.toInt())
+        } finally {
+          image.dispose()
+        }
+      look(picture)
+    }
+
+  /** The decoders that also show animations in the app. */
+  private fun animation(file: File): AnimatedImage {
+    require(file.length() <= MOST_BYTES && Fresco.hasBeenInitialized())
+    val bytes = file.readBytes()
+    return if (bytes.size > 4 && String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF") {
+      WebPImage.createFromByteArray(bytes, null)
+    } else {
+      GifImage.createFromByteArray(bytes)
+    }
+  }
+
+  /** A frame with what earlier ones leave of it. */
+  private fun frame(image: AnimatedImage, index: Int): Bitmap {
+    if (image is GifImage) requireDecoded(image, index)
+    val end = SystemClock.elapsedRealtime() + MOST_TIME
+    val steps =
+      object : AnimatedImageCompositor.Callback {
+        override fun onIntermediateResult(frameNumber: Int, bitmap: Bitmap) =
+          check(SystemClock.elapsedRealtime() < end)
+
+        override fun getCachedBitmap(frameNumber: Int): CloseableReference<Bitmap>? = null
+      }
+    val all = AnimatedImageResult.forAnimatedImage(image)
+    val frames = AnimatedDrawableBackendImpl(AnimatedDrawableUtil(), all, null, false)
+    val picture = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
+    try {
+      AnimatedImageCompositor(frames, false, steps).renderFrame(index, picture)
+      return picture
+    } catch (error: Throwable) {
+      picture.recycle()
+      throw error
+    } finally {
+      frames.dropCaches()
+    }
+  }
+
+  /** The GIF decoder is silent about a broken frame, but then it draws nothing at all. */
+  private fun requireDecoded(image: GifImage, index: Int) {
+    val frame: AnimatedImageFrame = image.getFrame(index)
+    try {
+      val alone = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+      try {
+        frame.renderFrame(alone.width, alone.height, alone)
+        val row = IntArray(alone.width)
+        require(
+          (0 until alone.height).any { y ->
+            alone.getPixels(row, 0, alone.width, 0, y, alone.width, 1)
+            row.any { it != 0 }
+          }
+        )
+      } finally {
+        alone.recycle()
+      }
+    } finally {
+      frame.dispose()
+    }
+  }
 
   override fun videoInfo(path: String, promise: Promise) =
     answer(promise) {
@@ -215,5 +296,7 @@ class Classifier(private val context: ReactApplicationContext) : NativeClassifie
   private companion object {
     const val MOST_BYTES = 12 * 1024 * 1024
     const val MOST_PIXELS = 4_000_000
+    /** In milliseconds; nobody waits for a frame any longer. */
+    const val MOST_TIME = 30_000L
   }
 }
