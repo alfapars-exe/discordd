@@ -65,6 +65,8 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [dev-dependencies]
+# For examples/test_source.rs.
+windows = { version = "0.62.2", features = ["Win32_UI_HiDpi"] }
 tokio = { version = "1.54", features = ["io-util", "net", "test-util"] }
 
 [profile.release]
