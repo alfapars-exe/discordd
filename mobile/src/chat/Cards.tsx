@@ -10,11 +10,13 @@ import { Button } from '../ui/controls';
 import { radius, space, themed } from '../ui/theme';
 import { useLoad } from '../ui/useLoad';
 import { useOpenLink } from './links';
+import { useLook } from './look';
 import { Viewer } from './Viewer';
 
 /** An invite to a server; joining happens on its own page. */
 export function InviteCard({ code }: { code: string }) {
   const styles = useStyles();
+  const { alwaysUnderlineLinks } = useLook();
   const { t } = useTranslation('servers');
   const navigation = useNavigation();
   const { data } = useLoad(useCallback(() => getInvitePreview(code), [code]));
@@ -28,7 +30,9 @@ export function InviteCard({ code }: { code: string }) {
           square
         />
         <View style={styles.grow}>
-          <Text style={styles.title}>{data?.server_name ?? t('inviteFriends')}</Text>
+          <Text style={[styles.title, alwaysUnderlineLinks && styles.underlined]}>
+            {data?.server_name ?? t('inviteFriends')}
+          </Text>
           {!!data && (
             <Text style={styles.note}>{t('memberCount', { count: data.member_count })}</Text>
           )}
@@ -49,6 +53,7 @@ const known = new Map<string, LinkPreview | null>();
 export function LinkCard({ url, onLongPress }: { url: string; onLongPress: () => void }) {
   const styles = useStyles();
   const openLink = useOpenLink();
+  const { alwaysUnderlineLinks } = useLook();
   const [preview, setPreview] = useState(known.get(url));
   const [large, setLarge] = useState(false);
   const [broken, setBroken] = useState(false);
@@ -79,7 +84,7 @@ export function LinkCard({ url, onLongPress }: { url: string; onLongPress: () =>
       >
         {!!preview.site_name && <Text style={styles.note}>{preview.site_name}</Text>}
         {!!preview.title && (
-          <Text numberOfLines={2} style={styles.title}>
+          <Text numberOfLines={2} style={[styles.title, alwaysUnderlineLinks && styles.underlined]}>
             {preview.title}
           </Text>
         )}
@@ -128,6 +133,7 @@ const useStyles = themed((theme) => ({
   grow: { flex: 1 },
   words: { gap: space[1] },
   title: { color: theme.title, fontSize: 15, fontWeight: '700' },
+  underlined: { textDecorationLine: 'underline' },
   note: { color: theme.muted, fontSize: 13 },
   picture: { height: 150, borderRadius: radius.control },
 }));

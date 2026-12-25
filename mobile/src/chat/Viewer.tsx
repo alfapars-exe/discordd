@@ -19,12 +19,16 @@ import { useToastStore } from '../../../client/src/stores/toastStore';
 import { IconButton, Row } from '../ui/controls';
 import type { IconName } from '../ui/Icon';
 import { space, themed, useTheme } from '../ui/theme';
+import { StillGif } from './Expression';
 import { useOpenLink } from './links';
+import { useLook } from './look';
 
 export type ViewerPicture = {
   key: string;
   name: string;
   source?: ImageURISource;
+  /** A GIF, which waits for a tap where the reader does not let it play. */
+  moves?: boolean;
   /** For a picture that has to be fetched or decrypted once it is looked at. */
   open?: () => Promise<ImageURISource>;
   /** Called with what `open` gave once it is no longer needed. */
@@ -54,16 +58,22 @@ export function Viewer({ pictures, start = 0, detail, onForward, onClose }: Prop
   const openLink = useOpenLink();
   const [at, setAt] = useState(start);
   const [menu, setMenu] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const picture = pictures[Math.min(at, pictures.length - 1)];
   if (!picture) return null;
   const { link, save } = picture;
   const go = (step: number) =>
     setAt((now) => Math.min(pictures.length - 1, Math.max(0, now + step)));
 
-  const forward = () => {
+  // Only forwarding hides the viewer; whoever closes it takes it away.
+  const left = () => {
     onClose();
-    // iOS shows no second modal while the first is still fading away.
-    if (onForward) setTimeout(onForward, Platform.OS === 'ios' ? 400 : 0);
+    onForward?.();
+  };
+  const forward = () => {
+    // iOS shows no second modal before the first is gone, and is the only one to say when.
+    if (Platform.OS === 'ios') setLeaving(true);
+    else left();
   };
   const copy = async (text: string) => {
     const { addToast } = useToastStore.getState();
@@ -112,7 +122,13 @@ export function Viewer({ pictures, start = 0, detail, onForward, onClose }: Prop
   ];
 
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
+    <Modal
+      visible={!leaving}
+      transparent
+      animationType="fade"
+      onRequestClose={onClose}
+      onDismiss={left}
+    >
       <View
         accessibilityViewIsModal
         accessibilityLabel={t('imagePreview')}
@@ -205,6 +221,8 @@ function Zoomable({
   const { t } = useTranslation('chat');
   const { width, height } = useWindowDimensions();
   const [source, setSource] = useState(picture.source);
+  const { playsGifs } = useLook();
+  const [started, setStarted] = useState(false);
   const [failed, setFailed] = useState(false);
   const [zoom] = useState(() => ({
     scale: new Animated.Value(1),
@@ -281,6 +299,8 @@ function Zoomable({
 
   if (failed) return <Text style={[styles.detail, styles.failed]}>{t('lightboxImageFailed')}</Text>;
   if (!source) return <ActivityIndicator color={theme.primary} style={styles.grow} />;
+  if (picture.moves && !playsGifs && !started)
+    return <StillGif name={picture.name} onPress={() => setStarted(true)} style={styles.grow} />;
   return (
     <View
       {...hands.panHandlers}

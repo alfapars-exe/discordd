@@ -18,7 +18,7 @@ import { Sheet } from '../ui/Sheet';
 import { space, themed } from '../ui/theme';
 import { Conversation } from './Conversation';
 import { useCanStartThread } from './MessageMenu';
-import { readInThread, unreadOnOpen } from './unread';
+import { unreadOnOpen } from './unread';
 import { useChannel } from './useChannel';
 import { useOpenMessage } from './openMessage';
 
@@ -36,11 +36,8 @@ export function ChatScreen({ navigation, route }: NativeStackScreenProps<Routes,
   );
   const [unread] = useState(() => unreadOnOpen(channelId));
   const onRead = useCallback(
-    (messageId: string) =>
-      isThread
-        ? readInThread(channelId, messageId)
-        : useReadStateStore.getState().markAsRead(channelId, messageId),
-    [channelId, isThread],
+    (messageId: string) => useReadStateStore.getState().markAsRead(channelId, messageId),
+    [channelId],
   );
   useEffect(() => {
     if (readable) void usePinStore.getState().fetchPins(channelId, serverId);

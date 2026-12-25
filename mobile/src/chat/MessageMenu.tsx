@@ -26,7 +26,9 @@ import { useSavedStore } from '../../../client/src/stores/savedStore';
 import { useThreadStore } from '../../../client/src/stores/threadStore';
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import { copyToClipboard } from '../../../client/src/utils/constants';
+import { speakMessage, supportsTextToSpeech } from '../../../client/src/utils/textToSpeech';
 import { memberName } from '../people/names';
+import '../preferences/speech';
 import { ReportSheet } from '../people/ReportSheet';
 import type { IconName } from '../ui/Icon';
 import { Menu, type MenuItem } from '../ui/Menu';
@@ -67,6 +69,7 @@ const icons: Partial<Record<MessageActionID, IconName>> = {
   pin: 'pin',
   edit: 'edit',
   delete: 'trash',
+  speak: 'speaker',
   'copy-id': 'hash',
 };
 
@@ -136,7 +139,7 @@ function Open({ acting, setActing, onEdit, actions = {} }: Props & { acting: Act
       forward: t('forwardMessage'),
       thread: t('threadAction'),
       copy: t('copyMessage'),
-      speak: '',
+      speak: t('common:shortcutMessageSpeak'),
       'copy-link': t('copyMessageLink'),
       save: t(isSaved ? 'saved:unsave' : 'saved:save'),
       'mark-unread': t('markUnread'),
@@ -164,7 +167,10 @@ function Open({ acting, setActing, onEdit, actions = {} }: Props & { acting: Act
     onForward: () => show('forward'),
     onThread: () => show('thread'),
     onCopy: () => copy(message.content!, undefined, t('common:shortcutCopyFailed')),
-    onSpeak: () => {},
+    onSpeak: () => {
+      if (!speakMessage(memberName(message.author), message.content))
+        addToast('error', t('common:shortcutSpeechUnavailable'));
+    },
     onCopyLink: () =>
       copy(
         messageLink(
@@ -189,9 +195,13 @@ function Open({ acting, setActing, onEdit, actions = {} }: Props & { acting: Act
     onCopyID: () => copy(message.id, undefined, t('common:shortcutCopyFailed')),
   });
 
+  // Everyone in a DM may pin, but only the author may delete.
+  const refused = mode === 'dm' && message.user_id !== userId ? 'delete' : undefined;
   const items: MenuItem[] = all
-    // Nothing on the phone can read a message aloud yet.
-    .filter(({ id }) => id !== 'speak' && actions[id] !== false)
+    .filter(
+      ({ id }) =>
+        (id !== 'speak' || supportsTextToSpeech()) && id !== refused && actions[id] !== false,
+    )
     .map((action) => {
       const own = actions[action.id];
       return {

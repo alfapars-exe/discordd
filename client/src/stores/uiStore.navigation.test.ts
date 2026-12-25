@@ -22,12 +22,17 @@ vi.mock("./dmStore", () => ({ useDMStore: { getState: () => fixture.dm } }));
 vi.mock("./mobileStore", () => ({ useMobileStore: { getState: () => fixture.mobile } }));
 vi.mock("./voiceStore", () => ({ useVoiceStore: { getState: () => fixture.voice } }));
 
+import type { Channel } from "../types";
+import { publishAuthOwnerChange } from "../api/authSessionEvents";
+import { useThreadStore } from "./threadStore";
 import { HOME_DESTINATION, useUIStore } from "./uiStore";
 const one = { serverId: "s1", serverName: "One", serverIconUrl: null };
 const two = { serverId: "s2", serverName: "Two", serverIconUrl: null };
 
 beforeEach(() => {
   vi.clearAllMocks();
+  publishAuthOwnerChange(null);
+  publishAuthOwnerChange("me");
   fixture.enabled = true;
   fixture.servers.activeServerId = "s1";
   fixture.servers.setActiveServer.mockImplementation((id: string) => { fixture.servers.activeServerId = id; });
@@ -35,6 +40,24 @@ beforeEach(() => {
 });
 
 describe("single destination navigation", () => {
+  it("opens a known thread of a visible channel and returns to it, but no unknown or orphaned one", () => {
+    const thread = { id: "t", name: "Topic", type: "thread" as const, parent_channel_id: "a" } as Channel;
+    useThreadStore.getState().remember(thread, "s1");
+    useThreadStore.getState().remember({ ...thread, id: "orphan", parent_channel_id: "gone" }, "s1");
+    useUIStore.getState().openTab("t", "text", "Topic", one);
+    expect(useUIStore.getState().destination).toMatchObject({ type: "text", channelId: "t" });
+    expect(fixture.channels.selectChannel).toHaveBeenLastCalledWith("t");
+    useUIStore.getState().navigate(HOME_DESTINATION);
+    useUIStore.getState().openServer("s1");
+    expect(useUIStore.getState().destination.channelId).toBe("t");
+    for (const id of ["orphan", "unknown"]) {
+      useUIStore.getState().openTab(id, "text", id, one);
+      expect(useUIStore.getState().destination.type).toBe("server-home");
+    }
+    useUIStore.getState().openTab("t", "text", "Topic", two);
+    expect(useUIStore.getState().destination.type).toBe("server-home");
+  });
+
   it("opens a cross-server conversation without creating tabs and marks only that text channel read", () => {
     useUIStore.getState().openTab("b", "text", "B", two);
     expect(fixture.servers.setActiveServer).toHaveBeenCalledWith("s2");

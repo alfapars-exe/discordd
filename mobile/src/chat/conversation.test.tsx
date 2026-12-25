@@ -4,13 +4,17 @@ import { NavigationContainer } from '@react-navigation/native';
 import { HeaderHeightContext } from '@react-navigation/elements';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { ChatContext, type ChatContextValue } from '../../../client/src/hooks/useChatContext';
+import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useComposerDraftStore } from '../../../client/src/stores/composerDraftStore';
 import { message, user } from '../../test/app';
 import { Conversation } from './Conversation';
 
 jest.mock('../Session', () => ({ useSocket: () => ({ connectionStatus: 'connected' }) }));
 
-afterEach(() => useComposerDraftStore.setState({ drafts: {} }));
+afterEach(() => {
+  useComposerDraftStore.setState({ drafts: {} });
+  useAuthStore.setState({ user: null });
+});
 
 const chat = (more: Partial<ChatContextValue>): ChatContextValue => ({
   mode: 'dm',
@@ -42,7 +46,7 @@ const chat = (more: Partial<ChatContextValue>): ChatContextValue => ({
   canSend: true,
   canManageMessages: false,
   showRoleColors: false,
-  members: [user as never],
+  members: [{ ...user, roles: [] } as never],
   ...more,
 });
 const show = (value: ChatContextValue, more: object = {}) =>
@@ -88,4 +92,26 @@ test('a notice takes the place of the composer; a jump is cleared once made', as
   expect(onRead).not.toHaveBeenCalled();
   await fireEvent.press(screen.getByTestId('jump-to-present'));
   expect(value.jumpToPresent).toHaveBeenCalled();
+});
+
+test('in a DM only own messages can be deleted, though everyone may pin', async () => {
+  useAuthStore.setState({ user: user as never });
+  const theirs = { ...message('m2', 'naber'), user_id: 'u2' };
+  await show(
+    chat({ canManageMessages: true, messages: [message('m1', 'selam'), theirs] as never }),
+  );
+  await fireEvent(await screen.findByTestId('message-row-m2'), 'longPress');
+  expect(await screen.findByTestId('message-pin')).toBeTruthy();
+  expect(screen.queryByTestId('message-delete')).toBeNull();
+  await fireEvent.press(screen.getByTestId('message-reply'));
+  await fireEvent(screen.getByTestId('message-row-m1'), 'longPress');
+  expect(await screen.findByTestId('message-delete')).toBeTruthy();
+});
+
+test('an encrypted message whose version is gone says so', async () => {
+  const sealed = { ...message('m1', ''), content: null, encryption_version: 1 };
+  const outdated = { ...sealed, id: 'm2', decryption_error: 'version_unavailable' };
+  await show(chat({ messages: [sealed, outdated] as never }));
+  expect(await screen.findByText('Şifreli mesaj bu cihazda kullanılamıyor')).toBeTruthy();
+  expect(screen.getByText(/^Şifreli mesajın bu sürümü bu cihazda açılamıyor/)).toBeTruthy();
 });

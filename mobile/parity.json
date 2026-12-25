@@ -56,7 +56,8 @@
       "done": "shell.test.tsx: one page at a time: the bar changes places, back returns to where one was"
     },
     "p1.drafts": {
-      "area": "shared"
+      "area": "shared",
+      "done": "chat/flows.test.tsx: a message still on its way leaves the draft of another channel alone"
     },
     "p1.channel-header": {
       "area": "servers"
@@ -194,59 +195,75 @@
       "done": "account/people.test.tsx: unblocks someone, and keeps them listed while that fails"
     },
     "p4.reply": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/messages.test.tsx: a reply names its message, goes with the next one, and a failed one stays"
     },
     "p4.reactions": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/messages.test.tsx: reactions are added from the menu and taken back with a press"
     },
     "p4.bookmark": {
       "area": "inbox",
       "done": "inbox/inbox.test.tsx: saved messages keep a note, open their source and can be taken off"
     },
     "p4.edit": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/messages.test.tsx: own messages are edited and deleted, others only by who may"
     },
     "p4.delete": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/messages.test.tsx: own messages are edited and deleted, others only by who may"
     },
     "p4.pin": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/messages.test.tsx: a moderator pins, saves and copies the id; the pin is on the pins page"
     },
     "p4.copy-text": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/actions.test.tsx: %s of a message goes to the clipboard"
     },
     "p4.copy-id": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/actions.test.tsx: %s of a message goes to the clipboard"
     },
     "p4.menu": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/conversation.test.tsx: a conversation without a server hides, replaces and sends through its context"
     },
     "p4.forward": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a message is forwarded to another channel; a refusal says so and stays open"
     },
     "p4.forward-e2ee": {
       "area": "chat"
     },
     "p4.thread": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a thread starts from a message, opens, and is read-only once archived"
     },
     "p4.thread-lifecycle": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/actions.test.tsx: a thread is archived and opened again; a refusal changes nothing"
     },
     "p4.reminder": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a reminder is set and a message is reported"
     },
     "p4.unread": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/messages.test.tsx: reading waits for the newest message, and marking unread is not undone"
     },
     "p4.copy-link": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/actions.test.tsx: %s of a message goes to the clipboard"
     },
     "p4.report": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a reminder is set and a message is reported"
     },
     "p4.apps-entry": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a bot is asked to act on a message"
     },
     "p4.group-create": {
       "area": "dm",
@@ -292,28 +309,34 @@
       "done": "servers/invites.test.tsx: another limit or channel makes another link, with a warning for a private channel"
     },
     "p4.media-open": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: the pictures of a message open as a gallery, a video plays in its place"
     },
     "p4.media-download": {
       "area": "chat"
     },
     "p4.media-close": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/actions.test.tsx: a picture shows who sent it and when, is saved, and closes"
     },
     "p4.media-author": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/actions.test.tsx: a picture shows who sent it and when, is saved, and closes"
     },
     "p4.media-zoom": {
       "area": "chat"
     },
     "p4.media-gallery": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: the pictures of a message open as a gallery, a video plays in its place"
     },
     "p4.media-forward": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: the pictures of a message open as a gallery, a video plays in its place"
     },
     "p4.media-menu": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: the pictures of a message open as a gallery, a video plays in its place"
     },
     "p5.profile-fields": {
       "area": "account",
@@ -510,7 +533,8 @@
       "done": "preferences/chatLook.test.tsx: messages of channels and private conversations have the chosen text size"
     },
     "p7.underline-links": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: links in the text and on cards are underlined when that is chosen"
     },
     "p7.display-name-styles": {
       "area": "preferences",
@@ -548,7 +572,8 @@
       "done": "ui/theme.test.tsx: what is on screen follows the theme, contrast and saturation"
     },
     "p7.role-colors": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: names, mentions and shields have the colour of a role only when names may"
     },
     "p7.official-messages": {
       "area": "preferences",
@@ -571,14 +596,16 @@
       "done": "ui/shell.test.tsx: notices stay at least as long as chosen, and longer ones are not cut short"
     },
     "p7.gif-playback": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: GIFs wait for a tap in messages and in the viewer unless they may play"
     },
     "p7.emoji-animation": {
       "area": "preferences",
       "done": "preferences/chatLook.test.tsx: moving emoji stand still in messages and reactions when that is chosen"
     },
     "p7.sticker-animation": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: a sticker moves always, when touched or never"
     },
     "p7.speech-rate": {
       "area": "preferences",
@@ -596,7 +623,8 @@
       "done": "preferences/look.test.tsx: the language changes only once the server has taken it"
     },
     "p7.time-format": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: times of messages and of found ones follow the chosen clock"
     },
     "p8.autostart": {
       "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
@@ -653,7 +681,8 @@
       "done": "preferences/games.test.tsx: linked games: one is allowed, silenced and removed"
     },
     "p8.app-invoke": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a bot is asked to act on a message"
     },
     "p8.test-mode": {
       "area": "preferences",

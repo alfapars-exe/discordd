@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Image, Pressable, Text } from 'react-native';
+import { Image, Pressable, Text, type StyleProp, type ViewStyle } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import {
   emojiAnimatedUrl,
@@ -62,8 +62,8 @@ export function Sticker({
     return <Text style={styles.name}>{t('stickerFallback', { name: sticker.name })}</Text>;
   const moves =
     sticker.animated &&
-    !look.still &&
-    (look.stickerAnimation === 'always' || (look.stickerAnimation === 'interaction' && touched));
+    look.stickerAnimation !== 'never' &&
+    (touched || (look.stickerAnimation === 'always' && !look.still));
   return (
     <Pressable
       accessibilityRole="imagebutton"
@@ -87,10 +87,10 @@ export function Sticker({
 export function Gif({ url, onLongPress }: { url: string; onLongPress?: () => void }) {
   const styles = useStyles();
   const { t } = useTranslation('chat');
-  const { still, autoplayGifs } = useLook();
+  const { playsGifs } = useLook();
   const [started, setStarted] = useState(false);
   const [ratio, setRatio] = useState(4 / 3);
-  const plays = started || (autoplayGifs && !still);
+  const plays = started || playsGifs;
   return (
     <Pressable
       accessibilityRole="imagebutton"
@@ -117,6 +117,34 @@ export function Gif({ url, onLongPress }: { url: string; onLongPress?: () => voi
   );
 }
 
+/** Stands for a GIF that waits for a tap: the phone cannot show one without playing it. */
+export function StillGif({
+  name,
+  onPress,
+  onLongPress,
+  style,
+}: {
+  name: string;
+  onPress: () => void;
+  onLongPress?: () => void;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const styles = useStyles();
+  const { t } = useTranslation('chat');
+  return (
+    <Pressable
+      accessibilityRole="imagebutton"
+      accessibilityLabel={name}
+      onPress={onPress}
+      onLongPress={onLongPress}
+      style={[styles.still, style]}
+      testID={`still-${name}`}
+    >
+      <Text style={styles.label}>{t('gif')}</Text>
+    </Pressable>
+  );
+}
+
 const useStyles = themed((theme) => ({
   name: { color: theme.muted },
   gif: {
@@ -129,6 +157,7 @@ const useStyles = themed((theme) => ({
     borderRadius: radius.control,
     backgroundColor: theme.field,
   },
+  still: { minHeight: 80, justifyContent: 'center', backgroundColor: theme.field },
   fill: { width: '100%', height: '100%' },
   label: { color: theme.title, fontWeight: '800', textAlign: 'center' },
 }));

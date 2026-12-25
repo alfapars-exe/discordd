@@ -35,6 +35,8 @@ vi.mock("../../crypto/channelEncryption", () => ({ decryptChannelMessage: state.
 vi.mock("../../crypto/keyStorage", () => ({ cacheDecryptedMessage: state.cache }));
 vi.mock("../../utils/sounds", () => ({ playNotificationSound: state.sound }));
 vi.mock("../../utils/notifications", () => ({ showNotification: vi.fn() }));
+import { renderHook } from "@testing-library/react";
+import { useNewestBeingRead } from "../useNewestBeingRead";
 import { handleChannelEvent } from "./channelEventHandlers";
 
 beforeEach(() => {
@@ -119,6 +121,19 @@ describe("single-view unread routing", () => {
     expect(state.markAsRead).toHaveBeenCalledWith("visible", "m");
     expect(state.incrementUnread).not.toHaveBeenCalled();
     expect(state.sound).not.toHaveBeenCalled();
+  });
+
+  it("counts a message the open channel does not show, until it is shown", async () => {
+    const view = renderHook(({ shown }) => useNewestBeingRead("visible", shown), { initialProps: { shown: false } });
+    await handleChannelEvent({ op: "message_create", d: { id: "m", channel_id: "visible", user_id: "other", author: { id: "other" } } } as WSMessage);
+    expect(state.markAsRead).not.toHaveBeenCalled();
+    expect(state.incrementUnread).toHaveBeenCalledExactlyOnceWith("visible");
+    view.rerender({ shown: true });
+    expect(state.markAsRead).toHaveBeenCalledExactlyOnceWith("visible", "m");
+    view.rerender({ shown: false });
+    view.rerender({ shown: true });
+    expect(state.markAsRead).toHaveBeenCalledOnce();
+    view.unmount();
   });
 
   it("does not move the read cursor for an older replay or an open historical window", async () => {

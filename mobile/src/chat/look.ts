@@ -14,6 +14,8 @@ export function useLook() {
   return {
     ...choices,
     still,
+    /** Whether a GIF plays by itself. */
+    playsGifs: choices.autoplayGifs && !still,
     text: { fontSize: size, lineHeight: Math.round(size * 1.45) },
     size,
     gap: space[1] * spread[density],

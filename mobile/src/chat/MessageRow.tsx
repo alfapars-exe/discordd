@@ -12,6 +12,12 @@ import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
 import { useThreadStore } from '../../../client/src/stores/threadStore';
 import { formatMessageTime } from '../../../client/src/utils/dateFormat';
 import { plainPreview } from '../../../client/src/utils/expressionTokens';
+import { collectExpressionMedia } from '../../../client/src/utils/expressionMedia';
+import {
+  getHighestRoleColor,
+  getMessagePreviewUrls,
+  getRoleType,
+} from '../../../client/src/utils/messagePatterns';
 import { FramedAvatar, StyledName } from '../account/cosmetics/art';
 import { Preview } from '../inbox/Preview';
 import { BadgePill } from '../people/Badges';
@@ -21,7 +27,6 @@ import { Icon } from '../ui/Icon';
 import { radius, space, target, themed, useTheme } from '../ui/theme';
 import { Attachments, hasPictures } from './Attachments';
 import { LinkCard } from './Cards';
-import { hasExpressions, previewLinks, roleColor, roleType } from './expressions';
 import { useLook } from './look';
 import { useMediaGate } from './media';
 import { useCanStartThread, type Acting } from './MessageMenu';
@@ -57,7 +62,8 @@ export const MessageRow = memo(function Row(props: Props) {
   const unreadable = useE2EEStore((s) =>
     s.decryptionErrors.some((error) => error.messageId === message.id),
   );
-  const locked = message.encryption_version === 1 && message.content === null;
+  const outdated = message.decryption_error === 'version_unavailable';
+  const locked = outdated || (message.encryption_version === 1 && message.content === null);
   const hidden = spam.hidden || spam.pending || ignored.hidden;
   const readable = !hidden && !unreadable && !locked;
   const me = members.find((one) => one.id === userId);
@@ -107,7 +113,7 @@ export const MessageRow = memo(function Row(props: Props) {
             <Text style={styles.note}>{t('pinnedMessages')}</Text>
           </View>
         )}
-        {unreadable ? (
+        {unreadable && !outdated ? (
           <Text {...spoken} style={styles.locked}>
             {t('e2ee:decryptionError')}
           </Text>
@@ -136,7 +142,11 @@ export const MessageRow = memo(function Row(props: Props) {
           />
         ) : locked ? (
           <Text {...spoken} style={styles.locked}>
-            {t('common:encryptedMessageUnavailable')}
+            {t(
+              outdated
+                ? 'common:encryptedMessageVersionUnavailable'
+                : 'common:encryptedMessageUnavailable',
+            )}
           </Text>
         ) : null}
         {!hidden && <Contents message={message} readable={readable} act={act} />}
@@ -158,8 +168,10 @@ function Contents({
   const { t } = useTranslation('chat');
   const gate = useMediaGate(message);
   const text = readable ? message.content ?? '' : '';
-  const links = previewLinks(text);
-  const waiting = !gate.shown && (hasPictures(message) || hasExpressions(text) || !!links.length);
+  const links = getMessagePreviewUrls(text);
+  const waiting =
+    !gate.shown &&
+    (hasPictures(message) || !!collectExpressionMedia(text).length || !!links.length);
   const menu = () => act('menu');
   return (
     <>
@@ -251,8 +263,8 @@ function Header({ message, spoken }: { message: ChatMessage; spoken: object }) {
   const cosmetics = useUserCosmetics(message.user_id, serverId ?? null);
   const badges = useUserBadges(message.user_id);
   const member = showRoleColors ? members.find((one) => one.id === message.user_id) : undefined;
-  const color = look.color(roleColor(member));
-  const role = roleType(member);
+  const color = look.color(getHighestRoleColor(member));
+  const role = getRoleType(member);
   const named = look.roleColorMode === 'names' && color ? { color } : undefined;
   return (
     <View style={styles.head}>
@@ -266,7 +278,7 @@ function Header({ message, spoken }: { message: ChatMessage; spoken: object }) {
           style={{ ...styles.author, ...named }}
         />
       </Text>
-      {role && <Icon name="shield" size={13} color={color} />}
+      {role && <Icon name="shield" size={13} color={named?.color} />}
       {badges.map((held) => held.badge && <BadgePill key={held.id} badge={held.badge} />)}
       {author.is_bot && <Text style={styles.bot}>BOT</Text>}
       {message.application_id && !serverId && message.application_id !== message.user_id && (

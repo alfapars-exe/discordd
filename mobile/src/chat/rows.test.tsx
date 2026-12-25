@@ -75,7 +75,7 @@ test('a message that cannot be decrypted has nothing to copy, and its file is no
   expect(sent('POST', '/servers/s1/channels/c1/messages')).toHaveLength(0);
 });
 
-test('the page reads what came in the background once the app is in front again', async () => {
+test('nothing counts as read while the app is in the background', async () => {
   let change: (state: 'active' | 'background') => void = () => {};
   jest.spyOn(AppState, 'addEventListener').mockImplementation((_, listener) => {
     const before = change;
@@ -94,8 +94,8 @@ test('the page reads what came in the background once the app is in front again'
   });
   await push('message_create', byBora('m2', 'geç geldi'));
   expect(await screen.findByText('geç geldi')).toBeTruthy();
-  const own = () => read.mock.calls.filter(([, id]) => id === 'm2').length;
-  const before = own();
+  expect(read).not.toHaveBeenCalled();
+  expect(useReadStateStore.getState().unreadCounts.c1).toBe(1);
   await act(async () => change('active'));
-  expect(own()).toBe(before + 1);
+  expect(read).toHaveBeenCalledWith('c1', 'm2');
 });

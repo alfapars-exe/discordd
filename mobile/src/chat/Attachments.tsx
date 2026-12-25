@@ -18,6 +18,7 @@ import { pathOfFile, pickedFile, saveFile, uriOf } from '../client/files';
 import { memberName } from '../people/names';
 import { Icon } from '../ui/Icon';
 import { radius, space, themed, useTheme } from '../ui/theme';
+import { StillGif } from './Expression';
 import { useLook } from './look';
 import { Viewer, type ViewerPicture } from './Viewer';
 
@@ -109,10 +110,13 @@ const opened = async ({ file, secret }: Shown) => ({
   uri: URL.createObjectURL(await decryptFile(file.file_url, secret!)),
 });
 
+const isGif = ({ type }: Shown) => type === 'image/gif';
+
 const inViewer = (shown: Shown, onSave: () => void): ViewerPicture => ({
   key: shown.file.id,
   name: shown.name,
   save: onSave,
+  moves: isGif(shown),
   ...(shown.secret
     ? { open: () => opened(shown), release: ({ uri }) => uri && URL.revokeObjectURL(uri) }
     : { source: assetSource(shown.file.file_url) }),
@@ -156,7 +160,8 @@ export async function fetchFile({
 function Picture({ shown, onOpen, onLongPress }: One) {
   const styles = useStyles();
   const { t } = useTranslation('e2ee');
-  const { showImageDescriptions } = useLook();
+  const { showImageDescriptions, playsGifs } = useLook();
+  const [started, setStarted] = useState(false);
   const { file, secret, name } = shown;
   const [own, setOwn] = useState<string>();
   const [failed, setFailed] = useState(false);
@@ -183,27 +188,37 @@ function Picture({ shown, onOpen, onLongPress }: One) {
   if (failed) return <Card shown={shown} note={secret && t('fileDecryptFailed')} />;
   const source = secret ? own && { uri: own } : assetSource(file.file_url);
   if (!source) return <Card shown={shown} note={t('decryptingFile')} />;
+  const waits = isGif(shown) && !playsGifs && !started;
   return (
     <>
-      <Pressable
-        accessibilityRole="imagebutton"
-        accessibilityLabel={name}
-        onPress={onOpen}
-        onLongPress={onLongPress}
-        testID={`picture-${name}`}
-      >
-        <Image
-          accessibilityIgnoresInvertColors
-          source={source}
-          resizeMode="contain"
-          style={[styles.picture, { aspectRatio: ratio }]}
-          onLoad={({ nativeEvent }) => {
-            const { width, height } = nativeEvent.source ?? {};
-            if (width && height) setRatio(Math.min(3, Math.max(0.6, width / height)));
-          }}
-          onError={() => setFailed(true)}
+      {waits ? (
+        <StillGif
+          name={name}
+          onPress={() => setStarted(true)}
+          onLongPress={onLongPress}
+          style={styles.picture}
         />
-      </Pressable>
+      ) : (
+        <Pressable
+          accessibilityRole="imagebutton"
+          accessibilityLabel={name}
+          onPress={onOpen}
+          onLongPress={onLongPress}
+          testID={`picture-${name}`}
+        >
+          <Image
+            accessibilityIgnoresInvertColors
+            source={source}
+            resizeMode="contain"
+            style={[styles.picture, { aspectRatio: ratio }]}
+            onLoad={({ nativeEvent }) => {
+              const { width, height } = nativeEvent.source ?? {};
+              if (width && height) setRatio(Math.min(3, Math.max(0.6, width / height)));
+            }}
+            onError={() => setFailed(true)}
+          />
+        </Pressable>
+      )}
       {showImageDescriptions && <Text style={styles.note}>{name}</Text>}
     </>
   );

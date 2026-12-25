@@ -14,6 +14,7 @@ import { useHeaderHeight } from '@react-navigation/elements';
 import { useTranslation } from 'react-i18next';
 import { useChatContext, type ChatMessage } from '../../../client/src/hooks/useChatContext';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
+import { useNewestBeingRead } from '../../../client/src/hooks/useNewestBeingRead';
 import { useSavedStore } from '../../../client/src/stores/savedStore';
 import { ConnectionBanner } from '../ui/ConnectionBanner';
 import { Icon } from '../ui/Icon';
@@ -86,13 +87,15 @@ export function Conversation({
   // Read is what was really on the screen: the last message, in front, with the app open.
   const focused = useIsFocused();
   const active = useAppActive();
+  const seen = atEnd && !hasMoreAfter && focused && active;
+  useNewestBeingRead(chat.mode === 'channel' ? chat.channelId : undefined, seen);
   const told = useRef<string>(undefined);
   useEffect(() => {
-    if (!newest || !atEnd || hasMoreAfter || !focused || !active) return;
+    if (!newest || !seen) return;
     if (told.current === newest) return;
     told.current = newest;
     onRead?.(newest);
-  }, [newest, atEnd, hasMoreAfter, focused, active, onRead]);
+  }, [newest, seen, onRead]);
 
   // A message asked for from a link, a search or a reply.
   useEffect(() => {

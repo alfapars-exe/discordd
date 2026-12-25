@@ -9,7 +9,7 @@ import {
   parseMessageRoute,
   type MessageLinkTarget,
 } from '../../../client/src/utils/messageLinks';
-import { INVITE } from './expressions';
+import { INVITE_REGEX } from '../../../client/src/utils/messagePatterns';
 import { useOpenMessage } from './openMessage';
 
 const home = SERVER_URL.replace(/\/+$/, '');
@@ -31,7 +31,7 @@ export function useOpenLink() {
   const { openAtDMMessage } = useOpenAtMessage();
   const openMessage = useOpenMessage();
   return (url: string) => {
-    const invite = INVITE.exec(url);
+    const invite = INVITE_REGEX.exec(url);
     if (invite) return navigation.navigate('Invite', { code: invite[1]! });
     const target = messageOf(url);
     if (target?.kind === 'channel')
