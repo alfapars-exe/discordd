@@ -4,6 +4,12 @@
  * Usage:
  *   node scripts/measure-windows-resources.cjs --label baseline-2.11.133 \
  *     --exe e2e/.tmp/baseline-2.11.133/HiChat.exe --rounds 3
+ *   node scripts/measure-windows-resources.cjs --shell tauri --label tauri \
+ *     --exe crates/desktop/target/bench/release/hichat-desktop.exe --dist client/dist
+ *
+ * The Tauri program is an optimised build that still takes a test identity:
+ *   cargo build --locked --release --target-dir target/bench \
+ *     --config profile.release.debug-assertions=true
  *
  * What it does, per round, against a synthetic API (scripts/bench/electron-mock.cjs):
  *   idle-home     app open, server list visible, nothing selected
@@ -48,6 +54,12 @@ if (!/^[a-z0-9.-]+$/.test(label || '')) throw Error('Use --label with lowercase 
 if (!fs.existsSync(exe)) throw Error(`Executable not found: ${exe}`);
 if (shell === 'electron' && fs.existsSync(path.join(path.dirname(exe), 'resources', 'app-update.yml'))) {
   throw Error('Remove resources/app-update.yml from the benchmark copy so the updater stays inert');
+}
+if (shell === 'tauri') {
+  if (!fs.existsSync(path.join(args.dist || '', 'index.html'))) throw Error('Use --dist with the client build');
+  if (!fs.readFileSync(exe).includes('HICHAT_DESKTOP_')) {
+    throw Error('Not a bench build: it would open the real profile. See the usage above.');
+  }
 }
 fs.mkdirSync(outDir, { recursive: true });
 
@@ -123,8 +135,12 @@ async function launch(profile) {
   const child = spawn(exe, [], {
     env: {
       ...process.env,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
-      WEBVIEW2_USER_DATA_FOLDER: profile,
+      // Read only by a build with debug assertions; any other build would use
+      // the installed app's own folders, so it is refused above.
+      HICHAT_DESKTOP_IDENTITY: `net.hichat.app.bench.${label}`,
+      HICHAT_DESKTOP_DATA: profile,
+      HICHAT_DESKTOP_DIST: path.resolve(args.dist),
+      HICHAT_DESKTOP_BROWSER_ARGS: `--remote-debugging-port=${port}`,
     },
     stdio: 'ignore',
     windowsHide: false,
@@ -141,7 +157,7 @@ async function launch(profile) {
     rootPid: child.pid,
     context,
     alive: () => child.exitCode === null,
-    mainWindow: () => findWindow(() => context.pages(), (u) => u.startsWith('http://tauri.localhost') || u.startsWith('tauri://')),
+    mainWindow: () => findWindow(() => context.pages(), (u) => u.startsWith('app://hichat/') && !u.includes('overlay')),
     metrics: async () => null,
     close: async () => { await browser.close().catch(() => {}); killTree(child.pid); },
   };
@@ -176,6 +192,8 @@ async function runRound(index) {
   const app = await launch(profile);
   try {
     const { rootPid } = app;
+    // The first page may still be about:blank, whose target closes.
+    await app.mainWindow();
     await installElectronMocks(app.context, { delayMs: 250, totalMessages: 1000 });
     // A single-instance lock collision would make the new process quit or
     // hand off to an already running HiChat. Refuse to measure in that case.
@@ -306,7 +324,8 @@ function summarize(roundsOut) {
       'Same machine also runs other software (including possibly another HiChat); only this tree is counted, but shared CPU/disk contention is not controlled',
       'Round 0 starts from an empty profile; later rounds reuse it (warm metadata)',
       'Electron: updater disabled by removing app-update.yml from the benchmark copy',
-      'Tauri spike: same renderer files, client in web mode (no desktop bridge, tray, PTT or overlay)',
+      'Tauri: optimised build with debug assertions on, which only a test identity needs',
+      'The overlay is not open in any scenario: it needs a game in front',
     ],
     summary: summarize(roundsOut),
     rounds: roundsOut,

@@ -1,0 +1,92 @@
+[package]
+name = "hichat-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "HiChat desktop shell for Windows (Tauri 2). Not yet a replacement for electron/."
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", default-features = false }
+
+[dependencies]
+# Default features off: no asset compression (assets are read from disk), no
+# runtime ACL changes, no Linux back ends.
+tauri = { version = "2.13.1", default-features = false, features = ["wry", "common-controls-v6", "custom-protocol", "tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2.5"
+uuid = { version = "1.29", features = ["v4"] }
+# Only Set-Cookie parsing; the jar itself is src/cookies.rs.
+cookie = "0.18"
+tokio = { version = "1.54", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+tokio-util = "0.7"
+flate2 = "1.1"
+regex = "1.13"
+# Default features include aws-lc-rs: they must stay off (same licence rule as
+# crates/server). The ring provider is installed in main.rs.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "gzip", "system-proxy"] }
+# Opens the move file and checks the signature of updates; rustls uses it too.
+ring = "0.17"
+# Already in the tree through tauri (MIT or Apache-2.0).
+semver = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+# The versions wry uses: the environment object is handed to it.
+webview2-com = "0.39.1"
+windows-core = "0.62"
+# Already in the tree through tauri (MIT or Apache-2.0): the picker's previews.
+png = "0.18"
+windows = { version = "0.62.2", features = [
+  "Data_Xml_Dom",
+  "Foundation",
+  "Foundation_Metadata",
+  "Graphics",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "UI_Notifications",
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_Media_Multimedia",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_DataExchange",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_Input",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_System_Variant",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# For examples/test_source.rs.
+windows = { version = "0.62.2", features = ["Win32_UI_HiDpi"] }
+tokio = { version = "1.54", features = ["io-util", "net", "test-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[workspace]

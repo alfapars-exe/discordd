@@ -1,0 +1,341 @@
+{
+  "label": "final-electron-1",
+  "shell": "electron",
+  "executable": "HiChat.exe",
+  "measuredAt": "2026-12-25T03:54:29.527Z",
+  "machine": {
+    "cpu": "AMD Ryzen 9 7950X3D 16-Core Processor          ",
+    "logicalCores": 32,
+    "totalMemGB": 95,
+    "os": "Windows_NT 10.0.26300"
+  },
+  "method": {
+    "scope": "process tree of the launched root PID (Win32_Process ParentProcessId walk); other processes excluded",
+    "memory": "PrivatePageCount (private committed) and WorkingSetSize (resident, includes shared pages), summed over the tree",
+    "cpu": "delta of summed Kernel+User time / wall time, percent of ONE logical core",
+    "settleMs": 20000,
+    "sampleMs": 60000,
+    "intervalMs": 5000,
+    "scrollMs": 20000,
+    "rounds": 1,
+    "fixture": "synthetic renderer fetch/WS mocks, 250 ms response delay, 1000 plain-text messages, 12 members, no network, no media",
+    "crossCheck": "Electron app.getAppMetrics() recorded per scenario (Electron only)",
+    "background": "main window of the process tree minimized with user32 ShowWindow(SW_MINIMIZE), same call for every shell"
+  },
+  "limitations": [
+    "Synthetic data only; no production network latency, no E2EE, no voice/video/screen share",
+    "Same machine also runs other software (including possibly another HiChat); only this tree is counted, but shared CPU/disk contention is not controlled",
+    "Round 0 starts from an empty profile; later rounds reuse it (warm metadata)",
+    "Electron: updater disabled by removing app-update.yml from the benchmark copy",
+    "Tauri: optimised build with debug assertions on, which only a test identity needs",
+    "The overlay is not open in any scenario: it needs a game in front"
+  ],
+  "summary": {
+    "idle-home": {
+      "privateMB": 434.8,
+      "workingSetMB": 533.7,
+      "cpuPercentOfOneCore": 0.38,
+      "processCount": 5
+    },
+    "idle-channel": {
+      "privateMB": 363.2,
+      "workingSetMB": 566,
+      "cpuPercentOfOneCore": 0.78,
+      "processCount": 5
+    },
+    "scroll": {
+      "privateMB": 586.4,
+      "workingSetMB": 703.2,
+      "cpuPercentOfOneCore": 36.18,
+      "processCount": 5,
+      "validRounds": 1,
+      "fps": 188.05,
+      "frameP95Ms": 6.3,
+      "longFramesOver50ms": 3
+    },
+    "background": {
+      "privateMB": 398.6,
+      "workingSetMB": 580.7,
+      "cpuPercentOfOneCore": 1.18,
+      "processCount": 5
+    }
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "scenarios": {
+        "idle-home": {
+          "samples": 11,
+          "privateMB": {
+            "median": 434.8,
+            "max": 474.7
+          },
+          "workingSetMB": {
+            "median": 533.7,
+            "max": 573.4
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.38,
+            "median": 0,
+            "p95": 2.89
+          },
+          "processCount": 5,
+          "byImage": {
+            "HiChat.exe": {
+              "count": 1,
+              "privateMB": 75.1,
+              "workingSetMB": 114.7
+            },
+            "HiChat.exe crashpad-handler": {
+              "count": 1,
+              "privateMB": 8.9,
+              "workingSetMB": 38
+            },
+            "HiChat.exe gpu-process": {
+              "count": 1,
+              "privateMB": 277.2,
+              "workingSetMB": 207.2
+            },
+            "HiChat.exe utility": {
+              "count": 1,
+              "privateMB": 11.7,
+              "workingSetMB": 52.2
+            },
+            "HiChat.exe renderer": {
+              "count": 1,
+              "privateMB": 59.1,
+              "workingSetMB": 119
+            }
+          },
+          "appMetrics": [
+            {
+              "type": "Browser",
+              "privateKB": 77616,
+              "workingSetKB": 118452,
+              "cpuPercent": 0
+            },
+            {
+              "type": "GPU",
+              "privateKB": 283864,
+              "workingSetKB": 212172,
+              "cpuPercent": 0
+            },
+            {
+              "type": "Utility",
+              "privateKB": 12012,
+              "workingSetKB": 53408,
+              "cpuPercent": 0
+            },
+            {
+              "type": "Tab",
+              "privateKB": 60480,
+              "workingSetKB": 121864,
+              "cpuPercent": 0
+            }
+          ]
+        },
+        "idle-channel": {
+          "samples": 11,
+          "privateMB": {
+            "median": 363.2,
+            "max": 382.8
+          },
+          "workingSetMB": {
+            "median": 566,
+            "max": 567.7
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.78,
+            "median": 0.78,
+            "p95": 1.59
+          },
+          "processCount": 5,
+          "byImage": {
+            "HiChat.exe": {
+              "count": 1,
+              "privateMB": 77,
+              "workingSetMB": 117.2
+            },
+            "HiChat.exe crashpad-handler": {
+              "count": 1,
+              "privateMB": 8.9,
+              "workingSetMB": 38
+            },
+            "HiChat.exe gpu-process": {
+              "count": 1,
+              "privateMB": 182.7,
+              "workingSetMB": 210.2
+            },
+            "HiChat.exe utility": {
+              "count": 1,
+              "privateMB": 11.7,
+              "workingSetMB": 52.1
+            },
+            "HiChat.exe renderer": {
+              "count": 1,
+              "privateMB": 82.5,
+              "workingSetMB": 148.2
+            }
+          },
+          "appMetrics": [
+            {
+              "type": "Browser",
+              "privateKB": 78888,
+              "workingSetKB": 119980,
+              "cpuPercent": 0.004238282208690884
+            },
+            {
+              "type": "GPU",
+              "privateKB": 187076,
+              "workingSetKB": 215204,
+              "cpuPercent": 0.035768296698803534
+            },
+            {
+              "type": "Utility",
+              "privateKB": 11936,
+              "workingSetKB": 53388,
+              "cpuPercent": 0.00006726587833887357
+            },
+            {
+              "type": "Tab",
+              "privateKB": 84472,
+              "workingSetKB": 151768,
+              "cpuPercent": 0.03379843609636861
+            }
+          ]
+        },
+        "scroll": {
+          "samples": 5,
+          "privateMB": {
+            "median": 586.4,
+            "max": 593.5
+          },
+          "workingSetMB": {
+            "median": 703.2,
+            "max": 705.9
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 36.18,
+            "median": 39.85,
+            "p95": 43.14
+          },
+          "processCount": 5,
+          "byImage": {
+            "HiChat.exe": {
+              "count": 1,
+              "privateMB": 77.2,
+              "workingSetMB": 117.9
+            },
+            "HiChat.exe crashpad-handler": {
+              "count": 1,
+              "privateMB": 8.9,
+              "workingSetMB": 38
+            },
+            "HiChat.exe gpu-process": {
+              "count": 1,
+              "privateMB": 283.8,
+              "workingSetMB": 221.6
+            },
+            "HiChat.exe utility": {
+              "count": 1,
+              "privateMB": 11.7,
+              "workingSetMB": 52.1
+            },
+            "HiChat.exe renderer": {
+              "count": 1,
+              "privateMB": 208.3,
+              "workingSetMB": 274.9
+            }
+          },
+          "interaction": {
+            "frames": 3761,
+            "fps": 188.05,
+            "frameMs": {
+              "median": 5.5,
+              "p95": 6.3,
+              "p99": 6.7,
+              "max": 57.8
+            },
+            "longFramesOver50ms": 3,
+            "valid": true,
+            "historyPagesRequested": 19
+          }
+        },
+        "background": {
+          "samples": 11,
+          "privateMB": {
+            "median": 398.6,
+            "max": 401.6
+          },
+          "workingSetMB": {
+            "median": 580.7,
+            "max": 581.7
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 1.18,
+            "median": 1.12,
+            "p95": 2.34
+          },
+          "processCount": 5,
+          "byImage": {
+            "HiChat.exe": {
+              "count": 1,
+              "privateMB": 77.6,
+              "workingSetMB": 117.9
+            },
+            "HiChat.exe crashpad-handler": {
+              "count": 1,
+              "privateMB": 8.9,
+              "workingSetMB": 38
+            },
+            "HiChat.exe gpu-process": {
+              "count": 1,
+              "privateMB": 211,
+              "workingSetMB": 217.3
+            },
+            "HiChat.exe utility": {
+              "count": 1,
+              "privateMB": 11.6,
+              "workingSetMB": 52.1
+            },
+            "HiChat.exe renderer": {
+              "count": 1,
+              "privateMB": 89.7,
+              "workingSetMB": 155.4
+            }
+          },
+          "appMetrics": [
+            {
+              "type": "Browser",
+              "privateKB": 79580,
+              "workingSetKB": 120792,
+              "cpuPercent": 0.00923307440745979
+            },
+            {
+              "type": "GPU",
+              "privateKB": 216084,
+              "workingSetKB": 222472,
+              "cpuPercent": 0.1107225432109843
+            },
+            {
+              "type": "Utility",
+              "privateKB": 11904,
+              "workingSetKB": 53380,
+              "cpuPercent": 0.00006136313130025173
+            },
+            {
+              "type": "Tab",
+              "privateKB": 91900,
+              "workingSetKB": 159140,
+              "cpuPercent": 0.12799588566033274
+            }
+          ]
+        }
+      },
+      "errors": [],
+      "readyMs": 5459,
+      "foreground": "ok:HiChat",
+      "minimize": "ok:HiChat"
+    }
+  ]
+}

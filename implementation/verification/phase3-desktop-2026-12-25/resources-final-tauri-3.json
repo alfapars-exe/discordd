@@ -1,0 +1,286 @@
+{
+  "label": "final-tauri-3",
+  "shell": "tauri",
+  "executable": "hichat-desktop.exe",
+  "measuredAt": "2026-12-25T04:08:33.334Z",
+  "machine": {
+    "cpu": "AMD Ryzen 9 7950X3D 16-Core Processor          ",
+    "logicalCores": 32,
+    "totalMemGB": 95,
+    "os": "Windows_NT 10.0.26300"
+  },
+  "method": {
+    "scope": "process tree of the launched root PID (Win32_Process ParentProcessId walk); other processes excluded",
+    "memory": "PrivatePageCount (private committed) and WorkingSetSize (resident, includes shared pages), summed over the tree",
+    "cpu": "delta of summed Kernel+User time / wall time, percent of ONE logical core",
+    "settleMs": 20000,
+    "sampleMs": 60000,
+    "intervalMs": 5000,
+    "scrollMs": 20000,
+    "rounds": 1,
+    "fixture": "synthetic renderer fetch/WS mocks, 250 ms response delay, 1000 plain-text messages, 12 members, no network, no media",
+    "crossCheck": "Electron app.getAppMetrics() recorded per scenario (Electron only)",
+    "background": "main window of the process tree minimized with user32 ShowWindow(SW_MINIMIZE), same call for every shell"
+  },
+  "limitations": [
+    "Synthetic data only; no production network latency, no E2EE, no voice/video/screen share",
+    "Same machine also runs other software (including possibly another HiChat); only this tree is counted, but shared CPU/disk contention is not controlled",
+    "Round 0 starts from an empty profile; later rounds reuse it (warm metadata)",
+    "Electron: updater disabled by removing app-update.yml from the benchmark copy",
+    "Tauri: optimised build with debug assertions on, which only a test identity needs",
+    "The overlay is not open in any scenario: it needs a game in front"
+  ],
+  "summary": {
+    "idle-home": {
+      "privateMB": 314.4,
+      "workingSetMB": 499,
+      "cpuPercentOfOneCore": 0.33,
+      "processCount": 7
+    },
+    "idle-channel": {
+      "privateMB": 305.6,
+      "workingSetMB": 514,
+      "cpuPercentOfOneCore": 0.58,
+      "processCount": 7
+    },
+    "scroll": {
+      "privateMB": 515.3,
+      "workingSetMB": 669.2,
+      "cpuPercentOfOneCore": 39.47,
+      "processCount": 7,
+      "validRounds": 1,
+      "fps": 184.5,
+      "frameP95Ms": 6.5,
+      "longFramesOver50ms": 7
+    },
+    "background": {
+      "privateMB": 333.8,
+      "workingSetMB": 129.7,
+      "cpuPercentOfOneCore": 0.82,
+      "processCount": 7
+    }
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "scenarios": {
+        "idle-home": {
+          "samples": 11,
+          "privateMB": {
+            "median": 314.4,
+            "max": 336.2
+          },
+          "workingSetMB": {
+            "median": 499,
+            "max": 510.4
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.33,
+            "median": 0,
+            "p95": 0.98
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-desktop.exe": {
+              "count": 1,
+              "privateMB": 22.5,
+              "workingSetMB": 46.1
+            },
+            "msedgewebview2.exe": {
+              "count": 1,
+              "privateMB": 32.1,
+              "workingSetMB": 113.3
+            },
+            "msedgewebview2.exe crashpad-handler": {
+              "count": 1,
+              "privateMB": 3.2,
+              "workingSetMB": 16
+            },
+            "msedgewebview2.exe gpu-process": {
+              "count": 1,
+              "privateMB": 177.9,
+              "workingSetMB": 141.9
+            },
+            "msedgewebview2.exe utility": {
+              "count": 2,
+              "privateMB": 18.5,
+              "workingSetMB": 63.1
+            },
+            "msedgewebview2.exe renderer": {
+              "count": 1,
+              "privateMB": 55.8,
+              "workingSetMB": 110.7
+            }
+          },
+          "appMetrics": null
+        },
+        "idle-channel": {
+          "samples": 11,
+          "privateMB": {
+            "median": 305.6,
+            "max": 312.4
+          },
+          "workingSetMB": {
+            "median": 514,
+            "max": 516.4
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.58,
+            "median": 0.47,
+            "p95": 1.22
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-desktop.exe": {
+              "count": 1,
+              "privateMB": 22.3,
+              "workingSetMB": 46
+            },
+            "msedgewebview2.exe": {
+              "count": 1,
+              "privateMB": 33.2,
+              "workingSetMB": 116
+            },
+            "msedgewebview2.exe crashpad-handler": {
+              "count": 1,
+              "privateMB": 3.1,
+              "workingSetMB": 15.9
+            },
+            "msedgewebview2.exe gpu-process": {
+              "count": 1,
+              "privateMB": 159.4,
+              "workingSetMB": 142.2
+            },
+            "msedgewebview2.exe utility": {
+              "count": 2,
+              "privateMB": 18.3,
+              "workingSetMB": 63
+            },
+            "msedgewebview2.exe renderer": {
+              "count": 1,
+              "privateMB": 68.3,
+              "workingSetMB": 130.8
+            }
+          },
+          "appMetrics": null
+        },
+        "scroll": {
+          "samples": 5,
+          "privateMB": {
+            "median": 515.3,
+            "max": 525.8
+          },
+          "workingSetMB": {
+            "median": 669.2,
+            "max": 678.2
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 39.47,
+            "median": 39.13,
+            "p95": 48.04
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-desktop.exe": {
+              "count": 1,
+              "privateMB": 22.3,
+              "workingSetMB": 46
+            },
+            "msedgewebview2.exe": {
+              "count": 1,
+              "privateMB": 34.1,
+              "workingSetMB": 117
+            },
+            "msedgewebview2.exe crashpad-handler": {
+              "count": 1,
+              "privateMB": 3.1,
+              "workingSetMB": 15.9
+            },
+            "msedgewebview2.exe gpu-process": {
+              "count": 1,
+              "privateMB": 223.9,
+              "workingSetMB": 148.2
+            },
+            "msedgewebview2.exe utility": {
+              "count": 2,
+              "privateMB": 18.3,
+              "workingSetMB": 63
+            },
+            "msedgewebview2.exe renderer": {
+              "count": 1,
+              "privateMB": 216.3,
+              "workingSetMB": 281
+            }
+          },
+          "interaction": {
+            "frames": 3690,
+            "fps": 184.5,
+            "frameMs": {
+              "median": 5.5,
+              "p95": 6.5,
+              "p99": 10.3,
+              "max": 114.6
+            },
+            "longFramesOver50ms": 7,
+            "valid": true,
+            "historyPagesRequested": 19
+          }
+        },
+        "background": {
+          "samples": 11,
+          "privateMB": {
+            "median": 333.8,
+            "max": 351.4
+          },
+          "workingSetMB": {
+            "median": 129.7,
+            "max": 450.4
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.82,
+            "median": 0.72,
+            "p95": 4.84
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-desktop.exe": {
+              "count": 1,
+              "privateMB": 22.3,
+              "workingSetMB": 46
+            },
+            "msedgewebview2.exe": {
+              "count": 1,
+              "privateMB": 33.2,
+              "workingSetMB": 14.8
+            },
+            "msedgewebview2.exe crashpad-handler": {
+              "count": 1,
+              "privateMB": 3.1,
+              "workingSetMB": 15.9
+            },
+            "msedgewebview2.exe gpu-process": {
+              "count": 1,
+              "privateMB": 181.5,
+              "workingSetMB": 20.1
+            },
+            "msedgewebview2.exe utility": {
+              "count": 2,
+              "privateMB": 18.3,
+              "workingSetMB": 5.6
+            },
+            "msedgewebview2.exe renderer": {
+              "count": 1,
+              "privateMB": 93.1,
+              "workingSetMB": 54.7
+            }
+          },
+          "appMetrics": null
+        }
+      },
+      "errors": [],
+      "readyMs": 4802,
+      "foreground": "ok:hichat-desktop",
+      "minimize": "ok:hichat-desktop"
+    }
+  ]
+}

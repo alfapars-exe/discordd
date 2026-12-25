@@ -30,7 +30,7 @@ import {
   SERVER_URL,
   isAppProtocolPage,
   isCapacitor,
-  isElectron,
+  isDesktopShell,
 } from "../utils/constants";
 
 /**
@@ -59,7 +59,8 @@ import {
 function clientHint(): "electron" | "capacitor" | "web" {
   // Electron wins if both somehow report true: an Electron build that also
   // pulls in the Capacitor shim is still an Electron shell.
-  if (isElectron()) return "electron";
+  // The server knows one name for a desktop shell, whichever shell it is.
+  if (isDesktopShell()) return "electron";
   if (isCapacitor()) return "capacitor";
   return "web";
 }
@@ -68,7 +69,7 @@ function clientHint(): "electron" | "capacitor" | "web" {
 const CLIENT_HINT_HEADER = "X-HiChat-Client";
 
 /**
- * Same-origin API proxy for the packaged Electron shell.
+ * Same-origin API proxy for the packaged desktop shells.
  *
  * The production backend sits behind Hugging Face's edge proxy, which
  * answers every CORS preflight (OPTIONS) itself — our server never sees
@@ -81,8 +82,8 @@ const CLIENT_HINT_HEADER = "X-HiChat-Client";
  *
  * Fix: when the page actually runs at app://hichat, talk to our OWN origin
  * (app://hichat/api/...) — same-origin means no preflight exists at all —
- * and let electron/api-proxy.ts relay the request to the real server from
- * the main process, where CORS doesn't apply. The real server origin rides
+ * and let the shell (electron/api-proxy.ts, crates/desktop/src/relay.rs)
+ * relay the request to the real server from its main process, where CORS doesn't apply. The real server origin rides
  * in X-HiChat-Upstream so the server picker stays the single source of
  * truth. Web, Capacitor, and the Vite-dev Electron shell (page origin
  * http://localhost:3030) keep talking to the server directly.
@@ -93,7 +94,7 @@ const PROXY_API_BASE = "app://hichat/api";
 // Not named use* — the React hooks lint rule treats any use-prefixed
 // function as a hook and rejects calls from plain helpers.
 function viaSameOriginProxy(): boolean {
-  return isElectron() && isAppProtocolPage();
+  return isDesktopShell() && isAppProtocolPage();
 }
 
 /** Builds the fetch URL for an API endpoint, routing via the proxy when packaged. */
