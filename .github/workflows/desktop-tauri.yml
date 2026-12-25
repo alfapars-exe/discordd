@@ -53,6 +53,7 @@ jobs:
           node e2e/check.mjs
           node e2e/account.mjs
           node e2e/input.mjs
+          node e2e/overlay.mjs
           node e2e/update.mjs
       # Needs Electron, to make the profile that is moved.
       - name: Move from Electron and installer
