@@ -51,7 +51,8 @@
       "area": "shared"
     },
     "p1.single-shell": {
-      "area": "shared"
+      "area": "shared",
+      "done": "shell.test.tsx: one page at a time: the bar changes places, back returns to where one was"
     },
     "p1.drafts": {
       "area": "shared"
@@ -440,19 +441,23 @@
       "area": "shared"
     },
     "p6.sound-message": {
-      "area": "shared"
+      "area": "shared",
+      "done": "preferences/sounds.test.tsx: a new message sounds as chosen: elsewhere, in the open channel, or not at all"
     },
     "p6.sound-current-channel": {
-      "area": "shared"
+      "area": "shared",
+      "done": "preferences/sounds.test.tsx: a new message sounds as chosen: elsewhere, in the open channel, or not at all"
     },
     "p6.sound-incoming": {
       "area": "voice"
     },
     "p6.sound-mute-all": {
-      "area": "shared"
+      "area": "shared",
+      "done": "preferences/sounds.test.tsx: a new message sounds as chosen: elsewhere, in the open channel, or not at all"
     },
     "p6.badge": {
-      "area": "shared"
+      "area": "shared",
+      "done": "shell.test.tsx: the tabs count what is unread, unless that is switched off"
     },
     "p6.email-communication": {
       "area": "preferences",
@@ -881,7 +886,8 @@
       "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
     },
     "p1.mobile-layout": {
-      "area": "shared"
+      "area": "shared",
+      "done": "shell.test.tsx: one page at a time: the bar changes places, back returns to where one was"
     },
     "p1.mobile-drawers": {
       "area": "shared"
@@ -890,7 +896,8 @@
       "area": "shared"
     },
     "p1.mobile-tab-bar": {
-      "area": "shared"
+      "area": "shared",
+      "done": "shell.test.tsx: one page at a time: the bar changes places, back returns to where one was"
     },
     "p1.mobile-keyboard-offset": {
       "area": "shared"
@@ -899,7 +906,8 @@
       "area": "shared"
     },
     "p1.mobile-app-resume": {
-      "area": "shared"
+      "area": "shared",
+      "done": "shell.test.tsx: coming back to the app connects again without a new sign-in"
     },
     "p1.mobile-back-button": {
       "area": "shared"

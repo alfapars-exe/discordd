@@ -128,6 +128,8 @@ export async function openChannel() {
 
 export class Socket {
   static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
   static last: Socket;
   readonly sent: string[] = [];
   readyState = 1;
