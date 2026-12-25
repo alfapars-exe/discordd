@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use crate::backup;
 use crate::records::{Database, Records, Result, name, random};
 
-const IDENTITY: &str = "identity";
-const SIGNING: &str = "signing";
+pub const IDENTITY: &str = "identity";
+pub const SIGNING: &str = "signing";
 /// How many one-time prekeys the web client makes for a new device.
 const FIRST_PREKEYS: u32 = 100;
 const DISTRIBUTION_VERSION: u32 = 2;
@@ -124,6 +125,18 @@ enum Request {
         verified: bool,
     },
 
+    /// This account's keys, sealed with a key from `deriveBackupKey`.
+    CreateBackup {
+        owner: String,
+        key: String,
+    },
+    RestoreBackup {
+        owner: String,
+        key: String,
+        nonce: String,
+        data: String,
+    },
+
     Get {
         store: String,
         key: String,
@@ -160,18 +173,18 @@ struct Distribution {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SignedPrekey {
-    id: u32,
-    pair: KeyPair,
-    signature: String,
-    created_at: u64,
+pub struct SignedPrekey {
+    pub id: u32,
+    pub pair: KeyPair,
+    pub signature: String,
+    pub created_at: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Trust {
-    user_id: String,
-    device_id: String,
+pub struct Trust {
+    pub user_id: String,
+    pub device_id: String,
     identity_key: String,
     first_seen: u64,
     verified: bool,
@@ -422,6 +435,14 @@ fn answer(records: &mut Records, request: Request) -> Result<Value> {
             Ok(json!(true))
         }
 
+        Request::CreateBackup { owner, key } => backup::create(records, &owner, &key),
+        Request::RestoreBackup {
+            owner,
+            key,
+            nonce,
+            data,
+        } => backup::restore(records, &owner, &key, &nonce, &data),
+
         Request::Get { store, key } => {
             Ok(records.get(&entry(&store, &key)?)?.unwrap_or(Value::Null))
         }
@@ -449,7 +470,7 @@ fn done(result: Result<()>) -> Result<Value> {
 }
 
 /// Where the app's own records are, apart from every key above.
-fn entry(store: &str, key: &str) -> Result<String> {
+pub fn entry(store: &str, key: &str) -> Result<String> {
     if store.is_empty() {
         return Err("invalid_record_name".into());
     }
@@ -470,7 +491,7 @@ fn of_user(kind: &str, user: Option<&str>) -> Result<String> {
     }
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as u64)
@@ -490,11 +511,11 @@ fn new_pair() -> Result<KeyPair> {
     Ok(pair(*Zeroizing::new(random()?)))
 }
 
-fn signed_name(id: u32) -> Result<String> {
+pub fn signed_name(id: u32) -> Result<String> {
     name(&["signedPrekey", &format!("{id:010}")])
 }
 
-fn prekey_name(id: u32) -> Result<String> {
+pub fn prekey_name(id: u32) -> Result<String> {
     name(&["prekey", &format!("{id:010}")])
 }
 

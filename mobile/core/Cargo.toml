@@ -15,14 +15,19 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 base64 = "0.22"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
 redb = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22"
+
+# The tests derive real backup keys.
+[profile.dev.package."*"]
+opt-level = 3
 
 [profile.release]
 lto = true

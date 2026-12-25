@@ -3,6 +3,7 @@
 //!
 //! The platform side opens a vault with a 32-byte key that it keeps in the
 //! Android Keystore or the iOS Keychain, then passes requests through [`call`].
+mod backup;
 mod files;
 mod records;
 mod vault;
@@ -48,8 +49,8 @@ pub fn call(path: &str, request: &str) -> String {
     respond(answer)
 }
 
-/// Long work on files, for a background thread. Needs no vault and does not
-/// keep one waiting. Answers like [`call`].
+/// Long work, for a background thread. Needs no vault and does not keep one
+/// waiting. Answers like [`call`].
 pub fn work(request: &str) -> String {
     let answer = catch_unwind(|| files::work(request));
     respond(answer.unwrap_or_else(|_| Err("work_panicked".into())))

@@ -4,10 +4,16 @@
  */
 import 'fake-indexeddb/auto';
 import { publishAuthOwnerChange } from '../../../../client/src/api/authSessionEvents';
+import currentBackup from '../../../../client/src/crypto/fixtures/key-backup-v1-current.json';
+import legacyBackup from '../../../../client/src/crypto/fixtures/key-backup-v1-legacy.json';
+import { captureScope } from '../../../../client/src/crypto/backupAuthScope';
+import { collectBackupContents } from '../../../../client/src/crypto/backupStorage';
+import * as webBackup from '../../../../client/src/crypto/keyBackup';
 import * as webStorage from '../../../../client/src/crypto/keyStorage';
 import * as webSenderKeys from '../../../../client/src/crypto/senderKeyProtocol';
 import * as webSignal from '../../../../client/src/crypto/signalProtocol';
 import type { SenderKeyMessage, SignalWireMessage } from '../../../../client/src/crypto/types';
+import * as phoneBackup from './keyBackup';
 import * as phoneStorage from './keyStorage';
 import * as phoneSenderKeys from './senderKeyProtocol';
 import * as phoneSignal from './signalProtocol';
@@ -273,4 +279,109 @@ test('storage', async () => {
   };
   const web = await steps('web', webStorage);
   expect(await steps('phone', phoneStorage as unknown as typeof webStorage)).toEqual(web);
+});
+
+describe('a key backup', () => {
+  const password = 'parola “şifre” 🔐';
+
+  /** One account on the web and on a phone, and someone it writes with. */
+  async function account() {
+    run += 1;
+    const me = `mover-${run}`;
+    const mine = () => publishAuthOwnerChange(me);
+    const peer = await newDevice('web');
+    mine();
+    const keys = sent(await webSignal.generateAllKeys());
+    await webStorage.saveRegistrationData({
+      registrationId: keys.registrationId,
+      deviceId: 'device',
+      userId: me,
+      createdAt: 1,
+    });
+    await webStorage.setMetadata('nextPrekeyId', 101);
+    await webSignal.processPreKeyBundle('web', 'device', bundle(peer, true));
+    const first = sent(await webSignal.encryptMessage('web', 'device', 'bir'));
+    as('web');
+    expect(await webSignal.decryptMessage(me, 'device', first)).toBe('bir');
+    return { me, mine };
+  }
+
+  test('goes from the web to a phone and back without a loss', async () => {
+    const { me, mine } = await account();
+    const channel = await group('web').createDistribution('c', 'web', 'device');
+    const send = async (n: number): Promise<SenderKeyMessage> =>
+      sent(await group('web').encryptGroupMessage('c', 'web', 'device', text('web', n)));
+    const [heard, missed] = [await send(1), await send(2)];
+    mine();
+    await webSenderKeys.processDistribution('c', 'web', 'device', sent(channel));
+    await webSenderKeys.createDistribution('c', me, 'device');
+    await webSenderKeys.decryptGroupMessage('c', 'web', 'device', heard);
+    const message = { channelId: 'c', dmChannelId: null, content: 'merhaba', timestamp: 5 };
+    await webStorage.cacheDecryptedMessages([{ ...message, messageId: 'm1' }]);
+
+    // The first restore tidies up what the web client tidies up itself.
+    expect(
+      await webBackup.restoreFromBackup(await webBackup.createBackup(password), password),
+    ).toBe(true);
+    const contents = async () => {
+      const all = await collectBackupContents(captureScope());
+      return { ...all, sessions: all.sessions.map(({ state }) => state) };
+    };
+    const before = await contents();
+    expect(before.preKeys.length).toBeGreaterThan(90);
+
+    const made = sent(await webBackup.createBackup(password));
+    await phoneStorage.cacheDecryptedMessages([{ ...message, messageId: 'm2' }]);
+    expect(await phoneBackup.restoreFromBackup(made, 'yanlış')).toBe(false);
+    expect(await phoneStorage.hasLocalKeys()).toBe(false);
+    expect(await phoneBackup.restoreFromBackup(made, password)).toBe(true);
+    expect(await phoneStorage.getMetadata('deviceId')).toBe('device');
+    expect((await phoneStorage.getCachedDecryptedMessage('m1'))?.content).toBe('merhaba');
+    expect((await phoneStorage.getCachedDecryptedMessage('m2'))?.content).toBe('merhaba');
+    expect(await phoneSenderKeys.needsSenderKeyRotation('c', me, 'device')).toBe(true);
+    await phoneStorage.deleteCachedChannelMessage('m2', 'c', () => true);
+
+    const back = sent(await phoneBackup.createBackup(password));
+    await webStorage.clearAllE2EEData();
+    expect(await webBackup.restoreFromBackup(back, password)).toBe(true);
+    expect(await contents()).toEqual(before);
+
+    // The conversations go on, and what was heard is not heard again.
+    const reply = sent(await phoneSignal.encryptMessage('web', 'device', 'iki'));
+    const read = (wire: SenderKeyMessage) =>
+      phoneSenderKeys.decryptGroupMessage('c', 'web', 'device', wire);
+    await expect(read(heard)).rejects.toThrow();
+    expect(await read(missed)).toBe(text('web', 2));
+    as('web');
+    expect(await webSignal.decryptMessage(me, 'device', reply)).toBe('iki');
+  }, 120_000);
+
+  test.each([currentBackup, legacyBackup])(
+    'from an earlier version',
+    async (fixture) => {
+      publishAuthOwnerChange('someone-else');
+      expect(await phoneBackup.restoreFromBackup(fixture.backup, fixture.recoveryPassword)).toBe(
+        false,
+      );
+      expect(await phoneStorage.hasLocalKeys()).toBe(false);
+      publishAuthOwnerChange(fixture.ownerId);
+      expect(await phoneBackup.restoreFromBackup(fixture.backup, fixture.recoveryPassword)).toBe(
+        true,
+      );
+      expect(await phoneStorage.getMetadata('nextPrekeyId')).toBe(256);
+      const [trust] = await phoneStorage.getAllTrustedIdentities();
+      expect([trust.deviceId, trust.verified]).toEqual(['fixture-peer-device', true]);
+    },
+    60_000,
+  );
+
+  test('names no weak or endless derivation', async () => {
+    publishAuthOwnerChange(currentBackup.ownerId);
+    for (const algorithm of ['aes-256-gcm+pbkdf2-1000', 'aes-256-gcm+pbkdf2-99999999', 'other']) {
+      const backup = { ...currentBackup.backup, algorithm };
+      expect(await phoneBackup.restoreFromBackup(backup, currentBackup.recoveryPassword)).toBe(
+        false,
+      );
+    }
+  });
 });

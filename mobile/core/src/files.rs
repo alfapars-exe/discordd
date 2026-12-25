@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::backup;
 use crate::records::{Result, random};
 
 /// The web client refuses larger files too; everything is held in memory.
@@ -30,10 +31,20 @@ enum Request {
         iv: String,
         digest: String,
     },
+    DeriveBackupKey {
+        password: Zeroizing<String>,
+        salt: String,
+        algorithm: String,
+    },
 }
 
 pub fn work(request: &str) -> Result<Value> {
     match serde_json::from_str(request).map_err(|_| "invalid_request")? {
+        Request::DeriveBackupKey {
+            password,
+            salt,
+            algorithm,
+        } => backup::derive_key(&password, &salt, &algorithm),
         Request::SealFile { source, target } => {
             let mut bytes = read(&source, LIMIT)?;
             let size = bytes.len();
