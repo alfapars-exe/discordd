@@ -40,7 +40,7 @@ function useInviteLink(serverId: string, channelId: string, expiry: number, uses
   const choice = `${channelId} ${expiry} ${uses}`;
   const usual = expiry === defaultExpiry && uses === 0;
   const made = useRef(new Map<string, Promise<string | null>>());
-  const [shown, setShown] = useState<{ choice: string; url: string }>();
+  const [urls, setUrls] = useState<Record<string, string>>({});
   const [failed, setFailed] = useState<string>();
 
   const get = useCallback(() => {
@@ -54,7 +54,7 @@ function useInviteLink(serverId: string, channelId: string, expiry: number, uses
       ).then((invite) => {
         if (invite) {
           const url = getInviteUrl(invite.code);
-          setShown({ choice, url });
+          setUrls((now) => ({ ...now, [choice]: url }));
           return url;
         }
         made.current.delete(choice);
@@ -62,7 +62,7 @@ function useInviteLink(serverId: string, channelId: string, expiry: number, uses
         return null;
       });
       made.current.set(choice, link);
-    } else void link.then((url) => url && setShown({ choice, url }));
+    }
     return link;
   }, [choice, usual, serverId, channelId, expiry, uses]);
 
@@ -74,7 +74,7 @@ function useInviteLink(serverId: string, channelId: string, expiry: number, uses
   return {
     get,
     choice,
-    url: shown?.choice === choice ? shown.url : undefined,
+    url: urls[choice],
     failed: failed === choice,
   };
 }
@@ -122,7 +122,8 @@ function InviteFriends({ serverId }: { serverId: string }) {
   );
   const open = found.filter((friend) => !['sent', 'sending'].includes(stateOf(friend.user_id)));
   const chosen = friends.filter(
-    (friend) => picked.has(friend.user_id) && stateOf(friend.user_id) !== 'sent',
+    (friend) =>
+      picked.has(friend.user_id) && !['sent', 'sending'].includes(stateOf(friend.user_id)),
   );
 
   const send = async ({ user_id }: FriendshipWithUser): Promise<boolean> => {

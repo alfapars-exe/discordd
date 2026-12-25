@@ -1,5 +1,5 @@
 import Clipboard from '@react-native-clipboard/clipboard';
-import { fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { getInviteUrl } from '../../../client/src/utils/constants';
 import { Permissions } from '../../../client/src/utils/permissions';
 import { channel, sent, server, signIn } from '../../test/app';
@@ -146,6 +146,45 @@ test('another limit or channel makes another link, with a warning for a private 
     max_uses: 5,
     channel_id: 'c1',
   });
+});
+
+test('a slow answer neither changes the shown link nor sends it twice', async () => {
+  friends();
+  server.answers['POST /dms/d-u2/messages'] = { id: 'x1', dm_channel_id: 'd-u2' };
+  server.answers['POST /dms/d-u3/messages'] = { id: 'x2', dm_channel_id: 'd-u3' };
+  const quick = globalThis.fetch;
+  const waiting: (() => void)[] = [];
+  let slow = (url: string, init?: RequestInit) =>
+    url.endsWith('/servers/s1/invites') && String(init?.body).includes('"max_uses":0');
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (slow(url, init)) await new Promise<void>((done) => waiting.push(done));
+    return quick(url, init);
+  }) as typeof fetch;
+  const answer = () => act(async () => waiting.splice(0).forEach((done) => done()));
+  try {
+    await visit('InviteFriends', { serverId: 's1' });
+    await waitFor(() => expect(waiting).toHaveLength(1));
+    await fireEvent.press(screen.getByTestId('invite-uses'));
+    await fireEvent.press(await screen.findByTestId('invite-uses-5'));
+    await fireEvent.press(screen.getByTestId('copy-invite'));
+    expect(await screen.findByText(getInviteUrl('kisa5'))).toBeTruthy();
+    await answer();
+    expect(screen.getByTestId('invite-link')).toHaveTextContent(getInviteUrl('kisa5'));
+
+    slow = (url) => url.endsWith('/dms/d-u2/messages');
+    await fireEvent.press(await screen.findByTestId('select-all'));
+    await fireEvent.press(screen.getByTestId('invite-grace'));
+    await waitFor(() => expect(waiting).toHaveLength(1));
+    await fireEvent.press(screen.getByTestId('send-invites'));
+    await waitFor(() => expect(sent('POST', '/dms/d-u3/messages')).toHaveLength(1));
+    await answer();
+    await waitFor(() =>
+      expect(screen.getByTestId('invite-grace')).toHaveTextContent(text('servers:inviteSent')),
+    );
+    expect(sent('POST', '/dms/d-u2/messages')).toHaveLength(1);
+  } finally {
+    globalThis.fetch = quick;
+  }
 });
 
 test('finds a friend, and tells when the link could not be made', async () => {
