@@ -1,0 +1,81 @@
+//! Who this process is and where its files are.
+//!
+//! A debug build has its own identity, and tests give it a new one for each
+//! run, so neither can meet the installed app's lock, profile or settings.
+use std::io::Write;
+use std::path::PathBuf;
+
+pub struct Identity {
+    /// AppUserModelID, folder name and base of the lock names.
+    pub id: String,
+    /// WebView2 profile.
+    pub profile: PathBuf,
+    pub cookies: PathBuf,
+    pub settings: PathBuf,
+    /// The client build.
+    pub dist: PathBuf,
+    /// Test runs only: a file that receives what the shell would have done
+    /// outside its own process. The window is then never shown.
+    pub hooks: Option<PathBuf>,
+    /// Test runs only: more switches for the browser process.
+    pub browser_args: String,
+}
+
+fn debug_env(name: &str) -> Option<String> {
+    if cfg!(debug_assertions) {
+        std::env::var(format!("HICHAT_DESKTOP_{name}")).ok()
+    } else {
+        None
+    }
+}
+
+impl Identity {
+    /// `configured` is the identifier in tauri.conf.json.
+    pub fn new(configured: &str) -> Result<Self, String> {
+        let id = if cfg!(debug_assertions) {
+            debug_env("IDENTITY").unwrap_or_else(|| format!("{configured}.dev"))
+        } else {
+            configured.into()
+        };
+        let folder = |variable: &str| {
+            let base = debug_env("DATA").or_else(|| std::env::var(variable).ok());
+            let base = base.ok_or_else(|| format!("{variable} is not set"))?;
+            Ok::<_, String>(PathBuf::from(base).join(&id))
+        };
+        let local = folder("LOCALAPPDATA")?;
+        let dist = match debug_env("DIST") {
+            Some(dist) => dist.into(),
+            None if cfg!(debug_assertions) => {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../client/dist")
+            }
+            None => std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("client").join("dist")))
+                .ok_or("the program's folder is unknown")?,
+        };
+        Ok(Self {
+            profile: local.join("WebView2"),
+            cookies: local.join("session.bin"),
+            settings: folder("APPDATA")?.join("app-settings.json"),
+            dist,
+            hooks: debug_env("HOOKS").map(PathBuf::from),
+            browser_args: debug_env("BROWSER_ARGS").unwrap_or_default(),
+            id,
+        })
+    }
+
+    /// True when the action was only written down, not to be done.
+    pub fn hooked(&self, action: &str) -> bool {
+        let Some(path) = &self.hooks else {
+            return false;
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path);
+        if let Err(error) = file.and_then(|mut file| writeln!(file, "{action}")) {
+            eprintln!("[hooks] {error}");
+        }
+        true
+    }
+}

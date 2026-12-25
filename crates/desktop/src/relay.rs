@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::cookies::{Jar, Mirror};
 use crate::leases::{Binding, Leases};
-use crate::upstream::{REQUEST_ID_HEADER, UPSTREAM_HEADER, origin_or_default, target};
+use crate::upstream::{REQUEST_ID_HEADER, UPSTREAM_HEADER, is_loopback, origin_or_default, target};
 
 pub struct Request {
     pub url: Url,
@@ -53,12 +53,22 @@ const RESPONSE_DROPS: &[&str] = &[
     "transfer-encoding",
 ];
 
+/// ring, the provider crates/server uses too; it has no post-quantum key
+/// exchange, which rustls marks deprecated.
+#[allow(deprecated)]
+pub fn install_tls_provider() {
+    // An error means that one is installed, which is all that matters.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[derive(Clone)]
 pub struct Relay {
     client: Client,
     pub jar: Arc<Jar>,
     pub leases: Leases,
     allow_loopback: bool,
+    /// Test runs: nothing may leave this computer.
+    pub only_loopback: bool,
 }
 
 impl Relay {
@@ -74,6 +84,7 @@ impl Relay {
             jar,
             leases,
             allow_loopback,
+            only_loopback: false,
         })
     }
 
@@ -100,6 +111,9 @@ impl Relay {
             }
         };
         let target = target(&request.url, &origin).map_err(|e| e.to_string())?;
+        if self.only_loopback && !is_loopback(&target) {
+            return Err("only local servers in a test run".into());
+        }
         let Some(lease) = lease else {
             return self.fetch(target, request).await;
         };
@@ -212,7 +226,7 @@ mod tests {
     }
 
     async fn bench() -> Bench {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls_provider();
         let dir = test_dir("relay");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let origin = format!("http://{}", listener.local_addr().expect("address"));
