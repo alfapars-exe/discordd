@@ -241,6 +241,9 @@ try {
   // Three frames; the second and third draw only the middle anew. The models find the whole
   // frames clean, but not that middle alone.
   await web.sendPicture(join(import.meta.dirname, 'moving.gif'));
+  tap(await byId('still-moving.gif')); // The emulator asks for less motion.
+  await byId('picture-moving.gif');
+  await wait(1000);
   await byId('picture-moving.gif');
   screenshot('animation-from-web');
   console.log('the phone clears every frame of a short animation');
