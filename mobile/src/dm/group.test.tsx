@@ -263,15 +263,20 @@ describe('pins and search of a group', () => {
   });
 
   it('can still read older messages after a jump, though all were read before', async () => {
-    const many = Array.from({ length: 30 }, (_, index) => groupMessage(`m${100 + index}`));
-    const window30 = Array.from({ length: 30 }, (_, index) => groupMessage(`m${50 + index}`));
+    // Without ciphertext there is nothing to decrypt, which would take its time.
+    const from = (first: number) =>
+      Array.from({ length: 30 }, (_, index) =>
+        groupMessage(`m${first + index}`, { ciphertext: null }),
+      );
+    const newest = from(100);
+    const around = from(50);
     server.answers['GET /group-dms/g1/messages'] = (call: Call) => [
       200,
       call.path.includes('around=')
-        ? { messages: window30, has_more: true, has_more_after: true }
-        : history(many),
+        ? { messages: around, has_more: true, has_more_after: true }
+        : history(newest),
     ];
-    server.answers['GET /group-dms/g1/pinned'] = { messages: [window30[15]] };
+    server.answers['GET /group-dms/g1/pinned'] = { messages: [around[15]] };
     await open();
     const older = () =>
       sent('GET', '/group-dms/g1/messages').filter(({ path }) => path.includes('limit=100'));

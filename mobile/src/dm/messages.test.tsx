@@ -133,6 +133,21 @@ describe('the menu of a conversation', () => {
 });
 
 describe('a new conversation', () => {
+  it('begins with the words that go with a friend request', async () => {
+    const request = { ...friendship('f4', person('u4', 'deniz')), status: 'pending' };
+    server.answers['POST /friends/requests'] = request;
+    server.answers['POST /dms'] = dm('d4', person('u4', 'deniz'));
+    await openList();
+    await press('open-friends');
+    await press('friends-add');
+    await type('add-friend-name', 'deniz');
+    await type('add-friend-intro', 'Merhaba, ben Ada');
+    await press('add-friend-send');
+    await waitFor(() => expect(sent('POST', '/dms/d4/messages')).toHaveLength(1));
+    expect(body('POST', '/friends/requests')).toEqual({ username: 'deniz' });
+    expect(body('POST', '/dms/d4/messages')).toMatchObject({ content: 'Merhaba, ben Ada' });
+  });
+
   it('opens the one with a friend in place of the page', async () => {
     server.answers['POST /dms'] = dm('d3', cem);
     await openList();
