@@ -63,7 +63,7 @@ pub fn install_tls_provider() {
 
 #[derive(Clone)]
 pub struct Relay {
-    client: Client,
+    pub client: Client,
     pub jar: Arc<Jar>,
     pub leases: Leases,
     allow_loopback: bool,

@@ -26,7 +26,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FileOpenDialog,
-    IFileOpenDialog, SIGDN_FILESYSPATH, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
+    IFileOpenDialog, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
+    SetCurrentProcessExplicitAppUserModelID, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, GetWindowPlacement, MB_ICONERROR, MB_SETFOREGROUND,
@@ -140,6 +141,30 @@ fn in_apartment<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
         let result = run();
         CoUninitialize();
         result
+    }
+}
+
+/// Hands an address to the program that is registered for it, and says
+/// whether there was one. The caller has made the address itself.
+pub fn open_program_url(url: String) -> impl Future<Output = Result<()>> + Send + use<> {
+    let (answer, opened) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let url = HSTRING::from(url);
+        let mut call = SHELLEXECUTEINFOW {
+            cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+            // This thread ends at once, so nothing may be left to it.
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(url.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // SAFETY: `call` has its size set and its strings outlive the call.
+        let _ = answer.send(in_apartment(|| unsafe { ShellExecuteExW(&mut call) }));
+    });
+    async {
+        let ended = || HRESULT::from(ERROR_CANCELLED).into();
+        opened.await.unwrap_or_else(|_| Err(ended()))
     }
 }
 

@@ -189,6 +189,8 @@ function createDesktopApi(shell) {
         setRegisteredGameJoinAdapter: (id, adapter) => call("set_registered_game_join_adapter", { id: id ?? null, adapter: adapter ?? null }),
         setRegisteredGameSharing: (id, allowed) => call("set_registered_game_sharing", { id: id ?? null, allowed: allowed ?? null }),
         setRegisteredGameOverlay: (id, allowed) => call("set_registered_game_overlay", { id: id ?? null, allowed: allowed ?? null }),
+        syncGameJoinContext: (context) => call("sync_game_join_context", { context: context ?? null }),
+        launchCS2GameJoin: (request) => call("launch_cs2_game_join", { request: request ?? null }),
         saveCredentials: missing("saveCredentials"),
         loadCredentials: missing("loadCredentials"),
         loginWithSavedCredentials: missing("loginWithSavedCredentials"),

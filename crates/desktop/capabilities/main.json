@@ -34,6 +34,8 @@
     "allow-set-registered-game-name",
     "allow-set-registered-game-join-adapter",
     "allow-set-registered-game-sharing",
-    "allow-set-registered-game-overlay"
+    "allow-set-registered-game-overlay",
+    "allow-sync-game-join-context",
+    "allow-launch-cs2-game-join"
   ]
 }

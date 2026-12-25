@@ -32,6 +32,8 @@ const COMMANDS: &[&str] = &[
     "set_registered_game_join_adapter",
     "set_registered_game_sharing",
     "set_registered_game_overlay",
+    "sync_game_join_context",
+    "launch_cs2_game_join",
 ];
 
 fn main() {

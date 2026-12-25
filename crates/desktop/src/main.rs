@@ -6,6 +6,8 @@ mod assets;
 mod bounds;
 mod commands;
 mod cookies;
+mod cs2_join;
+mod cs2_recipe;
 mod dpapi;
 mod files;
 mod foreground;
@@ -34,6 +36,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, RunEvent};
 
 use cookies::Jar;
+use cs2_join::Cs2Join;
 use games::Games;
 use hotkeys::Hotkeys;
 use identity::Identity;
@@ -55,6 +58,7 @@ pub struct Shell {
     pub window: window::WindowState,
     pub hotkeys: Hotkeys,
     pub games: Games,
+    pub cs2: Cs2Join,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -75,6 +79,7 @@ impl Shell {
     pub fn retire_page(&self) {
         self.relay.leases.retire(MAIN);
         self.hotkeys.retire();
+        self.cs2.retire();
     }
 
     pub fn send_maximized(&self, now: bool) {
@@ -115,6 +120,7 @@ pub fn quit(app: &AppHandle) {
     shell.relay.leases.dispose();
     shell.hotkeys.dispose();
     shell.games.dispose();
+    shell.cs2.retire();
     let (jar, shutdown, app) = (
         Arc::clone(&shell.relay.jar),
         Arc::clone(&shell.shutdown),
@@ -205,7 +211,22 @@ fn main() {
         }
         Err(error) => fatal(&identity, &format!("Network access failed: {error}")),
     };
+    let hooks = identity.hooks.clone();
+    let cs2 = Cs2Join::new(
+        relay.client.clone(),
+        upstream::ALLOW_LOOPBACK,
+        identity.hooks.is_some(),
+        Box::new(move |uri| {
+            if let Some(hooks) = &hooks {
+                identity::note(hooks, &format!("open-external {uri}"));
+                return Box::pin(async { Ok(()) });
+            }
+            let opened = win::open_program_url(uri);
+            Box::pin(async { opened.await.map_err(|e| e.to_string()) })
+        }),
+    );
     let shell = Shell {
+        cs2,
         settings: Mutex::new(Settings::load(identity.settings.clone())),
         relay,
         shutdown: Arc::default(),
@@ -248,6 +269,8 @@ fn main() {
             game_commands::set_registered_game_join_adapter,
             game_commands::set_registered_game_sharing,
             game_commands::set_registered_game_overlay,
+            game_commands::sync_game_join_context,
+            game_commands::launch_cs2_game_join,
         ])
         .setup(move |app| {
             let app = app.handle().clone();

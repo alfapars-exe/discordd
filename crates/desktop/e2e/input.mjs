@@ -10,16 +10,29 @@
  * registers for a moment, asks Windows about it and lets go.
  */
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { check, crate, exited, failures, finish, home, hooks, hooksFile, runStopped, start, until } from "./harness.mjs";
+import { check, crate, exited, failures, finish, home, hooks, hooksFile, listen, runStopped, start, until } from "./harness.mjs";
 
 const keys = async (...lines) => {
   appendFileSync(`${hooksFile}.keys`, `${lines.join("\n")}\n`);
   await sleep(200);
 };
 const listening = () => hooks().filter((line) => line.startsWith("hotkey-listener")).at(-1) === "hotkey-listener on";
+
+/** The server that redeems tickets. Each test says what it answers. */
+const redeemed = [];
+let answer = () => ({});
+const api = await listen(async (request, response) => {
+  let body = "";
+  for await (const chunk of request) body += chunk;
+  redeemed.push({ method: request.method, url: request.url, headers: request.headers, body: JSON.parse(body) });
+  const data = answer();
+  if (data) response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ success: true, data }));
+});
+const [lobbyId, inviterId] = ["109212290963734651", "76561197960265851"];
 
 /** Failures come back as their message. */
 const FAIL = "const fail = (p) => p.then(() => 'done', (e) => e.message);";
@@ -146,6 +159,59 @@ try {
     ]);
   });
 
+  const context = { origin: api.origin, ownerId: "owner", generation: 1, nonce: randomUUID() };
+  const secret = { ticket: "T".repeat(43), accessToken: "synthetic.token.value" };
+  /** A request under this scope, and the answer an honest server gives. */
+  const ask = (scopeNonce) => {
+    const request = { ...secret, scopeNonce, ticketId: randomUUID(), targetUserId: "friend", offerRevision: 3, requestId: randomUUID() };
+    answer = () => ({
+      ticket_id: request.ticketId, viewer_user_id: "owner", target_user_id: "friend", offer_revision: 3,
+      expires_at: new Date(Date.now() + 30_000).toISOString(), recipe: { adapter: "cs2-steam", lobbyId, inviterId },
+    });
+    return request;
+  };
+  const steam = () => hooks().filter((line) => line.startsWith("open-external steam:"));
+  const sync = (value) => page.run("return electronAPI.syncGameJoinContext(args[0])", value);
+  const go = (request) => page.run("return electronAPI.launchCS2GameJoin(args[0])", request);
+
+  await check("a ticket is redeemed at the page's server and opens Steam once", async () => {
+    const { accepted, scopeNonce } = await sync(context);
+    assert.equal(accepted, true);
+    assert.deepEqual(await sync(context), { accepted, scopeNonce });
+    const request = ask(scopeNonce);
+    assert.equal(await go(request), "forwarded");
+    assert.deepEqual(steam(), [`open-external steam://joinlobby/730/${lobbyId}/${inviterId}`]);
+    const [{ method, url, headers, body }] = redeemed;
+    assert.deepEqual([method, url, body], ["POST", "/api/game-join/tickets/consume", { ticket: secret.ticket, expected_user_id: "owner" }]);
+    assert.equal(headers.authorization, `Bearer ${secret.accessToken}`);
+    assert.equal(headers.cookie, undefined);
+    assert.equal(await go(request), "denied");
+    assert.equal(await go({ ...ask(scopeNonce), uri: "steam://run/1" }), "denied");
+    assert.equal(redeemed.length, 1);
+    assert.deepEqual(await sync({ ...context, origin: "http://192.168.1.10" }), { accepted: false, scopeNonce: null });
+    assert.equal(await go(ask(scopeNonce)), "denied");
+    assert.deepEqual(await sync(null), { accepted: true, scopeNonce: null });
+  });
+
+  await check("a new document ends the join of the old one", async () => {
+    const request = ask((await sync(context)).scopeNonce);
+    const honest = answer;
+    answer = () => null;
+    await page.run("void electronAPI.launchCS2GameJoin(args[0])", request);
+    await until("the server", () => redeemed.length === 2);
+    await page.open("app://hichat/index.html?later");
+    answer = honest;
+    assert.equal(await go({ ...request, ticketId: randomUUID(), requestId: randomUUID() }), "denied");
+    assert.equal(redeemed.length, 2);
+    assert.equal(steam().length, 1);
+  });
+
+  await check("no ticket, token or lobby is in the log or the hooks file", () => {
+    for (const text of [child.log, hooks().filter((line) => !line.startsWith("open-external")).join("\n")]) {
+      for (const word of [secret.ticket, secret.accessToken, lobbyId]) assert.ok(!text.includes(word));
+    }
+  });
+
   await check("no key is named in the log", () => {
     assert.match(child.log, /keyboard listener started/);
     assert.doesNotMatch(child.log, /Key[A-Z]|Space|F12/);
@@ -159,7 +225,7 @@ try {
 } catch (error) {
   runStopped(error);
 } finally {
-  await finish();
+  await finish(api.server);
 }
 console.log(failures ? `${failures} failed` : "all passed");
 process.exit(failures ? 1 : 0);

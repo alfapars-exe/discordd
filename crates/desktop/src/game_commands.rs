@@ -1,9 +1,11 @@
-//! Registered games, as the page asks for them. Port of
-//! electron/registered-games-ipc.ts and registered-game-name-ipc.ts.
+//! Registered games and joining a friend, as the page asks for them. Port of
+//! electron/registered-games-ipc.ts, registered-game-name-ipc.ts and
+//! cs2-join-ipc.ts.
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
 
 use crate::commands::{Answer, failed, trusted};
+use crate::cs2_join::{Ack, Status};
 use crate::games::{self, Activity, JoinAdapter, PublicGame};
 use crate::{Shell, validate, win};
 
@@ -122,4 +124,24 @@ pub async fn set_registered_game_overlay(
     let id = validate::string(&id, "game id", 64)?;
     let allowed = flag(&allowed, "overlay permission")?;
     shell.games.set_overlay(id, allowed).await
+}
+
+#[tauri::command]
+pub fn sync_game_join_context(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+    context: Value,
+) -> Answer<Ack> {
+    trusted(&window)?;
+    Ok(shell.cs2.sync(&context))
+}
+
+#[tauri::command]
+pub async fn launch_cs2_game_join(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+    request: Value,
+) -> Answer<Status> {
+    trusted(&window)?;
+    Ok(shell.cs2.launch(&request).await)
 }
