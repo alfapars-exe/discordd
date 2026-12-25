@@ -98,9 +98,7 @@ fn now() -> i64 {
 
 impl Overlay {
     pub fn new(identity: &Identity) -> Self {
-        let layout = Arc::new(Layout::new(
-            identity.settings.with_file_name("overlay-layout-v2.json"),
-        ));
+        let layout = Arc::new(Layout::new(identity.overlay.clone()));
         let own_program = std::env::current_exe()
             .ok()
             .and_then(|path| path.to_str().map(games::normalized))
@@ -397,10 +395,9 @@ impl Overlay {
     /// A new page starts with new windows: one that failed under the page
     /// before it, perhaps in the same crash, is not held against it.
     pub fn subscribe_main(&self, page: Page) {
-        self.with(|core, env| {
-            core.hud.close(env);
-            core.main = Some(page);
-        });
+        self.with(|core, env| core.hud.close(env));
+        // Also when there is no screen just now.
+        self.core().main = Some(page);
     }
 
     /// The page is gone, and with it everything it asked for.
@@ -417,7 +414,13 @@ impl Overlay {
     }
 
     /// False when it is no snapshot, or the shortcut could not be let go.
+    /// Nothing opens before the client itself is there: the data of the
+    /// Electron version may still be on its way in.
     pub fn snapshot(&self, raw: &Value) -> bool {
+        let moving = |app: &AppHandle| app.state::<Shell>().old_data.moving();
+        if self.app.get().is_none_or(moving) {
+            return false;
+        }
         let result = self.with(|core, env| {
             let snapshot = Snapshot::parse(raw, env.now)?;
             let passive = snapshot.voice_overlay_compatibility;

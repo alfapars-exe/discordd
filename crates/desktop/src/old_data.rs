@@ -304,13 +304,14 @@ impl OldData {
         diagnostics::write("info", "move", "done", &Value::Null);
     }
 
+    /// Whether the window has this module's page instead of the client.
+    pub fn moving(&self) -> bool {
+        *self.lock() != Mode::Off
+    }
+
     /// The window's first address.
     pub fn page(&self) -> &'static str {
-        if *self.lock() == Mode::Off {
-            APP_START
-        } else {
-            PAGE
-        }
+        if self.moving() { PAGE } else { APP_START }
     }
 }
 
