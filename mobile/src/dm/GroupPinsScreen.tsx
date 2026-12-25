@@ -85,6 +85,8 @@ export function GroupPinsScreen({
       }
       renderItem={({ item }) => (
         <Found
+          kind="group"
+          channelId={channelId}
           message={item}
           writer={item.user ?? group.members.find(({ id }) => id === item.user_id)}
           onPress={() => void run(() => show(item.id))}

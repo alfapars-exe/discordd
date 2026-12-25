@@ -43,6 +43,8 @@ export function DmPinsScreen({ route, navigation }: NativeStackScreenProps<Route
       }
       renderItem={({ item }) => (
         <Found
+          kind="dm"
+          channelId={channelId}
           message={readable(item, loaded)}
           writer={item.author}
           onPress={() => void run(() => show(item.id))}

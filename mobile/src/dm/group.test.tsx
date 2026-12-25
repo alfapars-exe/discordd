@@ -137,6 +137,40 @@ describe('a group conversation', () => {
     expect(drafts[composerKey('u1', 'group', 'g1')]?.files).toEqual([file]);
   });
 
+  it('sends files that did not arrive again, encrypted, until they do', async () => {
+    const fields = jest.spyOn(FormData.prototype, 'append');
+    const field = (name: string) => fields.mock.calls.filter(([key]) => key === name);
+    await open();
+    server.answers[POST] = () => {
+      const id = field('client_request_id').at(-1)![1];
+      server.answers[`GET /group-dms/g1/send-operations/${id}`] = () => [404, 'not found'];
+      return [503, 'down'];
+    };
+    const file = new File(['gizli plan'], 'plan.txt', { type: 'text/plain' });
+    await act(async () =>
+      useGroupDMStore.setState({
+        uploadRecoveries: {
+          g1: [{ id: 'r1', messageId: 'm1', files: [file], retrying: false, retryable: true }],
+        },
+      }),
+    );
+    await press('files-again');
+    await screen.findByTestId('pending-send');
+    expect(screen.getByTestId('failed-files')).toBeTruthy();
+
+    server.answers[POST] = () => [201, groupMessage('m2', { user_id: 'u1', user })];
+    await press('pending-check');
+    await waitFor(() => expect(screen.queryByTestId('failed-files')).toBeNull());
+    expect(screen.queryByTestId('pending-send')).toBeNull();
+    expect(new Set(field('client_request_id').map(([, id]) => id)).size).toBe(1);
+    for (const [, sentFile] of field('files')) {
+      const words = await (sentFile as unknown as File).text();
+      expect(words).not.toContain('gizli');
+    }
+    expect(field('files').length).toBeGreaterThan(1);
+    fields.mockRestore();
+  });
+
   it('can be written in right after it was made', async () => {
     conversations([], []);
     server.answers['GET /friends'] = [friendship('f1', berk)];
@@ -177,6 +211,25 @@ describe('a group conversation', () => {
     expect(posted.key_epoch).toBe(2);
     const forDevices = JSON.stringify(JSON.parse(posted.ciphertext));
     expect(forDevices).toContain('device-u3');
+  });
+
+  it('leaves out the devices of a member who was removed', async () => {
+    one({ members: [user, berk, cem] });
+    server.answers[POST] = kept('m2');
+    await open();
+    await say('üçümüze');
+    await waitFor(() => expect(sent('POST', '/group-dms/g1/messages')).toHaveLength(1));
+    expect(body('POST', '/group-dms/g1/messages').ciphertext).toContain('device-u3');
+    await waitFor(() => expect(written()).toBe(''));
+
+    await push('group_dm_update', group({ key_epoch: 2, members: [user, berk] }));
+    server.answers[POST] = kept('m3');
+    await say('ikimize');
+    await waitFor(() => expect(sent('POST', '/group-dms/g1/messages')).toHaveLength(2));
+    const { ciphertext, key_epoch: epoch } = body('POST', '/group-dms/g1/messages');
+    expect(epoch).toBe(2);
+    expect(ciphertext).toContain('device-u2');
+    expect(ciphertext).not.toContain('device-u3');
   });
 });
 
@@ -262,24 +315,24 @@ describe('pins and search of a group', () => {
     expect(useGroupDMStore.getState().messages.g1.map(({ id }) => id)).toEqual(['m0']);
   });
 
-  it('can still read older messages after a jump, though all were read before', async () => {
+  it('reads older messages a page at a time, also after a jump', async () => {
     // Without ciphertext there is nothing to decrypt, which would take its time.
     const from = (first: number) =>
-      Array.from({ length: 30 }, (_, index) =>
+      Array.from({ length: 50 }, (_, index) =>
         groupMessage(`m${first + index}`, { ciphertext: null }),
       );
-    const newest = from(100);
+    const newest = from(200);
     const around = from(50);
     server.answers['GET /group-dms/g1/messages'] = (call: Call) => [
       200,
       call.path.includes('around=')
         ? { messages: around, has_more: true, has_more_after: true }
-        : history(newest),
+        : history(call.path.includes('before=m200') ? from(190).slice(0, 10) : newest),
     ];
     server.answers['GET /group-dms/g1/pinned'] = { messages: [around[15]] };
     await open();
     const older = () =>
-      sent('GET', '/group-dms/g1/messages').filter(({ path }) => path.includes('limit=100'));
+      sent('GET', '/group-dms/g1/messages').filter(({ path }) => path.includes('before='));
     const top = async () => {
       const [shown] = await screen.findAllByText(unavailable());
       await fireEvent(shown, 'endReached');

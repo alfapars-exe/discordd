@@ -85,6 +85,8 @@ export function GroupSearchScreen({
         }
         renderItem={({ item }) => (
           <Found
+            kind="group"
+            channelId={channelId}
             message={item}
             writer={item.user ?? group.members.find(({ id }) => id === item.user_id)}
             onPress={() => void opening.run(() => show(item.id))}
