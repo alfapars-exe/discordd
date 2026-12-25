@@ -60,6 +60,7 @@ test('uses the web client key settings', async () => {
     ratchetWindowSize: 0,
     failureTolerance: -1,
     keyRingSize: 256,
+    discardFrameWhenCryptorNotReady: true,
   });
 });
 

@@ -25,4 +25,11 @@ subprojects {
     }
 }
 
+// Fixes to frame encryption that the LiveKit package does not name yet.
+allprojects {
+    configurations.configureEach {
+        resolutionStrategy.force("io.github.webrtc-sdk:android-prefixed:150.7871.10")
+    }
+}
+
 apply plugin: "com.facebook.react.rootproject"

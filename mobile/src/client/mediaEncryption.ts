@@ -53,6 +53,7 @@ class MediaKeys {
     ratchetWindowSize: 0,
     failureTolerance: -1,
     keyRingSize: 256,
+    discardFrameWhenCryptorNotReady: true,
   });
   readonly rooms = new Set<RoomEncryption>();
   /** The key our own frames are encrypted with. */

@@ -7,7 +7,7 @@ import { useTranslation } from 'react-i18next';
 import '../../client/src/i18n';
 import { usePreferencesSync } from '../../client/src/hooks/usePreferencesSync';
 import { useAuthStore } from '../../client/src/stores/authStore';
-import { initAppLifecycle } from '../../client/src/utils/nativePlugins';
+import { initAppLifecycle } from './client/nativePlugins';
 import { SessionProvider } from './Session';
 import { LoginScreen } from './account/LoginScreen';
 import { accountPages } from './account/routes';

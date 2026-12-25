@@ -30,6 +30,9 @@ const files = {
   [path.join(shared, 'i18n/index.ts')]: stand('i18n.ts'),
   [path.join(shared, 'utils/sounds.ts')]: stand('sounds.ts'),
   [path.join(shared, 'audio/microphonePipeline.ts')]: stand('microphonePipeline.ts'),
+  [path.join(shared, 'audio/captureOwnedMicrophone.ts')]: stand('captureOwnedMicrophone.ts'),
+  [path.join(shared, 'audio/MicrophoneTrackProcessor.ts')]: stand('MicrophoneTrackProcessor.ts'),
+  [path.join(shared, 'utils/nativePlugins.ts')]: stand('nativePlugins.ts'),
   [path.join(shared, 'audio/mediaEncryption.ts')]: stand('mediaEncryption.ts'),
   ...Object.fromEntries(
     inRust.map((name) => [path.join(shared, `crypto/${name}.ts`), stand(`crypto/${name}.ts`)]),

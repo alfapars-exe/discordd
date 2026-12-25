@@ -138,12 +138,20 @@ class Vault(context: ReactApplicationContext) : NativeVaultSpec(context) {
   }
 }
 
-class VaultPackage : BaseReactPackage() {
+class HiChatPackage : BaseReactPackage() {
   override fun getModule(name: String, context: ReactApplicationContext): NativeModule? =
-    if (name == NativeVaultSpec.NAME) Vault(context) else null
+    when (name) {
+      NativeVaultSpec.NAME -> Vault(context)
+      VoiceCall.NAME -> VoiceCall(context)
+      else -> null
+    }
 
   override fun getReactModuleInfoProvider() = ReactModuleInfoProvider {
-    val name = NativeVaultSpec.NAME
-    mapOf(name to ReactModuleInfo(name, Vault::class.java.name, false, false, false, true))
+    fun info(name: String, type: Class<*>, turbo: Boolean) =
+      name to ReactModuleInfo(name, type.name, false, false, false, turbo)
+    mapOf(
+      info(NativeVaultSpec.NAME, Vault::class.java, true),
+      info(VoiceCall.NAME, VoiceCall::class.java, false),
+    )
   }
 }

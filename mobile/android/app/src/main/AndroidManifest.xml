@@ -2,6 +2,18 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- A call goes on in the background, and says so in a notification. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Calls work without them, so stores may offer the app to any device. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <!-- Only to save a file to Downloads, which newer versions allow anyway. -->
     <uses-permission
       android:name="android.permission.WRITE_EXTERNAL_STORAGE"
@@ -32,6 +44,10 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent-filter>
       </activity>
+      <service
+        android:name=".VoiceCallService"
+        android:exported="false"
+        android:foregroundServiceType="mediaPlayback|microphone" />
       <!-- For background downloads, which the app does not use. -->
       <receiver
         android:name="com.ReactNativeBlobUtil.ReactNativeBlobUtilBackgroundReceiver"
