@@ -1,5 +1,6 @@
 import type { Section } from '../ui/sections';
 import { BlockedUsers } from './BlockedUsers';
+import { Cosmetics } from './cosmetics/Cosmetics';
 import { Encryption } from './Encryption';
 import { Profile } from './profile/Profile';
 import { Showcase } from './profile/Showcase';
@@ -27,6 +28,13 @@ export const accountSections: Section[] = [
     group,
     icon: 'speakerOff',
     component: BlockedUsers,
+  },
+  {
+    id: 'cosmetics',
+    title: 'settings:cosmetics',
+    group: 'settings:experienceGroup',
+    icon: 'smile',
+    component: Cosmetics,
   },
 ];
 

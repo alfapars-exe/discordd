@@ -14,7 +14,8 @@
     "changeAvatar": "Avatarı değiştir",
     "avatarRule": "En fazla 8 MB; JPG, PNG, WebP veya GIF.",
     "linkRule": "Bağlantı http:// veya https:// ile başlayan geçerli bir adres olmalı.",
-    "linkLabelRule": "Bağlantıya bir ad ver."
+    "linkLabelRule": "Bağlantıya bir ad ver.",
+    "cosmeticsNotLoaded": "Süsler yüklenemedi."
   },
   "en": {
     "serverSilent": "The server is not responding. Try again in a few minutes.",
@@ -31,6 +32,7 @@
     "changeAvatar": "Change avatar",
     "avatarRule": "At most 8 MB; JPG, PNG, WebP or GIF.",
     "linkRule": "The link must be a valid address that starts with http:// or https://.",
-    "linkLabelRule": "Give the link a name."
+    "linkLabelRule": "Give the link a name.",
+    "cosmeticsNotLoaded": "Could not load the cosmetics."
   }
 }
