@@ -99,9 +99,10 @@ test('keeps the old key when the call moved on meanwhile', async () => {
 test('does not confirm, and reports, when a sender is not encrypted', async () => {
   webrtc.broken = true;
   const { send, confirm, errors } = await call();
-  send('mic');
+  const track = send('mic');
   expect(await confirm()).toBe('error');
   expect(errors).toHaveLength(1);
+  expect(track.mediaStreamTrack.enabled).toBe(false);
 });
 
 test('reports frames that could not be encrypted', async () => {

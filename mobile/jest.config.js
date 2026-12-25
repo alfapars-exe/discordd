@@ -42,6 +42,7 @@ module.exports = {
     '/MicrophoneTrackProcessor$': '<rootDir>/src/client/MicrophoneTrackProcessor.ts',
     '/nativePlugins$': '<rootDir>/src/client/nativePlugins.ts',
     '/mediaEncryption$': '<rootDir>/src/client/mediaEncryption.ts',
+    '^@livekit/react-native$': '<rootDir>/test/livekit.js',
     '^@livekit/react-native-webrtc$': '<rootDir>/test/webrtc.js',
   },
   transform: {
