@@ -3,6 +3,7 @@
  * everything else. `document` only says whether the app is in front; settings
  * the client writes to its styles are dropped, and nothing can be drawn.
  */
+import './intl';
 import { useSyncExternalStore } from 'react';
 import { AccessibilityInfo, AppState, Platform } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';

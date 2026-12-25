@@ -12,6 +12,7 @@ import { useReadStateStore } from '../../client/src/stores/readStateStore';
 import { useRoleStore } from '../../client/src/stores/roleStore';
 import { useServerStore } from '../../client/src/stores/serverStore';
 import { useSoundboardStore } from '../../client/src/stores/soundboardStore';
+import { useVoiceStore } from '../../client/src/stores/voiceStore';
 import { followDestinations } from './navigation';
 
 type Socket = ReturnType<typeof useWebSocket>;
@@ -31,6 +32,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     useGameJoinStore.getState().register(connected ? sendWS : null);
     return () => useGameJoinStore.getState().register(null);
   }, [connected, sendWS]);
+  // Voice states, status and voice commands leave through the voice store.
+  useEffect(() => {
+    useVoiceStore.getState().registerWsSend(sendWS);
+    return () => useVoiceStore.getState().registerWsSend(null);
+  }, [sendWS]);
   const serverId = useServerStore((s) => s.activeServerId);
 
   // The same refetch as the web layout does when the server changes.
