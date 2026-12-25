@@ -125,6 +125,7 @@ const page = {
 web.document = page;
 AppState.addEventListener('change', () => {
   page.dispatchEvent(new PlainEvent('visibilitychange') as unknown as Event);
+  window.dispatchEvent(new Event(inFront() ? 'focus' : 'blur'));
 });
 
 const navigator = web.navigator as Record<string, unknown>;

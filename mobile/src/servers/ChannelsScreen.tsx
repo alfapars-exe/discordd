@@ -1,10 +1,10 @@
 import { FlatList, Pressable, SectionList, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useNavigation } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
 import { useChannelStore } from '../../../client/src/stores/channelStore';
 import { useReadStateStore } from '../../../client/src/stores/readStateStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
+import { useUIStore } from '../../../client/src/stores/uiStore';
 import type { Channel } from '../../../client/src/types';
 import { ConnectionBanner } from '../ui/ConnectionBanner';
 import { Avatar } from '../ui/Avatar';
@@ -21,7 +21,6 @@ const signs: Record<Channel['type'], IconName> = {
 
 /** Servers on the left, the chosen server's channels beside them. */
 export function ChannelsScreen() {
-  const navigation = useNavigation();
   const { t } = useTranslation(['channels', 'servers']);
   const insets = useSafeAreaInsets();
   const servers = useServerStore((s) => s.servers);
@@ -34,8 +33,7 @@ export function ChannelsScreen() {
 
   const open = (channel: Channel) => {
     if (!serverId || channel.type !== 'text') return;
-    useChannelStore.getState().selectChannel(channel.id);
-    navigation.navigate('Chat', { serverId, channelId: channel.id, name: channel.name });
+    useUIStore.getState().openTab(channel.id, 'text', channel.name);
   };
 
   return (

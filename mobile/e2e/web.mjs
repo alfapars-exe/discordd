@@ -43,6 +43,18 @@ export async function openWeb({ username, password, server, channel }) {
       await composer.press('Enter');
       await this.sees(text);
     },
+    async sendPicture(path) {
+      await page.locator('input[type=file]').first().setInputFiles(path);
+      await composer.press('Enter');
+    },
+    /** Opens the newest hidden picture and waits until it is really drawn. */
+    async seesPicture() {
+      await page.getByRole('button', { name: "Show this message's attachments" }).last().click();
+      await page.waitForFunction(() => {
+        const pictures = [...document.querySelectorAll('.messages-scroll img[src^="blob:"]')];
+        return pictures.some((picture) => picture.naturalWidth === 90);
+      });
+    },
     sees: (text) => page.locator('.messages-scroll').getByText(text, { exact: true }).waitFor(),
     screenshot: (path) => page.screenshot({ path }),
     close: () => browser.close(),

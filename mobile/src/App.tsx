@@ -5,6 +5,7 @@ import { DarkTheme, NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { useTranslation } from 'react-i18next';
 import '../../client/src/i18n';
+import { usePreferencesSync } from '../../client/src/hooks/usePreferencesSync';
 import { useAuthStore } from '../../client/src/stores/authStore';
 import { initAppLifecycle } from '../../client/src/utils/nativePlugins';
 import { SessionProvider } from './Session';
@@ -14,6 +15,7 @@ import { adminPages } from './admin/routes';
 import { chatPages } from './chat/routes';
 import { dmPages } from './dm/routes';
 import { inboxPages } from './inbox/routes';
+import { followPages, navigation } from './navigation';
 import type { Routes } from './routes';
 import { serverPages } from './servers/routes';
 import { Tabs } from './Tabs';
@@ -52,6 +54,8 @@ export default function App() {
   const ready = useAuthStore((s) => s.isInitialized);
   const userId = useAuthStore((s) => s.user?.id);
 
+  usePreferencesSync();
+
   useEffect(() => {
     void initialize();
   }, [initialize]);
@@ -62,12 +66,17 @@ export default function App() {
   return (
     <SafeAreaProvider>
       <StatusBar barStyle="light-content" />
-      {!ready ? <Starting /> : userId ? <Session key={userId} /> : <LoginScreen />}
-      <Confirm />
-      <Toasts />
+      <View style={styles.app} onTouchStart={active}>
+        {!ready ? <Starting /> : userId ? <Session key={userId} /> : <LoginScreen />}
+        <Confirm />
+        <Toasts />
+      </View>
     </SafeAreaProvider>
   );
 }
+
+/** The shared code tells by such events whether someone is there. */
+const active = () => void window.dispatchEvent(new Event('touchstart'));
 
 function Starting() {
   const { t } = useTranslation('common');
@@ -84,7 +93,7 @@ function Session() {
   return (
     <SessionProvider>
       <VoiceLayer>
-        <NavigationContainer theme={navigationTheme}>
+        <NavigationContainer ref={navigation} theme={navigationTheme} onStateChange={followPages}>
           <Stack.Navigator>
             <Stack.Screen name="Tabs" component={Tabs} options={{ headerShown: false }} />
             {pages.map((page) => (
@@ -98,6 +107,7 @@ function Session() {
 }
 
 const styles = StyleSheet.create({
+  app: { flex: 1 },
   starting: {
     flex: 1,
     alignItems: 'center',

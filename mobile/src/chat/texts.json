@@ -1,0 +1,12 @@
+{
+  "tr": {
+    "photos": "Fotoğraf veya video",
+    "takePhoto": "Fotoğraf çek",
+    "files": "Dosya"
+  },
+  "en": {
+    "photos": "Photo or video",
+    "takePhoto": "Take a photo",
+    "files": "File"
+  }
+}

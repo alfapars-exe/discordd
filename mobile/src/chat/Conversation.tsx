@@ -14,10 +14,18 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useHeaderHeight } from '@react-navigation/elements';
 import { useTranslation } from 'react-i18next';
 import { useChatContext, type ChatMessage } from '../../../client/src/hooks/useChatContext';
+import { useAttachmentRejectionToast } from '../../../client/src/hooks/useAttachmentRejectionToast';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
+import { useToastStore } from '../../../client/src/stores/toastStore';
+import { MAX_FILES } from '../../../client/src/utils/constants';
+import { validateFiles } from '../../../client/src/utils/fileValidation';
+import { pickFiles, pickPictures, takePicture } from '../client/pick';
 import { Avatar } from '../ui/Avatar';
 import { ConnectionBanner } from '../ui/ConnectionBanner';
+import { IconButton, Row } from '../ui/controls';
+import { Sheet } from '../ui/Sheet';
 import { radius, space, target, theme } from '../ui/theme';
+import { Attachments, readableSize } from './Attachments';
 
 type Props = {
   /** Messages here are end-to-end encrypted, so writing waits for this phone's keys. */
@@ -65,7 +73,7 @@ export function Conversation({ encrypted, welcome, placeholder }: Props) {
           )
         }
         renderItem={({ item, index }) => (
-          <Row message={item} grouped={sameGroup(item, newestFirst[index + 1])} />
+          <MessageRow message={item} grouped={sameGroup(item, newestFirst[index + 1])} />
         )}
       />
       {typingUsers.length > 0 && (
@@ -87,48 +95,109 @@ export function Conversation({ encrypted, welcome, placeholder }: Props) {
 }
 
 function Composer({ placeholder }: { placeholder: string }) {
-  const { t } = useTranslation('common');
+  const { t } = useTranslation(['chat', 'common', 'phone']);
   const { canSend, sendMessage, sendTyping } = useChatContext();
+  const reportRejected = useAttachmentRejectionToast();
   const [text, setText] = useState('');
+  const [files, setFiles] = useState<File[]>([]);
+  const [choosing, setChoosing] = useState(false);
   const [sending, setSending] = useState(false);
-  const ready = !!text.trim() && canSend && !sending;
+  const ready = (!!text.trim() || files.length > 0) && canSend && !sending;
 
   const send = async () => {
     if (!ready) return;
     setSending(true);
-    const sent = await sendMessage(text.trim()).catch(() => false);
+    const sent = await sendMessage(text.trim(), files).catch(() => false);
     setSending(false);
     // A refusal has already raised a notice; the text stays for another try.
-    if (sent) setText('');
+    if (!sent) return;
+    setText('');
+    setFiles([]);
+  };
+
+  const add = async (pick: () => Promise<File[]>) => {
+    setChoosing(false);
+    const { addToast } = useToastStore.getState();
+    try {
+      const { valid, rejected } = validateFiles(await pick());
+      reportRejected(rejected);
+      if (files.length + valid.length > MAX_FILES) {
+        addToast('warning', t('chat:tooManyFiles', { max: MAX_FILES }));
+      }
+      setFiles((now) => [...now, ...valid].slice(0, MAX_FILES));
+    } catch {
+      addToast('error', t('common:somethingWentWrong'));
+    }
   };
 
   return (
-    <View style={styles.composer}>
-      <TextInput
-        accessibilityLabel={placeholder}
-        placeholder={placeholder}
-        placeholderTextColor={theme.muted}
-        editable={canSend && !sending}
-        multiline
-        value={text}
-        onChangeText={(value) => {
-          setText(value);
-          if (value.trim()) sendTyping();
-        }}
-        style={styles.input}
-        testID="composer"
-      />
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ disabled: !ready }}
-        disabled={!ready}
-        onPress={() => void send()}
-        style={[styles.send, !ready && styles.disabled]}
-        testID="send"
-      >
-        <Text style={styles.sendText}>{t('send')}</Text>
-      </Pressable>
-    </View>
+    <>
+      {files.map((file, index) => (
+        <View key={index} style={styles.chosen}>
+          <Text numberOfLines={1} style={styles.body}>
+            {file.name} · {readableSize(file.size)}
+          </Text>
+          <IconButton
+            icon="close"
+            label={`${t('common:remove')} ${file.name}`}
+            disabled={sending}
+            onPress={() => setFiles((now) => now.filter((other) => other !== file))}
+          />
+        </View>
+      ))}
+      <View style={styles.composer}>
+        <IconButton
+          icon="attach"
+          label={t('chat:attachFile')}
+          disabled={!canSend || sending}
+          onPress={() => setChoosing(true)}
+          testID="attach"
+        />
+        <TextInput
+          accessibilityLabel={placeholder}
+          placeholder={placeholder}
+          placeholderTextColor={theme.muted}
+          editable={canSend && !sending}
+          multiline
+          value={text}
+          onChangeText={(value) => {
+            setText(value);
+            if (value.trim()) sendTyping();
+          }}
+          style={styles.input}
+          testID="composer"
+        />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ disabled: !ready }}
+          disabled={!ready}
+          onPress={() => void send()}
+          style={[styles.send, !ready && styles.disabled]}
+          testID="send"
+        >
+          <Text style={styles.sendText}>{t('common:send')}</Text>
+        </Pressable>
+      </View>
+      <Sheet open={choosing} onClose={() => setChoosing(false)} title={t('chat:attachFile')}>
+        <Row
+          icon="screen"
+          title={t('phone:chat.photos')}
+          onPress={() => void add(() => pickPictures(MAX_FILES, 'mixed'))}
+          testID="attach-photos"
+        />
+        <Row
+          icon="camera"
+          title={t('phone:chat.takePhoto')}
+          onPress={() => void add(takePicture)}
+        />
+        <Row
+          icon="attach"
+          title={t('phone:chat.files')}
+          onPress={() => void add(pickFiles)}
+          testID="attach-files"
+        />
+      </Sheet>
+    </>
   );
 }
 
@@ -138,7 +207,7 @@ export function sameGroup(message: ChatMessage, before: ChatMessage | undefined)
   return Date.parse(message.created_at) - Date.parse(before.created_at) < 5 * 60_000;
 }
 
-function Row({ message, grouped }: { message: ChatMessage; grouped: boolean }) {
+function MessageRow({ message, grouped }: { message: ChatMessage; grouped: boolean }) {
   const { t, i18n } = useTranslation(['chat', 'common']);
   const author = message.author.display_name || message.author.username;
   const locked = message.encryption_version === 1 && message.content === null;
@@ -162,15 +231,13 @@ function Row({ message, grouped }: { message: ChatMessage; grouped: boolean }) {
             })}
           </Text>
         )}
-        <Text selectable={!locked} style={locked ? styles.locked : styles.content}>
-          {locked ? t('common:encryptedMessageUnavailable') : message.content}
-          {!!message.edited_at && <Text style={styles.time}> {t('chat:edited')}</Text>}
-        </Text>
-        {message.attachments?.map((file) => (
-          <Text key={file.id} style={styles.locked}>
-            📎 {file.filename}
+        {(locked || !!message.content || !!message.edited_at) && (
+          <Text selectable={!locked} style={locked ? styles.locked : styles.content}>
+            {locked ? t('common:encryptedMessageUnavailable') : message.content}
+            {!!message.edited_at && <Text style={styles.time}> {t('chat:edited')}</Text>}
           </Text>
-        ))}
+        )}
+        <Attachments message={message} />
       </View>
     </View>
   );
@@ -184,12 +251,19 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', gap: space[3] },
   first: { marginTop: space[4] },
   gutter: { width: 40 },
-  body: { flex: 1 },
+  body: { flex: 1, color: theme.text },
   author: { color: theme.title, fontSize: 16, fontWeight: '700' },
   time: { color: theme.muted, fontSize: 12 },
   content: { color: theme.text, fontSize: 16, lineHeight: 23 },
   locked: { color: theme.muted, fontStyle: 'italic' },
   composer: { flexDirection: 'row', alignItems: 'flex-end', gap: space[2], padding: space[3] },
+  chosen: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: space[4],
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderColor: theme.border,
+  },
   input: {
     flex: 1,
     minHeight: target.touch,

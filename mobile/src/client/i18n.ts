@@ -46,6 +46,24 @@ import enSettings from '../../../client/src/i18n/locales/en/settings.json';
 import enSoundboard from '../../../client/src/i18n/locales/en/soundboard.json';
 import enTerms from '../../../client/src/i18n/locales/en/terms.json';
 import enVoice from '../../../client/src/i18n/locales/en/voice.json';
+import account from '../account/texts.json';
+import admin from '../admin/texts.json';
+import chat from '../chat/texts.json';
+import dm from '../dm/texts.json';
+import inbox from '../inbox/texts.json';
+import servers from '../servers/texts.json';
+import voice from '../voice/texts.json';
+
+/** What only the phone says, by area: t('phone:chat.photos'). */
+const phone = (language: 'tr' | 'en') => ({
+  account: account[language],
+  admin: admin[language],
+  chat: chat[language],
+  dm: dm[language],
+  inbox: inbox[language],
+  servers: servers[language],
+  voice: voice[language],
+});
 
 export const SUPPORTED_LANGUAGES = { en: 'English', tr: 'Türkçe' } as const;
 export type Language = keyof typeof SUPPORTED_LANGUAGES;
@@ -74,6 +92,7 @@ const resources = {
     soundboard: trSoundboard,
     terms: trTerms,
     voice: trVoice,
+    phone: phone('tr'),
   },
   en: {
     audit: enAudit,
@@ -97,6 +116,7 @@ const resources = {
     soundboard: enSoundboard,
     terms: enTerms,
     voice: enVoice,
+    phone: phone('en'),
   },
 };
 export const ALL_NAMESPACES = Object.keys(resources.tr);

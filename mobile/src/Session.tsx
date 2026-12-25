@@ -1,11 +1,18 @@
 import { createContext, useContext, useEffect, type ReactNode } from 'react';
 import { useE2EE } from '../../client/src/hooks/useE2EE';
+import { useIdleDetection } from '../../client/src/hooks/useIdleDetection';
+import { useServerCosmeticsSync } from '../../client/src/hooks/useServerCosmeticsSync';
+import { useThreadReconnectRefresh } from '../../client/src/hooks/useThreadReconnectRefresh';
 import { useWebSocket } from '../../client/src/hooks/useWebSocket';
 import { useChannelStore } from '../../client/src/stores/channelStore';
+import { useGameJoinStore } from '../../client/src/stores/gameJoinStore';
+import { useInviteStore } from '../../client/src/stores/inviteStore';
 import { useMemberStore } from '../../client/src/stores/memberStore';
 import { useReadStateStore } from '../../client/src/stores/readStateStore';
 import { useRoleStore } from '../../client/src/stores/roleStore';
 import { useServerStore } from '../../client/src/stores/serverStore';
+import { useSoundboardStore } from '../../client/src/stores/soundboardStore';
+import { followDestinations } from './navigation';
 
 type Socket = ReturnType<typeof useWebSocket>;
 const SocketContext = createContext<Socket | null>(null);
@@ -13,13 +20,25 @@ const SocketContext = createContext<Socket | null>(null);
 /** Holds the one live connection of a signed-in account. */
 export function SessionProvider({ children }: { children: ReactNode }) {
   const socket = useWebSocket();
+  const { connectionStatus, sendPresenceUpdate, sendWS } = socket;
+  const connected = connectionStatus === 'connected';
   useE2EE();
+  useThreadReconnectRefresh(connected);
+  useIdleDetection({ sendPresenceUpdate });
+  useServerCosmeticsSync();
+  useEffect(followDestinations, []);
+  useEffect(() => {
+    useGameJoinStore.getState().register(connected ? sendWS : null);
+    return () => useGameJoinStore.getState().register(null);
+  }, [connected, sendWS]);
   const serverId = useServerStore((s) => s.activeServerId);
 
   // The same refetch as the web layout does when the server changes.
   useEffect(() => {
     if (!serverId) return;
     useChannelStore.getState().hydrateFromCache();
+    useInviteStore.getState().clearForServerSwitch();
+    useSoundboardStore.getState().clearForServerSwitch();
     void useServerStore.getState().fetchActiveServer();
     void useChannelStore.getState().fetchChannels();
     void useMemberStore.getState().fetchMembers(serverId);

@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { crc32, deflateSync } from 'node:zlib';
 import { openWeb } from './web.mjs';
 
 const [apk, shots] = process.argv.slice(2);
@@ -88,6 +89,26 @@ async function type(id, text) {
 let shot = 0;
 function screenshot(name) {
   writeFileSync(join(shots, `${++shot}-${name}.png`), adb('exec-out', 'screencap', '-p'));
+}
+
+/** A picture of one colour. */
+function png(size, colour) {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const [length, sum] = [Buffer.alloc(4), Buffer.alloc(4)];
+    length.writeUInt32BE(data.length);
+    sum.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, sum]);
+  };
+  const head = Buffer.from([0, 0, 0, size, 0, 0, 0, size, 8, 2, 0, 0, 0]);
+  const row = [0, ...Array.from({ length: size }, () => colour).flat()];
+  const rows = Buffer.from(Array.from({ length: size }, () => row).flat());
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', head),
+    chunk('IDAT', deflateSync(rows)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
 }
 
 mkdirSync(shots, { recursive: true });
@@ -173,6 +194,33 @@ try {
   screenshot('encrypted');
   console.log('the web client reads what the phone encrypted');
 
+  const fromWeb = join(shots, 'webden.png');
+  writeFileSync(fromWeb, png(80, [0, 160, 90]));
+  await web.sendPicture(fromWeb);
+  tap(await byId('reveal-media'));
+  await byId('picture-webden.png');
+  await wait(1000);
+  await byId('picture-webden.png'); // Still there: a picture that cannot be drawn becomes a file.
+  screenshot('picture-from-web');
+  console.log('the phone opens a picture the web client encrypted');
+
+  const fromPhone = join(shots, 'telefondan.png');
+  writeFileSync(fromPhone, png(90, [220, 60, 60]));
+  adb('push', fromPhone, '/sdcard/Pictures/telefondan.png');
+  shell(
+    'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Pictures/telefondan.png',
+  );
+  tap(await byId('attach'));
+  tap(await byId('attach-photos'));
+  tap(await find('a photo to choose', (n) => /^(Photo|Media) taken/.test(n['content-desc'])));
+  screenshot('choosing');
+  tap(await find('the button that takes it', (n) => /^(Add|Done)\b/.test(n.text)));
+  await find('the chosen file', (n) => / · \d+ B$/.test(n.text));
+  tap(await byId('send'));
+  await web.seesPicture();
+  screenshot('picture-from-phone');
+  console.log('the web client opens a picture the phone encrypted');
+
   shell(`am force-stop ${APP}`);
   await web.send('Telefon kapalıyken');
   shell(`am start -W -n ${APP}/.MainActivity`);
@@ -202,8 +250,19 @@ try {
 
   const stored = (await api(messages, token)).messages;
   const secret = stored.filter((m) => m.encryption_version === 1);
-  if (secret.length !== 5 || /ifreli|gizli|kapal|Yeniden/.test(JSON.stringify(stored))) {
+  if (secret.length !== 7 || /ifreli|gizli|kapal|Yeniden/.test(JSON.stringify(stored))) {
     throw new Error(`the server holds ${secret.length} encrypted messages, or can read one`);
+  }
+  const files = secret.flatMap((m) => m.attachments);
+  if (files.length !== 2) throw new Error(`the server holds ${files.length} files`);
+  for (const { file_url: url } of files) {
+    const response = await fetch(new URL(url, API), {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (!response.ok || !bytes.length || bytes.includes('IHDR')) {
+      throw new Error(`a stored file is missing or readable: ${response.status}`);
+    }
   }
   console.log('the server holds only ciphertext');
 } catch (error) {

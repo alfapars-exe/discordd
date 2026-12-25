@@ -4,22 +4,25 @@ import {
   type BottomTabBarProps,
 } from '@react-navigation/bottom-tabs';
 import { useTranslation } from 'react-i18next';
-import { useDMStore } from '../../client/src/stores/dmStore';
-import { useNotificationStore } from '../../client/src/stores/notificationStore';
+import { formatNotificationBadge } from '../../client/src/hooks/useNotificationBadge';
+import { useUnreadTotals } from '../../client/src/hooks/useUnreadTotals';
 import { YouScreen } from './account/YouScreen';
 import { MessagesScreen } from './dm/MessagesScreen';
 import { InboxScreen } from './inbox/InboxScreen';
+import type { TabRoutes } from './routes';
 import { ChannelsScreen } from './servers/ChannelsScreen';
 import { Icon, type IconName } from './ui/Icon';
 import { theme } from './ui/theme';
 import { VoiceBar } from './voice/VoiceLayer';
 
-const Tab = createBottomTabNavigator();
+const Tab = createBottomTabNavigator<TabRoutes>();
 
 const icon =
   (name: IconName) =>
   ({ color, size }: { color: string; size: number }) =>
     <Icon name={name} color={color} size={size} />;
+
+const badge = (count: number) => (count > 0 ? formatNotificationBadge(count) : undefined);
 
 const bar = (props: BottomTabBarProps) => (
   <>
@@ -31,8 +34,7 @@ const bar = (props: BottomTabBarProps) => (
 /** The four places of the app; a voice connection stays visible above them. */
 export function Tabs() {
   const { t } = useTranslation('common');
-  const direct = useDMStore((s) => s.getTotalDMUnread());
-  const notices = useNotificationStore((s) => s.unreadCount);
+  const { channels, direct, notices } = useUnreadTotals();
   return (
     <Tab.Navigator
       tabBar={bar}
@@ -46,7 +48,7 @@ export function Tabs() {
       <Tab.Screen
         name="Servers"
         component={ChannelsScreen}
-        options={{ title: t('servers'), tabBarIcon: icon('servers') }}
+        options={{ title: t('servers'), tabBarIcon: icon('servers'), tabBarBadge: badge(channels) }}
       />
       <Tab.Screen
         name="Messages"
@@ -54,7 +56,7 @@ export function Tabs() {
         options={{
           title: t('messages'),
           tabBarIcon: icon('message'),
-          tabBarBadge: direct || undefined,
+          tabBarBadge: badge(direct),
           tabBarButtonTestID: 'tab-messages',
         }}
       />
@@ -64,7 +66,7 @@ export function Tabs() {
         options={{
           title: t('shellNotifications'),
           tabBarIcon: icon('bell'),
-          tabBarBadge: notices || undefined,
+          tabBarBadge: badge(notices),
           tabBarButtonTestID: 'tab-inbox',
         }}
       />
