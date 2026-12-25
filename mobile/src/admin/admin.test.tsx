@@ -11,8 +11,8 @@ const token = `x.${btoa(JSON.stringify({ exp: 4102444800, sid: 'session', user_i
 const created_at = '2026-12-24T09:00:00Z';
 const down = () => [500, 'down'];
 const press = async (id: string) => fireEvent.press(await screen.findByTestId(id));
-const write = async (id: string, text: string) =>
-  fireEvent.changeText(await screen.findByTestId(id), text);
+const write = async (id: string, words: string) =>
+  fireEvent.changeText(await screen.findByTestId(id), words);
 const body = (method: string, path: string) => JSON.parse(sent(method, path).at(-1)!.body);
 
 /** Signs in as a platform admin and opens a section of the Admin page. */
