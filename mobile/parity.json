@@ -377,7 +377,7 @@
       "done": "people/people.test.tsx: writes, calls, befriends and ignores"
     },
     "p5.three-columns": {
-      "area": "account"
+      "not_applicable": "A phone has one column: the editor, the preview and the board are pages, each with its own item here."
     },
     "p5.scope": {
       "area": "account",
@@ -975,7 +975,7 @@
       "done": "shell.test.tsx: one page at a time: the bar changes places, back returns to where one was"
     },
     "p1.mobile-drawers": {
-      "area": "shared"
+      "not_applicable": "The drawers of the narrow web page: here the Servers tab and the Members page take their place."
     },
     "p1.mobile-header": {
       "area": "shared",

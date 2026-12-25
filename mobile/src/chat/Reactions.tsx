@@ -52,7 +52,7 @@ function CustomReaction({ emoji, ...props }: One & { emoji: { id: string; animat
   const { message, kind, reaction } = props;
   const { channelId } = useChatContext();
   const scopes = useReactionScopes({ reaction, sourceKind: kind, sourceChannelId: channelId });
-  const users = [...reaction.users].sort();
+  const users = [...reaction.users].sort((a, b) => (a < b ? -1 : Number(a > b)));
   return (
     <MediaGate
       message={message}
