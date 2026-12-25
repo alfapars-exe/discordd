@@ -215,6 +215,19 @@ export function runStopped(error) {
   console.log(`FAIL  the run stopped: ${error?.stack ?? error}`);
 }
 
+/** A browser lets go of its profile only some time after its shell has ended. */
+export async function remove(folder) {
+  ownBrowsers().forEach(endProcess);
+  await until(`removing ${folder}`, () => {
+    try {
+      rmSync(folder, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }, 60_000);
+}
+
 export async function finish(...servers) {
   for (const child of children) if (child.exitCode === null) child.kill();
   await sleep(1_000);
@@ -228,6 +241,6 @@ export async function finish(...servers) {
     for (const child of children) console.log(`--- shell ${child.pid}\n${child.log}`);
     console.log(`kept ${temp}`);
   } else {
-    rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+    await remove(temp);
   }
 }

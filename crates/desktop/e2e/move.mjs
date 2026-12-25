@@ -14,7 +14,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Page, check, crate, children, dist, exited, finish, home, hooks, launch, listen, runStopped, start, temp, until } from "./harness.mjs";
+import { Page, check, crate, children, dist, exited, finish, home, hooks, launch, listen, remove, runStopped, start, temp, until } from "./harness.mjs";
 
 const root = resolve(crate, "../..");
 const made = join(temp, "made");
@@ -34,10 +34,10 @@ const server = await listen(async (request, response) => {
   response.writeHead(200, { "Content-Type": "application/json" }).end("{}");
 });
 
-function reset(exported = true) {
+async function reset(exported = true) {
   // Left by a check that failed.
   for (const child of children) if (child.exitCode === null) child.kill();
-  for (const folder of [home, old, `${old}.moved`]) rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 300 });
+  for (const folder of [home, old, `${old}.moved`]) await remove(folder);
   cpSync(made, old, { recursive: true, filter: (path) => exported || !path.endsWith("desktop-move.bin") });
 }
 const extra = (more = {}) => ({ HICHAT_DESKTOP_OLD_PROFILE: old, ...more });
@@ -121,7 +121,7 @@ try {
   if (!messages) throw new Error("no export to go on with");
 
   await check("an import cut off anywhere starts again and loses nothing", async () => {
-    reset();
+    await reset();
     const before = hash();
     for (const [point, after] of [["piece-3", "importing"], ["piece-6", "importing"], ["written", "importing"], ["imported", "imported"]]) {
       await cut(point);
@@ -143,7 +143,7 @@ try {
     await exited(child);
   });
   await check("a stop between confirming and cleaning up is finished later", async () => {
-    reset();
+    await reset();
     await cut("imported");
     await cut("confirmed");
     assert.equal(state(), "confirmed");
@@ -157,7 +157,7 @@ try {
     await exited(child);
   });
   await check("an undisturbed import ends in the same run", async () => {
-    reset();
+    await reset();
     const { child, page } = await start(undefined, extra({ HICHAT_DESKTOP_MOVE_SETTLED_MS: "500" }));
     await client(page);
     await until("the confirmation", () => state() === "done");
@@ -169,7 +169,7 @@ try {
     await exited(child);
   });
   await check("without an export the client does not start by itself", async () => {
-    reset(false);
+    await reset(false);
     let { child, page } = await start(undefined, extra());
     await until("the message", async () => (await text(page)).includes("Eski veriler hazır değil"));
     assert.equal(state(), "waiting");
@@ -189,7 +189,7 @@ try {
     await exited(child);
   });
   await check("a damaged export is refused and left alone", async () => {
-    reset();
+    await reset();
     const bytes = readFileSync(file);
     bytes[bytes.length - 20] ^= 1;
     writeFileSync(file, bytes);

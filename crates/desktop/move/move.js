@@ -208,4 +208,4 @@
     show("Veriler taşınamadı", "Hiçbir şey kaybolmadı: eski verilerin olduğu gibi duruyor.", code,
       [["Yeniden dene", () => post("retry")], close, without]);
   }
-})();
+})().catch(console.error);
