@@ -102,14 +102,14 @@ export function useOpenAtMessage(): {
       }
       // Same-server targets can be named from the loaded channel tree.
       const label =
-        channelName ??
+        channelName ||
         (targetServerId === activeServerId
           ? useChannelStore
               .getState()
               .categories.flatMap((c) => c.channels)
               .find((c) => c.id === channelId)?.name
-          : undefined) ??
-        useThreadStore.getState().byID[channelId]?.name ??
+          : undefined) ||
+        useThreadStore.getState().byID[channelId]?.name ||
         "";
 
       if (targetServerId === activeServerId) selectChannel(channelId);

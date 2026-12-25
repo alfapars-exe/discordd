@@ -219,6 +219,12 @@ describe("useOpenAtMessage — a thread this session has not seen", () => {
     expect(setScroll()).toHaveBeenCalledWith("m-1");
   });
 
+  it("uses the thread's name when the caller has an empty one", async () => {
+    const { result } = renderHook(() => useOpenAtMessage());
+    await act(async () => { await result.current.openAtMessage("srv-2", "topic", "m-1", ""); });
+    expect(openTab()).toHaveBeenCalledExactlyOnceWith("topic", "text", "Topic", other);
+  });
+
   it.each([
     ["is refused", { success: false, error: "forbidden" }],
     ["belongs to a hidden channel", { success: true, data: { ...thread, parent_channel_id: "hidden" } }],
