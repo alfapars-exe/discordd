@@ -41,6 +41,11 @@ export async function openWeb({ username, password, server, channel }) {
   await page.locator('button.ch-tree-item', { hasText: channel }).first().click();
   const composer = page.getByPlaceholder(/^Message #/i);
   await composer.waitFor();
+  // Offered some time after encryption starts, and it covers everything.
+  await page.addLocatorHandler(
+    page.getByRole('heading', { name: 'Protect Your Encrypted Messages' }),
+    () => page.getByRole('button', { name: 'Later', exact: true }).click(),
+  );
   return {
     async send(text) {
       await composer.fill(text);
