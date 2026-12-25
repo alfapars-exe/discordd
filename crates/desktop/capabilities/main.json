@@ -18,6 +18,13 @@
     "allow-flash-frame",
     "allow-get-display-info",
     "allow-reserve-api-request",
-    "allow-cancel-api-request"
+    "allow-cancel-api-request",
+    "allow-subscribe-hotkeys",
+    "allow-acquire-ptt-lease",
+    "allow-release-ptt-lease",
+    "allow-register-ptt-shortcut",
+    "allow-unregister-ptt-shortcut",
+    "allow-register-mute-hotkey-shortcut",
+    "allow-unregister-mute-hotkey-shortcut"
   ]
 }

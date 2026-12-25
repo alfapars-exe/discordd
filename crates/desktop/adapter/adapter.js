@@ -57,6 +57,60 @@ function createDesktopApi(shell) {
             failed(error);
         }
     }
+    const leaseListeners = new Set();
+    const pttDownListeners = new Set();
+    const pttUpListeners = new Set();
+    const muteListeners = new Set();
+    let hotkeys = null;
+    function deliverHotkey(event) {
+        if (event.type === "lease") {
+            const { leaseId, pressed } = event;
+            for (const listener of [...leaseListeners])
+                listener({ leaseId, pressed });
+            return;
+        }
+        const listeners = { "ptt-down": pttDownListeners, "ptt-up": pttUpListeners, "mute-toggle": muteListeners }[event.type];
+        for (const listener of [...listeners])
+            listener();
+    }
+    function subscribeHotkeys() {
+        if (hotkeys)
+            return hotkeys;
+        const early = new Map();
+        let next = 0;
+        const subscription = (async () => {
+            const id = internals().transformCallback((raw) => {
+                const { message, index } = raw;
+                if (!message)
+                    return;
+                early.set(index, message);
+                for (let event = early.get(next); event; event = early.get(next)) {
+                    early.delete(next);
+                    next += 1;
+                    deliverHotkey(event);
+                }
+            });
+            await call("subscribe_hotkeys", { channel: `__CHANNEL__:${id}` });
+        })();
+        hotkeys = subscription;
+        subscription.catch((error) => {
+            hotkeys = null;
+            console.warn("Hotkeys are not available", error);
+        });
+        return subscription;
+    }
+    async function callHotkeys(command, args) {
+        await subscribeHotkeys();
+        return call(command, args);
+    }
+    function listenHotkeys(listeners, listener) {
+        const entry = (...args) => listener(...args);
+        listeners.add(entry);
+        subscribeHotkeys().catch(ignore);
+        return () => {
+            listeners.delete(entry);
+        };
+    }
     return {
         reserveApiRequest: (binding) => call("reserve_api_request", { binding }),
         cancelApiRequest: (id) => call("cancel_api_request", { id }),
@@ -111,14 +165,21 @@ function createDesktopApi(shell) {
         onCaptureAudioData: missingEvent,
         onCaptureAudioStopped: missingEvent,
         onCaptureAudioError: missingEvent,
-        acquirePTTLease: missing("acquirePTTLease"),
-        releasePTTLease: missing("releasePTTLease"),
-        onPTTLeaseSignal: missingEvent,
-        registerPTTShortcut: missing("registerPTTShortcut"),
-        unregisterPTTShortcut: missing("unregisterPTTShortcut"),
-        onPTTGlobalDown: missingEvent,
-        onPTTGlobalUp: missingEvent,
-        removePTTListeners: ignore,
+        acquirePTTLease: (request) => callHotkeys("acquire_ptt_lease", { request: request ?? null }),
+        releasePTTLease: (id) => callHotkeys("release_ptt_lease", { id: id ?? null }),
+        onPTTLeaseSignal: (listener) => listenHotkeys(leaseListeners, listener),
+        registerPTTShortcut: (code) => callHotkeys("register_ptt_shortcut", { code: code ?? null }),
+        unregisterPTTShortcut: () => callHotkeys("unregister_ptt_shortcut"),
+        onPTTGlobalDown: (listener) => listenHotkeys(pttDownListeners, listener),
+        onPTTGlobalUp: (listener) => listenHotkeys(pttUpListeners, listener),
+        removePTTListeners: () => {
+            pttDownListeners.clear();
+            pttUpListeners.clear();
+        },
+        registerMuteHotkeyShortcut: (code) => callHotkeys("register_mute_hotkey_shortcut", { code: code ?? null }),
+        unregisterMuteHotkeyShortcut: () => callHotkeys("unregister_mute_hotkey_shortcut"),
+        onMuteHotkeyGlobal: (listener) => listenHotkeys(muteListeners, listener),
+        removeMuteHotkeyListeners: () => muteListeners.clear(),
         saveCredentials: missing("saveCredentials"),
         loadCredentials: missing("loadCredentials"),
         loginWithSavedCredentials: missing("loginWithSavedCredentials"),

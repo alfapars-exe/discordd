@@ -254,7 +254,7 @@ unsafe fn connect(
         let handle = app.clone();
         webview.add_ContentLoading(
             &ContentLoadingEventHandler::create(Box::new(move |_, _| {
-                handle.state::<Shell>().relay.leases.retire(MAIN);
+                handle.state::<Shell>().retire_page();
                 Ok(())
             })),
             &mut token,
@@ -269,7 +269,7 @@ unsafe fn connect(
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                     || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
                 {
-                    handle.state::<Shell>().relay.leases.retire(MAIN);
+                    handle.state::<Shell>().retire_page();
                 }
                 Ok(())
             })),

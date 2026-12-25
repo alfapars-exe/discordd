@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
 import { isDesktopShell } from "../../utils/constants";
 import { useEffect, useState } from "react";
-import { getDesktopApi, isTauriShell } from "../../platform/desktop";
+import { getDesktopApi } from "../../platform/desktop";
 
 /** Inspect availability only; opening settings must never request permissions. */
 export default function PlatformCapabilities() {
@@ -23,8 +23,7 @@ export default function PlatformCapabilities() {
   const rows = [
     { id: "startup", supported: desktop && !!bridge?.getAppSettings && !!bridge?.setAppSetting, detail: "desktopOnly" },
     { id: "tray", supported: desktop && !!bridge?.setAppSetting, detail: "desktopOnly" },
-    // The Tauri shell has the function, but it only refuses so far.
-    { id: "globalShortcuts", supported: desktop && !isTauriShell() && !!bridge?.registerPTTShortcut, detail: "globalShortcutsDetail" },
+    { id: "globalShortcuts", supported: desktop && !!bridge?.registerPTTShortcut, detail: "globalShortcutsDetail" },
     { id: "media", supported: !!media?.getUserMedia, detail: "mediaDetail" },
     { id: "screen", supported: !!media?.getDisplayMedia || (desktop && !!bridge?.getDesktopSources), detail: "screenDetail" },
     { id: "systemAudio", supported: !!media?.getDisplayMedia || (desktop && !!bridge?.getDesktopSources), detail: "systemAudioDetail" },

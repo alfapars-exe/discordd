@@ -3,7 +3,7 @@
 //! A debug build has its own identity, and tests give it a new one for each
 //! run, so neither can meet the installed app's lock, profile or settings.
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Identity {
     /// AppUserModelID, folder name and base of the lock names.
@@ -69,13 +69,18 @@ impl Identity {
         let Some(path) = &self.hooks else {
             return false;
         };
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path);
-        if let Err(error) = file.and_then(|mut file| writeln!(file, "{action}")) {
-            eprintln!("[hooks] {error}");
-        }
+        note(path, action);
         true
+    }
+}
+
+/// Adds a line to the hooks file.
+pub fn note(hooks: &Path, action: &str) {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(hooks);
+    if let Err(error) = file.and_then(|mut file| writeln!(file, "{action}")) {
+        eprintln!("[hooks] {error}");
     }
 }

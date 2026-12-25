@@ -8,7 +8,10 @@ mod commands;
 mod cookies;
 mod dpapi;
 mod files;
+mod hotkey_commands;
+mod hotkeys;
 mod identity;
+mod key_listener;
 mod leases;
 mod navigation;
 mod relay;
@@ -27,6 +30,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, RunEvent};
 
 use cookies::Jar;
+use hotkeys::Hotkeys;
 use identity::Identity;
 use leases::Leases;
 use relay::Relay;
@@ -44,6 +48,7 @@ pub struct Shell {
     pub relay: Relay,
     pub shutdown: Arc<Shutdown>,
     pub window: window::WindowState,
+    pub hotkeys: Hotkeys,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -58,6 +63,12 @@ impl Shell {
             .maximized
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(channel);
+    }
+
+    /// The page is gone, or a new document takes its place.
+    pub fn retire_page(&self) {
+        self.relay.leases.retire(MAIN);
+        self.hotkeys.retire();
     }
 
     pub fn send_maximized(&self, now: bool) {
@@ -96,6 +107,7 @@ pub fn quit(app: &AppHandle) {
         window::report(window.hide());
     }
     shell.relay.leases.dispose();
+    shell.hotkeys.dispose();
     let (jar, shutdown, app) = (
         Arc::clone(&shell.relay.jar),
         Arc::clone(&shell.shutdown),
@@ -191,6 +203,7 @@ fn main() {
         relay,
         shutdown: Arc::default(),
         window: window::WindowState::default(),
+        hotkeys: Hotkeys::new(|bindings| key_listener::create(bindings, identity.hooks.clone())),
         maximized: Mutex::default(),
         identity,
     };
@@ -211,6 +224,13 @@ fn main() {
             commands::get_display_info,
             commands::reserve_api_request,
             commands::cancel_api_request,
+            hotkey_commands::subscribe_hotkeys,
+            hotkey_commands::acquire_ptt_lease,
+            hotkey_commands::release_ptt_lease,
+            hotkey_commands::register_ptt_shortcut,
+            hotkey_commands::unregister_ptt_shortcut,
+            hotkey_commands::register_mute_hotkey_shortcut,
+            hotkey_commands::unregister_mute_hotkey_shortcut,
         ])
         .setup(move |app| {
             let app = app.handle().clone();

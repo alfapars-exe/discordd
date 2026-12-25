@@ -16,6 +16,13 @@ const COMMANDS: &[&str] = &[
     "get_display_info",
     "reserve_api_request",
     "cancel_api_request",
+    "subscribe_hotkeys",
+    "acquire_ptt_lease",
+    "release_ptt_lease",
+    "register_ptt_shortcut",
+    "unregister_ptt_shortcut",
+    "register_mute_hotkey_shortcut",
+    "unregister_mute_hotkey_shortcut",
 ];
 
 fn main() {
