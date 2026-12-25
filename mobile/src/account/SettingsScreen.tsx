@@ -8,11 +8,12 @@ import type { Routes } from '../routes';
 import { Row } from '../ui/controls';
 import { Page } from '../ui/Screen';
 import { SectionList, SectionPage, type Section } from '../ui/sections';
+import { voiceSections } from '../voice/sections';
 import { ExactField, Form, Note } from './parts';
 import { accountSections, ownScroll, profilePages, securityPages } from './sections';
 import { contains } from '../client/contains';
 
-export const settings: Section[] = [...accountSections, ...preferenceSections];
+export const settings: Section[] = [...accountSections, ...preferenceSections, ...voiceSections];
 const pages = [...settings, ...securityPages, ...profilePages];
 
 /** The list of settings, or the one the route names. */

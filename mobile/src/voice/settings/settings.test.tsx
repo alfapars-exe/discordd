@@ -9,13 +9,6 @@ import { navigation } from '../../navigation';
 import { FakeRoom, joinVoice, media, phone, setUp } from '../testing';
 
 jest.mock('livekit-client', () => require('../../../test/room').livekit());
-// Until SettingsScreen lists the section itself.
-jest.mock('../../preferences/sections', () => {
-  const { preferenceSections } = jest.requireActual('../../preferences/sections');
-  return {
-    preferenceSections: [...preferenceSections, ...require('../sections').voiceSections],
-  };
-});
 setUp();
 const voice = () => useVoiceStore.getState();
 const pick = async (row: string, value: string | number) => {

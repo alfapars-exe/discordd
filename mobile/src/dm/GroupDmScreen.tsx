@@ -10,6 +10,7 @@ import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
 import { useGroupDMStore } from '../../../client/src/stores/groupDMStore';
 import { useToastStore } from '../../../client/src/stores/toastStore';
+import { CallButtons } from '../voice/CallButtons';
 import { Conversation } from '../chat/Conversation';
 import { memberName } from '../people/names';
 import { ReportSheet } from '../people/ReportSheet';
@@ -111,7 +112,7 @@ function HeaderActions({ channelId }: { channelId: string }) {
   const navigation = useNavigation();
   return (
     <View style={styles.row}>
-      {/* VOICE AGENT: the call button of a group conversation goes here. */}
+      <CallButtons channelId={channelId} />
       <IconButton
         icon="search"
         label={t('searchMessages')}

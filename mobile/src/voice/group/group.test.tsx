@@ -16,18 +16,6 @@ import { CallButtons } from '../CallButtons';
 import { FakeRoom, media, phone, roomToken, service, settle, setUp } from '../testing';
 
 jest.mock('livekit-client', () => require('../../../test/room').livekit());
-// Its page is still to come; the button is all of it that is needed here.
-jest.mock('../../dm/routes', () => {
-  const { createElement } = require('react');
-  const { dmPages } = jest.requireActual('../../dm/routes');
-  const Page = ({ route }: any) =>
-    createElement(require('../CallButtons').CallButtons, { channelId: route.params.channelId });
-  return {
-    dmPages: dmPages.map((one: any) =>
-      one.name === 'GroupDm' ? { ...one, component: Page } : one,
-    ),
-  };
-});
 setUp();
 const CALL = 'POST /group-dms/g1/call-token';
 beforeEach(() => {
