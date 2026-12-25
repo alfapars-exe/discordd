@@ -47,3 +47,4 @@ jobs:
           cargo build --locked
           node e2e/check.mjs
           node e2e/account.mjs
+          node e2e/input.mjs

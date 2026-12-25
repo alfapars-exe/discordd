@@ -3,7 +3,7 @@
 //! A debug build has its own identity, and tests give it a new one for each
 //! run, so neither can meet the installed app's lock, profile or settings.
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Identity {
     /// AppUserModelID, folder name and base of the lock names.
@@ -17,6 +17,8 @@ pub struct Identity {
     /// The diagnostic log's folder.
     pub logs: PathBuf,
     pub last_crash: PathBuf,
+    /// Registered games, in the form electron/ writes them.
+    pub games: PathBuf,
     /// The client build.
     pub dist: PathBuf,
     /// Test runs only: a file that receives what the shell would have done
@@ -65,6 +67,7 @@ impl Identity {
             logs: local.join("logs"),
             last_crash: local.join("last-crash.json"),
             settings: folder("APPDATA")?.join("app-settings.json"),
+            games: folder("APPDATA")?.join("registered-games.json"),
             dist,
             hooks: debug_env("HOOKS").map(PathBuf::from),
             browser_args: debug_env("BROWSER_ARGS").unwrap_or_default(),
@@ -77,13 +80,7 @@ impl Identity {
         let Some(path) = &self.hooks else {
             return false;
         };
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path);
-        if let Err(error) = file.and_then(|mut file| writeln!(file, "{action}")) {
-            eprintln!("[hooks] {error}");
-        }
+        note(path, action);
         true
     }
 
@@ -93,5 +90,23 @@ impl Identity {
         let answer = self.hooks.as_ref()?.with_extension("answer");
         let path = std::fs::read_to_string(answer).ok()?;
         Some(path.trim().into())
+    }
+
+    /// Test runs only: what the person would have picked in a file dialog.
+    pub fn picked_file(&self) -> Option<String> {
+        let mut path = self.hooks.clone()?.into_os_string();
+        path.push(".pick");
+        std::fs::read_to_string(path).ok()
+    }
+}
+
+/// Adds a line to the hooks file.
+pub fn note(hooks: &Path, action: &str) {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(hooks);
+    if let Err(error) = file.and_then(|mut file| writeln!(file, "{action}")) {
+        eprintln!("[hooks] {error}");
     }
 }

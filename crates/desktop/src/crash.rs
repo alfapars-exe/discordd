@@ -185,7 +185,7 @@ pub fn process_failed(app: &AppHandle, failure: &Failure) {
     let page = failure.kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
     let browser = failure.kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
     if page || browser {
-        shell.relay.leases.retire(MAIN);
+        shell.retire_page();
         // Nobody is left to tell about the recording.
         shell.trace.stop();
     }

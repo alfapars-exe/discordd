@@ -10,13 +10,22 @@ mod commands;
 mod cookies;
 mod crash;
 mod credentials;
+mod cs2_join;
+mod cs2_recipe;
 mod diagnostics;
 mod dialog;
 mod dpapi;
 mod files;
+mod foreground;
+mod game_commands;
+mod games;
+mod hotkey_commands;
+mod hotkeys;
 mod identity;
+mod key_listener;
 mod leases;
 mod navigation;
+mod processes;
 mod relay;
 mod settings;
 mod shutdown;
@@ -37,6 +46,9 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, RunEvent};
 
 use cookies::Jar;
+use cs2_join::Cs2Join;
+use games::Games;
+use hotkeys::Hotkeys;
 use identity::Identity;
 use leases::Leases;
 use relay::Relay;
@@ -58,6 +70,9 @@ pub struct Shell {
     /// Where WebView2 puts crash dumps, once it runs.
     pub dumps: OnceLock<PathBuf>,
     pub trace: trace::Tracer,
+    pub hotkeys: Hotkeys,
+    pub games: Games,
+    pub cs2: Cs2Join,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -72,6 +87,13 @@ impl Shell {
             .maximized
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(channel);
+    }
+
+    /// The page is gone, or a new document takes its place.
+    pub fn retire_page(&self) {
+        self.relay.leases.retire(MAIN);
+        self.hotkeys.retire();
+        self.cs2.retire();
     }
 
     pub fn send_maximized(&self, now: bool) {
@@ -130,6 +152,9 @@ pub fn quit(app: &AppHandle) {
         window::report(window.hide());
     }
     shell.relay.leases.dispose();
+    shell.hotkeys.dispose();
+    shell.games.dispose();
+    shell.cs2.retire();
     let (jar, shutdown, app) = (
         Arc::clone(&shell.relay.jar),
         Arc::clone(&shell.shutdown),
@@ -229,7 +254,22 @@ fn main() {
     };
     let settings = Settings::load(identity.settings.clone());
     diagnostics::set_verbose(settings.flag("diagnosticVerbose"));
+    let hooks = identity.hooks.clone();
+    let cs2 = Cs2Join::new(
+        relay.client.clone(),
+        upstream::ALLOW_LOOPBACK,
+        identity.hooks.is_some(),
+        Box::new(move |uri| {
+            if let Some(hooks) = &hooks {
+                identity::note(hooks, &format!("open-external {uri}"));
+                return Box::pin(async { Ok(()) });
+            }
+            let opened = win::open_program_url(uri);
+            Box::pin(async { opened.await.map_err(|e| e.to_string()) })
+        }),
+    );
     let shell = Shell {
+        cs2,
         settings: Mutex::new(settings),
         recoveries: crash::Recoveries::from_args(std::env::args()),
         dumps: OnceLock::new(),
@@ -237,6 +277,8 @@ fn main() {
         relay,
         shutdown: Arc::default(),
         window: window::WindowState::default(),
+        hotkeys: Hotkeys::new(|bindings| key_listener::create(bindings, identity.hooks.clone())),
+        games: Games::new(identity.games.clone(), games::ThisMachine),
         maximized: Mutex::default(),
         identity,
     };
@@ -270,12 +312,36 @@ fn main() {
             crash::consume_last_crash,
             trace::capture_performance_trace,
             trace::cancel_performance_trace,
+            hotkey_commands::subscribe_hotkeys,
+            hotkey_commands::acquire_ptt_lease,
+            hotkey_commands::release_ptt_lease,
+            hotkey_commands::register_ptt_shortcut,
+            hotkey_commands::unregister_ptt_shortcut,
+            hotkey_commands::register_mute_hotkey_shortcut,
+            hotkey_commands::unregister_mute_hotkey_shortcut,
+            game_commands::get_registered_games,
+            game_commands::get_registered_game_activity,
+            game_commands::set_registered_games_background_detection,
+            game_commands::add_registered_game,
+            game_commands::remove_registered_game,
+            game_commands::set_registered_game_name,
+            game_commands::set_registered_game_join_adapter,
+            game_commands::set_registered_game_sharing,
+            game_commands::set_registered_game_overlay,
+            game_commands::sync_game_join_context,
+            game_commands::launch_cs2_game_join,
         ])
         .setup(move |app| {
             let app = app.handle().clone();
             if let Err(message) = setup(&app) {
                 fatal(&app.state::<Shell>().identity, &message);
             }
+            let games = app.state::<Shell>().games.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = games.initialize().await {
+                    eprintln!("[games] {error}");
+                }
+            });
             std::thread::spawn(move || {
                 while wake.wait() {
                     let target = app.clone();

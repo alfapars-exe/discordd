@@ -1,13 +1,15 @@
 //! The few Win32 calls the shell makes itself.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, HWND, POINT,
-    WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
+    HWND, POINT, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::Win32::Security::Cryptography::{CRYPT_STRING_BASE64, CryptStringToBinaryW};
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -21,13 +23,18 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
     WaitForSingleObject,
 };
-use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FileOpenDialog,
+    IFileOpenDialog, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
+    SetCurrentProcessExplicitAppUserModelID, ShellExecuteExW, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, GetWindowPlacement, HWND_BOTTOM, MB_ICONERROR,
     MB_SETFOREGROUND, MessageBoxW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetWindowPos, WINDOWPLACEMENT,
 };
-use windows_core::{HSTRING, PCWSTR, Result};
+use windows_core::{HRESULT, HSTRING, PCWSTR, Result, w};
 
 /// The main thread's apartment, which WebView2, the tray and the taskbar need.
 /// Tauri makes one only with its first window, after the shell's own calls.
@@ -124,6 +131,91 @@ pub fn open_url(url: String) {
             }
         }
     });
+}
+
+/// Runs on a thread with an apartment of its own, as the shell's dialogs and
+/// address handlers need.
+fn in_apartment<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    // SAFETY: balanced on this thread, after everything `run` made is gone.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+        let result = run();
+        CoUninitialize();
+        result
+    }
+}
+
+/// Hands an address to the program that is registered for it, and says
+/// whether there was one. The caller has made the address itself.
+pub fn open_program_url(url: String) -> impl Future<Output = Result<()>> + Send + use<> {
+    let (answer, opened) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let url = HSTRING::from(url);
+        let mut call = SHELLEXECUTEINFOW {
+            cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
+            // This thread ends at once, so nothing may be left to it.
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(url.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // SAFETY: `call` has its size set and its strings outlive the call.
+        let _ = answer.send(in_apartment(|| unsafe { ShellExecuteExW(&mut call) }));
+    });
+    async {
+        let ended = || HRESULT::from(ERROR_CANCELLED).into();
+        opened.await.unwrap_or_else(|_| Err(ended()))
+    }
+}
+
+/// Lets the person pick a program; None when they do not, or when the dialog
+/// is open already.
+pub fn pick_program(
+    owner: HWND,
+    title: &'static str,
+) -> impl Future<Output = Result<Option<String>>> + Send + use<> {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    let (answer, picked) = tokio::sync::oneshot::channel();
+    let owner = owner.0 as usize;
+    if !OPEN.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(move || {
+            let result = in_apartment(|| show_open_dialog(HWND(owner as *mut _), title));
+            OPEN.store(false, Ordering::Release);
+            let _ = answer.send(result);
+        });
+    }
+    async { picked.await.unwrap_or(Ok(None)) }
+}
+
+fn show_open_dialog(owner: HWND, title: &str) -> Result<Option<String>> {
+    let types = [COMDLG_FILTERSPEC {
+        pszName: w!("Windows applications"),
+        pszSpec: w!("*.exe"),
+    }];
+    // SAFETY: on a thread with an apartment; the strings outlive the calls,
+    // and the path is copied before it is freed.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetTitle(&HSTRING::from(title))?;
+        dialog.SetFileTypes(&types)?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )?;
+        match dialog.Show(Some(owner)) {
+            Err(error) if error.code() == HRESULT::from(ERROR_CANCELLED) => return Ok(None),
+            shown => shown?,
+        }
+        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let text = path.to_string();
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(text.ok())
+    }
 }
 
 struct OpenedClipboard;

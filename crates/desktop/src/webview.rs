@@ -409,7 +409,7 @@ unsafe fn connect(
         let handle = app.clone();
         webview.add_ContentLoading(
             &ContentLoadingEventHandler::create(Box::new(move |_, _| {
-                handle.state::<Shell>().relay.leases.retire(MAIN);
+                handle.state::<Shell>().retire_page();
                 Ok(())
             })),
             &mut token,

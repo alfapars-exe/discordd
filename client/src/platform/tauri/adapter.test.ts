@@ -42,8 +42,11 @@ describe("Tauri contract list", () => {
 
   it("matches the adapter", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    const { shell, invoke } = page();
-    const api = createDesktopApi(shell) as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const members = () => {
+      const { shell, invoke } = page();
+      return { api: createDesktopApi(shell) as unknown as Record<string, (...args: unknown[]) => unknown>, invoke };
+    };
+    const { api, invoke } = members();
     expect(Object.keys(api).sort()).toEqual([...names("implemented"), ...names("missing")].sort());
 
     for (const name of names("missing")) {
@@ -58,10 +61,12 @@ describe("Tauri contract list", () => {
     }
     expect(invoke).not.toHaveBeenCalled();
 
-    for (const name of names("implemented")) {
-      invoke.mockClear();
-      api[name](() => {});
-      if (name !== "removeMaximizedListener") expect(invoke, name).toHaveBeenCalledOnce();
+    const local = ["removeMaximizedListener", "removePTTListeners", "removeMuteHotkeyListeners"];
+    for (const name of names("implemented").filter((member) => !local.includes(member))) {
+      // A page of its own: some members share one subscription.
+      const fresh = members();
+      fresh.api[name](() => {});
+      await vi.waitFor(() => expect(fresh.invoke, name).toHaveBeenCalled());
     }
   });
 });
@@ -140,6 +145,56 @@ describe("Tauri adapter", () => {
     api.removeMaximizedListener();
     callbacks[0]({ message: true, index: 4 });
     expect(second).toHaveBeenCalledTimes(2);
+  });
+
+  it("puts hotkey signals in order and keeps the two interfaces apart", async () => {
+    const { shell, invoke, callbacks } = page();
+    const api = createDesktopApi(shell);
+    const heard: string[] = [];
+    const listener = () => heard.push("down");
+    const stop = api.onPTTGlobalDown(listener) as unknown as () => void;
+    api.onPTTGlobalDown(listener);
+    api.onPTTGlobalUp(() => heard.push("up"));
+    api.onMuteHotkeyGlobal?.(() => heard.push("mute"));
+    api.onPTTLeaseSignal(({ leaseId, pressed }) => heard.push(`${leaseId} ${pressed}`));
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("subscribe_hotkeys", { channel: "__CHANNEL__:0" });
+
+    callbacks[0]({ message: { type: "ptt-up" }, index: 1 });
+    expect(heard).toEqual([]);
+    callbacks[0]({ message: { type: "ptt-down" }, index: 0 });
+    expect(heard.splice(0)).toEqual(["down", "down", "up"]);
+
+    stop();
+    callbacks[0]({ message: { type: "ptt-down" }, index: 2 });
+    expect(heard.splice(0)).toEqual(["down"]);
+
+    api.removePTTListeners();
+    api.removeMuteHotkeyListeners?.();
+    callbacks[0]({ message: { type: "ptt-down" }, index: 3 });
+    callbacks[0]({ message: { type: "mute-toggle" }, index: 4 });
+    callbacks[0]({ message: { type: "lease", leaseId: "a", pressed: true }, index: 5 });
+    callbacks[0]({ message: { type: "lease", leaseId: "a", pressed: false }, index: 6 });
+    callbacks[0]({ end: true, index: 7 });
+    expect(heard).toEqual(["a true", "a false"]);
+  });
+
+  it("asks for a key only after the subscription, and in order", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { shell, invoke } = page();
+    const api = createDesktopApi(shell);
+    void api.registerPTTShortcut("KeyV");
+    await api.unregisterPTTShortcut();
+    expect((invoke.mock.calls as unknown[][]).map(([command]) => command)).toEqual([
+      "subscribe_hotkeys", "register_ptt_shortcut", "unregister_ptt_shortcut",
+    ]);
+
+    const refused = page();
+    refused.invoke.mockRejectedValueOnce("no");
+    const other = createDesktopApi(refused.shell);
+    await expect(other.registerPTTShortcut("KeyV")).rejects.toThrow("no");
+    expect(refused.invoke).toHaveBeenCalledOnce();
+    await other.registerPTTShortcut("KeyV");
+    expect(refused.invoke).toHaveBeenCalledTimes(3);
   });
 
   it("subscribes again after a refused subscription", async () => {

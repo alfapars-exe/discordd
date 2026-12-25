@@ -31,6 +31,24 @@
     "allow-set-diagnostic-verbose",
     "allow-consume-last-crash",
     "allow-capture-performance-trace",
-    "allow-cancel-performance-trace"
+    "allow-cancel-performance-trace",
+    "allow-subscribe-hotkeys",
+    "allow-acquire-ptt-lease",
+    "allow-release-ptt-lease",
+    "allow-register-ptt-shortcut",
+    "allow-unregister-ptt-shortcut",
+    "allow-register-mute-hotkey-shortcut",
+    "allow-unregister-mute-hotkey-shortcut",
+    "allow-get-registered-games",
+    "allow-get-registered-game-activity",
+    "allow-set-registered-games-background-detection",
+    "allow-add-registered-game",
+    "allow-remove-registered-game",
+    "allow-set-registered-game-name",
+    "allow-set-registered-game-join-adapter",
+    "allow-set-registered-game-sharing",
+    "allow-set-registered-game-overlay",
+    "allow-sync-game-join-context",
+    "allow-launch-cs2-game-join"
   ]
 }

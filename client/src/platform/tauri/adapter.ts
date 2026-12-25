@@ -86,6 +86,69 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
     }
   }
 
+  type HotkeyEvent =
+    | { type: "lease"; leaseId: string; pressed: boolean }
+    | { type: "ptt-down" | "ptt-up" | "mute-toggle" };
+  const leaseListeners = new Set<(event: { leaseId: string; pressed: boolean }) => void>();
+  const pttDownListeners = new Set<() => void>();
+  const pttUpListeners = new Set<() => void>();
+  const muteListeners = new Set<() => void>();
+  let hotkeys: Promise<unknown> | null = null;
+
+  function deliverHotkey(event: HotkeyEvent) {
+    if (event.type === "lease") {
+      const { leaseId, pressed } = event;
+      for (const listener of [...leaseListeners]) listener({ leaseId, pressed });
+      return;
+    }
+    const listeners = { "ptt-down": pttDownListeners, "ptt-up": pttUpListeners, "mute-toggle": muteListeners }[event.type];
+    for (const listener of [...listeners]) listener();
+  }
+
+  /** One native subscription for every hotkey event of this page. */
+  function subscribeHotkeys(): Promise<unknown> {
+    if (hotkeys) return hotkeys;
+    // Messages can overtake each other, and a release heard before its press
+    // would leave the microphone open: they are put back in order.
+    const early = new Map<number, HotkeyEvent>();
+    let next = 0;
+    const subscription = (async () => {
+      const id = internals().transformCallback((raw) => {
+        const { message, index } = raw as { message?: HotkeyEvent; index: number };
+        if (!message) return;
+        early.set(index, message);
+        for (let event = early.get(next); event; event = early.get(next)) {
+          early.delete(next);
+          next += 1;
+          deliverHotkey(event);
+        }
+      });
+      await call("subscribe_hotkeys", { channel: `__CHANNEL__:${id}` });
+    })();
+    hotkeys = subscription;
+    subscription.catch((error) => {
+      hotkeys = null;
+      console.warn("Hotkeys are not available", error);
+    });
+    return subscription;
+  }
+
+  /** After the subscription, so no signal is lost, and in the order asked. */
+  async function callHotkeys<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+    await subscribeHotkeys();
+    return call<T>(command, args);
+  }
+
+  /** Each call is a subscription of its own, as with ipcRenderer.on. */
+  function listenHotkeys<A extends unknown[]>(listeners: Set<(...args: A) => void>, listener: (...args: A) => void) {
+    const entry = (...args: A) => listener(...args);
+    listeners.add(entry);
+    subscribeHotkeys().catch(ignore);
+    return () => {
+      listeners.delete(entry);
+    };
+  }
+
   return {
     reserveApiRequest: (binding) => call("reserve_api_request", { binding }),
     cancelApiRequest: (id) => call("cancel_api_request", { id }),
@@ -154,14 +217,39 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
     onCaptureAudioStopped: missingEvent,
     onCaptureAudioError: missingEvent,
 
-    acquirePTTLease: missing("acquirePTTLease"),
-    releasePTTLease: missing("releasePTTLease"),
-    onPTTLeaseSignal: missingEvent,
-    registerPTTShortcut: missing("registerPTTShortcut"),
-    unregisterPTTShortcut: missing("unregisterPTTShortcut"),
-    onPTTGlobalDown: missingEvent,
-    onPTTGlobalUp: missingEvent,
-    removePTTListeners: ignore,
+    acquirePTTLease: (request) => callHotkeys("acquire_ptt_lease", { request: request ?? null }),
+    releasePTTLease: (id) => callHotkeys("release_ptt_lease", { id: id ?? null }),
+    onPTTLeaseSignal: (listener) => listenHotkeys(leaseListeners, listener),
+    registerPTTShortcut: (code) => callHotkeys("register_ptt_shortcut", { code: code ?? null }),
+    unregisterPTTShortcut: () => callHotkeys("unregister_ptt_shortcut"),
+    onPTTGlobalDown: (listener) => listenHotkeys(pttDownListeners, listener),
+    onPTTGlobalUp: (listener) => listenHotkeys(pttUpListeners, listener),
+    // Lease listeners stay, as in electron/preload.ts.
+    removePTTListeners: () => {
+      pttDownListeners.clear();
+      pttUpListeners.clear();
+    },
+    registerMuteHotkeyShortcut: (code) => callHotkeys("register_mute_hotkey_shortcut", { code: code ?? null }),
+    unregisterMuteHotkeyShortcut: () => callHotkeys("unregister_mute_hotkey_shortcut"),
+    onMuteHotkeyGlobal: (listener) => listenHotkeys(muteListeners, listener),
+    removeMuteHotkeyListeners: () => muteListeners.clear(),
+
+    getRegisteredGames: () => call("get_registered_games"),
+    getRegisteredGameActivity: () => call("get_registered_game_activity"),
+    setRegisteredGamesBackgroundDetection: (enabled) =>
+      call("set_registered_games_background_detection", { enabled: enabled ?? null }),
+    addRegisteredGame: () => call("add_registered_game"),
+    removeRegisteredGame: (id) => call("remove_registered_game", { id: id ?? null }),
+    setRegisteredGameName: (id, name) => call("set_registered_game_name", { id: id ?? null, name: name ?? null }),
+    setRegisteredGameJoinAdapter: (id, adapter) =>
+      call("set_registered_game_join_adapter", { id: id ?? null, adapter: adapter ?? null }),
+    setRegisteredGameSharing: (id, allowed) =>
+      call("set_registered_game_sharing", { id: id ?? null, allowed: allowed ?? null }),
+    setRegisteredGameOverlay: (id, allowed) =>
+      call("set_registered_game_overlay", { id: id ?? null, allowed: allowed ?? null }),
+
+    syncGameJoinContext: (context) => call("sync_game_join_context", { context: context ?? null }),
+    launchCS2GameJoin: (request) => call("launch_cs2_game_join", { request: request ?? null }),
 
     saveCredentials: (username, password, origin) =>
       call("save_credentials", { username: username ?? null, password: password ?? null, origin: origin ?? null }),
