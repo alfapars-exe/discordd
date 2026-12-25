@@ -96,14 +96,15 @@ export function Conversation({
 
   // A message asked for from a link, a search or a reply.
   useEffect(() => {
-    if (!scrollToMessageId || isLoading) return undefined;
+    // Another page of the same channel may lie under this one.
+    if (!scrollToMessageId || isLoading || !focused) return undefined;
     const index = newestFirst.findIndex((message) => message.id === scrollToMessageId);
     setScrollToMessageId(null);
     if (index < 0) return undefined;
     setHighlighted(scrollToMessageId);
     list.current?.scrollToIndex({ index, viewPosition: 0.5, animated: !still });
     return undefined;
-  }, [scrollToMessageId, isLoading, newestFirst, setScrollToMessageId, still]);
+  }, [scrollToMessageId, isLoading, focused, newestFirst, setScrollToMessageId, still]);
   useEffect(() => {
     if (!highlighted) return undefined;
     const timer = setTimeout(() => setHighlighted(undefined), 2500);
