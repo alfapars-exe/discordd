@@ -10,6 +10,7 @@ import { Page } from '../ui/Screen';
 import { SectionList, SectionPage, type Section } from '../ui/sections';
 import { ExactField, Form, Note } from './parts';
 import { accountSections, ownScroll, profilePages, securityPages } from './sections';
+import { contains } from '../client/contains';
 
 export const settings: Section[] = [...accountSections, ...preferenceSections];
 const pages = [...settings, ...securityPages, ...profilePages];
@@ -33,7 +34,7 @@ function AllSettings() {
   const navigation = useNavigation();
   const [query, setQuery] = useState('');
   const open = (id: string) => navigation.dispatch(StackActions.push('Settings', { section: id }));
-  const words = query.trim().toLocaleLowerCase();
+  const words = query.trim();
 
   // The web client's list also names what is inside a section; on the phone
   // some of that has a page of its own.
@@ -49,7 +50,7 @@ function AllSettings() {
         under: t(section.title),
       })),
     ])
-    .filter(({ title, under }) => `${under} ${title}`.toLocaleLowerCase().includes(words));
+    .filter(({ title, under }) => contains(`${under} ${title}`, words));
 
   return (
     <>

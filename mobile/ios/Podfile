@@ -19,6 +19,8 @@ system('node', File.join(__dir__, '../core/build.mjs'), 'ios') or raise 'The key
 
 target 'HiChat' do
   pod 'HiChatVault', :path => '../core'
+  # @livekit/react-native-webrtc asks for exactly this one, which CocoaPods' own index lacks.
+  pod 'LiveKitWebRTC', :podspec => 'https://raw.githubusercontent.com/livekit/webrtc-xcframework/150.7871.04/LiveKitWebRTC.podspec'
   config = use_native_modules!
 
   use_react_native!(

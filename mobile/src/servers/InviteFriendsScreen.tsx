@@ -20,6 +20,7 @@ import { SelectRow } from '../ui/inputs';
 import { radius, space, themed, useTheme } from '../ui/theme';
 import { defaultExpiry, useInviteLimits } from './InvitesSection';
 import { copy, Notice, ServerPage, tell, useTitle } from './shared';
+import { contains } from '../client/contains';
 
 export function InviteFriendsScreen() {
   const { t } = useTranslation('servers');
@@ -114,11 +115,8 @@ function InviteFriends({ serverId }: { serverId: string }) {
       void useChannelPermissionStore.getState().fetchOverrides(channelId, serverId, true);
   }, [channelId, serverId]);
 
-  const wanted = search.trim().toLocaleLowerCase();
   const found = friends.filter((friend) =>
-    [friend.display_name, friend.username].some((name) =>
-      name?.toLocaleLowerCase().includes(wanted),
-    ),
+    [friend.display_name, friend.username].some((name) => contains(name, search)),
   );
   const open = found.filter((friend) => !['sent', 'sending'].includes(stateOf(friend.user_id)));
   const chosen = friends.filter(
