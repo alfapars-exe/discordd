@@ -1,4 +1,18 @@
 {
-  "tr": {},
-  "en": {}
+  "tr": {
+    "serverSilent": "Sunucu yanıt vermiyor. Birkaç dakika sonra yeniden dene.",
+    "haveVerification": "E-posta doğrulama bağlantım var",
+    "haveReset": "Sıfırlama bağlantım var",
+    "resetHint": "E-postadaki sıfırlama bağlantısını yapıştır ve yeni şifreni belirle.",
+    "emailedLink": "E-postadaki bağlantı",
+    "usernameRule": "Kullanıcı adı 3-32 karakter olmalı; yalnızca İngilizce harf, rakam ve alt çizgi kullanılabilir."
+  },
+  "en": {
+    "serverSilent": "The server is not responding. Try again in a few minutes.",
+    "haveVerification": "I have an email verification link",
+    "haveReset": "I have a reset link",
+    "resetHint": "Paste the reset link from the email and choose a new password.",
+    "emailedLink": "Link from the email",
+    "usernameRule": "A username has 3-32 characters: English letters, digits and underscores only."
+  }
 }
