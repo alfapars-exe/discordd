@@ -1,0 +1,251 @@
+import { useCallback, useState } from 'react';
+import { Text, View } from 'react-native';
+import { useTranslation } from 'react-i18next';
+import { listAdminReports, updateReportStatus } from '../../../client/src/api/admin';
+import type { AdminReportListItem } from '../../../client/src/types';
+import { formatDateTime } from '../../../client/src/utils/adminFormat';
+import { ListState } from '../inbox/ListState';
+import { Button, Heading, Row } from '../ui/controls';
+import { Icon } from '../ui/Icon';
+import { SelectRow } from '../ui/inputs';
+import { Page } from '../ui/Screen';
+import { space, themed } from '../ui/theme';
+import { AdminList } from './AdminList';
+import { Facts } from './Facts';
+import { Files } from './Files';
+import type { AdminProps } from './sections';
+import { useChange, useFreshLoad, useOpenAdmin, useWriteTo } from './useAdmin';
+import { BanOrDelete } from './UserActions';
+
+const STATUS: Record<string, string> = {
+  pending: 'platformReportStatusPending',
+  reviewed: 'platformReportStatusReviewed',
+  resolved: 'platformReportStatusResolved',
+  dismissed: 'platformReportStatusDismissed',
+};
+const REASON: Record<string, string> = {
+  spam: 'platformReportReasonSpam',
+  harassment: 'platformReportReasonHarassment',
+  inappropriate_content: 'platformReportReasonInappropriate',
+  impersonation: 'platformReportReasonImpersonation',
+  other: 'platformReportReasonOther',
+};
+const reporterOf = (r: AdminReportListItem) => r.reporter_display_name || r.reporter_username;
+const reportedOf = (r: AdminReportListItem) => r.reported_display_name || r.reported_username;
+
+export function Reports({ id }: AdminProps) {
+  const { t } = useTranslation('settings');
+  const [status, setStatus] = useState('');
+  const load = useCallback(() => listAdminReports(status || undefined), [status]);
+  const { data, loading, failed, reload } = useFreshLoad(load);
+  const open = useOpenAdmin();
+  const error = failed && t('platformReportLoadError');
+
+  if (id) {
+    const report = data?.reports.find((one) => one.id === id);
+    if (!report) {
+      return (
+        <ListState
+          loading={loading}
+          error={error}
+          empty={t('phone:admin.gone')}
+          onRetry={() => void reload()}
+        />
+      );
+    }
+    return <Report report={report} onChanged={() => void reload()} />;
+  }
+  return (
+    <AdminList
+      rows={data?.reports}
+      loading={loading}
+      error={error}
+      empty={t('platformReportNoReports')}
+      noResults={t('platformReportNoResults')}
+      onReload={() => void reload()}
+      searchHint={t('platformReportSearchPlaceholder')}
+      words={(r) => [
+        r.reporter_username,
+        r.reporter_display_name,
+        r.reported_username,
+        r.reported_display_name,
+        r.description,
+      ]}
+      sorts={[
+        { key: 'date', title: t('platformReportDate'), of: (r) => r.created_at },
+        { key: 'reporter', title: t('platformReportReporter'), of: (r) => r.reporter_username },
+        { key: 'reported', title: t('platformReportReported'), of: (r) => r.reported_username },
+        { key: 'reason', title: t('platformReportReason'), of: (r) => r.reason },
+        { key: 'status', title: t('platformReportStatus'), of: (r) => r.status },
+      ]}
+      sortDown
+      filters={
+        <SelectRow
+          title={t('platformReportStatus')}
+          value={status}
+          choices={[
+            { value: '', title: t('platformReportStatusAll') },
+            ...Object.entries(STATUS).map(([value, title]) => ({ value, title: t(title) })),
+          ]}
+          onChange={setStatus}
+          testID="report-filter"
+        />
+      }
+      renderRow={(report) => (
+        <Row
+          title={`${reporterOf(report)} → ${reportedOf(report)}`}
+          detail={[
+            t(REASON[report.reason] ?? REASON.other!),
+            t(STATUS[report.status] ?? STATUS.pending!),
+            formatDateTime(report.created_at, { assumeUTC: true }),
+          ].join(' · ')}
+          end={<Icon name="forward" />}
+          onPress={() => open('platform-reports', report.id)}
+          testID={`report-${report.id}`}
+        />
+      )}
+    />
+  );
+}
+
+type ReportProps = { report: AdminReportListItem; onChanged: () => void };
+
+function Report({ report, onChanged }: ReportProps) {
+  const styles = useStyles();
+  const { t } = useTranslation('settings');
+  const writeTo = useWriteTo();
+  const { busy, run } = useChange();
+  const [status, setStatus] = useState(report.status);
+  const [asking, setAsking] = useState<'ban' | 'delete'>();
+
+  const save = async () => {
+    const done = await run(() => updateReportStatus(report.id, status), {
+      done: t('platformReportStatusUpdated'),
+      failed: 'settings:platformReportStatusUpdateError',
+    });
+    if (done) onChanged();
+    else setStatus(report.status);
+  };
+
+  return (
+    <Page>
+      <Facts
+        facts={[
+          [t('platformReportReporter'), `${reporterOf(report)} (@${report.reporter_username})`],
+          [t('platformReportReported'), `${reportedOf(report)} (@${report.reported_username})`],
+          [t('platformReportReason'), t(REASON[report.reason] ?? REASON.other!)],
+          [t('platformReportDescription'), report.description],
+          [t('platformReportDate'), formatDateTime(report.created_at, { assumeUTC: true })],
+        ]}
+      />
+      <Evidence report={report} />
+      <Heading>{t('platformReportAttachments')}</Heading>
+      {report.attachments?.length ? (
+        <Files files={report.attachments} />
+      ) : (
+        <Text style={styles.text}>{t('platformReportNoAttachments')}</Text>
+      )}
+      <Heading>{t('phone:admin.actions')}</Heading>
+      <SelectRow
+        title={t('platformReportStatus')}
+        value={status}
+        choices={Object.entries(STATUS).map(([value, title]) => ({ value, title: t(title) }))}
+        disabled={busy}
+        onChange={setStatus}
+        testID="report-status"
+      />
+      {status !== report.status && (
+        <View style={styles.buttons}>
+          <Button
+            title={t('common:save')}
+            busy={busy}
+            onPress={() => void save()}
+            testID="report-status-save"
+          />
+          <Button
+            title={t('common:cancel')}
+            kind="plain"
+            disabled={busy}
+            onPress={() => setStatus(report.status)}
+          />
+        </View>
+      )}
+      <Row
+        title={t('platformReportDMReporter')}
+        icon="message"
+        onPress={() => void writeTo(report.reporter_id, reporterOf(report))}
+        testID="write-reporter"
+      />
+      <Row
+        title={t('platformReportDMReported')}
+        icon="message"
+        onPress={() => void writeTo(report.reported_user_id, reportedOf(report))}
+        testID="write-reported"
+      />
+      <Row
+        title={t('platformReportBanReported')}
+        icon="lock"
+        danger
+        onPress={() => setAsking('ban')}
+        testID="ban-reported"
+      />
+      <Row
+        title={t('platformReportDeleteReported')}
+        icon="trash"
+        danger
+        onPress={() => setAsking('delete')}
+        testID="delete-reported"
+      />
+      {asking && (
+        <BanOrDelete
+          person={{ id: report.reported_user_id, username: report.reported_username }}
+          action={asking}
+          onClose={() => setAsking(undefined)}
+          onDone={onChanged}
+        />
+      )}
+    </Page>
+  );
+}
+
+/** The words of the message only when the reporter chose to share them. */
+function Evidence({ report }: { report: AdminReportListItem }) {
+  const styles = useStyles();
+  const { t } = useTranslation('settings');
+  if (!report.source_message_id) return null;
+  const source = [
+    report.source_kind,
+    report.source_server_id,
+    report.source_channel_id,
+    report.source_message_id,
+  ].filter(Boolean);
+  return (
+    <>
+      <Heading>{t('platformReportMessageContext')}</Heading>
+      <Facts facts={[[t('platformReportSource'), source.join(' / ')]]} />
+      {report.evidence_shared && report.evidence_content ? (
+        <>
+          <Text style={styles.text}>{t('platformReportEvidenceProvenance')}</Text>
+          <Text selectable style={styles.quote}>
+            {report.evidence_content}
+          </Text>
+        </>
+      ) : (
+        <Text style={styles.text}>{t('platformReportNoSharedText')}</Text>
+      )}
+    </>
+  );
+}
+
+const useStyles = themed((theme) => ({
+  text: { paddingHorizontal: space[4], paddingVertical: space[1], color: theme.muted },
+  quote: {
+    marginHorizontal: space[4],
+    marginVertical: space[2],
+    padding: space[3],
+    backgroundColor: theme.field,
+    color: theme.title,
+    fontSize: 16,
+  },
+  buttons: { padding: space[4], gap: space[2] },
+}));

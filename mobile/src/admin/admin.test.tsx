@@ -144,3 +144,66 @@ test('servers: move to another instance, write to the owner, delete', async () =
     expect(useUIStore.getState().destination).toMatchObject({ type: 'dm', channelId: 'd1' }),
   );
 });
+
+test('reports: filter, evidence only when shared, status, ban', async () => {
+  const report = (id: string, more = {}) => ({
+    id,
+    reporter_id: 'u3',
+    reported_user_id: 'u2',
+    reason: 'spam',
+    description: 'reklam atıyor',
+    status: 'pending',
+    resolved_by: null,
+    resolved_at: null,
+    created_at,
+    reporter_username: 'ece',
+    reporter_display_name: null,
+    reported_username: 'can',
+    reported_display_name: 'Can',
+    attachments: [],
+    source_kind: 'dm',
+    source_channel_id: 'd1',
+    source_message_id: 'm1',
+    evidence_content: 'gizli söz',
+    ...more,
+  });
+  const file = {
+    id: 'f1',
+    filename: 'kanıt.png',
+    file_url: '/api/uploads/f1',
+    mime_type: 'image/png',
+  };
+  server.answers['GET /admin/reports'] = {
+    reports: [
+      report('r1', { evidence_shared: false }),
+      report('r2', { evidence_shared: true, attachments: [file] }),
+    ],
+    total: 2,
+  };
+  await openAdmin('platform-reports');
+  await press('report-filter');
+  await press('report-filter-pending');
+  await waitFor(() =>
+    expect(sent('GET', '/admin/reports').at(-1)!.path).toContain('status=pending'),
+  );
+
+  await press('report-r1');
+  expect(await screen.findByText('Bu raporda mesaj metni paylaşılmadı.')).toBeTruthy();
+  expect(screen.queryByText('gizli söz')).toBeNull();
+  await act(async () => navigation.goBack());
+  await press('report-r2');
+  expect(await screen.findByText('gizli söz')).toBeTruthy();
+  expect(screen.getByTestId('picture-kanıt.png')).toBeTruthy();
+
+  server.answers['PATCH /admin/reports/r2/status'] = down;
+  await press('report-status');
+  await press('report-status-resolved');
+  expect(sent('PATCH', '/admin/reports/r2/status')).toHaveLength(0);
+  await press('report-status-save');
+  expect(await screen.findByText('Rapor durumu güncellenemedi')).toBeTruthy();
+  expect(body('PATCH', '/admin/reports/r2/status')).toEqual({ status: 'resolved' });
+
+  await press('ban-reported');
+  await press('reason-confirm');
+  await waitFor(() => expect(sent('POST', '/admin/users/u2/ban')).toHaveLength(1));
+});

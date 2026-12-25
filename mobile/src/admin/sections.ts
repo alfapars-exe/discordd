@@ -1,4 +1,5 @@
 import type { Section } from '../ui/sections';
+import { Reports } from './Reports';
 import { Servers } from './Servers';
 import { Users } from './Users';
 
@@ -21,5 +22,12 @@ export const adminSections: Section<AdminProps>[] = [
     group,
     icon: 'members',
     component: Users,
+  },
+  {
+    id: 'platform-reports',
+    title: 'settings:platformReportsTab',
+    group,
+    icon: 'shield',
+    component: Reports,
   },
 ];
