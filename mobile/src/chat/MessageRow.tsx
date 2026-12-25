@@ -32,7 +32,7 @@ import { useMediaGate } from './media';
 import { useCanStartThread, type Acting } from './MessageMenu';
 import { MessageText } from './MessageText';
 import { Reactions } from './Reactions';
-import { openThread } from './openMessage';
+import { openThread } from './openThread';
 
 type Props = {
   message: ChatMessage;

@@ -238,7 +238,8 @@
       "done": "chat/flows.test.tsx: a message is forwarded to another channel; a refusal says so and stays open"
     },
     "p4.forward-e2ee": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/media.test.tsx: forwarding an encrypted message encrypts its file anew and sends nothing readable"
     },
     "p4.thread": {
       "area": "chat",
@@ -316,7 +317,8 @@
       "done": "chat/flows.test.tsx: the pictures of a message open as a gallery, a video plays in its place"
     },
     "p4.media-download": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/media.test.tsx: the original of a picture opens outside the app; a failure is told"
     },
     "p4.media-close": {
       "area": "chat",
@@ -327,7 +329,8 @@
       "done": "chat/actions.test.tsx: a picture shows who sent it and when, is saved, and closes"
     },
     "p4.media-zoom": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/media.test.tsx: a picture is enlarged with two fingers, two taps or an accessibility action"
     },
     "p4.media-gallery": {
       "area": "chat",

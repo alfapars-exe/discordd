@@ -1,6 +1,7 @@
 import data from '@emoji-mart/data';
 import type { EmojiCatalogServer } from '../../../client/src/hooks/useEmojiCatalog';
 import type { ServerEmoji } from '../../../client/src/types/expression';
+import { parseReactionKey } from '../../../client/src/utils/expressionTokens';
 
 type Known = { id: string; name: string; keywords: string[]; skins: { native: string }[] };
 type Data = {
@@ -26,15 +27,38 @@ const own = (custom: ServerEmoji): Cell => ({
   custom,
 });
 
+/** What a reaction key stands for; nothing for an emoji the reader no longer has. */
+function cellOf(key: string, servers: EmojiCatalogServer[]): Cell | undefined {
+  const parsed = parseReactionKey(key);
+  if (parsed.custom) {
+    const custom = servers.flatMap((server) => server.emojis).find(({ id }) => id === parsed.id);
+    return custom && own(custom);
+  }
+  const known = Object.values(emojis).find(({ skins }) =>
+    skins.some(({ native }) => native === key),
+  );
+  return known && { ...cell(known), key, native: key };
+}
+
+const FREQUENT_ROWS = 2;
+
 /** Titles and rows of `columns` emoji, for a list that only draws what is seen. */
 export function linesOf(
   servers: EmojiCatalogServer[],
   query: string,
   columns: number,
   categoryName: (id: string) => string,
+  frequent: string[] = [],
 ): Line[] {
   const wanted = query.trim().toLowerCase().replace(/^:|:$/g, '');
   const groups = [
+    {
+      key: 'frequent',
+      title: categoryName('frequent'),
+      cells: wanted
+        ? []
+        : frequent.flatMap((key) => cellOf(key, servers) ?? []).slice(0, columns * FREQUENT_ROWS),
+    },
     ...servers.map((server) => ({
       key: server.id,
       title: server.name,

@@ -20,7 +20,7 @@ import { Conversation } from './Conversation';
 import { useCanStartThread } from './MessageMenu';
 import { unreadOnOpen } from './unread';
 import { useChannel } from './useChannel';
-import { useOpenMessage } from './openMessage';
+import { useOpenAtMessage } from '../../../client/src/hooks/useOpenAtMessage';
 
 /** One text channel, or a thread of one. */
 export function ChatScreen({ navigation, route }: NativeStackScreenProps<Routes, 'Chat'>) {
@@ -103,14 +103,14 @@ function Threads({ serverId, channelId }: { serverId: string; channelId: string 
 
 function ThreadSource({ serverId, thread }: { serverId: string; thread: Channel }) {
   const { t } = useTranslation('chat');
-  const openMessage = useOpenMessage();
+  const { openAtMessage } = useOpenAtMessage();
   const { parent_channel_id: parent, starter_message_id: starter } = thread;
   if (!parent || !starter) return null;
   return (
     <Row
       icon="thread"
       title={t('threadSource')}
-      onPress={() => void openMessage(serverId, parent, starter)}
+      onPress={() => void openAtMessage(serverId, parent, starter)}
       testID="thread-source"
     />
   );

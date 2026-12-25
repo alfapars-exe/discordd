@@ -20,6 +20,7 @@ import { ListState } from '../ui/ListState';
 import { radius, space, target, themed } from '../ui/theme';
 import { linesOf, type Cell } from './emoji';
 import { CustomEmoji } from './Expression';
+import { countEmoji, frequentEmoji } from './frequentEmoji';
 import { useLook } from './look';
 import { Panel } from './Panel';
 
@@ -37,6 +38,7 @@ export function ReactionPicker({
   const { t } = useTranslation('chat');
   const pick = (value: string) => {
     onClose();
+    countEmoji(value);
     onPick(toReactionKey(value));
   };
   return (
@@ -98,7 +100,14 @@ export function ExpressionPicker({
           />
         </View>
       )}
-      {tab === 'emoji' && <EmojiList onPick={onEmoji} />}
+      {tab === 'emoji' && (
+        <EmojiList
+          onPick={(value) => {
+            countEmoji(value);
+            onEmoji(value);
+          }}
+        />
+      )}
       {tab === 'gif' && <GifList onPick={send} />}
       {tab === 'sticker' && <StickerList onPick={send} />}
     </Panel>
@@ -107,15 +116,24 @@ export function ExpressionPicker({
 
 function EmojiList({ onPick }: { onPick: (value: string) => void }) {
   const styles = useStyles();
-  const { t } = useTranslation(['common', 'phone']);
+  const { t } = useTranslation(['common', 'phone', 'chat']);
   const { width } = useWindowDimensions();
   const { servers } = useEmojiCatalog(true);
   const [query, setQuery] = useState('');
   const [skins, setSkins] = useState<string[]>();
+  // Read once, so that nothing moves under the finger.
+  const [frequent] = useState(frequentEmoji);
   const columns = Math.max(6, Math.floor((width - space[4] * 2) / target.touch));
   const lines = useMemo(
-    () => linesOf(servers, query, columns, (id) => t(`phone:chat.emoji.${id}`)),
-    [servers, query, columns, t],
+    () =>
+      linesOf(
+        servers,
+        query,
+        columns,
+        (id) => t(id === 'frequent' ? 'chat:emojiFrequent' : `phone:chat.emoji.${id}`),
+        frequent,
+      ),
+    [servers, query, columns, t, frequent],
   );
   const press = (cell: Cell) =>
     onPick('custom' in cell ? buildEmojiToken(cell.custom) : cell.native);
@@ -171,7 +189,9 @@ function EmojiList({ onPick }: { onPick: (value: string) => void }) {
                     'skins' in cell && cell.skins.length > 1 && setSkins(cell.skins)
                   }
                   style={styles.cell}
-                  testID={`emoji-${'custom' in cell ? cell.custom.name : cell.key}`}
+                  testID={`${item.key.startsWith('frequent-') ? 'frequent' : 'emoji'}-${
+                    'custom' in cell ? cell.custom.name : cell.key
+                  }`}
                 >
                   {'custom' in cell ? (
                     <CustomEmoji emoji={cell.custom} size={30} still />

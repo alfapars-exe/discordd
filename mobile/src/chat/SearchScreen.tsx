@@ -11,7 +11,7 @@ import { ListState } from '../ui/ListState';
 import { space, themed, useTheme } from '../ui/theme';
 import { FoundMessage } from './FoundMessage';
 import { PAGE, useSearch, type Hit } from './useSearch';
-import { useOpenMessage } from './openMessage';
+import { useOpenAtMessage } from '../../../client/src/hooks/useOpenAtMessage';
 
 export function SearchScreen({ route }: NativeStackScreenProps<Routes, 'Search'>) {
   const { serverId } = route.params;
@@ -28,12 +28,12 @@ export function SearchScreen({ route }: NativeStackScreenProps<Routes, 'Search'>
 
 function Search(props: { serverId: string; channelId: string; encrypted: boolean }) {
   const { serverId, channelId, encrypted } = props;
-  const openMessage = useOpenMessage();
+  const { openAtMessage } = useOpenAtMessage();
   const search = useSearch(serverId, channelId, encrypted);
 
   const open = async (id: string) => {
     // A message that is gone has been reported; its row goes too.
-    if (!(await openMessage(serverId, channelId, id))) search.drop(id);
+    if (!(await openAtMessage(serverId, channelId, id))) search.drop(id);
   };
   return (
     <SearchPage

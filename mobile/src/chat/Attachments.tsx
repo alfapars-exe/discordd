@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Image, Pressable, Text, View } from 'react-native';
+import BlobUtil from 'react-native-blob-util';
 import Video from 'react-native-video';
 import { useTranslation } from 'react-i18next';
 import {
@@ -79,7 +80,7 @@ export function Attachments({ message, onForward, onLongPress }: Props) {
       ))}
       {start >= 0 && (
         <Viewer
-          pictures={pictures.map((shown) => inViewer(shown, () => void save(shown, t)))}
+          pictures={pictures.map((shown) => inViewer(shown, t))}
           start={start}
           detail={`${memberName(message.author)} · ${formatFullDateTime(
             message.created_at,
@@ -112,10 +113,11 @@ const opened = async ({ file, secret }: Shown) => ({
 
 const isGif = ({ type }: Shown) => type === 'image/gif';
 
-const inViewer = (shown: Shown, onSave: () => void): ViewerPicture => ({
+const inViewer = (shown: Shown, t: Translate): ViewerPicture => ({
   key: shown.file.id,
   name: shown.name,
-  save: onSave,
+  save: () => void save(shown, t),
+  original: () => void openOriginal(shown, t),
   moves: isGif(shown),
   ...(shown.secret
     ? { open: () => opened(shown), release: ({ uri }) => uri && URL.revokeObjectURL(uri) }
@@ -271,14 +273,33 @@ function Playable({ shown }: { shown: Shown }) {
   );
 }
 
-async function save(shown: Shown, t: (key: string) => string) {
-  const { addToast } = useToastStore.getState();
+type Translate = (key: string) => string;
+
+const failure = ({ secret }: Shown, t: Translate) =>
+  useToastStore
+    .getState()
+    .addToast('error', t(secret ? 'e2ee:fileDecryptFailed' : 'common:somethingWentWrong'));
+
+async function save(shown: Shown, t: Translate) {
   try {
     await saveFile(await fetchFile(shown), shown.name);
-    addToast('success', shown.name);
+    useToastStore.getState().addToast('success', shown.name);
   } catch {
-    addToast('error', t(shown.secret ? 'e2ee:fileDecryptFailed' : 'common:somethingWentWrong'));
+    failure(shown, t);
   }
+}
+
+/** Shows the file itself, decrypted if need be, in the phone's own viewer: the web's new tab. */
+async function openOriginal(shown: Shown, t: Translate) {
+  let path: string;
+  try {
+    path = await pathOfFile(await fetchFile(shown));
+  } catch {
+    return failure(shown, t);
+  }
+  await BlobUtil.open
+    .file(path, { mime: shown.type })
+    .catch(() => useToastStore.getState().addToast('error', t('common:somethingWentWrong')));
 }
 
 function Card({
