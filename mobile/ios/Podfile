@@ -14,7 +14,11 @@ if linkage != nil
   use_frameworks! :linkage => linkage.to_sym
 end
 
+# The key vault is written in Rust.
+system('node', File.join(__dir__, '../core/build.mjs'), 'ios') or raise 'The key vault did not build'
+
 target 'HiChat' do
+  pod 'HiChatVault', :path => '../core'
   config = use_native_modules!
 
   use_react_native!(

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts an emulator and the test server, then runs android.mjs. For CI on Linux.
+# Starts an emulator, the test server and the web client, then runs android.mjs. For CI on Linux.
 #   HICHAT_E2E_POSTGRES_DSN=... bash e2e/run-android.sh <apk> <output folder>
 set -euo pipefail
 apk=$(realpath "$1")
@@ -18,15 +18,18 @@ sudo chmod a+rw /dev/kvm
 
 HICHAT_E2E_RUN_ID="run-$(date +%s)-$$-$(openssl rand -hex 8)" node e2e/scripts/start-server.mjs > "$out/server.log" 2>&1 &
 server=$!
+(cd client && HICHAT_DEV_API_TARGET=http://127.0.0.1:9090 exec node node_modules/vite/bin/vite.js) > "$out/web.log" 2>&1 &
+web=$!
 emulator -avd hichat-rn -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect > "$out/emulator.log" 2>&1 &
 emulator=$!
-trap 'kill "$server" "$emulator" 2>/dev/null || true' EXIT
+trap 'kill "$server" "$web" "$emulator" 2>/dev/null || true' EXIT
 
 deadline=$((SECONDS + 420))
 until [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] &&
-  curl -fsS -o /dev/null http://127.0.0.1:9090/api/health 2>/dev/null; do
-  if ! kill -0 "$emulator" 2>/dev/null || ! kill -0 "$server" 2>/dev/null || ((SECONDS >= deadline)); then
-    tail -50 "$out/emulator.log" "$out/server.log"
+  curl -fsS -o /dev/null http://127.0.0.1:9090/api/health 2>/dev/null &&
+  curl -fsS -o /dev/null http://localhost:3030 2>/dev/null; do
+  if ! kill -0 "$emulator" 2>/dev/null || ! kill -0 "$server" 2>/dev/null || ! kill -0 "$web" 2>/dev/null || ((SECONDS >= deadline)); then
+    tail -50 "$out/emulator.log" "$out/server.log" "$out/web.log"
     exit 1
   fi
   sleep 2

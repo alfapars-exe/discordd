@@ -16,11 +16,22 @@ const packages = {
   '@capacitor/app': stand('capacitorApp.ts'),
   '@capacitor/status-bar': stand('capacitorStatusBar.ts'),
 };
+/** Key handling: on a phone the keys stay in Rust (see core/). */
+const inRust = [
+  'signalProtocol',
+  'senderKeyProtocol',
+  'keyStorage',
+  'keyBackup',
+  'legacyKeyArchive',
+];
 /** Client files that need the web bundler or Web Audio. */
 const files = {
   [path.join(shared, 'i18n/index.ts')]: stand('i18n.ts'),
   [path.join(shared, 'utils/sounds.ts')]: stand('sounds.ts'),
   [path.join(shared, 'audio/microphonePipeline.ts')]: stand('microphonePipeline.ts'),
+  ...Object.fromEntries(
+    inRust.map((name) => [path.join(shared, `crypto/${name}.ts`), stand(`crypto/${name}.ts`)]),
+  ),
 };
 
 function resolveRequest(context, name, platform) {
@@ -50,3 +61,4 @@ module.exports = mergeConfig(getDefaultConfig(__dirname), {
   watchFolders: [shared, contracts],
   resolver: { resolveRequest },
 });
+module.exports.inRust = inRust;

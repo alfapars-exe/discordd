@@ -1,0 +1,50 @@
+/** The web client in Chrome, as the other side of a conversation with the phone. */
+import { createRequire } from 'node:module';
+
+const { chromium } = createRequire(new URL('../../e2e/package.json', import.meta.url))(
+  '@playwright/test',
+);
+
+export async function openWeb({ username, password, server, channel }) {
+  const browser = await chromium.launch({ channel: 'chrome' });
+  const page = await browser.newPage();
+  page.setDefaultTimeout(60_000);
+  await page.addInitScript(() => localStorage.setItem('language', 'en'));
+  await page.goto('http://localhost:3030/login', { timeout: 180_000 });
+  await page.getByLabel(/^Username/i).fill(username);
+  await page.getByLabel(/^Password/i).fill(password);
+  await page.getByRole('button', { name: /^Log In$/ }).click();
+  await page.getByRole('button', { name: 'User Profile', exact: true }).waitFor();
+  // Greets a new account once; the second one only comes after the first.
+  for (const [overlay, button] of [
+    ['.welcome-overlay', '.welcome-btn'],
+    ['.download-prompt-overlay', '.download-prompt-btn-dismiss'],
+  ]) {
+    const shown = page.locator(overlay);
+    const appears = shown.waitFor({ timeout: 5000 }).then(
+      () => true,
+      () => false,
+    );
+    if (await appears) {
+      await page.locator(button).click();
+      await shown.waitFor({ state: 'hidden' });
+    }
+  }
+  await page
+    .getByRole('navigation', { name: 'Servers', exact: true })
+    .getByRole('button', { name: server, exact: true })
+    .click();
+  await page.locator('button.ch-tree-item', { hasText: channel }).first().click();
+  const composer = page.getByPlaceholder(/^Message #/i);
+  await composer.waitFor();
+  return {
+    async send(text) {
+      await composer.fill(text);
+      await composer.press('Enter');
+      await this.sees(text);
+    },
+    sees: (text) => page.locator('.messages-scroll').getByText(text, { exact: true }).waitFor(),
+    screenshot: (path) => page.screenshot({ path }),
+    close: () => browser.close(),
+  };
+}

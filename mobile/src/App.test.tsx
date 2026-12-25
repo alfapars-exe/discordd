@@ -25,6 +25,7 @@ const token = `x.${btoa(JSON.stringify({ exp: 4102444800, sid: 'session', user_i
 
 type Call = { method: string; path: string; headers: Record<string, string>; body: string };
 const calls: Call[] = [];
+let encrypted = false;
 
 /** A HiChat server that knows one account, one server and one channel. */
 function answer({ method, path, body }: Call): [number, unknown] {
@@ -38,7 +39,7 @@ function answer({ method, path, body }: Call): [number, unknown] {
   if (path === '/users/me') return [200, { success: true, data: user }];
   if (path === '/auth/ws-ticket') return [200, { success: true, data: { ticket: 'once' } }];
   if (path === '/servers/s1')
-    return [200, { success: true, data: { id: 's1', name: 'Ev', e2ee_enabled: false } }];
+    return [200, { success: true, data: { id: 's1', name: 'Ev', e2ee_enabled: encrypted } }];
   if (path === '/servers/s1/channels')
     return [
       200,
@@ -48,14 +49,39 @@ function answer({ method, path, body }: Call): [number, unknown] {
       },
     ];
   if (path.startsWith('/servers/s1/channels/c1/messages')) {
-    if (method === 'POST') return [201, { success: true, data: message('m2', 'selam') }];
+    if (method === 'POST') {
+      const data = encrypted
+        ? { ...message('m2', ''), content: null, ...JSON.parse(body) }
+        : message('m2', 'selam');
+      return [201, { success: true, data }];
+    }
     return [
       200,
       { success: true, data: { messages: [message('m1', 'merhaba')], has_more: false } },
     ];
   }
+  if (path.includes('/sender-key-recipients')) return [200, { success: true, data: [] }];
   return [200, { success: true, data: null }];
 }
+
+async function openChannel() {
+  await waitFor(() => expect(Socket.last?.url).toMatch(/^wss:.*\/ws\?ticket=once$/));
+  await act(async () => {
+    Socket.last.onopen?.();
+    Socket.last.onmessage?.({
+      data: JSON.stringify({
+        op: 'ready',
+        seq: 1,
+        d: { servers: [{ id: 's1', name: 'Ev', icon_url: null }], online_user_ids: ['u1'] },
+      }),
+    });
+  });
+  await fireEvent.press(await screen.findByTestId('channel-genel'));
+  expect(await screen.findByText('merhaba')).toBeTruthy();
+}
+
+const posted = () =>
+  calls.filter((call) => call.method === 'POST' && /\/channels\/c1\/messages/.test(call.path));
 
 class Socket {
   static readonly OPEN = 1;
@@ -108,19 +134,7 @@ test('signs in, opens a channel, reads and writes', async () => {
   const login = calls.filter((call) => call.path === '/auth/login').at(-1);
   expect(new Headers(login?.headers).get('X-HiChat-Client')).toBe('capacitor');
 
-  await waitFor(() => expect(Socket.last?.url).toMatch(/^wss:.*\/ws\?ticket=once$/));
-  await act(async () => {
-    Socket.last.onopen?.();
-    Socket.last.onmessage?.({
-      data: JSON.stringify({
-        op: 'ready',
-        seq: 1,
-        d: { servers: [{ id: 's1', name: 'Ev', icon_url: null }], online_user_ids: ['u1'] },
-      }),
-    });
-  });
-  await fireEvent.press(await screen.findByTestId('channel-genel'));
-  expect(await screen.findByText('merhaba')).toBeTruthy();
+  await openChannel();
 
   await act(async () => {
     Socket.last.onmessage?.({
@@ -131,10 +145,24 @@ test('signs in, opens a channel, reads and writes', async () => {
 
   await fireEvent.changeText(screen.getByTestId('composer'), 'selam');
   await fireEvent.press(screen.getByTestId('send'));
-  await waitFor(() =>
-    expect(
-      calls.some((call) => call.method === 'POST' && call.path.includes('/channels/c1/messages')),
-    ).toBe(true),
-  );
+  await waitFor(() => expect(posted()).toHaveLength(1));
   await waitFor(() => expect(screen.getByTestId('composer').props.value).toBe(''));
+});
+
+test('an encrypted channel shows what it sends, the server gets only ciphertext', async () => {
+  encrypted = true;
+  calls.length = 0;
+  await render(<App />);
+  await fireEvent.changeText(await screen.findByTestId('login-name'), 'ada');
+  await fireEvent.changeText(screen.getByTestId('login-password'), 'correct horse');
+  await fireEvent.press(screen.getByTestId('login-submit'));
+  await openChannel();
+
+  await fireEvent.changeText(await screen.findByTestId('composer'), 'gizli söz');
+  await fireEvent.press(screen.getByTestId('send'));
+  expect(await screen.findByText('gizli söz')).toBeTruthy();
+  await waitFor(() => expect(screen.getByTestId('composer').props.value).toBe(''));
+  const [{ body }] = posted();
+  expect(JSON.parse(body)).toMatchObject({ encryption_version: 1 });
+  expect(calls.some((call) => call.body.includes('gizli'))).toBe(false);
 });

@@ -5,6 +5,8 @@ on:
       - 'mobile/**'
       - 'client/src/**'
       - 'electron/*contract.ts'
+      - 'migration/crates/client-core/**'
+      - 'migration/crates/protocol/**'
       - '.github/workflows/mobile-rn.yml'
   workflow_dispatch:
 permissions:
@@ -27,6 +29,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run lint
+      - run: cargo clippy --locked --all-targets --manifest-path core/Cargo.toml -- -D warnings
+      # Includes the web client's encryption against the phone's, both ways.
       - run: npm test
 
   android:
@@ -45,6 +49,8 @@ jobs:
           cache-dependency-path: server/go.sum
       - run: npm ci --ignore-scripts
         working-directory: mobile
+      # The web client is the other side of the encrypted conversation.
+      - run: npm ci --prefix client --ignore-scripts && npm ci --prefix e2e --ignore-scripts
       # Debug-signed, for the emulator: it only knows the test server.
       - name: Build the app
         working-directory: mobile/android

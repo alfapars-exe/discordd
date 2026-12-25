@@ -14,6 +14,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useHeaderHeight } from '@react-navigation/elements';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useTranslation } from 'react-i18next';
+import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
 import { useMessageStore } from '../../../client/src/stores/messageStore';
 import { useReadStateStore } from '../../../client/src/stores/readStateStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
@@ -29,7 +30,7 @@ const nobody: string[] = [];
 
 export function ChatScreen({ route }: NativeStackScreenProps<Routes, 'Chat'>) {
   const { serverId, channelId, name } = route.params;
-  const { t } = useTranslation(['chat', 'common']);
+  const { t } = useTranslation(['chat', 'common', 'e2ee']);
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
   const messages = useMessageStore((s) => s.messagesByChannel[channelId]) ?? none;
@@ -38,12 +39,14 @@ export function ChatScreen({ route }: NativeStackScreenProps<Routes, 'Chat'>) {
   const encrypted = useServerStore(
     (s) => s.activeServer?.id === serverId && s.activeServer.e2ee_enabled,
   );
+  const keys = useE2EEStore((s) => s.initStatus);
   const newestFirst = useMemo(() => [...messages].reverse(), [messages]);
   const newest = newestFirst[0]?.id;
 
+  // The store drops what it could not decrypt yet once this phone's keys are ready.
   useEffect(() => {
     void useMessageStore.getState().fetchMessages(channelId, serverId);
-  }, [channelId, serverId]);
+  }, [channelId, serverId, keys]);
   useEffect(() => {
     if (newest) useReadStateStore.getState().markAsRead(channelId, newest);
   }, [channelId, newest]);
@@ -82,8 +85,10 @@ export function ChatScreen({ route }: NativeStackScreenProps<Routes, 'Chat'>) {
             : t('chat:typingMultiple', { count: typing.length })}
         </Text>
       )}
-      {encrypted ? (
-        <Text style={styles.hint}>{t('common:encryptedMessageUnavailable')}</Text>
+      {encrypted && keys === 'error' ? (
+        <Text style={styles.hint}>{t('e2ee:initError')}</Text>
+      ) : encrypted && keys !== 'ready' ? (
+        <ActivityIndicator color={theme.primary} style={styles.hint} />
       ) : (
         <Composer serverId={serverId} channelId={channelId} name={name} />
       )}

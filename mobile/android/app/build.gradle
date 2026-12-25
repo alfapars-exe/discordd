@@ -113,3 +113,14 @@ dependencies {
         implementation jscFlavor
     }
 }
+
+// The key vault (mobile/core), built for the same processors as React Native.
+def vaultLibraries = layout.buildDirectory.dir("hichat-vault")
+def buildVault = tasks.register("buildVault", Exec) {
+    def abis = (findProperty("reactNativeArchitectures") ?: "arm64-v8a,x86_64").split(",").toList()
+    def command = ["node", file("../../core/build.mjs").path, "android",
+        android.ndkDirectory.path, vaultLibraries.get().asFile.path] + abis
+    commandLine(command)
+}
+android.sourceSets.main.jniLibs.srcDir(vaultLibraries)
+preBuild.dependsOn(buildVault)

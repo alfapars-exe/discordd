@@ -1,16 +1,19 @@
 /**
  * Drives the installed app on one emulator against a local test server:
- * signs in, opens a channel, sees a message arrive live, and sends one.
+ * signs in, opens a channel, sees a message arrive live, and sends one. Then it
+ * talks to the web client in an encrypted server, is killed, and goes on.
  *
  *   node e2e/android.mjs <apk> <folder for screenshots>
  *
  * The APK must have been built with HICHAT_SERVER_URL=http://localhost:9090;
- * `adb reverse` leads that address to this computer.
+ * `adb reverse` leads that address to this computer. The web client must be
+ * served on http://localhost:3030.
  */
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { openWeb } from './web.mjs';
 
 const [apk, shots] = process.argv.slice(2);
 const API = 'http://127.0.0.1:9090/api';
@@ -19,9 +22,9 @@ const adb = (...args) => execFileSync('adb', args, { maxBuffer: 64 * 1024 * 1024
 const shell = (command) => adb('shell', command).toString();
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
-async function api(path, token, body) {
+async function api(path, token, body, method = body ? 'POST' : 'GET') {
   const response = await fetch(API + path, {
-    method: body ? 'POST' : 'GET',
+    method,
     headers: {
       'Content-Type': 'application/json',
       'X-HiChat-Client': 'web',
@@ -88,14 +91,19 @@ function screenshot(name) {
 }
 
 mkdirSync(shots, { recursive: true });
-const name = `phone${randomBytes(4).toString('hex')}`;
-const password = `Aa1${randomBytes(9).toString('hex')}`;
-const { access_token: token } = await api('/auth/register', null, {
-  username: name,
-  password,
-  display_name: 'Phone Test',
-  email: `${name}@example.test`,
-});
+async function register(kind) {
+  const username = `${kind}${randomBytes(4).toString('hex')}`;
+  const password = `Aa1${randomBytes(9).toString('hex')}`;
+  const { access_token: token } = await api('/auth/register', null, {
+    username,
+    password,
+    display_name: `${kind} test`,
+    email: `${username}@example.test`,
+  });
+  return { username, password, token };
+}
+const { username: name, password, token } = await register('phone');
+const other = await register('web');
 const server = await api('/servers', token, {
   name: 'Phone Test Server',
   host_type: 'self_hosted',
@@ -107,10 +115,14 @@ const groups = await api(`/servers/${server.id}/channels`, token);
 const channel = groups.flatMap((g) => g.channels ?? []).find((c) => c.type === 'text');
 const messages = `/servers/${server.id}/channels/${channel.id}/messages`;
 await api(messages, token, { content: 'Eski mesaj' });
+const invite = await api(`/servers/${server.id}/invites`, token, { max_uses: 1, expires_in: 30 });
+await api('/servers/join', other.token, { invite_code: invite.code });
+const phoneDevices = async () => (await api('/devices', token)).map((d) => d.device_id).join();
 
 adb('reverse', 'tcp:9090', 'tcp:9090');
 adb('install', '-r', apk);
 adb('logcat', '-c');
+let web;
 try {
   shell(`am start -W -n ${APP}/.MainActivity`);
   await byId('login-submit', 120);
@@ -147,12 +159,62 @@ try {
     throw new Error('the message sent from the phone is not on the server');
   }
   console.log('a message sent from the phone is on the server');
+
+  await api(`/servers/${server.id}`, token, { e2ee_enabled: true }, 'PATCH');
+  const device = await phoneDevices();
+  if (!device || device.includes(',')) throw new Error(`the phone's devices: "${device}"`);
+  web = await openWeb({ ...other, server: server.name, channel: channel.name });
+  await web.send('Webden şifreli 🔐');
+  await byText('Webden şifreli 🔐');
+  console.log('the phone reads what the web client encrypted');
+  await type('composer', 'telefondan-gizli');
+  tap(await byId('send'));
+  await web.sees('telefondan-gizli');
+  screenshot('encrypted');
+  console.log('the web client reads what the phone encrypted');
+
+  shell(`am force-stop ${APP}`);
+  await web.send('Telefon kapalıyken');
+  shell(`am start -W -n ${APP}/.MainActivity`);
+  const first = await find(
+    'the login or the channels',
+    (n) => ['login-submit', `channel-${channel.name}`].includes(n['resource-id']),
+    120,
+  );
+  if (first['resource-id'] === 'login-submit') {
+    console.log('(the session did not survive over plain http: signing in again)');
+    await type('login-name', name);
+    await type('login-password', password);
+    tap(await byId('login-submit'));
+  }
+  tap(await byId(`channel-${channel.name}`));
+  await byText('Telefon kapalıyken');
+  await byText('Webden şifreli 🔐');
+  await byText('telefondan-gizli');
+  await web.send('Yeniden açılınca');
+  await byText('Yeniden açılınca');
+  await type('composer', 'hala-gizli');
+  tap(await byId('send'));
+  await web.sees('hala-gizli');
+  screenshot('after-restart');
+  if ((await phoneDevices()) !== device) throw new Error('the phone made itself new keys');
+  console.log('after being killed the phone goes on with the same keys');
+
+  const stored = (await api(messages, token)).messages;
+  const secret = stored.filter((m) => m.encryption_version === 1);
+  if (secret.length !== 5 || /ifreli|gizli|kapal|Yeniden/.test(JSON.stringify(stored))) {
+    throw new Error(`the server holds ${secret.length} encrypted messages, or can read one`);
+  }
+  console.log('the server holds only ciphertext');
 } catch (error) {
   screenshot('failure');
+  await web?.screenshot(join(shots, 'failure-web.png'));
   console.error(
     adb('logcat', '-d', '-s', 'ReactNative', 'ReactNativeJS', 'AndroidRuntime')
       .toString()
       .slice(-8000),
   );
   throw error;
+} finally {
+  await web?.close();
 }

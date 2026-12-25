@@ -123,14 +123,69 @@ pub fn encrypt(
         },
     ))
 }
-pub fn decrypt(
-    s: &SenderKey,
-    wire: &Wire,
-) -> Result<(SenderKey, Zeroizing<Vec<u8>>), &'static str> {
+/// The signed part of a frame that belongs to this distribution.
+fn verified(s: &SenderKey, wire: &Wire) -> Result<Vec<u8>, &'static str> {
     valid(s)?;
     if wire.distribution_id != s.distribution_id || wire.iteration > 1100 {
         return Err("invalid_sender_key_frame");
     }
+    if wire.ciphertext.len() > 24 * 1024 * 1024 {
+        return Err("message_too_large");
+    }
+    let mut data = B64
+        .decode(&wire.ciphertext)
+        .map_err(|_| "invalid_sender_key_frame")?;
+    if data.len() < 92 {
+        return Err("unsigned_or_truncated_sender_key_frame");
+    }
+    let body = data.split_off(64);
+    VerifyingKey::from_bytes(&s.public_signing_key.0)
+        .map_err(|_| "invalid_sender_key_signature")?
+        .verify_strict(
+            &body,
+            &Signature::from_slice(&data).map_err(|_| "invalid_sender_key_signature")?,
+        )
+        .map_err(|_| "invalid_sender_key_signature")?;
+    Ok(body)
+}
+/// Opens the frame with the chain key `steps` places after `from`; returns that
+/// chain key as well.
+fn open(
+    from: &Key,
+    steps: u32,
+    wire: &Wire,
+    body: &[u8],
+) -> Result<(Key, Zeroizing<Vec<u8>>), &'static str> {
+    let mut ck = from.clone();
+    for _ in 0..steps {
+        ck = advance(&ck)
+    }
+    let key = message_key(&ck);
+    let cipher = Aes256Gcm::new_from_slice(&key.0).map_err(|_| "invalid_key")?;
+    let plain = cipher
+        .decrypt(
+            Nonce::from_slice(&body[..12]),
+            Payload {
+                msg: &body[12..],
+                aad: &aad(&wire.distribution_id, wire.iteration),
+            },
+        )
+        .map_err(|_| "message_authentication_failed")?;
+    Ok((ck, Zeroizing::new(plain)))
+}
+/// Reads a message again, for history: no replay check and no new state.
+pub fn decrypt_history(s: &SenderKey, wire: &Wire) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let body = verified(s, wire)?;
+    let anchor = s
+        .initial_chain_key
+        .as_ref()
+        .ok_or("sender_key_anchor_missing")?;
+    Ok(open(anchor, wire.iteration, wire, &body)?.1)
+}
+pub fn decrypt(
+    s: &SenderKey,
+    wire: &Wire,
+) -> Result<(SenderKey, Zeroizing<Vec<u8>>), &'static str> {
     if wire.iteration < s.replay_floor.unwrap_or(0)
         || s.seen_iterations
             .as_ref()
@@ -138,55 +193,20 @@ pub fn decrypt(
     {
         return Err("sender_key_replay");
     }
-    if wire.ciphertext.len() > 24 * 1024 * 1024 {
-        return Err("message_too_large");
-    }
-    let data = B64
-        .decode(&wire.ciphertext)
-        .map_err(|_| "invalid_sender_key_frame")?;
-    if data.len() < 92 {
-        return Err("unsigned_or_truncated_sender_key_frame");
-    }
-    let public = VerifyingKey::from_bytes(&s.public_signing_key.0)
-        .map_err(|_| "invalid_sender_key_signature")?;
-    public
-        .verify_strict(
-            &data[64..],
-            &Signature::from_slice(&data[..64]).map_err(|_| "invalid_sender_key_signature")?,
-        )
-        .map_err(|_| "invalid_sender_key_signature")?;
-    let out_of_order = wire.iteration < s.iteration;
-    let (mut ck, start) = if out_of_order {
-        (
-            s.initial_chain_key
-                .clone()
-                .ok_or("sender_key_anchor_missing")?,
-            0,
-        )
-    } else {
-        (s.chain_key.clone(), s.iteration)
-    };
-    for _ in start..wire.iteration {
-        ck = advance(&ck)
-    }
-    let key = message_key(&ck);
-    let cipher = Aes256Gcm::new_from_slice(&key.0).map_err(|_| "invalid_key")?;
-    let plain = Zeroizing::new(
-        cipher
-            .decrypt(
-                Nonce::from_slice(&data[64..76]),
-                Payload {
-                    msg: &data[76..],
-                    aad: &aad(&wire.distribution_id, wire.iteration),
-                },
-            )
-            .map_err(|_| "message_authentication_failed")?,
-    );
+    let body = verified(s, wire)?;
     let mut next = s.clone();
-    if !out_of_order {
+    let plain = if wire.iteration < s.iteration {
+        let anchor = s
+            .initial_chain_key
+            .as_ref()
+            .ok_or("sender_key_anchor_missing")?;
+        open(anchor, wire.iteration, wire, &body)?.1
+    } else {
+        let (ck, plain) = open(&s.chain_key, wire.iteration - s.iteration, wire, &body)?;
         next.chain_key = advance(&ck);
         next.iteration = wire.iteration + 1;
-    }
+        plain
+    };
     let seen = next.seen_iterations.get_or_insert_with(Vec::new);
     let at = seen.binary_search(&wire.iteration).unwrap_err();
     seen.insert(at, wire.iteration);

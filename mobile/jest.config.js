@@ -1,4 +1,12 @@
 // The same resolution as metro.config.js.
+const { inRust } = require('./metro.config.js');
+const crypto = Object.fromEntries(
+  inRust.map((name) => [
+    `^\\.\\.?/(.*/)?${name}(\\.js)?$`,
+    `<rootDir>/src/client/crypto/${name}.ts`,
+  ]),
+);
+
 module.exports = {
   preset: '@react-native/jest-preset',
   roots: ['<rootDir>/src'],
@@ -7,7 +15,11 @@ module.exports = {
   // The shared stores keep timers running for as long as the app lives.
   forceExit: true,
   modulePaths: ['<rootDir>/node_modules'],
+  testPathIgnorePatterns: ['\\.interop\\.test\\.'],
   moduleNameMapper: {
+    // Key handling that runs in Rust on a phone.
+    ...crypto,
+    '/NativeVault$': '<rootDir>/test/vault.js',
     '\\?(url|worker)': '<rootDir>/test/empty.js',
     '^@capacitor/core$': '<rootDir>/src/client/capacitor.ts',
     '^@capacitor/app$': '<rootDir>/src/client/capacitorApp.ts',
@@ -23,7 +35,13 @@ module.exports = {
     '/microphonePipeline$': '<rootDir>/src/client/microphonePipeline.ts',
   },
   transform: {
-    '\\.[jt]sx?$': ['babel-jest', { configFile: require.resolve('./babel.config.js') }],
+    '\\.[jt]sx?$': [
+      'babel-jest',
+      {
+        configFile: require.resolve('./babel.config.js'),
+        plugins: ['@babel/plugin-transform-dynamic-import'],
+      },
+    ],
   },
   transformIgnorePatterns: [
     'node_modules/(?!((jest-)?react-native|@react-native(-community)?|@react-navigation|@noble|livekit-client|test-renderer|idb)/|react-native)',

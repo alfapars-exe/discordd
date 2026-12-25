@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, type ReactNode } from 'react';
+import { useE2EE } from '../../client/src/hooks/useE2EE';
 import { useWebSocket } from '../../client/src/hooks/useWebSocket';
 import { useChannelStore } from '../../client/src/stores/channelStore';
 import { useMemberStore } from '../../client/src/stores/memberStore';
@@ -12,6 +13,7 @@ const SocketContext = createContext<Socket | null>(null);
 /** Holds the one live connection of a signed-in account. */
 export function SessionProvider({ children }: { children: ReactNode }) {
   const socket = useWebSocket();
+  useE2EE();
   const serverId = useServerStore((s) => s.activeServerId);
 
   // The same refetch as the web layout does when the server changes.
