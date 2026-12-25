@@ -25,6 +25,7 @@ mod identity;
 mod key_listener;
 mod leases;
 mod navigation;
+mod old_data;
 mod processes;
 mod relay;
 mod settings;
@@ -73,6 +74,7 @@ pub struct Shell {
     pub hotkeys: Hotkeys,
     pub games: Games,
     pub cs2: Cs2Join,
+    pub old_data: old_data::OldData,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -106,9 +108,8 @@ impl Shell {
         }
     }
 
-    /// Not the bare identifier: that is the name the Electron app uses.
     pub fn run_name(&self) -> String {
-        format!("{}.shell", self.identity.id)
+        self.identity.run_name()
     }
 }
 
@@ -244,6 +245,7 @@ fn main() {
     let version = context.package_info().version.to_string();
     diagnostics::start(&identity.logs, &sysinfo::session(&version));
     relay::install_tls_provider();
+    let old_data = old_data::OldData::begin(&identity);
     let jar = Arc::new(Jar::open(identity.cookies.clone()));
     let relay = match Relay::new(jar, Leases::default(), upstream::ALLOW_LOOPBACK) {
         Ok(mut relay) => {
@@ -269,6 +271,7 @@ fn main() {
         }),
     );
     let shell = Shell {
+        old_data,
         cs2,
         settings: Mutex::new(settings),
         recoveries: crash::Recoveries::from_args(std::env::args()),

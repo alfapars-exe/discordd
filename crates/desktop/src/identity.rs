@@ -5,6 +5,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Electron's folder has the product's name.
+const ELECTRON_FOLDER: &str = "HiChat!";
+
 pub struct Identity {
     /// AppUserModelID, folder name and base of the lock names.
     pub id: String,
@@ -19,6 +22,12 @@ pub struct Identity {
     pub last_crash: PathBuf,
     /// Registered games, in the form electron/ writes them.
     pub games: PathBuf,
+    /// The overlay's layout, in the form electron/ writes it.
+    pub overlay: PathBuf,
+    /// How far the move from Electron has come; see old_data.rs.
+    pub moved: PathBuf,
+    /// The Electron version's profile. A debug build never knows the real one.
+    pub old_profile: Option<PathBuf>,
     /// The client build.
     pub dist: PathBuf,
     /// Test runs only: a file that receives what the shell would have done
@@ -68,11 +77,24 @@ impl Identity {
             last_crash: local.join("last-crash.json"),
             settings: folder("APPDATA")?.join("app-settings.json"),
             games: folder("APPDATA")?.join("registered-games.json"),
+            overlay: folder("APPDATA")?.join("overlay-layout-v2.json"),
+            moved: local.join("move.json"),
+            old_profile: if cfg!(debug_assertions) {
+                debug_env("OLD_PROFILE").map(PathBuf::from)
+            } else {
+                let base = std::env::var_os("APPDATA").map(PathBuf::from);
+                base.map(|base| base.join(ELECTRON_FOLDER))
+            },
             dist,
             hooks: debug_env("HOOKS").map(PathBuf::from),
             browser_args: debug_env("BROWSER_ARGS").unwrap_or_default(),
             id,
         })
+    }
+
+    /// Not the bare identifier: that is the name the Electron app uses.
+    pub fn run_name(&self) -> String {
+        format!("{}.shell", self.id)
     }
 
     /// True when the action was only written down, not to be done.
@@ -97,6 +119,30 @@ impl Identity {
         let mut path = self.hooks.clone()?.into_os_string();
         path.push(".pick");
         std::fs::read_to_string(path).ok()
+    }
+}
+
+#[cfg(test)]
+impl Identity {
+    /// Everything below one folder, with the old profile in `old`.
+    pub fn for_test(folder: &Path) -> Self {
+        let new = folder.join("new");
+        Self {
+            id: "net.hichat.app.test".into(),
+            profile: new.join("WebView2"),
+            cookies: new.join("session.bin"),
+            settings: new.join("app-settings.json"),
+            credentials: new.join("credentials.bin"),
+            logs: new.join("logs"),
+            last_crash: new.join("last-crash.json"),
+            games: new.join("registered-games.json"),
+            overlay: new.join("overlay-layout-v2.json"),
+            moved: new.join("move.json"),
+            old_profile: Some(folder.join("old")),
+            dist: new.join("dist"),
+            hooks: Some(folder.join("hooks.txt")),
+            browser_args: String::new(),
+        }
     }
 }
 

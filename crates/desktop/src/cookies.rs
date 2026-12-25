@@ -230,6 +230,11 @@ fn read(path: &Path) -> Result<Contents, String> {
     Ok(Contents(cookies))
 }
 
+/// A jar with exactly these, for the first start after Electron.
+pub fn write_new(path: &Path, cookies: Vec<Stored>) -> Result<(), String> {
+    write(path, &Contents(cookies), unix_now())
+}
+
 fn write(path: &Path, contents: &Contents, now: i64) -> Result<(), String> {
     let lasting: Vec<&Stored> = contents
         .0

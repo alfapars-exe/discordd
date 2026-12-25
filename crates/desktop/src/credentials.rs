@@ -56,6 +56,16 @@ fn save(path: &Path, credentials: &Credentials) -> Answer<()> {
     write_atomic(path, &sealed).map_err(|e| format!("The login could not be saved: {e}"))
 }
 
+/// The login Electron remembered, checked like one from the page.
+pub fn take_over(path: &Path, login: &Value) -> Answer<()> {
+    let field = |name: &str| &login[name];
+    let (name, password) = (field("username"), field("password"));
+    save(
+        path,
+        &check(name, password, field("origin"), ALLOW_LOOPBACK)?,
+    )
+}
+
 /// A missing, damaged or foreign file means that nothing is remembered.
 fn load(path: &Path) -> Option<Credentials> {
     let sealed = std::fs::read(path).ok()?;

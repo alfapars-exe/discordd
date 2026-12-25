@@ -72,10 +72,12 @@ WebView2 profile, cookie jar and settings are opened.
 | none, no old profile | normal start |
 | none, own profile exists | normal start, never an import |
 | none, old profile and good export | `importing`, native files, import page |
-| none, old profile, no usable export | page that says so; the client does not start |
+| none, old profile, no usable export | `waiting`; page that says so; the client does not start |
+| `waiting` | looks for an export again |
 | `importing` | everything again from the beginning |
 | `imported` | page checks the data is on disk, then `confirmed` |
-| `confirmed`, `skipped` | normal start |
+| `confirmed` | finishes the clean-up below, then `done` |
+| `done`, `skipped` | normal start |
 
 The import page is part of the program, served at `app://hichat/.move/`. It
 clears whatever a broken attempt left (the client has never run at that
