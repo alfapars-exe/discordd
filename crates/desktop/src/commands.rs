@@ -17,9 +17,9 @@ const MAX_BADGE_ICON: usize = 256 * 1024;
 const MAX_BADGE_PIXELS: u32 = 256;
 const MAX_CLIPBOARD: usize = 10 * 1024 * 1024;
 
-type Answer<T> = Result<T, String>;
+pub type Answer<T> = Result<T, String>;
 
-fn trusted(window: &WebviewWindow) -> Answer<()> {
+pub fn trusted(window: &WebviewWindow) -> Answer<()> {
     if window.label() == MAIN && window.url().is_ok_and(|url| is_app_url(&url)) {
         Ok(())
     } else {
@@ -27,7 +27,7 @@ fn trusted(window: &WebviewWindow) -> Answer<()> {
     }
 }
 
-fn failed(error: impl std::fmt::Display) -> String {
+pub fn failed(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
@@ -37,17 +37,10 @@ pub fn get_version(window: WebviewWindow) -> Answer<String> {
     Ok(window.package_info().version.to_string())
 }
 
-/// The new process waits for this one, so this one ends only if it started.
 #[tauri::command]
 pub fn relaunch(window: WebviewWindow, app: AppHandle) -> Answer<()> {
     trusted(&window)?;
-    let exe = std::env::current_exe().map_err(failed)?;
-    std::process::Command::new(exe)
-        .arg(format!("{}{}", crate::RELAUNCH_FROM, std::process::id()))
-        .spawn()
-        .map_err(failed)?;
-    crate::quit(&app);
-    Ok(())
+    crate::restart(&app, &[])
 }
 
 #[tauri::command]

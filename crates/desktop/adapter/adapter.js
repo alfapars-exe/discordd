@@ -80,15 +80,21 @@ function createDesktopApi(shell) {
         setBadgeCount: (count, icon) => call("set_badge_count", { count, icon: icon ?? null }),
         flashFrame: () => call("flash_frame"),
         writeClipboard: (text) => call("write_clipboard", { text: text ?? null }),
-        consumeLastCrash: missing("consumeLastCrash"),
-        appendDiagnostic: missingAction("appendDiagnostic"),
-        buildDiagnosticUpload: missing("buildDiagnosticUpload"),
-        exportDiagnostics: missing("exportDiagnostics"),
-        openLogsDir: missing("openLogsDir"),
-        getDiagnosticVerbose: missing("getDiagnosticVerbose"),
-        setDiagnosticVerbose: missing("setDiagnosticVerbose"),
-        capturePerformanceTrace: missing("capturePerformanceTrace"),
-        cancelPerformanceTrace: missing("cancelPerformanceTrace"),
+        consumeLastCrash: () => call("consume_last_crash"),
+        appendDiagnostic: (entry) => {
+            call("append_diagnostic", { entry: entry ?? null }).catch(ignore);
+        },
+        buildDiagnosticUpload: async () => {
+            const bytes = new Uint8Array(await call("build_diagnostic_upload"));
+            const end = bytes.indexOf(10);
+            return { filename: new TextDecoder().decode(bytes.subarray(0, end)), data: bytes.slice(end + 1) };
+        },
+        exportDiagnostics: () => call("export_diagnostics"),
+        openLogsDir: () => call("open_logs_dir"),
+        getDiagnosticVerbose: () => call("get_diagnostic_verbose"),
+        setDiagnosticVerbose: (value) => call("set_diagnostic_verbose", { value: value ?? null }),
+        capturePerformanceTrace: () => call("capture_performance_trace"),
+        cancelPerformanceTrace: () => call("cancel_performance_trace"),
         wasUpdateChecked: missing("wasUpdateChecked"),
         checkUpdate: missing("checkUpdate"),
         downloadUpdate: missing("downloadUpdate"),
@@ -119,10 +125,10 @@ function createDesktopApi(shell) {
         onPTTGlobalDown: missingEvent,
         onPTTGlobalUp: missingEvent,
         removePTTListeners: ignore,
-        saveCredentials: missing("saveCredentials"),
-        loadCredentials: missing("loadCredentials"),
-        loginWithSavedCredentials: missing("loginWithSavedCredentials"),
-        clearCredentials: missing("clearCredentials"),
+        saveCredentials: (username, password, origin) => call("save_credentials", { username: username ?? null, password: password ?? null, origin: origin ?? null }),
+        loadCredentials: () => call("load_credentials"),
+        loginWithSavedCredentials: (origin) => call("login_with_saved_credentials", { origin: origin ?? null }),
+        clearCredentials: () => call("clear_credentials"),
     };
 }
 function installDesktopApi(shell) {

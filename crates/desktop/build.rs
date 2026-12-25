@@ -16,6 +16,19 @@ const COMMANDS: &[&str] = &[
     "get_display_info",
     "reserve_api_request",
     "cancel_api_request",
+    "save_credentials",
+    "load_credentials",
+    "login_with_saved_credentials",
+    "clear_credentials",
+    "append_diagnostic",
+    "build_diagnostic_upload",
+    "export_diagnostics",
+    "open_logs_dir",
+    "get_diagnostic_verbose",
+    "set_diagnostic_verbose",
+    "consume_last_crash",
+    "capture_performance_trace",
+    "cancel_performance_trace",
 ];
 
 fn main() {

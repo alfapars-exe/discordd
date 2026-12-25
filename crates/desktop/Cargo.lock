@@ -1143,6 +1143,8 @@ name = "hichat-desktop"
 version = "0.1.0"
 dependencies = [
  "cookie",
+ "flate2",
+ "regex",
  "reqwest",
  "rustls",
  "serde",

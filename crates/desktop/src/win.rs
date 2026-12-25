@@ -23,8 +23,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, GetWindowPlacement, MB_ICONERROR, MB_SETFOREGROUND,
-    MessageBoxW, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    ASFW_ANY, AllowSetForegroundWindow, GetWindowPlacement, HWND_BOTTOM, MB_ICONERROR,
+    MB_SETFOREGROUND, MessageBoxW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos, WINDOWPLACEMENT,
 };
 use windows_core::{HSTRING, PCWSTR, Result};
 
@@ -229,6 +230,13 @@ pub fn refresh_rate(display: &str) -> u32 {
     } else {
         0
     }
+}
+
+/// Behind every other window, without a change of focus.
+pub fn send_to_back(window: HWND) -> Result<()> {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: changes only the order of a window of this process.
+    unsafe { SetWindowPos(window, Some(HWND_BOTTOM), 0, 0, 0, 0, flags) }
 }
 
 /// Left, top, width and height the window returns to from maximised, relative

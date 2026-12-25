@@ -31,6 +31,53 @@ pub struct WindowState {
     changes: AtomicU64,
 }
 
+/// How the window appears after the first load. A shell that replaces a
+/// crashed one is told to show it as it was, without taking the focus from
+/// another program.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Reopen {
+    Normal,
+    Unfocused,
+    Hidden,
+}
+
+const REOPEN: &str = "--window=";
+
+impl Reopen {
+    pub fn like(window: &WebviewWindow) -> Self {
+        // A minimised window goes to the tray: opening it minimised could
+        // still take the focus from another program.
+        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+            Self::Hidden
+        } else if window.is_focused().unwrap_or(false) {
+            Self::Normal
+        } else {
+            Self::Unfocused
+        }
+    }
+
+    pub fn to_arg(self) -> String {
+        let how = match self {
+            Self::Normal => "normal",
+            Self::Unfocused => "unfocused",
+            Self::Hidden => "hidden",
+        };
+        format!("{REOPEN}{how}")
+    }
+
+    /// The setting is for ordinary starts only: a window that was open when
+    /// its shell died must come back.
+    fn choose(mut args: impl Iterator<Item = String>, start_minimized: bool) -> Self {
+        let how = args.find_map(|arg| arg.strip_prefix(REOPEN).map(str::to_owned));
+        match how.as_deref() {
+            Some("unfocused") => Self::Unfocused,
+            Some("hidden") => Self::Hidden,
+            None if start_minimized => Self::Hidden,
+            _ => Self::Normal,
+        }
+    }
+}
+
 pub fn create(app: &AppHandle, env: ICoreWebView2Environment) -> tauri::Result<WebviewWindow> {
     let shell = app.state::<Shell>();
     let (transparent, minimized, saved) = {
@@ -41,6 +88,7 @@ pub fn create(app: &AppHandle, env: ICoreWebView2Environment) -> tauri::Result<W
             settings.bounds(),
         )
     };
+    let reopen = Reopen::choose(std::env::args(), minimized);
     let blank = Url::parse("about:blank").map_err(|e| tauri::Error::Anyhow(e.into()))?;
     let (opener, navigator, loader) = (app.clone(), app.clone(), AtomicBool::new(false));
     let mut builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(blank))
@@ -96,11 +144,14 @@ pub fn create(app: &AppHandle, env: ICoreWebView2Environment) -> tauri::Result<W
             if load.event() != PageLoadEvent::Finished
                 || !is_app_url(load.url())
                 || shown.swap(true, Ordering::SeqCst)
-                || minimized
             {
                 return;
             }
-            show(window.app_handle());
+            match reopen {
+                Reopen::Normal => show(window.app_handle()),
+                Reopen::Unfocused => show_behind(window.app_handle()),
+                Reopen::Hidden => {}
+            }
         })
         .build()?;
 
@@ -156,6 +207,21 @@ pub fn show(app: &AppHandle) {
     }
     report(window.show());
     report(window.set_focus());
+}
+
+/// The window is built with `focused(false)`, so showing it does not activate
+/// it, but would still put it above the others. Maximising would; that waits for the next `show`.
+fn show_behind(app: &AppHandle) {
+    let hooked = |shell: &Shell| shell.identity.hooked("show-window-behind");
+    if let Some(window) = app.get_webview_window(MAIN)
+        && !hooked(&app.state::<Shell>())
+    {
+        report(window.show());
+        let moved = window.hwnd().map(win::send_to_back);
+        if let Ok(Err(error)) = moved {
+            eprintln!("[window] {error}");
+        }
+    }
 }
 
 fn on_event(window: &WebviewWindow, event: &WindowEvent) {
@@ -270,4 +336,22 @@ fn save_bounds(window: &WebviewWindow) -> Result<(), String> {
         height: rect.height.round(),
         is_maximized,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replacement_shows_its_window_as_it_was() {
+        for how in [Reopen::Normal, Reopen::Unfocused, Reopen::Hidden] {
+            for start_minimized in [false, true] {
+                let args = ["exe".into(), "--recovered=1".into(), how.to_arg()];
+                assert_eq!(Reopen::choose(args.into_iter(), start_minimized), how);
+            }
+        }
+        let ordinary = |minimized| Reopen::choose(["exe".into()].into_iter(), minimized);
+        assert_eq!(ordinary(false), Reopen::Normal);
+        assert_eq!(ordinary(true), Reopen::Hidden);
+    }
 }

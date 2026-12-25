@@ -4,9 +4,6 @@ use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 
-/// Keeps a blob of another program from being accepted as ours.
-const PURPOSE: &[u8] = b"hichat desktop cookie jar v1";
-
 fn blob(bytes: &[u8]) -> Result<CRYPT_INTEGER_BLOB, String> {
     Ok(CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(bytes.len()).map_err(|_| "too large")?,
@@ -28,8 +25,10 @@ fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
     }
 }
 
-pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
-    let (input, purpose) = (blob(plain)?, blob(PURPOSE)?);
+/// `purpose` is needed again to read the result: it keeps a blob of another
+/// program, or of another file of ours, from being accepted.
+pub fn protect(purpose: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
+    let (input, purpose) = (blob(plain)?, blob(purpose)?);
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: the input blobs point at live slices that are only read.
     unsafe {
@@ -47,8 +46,8 @@ pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     Ok(take(out))
 }
 
-pub fn unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
-    let (input, purpose) = (blob(sealed)?, blob(PURPOSE)?);
+pub fn unprotect(purpose: &[u8], sealed: &[u8]) -> Result<Vec<u8>, String> {
+    let (input, purpose) = (blob(sealed)?, blob(purpose)?);
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: as in `protect`.
     unsafe {

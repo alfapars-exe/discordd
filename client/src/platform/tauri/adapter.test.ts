@@ -106,6 +106,21 @@ describe("Tauri adapter", () => {
     await expect(createDesktopApi(shell).getVersion()).rejects.toThrow("not connected");
   });
 
+  it("takes the diagnostic upload apart", async () => {
+    const { shell, invoke } = page();
+    invoke.mockResolvedValue(new TextEncoder().encode("a.json.gz\nx\ny").buffer);
+    const { filename, data } = await createDesktopApi(shell).buildDiagnosticUpload();
+    expect(filename).toBe("a.json.gz");
+    expect(new TextDecoder().decode(data)).toBe("x\ny");
+  });
+
+  it("keeps a failed log entry to itself", async () => {
+    const { shell, invoke } = page();
+    invoke.mockRejectedValue("no");
+    expect(createDesktopApi(shell).appendDiagnostic({ level: "info", msg: "x" })).toBeUndefined();
+    await Promise.resolve();
+  });
+
   it("shares one native subscription and unsubscribes synchronously", () => {
     const { shell, invoke, callbacks } = page();
     const api = createDesktopApi(shell);
