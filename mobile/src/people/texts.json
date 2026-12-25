@@ -1,4 +1,38 @@
 {
-  "tr": {},
-  "en": {}
+  "tr": {
+    "retry": "Tekrar dene",
+    "profileError": "Profil yüklenemedi.",
+    "membersError": "Üyeler yüklenemedi.",
+    "bansError": "Yasaklılar yüklenemedi.",
+    "searchMembers": "Üyelerde ara",
+    "nickname": "Takma ad",
+    "reason": "Sebep (isteğe bağlı)",
+    "noteError": "Not yüklenemedi.",
+    "friendError": "İstek gönderilemedi. Kullanıcı adını kontrol et; zaten arkadaş olabilirsiniz ya da istek göndermiş olabilirsin.",
+    "boardEmpty": "Panoda henüz bir şey yok.",
+    "activityEmpty": "Şu anda gösterilecek bir etkinlik yok.",
+    "wishlistEmpty": "İstek listesi boş.",
+    "addPicture": "Resim ekle",
+    "pictureHint": "En fazla 4 resim ekleyebilirsin.",
+    "pictureError": "Resim açılamadı.",
+    "removePicture": "{{number}}. resmi kaldır"
+  },
+  "en": {
+    "retry": "Try again",
+    "profileError": "The profile could not be loaded.",
+    "membersError": "The members could not be loaded.",
+    "bansError": "The bans could not be loaded.",
+    "searchMembers": "Search members",
+    "nickname": "Nickname",
+    "reason": "Reason (optional)",
+    "noteError": "The note could not be loaded.",
+    "friendError": "The request could not be sent. Check the username; you may already be friends or have asked before.",
+    "boardEmpty": "Nothing on the board yet.",
+    "activityEmpty": "No activity to show right now.",
+    "wishlistEmpty": "The wishlist is empty.",
+    "addPicture": "Add picture",
+    "pictureHint": "You can add up to 4 pictures.",
+    "pictureError": "The picture could not be opened.",
+    "removePicture": "Remove picture {{number}}"
+  }
 }
