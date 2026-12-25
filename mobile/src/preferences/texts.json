@@ -1,4 +1,46 @@
 {
-  "tr": {},
-  "en": {}
+  "tr": {
+    "avatarsStill": "Hareketi Azalt açık; hareketli avatarlar oynatılmaz.",
+    "speechLater": "Telefon henüz mesajları sesli okuyamıyor. Seçimin hesabına kaydedilir ve web ile masaüstünde geçerli olur.",
+    "gamesOnComputer": "Oyunları tanıma yalnızca HiChat Windows masaüstü uygulamasında çalışır; oyunlarını oradan kaydedebilirsin.",
+    "entranceClips": "{{count}}/{{limit}} klip kullanılıyor. Yeni klip yüklemek için HiChat'i webde veya bilgisayarda aç.",
+    "entranceSilent": "Telefon giriş seslerini henüz çalmıyor. Seçimin web ile masaüstünde geçerli olur.",
+    "picturesFailed": "Resimler açılamadı. HiChat'in fotoğraflarına erişebildiğini telefonun ayarlarından kontrol et.",
+    "diagnostics": "Tanılama",
+    "diagnosticsIntro": "Ses, görüntü, yazışma veya bağlantı sorunlarını bulmamıza yardımcı ol. Uygulama açık kaldığı sürece bir tanılama günlüğü tutar; buradan bize iletebilirsin.",
+    "diagnosticsReport": "Sorun bildir",
+    "diagnosticsReportHint": "Sorunu en az 10 karakterle anlat; tanılama günlüğüyle birlikte bize ulaşır.",
+    "diagnosticsDescription": "Ne oldu?",
+    "diagnosticsPlaceholder": "Örneğin: Görüşmede karşı taraf beni duymuyor",
+    "diagnosticsSend": "Günlükle birlikte gönder",
+    "diagnosticsSent": "Tanılama raporu gönderildi. Teşekkürler!",
+    "diagnosticsSendFailed": "Rapor gönderilemedi. Bağlantın yoksa dosyayı kaydedip sonra iletebilirsin.",
+    "diagnosticsExport": "Dosya olarak kaydet",
+    "diagnosticsExportHint": "Tanılama günlüğünü bir dosya olarak telefona kaydeder.",
+    "diagnosticsSaved": "Tanılama dosyası hazırlandı.",
+    "diagnosticsSaveFailed": "Tanılama dosyası hazırlanamadı.",
+    "diagnosticsPrivacy": "Tanılama yalnızca olayları ve teknik bilgileri içerir: ne zaman ne oldu, hata kodları, cihaz ve sürüm bilgisi. Mesaj içerikleri, şifreler, oturum anahtarları ve uçtan uca şifreli veriler asla kaydedilmez veya gönderilmez."
+  },
+  "en": {
+    "avatarsStill": "Reduce Motion is on, so animated avatars do not play.",
+    "speechLater": "The phone cannot read messages aloud yet. Your choice is saved to your account and applies on the web and desktop.",
+    "gamesOnComputer": "Games are only recognised by the HiChat desktop app for Windows; register your games there.",
+    "entranceClips": "{{count}} of {{limit}} clips used. Open HiChat on the web or a computer to upload a new one.",
+    "entranceSilent": "The phone does not play entrance sounds yet. Your choice applies on the web and desktop.",
+    "picturesFailed": "The pictures could not be opened. Check in the phone's settings that HiChat may use your photos.",
+    "diagnostics": "Diagnostics",
+    "diagnosticsIntro": "Help us find problems with sound, video, messages or the connection. The app keeps a diagnostic log while it is open; you can send it to us here.",
+    "diagnosticsReport": "Report a problem",
+    "diagnosticsReportHint": "Describe the problem in at least 10 characters; it reaches us together with the diagnostic log.",
+    "diagnosticsDescription": "What happened?",
+    "diagnosticsPlaceholder": "For example: the others cannot hear me in a call",
+    "diagnosticsSend": "Send with the log",
+    "diagnosticsSent": "Diagnostic report sent. Thank you!",
+    "diagnosticsSendFailed": "The report could not be sent. If you are offline, save the file and send it later.",
+    "diagnosticsExport": "Save as a file",
+    "diagnosticsExportHint": "Saves the diagnostic log to the phone as a file.",
+    "diagnosticsSaved": "The diagnostic file is ready.",
+    "diagnosticsSaveFailed": "The diagnostic file could not be prepared.",
+    "diagnosticsPrivacy": "Diagnostics only contain events and technical details: what happened when, error codes, device and version. Message contents, passwords, session keys and end-to-end encrypted data are never recorded or sent."
+  }
 }
