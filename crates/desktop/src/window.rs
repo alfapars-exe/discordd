@@ -31,6 +31,49 @@ pub struct WindowState {
     changes: AtomicU64,
 }
 
+/// How a shell that replaces a crashed one shows its window: as it was, and
+/// never in front of what the person is doing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Reopen {
+    Normal,
+    Unfocused,
+    Hidden,
+}
+
+const REOPEN: &str = "--window=";
+
+impl Reopen {
+    pub fn like(window: &WebviewWindow) -> Self {
+        // A minimised window goes to the tray: opening it minimised could
+        // still take the focus from another program.
+        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+            Self::Hidden
+        } else if window.is_focused().unwrap_or(false) {
+            Self::Normal
+        } else {
+            Self::Unfocused
+        }
+    }
+
+    pub fn to_arg(self) -> String {
+        let how = match self {
+            Self::Normal => "normal",
+            Self::Unfocused => "unfocused",
+            Self::Hidden => "hidden",
+        };
+        format!("{REOPEN}{how}")
+    }
+
+    fn from_args(mut args: impl Iterator<Item = String>) -> Self {
+        let how = args.find_map(|arg| arg.strip_prefix(REOPEN).map(str::to_owned));
+        match how.as_deref() {
+            Some("unfocused") => Self::Unfocused,
+            Some("hidden") => Self::Hidden,
+            _ => Self::Normal,
+        }
+    }
+}
+
 pub fn create(app: &AppHandle, env: ICoreWebView2Environment) -> tauri::Result<WebviewWindow> {
     let shell = app.state::<Shell>();
     let (transparent, minimized, saved) = {
@@ -41,6 +84,7 @@ pub fn create(app: &AppHandle, env: ICoreWebView2Environment) -> tauri::Result<W
             settings.bounds(),
         )
     };
+    let reopen = Reopen::from_args(std::env::args());
     let blank = Url::parse("about:blank").map_err(|e| tauri::Error::Anyhow(e.into()))?;
     let (opener, navigator, loader) = (app.clone(), app.clone(), AtomicBool::new(false));
     let mut builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(blank))
@@ -100,7 +144,11 @@ pub fn create(app: &AppHandle, env: ICoreWebView2Environment) -> tauri::Result<W
             {
                 return;
             }
-            show(window.app_handle());
+            match reopen {
+                Reopen::Normal => show(window.app_handle()),
+                Reopen::Unfocused => show_behind(window.app_handle()),
+                Reopen::Hidden => {}
+            }
         })
         .build()?;
 
@@ -156,6 +204,17 @@ pub fn show(app: &AppHandle) {
     }
     report(window.show());
     report(window.set_focus());
+}
+
+/// The window is built with `focused(false)`, so showing it does not activate
+/// it. Maximising would; that waits for the next `show`.
+fn show_behind(app: &AppHandle) {
+    let hooked = |shell: &Shell| shell.identity.hooked("show-window-behind");
+    if let Some(window) = app.get_webview_window(MAIN)
+        && !hooked(&app.state::<Shell>())
+    {
+        report(window.show());
+    }
 }
 
 fn on_event(window: &WebviewWindow, event: &WindowEvent) {
@@ -270,4 +329,21 @@ fn save_bounds(window: &WebviewWindow) -> Result<(), String> {
         height: rect.height.round(),
         is_maximized,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replacement_learns_how_to_show_its_window() {
+        for how in [Reopen::Normal, Reopen::Unfocused, Reopen::Hidden] {
+            let args = ["exe".into(), "--recovered=1".into(), how.to_arg()];
+            assert_eq!(Reopen::from_args(args.into_iter()), how);
+        }
+        assert_eq!(
+            Reopen::from_args(["exe".into()].into_iter()),
+            Reopen::Normal
+        );
+    }
 }

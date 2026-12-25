@@ -22,6 +22,15 @@
     "allow-save-credentials",
     "allow-load-credentials",
     "allow-login-with-saved-credentials",
-    "allow-clear-credentials"
+    "allow-clear-credentials",
+    "allow-append-diagnostic",
+    "allow-build-diagnostic-upload",
+    "allow-export-diagnostics",
+    "allow-open-logs-dir",
+    "allow-get-diagnostic-verbose",
+    "allow-set-diagnostic-verbose",
+    "allow-consume-last-crash",
+    "allow-capture-performance-trace",
+    "allow-cancel-performance-trace"
   ]
 }

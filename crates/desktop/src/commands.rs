@@ -37,17 +37,10 @@ pub fn get_version(window: WebviewWindow) -> Answer<String> {
     Ok(window.package_info().version.to_string())
 }
 
-/// The new process waits for this one, so this one ends only if it started.
 #[tauri::command]
 pub fn relaunch(window: WebviewWindow, app: AppHandle) -> Answer<()> {
     trusted(&window)?;
-    let exe = std::env::current_exe().map_err(failed)?;
-    std::process::Command::new(exe)
-        .arg(format!("{}{}", crate::RELAUNCH_FROM, std::process::id()))
-        .spawn()
-        .map_err(failed)?;
-    crate::quit(&app);
-    Ok(())
+    crate::restart(&app, &[])
 }
 
 #[tauri::command]

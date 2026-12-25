@@ -4,9 +4,14 @@
 mod asset_path;
 mod assets;
 mod bounds;
+mod bundle;
+mod clock;
 mod commands;
 mod cookies;
+mod crash;
 mod credentials;
+mod diagnostics;
+mod dialog;
 mod dpapi;
 mod files;
 mod identity;
@@ -15,6 +20,8 @@ mod navigation;
 mod relay;
 mod settings;
 mod shutdown;
+mod sysinfo;
+mod trace;
 mod tray;
 mod upstream;
 mod validate;
@@ -22,7 +29,9 @@ mod webview;
 mod win;
 mod window;
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, RunEvent};
@@ -45,6 +54,10 @@ pub struct Shell {
     pub relay: Relay,
     pub shutdown: Arc<Shutdown>,
     pub window: window::WindowState,
+    pub recoveries: crash::Recoveries,
+    /// Where WebView2 puts crash dumps, once it runs.
+    pub dumps: OnceLock<PathBuf>,
+    pub trace: trace::Tracer,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -80,10 +93,29 @@ impl Shell {
 /// Tells the person why the app cannot run, and ends it.
 pub fn fatal(identity: &Identity, message: &str) -> ! {
     eprintln!("[fatal] {message}");
+    diagnostics::write(
+        "error",
+        "lifecycle",
+        "fatal",
+        &json!({ "message": message }),
+    );
+    diagnostics::flush();
     if !identity.hooked(&format!("fatal {message}")) {
         win::error_box(window::TITLE, message);
     }
     std::process::exit(1)
+}
+
+/// The new process waits for this one, so this one ends only if it started.
+pub fn restart(app: &AppHandle, args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .arg(format!("{RELAUNCH_FROM}{}", std::process::id()))
+        .args(args)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    quit(app);
+    Ok(())
 }
 
 /// The only way out: tray, window and relaunch all come here.
@@ -92,6 +124,7 @@ pub fn quit(app: &AppHandle) {
     if !shell.shutdown.begin() {
         return;
     }
+    diagnostics::write("info", "lifecycle", "session_end", &Value::Null);
     let window = app.get_webview_window(MAIN);
     if let Some(window) = &window {
         window::report(window.hide());
@@ -147,6 +180,10 @@ fn setup(app: &AppHandle) -> Result<(), String> {
              If HiChat was just closed, wait a moment and start it again."
         )
     })?;
+    match webview::dumps_folder(&env) {
+        Ok(folder) => drop(shell.dumps.set(folder)),
+        Err(error) => eprintln!("[crash] no folder for dumps: {error}"),
+    }
     window::create(app, env).map_err(|e| format!("The window could not be opened: {e}"))?;
     drop(probe);
     tray::create(app).map_err(|e| format!("The tray icon could not be made: {e}"))
@@ -178,6 +215,9 @@ fn main() {
         Ok(None) => return,
         Err(error) => fatal(&identity, &format!("HiChat could not be started: {error}")),
     };
+    crash::watch_panics(identity.last_crash.clone());
+    let version = context.package_info().version.to_string();
+    diagnostics::start(&identity.logs, &sysinfo::session(&version));
     relay::install_tls_provider();
     let jar = Arc::new(Jar::open(identity.cookies.clone()));
     let relay = match Relay::new(jar, Leases::default(), upstream::ALLOW_LOOPBACK) {
@@ -187,8 +227,13 @@ fn main() {
         }
         Err(error) => fatal(&identity, &format!("Network access failed: {error}")),
     };
+    let settings = Settings::load(identity.settings.clone());
+    diagnostics::set_verbose(settings.flag("diagnosticVerbose"));
     let shell = Shell {
-        settings: Mutex::new(Settings::load(identity.settings.clone())),
+        settings: Mutex::new(settings),
+        recoveries: crash::Recoveries::from_args(std::env::args()),
+        dumps: OnceLock::new(),
+        trace: trace::Tracer::default(),
         relay,
         shutdown: Arc::default(),
         window: window::WindowState::default(),
@@ -216,6 +261,15 @@ fn main() {
             credentials::load_credentials,
             credentials::login_with_saved_credentials,
             credentials::clear_credentials,
+            bundle::append_diagnostic,
+            bundle::build_diagnostic_upload,
+            bundle::export_diagnostics,
+            bundle::open_logs_dir,
+            bundle::get_diagnostic_verbose,
+            bundle::set_diagnostic_verbose,
+            crash::consume_last_crash,
+            trace::capture_performance_trace,
+            trace::cancel_performance_trace,
         ])
         .setup(move |app| {
             let app = app.handle().clone();
@@ -228,6 +282,8 @@ fn main() {
                     let _ = app.run_on_main_thread(move || window::show(&target));
                 }
             });
+            // Test runs only.
+            assert!(identity::debug_env("PANIC").is_none(), "asked to panic");
             Ok(())
         })
         .build(context);
@@ -243,7 +299,10 @@ fn main() {
             api.prevent_exit();
             quit(app);
         }
-        RunEvent::Exit => webview::forget_requests(),
+        RunEvent::Exit => {
+            webview::forget_requests();
+            diagnostics::flush();
+        }
         _ => {}
     });
 }

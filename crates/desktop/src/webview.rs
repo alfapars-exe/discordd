@@ -5,18 +5,20 @@
 //! `http://<name>.localhost` on Windows. The client, its saved data and the
 //! server's CORS list all know `app://hichat`, so the shell creates the
 //! environment itself and hands it to wry.
+use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewWindow};
 use url::Url;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    ContentLoadingEventHandler, CoreWebView2CustomSchemeRegistration,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, PermissionRequestedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
+    CoreWebView2CustomSchemeRegistration, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DevToolsProtocolEventReceivedEventHandler, PermissionRequestedEventHandler,
     ProcessFailedEventHandler, WebResourceRequestedEventHandler, take_pwstr, wait_with_pump,
 };
 use windows::Win32::Foundation::{E_POINTER, E_UNEXPECTED};
@@ -31,9 +33,9 @@ use crate::Shell;
 use crate::assets::{self, SECURITY_HEADERS};
 use crate::cookies::{Jar, MEDIA_COOKIE, MEDIA_PATH, Mirror, Stored};
 use crate::navigation::{APP_START, is_internal};
-use crate::relay;
 use crate::upstream::is_api_url;
 use crate::window::MAIN;
+use crate::{crash, diagnostics, relay};
 
 /// wry's own switches, which it passes only when it makes the environment,
 /// then those that keep timers, audio and video running while the window is
@@ -126,6 +128,8 @@ fn environment(options: &Options) -> Result<ICoreWebView2Environment> {
         scheme.set_allowed_origins(vec!["app://hichat".into()]);
         environment.set_scheme_registrations(vec![Some(scheme.into())]);
         environment.set_additional_browser_arguments(arguments);
+        // Dumps stay on this computer instead of going to Microsoft.
+        environment.set_is_custom_crash_reporting_enabled(true);
         CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
             &HSTRING::from(options.profile),
@@ -197,6 +201,114 @@ pub async fn mirror_cookies(
         }
     })
     .await
+}
+
+pub fn dumps_folder(env: &ICoreWebView2Environment) -> Result<PathBuf> {
+    // SAFETY: called on the main thread.
+    unsafe {
+        let env = env.cast::<ICoreWebView2Environment11>()?;
+        text(|out| env.FailureReportFolderPath(out)).map(Into::into)
+    }
+}
+
+/// A dead page answers nothing.
+const DEVTOOLS_WAIT: Duration = Duration::from_secs(60);
+
+/// Calls a method of the DevTools protocol, inside this process.
+pub async fn devtools(
+    window: &WebviewWindow,
+    method: &'static str,
+    params: &Value,
+) -> std::result::Result<Value, String> {
+    let params = params.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    with_core(window, move |core| {
+        // SAFETY: on the main thread; the strings are copied.
+        unsafe {
+            core.CallDevToolsProtocolMethod(
+                &HSTRING::from(method),
+                &HSTRING::from(params),
+                &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    move |result, answer| {
+                        let _ = tx.send(result.map(|()| answer));
+                        Ok(())
+                    },
+                )),
+            )
+        }
+    })
+    .await?;
+    let answer = tokio::time::timeout(DEVTOOLS_WAIT, rx)
+        .await
+        .map_err(|_| format!("{method}: no answer"))?
+        .map_err(|_| format!("{method}: the page is gone"))?
+        .map_err(|e| format!("{method}: {e}"))?;
+    serde_json::from_str(&answer).map_err(|e| e.to_string())
+}
+
+/// The next event of one name. Made before the call that causes it.
+pub struct DevtoolsEvent {
+    window: WebviewWindow,
+    name: &'static str,
+    token: i64,
+    event: tokio::sync::oneshot::Receiver<String>,
+}
+
+pub async fn devtools_event(
+    window: &WebviewWindow,
+    name: &'static str,
+) -> std::result::Result<DevtoolsEvent, String> {
+    let (tx, event) = tokio::sync::oneshot::channel();
+    let mut tx = Some(tx);
+    let token = with_core(window, move |core| {
+        let mut token = 0;
+        // SAFETY: on the main thread.
+        unsafe {
+            core.GetDevToolsProtocolEventReceiver(&HSTRING::from(name))?
+                .add_DevToolsProtocolEventReceived(
+                    &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                        if let (Some(args), Some(tx)) = (args, tx.take()) {
+                            let _ = tx.send(text(|out| args.ParameterObjectAsJson(out))?);
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+        }
+        Ok(token)
+    })
+    .await?;
+    Ok(DevtoolsEvent {
+        window: window.clone(),
+        name,
+        token,
+        event,
+    })
+}
+
+impl DevtoolsEvent {
+    pub async fn wait(mut self) -> std::result::Result<Value, String> {
+        let event = tokio::time::timeout(DEVTOOLS_WAIT, &mut self.event)
+            .await
+            .map_err(|_| format!("{}: did not come", self.name))?
+            .map_err(|_| format!("{}: the page is gone", self.name))?;
+        serde_json::from_str(&event).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for DevtoolsEvent {
+    fn drop(&mut self) {
+        let (name, token) = (self.name, self.token);
+        let _ = self.window.with_webview(move |webview| {
+            // SAFETY: tauri runs this on the main thread.
+            unsafe {
+                let core = webview.controller().CoreWebView2();
+                let receiver =
+                    core.and_then(|c| c.GetDevToolsProtocolEventReceiver(&HSTRING::from(name)));
+                let _ = receiver.and_then(|r| r.remove_DevToolsProtocolEventReceived(token));
+            }
+        });
+    }
 }
 
 /// Reads a string that WebView2 allocates.
@@ -306,14 +418,17 @@ unsafe fn connect(
         webview.add_ProcessFailed(
             &ProcessFailedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
-                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
-                args.ProcessFailedKind(&mut kind)?;
-                eprintln!("[webview] process failed, kind {}", kind.0);
-                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
-                {
-                    handle.state::<Shell>().relay.leases.retire(MAIN);
-                }
+                let args = args.cast::<ICoreWebView2ProcessFailedEventArgs2>()?;
+                let mut failure = crash::Failure {
+                    kind: COREWEBVIEW2_PROCESS_FAILED_KIND::default(),
+                    reason: COREWEBVIEW2_PROCESS_FAILED_REASON::default(),
+                    exit_code: 0,
+                    description: text(|out| args.ProcessDescription(out)).unwrap_or_default(),
+                };
+                args.ProcessFailedKind(&mut failure.kind)?;
+                args.Reason(&mut failure.reason)?;
+                args.ExitCode(&mut failure.exit_code)?;
+                crash::process_failed(&handle, &failure);
                 Ok(())
             })),
             &mut token,
@@ -471,6 +586,7 @@ async fn answer(
         }),
         Err(error) => {
             eprintln!("[relay] request failed: {error}");
+            diagnostics::debug("request_failed", &json!({ "error": error }));
             None
         }
     }

@@ -19,7 +19,7 @@ import { apiClient } from "./client";
 import { isDesktopShell } from "../utils/constants";
 import { serializeDiagnostics } from "./diagnosticBuffer";
 import { createFeedbackTicket } from "./feedback";
-import { getDesktopApi, isTauriShell } from "../platform/desktop";
+import { getDesktopApi } from "../platform/desktop";
 
 function stamp(): string {
   const d = new Date();
@@ -45,13 +45,10 @@ function webSystemInfo(): Record<string, unknown> {
   };
 }
 
-/** The Tauri shell keeps no logs yet; its page builds the bundle as on the web. */
-const hasNativeDiagnostics = () => isDesktopShell() && !isTauriShell();
-
 /** Build the diagnostics bundle as a File ready to attach to a feedback ticket. */
 export async function buildDiagnosticsFile(): Promise<File> {
   const api = getDesktopApi();
-  if (hasNativeDiagnostics() && api?.buildDiagnosticUpload) {
+  if (isDesktopShell() && api?.buildDiagnosticUpload) {
     const { filename, data } = await api.buildDiagnosticUpload();
     // `data` is a Uint8Array (Node Buffer marshalled over IPC). Copy into a
     // plain ArrayBuffer-backed view so it satisfies BlobPart (TS 5.7+ widens the
@@ -114,7 +111,7 @@ export async function exportDiagnostics(): Promise<{
   dumpCopied?: boolean;
 }> {
   const api = getDesktopApi();
-  if (hasNativeDiagnostics() && api?.exportDiagnostics) {
+  if (isDesktopShell() && api?.exportDiagnostics) {
     return api.exportDiagnostics();
   }
   const file = await buildDiagnosticsFile();

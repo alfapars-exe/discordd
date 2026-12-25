@@ -14,6 +14,9 @@ pub struct Identity {
     pub settings: PathBuf,
     /// The remembered login.
     pub credentials: PathBuf,
+    /// The diagnostic log's folder.
+    pub logs: PathBuf,
+    pub last_crash: PathBuf,
     /// The client build.
     pub dist: PathBuf,
     /// Test runs only: a file that receives what the shell would have done
@@ -23,7 +26,7 @@ pub struct Identity {
     pub browser_args: String,
 }
 
-fn debug_env(name: &str) -> Option<String> {
+pub fn debug_env(name: &str) -> Option<String> {
     if cfg!(debug_assertions) {
         std::env::var(format!("HICHAT_DESKTOP_{name}")).ok()
     } else {
@@ -59,6 +62,8 @@ impl Identity {
             profile: local.join("WebView2"),
             cookies: local.join("session.bin"),
             credentials: local.join("credentials.bin"),
+            logs: local.join("logs"),
+            last_crash: local.join("last-crash.json"),
             settings: folder("APPDATA")?.join("app-settings.json"),
             dist,
             hooks: debug_env("HOOKS").map(PathBuf::from),
@@ -80,5 +85,13 @@ impl Identity {
             eprintln!("[hooks] {error}");
         }
         true
+    }
+
+    /// What a test run chose in a dialog that was only written down: the text
+    /// of the file next to the hooks. No such file means "cancelled".
+    pub fn answered_path(&self) -> Option<PathBuf> {
+        let answer = self.hooks.as_ref()?.with_extension("answer");
+        let path = std::fs::read_to_string(answer).ok()?;
+        Some(path.trim().into())
     }
 }
