@@ -86,6 +86,23 @@ async function type(id, text) {
   await wait(500);
   shell(`input text ${text}`);
 }
+/** How much of an element is green, which is what Chrome's test camera shows. */
+function green(node) {
+  const [x1, y1, x2, y2] = node.bounds.match(/\d+/g).map(Number);
+  const raw = adb('exec-out', 'screencap');
+  const width = raw.readUInt32LE(0);
+  const start = raw.length - width * raw.readUInt32LE(4) * 4;
+  let [found, all] = [0, 0];
+  for (let y = y1; y < y2; y += 4) {
+    for (let x = x1; x < x2; x += 4) {
+      const at = start + (y * width + x) * 4;
+      const [r, g, b] = raw.subarray(at, at + 3);
+      all++;
+      if (g > r + 40 && g > b + 40) found++;
+    }
+  }
+  return found / all;
+}
 let shot = 0;
 function screenshot(name) {
   writeFileSync(join(shots, `${++shot}-${name}.png`), adb('exec-out', 'screencap', '-p'));
@@ -128,12 +145,14 @@ const other = await register('web');
 const server = await api('/servers', token, {
   name: 'Phone Test Server',
   host_type: 'self_hosted',
-  livekit_url: 'https://example.invalid',
-  livekit_key: 'e2e-test-only-key',
-  livekit_secret: 'e2e-test-only-secret',
+  // What `livekit-server --dev` takes.
+  livekit_url: 'ws://127.0.0.1:7880',
+  livekit_key: 'devkey',
+  livekit_secret: 'secret',
 });
 const groups = await api(`/servers/${server.id}/channels`, token);
 const channel = groups.flatMap((g) => g.channels ?? []).find((c) => c.type === 'text');
+const room = groups.flatMap((g) => g.channels ?? []).find((c) => c.type === 'voice');
 const messages = `/servers/${server.id}/channels/${channel.id}/messages`;
 await api(messages, token, { content: 'Eski mesaj' });
 const invite = await api(`/servers/${server.id}/invites`, token, { max_uses: 1, expires_in: 30 });
@@ -141,6 +160,7 @@ await api('/servers/join', other.token, { invite_code: invite.code });
 const phoneDevices = async () => (await api('/devices', token)).map((d) => d.device_id).join();
 
 adb('reverse', 'tcp:9090', 'tcp:9090');
+adb('reverse', 'tcp:7880', 'tcp:7880');
 adb('install', '-r', apk);
 adb('logcat', '-c');
 let web;
@@ -265,6 +285,45 @@ try {
     }
   }
   console.log('the server holds only ciphertext');
+
+  // The room below encrypts sound and pictures with a key that the media server never gets.
+  for (const permission of ['RECORD_AUDIO', 'CAMERA', 'POST_NOTIFICATIONS']) {
+    shell(`pm grant ${APP} android.permission.${permission}`);
+  }
+  await web.joinVoice(room.name);
+  await web.camera(true);
+  shell('input keyevent KEYCODE_BACK');
+  tap(await byId(`channel-${room.name}`));
+  await byId('voice-camera', 90);
+  const end = Date.now() + 60_000;
+  let seen = 0;
+  while ((seen = green(await byId(`person-${other.username}`))) < 0.25) {
+    if (Date.now() > end) throw new Error(`the web client's camera is not drawn: ${seen}`);
+    await wait(1000);
+  }
+  screenshot('camera-from-web');
+  console.log('the phone shows the camera that the web client encrypted');
+
+  await web.camera(false);
+  tap(await byId('voice-camera'));
+  await web.seesVideo();
+  screenshot('camera-from-phone');
+  await web.screenshot(join(shots, 'camera-from-phone-web.png'));
+  console.log("the web client shows the phone's encrypted camera");
+
+  shell('input keyevent KEYCODE_HOME');
+  await wait(5000);
+  if (!/VoiceCallService/.test(shell(`dumpsys activity services ${APP}`))) {
+    throw new Error('the call does not go on in the background');
+  }
+  shell(`am start -W -n ${APP}/.MainActivity`);
+  tap(await byId('voice-leave'));
+  await byId('voice-join');
+  await wait(1000);
+  if (/VoiceCallService/.test(shell(`dumpsys activity services ${APP}`))) {
+    throw new Error('the call service goes on after leaving');
+  }
+  console.log('the call goes on in the background and ends when left');
 } catch (error) {
   screenshot('failure');
   await web?.screenshot(join(shots, 'failure-web.png'));
