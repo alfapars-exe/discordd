@@ -163,7 +163,8 @@
       "done": "preferences/choices.test.tsx: privacy: direct messages of members, in general and for one server"
     },
     "p3.message-requests": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/dm.test.tsx: is accepted, then can be answered"
     },
     "p3.friend-everyone": {
       "area": "preferences",
@@ -178,7 +179,8 @@
       "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
     },
     "p3.friend-custom-message": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/messages.test.tsx: begins with the words that go with a friend request"
     },
     "p3.ignored": {
       "area": "account",
@@ -244,16 +246,20 @@
       "area": "chat"
     },
     "p4.group-create": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/messages.test.tsx: makes a group of the chosen friends"
     },
     "p4.group-membership": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/group.test.tsx: are changed by the owner, who is told when it fails"
     },
     "p4.group-message": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/group.test.tsx: sends only ciphertext, shows the words here, and is read"
     },
     "p4.group-rekey": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/group.test.tsx: leaves out the devices of a member who was removed"
     },
     "p4.group-call": {
       "area": "voice"
