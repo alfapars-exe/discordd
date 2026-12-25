@@ -6,6 +6,7 @@ import { useP2PCallStore } from '../../../../client/src/stores/p2pCallStore';
 import { Avatar } from '../../ui/Avatar';
 import { Button } from '../../ui/controls';
 import { space, themed } from '../../ui/theme';
+import { mayUse } from '../actions';
 import { ring } from './ringing';
 
 /** Someone is calling: over every page, until it is answered or they give up. */
@@ -21,6 +22,11 @@ export function IncomingCall() {
   useEffect(() => (id ? ring() : undefined), [id]);
   if (!call) return null;
   const name = call.caller_display_name ?? call.caller_username;
+  const accept = async () => {
+    await mayUse('microphone');
+    // They may have given up meanwhile.
+    if (useP2PCallStore.getState().incomingCall?.id === call.id) acceptCall(call.id);
+  };
   const decline = () => declineCall(call.id);
   return (
     <Modal visible animationType="fade" onRequestClose={decline}>
@@ -35,11 +41,7 @@ export function IncomingCall() {
           </Text>
         </View>
         <View style={styles.buttons}>
-          <Button
-            title={t('acceptCall')}
-            onPress={() => acceptCall(call.id)}
-            testID="incoming-accept"
-          />
+          <Button title={t('acceptCall')} onPress={() => void accept()} testID="incoming-accept" />
           <Button
             title={t('declineCall')}
             kind="danger"

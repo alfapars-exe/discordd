@@ -1,5 +1,6 @@
 /** Calls of group conversations, through the whole app with a pretend room. */
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { AppState } from 'react-native';
 import { NavigationContainer } from '@react-navigation/native';
 import { DisconnectReason, RoomEvent } from 'livekit-client';
 import { useAuthStore } from '../../../../client/src/stores/authStore';
@@ -7,13 +8,26 @@ import { useE2EEStore } from '../../../../client/src/stores/e2eeStore';
 import { useGroupCallStore } from '../../../../client/src/stores/groupCallStore';
 import { useGroupDMStore } from '../../../../client/src/stores/groupDMStore';
 import { useVoiceStore } from '../../../../client/src/stores/voiceStore';
+import * as sounds from '../../../../client/src/utils/sounds';
 import { push, sent, server, signIn } from '../../../test/app';
-import { conversations, group, page, press, text, toasts } from '../../dm/testing';
+import { conversations, group, openTalk, page, press, text, toasts } from '../../dm/testing';
 import { navigation } from '../../navigation';
 import { CallButtons } from '../CallButtons';
 import { FakeRoom, media, phone, roomToken, service, settle, setUp } from '../testing';
 
 jest.mock('livekit-client', () => require('../../../test/room').livekit());
+// Its page is still to come; the button is all of it that is needed here.
+jest.mock('../../dm/routes', () => {
+  const { createElement } = require('react');
+  const { dmPages } = jest.requireActual('../../dm/routes');
+  const Page = ({ route }: any) =>
+    createElement(require('../CallButtons').CallButtons, { channelId: route.params.channelId });
+  return {
+    dmPages: dmPages.map((one: any) =>
+      one.name === 'GroupDm' ? { ...one, component: Page } : one,
+    ),
+  };
+});
 setUp();
 const CALL = 'POST /group-dms/g1/call-token';
 beforeEach(() => {
@@ -207,6 +221,71 @@ it('ends when the server puts this person out, and with signing out', async () =
   expect(useGroupCallStore.getState().session).toBeNull();
   await waitFor(() => expect(service.at(-1)).toBe('stop'));
   expect(media.live.size).toBe(0);
+});
+
+it('joins and leaves with the button of a group', async () => {
+  await openTalk('g1', 'group-dm');
+  await waitFor(() => expect(useE2EEStore.getState().initStatus).toBe('ready'));
+  await press('call-group');
+  await waitFor(() => expect(FakeRoom.last?.published).toEqual(['microphone']));
+  expect(page()).toMatchObject({ name: 'GroupCall', params: { channelId: 'g1', name: 'Tatil' } });
+  await act(async () => navigation.goBack());
+  await press('call-group');
+  await waitFor(() => expect(FakeRoom.last.state).toBe('disconnected'));
+  expect(page()?.name).toBe('GroupDm');
+});
+
+it('shows someone as muted once they stop sending', async () => {
+  const room = await joined();
+  let berk: ReturnType<FakeRoom['enter']>;
+  await act(async () => void (berk = room.enter('u2', 'microphone')));
+  const tile = await screen.findByTestId('person-berk');
+  const muted = text('phone:servers.muted');
+  expect(tile.props.accessibilityLabel).not.toContain(muted);
+  await act(async () => {
+    const publication = berk.getTrackPublication('microphone');
+    publication.setSubscribed(false);
+    berk.trackPublications.delete(publication.trackSid);
+    room.emit(RoomEvent.TrackUnpublished, publication, berk);
+  });
+  expect(screen.getByTestId('person-berk').props.accessibilityLabel).toContain(muted);
+});
+
+it('gives the microphone to another call, and keeps it off after that one', async () => {
+  await joined();
+  await act(async () => useVoiceStore.setState({ currentVoiceChannelId: 'v9' }));
+  await screen.findByText(text('voice:groupCaptureConflict'));
+  await waitFor(() => expect(media.live.size).toBe(0));
+  await act(async () => useVoiceStore.setState({ currentVoiceChannelId: null }));
+  await settle(50);
+  expect(screen.queryByText(text('voice:groupCaptureConflict'))).toBeNull();
+  expect(media.live.size).toBe(0);
+  await press('call-mute');
+  await waitFor(() => expect(mine()?.isMuted).toBe(false));
+});
+
+it('sounds when this person mutes, and only then', async () => {
+  const cue = jest.spyOn(sounds, 'playVoiceEventSound').mockImplementation(() => {});
+  await joined();
+  expect(cue).not.toHaveBeenCalled();
+  await press('call-mute');
+  await waitFor(() => expect(cue.mock.calls).toEqual([['mute']]));
+  await press('call-mute');
+  await waitFor(() => expect(cue.mock.calls).toEqual([['mute'], ['unmute']]));
+});
+
+it('lets the service have the microphone once it is allowed later', async () => {
+  const watch = jest.spyOn(AppState, 'addEventListener');
+  watch.mockClear();
+  media.allowed.microphone = false;
+  await join();
+  await screen.findByTestId('voice-microphone-retry');
+  await waitFor(() => expect(service).toEqual(['start']));
+  media.allowed.microphone = true;
+  await act(async () => watch.mock.calls.forEach(([, listener]) => listener('active')));
+  await waitFor(() => expect(service).toEqual(['start', 'start']));
+  await press('call-end');
+  await waitFor(() => expect(service).toEqual(['start', 'start', 'stop']));
 });
 
 it('says so when a call cannot be joined from the button of a group', async () => {

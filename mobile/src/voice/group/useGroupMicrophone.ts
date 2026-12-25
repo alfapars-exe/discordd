@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Room } from 'livekit-client';
 import { liveMicrophone, releaseLiveMicrophone } from '../../../../client/src/audio/liveMicrophone';
 import { invalidateCaptureAdmission } from '../../../../client/src/audio/microphoneAdmission';
@@ -15,6 +15,7 @@ import {
 } from '../../../../client/src/stores/microphoneCaptureViewStore';
 import { useP2PCallStore } from '../../../../client/src/stores/p2pCallStore';
 import { useVoiceStore } from '../../../../client/src/stores/voiceStore';
+import { ManualVoiceSoundTracker } from '../../../../client/src/utils/voiceEventSounds';
 import { useGroupRoom } from './liveGroup';
 
 type Options = {
@@ -40,13 +41,22 @@ export function useGroupMicrophone({ room, nonce, wanted, onReady }: Options) {
     useGroupRoom.setState({ microphoneFailed: failed, retryMicrophone: retry });
   }, [failed, retry]);
 
+  const cues = useRef<ManualVoiceSoundTracker>(undefined);
+
   useLayoutEffect(() => {
     const participant = room.localParticipant;
     const microphone = liveMicrophone(participant, 'private');
     const { ownerId, generation } = useGroupCallStore.getState().session!;
     let active = true;
     let pressed = false;
+    let taken = false;
+    const manual = () => ({
+      manualMuted: !wanted,
+      deafened: useVoiceStore.getState().isDeafened,
+    });
+    cues.current ??= new ManualVoiceSoundTracker(manual(), () => isCurrentGroupCall(nonce));
     const fail = () => {
+      cues.current?.reject();
       if (active) latchPrivateCaptureFailure(nonce, ownerId, generation);
     };
     const release = () => {
@@ -57,10 +67,17 @@ export function useGroupMicrophone({ room, nonce, wanted, onReady }: Options) {
     const apply = () => {
       if (!active) return;
       const { isDeafened, inputMode } = useVoiceStore.getState();
-      const quiet = failed || isDeafened || privateCaptureConflict();
+      taken ||= privateCaptureConflict();
+      const quiet = failed || isDeafened || taken;
       if (quiet || inputMode !== 'push_to_talk') pressed = false;
       const open = wanted && !quiet && (inputMode !== 'push_to_talk' || pressed);
-      microphone.setEnabled(open).catch(fail);
+      const now = manual();
+      cues.current?.observe(now);
+      microphone.setEnabled(open).then(() => {
+        const { phase } = microphone.getStatus();
+        if (!active || failed || taken || (phase !== 'ready' && phase !== 'idle')) return;
+        cues.current?.commit(now, phase === 'ready');
+      }, fail);
     };
     const talk = (event: Event) => {
       const { inputMode, pttKey } = useVoiceStore.getState();

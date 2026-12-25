@@ -4,12 +4,21 @@ import { RTCView, type MediaStream as PhoneStream } from '@livekit/react-native-
 import { useFocusEffect } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
 import { useCameraPreview } from '../../../../client/src/hooks/useCameraPreview';
+import { useP2PCallStore } from '../../../../client/src/stores/p2pCallStore';
 import { useVoiceStore } from '../../../../client/src/stores/voiceStore';
 import { Form, Note } from '../../preferences/parts';
 import { Button, Heading } from '../../ui/controls';
 import { SelectRow } from '../../ui/inputs';
 import { radius, space, themed } from '../../ui/theme';
+import { useGroupRoom } from '../group/liveGroup';
 import { DeniedNotice } from '../Notice';
+
+function useCameraRuns() {
+  const channel = useVoiceStore((s) => s.isCameraEnabled);
+  const group = useGroupRoom((s) => s.wantsCamera);
+  const call = useP2PCallStore((s) => !!s.activeCall && s.isVideoOn);
+  return channel || group || call;
+}
 
 /** Which camera and how sharp; the picture is seen here only, and only when asked for. */
 export function CameraSettings() {
@@ -20,6 +29,8 @@ export function CameraSettings() {
   const device = useVoiceStore((s) => s.cameraDevice);
   const { setCameraQuality, setCameraFps, setCameraDevice } = useVoiceStore.getState();
   const { devices, status, error, stream, startPreview, stopPreview } = useCameraPreview();
+  // The phone gives its camera only once; the call keeps it.
+  const busy = useCameraRuns();
   const testing = status === 'starting' || status === 'active';
 
   // Neither in the background nor below another page.
@@ -98,6 +109,7 @@ export function CameraSettings() {
           title={t(testing ? 'cameraTestStop' : 'cameraTest')}
           kind="plain"
           busy={status === 'starting'}
+          disabled={busy}
           onPress={() => (testing ? stopPreview() : void startPreview())}
           testID="camera-test"
         />

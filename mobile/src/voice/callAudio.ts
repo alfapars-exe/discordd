@@ -4,7 +4,7 @@
  * them together, so that one ending cannot cut off the next.
  */
 import { useEffect, useSyncExternalStore } from 'react';
-import { NativeModules, PermissionsAndroid, Platform } from 'react-native';
+import { AppState, NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import { AndroidAudioTypePresets, AudioSession } from '@livekit/react-native';
 
 const holders = new Set<object>();
@@ -43,6 +43,20 @@ function settle() {
   });
 }
 
+/**
+ * Android lets the service keep the microphone open only if it was allowed when
+ * the service started. Every question of the phone, and its settings, end in
+ * the app being active again.
+ */
+function renew() {
+  work = work.then(async () => {
+    if (!running || !holders.size || Platform.OS !== 'android') return;
+    await NativeModules.VoiceCallService.start().catch((error: unknown) =>
+      console.warn('[call audio]', error),
+    );
+  });
+}
+
 export function useCallAudio(active: boolean) {
   useEffect(() => {
     if (!active) return undefined;
@@ -50,7 +64,11 @@ export function useCallAudio(active: boolean) {
     holders.add(holder);
     settle();
     listeners.forEach((listener) => listener());
+    const watch = AppState.addEventListener('change', (state) => {
+      if (state === 'active') renew();
+    });
     return () => {
+      watch.remove();
       holders.delete(holder);
       settle();
       listeners.forEach((listener) => listener());
@@ -58,10 +76,10 @@ export function useCallAudio(active: boolean) {
   }, [active]);
 }
 
-const watch = (listener: () => void) => {
+const listen = (listener: () => void) => {
   listeners.add(listener);
   return () => void listeners.delete(listener);
 };
 
 /** Whether a voice channel or a call has the sound of the phone now. */
-export const useCallRuns = () => useSyncExternalStore(watch, () => holders.size > 0);
+export const useCallRuns = () => useSyncExternalStore(listen, () => holders.size > 0);

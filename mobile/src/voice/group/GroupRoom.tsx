@@ -102,13 +102,17 @@ export function GroupRoom({ session, credentials }: Props) {
   const [speaks, setSpeaks] = useState(!session.manualMuted);
   const [captured, setCaptured] = useState(false);
   const deafened = useVoiceStore((s) => s.isDeafened);
-  // Read again whenever one of the two others may have begun or ended.
-  useVoiceStore((s) => s.currentVoiceChannelId);
-  useP2PCallStore((s) => s.activeCall);
-  const blocked = privateCaptureConflict();
+  // Another call takes the microphone, and only the person gives it back.
+  const [blocked, setBlocked] = useState(privateCaptureConflict);
   useLayoutEffect(() => {
-    if (blocked) setSpeaks(false);
-  }, [blocked]);
+    const look = () => {
+      setBlocked(privateCaptureConflict());
+      if (privateCaptureConflict()) setSpeaks(false);
+    };
+    look();
+    const stops = [useVoiceStore.subscribe(look), useP2PCallStore.subscribe(look)];
+    return () => stops.forEach((stop) => stop());
+  }, []);
   useLayoutEffect(() => {
     bindGroupCallAudioControl({
       nonce,
