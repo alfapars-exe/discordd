@@ -14,6 +14,13 @@ export const phoneConstraints = (settings: MicrophoneSettings) =>
     desiredEngine(settings) === 'none' ? 'none' : 'webrtc',
   );
 
+/** The phone's Web Audio cannot listen to a microphone, which LiveKit's check for silence needs. */
+class PhoneMicrophone extends LocalAudioTrack {
+  async checkForSilence() {
+    return false;
+  }
+}
+
 /** Stands in for client/src/audio/captureOwnedMicrophone.ts. */
 export async function captureOwnedMicrophone(settings: MicrophoneSettings, current: () => boolean) {
   if (!current()) throw obsolete();
@@ -26,7 +33,7 @@ export async function captureOwnedMicrophone(settings: MicrophoneSettings, curre
       throw new Error('Microphone returned no live source');
     }
     // Ours, so LiveKit does not open the microphone again by itself.
-    const track = new LocalAudioTrack(source, constraints, true);
+    const track = new PhoneMicrophone(source, constraints, true);
     track.source = Track.Source.Microphone;
     return { track, source };
   } catch (error) {
