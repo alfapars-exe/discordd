@@ -34,6 +34,8 @@ export type ViewerPicture = {
   /** Called with what `open` gave once it is no longer needed. */
   release?: (source: ImageURISource) => void;
   save?: () => void;
+  /** Opens the file outside the app. */
+  original?: () => void;
   /** An address anyone can open; not for files that need an account or a key. */
   link?: string;
 };
@@ -62,6 +64,7 @@ export function Viewer({ pictures, start = 0, detail, onForward, onClose }: Prop
   const picture = pictures[Math.min(at, pictures.length - 1)];
   if (!picture) return null;
   const { link, save } = picture;
+  const original = picture.original ?? (link ? () => openLink(link) : undefined);
   const go = (step: number) =>
     setAt((now) => Math.min(pictures.length - 1, Math.max(0, now + step)));
 
@@ -93,14 +96,18 @@ export function Viewer({ pictures, start = 0, detail, onForward, onClose }: Prop
           },
         ]
       : []),
-    ...(link
+    ...(original
       ? [
           {
             icon: 'screen' as const,
             title: t('lightboxOpenOriginal'),
             testID: 'viewer-original',
-            run: () => openLink(link),
+            run: original,
           },
+        ]
+      : []),
+    ...(link
+      ? [
           {
             icon: 'attach' as const,
             title: t('copyMessageLink'),

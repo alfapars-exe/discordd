@@ -1,10 +1,12 @@
 import { Platform } from 'react-native';
-import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-native';
 import { useChannelStore } from '../../../client/src/stores/channelStore';
 import { useComposerDraftStore } from '../../../client/src/stores/composerDraftStore';
 import { useMessageStore } from '../../../client/src/stores/messageStore';
 import { useReadStateStore } from '../../../client/src/stores/readStateStore';
+import { useServerStore } from '../../../client/src/stores/serverStore';
 import { useThreadStore } from '../../../client/src/stores/threadStore';
+import { useUIStore } from '../../../client/src/stores/uiStore';
 import { navigation } from '../navigation';
 import { channel, message, openChannel, push, sent, server, signIn, user } from '../../test/app';
 import { messageLink } from './links';
@@ -194,6 +196,39 @@ test('a thread starts from a message, opens, and is read-only once archived', as
       .remember({ ...thread, type: 'thread', archived_at: '2026-12-25T10:00:00Z' } as never, 's1'),
   );
   expect(await screen.findByTestId('thread-archived')).toBeTruthy();
+});
+
+test('a link to a thread not seen yet opens it; a refused one ends at the server', async () => {
+  const link = (channelId: string) =>
+    messageLink({ kind: 'channel', serverId: 's1', channelId, messageId: 't1m' });
+  server.answers['GET /servers/s1/threads/t1'] = {
+    ...channel,
+    id: 't1',
+    name: 'plan',
+    type: 'thread',
+    parent_channel_id: 'c1',
+    archived_at: null,
+  };
+  server.answers['GET /servers/s1/threads/t2'] = () => [403, 'no'];
+  server.answers['GET /servers/s1/channels/t1/messages'] = {
+    messages: [byBora('t1m', 'konu içinde', { channel_id: 't1' })],
+    has_more: false,
+  };
+  await open(byBora('m2', link('t2')), byBora('m3', link('t1')));
+  const linkIn = (id: string) => within(screen.getByTestId(`message-row-${id}`)).getByRole('link');
+  const refused = linkIn('m2');
+  await fireEvent.press(linkIn('m3'));
+  expect(await screen.findByText('konu içinde')).toBeTruthy();
+  expect(useUIStore.getState().destination).toMatchObject({ channelId: 't1', label: 'plan' });
+
+  await fireEvent.press(refused);
+  await waitFor(() => expect(navigation.getRootState()!.routes).toHaveLength(1));
+  const tabs = navigation.getRootState()!.routes[0]!.state!;
+  expect(tabs.routes[tabs.index!]!.name).toBe('Servers');
+  expect(useServerStore.getState().activeServerId).toBe('s1');
+  expect(screen.getByTestId('channel-genel')).toBeTruthy();
+  expect(sent('GET', '/servers/s1/threads/t2')).toHaveLength(1);
+  expect(sent('GET', '/servers/s1/channels/t2/messages')).toHaveLength(0);
 });
 
 test('a reminder is set and a message is reported', async () => {

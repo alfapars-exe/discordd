@@ -11,6 +11,7 @@ import { reactionMediaScopes } from '../../../client/src/utils/reactionMediaPoli
 import { IconButton } from '../ui/controls';
 import { radius, space, target, themed } from '../ui/theme';
 import { CustomEmoji } from './Expression';
+import { countEmoji } from './frequentEmoji';
 import { useUnclassifiedMode } from './media';
 
 type Props = { message: ChatMessage; onAdd: () => void };
@@ -49,7 +50,10 @@ function Reaction({ reaction, onPress }: { reaction: ReactionGroup; onPress: () 
       accessibilityLabel={`${name} ${reaction.count}`}
       accessibilityState={{ selected: mine }}
       hitSlop={6}
-      onPress={onPress}
+      onPress={() => {
+        if (!mine) countEmoji(reaction.emoji);
+        onPress();
+      }}
       style={[styles.reaction, mine && styles.mine]}
       testID={`reaction-${name}`}
     >

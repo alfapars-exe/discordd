@@ -13,7 +13,7 @@ import { ListState } from '../ui/ListState';
 import { Sheet } from '../ui/Sheet';
 import { space, themed } from '../ui/theme';
 import { useLoad } from '../ui/useLoad';
-import { openThread } from './openMessage';
+import { openThread } from './openThread';
 
 /** The thread of a message: start it, open it, close or reopen it. */
 export function ThreadSheet({ message, onClose }: { message: ChatMessage; onClose: () => void }) {

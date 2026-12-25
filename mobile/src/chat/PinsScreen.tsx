@@ -10,14 +10,14 @@ import type { Routes } from '../routes';
 import { IconButton } from '../ui/controls';
 import { ListState } from '../ui/ListState';
 import { FoundMessage } from './FoundMessage';
-import { useOpenMessage } from './openMessage';
+import { useOpenAtMessage } from '../../../client/src/hooks/useOpenAtMessage';
 
 export function PinsScreen({ route }: NativeStackScreenProps<Routes, 'Pins'>) {
   const { serverId, channelId } = route.params;
   const { t } = useTranslation(['chat', 'common']);
   const pins = usePinStore((s) => s.pins[channelId]);
   const [loading, setLoading] = useState(true);
-  const openMessage = useOpenMessage();
+  const { openAtMessage } = useOpenAtMessage();
   const { authorizationResolved, hasChannelPerm } = useChannelPermissions(channelId, serverId);
   const canUnpin = authorizationResolved && hasChannelPerm(Permissions.ManageMessages);
 
@@ -50,7 +50,7 @@ export function PinsScreen({ route }: NativeStackScreenProps<Routes, 'Pins'>) {
       renderItem={({ item }) => (
         <FoundMessage
           message={{ ...item.message, id: item.message_id }}
-          onPress={() => void openMessage(serverId, channelId, item.message_id)}
+          onPress={() => void openAtMessage(serverId, channelId, item.message_id)}
           end={
             canUnpin && (
               <IconButton
