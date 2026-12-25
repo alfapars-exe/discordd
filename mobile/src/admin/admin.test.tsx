@@ -497,3 +497,115 @@ test('feedback: filtered, answered, its state changed, and a ticket written', as
   await waitFor(() => expect(screen.queryByTestId('feedback-subject')).toBeNull());
   expect(body('POST', '/feedback')).toMatchObject({ type: 'bug', subject: 'Öneri' });
 });
+
+test('badges: made with an own icon, given to a person and taken back', async () => {
+  const badge = (id: string, name = id) => ({
+    id,
+    name,
+    icon: 'star',
+    icon_type: 'builtin',
+    color1: '#5865F2',
+    color2: '#EB459E',
+    created_by: 'u1',
+    created_at,
+  });
+  const given = (id: string) => ({
+    id: `ub-${id}`,
+    user_id: 'u2',
+    badge_id: id,
+    assigned_by: 'u1',
+    assigned_at: created_at,
+    badge: badge(id),
+  });
+  server.answers['GET /badges'] = down;
+  await openAdmin('platform-badges');
+  expect(await screen.findByText('Rozetler yüklenemedi')).toBeTruthy();
+  server.answers['GET /badges'] = ['b1', 'b2', 'b3', 'b4'].map((id) => badge(id));
+  await press('retry');
+  await screen.findByTestId('badge-b1');
+
+  await press('badge-new');
+  await write('badge-name', ' Usta ');
+  await press('badge-icon-crown');
+  await write('badge-color1', 'mavi');
+  await press('badge-save');
+  expect(sent('POST', '/badges')).toHaveLength(0);
+  await press('badge-color1-#ED4245');
+  server.answers['POST /badges'] = down;
+  await press('badge-save');
+  expect(await screen.findByText('Rozet değişikliği yapılamadı')).toBeTruthy();
+  expect(body('POST', '/badges')).toEqual({
+    name: 'Usta',
+    icon: 'crown',
+    icon_type: 'builtin',
+    color1: '#ED4245',
+    color2: null,
+  });
+  await act(async () => navigation.goBack());
+  await press('badge-b4');
+  await press('badge-delete');
+  await press('confirm-yes');
+  await waitFor(() => expect(screen.queryByTestId('badge-b4')).toBeNull());
+  expect(sent('DELETE', '/badges/b4')).toHaveLength(1);
+
+  server.answers['GET /admin/users'] = [person('u2', 'can')];
+  server.answers['GET /users/u2/badges'] = [given('b1'), given('b2'), given('b3')];
+  await act(async () => navigation.navigate('Admin', { section: 'platform-users', id: 'u2' }));
+  expect(await screen.findByText('3/3 rozet atandı')).toBeTruthy();
+  await press('user-badge-b4');
+  expect(sent('POST', '/badges/b4/assign')).toHaveLength(0);
+  await press('user-badge-b1');
+  expect(await screen.findByText('2/3 rozet atandı')).toBeTruthy();
+  server.answers['POST /badges/b4/assign'] = given('b4');
+  await press('user-badge-b4');
+  expect(await screen.findByText('3/3 rozet atandı')).toBeTruthy();
+  expect(body('POST', '/badges/b4/assign')).toEqual({ user_id: 'u2' });
+});
+
+test('a campaign is checked, kept while closed, and published once', async () => {
+  const id = `ec_${'a'.repeat(32)}`;
+  const path = `/admin/email-campaigns/${id}`;
+  const campaign = {
+    id,
+    category: 'announcements',
+    subject: 'Yenilikler',
+    body: 'Merhaba',
+    status: 'draft',
+    expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+    created_by: 'u1',
+    created_at,
+    recipient_count: 0,
+  };
+  const preview = { campaign, body_html: '<b>html</b>', eligible_recipients: 12 };
+  await openAdmin('platform-campaigns');
+  await write('campaign-subject', ' Yenilikler');
+  await write('campaign-body', 'Merhaba');
+  await press('campaign-create');
+  expect(screen.getByText(/en çok 120 karakterlik konu/)).toBeTruthy();
+  expect(sent('POST', '/admin/email-campaigns')).toHaveLength(0);
+  await write('campaign-subject', 'Yenilikler');
+  await act(async () => navigation.goBack());
+  await press('section-platform-campaigns');
+  expect((await screen.findByTestId('campaign-body')).props.value).toBe('Merhaba');
+
+  server.answers['POST /admin/email-campaigns'] = campaign;
+  server.answers[`GET ${path}`] = preview;
+  await press('campaign-create');
+  expect(await screen.findByText('Uygun alıcı sayısı: 12')).toBeTruthy();
+  expect(body('POST', '/admin/email-campaigns')).toMatchObject({
+    category: 'announcements',
+    subject: 'Yenilikler',
+    body: 'Merhaba',
+  });
+  expect(screen.queryByText(/html/)).toBeNull();
+
+  server.answers[`POST ${path}/publish`] = down;
+  await press('campaign-publish');
+  await press('confirm-yes');
+  expect(await screen.findByText(/İşlem başarısız/)).toBeTruthy();
+  server.answers[`GET ${path}`] = { ...preview, campaign: { ...campaign, status: 'published' } };
+  await press('campaign-publish');
+  await press('confirm-yes');
+  expect(await screen.findByText(/Kampanya kuyruğa alındı/)).toBeTruthy();
+  expect(screen.queryByTestId('campaign-publish')).toBeNull();
+});

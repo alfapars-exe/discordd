@@ -46,7 +46,13 @@
     "deliveryRetrying": "Yeniden denenen",
     "deliveryOldest": "En eski bekleyen",
     "deliveryAttempts": "En çok deneme",
-    "seconds": "{{count}} sn"
+    "seconds": "{{count}} sn",
+    "badges": "Rozetler",
+    "noBadges": "Henüz rozet yok",
+    "badgesFailed": "Rozetler yüklenemedi",
+    "badgeFailed": "Rozet değişikliği yapılamadı",
+    "badgeIconFailed": "İkon yüklenemedi",
+    "colorWrong": "#5865F2 gibi bir renk yaz"
   },
   "en": {
     "noAccess": "Only platform administrators can see this page.",
@@ -95,6 +101,12 @@
     "deliveryRetrying": "Being retried",
     "deliveryOldest": "Oldest waiting",
     "deliveryAttempts": "Most attempts",
-    "seconds": "{{count}} s"
+    "seconds": "{{count}} s",
+    "badges": "Badges",
+    "noBadges": "There are no badges yet",
+    "badgesFailed": "The badges could not be loaded",
+    "badgeFailed": "The badge could not be changed",
+    "badgeIconFailed": "The icon could not be uploaded",
+    "colorWrong": "Enter a colour such as #5865F2"
   }
 }

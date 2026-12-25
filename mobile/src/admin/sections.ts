@@ -1,4 +1,6 @@
 import type { Section } from '../ui/sections';
+import { Badges } from './Badges';
+import { Campaigns } from './Campaigns';
 import { Delivery } from './Delivery';
 import { Feedback } from './Feedback';
 import { LiveKit } from './LiveKit';
@@ -69,5 +71,19 @@ export const adminSections: Section<AdminProps>[] = [
     group,
     icon: 'send',
     component: Delivery,
+  },
+  {
+    id: 'platform-badges',
+    title: 'phone:admin.badges',
+    group,
+    icon: 'bookmark',
+    component: Badges,
+  },
+  {
+    id: 'platform-campaigns',
+    title: 'settings:platformEmailCampaigns',
+    group,
+    icon: 'inbox',
+    component: Campaigns,
   },
 ];

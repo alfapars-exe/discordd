@@ -20,6 +20,7 @@ import { Facts } from './Facts';
 import type { AdminProps } from './sections';
 import { useFreshLoad, useOpenAdmin, useWriteTo } from './useAdmin';
 import { UserActions } from './UserActions';
+import { UserBadges } from './UserBadges';
 
 const STATUS: Record<string, string> = {
   online: 'platformUserStatusOnline',
@@ -155,6 +156,7 @@ function User({ user, onChanged }: { user: AdminUserListItem; onChanged: () => v
           danger={user.is_platform_banned}
         />
       )}
+      <UserBadges userId={user.id} />
       {!self && (
         <>
           <Heading>{t('phone:admin.actions')}</Heading>
