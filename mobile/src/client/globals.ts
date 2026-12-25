@@ -181,6 +181,12 @@ AppState.addEventListener('change', () => {
 const navigator = web.navigator as Record<string, unknown>;
 Object.defineProperties(navigator, {
   onLine: { value: true, configurable: true },
+  userAgent: {
+    value: `HiChat/${version} (${Platform.OS === 'ios' ? 'iPhone' : 'Android'} ${
+      Platform.Version
+    })`,
+    configurable: true,
+  },
   clipboard: {
     value: { writeText: async (text: string) => Clipboard.setString(text) },
     configurable: true,

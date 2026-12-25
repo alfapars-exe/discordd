@@ -52,7 +52,7 @@ export async function processDistribution(
 export async function computeRecipientFingerprint(
   recipients: Array<{ userId: string; deviceId: string }>,
 ): Promise<string> {
-  const lines = recipients.map((r) => `${r.userId}:${r.deviceId}`).sort();
+  const lines = recipients.map((r) => `${r.userId}:${r.deviceId}`).sort((a, b) => (a < b ? -1 : 1));
   return bytesToHex(sha256(utf8ToBytes(lines.join('\n'))));
 }
 

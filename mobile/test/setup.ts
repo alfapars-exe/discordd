@@ -1,3 +1,4 @@
+import './navigator';
 import './native';
 import '../src/client/globals';
 

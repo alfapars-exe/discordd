@@ -428,7 +428,8 @@ function getDefaultDeviceName(): string {
 
   // Browser
   let browser = "Browser";
-  if (ua.includes("Firefox")) browser = "Firefox";
+  if (ua.startsWith("HiChat/")) browser = "HiChat! Mobile";
+  else if (ua.includes("Firefox")) browser = "Firefox";
   else if (ua.includes("Edg/")) browser = "Edge";
   else if (ua.includes("Chrome")) browser = "Chrome";
   else if (ua.includes("Safari")) browser = "Safari";
