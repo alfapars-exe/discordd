@@ -69,6 +69,9 @@ async function find(what, matches, seconds = 40) {
     seen = nodes();
     const node = seen.find(matches);
     if (node) return node;
+    // Offered over any page once there are keys, until a password is set.
+    const later = seen.find((n) => n['resource-id'] === 'recovery-later');
+    if (later) tap(later);
     await wait(500);
   }
   const texts = seen.map((n) => n['resource-id'] || n.text).filter(Boolean);
