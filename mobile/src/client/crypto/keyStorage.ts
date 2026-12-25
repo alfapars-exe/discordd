@@ -10,6 +10,7 @@ import type {
 } from '../../../../client/src/crypto/types';
 import type { SenderKeyView } from './senderKeyProtocol';
 import { fromBase64, toBase64 } from '../bytes';
+import { sequencesOf } from '../../../../client/src/utils/dmSourceOrder';
 import { vault } from './vault';
 
 type IsCurrent = () => boolean;
@@ -205,6 +206,16 @@ export function deleteCachedChannelMessage(
     messageId,
     isCurrent,
     (message) => message.dmChannelId === null && message.channelId === channelId,
+  );
+}
+
+export async function getCachedDMSequences(dmChannelId: string): Promise<Map<string, bigint>> {
+  const rows = vault<[string, CachedDecryptedMessage][]>('entries', {
+    store: 'messages',
+    prefix: '',
+  });
+  return sequencesOf(
+    rows.map(([, message]) => message).filter((message) => message.dmChannelId === dmChannelId),
   );
 }
 

@@ -1,5 +1,6 @@
 import { act, configure, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { composerKey, useComposerDraftStore } from '../../../client/src/stores/composerDraftStore';
+import { getCachedDecryptedMessage } from '../client/crypto/keyStorage';
 import { useGroupDMStore } from '../../../client/src/stores/groupDMStore';
 import { push, sent, server, user, type Call } from '../../test/app';
 import {
@@ -355,11 +356,29 @@ describe('pins and search of a group', () => {
     await say('Deniz kenarı');
     await screen.findByText('Deniz kenarı');
     await press('open-search');
-    await type('message-search', 'deniz');
+    // What is stored on the phone is found even when the conversation is not loaded.
+    await act(() => useGroupDMStore.setState({ messages: {}, hasMoreByGroup: {} }));
+    await type('search', 'deniz');
     expect(await screen.findByTestId('found-m2')).toBeTruthy();
     expect(screen.queryByTestId('found-m1')).toBeNull();
     await fireEvent.press(screen.getByTestId('search-older'));
     await waitFor(() => expect(screen.queryByTestId('search-older')).toBeNull());
     expect(server.calls.some((call) => /deniz/i.test(call.path + call.body))).toBe(false);
+  });
+
+  it('does not find a deleted message, nor offers to look further when all is stored', async () => {
+    server.answers[POST] = kept('m2');
+    await open();
+    await say('Deniz kenarı');
+    await screen.findByText('Deniz kenarı');
+    await press('open-search');
+    await type('search', 'deniz');
+    await screen.findByTestId('found-m2');
+    expect(screen.queryByTestId('search-older')).toBeNull();
+    await push('group_dm_message_delete', { id: 'm2', group_id: 'g1' });
+    await waitFor(() => expect(screen.queryByTestId('found-m2')).toBeNull());
+    await type('search', 'kenar');
+    expect(await screen.findByText(text('chat:noSearchResults'))).toBeTruthy();
+    await waitFor(async () => expect(await getCachedDecryptedMessage('m2')).toBeNull());
   });
 });

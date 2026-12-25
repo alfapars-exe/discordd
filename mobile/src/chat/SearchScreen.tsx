@@ -1,6 +1,7 @@
-import type { ReactElement } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 import { ActivityIndicator, FlatList, Text, View } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
@@ -48,8 +49,11 @@ export function SearchPage(props: {
   search: ReturnType<typeof useSearch>;
   encrypted: boolean;
   renderHit: (hit: Hit) => ReactElement;
+  /** Follows the results, once something is looked for. */
+  more?: ReactNode;
 }) {
-  const { search, encrypted, renderHit } = props;
+  const { search, encrypted, renderHit, more } = props;
+  const insets = useSafeAreaInsets();
   const styles = useStyles();
   const { t } = useTranslation(['chat', 'e2ee']);
   const { found, page, searching } = search;
@@ -73,6 +77,7 @@ export function SearchPage(props: {
         data={found?.messages ?? []}
         keyExtractor={(message) => message.id}
         keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ paddingBottom: insets.bottom }}
         ListEmptyComponent={
           <ListState
             loading={searching}
@@ -82,24 +87,27 @@ export function SearchPage(props: {
           />
         }
         ListFooterComponent={
-          total > PAGE ? (
-            <View style={styles.pages}>
-              <Button
-                kind="plain"
-                title={t('searchPrev')}
-                disabled={!page || searching}
-                onPress={() => search.setPage(page - 1)}
-                testID="search-previous"
-              />
-              <Button
-                kind="plain"
-                title={t('searchNext')}
-                disabled={(page + 1) * PAGE >= total || searching}
-                onPress={() => search.setPage(page + 1)}
-                testID="search-next"
-              />
-            </View>
-          ) : null
+          <>
+            {total > PAGE && (
+              <View style={styles.pages}>
+                <Button
+                  kind="plain"
+                  title={t('searchPrev')}
+                  disabled={!page || searching}
+                  onPress={() => search.setPage(page - 1)}
+                  testID="search-previous"
+                />
+                <Button
+                  kind="plain"
+                  title={t('searchNext')}
+                  disabled={(page + 1) * PAGE >= total || searching}
+                  onPress={() => search.setPage(page + 1)}
+                  testID="search-next"
+                />
+              </View>
+            )}
+            {!!search.query.trim() && more}
+          </>
         }
         renderItem={({ item }) => renderHit(item)}
       />

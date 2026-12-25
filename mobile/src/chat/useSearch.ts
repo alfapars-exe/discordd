@@ -3,6 +3,7 @@ import { searchDMMessages } from '../../../client/src/api/dm';
 import { searchMessages } from '../../../client/src/api/search';
 import type { CachedDecryptedMessage } from '../../../client/src/crypto/types';
 import { useDMStore } from '../../../client/src/stores/dmStore';
+import { useGroupDMStore } from '../../../client/src/stores/groupDMStore';
 import { useMessageStore } from '../../../client/src/stores/messageStore';
 import { vault } from '../client/crypto/vault';
 
@@ -36,8 +37,9 @@ function readHere(channelId: string, direct: boolean): Hit[] {
 }
 
 /**
- * Searches a channel, or a direct conversation, which has no server id. The server cannot read encrypted messages and is not told
- * what is looked for there: those are searched on this phone.
+ * Searches a channel, or a direct conversation or a group, which have no server id. The server
+ * cannot read encrypted messages and is not told what is looked for there: those are searched on
+ * this phone.
  */
 export function useSearch(serverId: string | null, channelId: string, encrypted: boolean) {
   const [query, setQuery] = useState('');
@@ -103,6 +105,9 @@ export function useSearch(serverId: string | null, channelId: string, encrypted:
       useDMStore.subscribe(({ lastDeletedDM }, before) => {
         if (lastDeletedDM && lastDeletedDM !== before.lastDeletedDM) drop(lastDeletedDM.id);
       }),
+      useGroupDMStore.subscribe(({ lastDeleted }, before) => {
+        if (lastDeleted && lastDeleted !== before.lastDeleted) drop(lastDeleted.id);
+      }),
     ];
     return () => stops.forEach((stop) => stop());
   }, []);
@@ -118,7 +123,11 @@ export function useSearch(serverId: string | null, channelId: string, encrypted:
     found,
     searching,
     failed,
-    retry: () => setAttempt(attempt + 1),
+    /** Searches again, also in what this phone has read since. */
+    retry: () => {
+      own.current = undefined;
+      setAttempt((count) => count + 1);
+    },
     drop,
   };
 }

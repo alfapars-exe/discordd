@@ -13,7 +13,7 @@ vi.mock("../crypto/dmEncryption", () => ({
   decryptGroupDMMessages: vi.fn(async (messages: GroupDMMessage[]) => messages),
   encryptGroupDMMessage: vi.fn(),
 }));
-vi.mock("../crypto/keyStorage", () => ({ cacheDecryptedMessage: vi.fn() }));
+vi.mock("../crypto/keyStorage", () => ({ cacheDecryptedMessage: vi.fn(), deleteCachedDMMessage: vi.fn(async()=>{}), getCachedDMSequences: vi.fn(async()=>new Map()) }));
 vi.mock("../crypto/pendingGroupSendStorage",()=>({savePendingGroupSend:vi.fn(async()=>{}),removePendingGroupSend:vi.fn(async()=>{}),markPendingGroupSendConfirmed:vi.fn(async()=>{}),acknowledgePendingGroupFileChain:vi.fn(async()=>[])}));
 vi.mock("./shared/groupSendRestoreQueue",()=>({loadGroupSendRestorePlan:vi.fn(async()=>({groups:{},blocked:[],unavailable:[]}))}));
 vi.mock("./shared/messageUtils",async(original)=>({...await original<typeof import("./shared/messageUtils")>(),encryptFilesForE2EE:vi.fn()}));

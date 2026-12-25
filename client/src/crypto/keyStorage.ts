@@ -27,6 +27,7 @@
 
 import { CACHED_SEARCH_EPOCH_KEY, notifyCachedSearchReset } from "./cachedSearchEpoch";
 import { getDB, guardedPut } from "./keyDatabase";
+import { sequencesOf } from "../utils/dmSourceOrder";
 import { deleteScopedCachedMessage } from "./cachedMessageDeletion";
 import { cachedMessageDeletionKey, isPendingCachedSearchDeletion, PENDING_CACHED_SEARCH_DELETION_PREFIX } from "./cachedSearchDeletionJournal";
 export { KEY_DATABASE_STORES, getAccountDatabaseName, upgradeKeyDatabase, openScopedKeyDatabase, closeDB } from "./keyDatabase";
@@ -566,6 +567,12 @@ export function deleteCachedDMMessage(messageId: string, dmChannelId: string, is
 
 export function deleteCachedChannelMessage(messageId: string, channelId: string, isCurrent: () => boolean) {
   return deleteScopedCachedMessage(messageId, channelId, null, isCurrent);
+}
+
+/** The id and server order of every message kept for a conversation; an unknown order is left out. */
+export async function getCachedDMSequences(dmChannelId: string): Promise<Map<string, bigint>> {
+  const rows = await (await getDB()).getAllFromIndex("messageCache", "byDMChannel", dmChannelId) as CachedDecryptedMessage[];
+  return sequencesOf(rows);
 }
 
 /**
