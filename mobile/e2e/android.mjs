@@ -229,6 +229,12 @@ try {
   screenshot('picture-from-web');
   console.log('the phone clears and shows a picture the web client encrypted');
 
+  // Three frames; the second and third draw only a part of the picture anew.
+  await web.sendPicture(join(import.meta.dirname, 'moving.gif'));
+  await byId('picture-moving.gif');
+  screenshot('animation-from-web');
+  console.log('the phone clears every frame of a short animation');
+
   const fromPhone = join(shots, 'telefondan.png');
   writeFileSync(fromPhone, png(90, [220, 60, 60]));
   adb('push', fromPhone, '/sdcard/Pictures/telefondan.png');
