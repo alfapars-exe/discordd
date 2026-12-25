@@ -65,21 +65,28 @@ export function Sticker({
     !look.still &&
     (look.stickerAnimation === 'always' || (look.stickerAnimation === 'interaction' && touched));
   return (
-    <Pressable
-      accessibilityRole="imagebutton"
-      accessibilityLabel={t('stickerAlt', { name: sticker.name })}
-      onPress={() => setTouched((now) => !now)}
-      onLongPress={onLongPress}
-      testID={`sticker-${sticker.name}`}
-    >
-      <Image
-        accessibilityIgnoresInvertColors
-        source={assetSource(moves ? stickerAnimatedUrl(sticker.id) : stickerStaticUrl(sticker.id))}
-        style={{ width: size, height: size }}
-        resizeMode="contain"
-        onError={() => setFailed(true)}
-      />
-    </Pressable>
+    <>
+      <Pressable
+        accessibilityRole="imagebutton"
+        accessibilityLabel={t('stickerAlt', { name: sticker.name })}
+        onPress={() => setTouched((now) => !now)}
+        onLongPress={onLongPress}
+        testID={`sticker-${sticker.name}`}
+      >
+        <Image
+          accessibilityIgnoresInvertColors
+          source={assetSource(
+            moves ? stickerAnimatedUrl(sticker.id) : stickerStaticUrl(sticker.id),
+          )}
+          style={{ width: size, height: size }}
+          resizeMode="contain"
+          onError={() => setFailed(true)}
+        />
+      </Pressable>
+      {look.showImageDescriptions && (
+        <Text style={styles.name}>{t('stickerAlt', { name: sticker.name })}</Text>
+      )}
+    </>
   );
 }
 
