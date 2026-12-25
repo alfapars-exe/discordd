@@ -13,9 +13,10 @@ export function OutputSheet({ open, onClose }: { open: boolean; onClose: () => v
   useEffect(() => {
     if (!open) return undefined;
     let current = true;
-    audioOutputs()
-      .catch(() => [])
-      .then((found) => current && setOutputs(found));
+    const show = (found: { id: string; title: string }[]) => {
+      if (current) setOutputs(found);
+    };
+    audioOutputs().then(show, () => show([]));
     return () => {
       current = false;
     };

@@ -32,7 +32,7 @@ export const URL_ATOM = /^https?:\/\//i;
 /** Highest-position role's *type*: "admin" | "mod" | null (used for avatar badge). */
 export function getRoleType(member: MemberWithRoles | undefined): "admin" | "mod" | null {
   if (!member || member.roles.length === 0) return null;
-  const highest = member.roles.reduce((h, r) => (r.position > h.position ? r : h));
+  const highest = member.roles.reduce((h, r) => (r.position > h.position ? r : h), member.roles[0]);
   const name = highest.name.toLowerCase();
   if (name.includes("admin") || name.includes("owner")) return "admin";
   if (name.includes("mod")) return "mod";
@@ -42,7 +42,7 @@ export function getRoleType(member: MemberWithRoles | undefined): "admin" | "mod
 /** Highest-position role's color (used to tint the username). */
 export function getHighestRoleColor(member: MemberWithRoles | undefined): string | undefined {
   if (!member || member.roles.length === 0) return undefined;
-  const highest = member.roles.reduce((h, r) => (r.position > h.position ? r : h));
+  const highest = member.roles.reduce((h, r) => (r.position > h.position ? r : h), member.roles[0]);
   return highest.color || undefined;
 }
 
