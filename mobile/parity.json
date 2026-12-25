@@ -158,7 +158,8 @@
       "done": "preferences/chatLook.test.tsx: spam is hidden from strangers, from everyone or from nobody"
     },
     "p3.classifier": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/classify.test.tsx: an encrypted picture is looked at once it is decrypted, on this device only"
     },
     "p3.classification-failure": {
       "area": "chat",
@@ -533,7 +534,7 @@
       "done": "preferences/choices.test.tsx: notifications: only what was changed is sent, and muting everything locks the sounds"
     },
     "p6.email-queue": {
-      "area": "preferences"
+      "not_applicable": "The server's own delivery; no client has a part in it."
     },
     "p7.preview": {
       "area": "preferences",
@@ -677,7 +678,7 @@
       "not_applicable": "A desktop process."
     },
     "p8.performance-trace": {
-      "area": "preferences"
+      "not_applicable": "Records the desktop app itself; the web does not offer it either."
     },
     "p8.developer-mode": {
       "area": "preferences",
