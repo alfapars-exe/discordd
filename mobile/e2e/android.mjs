@@ -262,8 +262,11 @@ try {
   }
   tap(await byId(`channel-${channel.name}`));
   await byText('Telefon kapalıyken');
-  await byText('Webden şifreli 🔐');
   await byText('telefondan-gizli');
+  // The pictures, shown by now, have moved it out of sight.
+  shell('input swipe 500 700 500 1500 400');
+  await byText('Webden şifreli 🔐');
+  shell('input swipe 500 1500 500 500 200');
   await web.send('Yeniden açılınca');
   await byText('Yeniden açılınca');
   await type('composer', 'hala-gizli');

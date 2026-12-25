@@ -146,10 +146,12 @@
       "done": "voice/clip.test.tsx: makes a clip of those who agree, plays it to its end or until stopped, and drops it"
     },
     "p3.sensitive-sexual": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/classify.test.tsx: each kind follows its own setting, with the thresholds of the web"
     },
     "p3.sensitive-disturbing": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/classify.test.tsx: each kind follows its own setting, with the thresholds of the web"
     },
     "p3.spam": {
       "area": "preferences",
@@ -159,7 +161,8 @@
       "area": "chat"
     },
     "p3.classification-failure": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/classify.test.tsx: a picture that cannot be looked at stays hidden, until another try or a tap"
     },
     "p3.server-dm-selector": {
       "area": "preferences",
