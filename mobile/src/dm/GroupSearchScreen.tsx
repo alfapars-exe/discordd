@@ -1,104 +1,84 @@
-import { useEffect, useMemo, useState } from 'react';
-import { FlatList, Text, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import { ActivityIndicator } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
+import { groupCacheScope } from '../../../client/src/crypto/groupMessageCache';
+import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
 import { useGroupDMStore } from '../../../client/src/stores/groupDMStore';
-import type { GroupDMMessage } from '../../../client/src/types/groupDM';
+import type { GroupDM } from '../../../client/src/types/groupDM';
+import { SearchPage } from '../chat/SearchScreen';
+import { useSearch, type Hit } from '../chat/useSearch';
 import { useBusy } from '../people/actions';
 import type { Routes } from '../routes';
-import { Button, Field } from '../ui/controls';
-import { ListState } from '../ui/ListState';
-import { space, themed } from '../ui/theme';
+import { Button } from '../ui/controls';
+import { useTheme } from '../ui/theme';
 import { toastError } from './dms';
 import { Found } from './Found';
 import { GroupMissing } from './GroupDmScreen';
 import { readAllMessages, useGroup, useShowGroupMessage } from './groups';
-
-const NONE: GroupDMMessage[] = [];
 
 /** Searches a group on this phone: the server cannot read it, and is not told the words. */
 export function GroupSearchScreen({
   route,
   navigation,
 }: NativeStackScreenProps<Routes, 'GroupSearch'>) {
-  const styles = useStyles();
-  const { t } = useTranslation(['chat', 'phone']);
-  const { channelId } = route.params;
-  const insets = useSafeAreaInsets();
-  const group = useGroup(channelId);
-  const messages = useGroupDMStore((s) => s.messages[channelId]) ?? NONE;
-  const show = useShowGroupMessage(channelId);
-  const [query, setQuery] = useState('');
-  const [whole, setWhole] = useState(false);
-  const older = useBusy();
-  const opening = useBusy();
+  const { t } = useTranslation('chat');
+  const theme = useTheme();
+  const group = useGroup(route.params.channelId);
+  const keysReady = useE2EEStore((s) => s.initStatus === 'ready');
   const title = t('searchMessages');
   useEffect(() => navigation.setOptions({ title }), [navigation, title]);
-  const wanted = query.trim().toLocaleLowerCase();
-  const found = useMemo(
-    () =>
-      wanted
-        ? messages
-            .filter((message) => message.content?.toLocaleLowerCase().includes(wanted))
-            .reverse()
-        : NONE,
-    [messages, wanted],
-  );
-  if (!group) return <GroupMissing />;
 
-  const readAll = async () => {
-    if (await readAllMessages(channelId)) setWhole(true);
-    else toastError();
-  };
-  return (
-    <View style={styles.page}>
-      <View style={styles.field}>
-        <Field
-          label={t('searchPlaceholder')}
-          value={query}
-          onChangeText={setQuery}
-          autoFocus
-          autoCapitalize="none"
-          testID="message-search"
-        />
-      </View>
-      <FlatList
-        data={found}
-        keyExtractor={(message) => message.id}
-        keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ paddingBottom: insets.bottom }}
-        ListHeaderComponent={<Text style={styles.note}>{t('phone:dm.searchLoaded')}</Text>}
-        ListEmptyComponent={
-          <ListState loading={false} empty={t(wanted ? 'noSearchResults' : 'searchHint')} />
-        }
-        ListFooterComponent={
-          wanted && !whole ? (
-            <Button
-              title={t('phone:dm.loadOlder')}
-              kind="plain"
-              busy={older.busy}
-              onPress={() => void older.run(readAll)}
-              testID="search-older"
-            />
-          ) : null
-        }
-        renderItem={({ item }) => (
-          <Found
-            kind="group"
-            channelId={channelId}
-            message={item}
-            writer={item.user ?? group.members.find(({ id }) => id === item.user_id)}
-            onPress={() => void opening.run(() => show(item.id))}
-          />
-        )}
-      />
-    </View>
-  );
+  if (!group) return <GroupMissing />;
+  if (!keysReady) return <ActivityIndicator color={theme.primary} />;
+  return <Search group={group} />;
 }
 
-const useStyles = themed((theme) => ({
-  page: { flex: 1, backgroundColor: theme.background },
-  field: { padding: space[4] },
-  note: { paddingHorizontal: space[4], paddingBottom: space[2], color: theme.muted, fontSize: 12 },
-}));
+function Search({ group }: { group: GroupDM }) {
+  const { t } = useTranslation('phone');
+  const search = useSearch(null, groupCacheScope(group.id), true);
+  const messages = useGroupDMStore((s) => s.messages[group.id]);
+  // Messages this phone has never loaded are not stored on it.
+  const unread = useGroupDMStore(
+    (s) => s.hasMoreByGroup[group.id] !== false || !!s.hasMoreAfterByGroup[group.id],
+  );
+  const [whole, setWhole] = useState(false);
+  const show = useShowGroupMessage(group.id);
+  const older = useBusy();
+  const opening = useBusy();
+
+  const readAll = async () => {
+    if (!(await readAllMessages(group.id))) return toastError();
+    setWhole(true);
+    search.retry();
+  };
+  const writer = (hit: Hit) =>
+    group.members.find(({ id }) => id === hit.user_id) ??
+    messages?.find(({ id }) => id === hit.id)?.user;
+  return (
+    <SearchPage
+      search={search}
+      encrypted
+      renderHit={(hit) => (
+        <Found
+          kind="group"
+          channelId={group.id}
+          message={hit}
+          writer={writer(hit)}
+          onPress={() => void opening.run(() => show(hit.id))}
+        />
+      )}
+      more={
+        unread && !whole ? (
+          <Button
+            title={t('dm.loadOlder')}
+            kind="plain"
+            busy={older.busy}
+            onPress={() => void older.run(readAll)}
+            testID="search-older"
+          />
+        ) : null
+      }
+    />
+  );
+}
