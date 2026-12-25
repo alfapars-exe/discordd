@@ -4,9 +4,18 @@ import type { Section } from '../ui/sections';
 import { Accessibility } from './Accessibility';
 import { Appearance } from './Appearance';
 import { Developer } from './Developer';
+import { Notifications } from './Notifications';
+import { Privacy } from './Privacy';
 
 /** How the app looks, sounds, notifies and shares; support and developer pages. */
 export const preferenceSections: Section[] = [
+  {
+    id: 'privacy',
+    title: 'settings:privacyControls.title',
+    group: 'settings:accountGroup',
+    icon: 'shield',
+    component: Privacy,
+  },
   {
     id: 'appearance',
     title: 'settings:appearance',
@@ -20,6 +29,13 @@ export const preferenceSections: Section[] = [
     group: 'settings:experienceGroup',
     icon: 'person',
     component: Accessibility,
+  },
+  {
+    id: 'notifications',
+    title: 'settings:notifications.title',
+    group: 'settings:experienceGroup',
+    icon: 'bell',
+    component: Notifications,
   },
   {
     id: 'developer',
