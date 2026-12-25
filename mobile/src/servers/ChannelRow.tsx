@@ -20,7 +20,7 @@ import {
 import { Avatar } from '../ui/Avatar';
 import { Badge } from '../ui/controls';
 import { Icon, type IconName } from '../ui/Icon';
-import { radius, space, target, themed, useTheme } from '../ui/theme';
+import { radius, space, themed, useTheme } from '../ui/theme';
 import { useMe } from './shared';
 
 export const signs: Record<Channel['type'], IconName> = {
@@ -212,7 +212,7 @@ function Person({ person, serverId }: { person: VoiceState; serverId: string }) 
 
 const useStyles = themed((theme) => ({
   channel: {
-    minHeight: target.touch,
+    minHeight: theme.row(48),
     flexDirection: 'row',
     alignItems: 'center',
     gap: space[2],
@@ -225,7 +225,7 @@ const useStyles = themed((theme) => ({
   unread: { color: theme.title, fontWeight: '700' },
   limit: { color: theme.muted, fontSize: 12 },
   person: {
-    minHeight: target.touch,
+    minHeight: theme.row(48),
     flexDirection: 'row',
     alignItems: 'center',
     gap: space[2],

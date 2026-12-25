@@ -106,7 +106,9 @@ export const page = () => navigation.getCurrentRoute();
 export const toasts = () => useToastStore.getState().toasts.map((toast) => toast.message);
 
 /** A device of someone else with its real keys, made by the same Rust code as this phone's. */
-export function deviceOf(userId: string) {
+const made: Record<string, object> = {};
+export const deviceOf = (userId: string) => (made[userId] ??= makeDevice(userId));
+function makeDevice(userId: string) {
   const keys = JSON.parse(NativeVault.call(`peer-${userId}`, JSON.stringify({ op: 'generate' })))
     .value as Awaited<ReturnType<typeof generateAllKeys>>;
   const [first] = keys.oneTimePreKeys;
@@ -132,3 +134,22 @@ export function devices(...userIds: string[]) {
     server.answers[`GET /users/${id}/devices`] = [device];
   }
 }
+
+export const groupMessage = (id: string, more: object = {}) => ({
+  id,
+  group_id: 'g1',
+  user_id: 'u2',
+  content: null,
+  encryption_version: 1,
+  ciphertext: '[]',
+  sender_device_id: 'device-u2',
+  e2ee_metadata: '{"key_epoch":1}',
+  key_epoch: 1,
+  reply_to_id: null,
+  created_at: '2026-12-20T09:00:00Z',
+  edited_at: null,
+  user: berk,
+  reactions: [],
+  attachments: [],
+  ...more,
+});

@@ -48,7 +48,8 @@
       "done": "preferences/look.test.tsx: a choice the server did not take is said and sent again on request"
     },
     "p1.capabilities": {
-      "area": "shared"
+      "area": "shared",
+      "done": "preferences/support.test.tsx: says what the phone can do and what only a computer can"
     },
     "p1.single-shell": {
       "area": "shared",
@@ -147,7 +148,8 @@
       "area": "preferences"
     },
     "p3.spam": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: spam is hidden from strangers, from everyone or from nobody"
     },
     "p3.classifier": {
       "area": "chat"
@@ -165,7 +167,8 @@
       "done": "preferences/choices.test.tsx: privacy: direct messages of members, in general and for one server"
     },
     "p3.message-requests": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/dm.test.tsx: is accepted, then can be answered"
     },
     "p3.friend-everyone": {
       "area": "preferences",
@@ -180,7 +183,8 @@
       "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
     },
     "p3.friend-custom-message": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/messages.test.tsx: begins with the words that go with a friend request"
     },
     "p3.ignored": {
       "area": "account",
@@ -262,16 +266,20 @@
       "done": "chat/flows.test.tsx: a bot is asked to act on a message"
     },
     "p4.group-create": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/messages.test.tsx: makes a group of the chosen friends"
     },
     "p4.group-membership": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/group.test.tsx: are changed by the owner, who is told when it fails"
     },
     "p4.group-message": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/group.test.tsx: sends only ciphertext, shows the words here, and is read"
     },
     "p4.group-rekey": {
-      "area": "dm"
+      "area": "dm",
+      "done": "dm/group.test.tsx: leaves out the devices of a member who was removed"
     },
     "p4.group-call": {
       "area": "voice"
@@ -365,7 +373,8 @@
       "done": "account/profile.test.tsx: builds a board of widgets and links for one server"
     },
     "p5.animated-banner": {
-      "area": "account"
+      "area": "account",
+      "done": "people/people.test.tsx: plays a moving banner, but keeps it still for whoever wants less motion"
     },
     "p5.theme-colors": {
       "area": "account",
@@ -519,22 +528,27 @@
       "done": "preferences/look.test.tsx: accessibility choices show in the preview and are stored"
     },
     "p7.text-size": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: messages of channels and private conversations have the chosen text size"
     },
     "p7.underline-links": {
       "area": "preferences"
     },
     "p7.display-name-styles": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: styled names are plain where the reader does not want them"
     },
     "p7.ui-density": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: rows are lower or higher with the density, but never too low to touch"
     },
     "p7.message-density": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: compact messages have no picture beside them"
     },
     "p7.message-gap": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: groups of messages keep the chosen distance, also after signing in again"
     },
     "p7.zoom": {
       "not_applicable": "The phone's own text and display size take its place."
@@ -544,7 +558,8 @@
       "done": "ui/theme.test.tsx: what is on screen follows the theme, contrast and saturation"
     },
     "p7.custom-color-saturation": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: softer colours reach the colours of roles only when that is chosen"
     },
     "p7.high-contrast": {
       "area": "preferences",
@@ -558,7 +573,8 @@
       "area": "preferences"
     },
     "p7.official-messages": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: messages of bots stand out as chosen, and nobody else can look like one"
     },
     "p7.switch-indicators": {
       "area": "preferences",
@@ -580,16 +596,19 @@
       "area": "preferences"
     },
     "p7.emoji-animation": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: moving emoji stand still in messages and reactions when that is chosen"
     },
     "p7.sticker-animation": {
       "area": "preferences"
     },
     "p7.speech-rate": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/speech.test.tsx: reads new messages aloud at the chosen speed, once that is on"
     },
     "p7.image-descriptions": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: a picture always has a description, and shows it when that is chosen"
     },
     "p7.legacy-composer": {
       "not_applicable": "The composer is already the system's own text field."
@@ -999,7 +1018,8 @@
       "done": "servers/channels.test.tsx: makes a channel, renames it and denies a role one permission"
     },
     "p1.server-roles": {
-      "area": "servers"
+      "area": "servers",
+      "done": "servers/settings.test.tsx: a role is dragged to its place, and goes back when the server refuses"
     },
     "p1.server-member-roles": {
       "area": "people",

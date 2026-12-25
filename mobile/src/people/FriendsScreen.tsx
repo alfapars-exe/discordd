@@ -22,7 +22,7 @@ import { Segments } from '../ui/inputs';
 import { Page } from '../ui/Screen';
 import { Sheet } from '../ui/Sheet';
 import { space, themed } from '../ui/theme';
-import { openDm, tell, useBusy } from './actions';
+import { friendProblem, openDm, tell, useBusy } from './actions';
 import { matches, memberName } from './names';
 import { Note, PersonRow } from './Person';
 
@@ -133,7 +133,15 @@ export function FriendsList() {
       )}
       {tab === 'pending' && (
         <>
-          {incoming.length + outgoing.length === 0 && <Note text={t('noPendingRequests')} />}
+          {mine && store.requestsStatus === 'error' ? (
+            <Note text={t('phone:people.requestsError')} onRetry={() => void fetchRequests()} />
+          ) : (
+            incoming.length + outgoing.length === 0 && (
+              <Note
+                text={t(mine && store.requestsStatus === 'ready' ? 'noPendingRequests' : 'loading')}
+              />
+            )
+          )}
           {incoming.length > 0 && <Heading>{t('friendsIncoming')}</Heading>}
           <Some
             people={incoming}
@@ -246,9 +254,10 @@ function Request({ request, answer }: { request: FriendshipWithUser; answer?: bo
 
 function Blocked() {
   const { t } = useTranslation('common');
-  const { blockedUsers, isLoading } = useBlockedUsers();
+  const { blockedUsers, isLoading, failed, retry } = useBlockedUsers();
   const { busy, run } = useBusy();
   const unblock = (id: string) => tell(useBlockStore.getState().unblockUser(id));
+  if (failed) return <Note text={t('phone:people.blockedError')} onRetry={retry} />;
   if (blockedUsers.length === 0) {
     return <Note text={t(isLoading ? 'loading' : 'noBlockedUsers')} />;
   }
@@ -293,16 +302,14 @@ function AddFriend({ onClose }: { onClose: () => void }) {
     const username = name.trim();
     if (!username) return;
     setResult({});
-    const { success, friendship } = await useFriendStore.getState().sendRequest(username);
-    if (!success) {
-      // The store answers with internal codes and English sentences only.
-      setResult({ error: t('phone:people.friendError') });
-      return;
-    }
+    const answer = await useFriendStore.getState().sendRequest(username);
+    if (!answer.success) return setResult({ error: friendProblem(answer) });
     setResult({ sent: t('friendRequestSent', { username }) });
     setName('');
     setIntro('');
-    if (greets && intro.trim() && friendship) void sendIntroMessage(friendship.user_id, intro);
+    if (greets && intro.trim() && answer.friendship) {
+      void sendIntroMessage(answer.friendship.user_id, intro);
+    }
   };
   return (
     <Sheet open onClose={onClose} title={t('addFriend')}>

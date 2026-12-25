@@ -869,7 +869,7 @@
   "encryption": "Şifreleme",
   "blockedUsers": "Engellenen Kullanıcılar",
   "blockedUsersDesc": "Engellediğiniz kullanıcılar size mesaj veya arkadaşlık isteği gönderemez.",
-  "noBlockedUsers": "Kimseyi engellemediğiniz",
+  "noBlockedUsers": "Kimseyi engellemediniz",
   "unblock": "Engeli Kaldır",
   "loading": "Yükleniyor...",
   "emailSection": "E-posta Adresi",

@@ -1,3 +1,4 @@
+import type { ReactElement } from 'react';
 import { ActivityIndicator, FlatList, Text, View } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useTranslation } from 'react-i18next';
@@ -8,7 +9,7 @@ import { Button, Field } from '../ui/controls';
 import { ListState } from '../ui/ListState';
 import { space, themed, useTheme } from '../ui/theme';
 import { FoundMessage } from './FoundMessage';
-import { PAGE, useSearch } from './useSearch';
+import { PAGE, useSearch, type Hit } from './useSearch';
 import { useOpenMessage } from './openMessage';
 
 export function SearchScreen({ route }: NativeStackScreenProps<Routes, 'Search'>) {
@@ -26,17 +27,33 @@ export function SearchScreen({ route }: NativeStackScreenProps<Routes, 'Search'>
 
 function Search(props: { serverId: string; channelId: string; encrypted: boolean }) {
   const { serverId, channelId, encrypted } = props;
-  const styles = useStyles();
-  const { t } = useTranslation(['chat', 'e2ee']);
   const openMessage = useOpenMessage();
   const search = useSearch(serverId, channelId, encrypted);
-  const { found, page, searching } = search;
-  const total = found?.total_count ?? 0;
 
   const open = async (id: string) => {
     // A message that is gone has been reported; its row goes too.
     if (!(await openMessage(serverId, channelId, id))) search.drop(id);
   };
+  return (
+    <SearchPage
+      search={search}
+      encrypted={encrypted}
+      renderHit={(hit) => <FoundMessage message={hit} onPress={() => void open(hit.id)} />}
+    />
+  );
+}
+
+/** Where to write what is looked for, and what was found. */
+export function SearchPage(props: {
+  search: ReturnType<typeof useSearch>;
+  encrypted: boolean;
+  renderHit: (hit: Hit) => ReactElement;
+}) {
+  const { search, encrypted, renderHit } = props;
+  const styles = useStyles();
+  const { t } = useTranslation(['chat', 'e2ee']);
+  const { found, page, searching } = search;
+  const total = found?.total_count ?? 0;
   return (
     <View style={styles.fill}>
       <View style={styles.top}>
@@ -84,9 +101,7 @@ function Search(props: { serverId: string; channelId: string; encrypted: boolean
             </View>
           ) : null
         }
-        renderItem={({ item }) => (
-          <FoundMessage message={item} onPress={() => void open(item.id)} />
-        )}
+        renderItem={({ item }) => renderHit(item)}
       />
     </View>
   );

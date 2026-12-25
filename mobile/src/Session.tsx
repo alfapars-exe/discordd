@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, type ReactNode } from 'react';
 import { useE2EE } from '../../client/src/hooks/useE2EE';
+import { useGroupSendRestoration } from '../../client/src/hooks/useGroupSendRestoration';
 import { useIdleDetection } from '../../client/src/hooks/useIdleDetection';
 import { useServerCosmeticsSync } from '../../client/src/hooks/useServerCosmeticsSync';
 import { useThreadReconnectRefresh } from '../../client/src/hooks/useThreadReconnectRefresh';
@@ -25,6 +26,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const connected = connectionStatus === 'connected';
   useE2EE();
   useThreadReconnectRefresh(connected);
+  useGroupSendRestoration();
   useIdleDetection({ sendPresenceUpdate });
   useServerCosmeticsSync();
   useEffect(followDestinations, []);

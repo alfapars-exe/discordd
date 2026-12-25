@@ -1,9 +1,10 @@
 import { Image, Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useReducedMotion } from '../../../../client/src/hooks/useReducedMotion';
+import { useAccessibilityStore } from '../../../../client/src/stores/accessibilityStore';
 import type { CosmeticSlots } from '../../../../client/src/types/cosmetics';
 import { themeOf } from '../../../../client/src/utils/cosmetics';
-import { radius, space, themed, useTheme } from '../../ui/theme';
+import { radius, space, themed, useCustomColor, useTheme } from '../../ui/theme';
 import { Effect, FramedAvatar, gradient, picture, StyledName } from './art';
 
 type Props = {
@@ -27,6 +28,8 @@ export function ProfileCard({ username, cosmetics = {}, ...profile }: Props) {
   const { t } = useTranslation('settings');
   const styles = useStyles();
   const colors = useTheme();
+  const custom = useCustomColor();
+  const styled = useAccessibilityStore((s) => s.showDisplayNameStyles);
   const still = useReducedMotion();
   const displayName = profile.displayName?.trim();
   const name = displayName || username;
@@ -48,8 +51,12 @@ export function ProfileCard({ username, cosmetics = {}, ...profile }: Props) {
             style={[
               styles.banner,
               theme
-                ? gradient(theme.gradient, theme.angle)
-                : { backgroundColor: profile.accentColor || colors.selected },
+                ? gradient(theme.gradient.map(custom), theme.angle)
+                : {
+                    backgroundColor: profile.accentColor
+                      ? custom(profile.accentColor)
+                      : colors.selected,
+                  },
             ]}
           />
         )}
@@ -64,7 +71,11 @@ export function ProfileCard({ username, cosmetics = {}, ...profile }: Props) {
         </View>
       </View>
       <View style={styles.body}>
-        <StyledName name={name} item={cosmetics.name_style} style={styles.name} />
+        <StyledName
+          name={name}
+          item={styled ? cosmetics.name_style : undefined}
+          style={styles.name}
+        />
         {!!displayName && <Text style={styles.quiet}>@{username}</Text>}
         {!!profile.customStatus && <Text style={styles.text}>{profile.customStatus}</Text>}
         {!!profile.pronouns?.trim() && <Text style={styles.quiet}>{profile.pronouns.trim()}</Text>}

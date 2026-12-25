@@ -27,6 +27,8 @@ type GroupDMState = {
   authGeneration: number;
   groups: GroupDM[];
   messages: Record<string, GroupDMMessage[]>;
+  /** Whether the server has messages older than the first one here. */
+  hasMoreByGroup: Record<string, boolean>;
   hasMoreAfterByGroup: Record<string, boolean>;
   scrollTarget: { groupId: string; messageId: string; request: number; accountId: string; authGeneration: number } | null;
   loading: boolean;
@@ -51,6 +53,7 @@ type GroupDMState = {
   create: (name: string, userIds: string[]) => Promise<GroupDM | null>;
   fetchMessages: (groupId: string, options?: { jumpToPresent?: boolean }) => Promise<boolean>;
   fetchMessagesAround: (groupId: string, messageId: string, options?: { isCurrent?: () => boolean; timeoutMs?: number }) => Promise<boolean>;
+  fetchOlderMessages: (groupId: string) => Promise<boolean>;
   jumpToPresent: (groupId: string) => void;
   setScrollTarget: (groupId: string, messageId: string) => number | null;
   clearScrollTarget: (request: number) => void;
@@ -94,6 +97,7 @@ let scrollTargetRequest=0;
 const groupLifetimes=new Map<string,number>();
 const historyRequests=new Map<string,number>();
 const messageVersions=new Map<string,Map<string,number>>();
+const HISTORY_PAGE=50;
 const messageCreateVersions=new Map<string,Map<string,number>>();
 const aroundPending=new Map<string,AbortController>();
 const aroundLoaded=new Set<string>();
@@ -175,7 +179,7 @@ function preserveNewerReadState(group:GroupDM,current:GroupDM|undefined):GroupDM
 }
 
 export const useGroupDMStore = create<GroupDMState>((set, get) => ({
-  ownerId:getAuthSessionSnapshot().ownerId,authGeneration:getAuthSessionSnapshot().generation,groups: [], messages: {}, hasMoreAfterByGroup:{},scrollTarget:null,loading: false, error: null,uploadRecoveries:{},pendingSends:{},groupsReady:false,restoreStatus:"idle",restoreScope:null,restoreDeviceId:null,restoreBlocked:[],restoredQueue:{},
+  ownerId:getAuthSessionSnapshot().ownerId,authGeneration:getAuthSessionSnapshot().generation,groups: [], messages: {}, hasMoreByGroup:{},hasMoreAfterByGroup:{},scrollTarget:null,loading: false, error: null,uploadRecoveries:{},pendingSends:{},groupsReady:false,restoreStatus:"idle",restoreScope:null,restoreDeviceId:null,restoreBlocked:[],restoredQueue:{},
   restorePendingSends:async(force=false)=>{
     const account=captureAccount(),accountId=useAuthStore.getState().user?.id,deviceId=useE2EEStore.getState().localDeviceId;
     if(!accountId||!deviceId||!get().groupsReady||useE2EEStore.getState().initStatus!=="ready")return;
@@ -251,7 +255,7 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
       (useAuthStore.getState().user?.id??null)===ownerId&&useE2EEStore.getState().localDeviceId===deviceId;
     if(!isCurrent())return false;
     try{
-      const res = await api.listGroupDMMessages(groupId,undefined,50,{isCurrent,timeoutMs:15_000});
+      const res = await api.listGroupDMMessages(groupId,undefined,HISTORY_PAGE,{isCurrent,timeoutMs:15_000});
       if(!isCurrent())return false;
       if (!res.success || !res.data) { set({ error: res.error ?? "group_dm_messages_failed" }); return false; }
       const loaded = await decryptGroupDMMessages((res.data.messages ?? []).filter(m=>m.group_id===groupId),isCurrent,m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
@@ -259,6 +263,7 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
       const messages=loaded.filter(m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
       void registerSpamBatch(messages.map((message) => ({ ...message, content: message.content ?? null })), "group", groupId);
       if(!isCurrent())return false;
+      const hasMore=(res.data.messages??[]).length===HISTORY_PAGE;
       if(jump){
         const current=get().messages[groupId]??[];
         const created=messageCreateVersions.get(groupId);
@@ -266,9 +271,11 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
         const held=detachedWsMessages.get(groupId)??[];
         const tail=mergeUniqueGroupMessages(messages,liveAfterStart,held);
         detachedWsMessages.delete(groupId);aroundLoaded.delete(groupId);
-        set(state=>({messages:{...state.messages,[groupId]:tail},hasMoreAfterByGroup:{...state.hasMoreAfterByGroup,[groupId]:false},error:null}));
+        set(state=>({messages:{...state.messages,[groupId]:tail},hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:hasMore},hasMoreAfterByGroup:{...state.hasMoreAfterByGroup,[groupId]:false},error:null}));
       }else{
-        set((state) => ({ messages: { ...state.messages, [groupId]: mergeHistory(groupId,messages,state.messages[groupId]??[],started) } }));
+        set((state) => ({ messages: { ...state.messages, [groupId]: mergeHistory(groupId,messages,state.messages[groupId]??[],started) },
+          // Older pages read before are kept, and so is what is known about them.
+          hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:state.hasMoreByGroup[groupId]??hasMore} }));
       }
       return true;
     }catch{
@@ -317,12 +324,35 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
       aroundLoaded.add(groupId);
       void registerSpamBatch(fresh.map(message=>({...message,content:message.content??null})),"group",groupId);
       if(!isCurrent())return false;
-      set(state=>({messages:{...state.messages,[groupId]:visible},hasMoreAfterByGroup:{...state.hasMoreAfterByGroup,[groupId]:hasMoreAfter},error:null}));
+      set(state=>({messages:{...state.messages,[groupId]:visible},hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:Boolean(page.has_more)},hasMoreAfterByGroup:{...state.hasMoreAfterByGroup,[groupId]:hasMoreAfter},error:null}));
       return true;
     }catch{
       if(isCurrent())set({error:"group_dm_messages_failed"});
       return false;
     }finally{if(aroundPending.get(groupId)===controller){pendingAroundUpdates.delete(groupId);release()}}
+  },
+  fetchOlderMessages: async groupId => {
+    const first=get().messages[groupId]?.[0]?.id,groupCurrent=captureGroup(groupId),started=messageClock;
+    const deviceId=useE2EEStore.getState().localDeviceId;
+    // A jump in the meantime shows other messages, to which this page does not belong.
+    const isCurrent=()=>groupCurrent()&&useE2EEStore.getState().localDeviceId===deviceId&&get().messages[groupId]?.[0]?.id===first;
+    if(!first||!get().hasMoreByGroup[groupId]||!isCurrent())return false;
+    try{
+      const res=await api.listGroupDMMessages(groupId,first,HISTORY_PAGE,{isCurrent,timeoutMs:15_000});
+      if(!isCurrent())return false;
+      if(!res.success||!res.data){set({error:res.error??"group_dm_messages_failed"});return false}
+      const raw=res.data.messages??[];
+      const older=await decryptGroupDMMessages(raw.filter(m=>m.group_id===groupId),isCurrent,m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
+      if(!isCurrent())return false;
+      void registerSpamBatch(older.map(message=>({...message,content:message.content??null})),"group",groupId);
+      if(!isCurrent())return false;
+      set(state=>({messages:{...state.messages,[groupId]:mergeHistory(groupId,older,state.messages[groupId]??[],started)},
+        hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:raw.length===HISTORY_PAGE},error:null}));
+      return true;
+    }catch{
+      if(isCurrent())set({error:"group_dm_messages_failed"});
+      return false;
+    }
   },
   jumpToPresent: groupId => {
     if(!get().hasMoreAfterByGroup[groupId])return;
@@ -341,6 +371,7 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
   searchMessages: async (groupId, query) => {
     const isCurrent=captureGroup(groupId),started=messageClock;if(!isCurrent())return [];
     let before: string | undefined;
+    let complete=false;
     let all: GroupDMMessage[] = [];
     for (let page = 0; page < 100; page += 1) {
       const res = await api.listGroupDMMessages(groupId, before, 100,{isCurrent,timeoutMs:15_000});
@@ -349,6 +380,7 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
       const decrypted = await decryptGroupDMMessages((res.data.messages ?? []).filter(m=>m.group_id===groupId),isCurrent,m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
       if(!isCurrent())return [];
       all = [...decrypted, ...all];
+      complete=(res.data.messages??[]).length<100;
       if (decrypted.length < 100) break;
       before = decrypted[0]?.id;
       if (!before) break;
@@ -356,7 +388,8 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
     const unique = mergeUniqueGroupMessages(all).filter(m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
     void registerSpamBatch(unique.map((message) => ({ ...message, content: message.content ?? null })), "group", groupId);
     if(!isCurrent())return [];
-    set((state) => ({messages:{...state.messages,[groupId]:mergeHistory(groupId,unique,state.messages[groupId]??[],started)}}));
+    set((state) => ({messages:{...state.messages,[groupId]:mergeHistory(groupId,unique,state.messages[groupId]??[],started)},
+      ...(complete?{hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:false}}:{})}));
     const normalized = query.trim().toLocaleLowerCase();
     return normalized ? unique.filter((message) => (message.content ?? "").toLocaleLowerCase().includes(normalized)) : unique;
   },
@@ -690,7 +723,7 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
   handleDelete: (groupId) => {
     groupProjectionVersions.set(groupId,++groupProjectionClock);
     groupLifetimes.set(groupId,(groupLifetimes.get(groupId)??0)+1);messageVersions.delete(groupId);messageCreateVersions.delete(groupId);historyRequests.delete(groupId);aroundPending.get(groupId)?.abort();aroundPending.delete(groupId);aroundLoaded.delete(groupId);detachedWsMessages.delete(groupId);pendingAroundUpdates.delete(groupId);
-    set((state) => { const messages = { ...state.messages },hasMoreAfterByGroup={...state.hasMoreAfterByGroup},uploadRecoveries={...state.uploadRecoveries},pendingSends={...state.pendingSends},restoredQueue={...state.restoredQueue}; delete messages[groupId];delete hasMoreAfterByGroup[groupId];delete uploadRecoveries[groupId];delete pendingSends[groupId];delete restoredQueue[groupId]; return { groups: state.groups.filter((item) => item.id !== groupId), messages,hasMoreAfterByGroup,scrollTarget:state.scrollTarget?.groupId===groupId?null:state.scrollTarget,uploadRecoveries,pendingSends,restoredQueue }; });
+    set((state) => { const messages = { ...state.messages },hasMoreByGroup={...state.hasMoreByGroup},hasMoreAfterByGroup={...state.hasMoreAfterByGroup},uploadRecoveries={...state.uploadRecoveries},pendingSends={...state.pendingSends},restoredQueue={...state.restoredQueue}; delete messages[groupId];delete hasMoreByGroup[groupId];delete hasMoreAfterByGroup[groupId];delete uploadRecoveries[groupId];delete pendingSends[groupId];delete restoredQueue[groupId]; return { groups: state.groups.filter((item) => item.id !== groupId), messages,hasMoreByGroup,hasMoreAfterByGroup,scrollTarget:state.scrollTarget?.groupId===groupId?null:state.scrollTarget,uploadRecoveries,pendingSends,restoredQueue }; });
   },
   handleMessage: async (message):Promise<GroupMessageAcceptance> => {
     const rejected={status:"rejected"} as const;
@@ -757,7 +790,7 @@ function resetGroupAuthScope(){
   if(current.ownerId===ownerId&&current.authGeneration===generation)return;
   accountEpoch++;listRequest++;groupProjectionClock=0;groupProjectionVersions.clear();restoreRequest++;retiredSends.clear();readRequests.clear();historyRequests.clear();messageVersions.clear();messageCreateVersions.clear();groupLifetimes.clear();pendingCreates.clear();preparingSends.clear();recoverySendOrigins.clear();aroundPending.forEach(controller=>controller.abort());aroundPending.clear();aroundLoaded.clear();detachedWsMessages.clear();pendingAroundUpdates.clear();
   useComposerDraftStore.getState().reset();
-  useGroupDMStore.setState({ownerId,authGeneration:generation,groups:[],messages:{},hasMoreAfterByGroup:{},scrollTarget:null,loading:false,error:null,uploadRecoveries:{},pendingSends:{},groupsReady:false,restoreStatus:"idle",restoreScope:null,restoreDeviceId:null,restoreBlocked:[],restoredQueue:{}});
+  useGroupDMStore.setState({ownerId,authGeneration:generation,groups:[],messages:{},hasMoreByGroup:{},hasMoreAfterByGroup:{},scrollTarget:null,loading:false,error:null,uploadRecoveries:{},pendingSends:{},groupsReady:false,restoreStatus:"idle",restoreScope:null,restoreDeviceId:null,restoreBlocked:[],restoredQueue:{}});
 }
 resetGroupAuthScope();
 subscribeAuthOwnerChanges(resetGroupAuthScope);

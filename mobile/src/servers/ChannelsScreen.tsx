@@ -16,7 +16,7 @@ import { ConnectionBanner } from '../ui/ConnectionBanner';
 import { Avatar } from '../ui/Avatar';
 import { Badge, Button, IconButton } from '../ui/controls';
 import { Icon } from '../ui/Icon';
-import { radius, space, target, type, themed } from '../ui/theme';
+import { radius, space, type, themed } from '../ui/theme';
 import { CategoryMenu, ChannelMenu } from './ChannelMenu';
 import { ChannelRow, useVoicePeople } from './ChannelRow';
 import { QuickSwitcher } from './QuickSwitcher';
@@ -286,7 +286,7 @@ const useStyles = themed((theme) => ({
   none: { padding: space[4], gap: space[3] },
   channels: { paddingHorizontal: space[2], paddingBottom: space[4] },
   category: {
-    minHeight: target.touch,
+    minHeight: theme.row(48),
     flexDirection: 'row',
     alignItems: 'center',
     gap: space[1],

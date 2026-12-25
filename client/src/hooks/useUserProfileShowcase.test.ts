@@ -7,7 +7,7 @@ vi.mock("../api/profile", () => ({ getUserProfileShowcase: vi.fn() }));
 import { getUserProfileShowcase } from "../api/profile";
 import { setTokens } from "../api/client";
 import { publishAuthOwnerChange } from "../api/authSessionEvents";
-import { useUserProfileShowcase } from "./useUserProfileShowcase";
+import { useProfileShowcase, useUserProfileShowcase } from "./useUserProfileShowcase";
 
 const mockGet = vi.mocked(getUserProfileShowcase);
 type Res = Awaited<ReturnType<typeof getUserProfileShowcase>>;
@@ -82,5 +82,15 @@ describe("useUserProfileShowcase", () => {
     expect(hookResult.current).toBeNull();
     after.resolve(result(2));
     await waitFor(() => expect(hookResult.current?.version).toBe(2));
+  });
+
+  it("tells loading, a failure and an empty answer apart, and loads again on request", async () => {
+    mockGet.mockResolvedValueOnce({ success: false } as Res).mockResolvedValueOnce({ success: true } as Res);
+    const { result: hookResult } = renderHook(() => useProfileShowcase("target", null));
+    expect(hookResult.current).toMatchObject({ value: null, loading: true, failed: false });
+    await waitFor(() => expect(hookResult.current).toMatchObject({ loading: false, failed: true }));
+    act(() => hookResult.current.retry());
+    expect(hookResult.current).toMatchObject({ loading: true, failed: false });
+    await waitFor(() => expect(hookResult.current).toMatchObject({ value: null, loading: false, failed: false }));
   });
 });

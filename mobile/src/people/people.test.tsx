@@ -1,6 +1,7 @@
-import { Linking } from 'react-native';
+import { Linking, StyleSheet } from 'react-native';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-native';
 import { launchImageLibrary } from 'react-native-image-picker';
+import { useAccessibilityStore } from '../../../client/src/stores/accessibilityStore';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useBadgeStore } from '../../../client/src/stores/badgeStore';
 import { useBlockStore } from '../../../client/src/stores/blockStore';
@@ -207,6 +208,21 @@ describe('a profile', () => {
     expect(await screen.findByText('Kahve ve kod')).toBeTruthy();
   });
 
+  it('plays a moving banner, but keeps it still for whoever wants less motion', async () => {
+    server.answers['GET /users/u2/profile'] = {
+      ...profile(),
+      banner_url: '/api/uploads/b.png',
+      banner_animated_url: '/api/uploads/b.gif',
+    };
+    await signIn();
+    await go('Profile', { userId: 'u2' });
+    const banner = await screen.findByTestId('banner-picture');
+    expect(banner.props.source.uri).toMatch(/b\.gif$/);
+    await act(async () => useAccessibilityStore.setState({ reduceMotion: true }));
+    expect(screen.getByTestId('banner-picture').props.source.uri).toMatch(/b\.png$/);
+    await act(async () => useAccessibilityStore.setState({ reduceMotion: false }));
+  });
+
   it('shows board, activity and wishlist, and opens only web links', async () => {
     const open = jest.spyOn(Linking, 'openURL').mockResolvedValue();
     server.answers['GET /users/u2/profile-showcase'] = showcase({
@@ -234,6 +250,14 @@ describe('a profile', () => {
     expect(open).not.toHaveBeenCalled();
     await press('link-l1');
     expect(open).toHaveBeenCalledWith('https://example.org');
+    const underline = (id: string) =>
+      StyleSheet.flatten(within(screen.getByTestId(id)).getByText(/:\/\//).props.style)
+        .textDecorationLine;
+    expect(underline('link-l1')).toBeUndefined();
+    await act(async () => useAccessibilityStore.setState({ alwaysUnderlineLinks: true }));
+    expect(underline('link-l1')).toBe('underline');
+    expect(underline('link-l2')).toBeUndefined();
+    await act(async () => useAccessibilityStore.setState({ alwaysUnderlineLinks: false }));
     await press('widget-w5');
     expect(open).toHaveBeenLastCalledWith('https://example.org/go');
     await press('profile-tab-wishlist');
@@ -551,13 +575,35 @@ describe('friends', () => {
     await press('friends-add');
     await type('add-friend-name', 'berk ');
     await press('add-friend-send');
-    expect(await screen.findByText(/İstek gönderilemedi|could not be sent/)).toBeTruthy();
+    expect(await screen.findByText(/kullanıcı yok|no user with/)).toBeTruthy();
     server.answers['POST /friends/requests'] = friendship('f1', 'u2', 'berk', {
       status: 'pending',
     });
     await press('add-friend-send');
     await waitFor(() => expect(screen.getByTestId('add-friend-name').props.value).toBe(''));
     expect(body('POST', '/friends/requests')).toEqual({ username: 'berk' });
+  });
+
+  it('says when requests or blocked people cannot be loaded, and why a request is refused', async () => {
+    let broken = true;
+    const answers = { incoming: [], outgoing: [] };
+    server.answers['GET /friends/requests'] = () => (broken ? [500, 'down'] : [200, answers]);
+    server.answers['GET /users/blocked'] = () => (broken ? [500, 'down'] : [200, []]);
+    server.answers['POST /friends/requests'] = () => [403, 'no'];
+    await signIn();
+    await go('Friends');
+    for (const tab of ['pending', 'blocked']) {
+      broken = true;
+      await press(`friends-tab-${tab}`);
+      await screen.findByTestId('retry');
+      broken = false;
+      await press('retry');
+      await waitFor(() => expect(screen.queryByTestId('retry')).toBeNull());
+    }
+    await press('friends-add');
+    await type('add-friend-name', 'berk');
+    await press('add-friend-send');
+    expect(await screen.findByText(/kabul etmiyor|does not accept/)).toBeTruthy();
   });
 
   it('shows blocked people and lets them go', async () => {

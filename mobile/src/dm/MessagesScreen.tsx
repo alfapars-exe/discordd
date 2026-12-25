@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
-import { useGroupSendRestoration } from '../../../client/src/hooks/useGroupSendRestoration';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useDMStore } from '../../../client/src/stores/dmStore';
 import { useGroupDMStore } from '../../../client/src/stores/groupDMStore';
@@ -35,7 +34,6 @@ export function MessagesScreen() {
   const [query, setQuery] = useState('');
   const [failed, setFailed] = useState(false);
   const [menu, setMenu] = useState<{ item: Item; open: boolean }>();
-  useGroupSendRestoration();
 
   const load = useCallback(async () => setFailed(!(await fetchChannels())), [fetchChannels]);
   useEffect(() => void load(), [load]);

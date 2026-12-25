@@ -26,6 +26,9 @@ zeroize = { version = "1", features = ["serde"] }
 jni = "0.22"
 
 # The tests derive real backup keys.
+[profile.dev]
+opt-level = 3
+
 [profile.dev.package."*"]
 opt-level = 3
 

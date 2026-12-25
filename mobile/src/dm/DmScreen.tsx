@@ -17,6 +17,7 @@ import { useSocket } from '../Session';
 import { Button, IconButton } from '../ui/controls';
 import { ListState } from '../ui/ListState';
 import { themed } from '../ui/theme';
+import { CallButtons } from '../voice/CallButtons';
 import { Banner } from './Banner';
 import { changeDm, dmName, isNotes, toastError, useDm } from './dms';
 import { TRUST_TEXT, useTrustAlert } from './trust';
@@ -70,7 +71,7 @@ function HeaderActions({ channelId, notes }: { channelId: string; notes: boolean
   const navigation = useNavigation();
   return (
     <View style={styles.actions}>
-      {/* VOICE AGENT: the call buttons of a direct conversation go here, but not for `notes`. */}
+      {!notes && <CallButtons channelId={channelId} />}
       {!notes && (
         <IconButton
           icon="search"

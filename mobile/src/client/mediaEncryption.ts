@@ -168,6 +168,11 @@ class RoomEncryption extends Emitter implements BaseE2EEManager {
   }
 
   private encrypt(sender: RTCRtpSender, track: LocalTrack) {
+    // Nothing may be sent without a cryptor, not even until the room hangs up.
+    const refuse = (error: unknown) => {
+      track.mediaStreamTrack.enabled = false;
+      this.fail(error);
+    };
     try {
       const cryptor = RTCFrameCryptorFactory.createFrameCryptorForRtpSender(
         this.room!.localParticipant.identity,
@@ -180,14 +185,12 @@ class RoomEncryption extends Emitter implements BaseE2EEManager {
         if (failed(state)) this.fail(new Error('Media encryption failed'));
       });
       // Native calls run in this order, ahead of the coming negotiation.
-      cryptor.setKeyIndex(this.keys.index).catch(this.fail);
+      cryptor.setKeyIndex(this.keys.index).catch(refuse);
       cryptor.setEnabled(true).then((enabled) => {
-        if (!enabled) this.fail(new Error('Media encryption did not start'));
-      }, this.fail);
+        if (!enabled) refuse(new Error('Media encryption did not start'));
+      }, refuse);
     } catch (error) {
-      // Nothing may be sent without a cryptor.
-      track.mediaStreamTrack.enabled = false;
-      this.fail(error);
+      refuse(error);
       throw error;
     }
   }

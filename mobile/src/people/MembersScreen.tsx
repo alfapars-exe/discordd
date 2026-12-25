@@ -11,7 +11,7 @@ import { lastSeenLabel } from '../../../client/src/utils/dateFormat';
 import type { Routes } from '../routes';
 import { Field } from '../ui/controls';
 import { Icon } from '../ui/Icon';
-import { space, target, themed } from '../ui/theme';
+import { space, themed } from '../ui/theme';
 import { useLoadedMembers } from './access';
 import { Note, PersonRow } from './Person';
 import { memberName, matches } from './names';
@@ -159,7 +159,7 @@ const useStyles = themed((theme) => ({
   screen: { flex: 1, backgroundColor: theme.background },
   search: { padding: space[4] },
   heading: {
-    minHeight: target.touch,
+    minHeight: theme.row(48),
     flexDirection: 'row',
     alignItems: 'center',
     gap: space[2],

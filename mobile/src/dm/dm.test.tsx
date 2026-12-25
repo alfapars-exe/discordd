@@ -1,6 +1,7 @@
-import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-native';
 import { useDMStore } from '../../../client/src/stores/dmStore';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
+import { cacheDecryptedMessage } from '../client/crypto/keyStorage';
 import { push, sent, server, user, type Call } from '../../test/app';
 import {
   berk,
@@ -205,7 +206,7 @@ describe('pins and search', () => {
         : [200, { messages: [dmMessage('m0', 'd2', 'eski söz')], total_count: 1 }];
     await openTalk('d2');
     await press('open-search');
-    await type('message-search', 'söz');
+    await type('search', 'söz');
     await screen.findByTestId('retry');
     broken = false;
     await press('retry');
@@ -213,15 +214,32 @@ describe('pins and search', () => {
     expect(sent('GET', '/dms/d2/search').at(-1)!.path).toContain('q=s%C3%B6z');
   });
 
-  it('never tells the server what is looked for in an encrypted conversation', async () => {
+  it('finds all it has read of an encrypted conversation, without telling the server', async () => {
     one({ e2ee_enabled: true });
     await openTalk('d2');
-    await screen.findByText('merhaba');
+    await waitFor(() => expect(useE2EEStore.getState().initStatus).toBe('ready'));
+    const keep = (messageId: string, dmChannelId: string, senderUserId: string) =>
+      cacheDecryptedMessage({
+        messageId,
+        channelId: '',
+        dmChannelId,
+        senderUserId,
+        content: 'Deniz kenarı',
+        timestamp: 1000,
+      });
+    await keep('old', 'd2', 'u2');
+    await keep('mine', 'd2', 'u1');
+    await keep('elsewhere', 'd9', 'u2');
     await press('open-search');
-    await type('message-search', 'MERHABA');
-    expect(await screen.findByTestId('found-m1')).toBeTruthy();
-    await type('message-search', 'yok');
-    expect(screen.queryByTestId('found-m1')).toBeNull();
-    expect(sent('GET', '/dms/d2/search')).toHaveLength(0);
+    await type('search', 'deniz');
+    expect(await screen.findByTestId('found-old')).toBeTruthy();
+    expect(within(screen.getByTestId('found-mine')).getByText('Ada')).toBeTruthy();
+    expect(screen.queryByTestId('found-elsewhere')).toBeNull();
+    await push('dm_message_delete', { id: 'old', dm_channel_id: 'd2' });
+    await waitFor(() => expect(screen.queryByTestId('found-old')).toBeNull());
+    await type('search', 'deni');
+    expect(await screen.findByText(text('chat:searchResultCount', { count: 1 }))).toBeTruthy();
+    expect(screen.queryByTestId('found-old')).toBeNull();
+    expect(server.calls.some((call) => /deni/i.test(call.path + call.body))).toBe(false);
   });
 });

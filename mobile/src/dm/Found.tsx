@@ -11,18 +11,22 @@ export type FoundMessage = {
   user_id: string;
   content: string | null;
   created_at: string;
-  encryption_version: number;
+  encryption_version?: number;
   attachments?: { filename: string }[];
 };
 type Writer = { username: string; display_name?: string | null; avatar_url?: string | null };
 
 /** One message outside its conversation, among the pins or what a search found. */
 export function Found({
+  kind,
+  channelId,
   message,
   writer,
   end,
   onPress,
 }: {
+  kind: 'dm' | 'group';
+  channelId: string;
   message: FoundMessage;
   writer: Writer | null | undefined;
   end?: ReactNode;
@@ -52,7 +56,8 @@ export function Found({
             })}
           </Text>
           <Preview
-            kind="dm"
+            kind={kind}
+            channelId={channelId}
             message={message}
             text={locked ? t('encryptedMessageUnavailable') : message.content || files || ''}
             numberOfLines={3}

@@ -1,5 +1,5 @@
 /* eslint-disable no-bitwise -- permissions are bits */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
@@ -9,6 +9,7 @@ import type { Role } from '../../../client/src/types';
 import { hasPermission, Permissions } from '../../../client/src/utils/permissions';
 import type { Routes } from '../routes';
 import { Button, Field, Heading, IconButton, Row, SwitchRow } from '../ui/controls';
+import { Icon } from '../ui/Icon';
 import { Page } from '../ui/Screen';
 import { radius, space, target, themed } from '../ui/theme';
 import { Menu } from '../ui/Menu';
@@ -72,6 +73,15 @@ export function RolesSection({ serverId }: { serverId: string }) {
   const [moving, setMoving] = useState<Role | null>(null);
   const [asked, setAsked] = useState(false);
   const movable = roles.filter((r) => !r.is_owner && !r.is_default && r.position < rank);
+  const movableIds = movable.map((role) => role.id);
+  const [dragged, setDragged] = useState<string[]>();
+  const drag = useRef({ from: 0, y: 0, height: 1 });
+  const shown = dragged
+    ? roles.map((role) => {
+        const id = dragged[movableIds.indexOf(role.id)];
+        return roles.find((one) => one.id === id) ?? role;
+      })
+    : roles;
   const store = useRoleStore.getState();
   useEffect(() => {
     void useRoleStore
@@ -88,26 +98,32 @@ export function RolesSection({ serverId }: { serverId: string }) {
     const roleId = useRoleStore.getState().selectedRoleId;
     if (ok && roleId) navigation.navigate('RoleSettings', { serverId, roleId });
   };
+  const reorder = async (ids: string[]) => {
+    // 1 is the default role's; the highest number is the highest role.
+    const order = ids.map((id, index) => ({ id, position: 2 + ids.length - 1 - index }));
+    const ok = await store.reorderRoles(order);
+    if (!ok) tell(false, '', t('roleReorderError'));
+    return ok;
+  };
+  const dragTo = (id: string, y: number) => {
+    const { from, y: start, height } = drag.current;
+    const rest = movableIds.filter((one) => one !== id);
+    const to = Math.min(rest.length, Math.max(0, from + Math.round((y - start) / height)));
+    setDragged([...rest.slice(0, to), id, ...rest.slice(to)]);
+  };
+  const drop = async () => {
+    if (dragged && dragged.join() !== movableIds.join()) await reorder(dragged);
+    setDragged(undefined);
+  };
   const move = (step: 1 | -1, testID: string, title: string) => {
-    const ids =
-      moving &&
-      neighbour(
-        movable.map((role) => role.id),
-        moving.id,
-        step,
-      );
+    const ids = moving && neighbour(movableIds, moving.id, step);
     return {
       title,
       testID,
       keepOpen: true,
       disabled: !ids,
       onPress: async () => {
-        if (!ids) return;
-        // 1 is the default role's; the highest number is the highest role.
-        const order = ids.map((id, index) => ({ id, position: 2 + ids.length - 1 - index }));
-        if (await store.reorderRoles(order)) return;
-        setMoving(null);
-        tell(false, '', t('roleReorderError'));
+        if (ids && !(await reorder(ids))) setMoving(null);
       },
     };
   };
@@ -128,8 +144,14 @@ export function RolesSection({ serverId }: { serverId: string }) {
         ) : (
           <Notice busy />
         ))}
-      {roles.map((role) => (
-        <View key={role.id} style={styles.line}>
+      {shown.map((role) => (
+        <View
+          key={role.id}
+          onLayout={({ nativeEvent }) => {
+            drag.current.height = nativeEvent.layout.height;
+          }}
+          style={styles.line}
+        >
           <View style={styles.grow}>
             <Row
               title={role.name}
@@ -139,12 +161,33 @@ export function RolesSection({ serverId }: { serverId: string }) {
             />
           </View>
           {canManage && movable.length > 1 && movable.includes(role) && (
-            <IconButton
-              icon="more"
-              label={`${role.name}, ${t('common:menu')}`}
-              onPress={() => setMoving(role)}
-              testID={`more-${role.name}`}
-            />
+            <>
+              <IconButton
+                icon="more"
+                label={`${role.name}, ${t('common:menu')}`}
+                onPress={() => setMoving(role)}
+                testID={`more-${role.name}`}
+              />
+              {/* Screen readers have the menu beside it. */}
+              <View
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                onStartShouldSetResponder={() => true}
+                onResponderTerminationRequest={() => false}
+                onResponderGrant={({ nativeEvent }) => {
+                  drag.current.from = movableIds.indexOf(role.id);
+                  drag.current.y = nativeEvent.pageY;
+                  return true; // keeps Android from scrolling the page instead
+                }}
+                onResponderMove={({ nativeEvent }) => dragTo(role.id, nativeEvent.pageY)}
+                onResponderRelease={() => void drop()}
+                onResponderTerminate={() => setDragged(undefined)}
+                style={styles.grip}
+                testID={`drag-${role.name}`}
+              >
+                <Icon name="grip" />
+              </View>
+            </>
           )}
         </View>
       ))}
@@ -328,6 +371,12 @@ const useStyles = themed((theme) => ({
   form: { padding: space[4], gap: space[3] },
   line: { flexDirection: 'row', alignItems: 'center' },
   grow: { flex: 1 },
+  grip: {
+    width: target.touch,
+    height: target.touch,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   dot: { width: 16, height: 16, borderRadius: 8 },
   hint: { padding: space[4], paddingBottom: 0, color: theme.warning },
   colors: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: space[3] },

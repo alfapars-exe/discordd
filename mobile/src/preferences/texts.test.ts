@@ -44,6 +44,9 @@ const settings = [
   ...each('', 'allowFriendsToJoinGame allowVoiceParticipantsToJoinGame'),
   ...each('linkedGames.', 'authorize authorizeConfirm revoke revokeConfirm'),
   ...each('', 'sessions.factorRequired mfa.invalid mfa.rateLimited'),
+  ...each('capabilities.', 'media screen systemAudio output notifications startup tray').concat(
+    each('capabilities.', 'globalShortcuts systemHelper'),
+  ),
   ...each('feedbackType_', 'bug suggestion question other'),
   ...each('feedbackStatus_', 'open in_progress resolved closed'),
 ];

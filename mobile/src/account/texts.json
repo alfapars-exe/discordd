@@ -16,7 +16,8 @@
     "linkRule": "Bağlantı http:// veya https:// ile başlayan geçerli bir adres olmalı.",
     "linkLabelRule": "Bağlantıya bir ad ver.",
     "cosmeticsNotLoaded": "Süsler yüklenemedi.",
-    "notUnblocked": "Engel kaldırılamadı."
+    "notUnblocked": "Engel kaldırılamadı.",
+    "devicesError": "Cihazların yüklenemedi."
   },
   "en": {
     "serverSilent": "The server is not responding. Try again in a few minutes.",
@@ -35,6 +36,7 @@
     "linkRule": "The link must be a valid address that starts with http:// or https://.",
     "linkLabelRule": "Give the link a name.",
     "cosmeticsNotLoaded": "Could not load the cosmetics.",
-    "notUnblocked": "Could not unblock this person."
+    "notUnblocked": "Could not unblock this person.",
+    "devicesError": "Your devices could not be loaded."
   }
 }

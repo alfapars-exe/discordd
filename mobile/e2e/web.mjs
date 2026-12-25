@@ -6,7 +6,11 @@ const { chromium } = createRequire(new URL('../../e2e/package.json', import.meta
 );
 
 export async function openWeb({ username, password, server, channel }) {
-  const browser = await chromium.launch({ channel: 'chrome' });
+  // Its camera is a green picture with a moving shape, its microphone beeps.
+  const browser = await chromium.launch({
+    channel: 'chrome',
+    args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'],
+  });
   const page = await browser.newPage();
   page.setDefaultTimeout(60_000);
   await page.addInitScript(() => localStorage.setItem('language', 'en'));
@@ -61,6 +65,36 @@ export async function openWeb({ username, password, server, channel }) {
       const message = new RegExp(`^\\s*${words}\\s*(\\d{1,2}:\\d{2}.*)?$`, 'u');
       return page.locator('.messages-scroll').getByText(message).waitFor();
     },
+    async joinVoice(name) {
+      await page.getByTitle(`${name} — Join Voice`, { exact: true }).click();
+      const join = page.getByRole('button', { name: 'Join Voice', exact: true });
+      const joined = page.getByRole('button', { name: 'Turn camera on' }).first();
+      await join.or(joined).first().waitFor();
+      if (await join.isVisible()) await join.click();
+      await joined.waitFor();
+    },
+    camera: (on) =>
+      page
+        .getByRole('button', { name: `Turn camera ${on ? 'on' : 'off'}` })
+        .first()
+        .click(),
+    /** Waits until a video is drawn that has more in it than one colour. */
+    seesVideo: () =>
+      page.waitForFunction(
+        () =>
+          [...document.querySelectorAll('video')].some((video) => {
+            if (!video.videoWidth) return false;
+            const canvas = new OffscreenCanvas(32, 32).getContext('2d');
+            canvas.drawImage(video, 0, 0, 32, 32);
+            const { data } = canvas.getImageData(0, 0, 32, 32);
+            const light = [];
+            for (let at = 0; at < data.length; at += 4)
+              light.push(data[at] + data[at + 1] + data[at + 2]);
+            return Math.max(...light) - Math.min(...light) > 60;
+          }),
+        undefined,
+        { polling: 500 },
+      ),
     screenshot: (path) => page.screenshot({ path }),
     close: () => browser.close(),
   };
