@@ -51,8 +51,9 @@ export function describe(message: ChatMessage, file: ChatAttachment, index: numb
   return { file, encrypted, name: file.filename, type };
 }
 
-/** Pictures and videos wait for the reader's media settings. */
-export const isVisual = ({ type }: Shown) => /^(image|video)\//.test(type);
+/** What its sender calls a picture or a video waits for the reader's media settings. */
+export const isVisual = ({ type, secret }: Shown) =>
+  /^(image|video)\//.test(secret?.mimeType ?? type);
 
 type Props = {
   message: ChatMessage;

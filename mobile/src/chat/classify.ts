@@ -66,12 +66,13 @@ function canLookAt({ url, mimeType, size, fileMeta }: LocalMediaInput): boolean 
 
 async function fetched({ url, mimeType, fileMeta }: LocalMediaInput, signal: AbortSignal) {
   const mime = fileMeta?.mimeType ?? mimeType;
-  if (fileMeta) {
-    const file = await decryptFile(url, fileMeta, { signal, maxBytes: LIMIT + 16 });
-    return { path: await pathOfFile(file), mime };
-  }
   // An iPhone tells the format of a video by the name of its file.
   const name = localVideoMime(mime)?.replace('/', '.') ?? 'picture';
+  if (fileMeta) {
+    const about = { ...fileMeta, filename: name };
+    const file = await decryptFile(url, about, { signal, maxBytes: LIMIT + 16 });
+    return { path: await pathOfFile(file), mime };
+  }
   return { path: await download(url, name, { signal, maxBytes: LIMIT }), mime };
 }
 
