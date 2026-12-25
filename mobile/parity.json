@@ -60,7 +60,8 @@
       "done": "chat/flows.test.tsx: a message still on its way leaves the draft of another channel alone"
     },
     "p1.channel-header": {
-      "area": "servers"
+      "area": "servers",
+      "done": "chat/actions.test.tsx: the header leads to the topic, members, saved messages and channel options"
     },
     "p1.voice-binding": {
       "area": "voice",
