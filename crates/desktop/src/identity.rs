@@ -12,6 +12,8 @@ pub struct Identity {
     pub profile: PathBuf,
     pub cookies: PathBuf,
     pub settings: PathBuf,
+    /// The remembered login.
+    pub credentials: PathBuf,
     /// The client build.
     pub dist: PathBuf,
     /// Test runs only: a file that receives what the shell would have done
@@ -56,6 +58,7 @@ impl Identity {
         Ok(Self {
             profile: local.join("WebView2"),
             cookies: local.join("session.bin"),
+            credentials: local.join("credentials.bin"),
             settings: folder("APPDATA")?.join("app-settings.json"),
             dist,
             hooks: debug_env("HOOKS").map(PathBuf::from),

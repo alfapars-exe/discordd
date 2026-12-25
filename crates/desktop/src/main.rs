@@ -6,6 +6,7 @@ mod assets;
 mod bounds;
 mod commands;
 mod cookies;
+mod credentials;
 mod dpapi;
 mod files;
 mod identity;
@@ -211,6 +212,10 @@ fn main() {
             commands::get_display_info,
             commands::reserve_api_request,
             commands::cancel_api_request,
+            credentials::save_credentials,
+            credentials::load_credentials,
+            credentials::login_with_saved_credentials,
+            credentials::clear_credentials,
         ])
         .setup(move |app| {
             let app = app.handle().clone();

@@ -155,10 +155,12 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
     onPTTGlobalUp: missingEvent,
     removePTTListeners: ignore,
 
-    saveCredentials: missing("saveCredentials"),
-    loadCredentials: missing("loadCredentials"),
-    loginWithSavedCredentials: missing("loginWithSavedCredentials"),
-    clearCredentials: missing("clearCredentials"),
+    saveCredentials: (username, password, origin) =>
+      call("save_credentials", { username: username ?? null, password: password ?? null, origin: origin ?? null }),
+    loadCredentials: () => call("load_credentials"),
+    loginWithSavedCredentials: (origin) =>
+      call("login_with_saved_credentials", { origin: origin ?? null }),
+    clearCredentials: () => call("clear_credentials"),
   };
 }
 

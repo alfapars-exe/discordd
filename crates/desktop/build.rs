@@ -16,6 +16,10 @@ const COMMANDS: &[&str] = &[
     "get_display_info",
     "reserve_api_request",
     "cancel_api_request",
+    "save_credentials",
+    "load_credentials",
+    "login_with_saved_credentials",
+    "clear_credentials",
 ];
 
 fn main() {

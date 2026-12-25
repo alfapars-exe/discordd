@@ -156,6 +156,49 @@ fn controller(env: &ICoreWebView2Environment) -> Result<ICoreWebView2Controller>
     wait_with_pump(rx).map_err(|_| windows_core::Error::from(E_UNEXPECTED))?
 }
 
+/// Runs `work` with the window's WebView2 on the main thread.
+pub async fn with_core<T: Send + 'static>(
+    window: &WebviewWindow,
+    work: impl FnOnce(&ICoreWebView2) -> Result<T> + Send + 'static,
+) -> std::result::Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .with_webview(move |webview| {
+            // SAFETY: tauri runs this on the main thread.
+            let core = unsafe { webview.controller().CoreWebView2() };
+            let _ = tx.send(core.and_then(|core| work(&core)));
+        })
+        .map_err(|e| e.to_string())?;
+    let result = rx.await.map_err(|_| "the window is closed")?;
+    result.map_err(|e| e.to_string())
+}
+
+pub async fn user_agent(window: &WebviewWindow) -> std::result::Result<String, String> {
+    with_core(window, |core| {
+        // SAFETY: on the main thread.
+        unsafe {
+            let settings = core.Settings()?.cast::<ICoreWebView2Settings2>()?;
+            text(|out| settings.UserAgent(out))
+        }
+    })
+    .await
+}
+
+/// For an answer the page did not ask for with a request of its own.
+pub async fn mirror_cookies(
+    window: &WebviewWindow,
+    changes: Vec<Mirror>,
+) -> std::result::Result<(), String> {
+    with_core(window, move |core| {
+        // SAFETY: on the main thread.
+        unsafe {
+            let cookies = core.cast::<ICoreWebView2_2>()?.CookieManager()?;
+            changes.iter().try_for_each(|c| mirror(&cookies, c))
+        }
+    })
+    .await
+}
+
 /// Reads a string that WebView2 allocates.
 fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> Result<String> {
     let mut value = PWSTR::null();

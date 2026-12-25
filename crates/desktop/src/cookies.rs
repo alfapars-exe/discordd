@@ -19,6 +19,7 @@ use crate::upstream::is_loopback;
 pub const MEDIA_COOKIE: &str = "hichat_media";
 pub const MEDIA_PATH: &str = "/api/uploads";
 
+const PURPOSE: &[u8] = b"hichat desktop cookie jar v1";
 const MAX_COOKIES: usize = 300;
 const MAX_COOKIE_BYTES: usize = 4096;
 
@@ -223,7 +224,7 @@ fn read(path: &Path) -> Result<Contents, String> {
         }
         Err(error) => return Err(error.to_string()),
     };
-    let plain = dpapi::unprotect(&sealed)?;
+    let plain = dpapi::unprotect(PURPOSE, &sealed)?;
     // Not the parser's message: it can quote the text.
     let cookies = serde_json::from_slice(&plain).map_err(|_| "unreadable content")?;
     Ok(Contents(cookies))
@@ -236,7 +237,7 @@ fn write(path: &Path, contents: &Contents, now: i64) -> Result<(), String> {
         .filter(|c| c.expires.is_some_and(|at| at > now))
         .collect();
     let plain = serde_json::to_vec(&lasting).map_err(|e| e.to_string())?;
-    write_atomic(path, &dpapi::protect(&plain)?).map_err(|e| e.to_string())
+    write_atomic(path, &dpapi::protect(PURPOSE, &plain)?).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
