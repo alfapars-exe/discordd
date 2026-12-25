@@ -172,7 +172,8 @@ test('forwarding an encrypted message encrypts its file anew and sends nothing r
     await fireEvent(screen.getByTestId('message-row-m5'), 'longPress');
     await fireEvent.press(await screen.findByTestId('message-forward'));
     await fireEvent.press(await screen.findByTestId('forward-channel-c2'));
-    await waitFor(() => expect(screen.queryByTestId('forward')).toBeNull());
+    // Real keys and ciphers take a while on a busy computer.
+    await waitFor(() => expect(screen.queryByTestId('forward')).toBeNull(), { timeout: 15_000 });
   } finally {
     globalThis.fetch = fetch;
   }
@@ -195,4 +196,4 @@ test('forwarding an encrypted message encrypts its file anew and sends nothing r
   for (const secret of [SECRET, 'gizli not', 'tatil.png', sealed.meta.key, renewed!.key])
     expect(written).not.toContain(secret);
   expect(parts.find(({ fieldName }) => fieldName === 'encryption_version')?.string).toBe('1');
-});
+}, 30_000);

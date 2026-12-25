@@ -126,9 +126,11 @@ test('frames move only on a profile, and plates are only behind the members of a
     animated_url: moving,
   };
   const plate = { v: 1, stops: ['#112233', '#445566'], angle: 90, pattern: 'grain' };
+  const effect = { v: 1, effect: 'glow', color: '#ffc94d' };
   const wears = (format: string, asset: object) => ({
     avatar_frame: { item_id: 'f', format, animated: true, asset },
     nameplate: { item_id: 'p', format: 'css', animated: false, asset: plate },
+    profile_effect: { item_id: 'e', format: 'css', animated: false, asset: effect },
   });
   const raster = wears('raster', animated);
   server.answers['GET /servers/s1/cosmetics'] = { users: { u2: raster } };
@@ -150,6 +152,7 @@ test('frames move only on a profile, and plates are only behind the members of a
 
   await fireEvent.press(screen.getByTestId('member-u2'));
   await screen.findByTestId('profile-name');
+  expect(screen.getByTestId('effect', { includeHiddenElements: true })).toBeTruthy();
   expect(pictures()).toContain(moving);
   await look({ reduceMotion: true });
   expect(pictures()).not.toContain(moving);

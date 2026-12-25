@@ -2,12 +2,14 @@ import { useCallback, useEffect, useState } from 'react';
 import { FlatList, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
+import { useUserCosmetics } from '../../../client/src/hooks/useUserCosmetics';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useDMStore } from '../../../client/src/stores/dmStore';
 import { useGroupDMStore } from '../../../client/src/stores/groupDMStore';
 import { useUIStore } from '../../../client/src/stores/uiStore';
 import type { DMChannelWithUser } from '../../../client/src/types';
 import type { GroupDM } from '../../../client/src/types/groupDM';
+import { FramedAvatar, Nameplate } from '../account/cosmetics/art';
 import { matches, memberName } from '../people/names';
 import { StatusDot } from '../people/Person';
 import { Avatar } from '../ui/Avatar';
@@ -170,20 +172,29 @@ function DmRow({ dm, onHold }: { dm: DMChannelWithUser; onHold: () => void }) {
   const status = useStatus(dm);
   const unread = useDMStore((s) => s.dmUnreadCounts[dm.id] ?? 0);
   const name = memberName(dm.other_user);
+  const worn = useUserCosmetics(dm.other_user.id, null);
   return (
     <View style={dm.is_muted && styles.quiet}>
       <Row
         title={name}
         detail={dm.status === 'pending' ? t('dmRequestWaiting') : undefined}
         start={
-          <View>
-            <Avatar name={name} url={dm.other_user.avatar_url} size={40} />
-            {!!status && (
-              <View style={styles.dot}>
-                <StatusDot status={status} />
-              </View>
-            )}
-          </View>
+          <>
+            {dm.status === 'accepted' && <Nameplate item={worn.nameplate} />}
+            <View>
+              <FramedAvatar
+                name={name}
+                url={dm.other_user.avatar_url}
+                size={40}
+                frame={worn.avatar_frame}
+              />
+              {!!status && (
+                <View style={styles.dot}>
+                  <StatusDot status={status} />
+                </View>
+              )}
+            </View>
+          </>
         }
         end={
           <View style={styles.end}>

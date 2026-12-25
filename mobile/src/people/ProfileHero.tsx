@@ -7,7 +7,7 @@ import { useUserCosmetics } from '../../../client/src/hooks/useUserCosmetics';
 import { themeOf } from '../../../client/src/utils/cosmetics';
 import { resolveAssetUrl } from '../../../client/src/utils/constants';
 import { formatDate } from '../../../client/src/utils/dateFormat';
-import { FramedAvatar, StyledName } from '../account/cosmetics/art';
+import { Effect, FramedAvatar, StyledName } from '../account/cosmetics/art';
 import { space, type, themed, useCustomColor } from '../ui/theme';
 import { BadgePill } from './Badges';
 import { Gradient } from './Gradient';
@@ -65,6 +65,7 @@ export function ProfileHero({ who, profile, status, badges, serverId }: Props) {
         ) : (
           look && <Gradient colors={look.gradient} angle={look.angle} />
         )}
+        <Effect item={worn.profile_effect} />
       </View>
       <View style={styles.picture}>
         <FramedAvatar

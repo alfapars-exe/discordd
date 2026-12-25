@@ -1,7 +1,9 @@
-import { act, screen, waitFor } from '@testing-library/react-native';
+import { act, screen, waitFor, within } from '@testing-library/react-native';
 import { useBlockStore } from '../../../client/src/stores/blockStore';
+import { useCosmeticsStore } from '../../../client/src/stores/cosmeticsStore';
 import { useDMStore } from '../../../client/src/stores/dmStore';
 import { useGroupDMStore } from '../../../client/src/stores/groupDMStore';
+import type { CosmeticSlots } from '../../../client/src/types/cosmetics';
 import { sent, server, signIn, user } from '../../test/app';
 import { navigation } from '../navigation';
 import {
@@ -48,6 +50,33 @@ describe('the list of conversations', () => {
     expect(screen.queryByTestId('group-g1')).toBeNull();
     await type('conversation-search', 'yok');
     expect(screen.getByText(text('common:noResults'))).toBeTruthy();
+  });
+
+  it('shows the frame and the plate a person wears, the plate only once accepted', async () => {
+    const wears = {
+      avatar_frame: {
+        item_id: 'f',
+        format: 'svg',
+        animated: true,
+        asset: { v: 1, frame: 'aurora' },
+      },
+      nameplate: {
+        item_id: 'p',
+        format: 'css',
+        animated: false,
+        asset: { v: 1, stops: ['#112233', '#445566'], angle: 90, pattern: 'none' },
+      },
+    } as CosmeticSlots;
+    conversations([dm('d2', berk), dm('d3', cem, { status: 'pending', initiated_by: 'u1' })]);
+    await openList();
+    await screen.findByTestId('dm-d3');
+    await act(async () => useCosmeticsStore.setState({ global: { u2: wears, u3: wears } }));
+    const accepted = within(screen.getByTestId('dm-d2'));
+    const waiting = within(screen.getByTestId('dm-d3'));
+    expect(accepted.getByTestId('frame')).toBeTruthy();
+    expect(accepted.getByTestId('nameplate')).toBeTruthy();
+    expect(waiting.getByTestId('frame')).toBeTruthy();
+    expect(waiting.queryByTestId('nameplate')).toBeNull();
   });
 
   it('keeps requests of others out of the list, behind a row to the inbox', async () => {
