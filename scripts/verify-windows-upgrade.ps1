@@ -3,7 +3,10 @@ param(
     [string] $CurrentInstaller,
 
     [Parameter(Mandatory = $true)]
-    [string] $PreviousVersion
+    [string] $PreviousVersion,
+
+    # The Tauri shell's installer, from scripts/build-tauri-installer.mjs.
+    [string] $TauriInstaller = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -188,3 +191,84 @@ Assert-InstalledVersion -InstallPath $installRoot -ExpectedVersion $PreviousVers
 node $probe $installedExe $testProfile rollback $profileMarker
 if ($LASTEXITCODE -ne 0) { throw 'Rolled-back renderer or profile continuity probe failed.' }
 Write-Host 'Windows rollback and profile continuity smoke test passed.'
+
+if ([string]::IsNullOrWhiteSpace($TauriInstaller)) { return }
+
+# --- From Electron to the Tauri shell ---------------------------------------
+# The way electron-updater does it: no /D=, so the installer has to find the
+# installed HiChat by itself.
+
+function Get-HiChatUninstallEntry {
+    Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
+        Get-ItemProperty |
+        Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'HiChat!*' }
+}
+
+function Get-HiChatShortcut {
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($folder in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) {
+        Get-ChildItem -LiteralPath $folder -Filter '*.lnk' -Recurse | ForEach-Object {
+            $target = $shell.CreateShortcut($_.FullName).TargetPath
+            if ([IO.Path]::GetFileName($target) -eq 'HiChat.exe') {
+                [pscustomobject]@{ Path = $_.FullName; Target = $target }
+            }
+        }
+    }
+}
+
+function Get-InstalledProcess {
+    param([Parameter(Mandatory = $true)][string] $ExePath)
+    Get-Process -Name 'HiChat' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ExePath }
+}
+
+$oldShortcuts = @(Get-HiChatShortcut | ForEach-Object Path | Sort-Object)
+if ($oldShortcuts.Count -eq 0) { throw 'The Electron version left no shortcut to compare with.' }
+
+# The program is started for a moment; it must not reach the real server.
+New-NetFirewallRule -DisplayName 'HiChat upgrade test' -Direction Outbound -Action Block -Program $installedExe | Out-Null
+
+$process = Start-Process -FilePath ([IO.Path]::GetFullPath($TauriInstaller)) `
+    -ArgumentList @('--updated', '/S', '--force-run') -PassThru -WindowStyle Hidden
+if (-not $process.WaitForExit(300000)) {
+    $process.Kill($true)
+    throw 'The Tauri installer exceeded the 300-second timeout.'
+}
+if ($process.ExitCode -ne 0) { throw "The Tauri installer exited with code $($process.ExitCode)." }
+
+try {
+    $started = $null
+    for ($attempt = 0; $attempt -lt 60 -and -not $started; $attempt++) {
+        Start-Sleep -Milliseconds 500
+        $started = Get-InstalledProcess -ExePath $installedExe
+    }
+    if (-not $started) { throw 'The Tauri installer did not start the new program.' }
+    Start-Sleep -Seconds 10
+    if (-not (Get-InstalledProcess -ExePath $installedExe)) { throw 'The new program ended by itself.' }
+} finally {
+    Get-InstalledProcess -ExePath $installedExe | Stop-Process -Force
+}
+Write-Host 'The new program was started and kept running.'
+
+$tauriVersion = (Get-Item -LiteralPath ([IO.Path]::GetFullPath($TauriInstaller))).VersionInfo.ProductVersion
+Assert-InstalledVersion -InstallPath $installRoot -ExpectedVersion $tauriVersion
+foreach ($file in @('client\dist\index.html', 'THIRD-PARTY-NOTICES.txt', 'LICENSE.txt')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $installRoot $file) -PathType Leaf)) { throw "Missing after the change: $file" }
+}
+foreach ($file in @('resources\app.asar', 'ffmpeg.dll', 'resources\native\audio-capture.exe')) {
+    if (Test-Path -LiteralPath (Join-Path $installRoot $file)) { throw "Left over from Electron: $file" }
+}
+$entries = @(Get-HiChatUninstallEntry)
+if ($entries.Count -ne 1) { throw "Expected one installed HiChat, found $($entries.Count)." }
+if ($entries[0].DisplayVersion -ne $tauriVersion) { throw "The uninstall entry says $($entries[0].DisplayVersion)." }
+$newShortcuts = @(Get-HiChatShortcut)
+if (Compare-Object $oldShortcuts @($newShortcuts | ForEach-Object Path | Sort-Object)) { throw 'The shortcuts are not the same as before.' }
+if ($newShortcuts | Where-Object { $_.Target -ne $installedExe }) { throw 'A shortcut points to another program.' }
+Write-Host 'One HiChat is installed, with the shortcuts it had.'
+
+$uninstaller = Get-ChildItem -LiteralPath $installRoot -Filter 'Uninstall*.exe' | Select-Object -First 1
+if (-not $uninstaller) { throw 'The uninstaller is missing.' }
+Start-Process -FilePath $uninstaller.FullName -ArgumentList '/S' -Wait -WindowStyle Hidden
+for ($attempt = 0; $attempt -lt 60 -and (Test-Path -LiteralPath $installedExe); $attempt++) { Start-Sleep -Milliseconds 500 }
+if (Test-Path -LiteralPath $installedExe) { throw 'The uninstaller left the program behind.' }
+if (@(Get-HiChatUninstallEntry).Count -ne 0 -or @(Get-HiChatShortcut).Count -ne 0) { throw 'The uninstaller left entries or shortcuts behind.' }
+Write-Host 'Electron to Tauri upgrade and uninstall smoke test passed.'

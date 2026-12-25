@@ -133,3 +133,22 @@ WebView2: the installer looks for the runtime before it touches the old
 version. If it is missing it runs Microsoft's bootstrapper, which needs the
 network. If the runtime is still missing, the installer stops and the old
 version stays installed.
+
+`node scripts/build-tauri-installer.mjs` makes it, in `release/desktop`: the
+release build, the client, the licence texts of
+`scripts/third-party-notices.mjs`, and the packing. It refuses to run without
+an update key, because such a program could never be updated. electron-builder
+runs a stub of the installer to make the uninstaller; outside GitHub Actions
+the script therefore packs in a container with Wine.
+
+`scripts/verify-windows-upgrade.ps1 -TauriInstaller <file>` installs Electron
+and then Tauri over it. It runs on a GitHub-hosted runner only.
+
+## Order of a release
+
+1. Key made, public half committed.
+2. Tauri version higher than the bridge's, built, tested on a clean Windows,
+   signed. Upload `hichat-setup.exe`, then `update.json` and `latest.yml`, to
+   `desktop/`.
+3. The bridge (`desktopBridge: true`) as an ordinary Electron release. From
+   then on the `latest.yml` outside `desktop/` does not change any more.
