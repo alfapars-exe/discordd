@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -13,6 +13,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useHeaderHeight } from '@react-navigation/elements';
 import { useTranslation } from 'react-i18next';
+import type { MessageActionID } from '../../../client/src/components/chat/messageActionRegistry';
 import { useChatContext, type ChatMessage } from '../../../client/src/hooks/useChatContext';
 import { useAttachmentRejectionToast } from '../../../client/src/hooks/useAttachmentRejectionToast';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
@@ -33,10 +34,14 @@ type Props = {
   /** Shown while there is nothing to read yet. */
   welcome: string;
   placeholder: string;
+  /** Changes the menu of a message: `false` hides an action, a function takes its place. */
+  actions?: Partial<Record<MessageActionID, false | ((message: ChatMessage) => void)>>;
+  /** Shown in place of the composer. */
+  notice?: ReactNode;
 };
 
 /** A chat of any kind; the provider around it (channel or DM) says which. */
-export function Conversation({ encrypted, welcome, placeholder }: Props) {
+export function Conversation({ encrypted, welcome, placeholder, notice }: Props) {
   const styles = useStyles();
   const theme = useTheme();
   const { t } = useTranslation(['chat', 'common', 'e2ee']);
@@ -85,7 +90,9 @@ export function Conversation({ encrypted, welcome, placeholder }: Props) {
             : t('chat:typingMultiple', { count: typingUsers.length })}
         </Text>
       )}
-      {encrypted && keys === 'error' ? (
+      {notice ? (
+        notice
+      ) : encrypted && keys === 'error' ? (
         <Text style={styles.hint}>{t('e2ee:initError')}</Text>
       ) : encrypted && keys !== 'ready' ? (
         <ActivityIndicator color={theme.primary} style={styles.hint} />
