@@ -1,7 +1,8 @@
 import { useCallback, useState } from 'react';
 import { Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
-import { listAdminReports, updateReportStatus } from '../../../client/src/api/admin';
+import { updateReportStatus } from '../../../client/src/api/admin';
+import { apiClient } from '../../../client/src/api/client';
 import type { AdminReportListItem } from '../../../client/src/types';
 import { formatDateTime } from '../../../client/src/utils/adminFormat';
 import { ListState } from '../ui/ListState';
@@ -33,14 +34,36 @@ const REASON: Record<string, string> = {
 const reporterOf = (r: AdminReportListItem) => r.reporter_display_name || r.reporter_username;
 const reportedOf = (r: AdminReportListItem) => r.reported_display_name || r.reported_username;
 
-/** The server gives the newest hundred of a state, so an older one is looked for in each. */
-async function findReport(id: string) {
-  for (const status of [undefined, ...Object.keys(STATUS)]) {
-    const answer = await listAdminReports(status);
-    const report = answer.data?.reports.find((one) => one.id === id);
-    if (!answer.success || report) return { ...answer, data: report };
+/** The most reports the server gives at once. */
+const PART = 100;
+const reportsFrom = (offset: number, status?: string) =>
+  apiClient<{ reports: AdminReportListItem[]; total: number }>(
+    `/admin/reports?limit=${PART}&offset=${offset}${status ? `&status=${status}` : ''}`,
+  );
+
+/** The newest reports in so many parts, and whether there are older ones. */
+async function newestReports(parts: number, status: string) {
+  const reports = new Map<string, AdminReportListItem>();
+  let more = true;
+  for (let part = 0; part < parts && more; part++) {
+    const answer = await reportsFrom(part * PART, status);
+    if (!answer.success || !answer.data) return { ...answer, data: undefined };
+    // A new report moves the others along, so one can come twice.
+    for (const report of answer.data.reports) reports.set(report.id, report);
+    more = answer.data.reports.length > 0 && (part + 1) * PART < answer.data.total;
   }
-  return { success: true, data: undefined };
+  // The server knows only the pending ones apart; for the other states it gives them all.
+  const wanted = [...reports.values()].filter((one) => !status || one.status === status);
+  return { success: true, data: { reports: wanted, more } };
+}
+
+async function findReport(id: string) {
+  for (let offset = 0; ; offset += PART) {
+    const answer = await reportsFrom(offset);
+    const report = answer.data?.reports.find((one) => one.id === id);
+    const isLast = !answer.data?.reports.length || offset + PART >= answer.data.total;
+    if (!answer.success || report || isLast) return { ...answer, data: report };
+  }
 }
 
 export function Reports({ id }: AdminProps) {
@@ -73,7 +96,8 @@ function OneReport({ id }: { id: string }) {
 function AllReports() {
   const { t } = useTranslation('settings');
   const [status, setStatus] = useState('');
-  const load = useCallback(() => listAdminReports(status || undefined), [status]);
+  const [parts, setParts] = useState(1);
+  const load = useCallback(() => newestReports(parts, status), [parts, status]);
   const { data, loading, failed, reload } = useFreshLoad(load);
   const open = useOpenAdmin();
   const error = failed && t('platformReportLoadError');
@@ -86,6 +110,7 @@ function AllReports() {
       empty={t('platformReportNoReports')}
       noResults={t('platformReportNoResults')}
       onReload={() => void reload()}
+      onMore={data?.more ? () => setParts(parts + 1) : undefined}
       searchHint={t('platformReportSearchPlaceholder')}
       words={(r) => [
         r.reporter_username,
@@ -110,7 +135,10 @@ function AllReports() {
             { value: '', title: t('platformReportStatusAll') },
             ...Object.entries(STATUS).map(([value, title]) => ({ value, title: t(title) })),
           ]}
-          onChange={setStatus}
+          onChange={(next) => {
+            setStatus(next);
+            setParts(1);
+          }}
           testID="report-filter"
         />
       }
