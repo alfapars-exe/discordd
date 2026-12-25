@@ -27,7 +27,7 @@ type Texts = {
   /** Already translated. */
   done?: string;
   /** As `namespace:key`. */
-  failed: string;
+  failed?: string;
 };
 
 /** Runs one change at a time and says how it went; true when it worked. */
@@ -35,7 +35,7 @@ export function useChange() {
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
   const run = useCallback(
-    async <T>(change: () => Promise<APIResponse<T>>, { done, failed }: Texts) => {
+    async <T>(change: () => Promise<APIResponse<T>>, { done, failed }: Texts = {}) => {
       // A confirmation can outlive the right to do it.
       if (running.current || !useAuthStore.getState().user?.is_platform_admin) return undefined;
       running.current = true;

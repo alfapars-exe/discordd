@@ -207,3 +207,170 @@ test('reports: filter, evidence only when shared, status, ban', async () => {
   await press('reason-confirm');
   await waitFor(() => expect(sent('POST', '/admin/users/u2/ban')).toHaveLength(1));
 });
+
+const instance = (id: string, more = {}) => ({
+  id,
+  url: `wss://${id}`,
+  is_platform_managed: true,
+  server_count: 0,
+  max_servers: 10,
+  hetzner_server_id: null,
+  created_at,
+  priority: 1,
+  monthly_quota_minutes: 600,
+  quota_reset_day: 1,
+  auto_switch_enabled: true,
+  switch_threshold_minutes: 60,
+  ...more,
+});
+
+test('LiveKit: an unreachable instance shows no numbers, only changes are sent, servers move before deletion', async () => {
+  server.answers['GET /admin/livekit-instances'] = [
+    instance('k1', { server_count: 2 }),
+    instance('k2'),
+  ];
+  const numbers = { goroutines: 7, memory_used: 1048576, room_count: 3, participant_count: 42 };
+  const rest = {
+    track_publish_count: 0,
+    track_subscribe_count: 0,
+    bytes_in: 0,
+    bytes_out: 0,
+    packets_in: 0,
+    packets_out: 0,
+    nack_total: 0,
+    cpu_pct: 0,
+    bw_in_bps: 0,
+    bw_out_bps: 0,
+    hetzner_avail: false,
+    screen_share_count: 0,
+    screen_share_viewers: 0,
+    fetched_at: created_at,
+  };
+  server.answers['GET /admin/livekit-instances/k1/metrics'] = {
+    ...numbers,
+    ...rest,
+    available: false,
+  };
+  server.answers['GET /admin/livekit-instances/k1/metrics/history'] = {
+    period: '24h',
+    sample_count: 0,
+  };
+  server.answers['GET /admin/livekit-instances/k1/metrics/timeseries'] = [
+    {
+      ts: created_at,
+      cpu_pct: 1,
+      bw_in: 125,
+      bw_out: 0,
+      participants: 5,
+      memory_bytes: 1,
+      screen_shares: 0,
+    },
+    {
+      ts: created_at,
+      cpu_pct: 9,
+      bw_in: 250,
+      bw_out: 0,
+      participants: 2,
+      memory_bytes: 1,
+      screen_shares: 0,
+    },
+  ];
+  await openAdmin('platform');
+  await press('instance-k1');
+  expect(await screen.findByText(/Metrikler erişilemiyor/)).toBeTruthy();
+  expect(screen.queryByText('42')).toBeNull();
+  expect(await screen.findByText('Katılımcılar · son: 2 · en yüksek: 5')).toBeTruthy();
+  expect(screen.getByText(/Gelen Bant Genişliği · son: 2.0 Kbps/)).toBeTruthy();
+  server.answers['GET /admin/livekit-instances/k1/metrics'] = {
+    ...numbers,
+    ...rest,
+    available: true,
+  };
+  await press('metrics-refresh');
+  expect(await screen.findByText('42')).toBeTruthy();
+  expect(screen.queryByText('Sunucu CPU')).toBeNull();
+  await press('metrics-period-7d');
+  await waitFor(() =>
+    expect(sent('GET', '/admin/livekit-instances/k1/metrics/history').at(-1)!.path).toContain('7d'),
+  );
+
+  expect(screen.getByTestId('instance-key').props.value).toBe('');
+  await press('instance-save');
+  expect(screen.getByText('Kaydedilecek değişiklik yok')).toBeTruthy();
+  await write('instance-key', 'yeni');
+  await write('instance-max', '0');
+  await press('instance-save');
+  await waitFor(() => expect(sent('PATCH', '/admin/livekit-instances/k1')).toHaveLength(1));
+  expect(body('PATCH', '/admin/livekit-instances/k1')).toEqual({ api_key: 'yeni', max_servers: 0 });
+  await waitFor(() => expect(screen.getByTestId('instance-key').props.value).toBe(''));
+
+  await press('instance-delete');
+  expect(screen.getByText('Silmeden önce bir taşıma hedefi seçin')).toBeTruthy();
+  await press('instance-target');
+  await press('instance-target-k2');
+  await press('instance-delete');
+  await press('confirm-yes');
+  await waitFor(() => expect(sent('DELETE', '/admin/livekit-instances/k1')).toHaveLength(1));
+  expect(sent('DELETE', '/admin/livekit-instances/k1')[0]!.path).toContain('migrate_to=k2');
+  expect(await screen.findByTestId('instance-add')).toBeTruthy();
+});
+
+test('a new LiveKit instance needs its key and is not lost by going back', async () => {
+  server.answers['GET /admin/livekit-instances'] = [];
+  server.answers['POST /admin/livekit-instances'] = down;
+  await openAdmin('platform');
+  await press('instance-add');
+  await write('instance-url', 'wss://yeni');
+  await press('instance-save');
+  expect(screen.getByText('URL, API anahtarı ve API secret gerekli')).toBeTruthy();
+  await act(async () => navigation.goBack());
+  await press('confirm-no');
+  await write('instance-key', 'a');
+  await write('instance-secret', 'b');
+  await press('instance-save');
+  expect(await screen.findByText('Sunucu oluşturulamadı')).toBeTruthy();
+  server.answers['POST /admin/livekit-instances'] = instance('k3');
+  await press('instance-save');
+  await waitFor(() => expect(screen.queryByTestId('instance-url')).toBeNull());
+  expect(body('POST', '/admin/livekit-instances')).toEqual({
+    url: 'wss://yeni',
+    api_key: 'a',
+    api_secret: 'b',
+    max_servers: 0,
+    is_platform_managed: true,
+  });
+});
+
+test('quota: a changed number is saved on leaving the field and comes back when refused', async () => {
+  const quota = { used_minutes: 90, remaining_minutes: 510, days_until_reset: 7 };
+  server.answers['GET /admin/livekit/quota'] = [
+    instance('k1', quota),
+    instance('k2', { ...quota, is_platform_managed: false }),
+  ];
+  server.answers['PATCH /admin/livekit-instances/k1/quota'] = down;
+  await openAdmin('platform-quota');
+  await press('quota-k1');
+  expect(await screen.findByText('1 sa 30 dk / 10 sa')).toBeTruthy();
+  const leave = (id: string) => fireEvent(screen.getByTestId(id), 'endEditing');
+  await write('quota-reset-day', '29');
+  await leave('quota-reset-day');
+  expect(screen.getByText('Geçerli bir sayı yaz')).toBeTruthy();
+  expect(sent('PATCH', '/admin/livekit-instances/k1/quota')).toHaveLength(0);
+  await write('quota-monthly', '1200');
+  await leave('quota-monthly');
+  await waitFor(() => expect(screen.getByTestId('quota-monthly').props.value).toBe('600'));
+  server.answers['PATCH /admin/livekit-instances/k1/quota'] = instance('k1', {
+    ...quota,
+    monthly_quota_minutes: 1200,
+  });
+  await write('quota-monthly', '1200');
+  await leave('quota-monthly');
+  expect(await screen.findByText('1 sa 30 dk / 20 sa')).toBeTruthy();
+  expect(body('PATCH', '/admin/livekit-instances/k1/quota')).toEqual({
+    monthly_quota_minutes: 1200,
+  });
+  await act(async () => navigation.goBack());
+  await press('quota-k2');
+  expect(await screen.findByText(/Kotası yoktur/)).toBeTruthy();
+  expect(screen.queryByTestId('quota-monthly')).toBeNull();
+});
