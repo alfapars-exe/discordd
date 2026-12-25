@@ -12,6 +12,7 @@ import { useVoiceRecoveryStore } from '../../../client/src/stores/voiceRecoveryS
 import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { useCallAudio } from './callAudio';
 import { RoomState } from './RoomState';
+import { leaveClip } from './clip';
 import { ScreenShare } from './ScreenShare';
 import { useRoomConnection } from './useRoomConnection';
 
@@ -86,6 +87,7 @@ export function VoiceRoom() {
     onError: handleFailure,
     allowRestore,
   });
+  useEffect(() => (room ? () => leaveClip(room) : undefined), [room]);
   useEffect(() => markReady(publishReady), [publishReady, markReady]);
   useVoiceJoinTiming(generation, room, publishReady);
   useRoomConnection({

@@ -7,7 +7,18 @@ import { usePreferencesStore } from '../../../../client/src/stores/preferencesSt
 import { useVoiceStore } from '../../../../client/src/stores/voiceStore';
 import { push, user } from '../../../test/app';
 import { berk, conversations, dm, openTalk, page, press, text, toasts } from '../../dm/testing';
-import { FakeRoom, joinVoice, media, phone, service, settle, setUp, told } from '../testing';
+import {
+  askedBefore,
+  FakeRoom,
+  joinVoice,
+  media,
+  phone,
+  service,
+  settle,
+  setUp,
+  told,
+  waitWithAnswer,
+} from '../testing';
 
 jest.mock('livekit-client', () => require('../../../test/room').livekit());
 setUp();
@@ -231,6 +242,55 @@ it('turns the camera on in a call, shows both pictures, and turns it off again',
   await press('call-camera');
   await waitFor(() => expect(screen.queryByTestId('call-own-camera')).toBeNull());
   expect(media.live.size).toBe(1);
+});
+
+it('changes between the front and the back camera, and says so when that fails', async () => {
+  await callBerk();
+  await press('call-camera');
+  await screen.findByTestId('call-own-camera');
+  const track = [...media.live].find(({ kind }: any) => kind === 'video') as any;
+  const flip = async () => {
+    await press('call-more');
+    await press('call-flip');
+  };
+  await flip();
+  await waitFor(() => expect(track.getSettings().facingMode).toBe('environment'));
+  jest.spyOn(track, 'applyConstraints').mockRejectedValueOnce(new Error('no such camera'));
+  await flip();
+  await waitFor(() => expect(toasts()).toContain(text('phone:voice.flipFailed')));
+  expect(track.readyState).toBe('live');
+  await flip();
+  await waitFor(() => expect(track.getSettings().facingMode).toBe('user'));
+  // The same track all along, so the other person sees no break.
+  expect(media.asked).toEqual(['microphone', 'camera']);
+});
+
+it('keeps the camera off when the call ended before it was allowed', async () => {
+  await callBerk();
+  const allow = waitWithAnswer();
+  await press('call-camera');
+  await tell('p2p_call_end', { call_id: 'c1' });
+  await allow();
+  await settle();
+  expect(media.asked).toEqual(['microphone']);
+  expect(media.live.size).toBe(0);
+});
+
+it('asks for the microphone before the phone keeps the call going', async () => {
+  await callBerk();
+  await waitFor(() => expect(askedBefore).toEqual([['microphone']]));
+});
+
+it('asks for the microphone before a call is answered', async () => {
+  await berkCalls();
+  const allow = waitWithAnswer();
+  await press('incoming-accept');
+  expect(media.questions).toEqual(['microphone']);
+  expect(told('p2p_call_accept')).toEqual([]);
+  await allow();
+  await waitFor(() => expect(told('p2p_call_accept')).toEqual([{ call_id: 'c1' }]));
+  await tell('p2p_call_accept', { call_id: 'c1' });
+  await waitFor(() => expect(askedBefore[0]).toEqual(['microphone']));
 });
 
 it('says how to allow the camera, and stays in the call', async () => {

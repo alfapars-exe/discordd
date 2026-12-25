@@ -1,8 +1,9 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { AppState, Linking } from 'react-native';
+import { useToastStore } from '../../../client/src/stores/toastStore';
 import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { Permissions } from '../../../client/src/utils/permissions';
-import { push, sent, server } from '../../test/app';
+import { push, sent, server, Socket } from '../../test/app';
 import { be, flip, text } from '../servers/testing';
 import {
   FakeRoom,
@@ -10,10 +11,12 @@ import {
   media,
   openVoice,
   roomToken,
+  settle,
   setUp,
   state,
   told,
   voiceChannel,
+  waitWithAnswer,
 } from './testing';
 
 jest.mock('livekit-client', () => require('../../test/room').livekit());
@@ -160,6 +163,35 @@ describe('the camera', () => {
     expect(room.localParticipant.getTrackPublication('camera')).toBeUndefined();
   });
 
+  test('says so when the other camera cannot be used, and keeps this one', async () => {
+    const { room } = await withBora();
+    await fireEvent.press(screen.getByTestId('voice-camera'));
+    await screen.findByTestId(video);
+    const track = room.localParticipant.getTrackPublication('camera').track.mediaStreamTrack;
+    jest.spyOn(track, 'applyConstraints').mockRejectedValue(new Error('no such camera'));
+    await fireEvent.press(screen.getByTestId('voice-more'));
+    await fireEvent.press(screen.getByTestId('voice-flip'));
+    await waitFor(() =>
+      expect(useToastStore.getState().toasts.map(({ message }) => message)).toContain(
+        text('phone:voice.flipFailed'),
+      ),
+    );
+    expect(track.readyState).toBe('live');
+    expect(screen.getByTestId(video)).toBeTruthy();
+  });
+
+  test('stays off when the person left before allowing it', async () => {
+    await withBora();
+    const allow = waitWithAnswer();
+    await fireEvent.press(screen.getByTestId('voice-camera'));
+    await fireEvent.press(screen.getByTestId('voice-leave'));
+    await allow();
+    await settle();
+    expect(media.asked).not.toContain('camera');
+    expect(media.live.size).toBe(0);
+    expect(useVoiceStore.getState().isCameraEnabled).toBe(false);
+  });
+
   test('says so when the phone does not allow it', async () => {
     const settings = jest.spyOn(Linking, 'openSettings').mockResolvedValue();
     await withBora();
@@ -213,6 +245,41 @@ describe('sharing the screen', () => {
     expect(told('voice_state_update_request')).not.toContainEqual({ is_streaming: true });
   });
 
+  test('another quality reaches a running share and stays after a loss of the connection', async () => {
+    const { room } = await withBora();
+    await act(async () => {
+      useVoiceStore.getState().setScreenShareQuality('720p');
+      useVoiceStore.getState().setScreenShareFps(30);
+    });
+    await fireEvent.press(screen.getByTestId('voice-screen'));
+    const encoding = () =>
+      room.localParticipant.getTrackPublication('screen_share')?.options.screenShareEncoding;
+    await waitFor(() => expect(encoding()).toEqual({ maxBitrate: 1_500_000, maxFramerate: 30 }));
+    const { mediaStreamTrack } = room.localParticipant.getTrackPublication('screen_share').track;
+
+    await fireEvent.press(screen.getByTestId('voice-more'));
+    await fireEvent.press(screen.getByTestId('voice-settings'));
+    await fireEvent.press(await screen.findByTestId('screen-quality'));
+    await fireEvent.press(await screen.findByTestId('screen-quality-1080p'));
+    await fireEvent.press(await screen.findByTestId('screen-fps'));
+    await fireEvent.press(await screen.findByTestId('screen-fps-60'));
+    const better = { maxBitrate: 8_000_000, maxFramerate: 60 };
+    await waitFor(() => expect(encoding()).toEqual(better));
+
+    await act(async () => void room.emit('reconnecting'));
+    await act(async () => void room.emit('reconnected'));
+    await settle(300);
+    expect(encoding()).toEqual(better);
+    await act(async () => useVoiceStore.getState().setScreenShareFps(30));
+    await waitFor(() => expect(encoding()).toEqual({ maxBitrate: 5_000_000, maxFramerate: 30 }));
+    // The same picture all along: the person was asked once, and others saw it go on.
+    const now = room.localParticipant.getTrackPublication('screen_share').track.mediaStreamTrack;
+    expect(now).toBe(mediaStreamTrack);
+    expect(now.enabled).toBe(true);
+    expect(media.asked.filter((one: string) => one === 'screen')).toHaveLength(1);
+    expect(told('voice_state_update_request')).not.toContainEqual({ is_streaming: false });
+  });
+
   test('leaving ends it', async () => {
     const { room } = await withBora();
     await fireEvent.press(screen.getByTestId('voice-screen'));
@@ -240,12 +307,18 @@ describe('sharing the screen', () => {
   });
 });
 
-test("the music bot's volume is the listener's own, and its page opens from the room", async () => {
+test('the volume of the music bot is only for this listener, and its page opens from the room', async () => {
   const room = await joinVoice();
   let bot!: ReturnType<FakeRoom['enter']>;
   await act(async () => void (bot = room.enter('__music_bot__:v1', 'microphone')));
+  let bora!: ReturnType<FakeRoom['enter']>;
+  await act(async () => void (bora = room.enter('u2', 'microphone')));
+  const before = bora.volumes.microphone;
+  const messages = Socket.last.sent.length;
   await act(async () => useVoiceStore.getState().setUserVolume('__music_bot__:v1', 40));
   expect(bot.volumes.microphone).toBe(0.4);
+  expect(bora.volumes.microphone).toBe(before);
+  expect(Socket.last.sent).toHaveLength(messages);
   await fireEvent.press(screen.getByTestId('voice-more'));
   await fireEvent.press(screen.getByTestId('voice-music'));
   expect(await screen.findByTestId('music-panel')).toBeTruthy();
