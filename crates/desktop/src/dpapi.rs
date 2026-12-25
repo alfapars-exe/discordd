@@ -46,6 +46,7 @@ pub fn protect(purpose: &[u8], plain: &[u8]) -> Result<Vec<u8>, String> {
     Ok(take(out))
 }
 
+/// An empty purpose is the same as none, which is how Electron seals.
 pub fn unprotect(purpose: &[u8], sealed: &[u8]) -> Result<Vec<u8>, String> {
     let (input, purpose) = (blob(sealed)?, blob(purpose)?);
     let mut out = CRYPT_INTEGER_BLOB::default();

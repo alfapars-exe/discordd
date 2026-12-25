@@ -26,6 +26,10 @@ regex = "1.13"
 # Default features include aws-lc-rs: they must stay off (same licence rule as
 # crates/server). The ring provider is installed in main.rs.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "gzip", "system-proxy"] }
+# Opens the move file and checks the signature of updates; rustls uses it too.
+ring = "0.17"
+# Already in the tree through tauri (MIT or Apache-2.0).
+semver = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 # The versions wry uses: the environment object is handed to it.
 webview2-com = "0.39.1"
@@ -33,12 +37,14 @@ windows-core = "0.62"
 # Already in the tree through tauri (MIT or Apache-2.0): the picker's previews.
 png = "0.18"
 windows = { version = "0.62.2", features = [
+  "Data_Xml_Dom",
   "Foundation",
   "Foundation_Metadata",
   "Graphics",
   "Graphics_Capture",
   "Graphics_DirectX",
   "Graphics_DirectX_Direct3D11",
+  "UI_Notifications",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Direct3D",

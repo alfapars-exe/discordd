@@ -26,4 +26,14 @@ export function createUpdateInstallationGate(): (install: () => void, errors?: I
   };
 }
 
-export const requestUpdateInstallation = createUpdateInstallationGate();
+const installOnce = createUpdateInstallationGate();
+let replacement: (() => void) | null = null;
+
+/** Set only by the desktop bridge, which must export the profile first. */
+export function replaceInstallation(install: (() => void) | null): void {
+  replacement = install;
+}
+
+export const requestUpdateInstallation: typeof installOnce = (install, errors) => {
+  if (replacement) replacement(); else installOnce(install, errors);
+};

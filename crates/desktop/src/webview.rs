@@ -34,10 +34,10 @@ use crate::Shell;
 use crate::assets::{self, SECURITY_HEADERS};
 use crate::cookies::{Jar, MEDIA_COOKIE, MEDIA_PATH, Mirror, Stored};
 use crate::media;
-use crate::navigation::{APP_START, is_internal};
+use crate::navigation::is_internal;
 use crate::upstream::is_api_url;
 use crate::window::MAIN;
-use crate::{crash, diagnostics, relay};
+use crate::{crash, diagnostics, old_data, relay};
 
 /// wry's own switches, which it passes only when it makes the environment,
 /// then those that keep timers, audio and video running while the window is
@@ -437,7 +437,7 @@ unsafe fn connect(
             })),
             &mut token,
         )?;
-        webview.Navigate(&HSTRING::from(APP_START))
+        webview.Navigate(&HSTRING::from(app.state::<Shell>().old_data.page()))
     }
 }
 
@@ -564,6 +564,19 @@ async fn answer(
     document: bool,
 ) -> Option<Reply> {
     let shell = app.state::<Shell>();
+    if let Some(found) = old_data::answer(app, &uri, &method) {
+        return Some(Reply {
+            status: found.status,
+            // Never empty: WebView2 then does not deliver the answer.
+            reason: if found.status == 200 { "OK" } else { "Error" }.into(),
+            headers: header_block(&[
+                ("content-type".into(), found.content_type.into()),
+                ("cache-control".into(), "no-store".into()),
+            ]),
+            body: Body::new(&found.body),
+            mirror: Vec::new(),
+        });
+    }
     let api = Url::parse(&uri).ok().filter(is_api_url);
     let Some(url) = api else {
         let root = shell.identity.dist.clone();

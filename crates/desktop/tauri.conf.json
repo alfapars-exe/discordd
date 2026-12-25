@@ -4,5 +4,5 @@
   "version": "../../package.json",
   "identifier": "net.hichat.app",
   "app": { "windows": [], "security": { "csp": null } },
-  "bundle": { "active": false, "icon": ["../../icons/hlogo.ico"] }
+  "bundle": { "active": false, "publisher": "HiChat!", "copyright": "© 2026 HiChat!", "icon": ["../../icons/hlogo.ico"] }
 }

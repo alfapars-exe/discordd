@@ -372,9 +372,100 @@ function installDisplayCapture(shell, getDisplayMedia) {
 ((exports) => {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.createUpdates = createUpdates;
+function createUpdates({ call, channel }) {
+    const listeners = {
+        available: new Set(),
+        downloaded: new Set(),
+        progress: new Set(),
+        error: new Set(),
+    };
+    const heard = {};
+    let subscribed = false;
+    function deliver(event) {
+        if (event.type === "error")
+            for (const listener of [...listeners.error])
+                listener(event.message);
+        else if (event.type === "progress") {
+            const { percent, bytesPerSecond, transferred, total } = event;
+            for (const listener of [...listeners.progress])
+                listener({ percent, bytesPerSecond, transferred, total });
+        }
+        else {
+            heard[event.type] = event.info;
+            for (const listener of [...listeners[event.type]])
+                listener(event.info);
+        }
+    }
+    function subscribe() {
+        if (subscribed)
+            return;
+        subscribed = true;
+        const failed = (error) => {
+            subscribed = false;
+            console.warn("Updates are not available", error);
+        };
+        const early = new Map();
+        let next = 0;
+        queueMicrotask(() => {
+            try {
+                const receive = (raw) => {
+                    const { message, index } = raw;
+                    if (!message)
+                        return;
+                    early.set(index, message);
+                    for (let event = early.get(next); event; event = early.get(next)) {
+                        early.delete(next);
+                        next += 1;
+                        deliver(event);
+                    }
+                };
+                call("subscribe_updates", { channel: channel(receive) }).catch(failed);
+            }
+            catch (error) {
+                failed(error);
+            }
+        });
+    }
+    function listen(set, listener) {
+        const entry = (value) => listener(value);
+        set.add(entry);
+        subscribe();
+        return () => {
+            set.delete(entry);
+        };
+    }
+    function listenInfo(type, listener) {
+        let wanted = true;
+        const stop = listen(listeners[type], listener);
+        const known = heard[type];
+        if (known)
+            queueMicrotask(() => { if (wanted)
+                listener(known); });
+        return () => {
+            wanted = false;
+            stop();
+        };
+    }
+    return {
+        wasUpdateChecked: () => call("was_update_checked"),
+        checkUpdate: () => call("check_update"),
+        downloadUpdate: () => call("download_update"),
+        installUpdate: () => call("install_update"),
+        onUpdateAvailable: (listener) => listenInfo("available", listener),
+        onUpdateProgress: (listener) => listen(listeners.progress, listener),
+        onUpdateDownloaded: (listener) => listenInfo("downloaded", listener),
+        onUpdateError: (listener) => listen(listeners.error, listener),
+    };
+}
+})(modules["./updates"] = {});
+((exports) => {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
 exports.createDesktopApi = createDesktopApi;
 exports.installDesktopApi = installDesktopApi;
 const media_1 = require("./media");
+const updates_1 = require("./updates");
 const ignore = () => { };
 function internalsOf(shell) {
     if (!shell.__TAURI_INTERNALS__)
@@ -391,9 +482,6 @@ async function invokeShell(shell, command, args) {
 }
 function createDesktopApi(shell, media = (0, media_1.createMedia)(shell, (command, args) => invokeShell(shell, command, args))) {
     const call = (command, args) => invokeShell(shell, command, args);
-    const explain = (member) => `${member} is not available in this shell yet`;
-    const missing = (member) => () => Promise.reject(new Error(explain(member)));
-    const missingEvent = () => ignore;
     const maximizedListeners = new Set();
     let subscribed = false;
     function subscribeMaximized() {
@@ -555,14 +643,10 @@ function createDesktopApi(shell, media = (0, media_1.createMedia)(shell, (comman
         setDiagnosticVerbose: (value) => call("set_diagnostic_verbose", { value: value ?? null }),
         capturePerformanceTrace: () => call("capture_performance_trace"),
         cancelPerformanceTrace: () => call("cancel_performance_trace"),
-        wasUpdateChecked: missing("wasUpdateChecked"),
-        checkUpdate: missing("checkUpdate"),
-        downloadUpdate: missing("downloadUpdate"),
-        installUpdate: missing("installUpdate"),
-        onUpdateAvailable: missingEvent,
-        onUpdateProgress: missingEvent,
-        onUpdateDownloaded: missingEvent,
-        onUpdateError: missingEvent,
+        ...(0, updates_1.createUpdates)({
+            call,
+            channel: (receive) => `__CHANNEL__:${internalsOf(shell).transformCallback(receive)}`,
+        }),
         ...media.api,
         acquirePTTLease: (request) => callHotkeys("acquire_ptt_lease", { request: request ?? null }),
         releasePTTLease: (id) => callHotkeys("release_ptt_lease", { id: id ?? null }),
