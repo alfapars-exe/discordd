@@ -64,8 +64,18 @@ function createMedia(shell, call) {
             }
         }
     };
-    const act = (command, args) => {
-        call(command, args).catch((error) => console.warn(`${command} failed`, error));
+    let busy = 0;
+    let previous = Promise.resolve();
+    const inOrder = (command, args) => {
+        const answer = busy === 0 ? call(command, args) : previous.then(() => call(command, args));
+        busy += 1;
+        const done = () => { busy -= 1; };
+        previous = answer.then(done, done);
+        return answer;
+    };
+    const wait = (run) => call("wait_system_capture", { run });
+    const act = (command, args, send = inOrder) => {
+        send(command, args).catch((error) => console.warn(`${command} failed`, error));
     };
     const rings = new Map();
     const early = new Map();
@@ -166,7 +176,7 @@ function createMedia(shell, call) {
             if (name)
                 throw new OverconstrainedError(name, "A screen capture takes only ideal and max");
             const wanted = wantedFrom(constraints, this.wanted.cursor);
-            const revision = await call("update_display_capture", { id: this.id, wanted });
+            const revision = await inOrder("update_display_capture", { id: this.id, wanted });
             if (revision === null)
                 return;
             this.wanted = wanted;
@@ -315,23 +325,27 @@ function createMedia(shell, call) {
     const api = {
         getDesktopSources: () => call("get_desktop_sources"),
         onShowScreenPicker: (listener) => on("picker-show", listener),
-        refreshScreenPickerSources: () => act("refresh_screen_picker"),
+        refreshScreenPickerSources: () => act("refresh_screen_picker", undefined, call),
         onScreenPickerRefreshResult: (listener) => on("picker-refresh", listener),
         removeScreenPickerRefreshListener: () => listeners.get("picker-refresh")?.clear(),
         onScreenPickerDismissed: (listener) => on("picker-dismissed", listener),
         sendScreenPickerResult: (source) => act("answer_screen_picker", { source: source ?? null }),
         onScreenPickerDiagnostic: (listener) => on("picker-diagnostic", listener),
-        reserveSystemCaptureLease: (request) => call("reserve_system_capture", { request }),
-        startSystemCaptureLease: (id) => call("start_system_capture", { lease: id ?? "" }),
-        releaseSystemCaptureLease: (id) => call("stop_system_capture", { lease: id ?? "" }),
+        reserveSystemCaptureLease: (request) => inOrder("reserve_system_capture", { request }),
+        startSystemCaptureLease: async (id) => wait(await inOrder("start_system_capture", { lease: id ?? "" })),
+        releaseSystemCaptureLease: (id) => inOrder("stop_system_capture", { lease: id ?? "" }),
         onSystemCaptureLeaseEvent: (listener) => on("lease", listener),
-        startSystemCapture: () => call("start_system_capture"),
+        startSystemCapture: async () => wait(await inOrder("start_system_capture")),
         stopSystemCapture: async () => {
-            await call("stop_system_capture");
+            await inOrder("stop_system_capture");
         },
-        getSystemCaptureStatus: () => call("get_system_capture_status"),
-        startSystemCaptureDiagnostic: () => call("start_system_capture_diagnostic"),
-        stopSystemCaptureDiagnostic: (token) => call("stop_system_capture_diagnostic", { token: token ?? null }),
+        getSystemCaptureStatus: () => inOrder("get_system_capture_status"),
+        startSystemCaptureDiagnostic: async () => {
+            const [token, run] = await inOrder("start_system_capture_diagnostic");
+            await wait(run);
+            return token;
+        },
+        stopSystemCaptureDiagnostic: (token) => inOrder("stop_system_capture_diagnostic", { token: token ?? null }),
         removeCaptureListeners: () => {
             for (const type of ["header", "data", "stopped", "error"])
                 listeners.get(`audio-${type}`)?.clear();

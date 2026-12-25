@@ -228,6 +228,7 @@ fn main() {
             media::commands::get_desktop_sources,
             media::commands::reserve_system_capture,
             media::commands::start_system_capture,
+            media::commands::wait_system_capture,
             media::commands::stop_system_capture,
             media::commands::get_system_capture_status,
             media::commands::start_system_capture_diagnostic,

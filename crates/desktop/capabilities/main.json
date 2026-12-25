@@ -27,6 +27,7 @@
     "allow-get-desktop-sources",
     "allow-reserve-system-capture",
     "allow-start-system-capture",
+    "allow-wait-system-capture",
     "allow-stop-system-capture",
     "allow-get-system-capture-status",
     "allow-start-system-capture-diagnostic",

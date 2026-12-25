@@ -215,6 +215,39 @@ describe("getDisplayMedia", () => {
   });
 });
 
+describe("order", () => {
+  it("sends the next command after the answer to the one before, but not after a slow start", async () => {
+    let answer = (_: unknown) => {};
+    const { api, calls } = setup({
+      reserve_system_capture: new Promise((done) => { answer = done; }),
+      start_system_capture: 7,
+      wait_system_capture: new Promise(() => {}),
+      stop_system_capture: new Error("no"),
+      start_system_capture_diagnostic: ["token", 8],
+    });
+    void api.reserveSystemCaptureLease({ kind: "guild", source: "x" });
+    void api.startSystemCaptureLease("a");
+    const failed = expect(api.releaseSystemCaptureLease("a")).rejects.toThrow("no");
+    const status = api.getSystemCaptureStatus();
+    await Promise.resolve();
+    expect(calls.map(([name]) => name)).toEqual(["reserve_system_capture"]);
+    answer("a");
+    await failed;
+    await status;
+    expect(calls.map(([name]) => name)).toEqual([
+      "reserve_system_capture", "start_system_capture", "wait_system_capture", "stop_system_capture",
+      "get_system_capture_status",
+    ]);
+    expect(calls[2][1]).toEqual({ run: 7 });
+  });
+
+  it("gives a diagnostic's token after its start", async () => {
+    const { api, calls } = setup({ start_system_capture_diagnostic: ["token", 8] });
+    expect(await api.startSystemCaptureDiagnostic()).toBe("token");
+    expect(calls.at(-1)).toEqual(["wait_system_capture", { run: 8 }]);
+  });
+});
+
 describe("events", () => {
   it("hands sound to its lease, or to the older listeners", () => {
     const { api, send, ring, releaseBuffer } = setup();

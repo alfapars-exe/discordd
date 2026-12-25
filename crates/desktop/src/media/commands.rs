@@ -164,20 +164,41 @@ pub async fn reserve_system_capture(
 }
 
 /// Without a lease id: the older pair of start and stop.
+///
+/// Answers at once with the number of the start, whose end
+/// `wait_system_capture` tells. Commands run on several threads, so the page
+/// sends the next one only after this answer; a stop must not wait for a
+/// slow start, though.
 #[tauri::command]
 pub async fn start_system_capture(
     window: WebviewWindow,
     app: AppHandle,
     shell: State<'_, Shell>,
     lease: Option<Value>,
-) -> Answer<()> {
+) -> Answer<u64> {
     trusted(&window)?;
     let audio = &shell.media.audio;
     let run = match &lease {
         Some(lease) => audio.start_lease(&app, check_lease(lease)?)?,
         None => audio.start(&app)?,
     };
-    audio::wait(audio, run).await
+    Ok(shell.media.started(run))
+}
+
+#[tauri::command]
+pub async fn wait_system_capture(
+    window: WebviewWindow,
+    shell: State<'_, Shell>,
+    run: Value,
+) -> Answer<()> {
+    trusted(&window)?;
+    #[allow(clippy::cast_precision_loss)]
+    let is = |(number, _): &(u64, _)| run.as_f64() == Some(*number as f64);
+    match shell.media.last_start().filter(is) {
+        Some(run) => audio::wait(&shell.media.audio, run).await,
+        // A newer start took its place.
+        None => Err(audio::CANCELLED.into()),
+    }
 }
 
 #[tauri::command]
@@ -211,12 +232,10 @@ pub async fn start_system_capture_diagnostic(
     window: WebviewWindow,
     app: AppHandle,
     shell: State<'_, Shell>,
-) -> Answer<String> {
+) -> Answer<(String, u64)> {
     trusted(&window)?;
-    let audio = &shell.media.audio;
-    let (token, run) = audio.start_diagnostic(&app)?;
-    audio::wait(audio, run).await?;
-    Ok(token)
+    let (token, run) = shell.media.audio.start_diagnostic(&app)?;
+    Ok((token, shell.media.started(run)))
 }
 
 #[tauri::command]

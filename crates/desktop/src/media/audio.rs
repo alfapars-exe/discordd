@@ -160,12 +160,14 @@ impl<N: Native> Default for Audio<N> {
     }
 }
 
+pub const CANCELLED: &str = "System audio capture start was cancelled.";
+
 /// Waits for the header, for at most the start-up limit.
 pub async fn wait<N: Native>(
     audio: &Audio<N>,
     (generation, mut started): (u64, Started),
 ) -> Result<(), String> {
-    let cancelled = || Err("System audio capture start was cancelled.".to_owned());
+    let cancelled = || Err(CANCELLED.to_owned());
     let ready = async {
         match started.wait_for(Option::is_some).await {
             Ok(outcome) => outcome.clone().unwrap_or_else(cancelled),

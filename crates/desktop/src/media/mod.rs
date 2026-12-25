@@ -13,7 +13,7 @@ pub mod sources;
 pub mod transport;
 pub mod video;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
@@ -23,6 +23,8 @@ pub struct Media {
     pub audio: Arc<audio::Audio<loopback::System>>,
     pub picker: Arc<picker::Picker>,
     pub captures: Arc<capture::Captures>,
+    /// The newest start of system audio, for the page to wait for.
+    start: Mutex<Option<(u64, audio::Started)>>,
 }
 
 impl Media {
@@ -34,7 +36,21 @@ impl Media {
             audio: Arc::default(),
             picker: Arc::new(picker::Picker::new(safe_mode)),
             captures: Arc::default(),
+            start: Mutex::default(),
         }
+    }
+
+    fn started(&self, start: (u64, audio::Started)) -> u64 {
+        let number = start.0;
+        *self.start.lock().unwrap_or_else(PoisonError::into_inner) = Some(start);
+        number
+    }
+
+    fn last_start(&self) -> Option<(u64, audio::Started)> {
+        self.start
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The document that owned all of this is gone.

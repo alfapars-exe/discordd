@@ -63,8 +63,12 @@ describe("Tauri contract list", () => {
     for (const name of names("implemented")) {
       if (/^on(ShowScreenPicker|ScreenPicker|SystemCapture|CaptureAudio)/.test(name)) passive.add(name);
       invoke.mockClear();
-      api[name](() => {});
-      if (!passive.has(name)) expect(invoke, name).toHaveBeenCalledOnce();
+      Promise.resolve(api[name](() => {})).catch(() => {});
+      if (passive.has(name)) continue;
+      // Some calls wait for the one before.
+      await vi.waitFor(() => expect(invoke, name).toHaveBeenCalled());
+      await new Promise((done) => setTimeout(done));
+      expect(invoke.mock.calls.length, name).toBe(name.startsWith("startSystemCapture") && !name.endsWith("Diagnostic") ? 2 : 1);
     }
   });
 });

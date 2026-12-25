@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
     "get_desktop_sources",
     "reserve_system_capture",
     "start_system_capture",
+    "wait_system_capture",
     "stop_system_capture",
     "get_system_capture_status",
     "start_system_capture_diagnostic",
