@@ -86,7 +86,7 @@ pub struct Source {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Filter {
     pub only_pid: Option<u32>,
-    /// With `only_pid`: also screens, never with a preview.
+    /// With `only_pid`: also screens.
     pub screens: bool,
 }
 
@@ -227,7 +227,7 @@ pub fn list(filter: Filter, size: (u32, u32), previewing: Option<Previewing>) ->
             };
             all.extend(windows(filter.only_pid));
             if previewing.is_some() {
-                preview(&mut all, size, filter.only_pid.is_none());
+                preview(&mut all, size);
             }
             drop(previewing);
             let _ = tx.send(Ok(all));
@@ -235,14 +235,12 @@ pub fn list(filter: Filter, size: (u32, u32), previewing: Option<Previewing>) ->
     rx
 }
 
-fn preview(all: &mut [Source], size: (u32, u32), with_screens: bool) {
+fn preview(all: &mut [Source], size: (u32, u32)) {
     let started = Instant::now();
-    if with_screens {
-        for source in all.iter_mut().filter(|source| source.target.is_screen()) {
-            source.thumbnail = screen_picture(source.target.monitor(), size)
-                .and_then(|(size, pixels)| data_url(size, &pixels))
-                .unwrap_or_default();
-        }
+    for source in all.iter_mut().filter(|source| source.target.is_screen()) {
+        source.thumbnail = screen_picture(source.target.monitor(), size)
+            .and_then(|(size, pixels)| data_url(size, &pixels))
+            .unwrap_or_default();
     }
     // Otherwise a yellow frame would flash around every window.
     if !video::borderless() {

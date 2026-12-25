@@ -13,14 +13,15 @@
  * The two runs without the graphics processor are slow in a debug build; for
  * their real speed add --config 'profile.dev.package.hichat-desktop.opt-level=3'.
  *
- * E2E_SCREEN=1 also captures the main screen for a second, and counts frames.
+ * E2E_SCREEN=1 also captures the main screen for a second, counts frames
+ * and asks whether the previews of screens are pictures at all.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
-import { check, crate, exited, failures, finish, ownBrowsers, runStopped, start, until } from "./harness.mjs";
+import { check, crate, exited, failures, finish, hooks, ownBrowsers, runStopped, start, until } from "./harness.mjs";
 
 const sources = [];
 async function openSource() {
@@ -86,7 +87,8 @@ const TOOLS = `
     };
     const span = (at.at(-1) - at[0]) / 1e6;
     return {
-      frames: at.length, rate: span ? (at.length - 1) / span : 0, width, height, format,
+      // Over the whole time: two frames that happen to be close are no rate.
+      frames: at.length, seconds: ms / 1000, rate: Math.min(at.length / (ms / 1000), span ? (at.length - 1) / span : 0), width, height, format,
       space: [colorSpace.matrix, colorSpace.fullRange],
       ordered: at.every((t, i) => !i || t > at[i - 1]),
       colours: [yuv(0.25, 0.25), yuv(0.75, 0.25), yuv(0.25, 0.75), yuv(0.75, 0.75)],
@@ -135,7 +137,7 @@ function looksRight({ colours, format, space, ordered }) {
   const off = Math.max(...colours.flat().map((value, i) => Math.abs(value - COLOURS.flat()[i])));
   assert.ok(off <= 3, `the colours are ${JSON.stringify(colours)}`);
 }
-const rate = ({ rate, width, height }) => `${rate.toFixed(1)} fps at ${width}x${height}`;
+const rate = ({ rate, frames, seconds, width, height }) => `${rate.toFixed(1)} fps at ${width}x${height} (${frames} frames in ${seconds} s)`;
 
 try {
   let source = await openSource();
@@ -235,15 +237,29 @@ try {
     assert.ok(back.rate > 20, rate(back));
   });
 
-  await check("a consumer that does not read costs frames, not memory", async () => {
-    const [before, after, live] = await page.run(`const copy = track.clone();
-      const reader = new MediaStreamTrackProcessor({ track: copy, maxBufferSize: 1 }).readable.getReader();
-      await reader.read(); const memory = () => performance.memory.usedJSHeapSize;
-      const start = memory(); await new Promise((done) => setTimeout(done, 2000));
-      const end = memory(); copy.stop();
-      return [start, end, (await watch(500)).frames]`);
-    assert.ok(after - before < 20e6, `${after - before} bytes`);
-    assert.ok(live > 8);
+  await check("a page that hangs loses frames and sound, and nothing piles up", async () => {
+    const seen = await page.run(`const copy = track.clone();
+      const at = []; let reading = true;
+      const reader = new MediaStreamTrackProcessor({ track: copy, maxBufferSize: 100 }).readable.getReader();
+      const done = (async () => { while (reading) { const { value } = await reader.read(); if (!value) return; at.push([value.timestamp / 1000, performance.now()]); value.close(); } })();
+      const sound = [];
+      const off = electronAPI.onSystemCaptureLeaseEvent((e) => { if (e.type === "data") sound.push(performance.now()); });
+      const lease = await electronAPI.reserveSystemCaptureLease({ kind: "guild", source: "hang" });
+      await electronAPI.startSystemCaptureLease(lease);
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      await wait(500);
+      const start = performance.now(); while (performance.now() < start + 3000); const end = performance.now();
+      await wait(1500);
+      reading = false; copy.stop(); off(); await electronAPI.releaseSystemCaptureLease(lease); await done;
+      const late = (list) => list.filter((t) => t >= end && t < end + 50).length;
+      const arrived = at.map(([, now]) => now);
+      return { burst: late(arrived), after: arrived.filter((t) => t >= end + 500).length,
+        ordered: at.every(([t], i) => !i || t > at[i - 1][0]), soundBurst: late(sound), soundAfter: sound.filter((t) => t >= end + 500).length }`);
+    console.log(`      after 3 s: ${JSON.stringify(seen)}`);
+    assert.equal(seen.ordered, true);
+    // The ring's slots (4 for pictures, 8 for sound) and what is new since.
+    assert.ok(seen.burst <= 4 + 4 && seen.soundBurst <= 8 + 4);
+    assert.ok(seen.after > 15 && seen.soundAfter > 20);
   });
 
   await check("the last stop ends the capture, without an event", async () => {
@@ -277,11 +293,15 @@ try {
     // An answer before the question, and a second question during the first.
     const answers = await page.run(`choose = () => undefined;
       electronAPI.sendScreenPickerResult(shown[0].id);
-      const first = failure(share());
-      const second = await failure(navigator.mediaDevices.getDisplayMedia());
-      await new Promise((done) => setTimeout(done, 1500));
+      // Either may come first; only one gets the picker.
+      const both = [failure(share()), failure(share())];
+      await Promise.race(both);
+      const asked = performance.now();
+      while (events.at(-1)?.phase !== "picker_shown" && performance.now() < asked + 10_000) await new Promise((done) => setTimeout(done, 20));
+      window.opened = performance.now() - asked;
       electronAPI.sendScreenPickerResult(null);
-      return [await first, second]`);
+      return Promise.all(both)`);
+    console.log(`      the picker opened after ${(await page.run("return opened")).toFixed(0)} ms`);
     assert.deepEqual(answers, Array(2).fill("NotAllowedError: Permission denied"));
     assert.match(await page.run("return failure(__TAURI_INTERNALS__.invoke('open_display_capture', { wanted: { width: -1 } }))"), /width|undefined/);
     // WebView2's own picker, reached around the adapter.
@@ -354,6 +374,12 @@ try {
         await failure(api.reserveSystemCaptureLease({ kind: "x", source: "b" })), await api.releaseSystemCaptureLease("other"),
         await failure(api.startSystemCaptureDiagnostic()), await failure(api.stopSystemCaptureDiagnostic("x"))];
       const starting = failure(api.startSystemCaptureLease(lease)); out.push(await api.releaseSystemCaptureLease(lease), await starting);
+      // Sent together, and still in order.
+      for (let i = 0; i < 20; i++) {
+        const id = await api.reserveSystemCaptureLease({ kind: "p2p", source: "a" });
+        const [, , again] = await Promise.all([failure(api.startSystemCaptureLease(id)), api.releaseSystemCaptureLease(id), api.reserveSystemCaptureLease({ kind: "p2p", source: "b" })]);
+        await api.releaseSystemCaptureLease(again);
+      }
       const token = await api.startSystemCaptureDiagnostic(); out.push((await api.getSystemCaptureStatus()).owner, await api.stopSystemCaptureDiagnostic(token));
       return out`);
     const busy = "Error: System audio capture is already in use.";
@@ -419,15 +445,46 @@ try {
     assert.equal(await exited(child), 0);
   });
 
+  await check("the end of the browser process ends capture and lease; the next one is left out anew", async () => {
+    ({ child, page } = await start(undefined, environment()));
+    await tools();
+    await page.run("await share(); await electronAPI.startSystemCaptureLease(await electronAPI.reserveSystemCaptureLease({ kind: 'p2p', source: 'x' }))");
+    const excluded = () => /\d+/.exec(hooks().findLast((line) => line.startsWith("audio without")))[0];
+    const before = excluded();
+    const mark = hooks().length;
+    assert.ok(ownBrowsers().includes(Number(before)), "the process left out is not this run's browser");
+    // Only this run's own, found by its folder.
+    process.kill(Number(before));
+    await until("the news", () => /process failed, kind 0/.test(child.log), 10_000);
+    await until("the end of the sound", () => hooks().slice(mark).includes("audio ended"));
+    await until("the end of the capture", () => hooks().slice(mark).includes("capture ended"));
+    // Bringing the window back is not this module's work, so: a new shell.
+    child.kill();
+    await child.exit;
+    ({ child, page } = await start(undefined, environment()));
+    await tools();
+    await source.tell("tone");
+    await page.run(OWN);
+    await sleep(500);
+    const again = await page.run("return listen()");
+    await source.tell("silence");
+    assert.notEqual(excluded(), before);
+    assert.ok(ownBrowsers().includes(Number(excluded())));
+    assert.ok(again.other > -75 && again.own < again.other - 15, heard(again));
+    await page.quit();
+    assert.equal(await exited(child), 0);
+  });
+
   for (const [path, wanted] of [["cpu", "our own conversion"], ["warp", "Windows' software renderer"]]) {
     await check(`without the graphics processor: ${wanted}`, async () => {
       ({ child, page } = await start(undefined, { ...environment(), HICHAT_DESKTOP_CAPTURE: path }));
       await tools();
-      const seen = await page.run("await share({ width: 1280, height: 720, frameRate: 30 }); return watch(2000)");
+      const seen = await page.run("await share({ width: 1280, height: 720, frameRate: 30 }); return watch(4000)");
       console.log(`      asked for 30: ${rate(seen)}`);
       looksRight(seen);
       assert.deepEqual([seen.width, seen.height], [1280, 720]);
-      assert.ok(seen.rate > 1, rate(seen));
+      // No word on speed: a debug build is some 15 times slower here.
+      assert.ok(seen.frames >= 3, rate(seen));
       await page.quit();
       assert.equal(await exited(child), 0);
     });
@@ -440,9 +497,18 @@ try {
       const seen = await page.run(`choose = (s) => s.find((s) => s.id.startsWith("screen:")).id;
         const settings = await share({ width: 1920, height: 1080, frameRate: 60 });
         const { colours, ...numbers } = await watch(1500); track.stop();
-        return { ...numbers, surface: settings.displaySurface, previews: shown.filter((s) => s.id.startsWith("screen:") && s.thumbnail).length }`);
-      console.log(`      asked for 60: ${rate(seen)}, ${seen.frames} frames`);
-      assert.deepEqual([seen.surface, seen.format, seen.ordered, seen.previews], ["monitor", "NV12", true, 0]);
+        const screens = shown.filter((s) => s.id.startsWith("screen:"));
+        // Decoded and measured in the page; no pixel leaves it.
+        const previews = await Promise.all(screens.map(async (s) => {
+          const i = new Image(); i.src = s.thumbnail; await i.decode();
+          const c = new OffscreenCanvas(i.width, i.height).getContext("2d"); c.drawImage(i, 0, 0);
+          const { data } = c.getImageData(0, 0, i.width, i.height);
+          return i.width <= 320 && i.height <= 180 && data.some((v, at) => at % 4 !== 3 && v !== data[at % 4]);
+        }));
+        return { ...numbers, surface: settings.displaySurface, previews }`);
+      console.log(`      asked for 60: ${rate(seen)}`);
+      assert.deepEqual([seen.surface, seen.format, seen.ordered], ["monitor", "NV12", true]);
+      assert.ok(seen.previews.length && seen.previews.every(Boolean), "a screen preview is missing or empty");
       await page.quit();
       assert.equal(await exited(child), 0);
     });

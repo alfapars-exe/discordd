@@ -90,6 +90,11 @@ impl Identity {
         debug_env("SILENCED_PID")?.parse().ok()
     }
 
+    /// Tells a test run, and nobody else, what happened inside.
+    pub fn note(&self, event: &str) {
+        self.hooked(event);
+    }
+
     /// True when the action was only written down, not to be done.
     pub fn hooked(&self, action: &str) -> bool {
         let Some(path) = &self.hooks else {

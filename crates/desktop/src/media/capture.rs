@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::sync::oneshot;
 use windows::Foundation::TypedEventHandler;
 use windows_core::Result;
@@ -16,6 +16,7 @@ use super::native::{Alive, Event, Mta};
 use super::sources::{Source, Target};
 use super::transport::Ring;
 use super::video::{self, Converter, Device, Frame, Path, Session};
+use crate::Shell;
 
 /// A still picture is sent again this often: a viewer who joins needs one,
 /// and an encoder that starves gives up.
@@ -199,6 +200,7 @@ enum End {
 impl Worker {
     fn run(mut self) {
         let result = self.run_with_restarts();
+        self.app.state::<Shell>().identity.note("capture ended");
         if let Err(error) = &result {
             eprintln!("[capture] ended: {error}");
         }

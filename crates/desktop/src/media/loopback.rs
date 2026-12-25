@@ -65,6 +65,7 @@ impl Native for System {
                 };
                 capture(pid, &stop, &mut output).map_err(|e| e.to_string())
             });
+            app.state::<Shell>().identity.note("audio ended");
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -101,6 +102,9 @@ fn prepare(app: &AppHandle, publish: bool) -> std::result::Result<(u32, Option<R
         Some(pid) => pid,
         None => transport::browser_process(app)?,
     };
+    app.state::<Shell>()
+        .identity
+        .note(&format!("audio without {pid}"));
     let ring = publish
         .then(|| Ring::new(app, SLOTS, MAX_BUFFER))
         .transpose()?;
