@@ -19,7 +19,7 @@ url = "2.5"
 uuid = { version = "1.29", features = ["v4"] }
 # Only Set-Cookie parsing; the jar itself is src/cookies.rs.
 cookie = "0.18"
-tokio = { version = "1.54", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1.54", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tokio-util = "0.7"
 flate2 = "1.1"
 regex = "1.13"

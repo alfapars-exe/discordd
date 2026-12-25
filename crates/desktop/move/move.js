@@ -71,7 +71,7 @@
       case "F": return type === "File" && value.name === first && value.type === second && value.lastModified === third
         && sameBytes(bytesOf(fourth), new Uint8Array(await value.arrayBuffer()));
       case "k": {
-        if (type !== "CryptoKey" || value.extractable !== third || [...value.usages].sort().join() !== [...second].sort().join()) return false;
+        if (type !== "CryptoKey" || value.extractable !== third || value.usages.length !== second.length || !second.every((usage) => value.usages.includes(usage))) return false;
         if (third) return sameBytes(bytesOf(fourth), new Uint8Array(await crypto.subtle.exportKey("raw", value)));
         // Its bytes cannot be read, but what it seals must open with them.
         if (first.name !== "AES-GCM" || !second.includes("encrypt")) return true;

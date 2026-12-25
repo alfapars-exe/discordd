@@ -1,7 +1,7 @@
 //! What a new version is and whether it is ours: the signed manifest, the
 //! download and the check of the installer. update_commands.rs decides when.
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,6 +11,7 @@ use ring::digest::{Context, SHA512};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use crate::upstream::is_loopback;
@@ -242,9 +243,11 @@ impl Feed {
             return Ok(());
         }
         let failed = |e: io::Error| format!("The update could not be saved: {}", e.kind());
-        fs::create_dir_all(&self.folder).map_err(failed)?;
+        tokio::fs::create_dir_all(&self.folder)
+            .await
+            .map_err(failed)?;
         let part = path.with_extension("part");
-        let mut file = File::create(&part).map_err(failed)?;
+        let mut file = tokio::fs::File::create(&part).await.map_err(failed)?;
         let mut answer = self.get(&release.file).await?;
         let mut hash = Context::new(&SHA512);
         let mut transferred = 0;
@@ -254,19 +257,22 @@ impl Feed {
                 break;
             }
             hash.update(&chunk);
-            file.write_all(&chunk).map_err(failed)?;
+            file.write_all(&chunk).await.map_err(failed)?;
             report(Progress {
                 transferred,
                 total: release.size,
             });
         }
-        file.sync_all().map_err(failed)?;
-        drop(file);
+        // sync_all alone would not report a failed write.
+        file.flush().await.map_err(failed)?;
+        file.sync_all().await.map_err(failed)?;
+        // Closed for certain, which a tokio file does not promise when dropped.
+        drop(file.into_std().await);
         if transferred != release.size || hash.finish().as_ref() != release.sha512 {
-            let _ = fs::remove_file(&part);
+            let _ = tokio::fs::remove_file(&part).await;
             return Err("The downloaded update is not the one HiChat signed.".into());
         }
-        fs::rename(&part, &path).map_err(failed)
+        tokio::fs::rename(&part, &path).await.map_err(failed)
     }
 
     /// Off the async threads: it reads the whole file.

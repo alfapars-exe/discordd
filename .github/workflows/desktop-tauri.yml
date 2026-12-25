@@ -43,7 +43,7 @@ jobs:
       - name: Build the client
         working-directory: client
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npx vitest run src/platform
           npm run build
       # The real shell, hidden, against a server on the runner itself.
@@ -59,6 +59,7 @@ jobs:
       - name: Move from Electron and installer
         working-directory: .
         run: |
-          npm ci
+          npm ci --ignore-scripts
+          node node_modules/electron/install.js
           node crates/desktop/e2e/move.mjs
           node --test scripts/tauri-installer.test.mjs
