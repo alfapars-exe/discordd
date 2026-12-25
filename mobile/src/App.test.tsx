@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { launchImageLibrary } from 'react-native-image-picker';
+import { useE2EEStore } from '../../client/src/stores/e2eeStore';
 import { useUIStore } from '../../client/src/stores/uiStore';
 import App from './App';
 import { navigation } from './navigation';
@@ -70,6 +71,10 @@ test('files are chosen, sent and shown', async () => {
   const picture = await screen.findByTestId('picture-köpek.png');
   expect(picture).toBeTruthy();
   // Someone else's picture waits for a tap.
+  // A tap counts for this device only, so its keys have to be there first.
+  await waitFor(() => expect(useE2EEStore.getState().localDeviceId).toBeTruthy(), {
+    timeout: 15_000,
+  });
   await push('message_create', {
     ...message('m5', ''),
     user_id: 'u2',
@@ -78,7 +83,7 @@ test('files are chosen, sent and shown', async () => {
   });
   await fireEvent.press(await screen.findByTestId('reveal-media'));
   expect(await screen.findByTestId('picture-kuş.png')).toBeTruthy();
-});
+}, 30_000);
 
 test('the shared code knows which conversation is open, and can open one', async () => {
   const open = () => useUIStore.getState().destination;
