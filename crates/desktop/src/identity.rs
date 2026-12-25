@@ -28,6 +28,8 @@ pub struct Identity {
     pub overlay: PathBuf,
     /// How far the move from Electron has come; see old_data.rs.
     pub moved: PathBuf,
+    /// Downloaded installers.
+    pub updates: PathBuf,
     /// The Electron version's profile. A debug build never knows the real one.
     pub old_profile: Option<PathBuf>,
     /// The client build.
@@ -81,6 +83,7 @@ impl Identity {
             games: folder("APPDATA")?.join("registered-games.json"),
             overlay: folder("APPDATA")?.join("overlay-layout-v2.json"),
             moved: local.join("move.json"),
+            updates: local.join("updates"),
             old_profile: if cfg!(debug_assertions) {
                 debug_env("OLD_PROFILE").map(PathBuf::from)
             } else {
@@ -169,6 +172,7 @@ impl Identity {
             games: new.join("registered-games.json"),
             overlay: new.join("overlay-layout-v2.json"),
             moved: new.join("move.json"),
+            updates: new.join("updates"),
             old_profile: Some(folder.join("old")),
             dist: new.join("dist"),
             hooks: Some(folder.join("hooks.txt")),

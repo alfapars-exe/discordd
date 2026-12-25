@@ -13,7 +13,7 @@ const source = resolve(here, "../src/platform/tauri");
 export const output = resolve(here, "../../crates/desktop/adapter/adapter.js");
 
 /** In the order in which they run: a module comes after those it imports. */
-const MODULES = ["media", "adapter"];
+const MODULES = ["media", "updates", "adapter"];
 
 export function buildAdapter() {
   const modules = MODULES.map((name) => {

@@ -32,8 +32,11 @@ mod relay;
 mod settings;
 mod shutdown;
 mod sysinfo;
+mod toast;
 mod trace;
 mod tray;
+mod update;
+mod update_commands;
 mod upstream;
 mod validate;
 mod webview;
@@ -57,6 +60,7 @@ use media::Media;
 use relay::Relay;
 use settings::Settings;
 use shutdown::{Shutdown, Stop};
+use update_commands::Updates;
 use window::MAIN;
 
 /// Argument of a restarted process: the one it replaces.
@@ -78,6 +82,7 @@ pub struct Shell {
     pub cs2: Cs2Join,
     pub old_data: old_data::OldData,
     pub media: Media,
+    pub updates: Updates,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -141,6 +146,7 @@ pub fn restart(app: &AppHandle, args: &[String]) -> Result<(), String> {
         .args(args)
         .spawn()
         .map_err(|e| e.to_string())?;
+    app.state::<Shell>().updates.skip();
     quit(app);
     Ok(())
 }
@@ -191,6 +197,7 @@ pub fn quit(app: &AppHandle) {
                 eprintln!("[shutdown] {name} {reason}")
             })
             .await;
+        update_commands::finish(&app).await;
         app.exit(0);
     });
 }
@@ -293,6 +300,7 @@ fn main() {
         games: Games::new(identity.games.clone(), games::ThisMachine),
         maximized: Mutex::default(),
         media: Media::new(&identity),
+        updates: Updates::new(&identity),
         identity,
     };
     let app = tauri::Builder::default()
@@ -356,12 +364,18 @@ fn main() {
             media::commands::get_system_capture_status,
             media::commands::start_system_capture_diagnostic,
             media::commands::stop_system_capture_diagnostic,
+            update_commands::was_update_checked,
+            update_commands::subscribe_updates,
+            update_commands::check_update,
+            update_commands::download_update,
+            update_commands::install_update,
         ])
         .setup(move |app| {
             let app = app.handle().clone();
             if let Err(message) = setup(&app) {
                 fatal(&app.state::<Shell>().identity, &message);
             }
+            update_commands::start(&app);
             let games = app.state::<Shell>().games.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = games.initialize().await {
