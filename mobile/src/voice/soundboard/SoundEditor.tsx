@@ -63,11 +63,12 @@ export function SoundEditor({ serverId, sound, onClose, onSaved, onDeleted }: Pr
       sound ? 'common:somethingWentWrong' : 'uploadFailed',
       async () => {
         const wanted = name.trim();
-        // An emoji cannot be taken away on the server, only replaced.
         if (sound) {
+          const changed = emoji.trim() !== (sound.emoji ?? '');
+          // An empty emoji would leave the web client's button without a sign.
           return updateSound(serverId, sound.id, {
             name: wanted,
-            emoji: emoji.trim() || DEFAULT_EMOJI,
+            ...(changed && { emoji: emoji.trim() || DEFAULT_EMOJI }),
           });
         }
         const { start, end, file } = clip;

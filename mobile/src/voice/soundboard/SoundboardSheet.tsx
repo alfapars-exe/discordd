@@ -96,7 +96,7 @@ function Sounds({ serverId }: { serverId: string }) {
         </View>
       </View>
       <View style={styles.form}>
-        {!!error && <Problem>{t(error)}</Problem>}
+        {!!error && (error !== 'loadFailed' || found.length > 0) && <Problem>{t(error)}</Problem>}
         {sounds.length > 3 && (
           <Field
             label={t('search')}

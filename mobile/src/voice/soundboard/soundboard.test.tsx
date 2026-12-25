@@ -134,6 +134,8 @@ test('a refused sound and a failed list are said, and the list is asked again', 
     await useSoundboardStore.getState().fetchSounds();
   });
   server.answers[`GET ${path}`] = all;
+  // Said once, with the way to ask again.
+  expect(screen.getAllByText(text('soundboard:loadFailed'))).toHaveLength(1);
   await press('retry');
   expect(await screen.findByTestId('sound-a')).toBeTruthy();
 });
@@ -203,6 +205,10 @@ test('in the settings a sound is renamed and deleted without being in a call', a
   await press('sound-save');
   expect(await screen.findByText('🔊 Büyük gong')).toBeTruthy();
   await press('sound-edit-a');
+  await fireEvent.changeText(screen.getByTestId('sound-emoji'), '🥁');
+  await press('sound-save');
+  expect(await screen.findByText('🥁 Büyük gong')).toBeTruthy();
+  await press('sound-edit-a');
   await press('sound-delete');
   await press('sound-delete-yes');
   expect(await screen.findByTestId('sound-problem')).toHaveTextContent(
@@ -213,7 +219,10 @@ test('in the settings a sound is renamed and deleted without being in a call', a
   await waitFor(() => expect(screen.queryByTestId('sound-delete-yes')).toBeNull());
   expect(await screen.findByTestId('sound-edit-b')).toBeTruthy();
   expect(screen.queryByTestId('sound-edit-a')).toBeNull();
-  expect(sent('PATCH', `${path}/a`).map(body)).toEqual([{ name: 'Büyük gong', emoji: '🔊' }]);
+  expect(sent('PATCH', `${path}/a`).map(body)).toEqual([
+    { name: 'Büyük gong' },
+    { name: 'Büyük gong', emoji: '🥁' },
+  ]);
 });
 
 test('the settings say when the list failed or is empty', async () => {
