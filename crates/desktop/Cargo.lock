@@ -1144,6 +1144,7 @@ version = "0.1.0"
 dependencies = [
  "cookie",
  "flate2",
+ "png",
  "regex",
  "reqwest",
  "rustls",

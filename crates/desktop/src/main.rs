@@ -24,6 +24,7 @@ mod hotkeys;
 mod identity;
 mod key_listener;
 mod leases;
+mod media;
 mod navigation;
 mod overlay;
 mod processes;
@@ -52,6 +53,7 @@ use games::Games;
 use hotkeys::Hotkeys;
 use identity::Identity;
 use leases::Leases;
+use media::Media;
 use overlay::Overlay;
 use relay::Relay;
 use settings::Settings;
@@ -76,6 +78,7 @@ pub struct Shell {
     pub games: Games,
     pub cs2: Cs2Join,
     pub overlay: Overlay,
+    pub media: Media,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -98,6 +101,7 @@ impl Shell {
         self.hotkeys.retire();
         self.cs2.retire();
         self.overlay.main_gone();
+        self.media.retire();
     }
 
     pub fn send_maximized(&self, now: bool) {
@@ -166,7 +170,12 @@ pub fn quit(app: &AppHandle) {
         app.clone(),
     );
     tauri::async_runtime::spawn(async move {
+        let media = app.clone();
         let owners: Vec<(&'static str, Stop)> = vec![
+            (
+                "capture",
+                Box::pin(async move { media.state::<Shell>().media.shut_down().await }),
+            ),
             (
                 "cookies",
                 Box::pin(async move {
@@ -287,6 +296,7 @@ fn main() {
         games: Games::new(identity.games.clone(), games::ThisMachine),
         maximized: Mutex::default(),
         overlay: Overlay::new(&identity),
+        media: Media::new(&identity),
         identity,
     };
     let app = tauri::Builder::default()
@@ -358,6 +368,19 @@ fn main() {
             overlay::commands::close_overlay_chat_composer,
             overlay::commands::send_overlay_media_viewport,
             overlay::commands::set_overlay_media_receiver_ready,
+            media::commands::open_display_capture,
+            media::commands::update_display_capture,
+            media::commands::stop_display_capture,
+            media::commands::refresh_screen_picker,
+            media::commands::answer_screen_picker,
+            media::commands::get_desktop_sources,
+            media::commands::reserve_system_capture,
+            media::commands::start_system_capture,
+            media::commands::wait_system_capture,
+            media::commands::stop_system_capture,
+            media::commands::get_system_capture_status,
+            media::commands::start_system_capture_diagnostic,
+            media::commands::stop_system_capture_diagnostic,
         ])
         .setup(move |app| {
             let app = app.handle().clone();
@@ -394,6 +417,7 @@ fn main() {
             quit(app);
         }
         RunEvent::Exit => {
+            media::transport::forget();
             webview::forget_requests();
             overlay::forget();
             diagnostics::flush();

@@ -4,9 +4,10 @@
  * This file is not part of the client bundle. scripts/build-tauri-adapter.mjs
  * turns it into crates/desktop/adapter/adapter.js, which the shell runs in
  * every new document before the client's own scripts. It may therefore import
- * types only.
+ * types, and modules of this folder that the build script lists.
  */
 import type { DesktopAPI } from "../desktopApi";
+import { createMedia, installDisplayCapture, type MediaWindow } from "./media";
 
 type Promised<K extends keyof DesktopAPI> =
   Required<DesktopAPI>[K] extends (...args: never[]) => Promise<unknown> ? K : never;
@@ -17,7 +18,7 @@ interface TauriInternals {
   transformCallback(callback: (message: unknown) => void): number;
 }
 
-export interface ShellWindow {
+export interface ShellWindow extends MediaWindow {
   location: { protocol: string; host: string };
   top: unknown;
   __TAURI_INTERNALS__?: TauriInternals;
@@ -25,20 +26,25 @@ export interface ShellWindow {
 
 const ignore = () => {};
 
-export function createDesktopApi(shell: ShellWindow): DesktopAPI {
-  const internals = () => {
-    if (!shell.__TAURI_INTERNALS__) throw new Error("The desktop shell is not connected");
-    return shell.__TAURI_INTERNALS__;
-  };
+function internalsOf(shell: ShellWindow): TauriInternals {
+  if (!shell.__TAURI_INTERNALS__) throw new Error("The desktop shell is not connected");
+  return shell.__TAURI_INTERNALS__;
+}
 
-  /** Tauri rejects with a plain string; callers expect an Error. */
-  async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-    try {
-      return (await internals().invoke(command, args)) as T;
-    } catch (error) {
-      throw error instanceof Error ? error : new Error(String(error));
-    }
+/** Tauri rejects with a plain string; callers expect an Error. */
+async function invokeShell<T>(shell: ShellWindow, command: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return (await internalsOf(shell).invoke(command, args)) as T;
+  } catch (error) {
+    throw error instanceof Error ? error : new Error(String(error));
   }
+}
+
+export function createDesktopApi(
+  shell: ShellWindow,
+  media = createMedia(shell, (command, args) => invokeShell(shell, command, args)),
+): DesktopAPI {
+  const call = <T>(command: string, args?: Record<string, unknown>) => invokeShell<T>(shell, command, args);
 
   const explain = (member: keyof DesktopAPI) => `${member} is not available in this shell yet`;
 
@@ -47,15 +53,6 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
     <K extends keyof DesktopAPI>(member: K & Promised<K>) =>
     (): Promise<never> =>
       Promise.reject(new Error(explain(member)));
-
-  /** The same for members that return nothing: said once, in the console. */
-  const missingAction = (member: keyof DesktopAPI) => {
-    let said = false;
-    return () => {
-      if (!said) console.warn(explain(member));
-      said = true;
-    };
-  };
 
   /** An event that never comes. Nothing failed, so nothing is said. */
   const missingEvent = () => ignore;
@@ -73,7 +70,7 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
       console.warn("Window state is not available", error);
     };
     try {
-      const id = internals().transformCallback((raw) => {
+      const id = internalsOf(shell).transformCallback((raw) => {
         const { message, index } = raw as { message?: unknown; index: number };
         // Messages can overtake each other; only the newest state matters.
         if (typeof message !== "boolean" || index <= last) return;
@@ -113,7 +110,7 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
     const early = new Map<number, HotkeyEvent>();
     let next = 0;
     const subscription = (async () => {
-      const id = internals().transformCallback((raw) => {
+      const id = internalsOf(shell).transformCallback((raw) => {
         const { message, index } = raw as { message?: HotkeyEvent; index: number };
         if (!message) return;
         early.set(index, message);
@@ -163,7 +160,7 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
     const early = new Map<number, OverlayEvent>();
     let next = 0;
     const subscription = (async () => {
-      const id = internals().transformCallback((raw) => {
+      const id = internalsOf(shell).transformCallback((raw) => {
         const { message, index } = raw as { message?: OverlayEvent; index: number };
         if (!message) return;
         early.set(index, message);
@@ -253,20 +250,7 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
     onUpdateDownloaded: missingEvent,
     onUpdateError: missingEvent,
 
-    getDesktopSources: missing("getDesktopSources"),
-    onShowScreenPicker: missingEvent,
-    sendScreenPickerResult: missingAction("sendScreenPickerResult"),
-    reserveSystemCaptureLease: missing("reserveSystemCaptureLease"),
-    startSystemCaptureLease: missing("startSystemCaptureLease"),
-    releaseSystemCaptureLease: missing("releaseSystemCaptureLease"),
-    onSystemCaptureLeaseEvent: missingEvent,
-    startSystemCapture: missing("startSystemCapture"),
-    stopSystemCapture: missing("stopSystemCapture"),
-    removeCaptureListeners: ignore,
-    onCaptureAudioHeader: missingEvent,
-    onCaptureAudioData: missingEvent,
-    onCaptureAudioStopped: missingEvent,
-    onCaptureAudioError: missingEvent,
+    ...media.api,
 
     acquirePTTLease: (request) => callHotkeys("acquire_ptt_lease", { request: request ?? null }),
     releasePTTLease: (id) => callHotkeys("release_ptt_lease", { id: id ?? null }),
@@ -350,6 +334,8 @@ export function createDesktopApi(shell: ShellWindow): DesktopAPI {
 export function installDesktopApi(shell: ShellWindow): void {
   const own = shell.location.protocol === "app:" && shell.location.host === "hichat";
   if (!own || shell.top !== shell) return;
-  Object.defineProperty(shell, "electronAPI", { value: Object.freeze(createDesktopApi(shell)) });
+  const media = createMedia(shell, (command, args) => invokeShell(shell, command, args));
+  Object.defineProperty(shell, "electronAPI", { value: Object.freeze(createDesktopApi(shell, media)) });
+  installDisplayCapture(shell, media.getDisplayMedia);
   Object.defineProperty(shell, "hichatDesktopShell", { value: "tauri" });
 }

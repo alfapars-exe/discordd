@@ -5,6 +5,8 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::media::sources::Filter;
+
 pub struct Identity {
     /// AppUserModelID, folder name and base of the lock names.
     pub id: String,
@@ -73,6 +75,35 @@ impl Identity {
             browser_args: debug_env("BROWSER_ARGS").unwrap_or_default(),
             id,
         })
+    }
+
+    /// A test run sees only the windows of the process it names, and screens
+    /// only when it says so: never the person's own.
+    pub fn source_filter(&self) -> Filter {
+        if self.hooks.is_none() {
+            return Filter::default();
+        }
+        let pid = debug_env("SOURCES_PID").and_then(|pid| pid.parse().ok());
+        Filter {
+            only_pid: Some(pid.unwrap_or(0)),
+            screens: debug_env("SOURCES_SCREENS").is_some(),
+        }
+    }
+
+    /// Debug builds only: `cpu` or `warp` in place of the graphics processor.
+    pub fn capture_path(&self) -> Option<String> {
+        debug_env("CAPTURE")
+    }
+
+    /// Debug builds only: system audio leaves out this process in place of
+    /// the browser, which shows that the tests would hear an echo.
+    pub fn silenced_process(&self) -> Option<u32> {
+        debug_env("SILENCED_PID")?.parse().ok()
+    }
+
+    /// Tells a test run, and nobody else, what happened inside.
+    pub fn note(&self, event: &str) {
+        self.hooked(event);
     }
 
     /// True when the action was only written down, not to be done.

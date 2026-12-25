@@ -61,6 +61,19 @@
     "allow-confirm-overlay-open-inbox",
     "allow-confirm-overlay-prepare-notification-reply",
     "allow-confirm-overlay-open-chat",
-    "allow-resolve-overlay-chat-send"
+    "allow-resolve-overlay-chat-send",
+    "allow-open-display-capture",
+    "allow-update-display-capture",
+    "allow-stop-display-capture",
+    "allow-refresh-screen-picker",
+    "allow-answer-screen-picker",
+    "allow-get-desktop-sources",
+    "allow-reserve-system-capture",
+    "allow-start-system-capture",
+    "allow-wait-system-capture",
+    "allow-stop-system-capture",
+    "allow-get-system-capture-status",
+    "allow-start-system-capture-diagnostic",
+    "allow-stop-system-capture-diagnostic"
   ]
 }
