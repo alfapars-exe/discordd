@@ -160,6 +160,8 @@ try {
   shell(`input keyevent ${'KEYCODE_DEL '.repeat(20)}`);
   await type('login-password', password);
   tap(await byId('login-submit'));
+  // Everyone is greeted once.
+  tap(await byId('welcome-close'));
   const row = await byId(`channel-${channel.name}`);
   screenshot('channels');
   console.log('signed in; the server and its channels are listed');
