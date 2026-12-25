@@ -26,13 +26,17 @@ mod key_listener;
 mod leases;
 mod media;
 mod navigation;
+mod old_data;
 mod processes;
 mod relay;
 mod settings;
 mod shutdown;
 mod sysinfo;
+mod toast;
 mod trace;
 mod tray;
+mod update;
+mod update_commands;
 mod upstream;
 mod validate;
 mod webview;
@@ -56,6 +60,7 @@ use media::Media;
 use relay::Relay;
 use settings::Settings;
 use shutdown::{Shutdown, Stop};
+use update_commands::Updates;
 use window::MAIN;
 
 /// Argument of a restarted process: the one it replaces.
@@ -75,7 +80,9 @@ pub struct Shell {
     pub hotkeys: Hotkeys,
     pub games: Games,
     pub cs2: Cs2Join,
+    pub old_data: old_data::OldData,
     pub media: Media,
+    pub updates: Updates,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -110,9 +117,8 @@ impl Shell {
         }
     }
 
-    /// Not the bare identifier: that is the name the Electron app uses.
     pub fn run_name(&self) -> String {
-        format!("{}.shell", self.identity.id)
+        self.identity.run_name()
     }
 }
 
@@ -140,6 +146,7 @@ pub fn restart(app: &AppHandle, args: &[String]) -> Result<(), String> {
         .args(args)
         .spawn()
         .map_err(|e| e.to_string())?;
+    app.state::<Shell>().updates.skip();
     quit(app);
     Ok(())
 }
@@ -190,6 +197,7 @@ pub fn quit(app: &AppHandle) {
                 eprintln!("[shutdown] {name} {reason}")
             })
             .await;
+        update_commands::finish(&app).await;
         app.exit(0);
     });
 }
@@ -253,6 +261,7 @@ fn main() {
     let version = context.package_info().version.to_string();
     diagnostics::start(&identity.logs, &sysinfo::session(&version));
     relay::install_tls_provider();
+    let old_data = old_data::OldData::begin(&identity);
     let jar = Arc::new(Jar::open(identity.cookies.clone()));
     let relay = match Relay::new(jar, Leases::default(), upstream::ALLOW_LOOPBACK) {
         Ok(mut relay) => {
@@ -278,6 +287,7 @@ fn main() {
         }),
     );
     let shell = Shell {
+        old_data,
         cs2,
         settings: Mutex::new(settings),
         recoveries: crash::Recoveries::from_args(std::env::args()),
@@ -290,6 +300,7 @@ fn main() {
         games: Games::new(identity.games.clone(), games::ThisMachine),
         maximized: Mutex::default(),
         media: Media::new(&identity),
+        updates: Updates::new(&identity),
         identity,
     };
     let app = tauri::Builder::default()
@@ -353,12 +364,18 @@ fn main() {
             media::commands::get_system_capture_status,
             media::commands::start_system_capture_diagnostic,
             media::commands::stop_system_capture_diagnostic,
+            update_commands::was_update_checked,
+            update_commands::subscribe_updates,
+            update_commands::check_update,
+            update_commands::download_update,
+            update_commands::install_update,
         ])
         .setup(move |app| {
             let app = app.handle().clone();
             if let Err(message) = setup(&app) {
                 fatal(&app.state::<Shell>().identity, &message);
             }
+            update_commands::start(&app);
             let games = app.state::<Shell>().games.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = games.initialize().await {

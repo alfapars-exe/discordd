@@ -245,7 +245,6 @@ async function shellChecks() {
         await fail(electronAPI.setBadgeCount(-1, null)),
         await fail(electronAPI.writeClipboard(5)),
         await fail(electronAPI.cancelApiRequest("x")),
-        await fail(electronAPI.checkUpdate()),
         await fail(window.__TAURI_INTERNALS__.invoke("plugin:window|show")).then(String).then((m) => m === "done"),
       ]`), [
       "unknown app setting: diagnosticVerbose",
@@ -253,7 +252,6 @@ async function shellChecks() {
       "badge count must be in [0, 99999]",
       "clipboard text must be a string, got number",
       "Invalid API request ID",
-      "checkUpdate is not available in this shell yet",
       false,
     ]);
   });

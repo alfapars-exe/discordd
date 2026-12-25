@@ -8,9 +8,7 @@
  */
 import type { DesktopAPI } from "../desktopApi";
 import { createMedia, installDisplayCapture, type MediaWindow } from "./media";
-
-type Promised<K extends keyof DesktopAPI> =
-  Required<DesktopAPI>[K] extends (...args: never[]) => Promise<unknown> ? K : never;
+import { createUpdates } from "./updates";
 
 /** The part of Tauri's own page script this adapter needs. */
 interface TauriInternals {
@@ -45,17 +43,6 @@ export function createDesktopApi(
   media = createMedia(shell, (command, args) => invokeShell(shell, command, args)),
 ): DesktopAPI {
   const call = <T>(command: string, args?: Record<string, unknown>) => invokeShell<T>(shell, command, args);
-
-  const explain = (member: keyof DesktopAPI) => `${member} is not available in this shell yet`;
-
-  /** A member the contract requires and the shell does not have yet. */
-  const missing =
-    <K extends keyof DesktopAPI>(member: K & Promised<K>) =>
-    (): Promise<never> =>
-      Promise.reject(new Error(explain(member)));
-
-  /** An event that never comes. Nothing failed, so nothing is said. */
-  const missingEvent = () => ignore;
 
   const maximizedListeners = new Set<(isMaximized: boolean) => void>();
   let subscribed = false;
@@ -190,14 +177,10 @@ export function createDesktopApi(
     capturePerformanceTrace: () => call("capture_performance_trace"),
     cancelPerformanceTrace: () => call("cancel_performance_trace"),
 
-    wasUpdateChecked: missing("wasUpdateChecked"),
-    checkUpdate: missing("checkUpdate"),
-    downloadUpdate: missing("downloadUpdate"),
-    installUpdate: missing("installUpdate"),
-    onUpdateAvailable: missingEvent,
-    onUpdateProgress: missingEvent,
-    onUpdateDownloaded: missingEvent,
-    onUpdateError: missingEvent,
+    ...createUpdates({
+      call,
+      channel: (receive) => `__CHANNEL__:${internalsOf(shell).transformCallback(receive)}`,
+    }),
 
     ...media.api,
 

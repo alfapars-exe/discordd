@@ -231,7 +231,9 @@ fn on_event(window: &WebviewWindow, event: &WindowEvent) {
         WindowEvent::CloseRequested { api, .. } => {
             // Leaving is `quit`'s decision; it ends the process itself.
             api.prevent_close();
-            if !shell.shutdown.quitting() && shell.settings().flag("closeToTray") {
+            // As in electron/: with an update waiting, closing installs it.
+            let hide = shell.settings().flag("closeToTray") && !shell.updates.ready();
+            if !shell.shutdown.quitting() && hide {
                 report(window.hide());
             } else {
                 crate::quit(app);

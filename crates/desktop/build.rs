@@ -60,6 +60,11 @@ const COMMANDS: &[&str] = &[
     "get_system_capture_status",
     "start_system_capture_diagnostic",
     "stop_system_capture_diagnostic",
+    "was_update_checked",
+    "subscribe_updates",
+    "check_update",
+    "download_update",
+    "install_update",
 ];
 
 fn main() {

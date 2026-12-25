@@ -20,8 +20,8 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
-    WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE,
+    SetEvent, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -59,6 +59,12 @@ pub fn error_box(title: &str, text: &str) {
             MB_ICONERROR | MB_SETFOREGROUND,
         );
     }
+}
+
+/// Test runs only: no cleanup of any kind, as if killed from outside.
+pub fn end_at_once(code: u32) {
+    // SAFETY: the pseudo handle is always valid; nothing runs after this.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
 /// Waits for the process that asked for a restart, so that its lock and
