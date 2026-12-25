@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import { useHeaderHeight } from '@react-navigation/elements';
 import { useTranslation } from 'react-i18next';
 import type { MessageActionID } from '../../../client/src/components/chat/messageActionRegistry';
@@ -38,10 +39,16 @@ type Props = {
   actions?: Partial<Record<MessageActionID, false | ((message: ChatMessage) => void)>>;
   /** Shown in place of the composer. */
   notice?: ReactNode;
+  /** A group chat keeps its own drafts and spam decisions, though its context is that of a DM. */
+  kind?: 'channel' | 'dm' | 'group';
+  /** How many messages were unread when the page was opened. */
+  unread?: number;
+  /** The newest message is on the screen. Called once for each. */
+  onRead?: (messageId: string) => void;
 };
 
 /** A chat of any kind; the provider around it (channel or DM) says which. */
-export function Conversation({ encrypted, welcome, placeholder, notice }: Props) {
+export function Conversation({ encrypted, welcome, placeholder, notice, onRead }: Props) {
   const styles = useStyles();
   const theme = useTheme();
   const { t } = useTranslation(['chat', 'common', 'e2ee']);
@@ -56,6 +63,12 @@ export function Conversation({ encrypted, welcome, placeholder, notice }: Props)
   useEffect(() => {
     void fetchMessages();
   }, [fetchMessages, keys]);
+
+  const focused = useIsFocused();
+  const newest = messages.at(-1)?.id;
+  useEffect(() => {
+    if (focused && newest) onRead?.(newest);
+  }, [focused, newest, onRead]);
 
   return (
     <KeyboardAvoidingView
