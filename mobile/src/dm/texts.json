@@ -1,4 +1,16 @@
 {
-  "tr": {},
-  "en": {}
+  "tr": {
+    "details": "Sohbet ayrıntıları",
+    "blocked": "{{name}} engellendi. Yazmak için engeli kaldır.",
+    "encryption": "Uçtan uca şifreleme",
+    "loadOlder": "Daha eski mesajlarda ara",
+    "searchLoaded": "Şifreli mesajlar yalnızca bu telefonda, yüklenmiş olanlar arasında aranır."
+  },
+  "en": {
+    "details": "Conversation details",
+    "blocked": "You blocked {{name}}. Unblock them to write.",
+    "encryption": "End-to-end encryption",
+    "loadOlder": "Search older messages",
+    "searchLoaded": "Encrypted messages are searched only on this phone, among those already loaded."
+  }
 }
