@@ -16,6 +16,7 @@ import { chatPages } from './chat/routes';
 import { dmPages } from './dm/routes';
 import { inboxPages } from './inbox/routes';
 import { followPages, navigation } from './navigation';
+import { peoplePages } from './people/routes';
 import type { Routes } from './routes';
 import { serverPages } from './servers/routes';
 import { Tabs } from './Tabs';
@@ -33,6 +34,7 @@ const pages = [
   ...dmPages,
   ...voicePages,
   ...inboxPages,
+  ...peoplePages,
   ...accountPages,
   ...adminPages,
 ];

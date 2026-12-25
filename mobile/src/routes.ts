@@ -6,6 +6,7 @@ import type { AdminRoutes } from './admin/routes';
 import type { ChatRoutes } from './chat/routes';
 import type { DmRoutes } from './dm/routes';
 import type { InboxRoutes } from './inbox/routes';
+import type { PeopleRoutes } from './people/routes';
 import type { ServerRoutes } from './servers/routes';
 import type { VoiceRoutes } from './voice/routes';
 
@@ -22,6 +23,7 @@ export type Routes = { Tabs: NavigatorScreenParams<TabRoutes> | undefined } & Ac
   ChatRoutes &
   DmRoutes &
   InboxRoutes &
+  PeopleRoutes &
   ServerRoutes &
   VoiceRoutes;
 

@@ -51,6 +51,8 @@ import admin from '../admin/texts.json';
 import chat from '../chat/texts.json';
 import dm from '../dm/texts.json';
 import inbox from '../inbox/texts.json';
+import people from '../people/texts.json';
+import preferences from '../preferences/texts.json';
 import servers from '../servers/texts.json';
 import voice from '../voice/texts.json';
 
@@ -61,6 +63,8 @@ const phone = (language: 'tr' | 'en') => ({
   chat: chat[language],
   dm: dm[language],
   inbox: inbox[language],
+  people: people[language],
+  preferences: preferences[language],
   servers: servers[language],
   voice: voice[language],
 });
