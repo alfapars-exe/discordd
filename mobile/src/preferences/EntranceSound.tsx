@@ -18,6 +18,7 @@ import {
 } from '../../../client/src/utils/entrancePreset';
 import { Button, Field, Heading, IconButton, Row, SwitchRow } from '../ui/controls';
 import { SelectRow, Slider } from '../ui/inputs';
+import { ClipPreview, ClipUploader, PresetPreview } from '../voice/entrance';
 import { Form, Note, SyncStatus } from './parts';
 import { useRequests } from './requests';
 
@@ -55,7 +56,6 @@ export function EntranceSound() {
   return (
     <>
       <Note>{t('intro')}</Note>
-      <Note>{t('phone:preferences.entranceSilent')}</Note>
       {!!requests.problem && (
         <Note problem testID="entrance-problem">
           {requests.problem}
@@ -114,6 +114,7 @@ export function EntranceSound() {
           {sounds.map((clip) => (
             <ClipRow key={clip.id} clip={clip} requests={requests} />
           ))}
+          <ClipUploader />
         </>
       )}
       <Heading>{t('listenerTitle')}</Heading>
@@ -257,6 +258,7 @@ function Choice({ scope, title, saved, clips, requests, onDrop }: ChoiceProps) {
             onDone={(duration_ms) => setPreset({ ...preset, duration_ms })}
             testID={`entrance-${scope}-duration`}
           />
+          <PresetPreview preset={preset} testID={`entrance-${scope}-preview`} />
         </>
       )}
       <Form>
@@ -330,6 +332,7 @@ function ClipRow({ clip, requests }: { clip: Clip; requests: Requests }) {
       detail={t('seconds', { value: seconds(clip.duration_ms) })}
       end={
         <>
+          <ClipPreview clip={clip} />
           <IconButton
             icon="edit"
             label={t('rename')}
