@@ -4,6 +4,8 @@
 
 - Keep a screen share running for everyone when a viewer is moved to another voice channel, and when its quality is changed after a reconnect.
 - Keep the chosen frame rate and quality after an encryption key rotation instead of restarting the share with the wrong profile.
+- Show the update-ready notification once per version instead of every few minutes.
+- Fix automatic updates on Windows closing their own installer, which left the old version installed and offered the same update again.
 - Update desktop and client dependencies with published security advisories.
 
 ## 2.11.133 - 2026-11-25
