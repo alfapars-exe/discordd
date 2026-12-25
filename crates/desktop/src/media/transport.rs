@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use tauri::AppHandle;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use windows::Win32::Foundation::ERROR_INVALID_STATE;
 use windows_core::{HSTRING, Interface, Result};
 
 /// One i32 per slot at the start of the buffer, then the slots.
@@ -83,7 +84,10 @@ pub fn post(app: &AppHandle, json: String) {
         };
         // SAFETY: main thread; the string is copied.
         let sent = unsafe { page.webview.PostWebMessageAsJson(&HSTRING::from(json)) };
-        if let Err(error) = sent {
+        // While the shell ends there is nobody left to tell.
+        if let Err(error) = sent
+            && error.code() != ERROR_INVALID_STATE.to_hresult()
+        {
             eprintln!("[media] a message was not delivered: {error}");
         }
     });

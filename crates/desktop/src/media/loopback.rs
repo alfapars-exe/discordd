@@ -9,7 +9,7 @@ use std::mem::{ManuallyDrop, size_of};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::{E_FAIL, ERROR_TIMEOUT};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
@@ -24,6 +24,7 @@ use windows_core::{IUnknown, Interface, Ref, Result, implement};
 use super::audio::{Audio, Header, MAX_BUFFER, Native, Pcm};
 use super::native::{Alive, Event, Mta};
 use super::transport::{self, Ring};
+use crate::Shell;
 
 const ACTIVATION_LIMIT_MS: u32 = 5_000;
 const FLUSH: Duration = Duration::from_millis(20);
@@ -96,7 +97,10 @@ impl Native for System {
 }
 
 fn prepare(app: &AppHandle, publish: bool) -> std::result::Result<(u32, Option<Ring>), String> {
-    let pid = transport::browser_process(app)?;
+    let pid = match app.state::<Shell>().identity.silenced_process() {
+        Some(pid) => pid,
+        None => transport::browser_process(app)?,
+    };
     let ring = publish
         .then(|| Ring::new(app, SLOTS, MAX_BUFFER))
         .transpose()?;

@@ -84,6 +84,12 @@ impl Identity {
         debug_env("CAPTURE")
     }
 
+    /// Debug builds only: system audio leaves out this process in place of
+    /// the browser, which shows that the tests would hear an echo.
+    pub fn silenced_process(&self) -> Option<u32> {
+        debug_env("SILENCED_PID")?.parse().ok()
+    }
+
     /// True when the action was only written down, not to be done.
     pub fn hooked(&self, action: &str) -> bool {
         let Some(path) = &self.hooks else {
