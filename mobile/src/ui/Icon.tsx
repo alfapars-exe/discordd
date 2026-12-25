@@ -1,5 +1,5 @@
 import Svg, { Path } from 'react-native-svg';
-import { theme } from './theme';
+import { useTheme } from './theme';
 
 /** HiChat's own icons on a 24-unit grid; the first ones are the web client's. */
 const paths = {
@@ -57,12 +57,13 @@ export type IconName = keyof typeof paths;
 type Props = { name: IconName; size?: number; color?: string };
 
 /** Decoration only: the control around it carries the name for screen readers. */
-export function Icon({ name, size = 22, color = theme.muted }: Props) {
+export function Icon({ name, size = 22, color }: Props) {
+  const theme = useTheme();
   return (
     <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" accessible={false}>
       <Path
         d={paths[name]}
-        stroke={color}
+        stroke={color ?? theme.muted}
         strokeWidth={2}
         strokeLinecap="round"
         strokeLinejoin="round"

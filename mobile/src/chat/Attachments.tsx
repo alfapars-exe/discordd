@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Image, Modal, Pressable, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 import { getAuthGeneration } from '../../../client/src/api/client';
@@ -30,7 +30,7 @@ import { decryptFile } from '../client/crypto/fileEncryption';
 import { pickedFile, saveFile, uriOf } from '../client/files';
 import { Button, IconButton } from '../ui/controls';
 import { Icon } from '../ui/Icon';
-import { radius, space, theme } from '../ui/theme';
+import { radius, space, themed, useTheme } from '../ui/theme';
 
 type Shown = {
   file: ChatAttachment;
@@ -60,6 +60,7 @@ function describe(message: ChatMessage, file: ChatAttachment, index: number): Sh
 
 /** The files of a message. Pictures of others wait for a tap where the settings say so. */
 export function Attachments({ message }: { message: ChatMessage }) {
+  const styles = useStyles();
   const { t } = useTranslation('chat');
   const mode = useMediaMode(message.user_id);
   const [revealed, setRevealed] = useState(false);
@@ -128,6 +129,7 @@ function Attachment(shown: Shown) {
 }
 
 function Locked({ name }: { name: string }) {
+  const styles = useStyles();
   const { t } = useTranslation('e2ee');
   return (
     <View style={[styles.card, styles.line]}>
@@ -148,6 +150,7 @@ async function fetchFile({ file, name, type, secret }: Shown): Promise<File> {
 }
 
 function Picture(shown: Shown) {
+  const styles = useStyles();
   const { t } = useTranslation(['e2ee', 'chat']);
   const { file, secret, name } = shown;
   const [opened, setOpened] = useState<string>();
@@ -192,6 +195,7 @@ function Picture(shown: Shown) {
 }
 
 function Viewer({ source, onClose, ...shown }: Shown & { source: object; onClose: () => void }) {
+  const styles = useStyles();
   const { t } = useTranslation(['common', 'chat']);
   const insets = useSafeAreaInsets();
   const { save, busy } = useSave(shown);
@@ -235,6 +239,8 @@ function useSave(shown: Shown) {
 }
 
 function Card({ note, ...shown }: Shown & { note?: string }) {
+  const styles = useStyles();
+  const theme = useTheme();
   const { busy, save } = useSave(shown);
   const size = shown.file.file_size;
   return (
@@ -262,7 +268,7 @@ export function readableSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   card: {
     marginTop: space[2],
     padding: space[3],
@@ -282,4 +288,4 @@ const styles = StyleSheet.create({
     backgroundColor: theme.field,
   },
   viewer: { flex: 1, backgroundColor: 'rgba(0,0,0,0.95)' },
-});
+}));

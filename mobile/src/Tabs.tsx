@@ -12,7 +12,7 @@ import { InboxScreen } from './inbox/InboxScreen';
 import type { TabRoutes } from './routes';
 import { ChannelsScreen } from './servers/ChannelsScreen';
 import { Icon, type IconName } from './ui/Icon';
-import { theme } from './ui/theme';
+import { useTheme } from './ui/theme';
 import { VoiceBar } from './voice/VoiceLayer';
 
 const Tab = createBottomTabNavigator<TabRoutes>();
@@ -33,6 +33,7 @@ const bar = (props: BottomTabBarProps) => (
 
 /** The four places of the app; a voice connection stays visible above them. */
 export function Tabs() {
+  const theme = useTheme();
   const { t } = useTranslation('common');
   const { channels, direct, notices } = useUnreadTotals();
   return (

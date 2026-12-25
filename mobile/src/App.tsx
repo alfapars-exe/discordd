@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
-import { ActivityIndicator, StatusBar, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, StatusBar, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { DarkTheme, NavigationContainer } from '@react-navigation/native';
+import { DarkTheme, DefaultTheme, NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { useTranslation } from 'react-i18next';
 import '../../client/src/i18n';
@@ -21,7 +21,7 @@ import { serverPages } from './servers/routes';
 import { Tabs } from './Tabs';
 import { Confirm } from './ui/Confirm';
 import { Toasts } from './ui/Toasts';
-import { theme } from './ui/theme';
+import { themed, useTheme } from './ui/theme';
 import { voicePages } from './voice/routes';
 import { VoiceLayer } from './voice/VoiceLayer';
 
@@ -37,19 +37,9 @@ const pages = [
   ...adminPages,
 ];
 
-const navigationTheme = {
-  ...DarkTheme,
-  colors: {
-    ...DarkTheme.colors,
-    primary: theme.primary,
-    background: theme.background,
-    card: theme.surface,
-    text: theme.title,
-    border: theme.border,
-  },
-};
-
 export default function App() {
+  const theme = useTheme();
+  const styles = useStyles();
   const initialize = useAuthStore((s) => s.initialize);
   const ready = useAuthStore((s) => s.isInitialized);
   const userId = useAuthStore((s) => s.user?.id);
@@ -65,7 +55,7 @@ export default function App() {
 
   return (
     <SafeAreaProvider>
-      <StatusBar barStyle="light-content" />
+      <StatusBar barStyle={theme.light ? 'dark-content' : 'light-content'} />
       <View style={styles.app} onTouchStart={active}>
         {!ready ? <Starting /> : userId ? <Session key={userId} /> : <LoginScreen />}
         <Confirm />
@@ -79,6 +69,8 @@ export default function App() {
 const active = () => void window.dispatchEvent(new Event('touchstart'));
 
 function Starting() {
+  const styles = useStyles();
+  const theme = useTheme();
   const { t } = useTranslation('common');
   const waking = useAuthStore((s) => s.initPhase === 'waking');
   return (
@@ -90,10 +82,24 @@ function Starting() {
 }
 
 function Session() {
+  const theme = useTheme();
+  const base = theme.light ? DefaultTheme : DarkTheme;
+  const colors = {
+    ...base,
+    colors: {
+      ...base.colors,
+      primary: theme.primary,
+      background: theme.background,
+      card: theme.surface,
+      text: theme.title,
+      border: theme.border,
+      notification: theme.danger,
+    },
+  };
   return (
     <SessionProvider>
       <VoiceLayer>
-        <NavigationContainer ref={navigation} theme={navigationTheme} onStateChange={followPages}>
+        <NavigationContainer ref={navigation} theme={colors} onStateChange={followPages}>
           <Stack.Navigator>
             <Stack.Screen name="Tabs" component={Tabs} options={{ headerShown: false }} />
             {pages.map((page) => (
@@ -106,7 +112,7 @@ function Session() {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   app: { flex: 1 },
   starting: {
     flex: 1,
@@ -116,4 +122,4 @@ const styles = StyleSheet.create({
     backgroundColor: theme.background,
   },
   text: { color: theme.muted },
-});
+}));

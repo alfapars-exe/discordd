@@ -24,7 +24,7 @@ import { Avatar } from '../ui/Avatar';
 import { ConnectionBanner } from '../ui/ConnectionBanner';
 import { IconButton, Row } from '../ui/controls';
 import { Sheet } from '../ui/Sheet';
-import { radius, space, target, theme } from '../ui/theme';
+import { radius, space, target, themed, useTheme } from '../ui/theme';
 import { Attachments, readableSize } from './Attachments';
 
 type Props = {
@@ -37,6 +37,8 @@ type Props = {
 
 /** A chat of any kind; the provider around it (channel or DM) says which. */
 export function Conversation({ encrypted, welcome, placeholder }: Props) {
+  const styles = useStyles();
+  const theme = useTheme();
   const { t } = useTranslation(['chat', 'common', 'e2ee']);
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
@@ -95,6 +97,8 @@ export function Conversation({ encrypted, welcome, placeholder }: Props) {
 }
 
 function Composer({ placeholder }: { placeholder: string }) {
+  const styles = useStyles();
+  const theme = useTheme();
   const { t } = useTranslation(['chat', 'common', 'phone']);
   const { canSend, sendMessage, sendTyping } = useChatContext();
   const reportRejected = useAttachmentRejectionToast();
@@ -208,6 +212,7 @@ export function sameGroup(message: ChatMessage, before: ChatMessage | undefined)
 }
 
 function MessageRow({ message, grouped }: { message: ChatMessage; grouped: boolean }) {
+  const styles = useStyles();
   const { t, i18n } = useTranslation(['chat', 'common']);
   const author = message.author.display_name || message.author.username;
   const locked = message.encryption_version === 1 && message.content === null;
@@ -243,7 +248,7 @@ function MessageRow({ message, grouped }: { message: ChatMessage; grouped: boole
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   screen: { flex: 1, backgroundColor: theme.surface },
   messages: { flexGrow: 1, paddingHorizontal: space[4], paddingVertical: space[3] },
   hint: { padding: space[4], color: theme.muted, textAlign: 'center' },
@@ -284,4 +289,4 @@ const styles = StyleSheet.create({
   },
   disabled: { opacity: 0.5 },
   sendText: { color: theme.onPrimary, fontWeight: '700' },
-});
+}));

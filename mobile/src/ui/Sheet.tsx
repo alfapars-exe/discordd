@@ -1,21 +1,14 @@
 import type { ReactNode } from 'react';
-import {
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-} from 'react-native';
+import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, Text } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { radius, space, theme, type } from './theme';
+import { radius, space, type, themed } from './theme';
 
 type Props = { open: boolean; onClose: () => void; title?: string; children: ReactNode };
 
 /** A panel from the bottom, for menus and short forms. Back and a tap beside it close it. */
 export function Sheet({ open, onClose, title, children }: Props) {
+  const styles = useStyles();
   const { t } = useTranslation('common');
   const insets = useSafeAreaInsets();
   return (
@@ -43,7 +36,7 @@ export function Sheet({ open, onClose, title, children }: Props) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   fill: { flex: 1 },
   behind: { flex: 1, minHeight: 80, backgroundColor: 'rgba(0,0,0,0.5)' },
   panel: {
@@ -61,4 +54,4 @@ const styles = StyleSheet.create({
     fontSize: type.section.size,
     fontWeight: '800',
   },
-});
+}));

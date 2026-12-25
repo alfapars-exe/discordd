@@ -1,8 +1,8 @@
 import type { ReactNode } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ConnectionBanner } from './ConnectionBanner';
-import { space, theme, type } from './theme';
+import { space, type, themed } from './theme';
 
 /** The page of a bottom tab: its own title, clear of the status bar. */
 export function TabScreen({
@@ -14,6 +14,7 @@ export function TabScreen({
   actions?: ReactNode;
   children: ReactNode;
 }) {
+  const styles = useStyles();
   const insets = useSafeAreaInsets();
   return (
     <View style={[styles.screen, { paddingTop: insets.top }]}>
@@ -31,6 +32,7 @@ export function TabScreen({
 
 /** The scrolling body of a page that the navigator gives a header. */
 export function Page({ children }: { children: ReactNode }) {
+  const styles = useStyles();
   const insets = useSafeAreaInsets();
   return (
     <ScrollView
@@ -43,8 +45,8 @@ export function Page({ children }: { children: ReactNode }) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   screen: { flex: 1, backgroundColor: theme.background },
   header: { minHeight: 56, flexDirection: 'row', alignItems: 'center', paddingLeft: space[4] },
   title: { flex: 1, color: theme.title, fontSize: type.title.size, fontWeight: '800' },
-});
+}));

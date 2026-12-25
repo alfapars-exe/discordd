@@ -2,7 +2,6 @@ import type { ReactNode } from 'react';
 import {
   ActivityIndicator,
   Pressable,
-  StyleSheet,
   Switch,
   Text,
   TextInput,
@@ -10,7 +9,7 @@ import {
   type TextInputProps,
 } from 'react-native';
 import { Icon, type IconName } from './Icon';
-import { radius, space, target, theme } from './theme';
+import { radius, space, target, themed, useTheme } from './theme';
 
 type ButtonProps = {
   title: string;
@@ -22,6 +21,8 @@ type ButtonProps = {
 };
 
 export function Button({ title, onPress, kind = 'primary', busy, disabled, testID }: ButtonProps) {
+  const styles = useStyles();
+  const theme = useTheme();
   const off = disabled || busy;
   const color = kind === 'plain' ? theme.title : theme.onPrimary;
   return (
@@ -62,6 +63,8 @@ export function IconButton({
   selected,
   testID,
 }: IconButtonProps) {
+  const styles = useStyles();
+  const theme = useTheme();
   return (
     <Pressable
       accessibilityRole="button"
@@ -83,6 +86,8 @@ export function Field({
   style,
   ...input
 }: TextInputProps & { label: string; error?: string | null }) {
+  const styles = useStyles();
+  const theme = useTheme();
   return (
     <View style={styles.field}>
       <Text style={styles.label}>{label}</Text>
@@ -110,20 +115,34 @@ type RowProps = {
   end?: ReactNode;
   danger?: boolean;
   disabled?: boolean;
+  /** The chosen one of a list of choices. */
+  selected?: boolean;
   onPress?: () => void;
   onLongPress?: () => void;
   testID?: string;
 };
 
 /** One line of a list or a menu. */
-export function Row({ title, detail, icon, start, end, danger, disabled, ...rest }: RowProps) {
+export function Row({
+  title,
+  detail,
+  icon,
+  start,
+  end,
+  danger,
+  disabled,
+  selected,
+  ...rest
+}: RowProps) {
+  const styles = useStyles();
+  const theme = useTheme();
   const pressable = !!rest.onPress || !!rest.onLongPress;
   return (
     <Pressable
       accessible={pressable || undefined}
       accessibilityRole={pressable ? 'button' : undefined}
       accessibilityLabel={pressable ? [title, detail].filter(Boolean).join(', ') : undefined}
-      accessibilityState={{ disabled: !!disabled }}
+      accessibilityState={{ disabled: !!disabled, selected }}
       disabled={disabled || !pressable}
       style={({ pressed }) => [styles.row, pressed && styles.pressed, disabled && styles.off]}
       {...rest}
@@ -154,6 +173,8 @@ type SwitchRowProps = {
 };
 
 export function SwitchRow({ title, detail, value, onChange, disabled, testID }: SwitchRowProps) {
+  const styles = useStyles();
+  const theme = useTheme();
   return (
     <View style={styles.row}>
       <View style={styles.grow}>
@@ -175,6 +196,7 @@ export function SwitchRow({ title, detail, value, onChange, disabled, testID }: 
 
 /** The heading of a group of rows. */
 export function Heading({ children }: { children: string }) {
+  const styles = useStyles();
   return (
     <Text accessibilityRole="header" style={styles.heading}>
       {children}
@@ -183,11 +205,12 @@ export function Heading({ children }: { children: string }) {
 }
 
 export function Badge({ count }: { count: number }) {
+  const styles = useStyles();
   if (count <= 0) return null;
   return <Text style={styles.badge}>{count > 99 ? '99+' : count}</Text>;
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   button: {
     minHeight: target.touch,
     alignItems: 'center',
@@ -250,4 +273,4 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     textAlign: 'center',
   },
-});
+}));

@@ -1,10 +1,11 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useToastStore } from '../../../client/src/stores/toastStore';
-import { radius, space, theme } from './theme';
+import { radius, space, themed } from './theme';
 
 /** The short notices the shared code raises, such as a message that was not sent. */
 export function Toasts() {
+  const styles = useStyles();
   const insets = useSafeAreaInsets();
   const toasts = useToastStore((s) => s.toasts);
   const remove = useToastStore((s) => s.removeToast);
@@ -39,7 +40,7 @@ export function Toasts() {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   stack: { position: 'absolute', left: space[4], right: space[4], gap: space[2] },
   toast: {
     padding: space[3],
@@ -52,4 +53,4 @@ const styles = StyleSheet.create({
   title: { color: theme.title, fontWeight: '700' },
   text: { color: theme.text },
   action: { paddingTop: space[2], color: theme.primary, fontWeight: '700' },
-});
+}));

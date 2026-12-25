@@ -1,4 +1,4 @@
-import { FlatList, Pressable, SectionList, StyleSheet, Text, View } from 'react-native';
+import { FlatList, Pressable, SectionList, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 import { useChannelStore } from '../../../client/src/stores/channelStore';
@@ -10,7 +10,7 @@ import { ConnectionBanner } from '../ui/ConnectionBanner';
 import { Avatar } from '../ui/Avatar';
 import { Badge } from '../ui/controls';
 import { Icon, type IconName } from '../ui/Icon';
-import { radius, space, target, theme, type } from '../ui/theme';
+import { radius, space, target, type, themed } from '../ui/theme';
 
 const signs: Record<Channel['type'], IconName> = {
   text: 'hash',
@@ -21,6 +21,7 @@ const signs: Record<Channel['type'], IconName> = {
 
 /** Servers on the left, the chosen server's channels beside them. */
 export function ChannelsScreen() {
+  const styles = useStyles();
   const { t } = useTranslation(['channels', 'servers']);
   const insets = useSafeAreaInsets();
   const servers = useServerStore((s) => s.servers);
@@ -111,7 +112,7 @@ export function ChannelsScreen() {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   screen: { flex: 1, backgroundColor: theme.background },
   columns: { flex: 1, flexDirection: 'row' },
   rail: { width: 72 },
@@ -141,4 +142,4 @@ const styles = StyleSheet.create({
   unread: { color: theme.title, fontWeight: '700' },
   closed: { color: theme.muted },
   empty: { padding: space[4], color: theme.muted, textAlign: 'center' },
-});
+}));

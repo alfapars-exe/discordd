@@ -5,16 +5,17 @@ import {
   Platform,
   Pressable,
   ScrollView,
-  StyleSheet,
   Text,
   TextInput,
   type TextInputProps,
 } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useAuthStore } from '../../../client/src/stores/authStore';
-import { radius, space, target, theme, type } from '../ui/theme';
+import { radius, space, target, type, themed, useTheme } from '../ui/theme';
 
 export function LoginScreen() {
+  const styles = useStyles();
+  const theme = useTheme();
   const { t } = useTranslation('auth');
   const login = useAuthStore((s) => s.login);
   const clearError = useAuthStore((s) => s.clearError);
@@ -98,6 +99,7 @@ export function LoginScreen() {
 }
 
 function Field({ label, ...input }: TextInputProps & { label: string }) {
+  const styles = useStyles();
   return (
     <>
       <Text style={styles.label}>{label}</Text>
@@ -112,7 +114,7 @@ function Field({ label, ...input }: TextInputProps & { label: string }) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   screen: { flex: 1, backgroundColor: theme.background },
   form: { flexGrow: 1, justifyContent: 'center', padding: space[5], gap: space[2] },
   title: { color: theme.title, fontSize: type.title.size, fontWeight: '800', textAlign: 'center' },
@@ -137,4 +139,4 @@ const styles = StyleSheet.create({
   },
   disabled: { opacity: 0.5 },
   buttonText: { color: theme.onPrimary, fontSize: 16, fontWeight: '700' },
-});
+}));

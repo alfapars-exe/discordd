@@ -1,0 +1,941 @@
+{
+ "about": "Which part of mobile/src owes each item of coverage.json on the phone. \"done\" names the test that shows it.",
+ "items": {
+  "p0.coverage-ledger": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.baseline": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.visual-acceptance": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.release-checks": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.real-device-gate": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.deployment-boundary": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p1.settings-navigation": {
+   "area": "account"
+  },
+  "p1.settings-dialog": {
+   "area": "account"
+  },
+  "p1.profile-entry": {
+   "area": "account"
+  },
+  "p1.logout": {
+   "area": "account"
+  },
+  "p1.appearance": {
+   "area": "account"
+  },
+  "p1.related-links": {
+   "area": "account"
+  },
+  "p1.preferences": {
+   "area": "account"
+  },
+  "p1.capabilities": {
+   "area": "shared"
+  },
+  "p1.single-shell": {
+   "area": "shared"
+  },
+  "p1.drafts": {
+   "area": "shared"
+  },
+  "p1.channel-header": {
+   "area": "servers"
+  },
+  "p1.voice-binding": {
+   "area": "voice"
+  },
+  "p2.password": {
+   "area": "account"
+  },
+  "p2.totp": {
+   "area": "account"
+  },
+  "p2.recovery-codes": {
+   "area": "account"
+  },
+  "p2.sessions": {
+   "area": "account"
+  },
+  "p2.account-status": {
+   "area": "account"
+  },
+  "p2.disable-reactivate": {
+   "area": "account"
+  },
+  "p2.delete": {
+   "area": "account"
+  },
+  "p2.account-fields": {
+   "area": "account"
+  },
+  "p2.security-limits": {
+   "area": "account"
+  },
+  "p2.service-data": {
+   "area": "account"
+  },
+  "p2.telemetry-consent": {
+   "area": "account"
+  },
+  "p2.personalization-consent": {
+   "area": "account"
+  },
+  "p2.sponsored-activity": {
+   "not_applicable": "Excluded from the product."
+  },
+  "p2.sponsored-third-party": {
+   "not_applicable": "Excluded from the product."
+  },
+  "p2.export": {
+   "area": "account"
+  },
+  "p2.clip-consent": {
+   "area": "account"
+  },
+  "p2.profile-audience": {
+   "area": "account"
+  },
+  "p2.profile-update-sharing": {
+   "area": "account"
+  },
+  "p2.persistent-call-identity": {
+   "area": "account"
+  },
+  "p2.recording": {
+   "area": "account"
+  },
+  "p3.sensitive-sexual": {
+   "area": "account"
+  },
+  "p3.sensitive-disturbing": {
+   "area": "account"
+  },
+  "p3.spam": {
+   "area": "account"
+  },
+  "p3.classifier": {
+   "area": "chat"
+  },
+  "p3.classification-failure": {
+   "area": "chat"
+  },
+  "p3.server-dm-selector": {
+   "area": "account"
+  },
+  "p3.direct-messages": {
+   "area": "account"
+  },
+  "p3.message-requests": {
+   "area": "dm"
+  },
+  "p3.friend-everyone": {
+   "area": "account"
+  },
+  "p3.friend-mutual": {
+   "area": "account"
+  },
+  "p3.friend-server": {
+   "area": "account"
+  },
+  "p3.friend-custom-message": {
+   "area": "dm"
+  },
+  "p3.ignored": {
+   "area": "account"
+  },
+  "p3.blocked": {
+   "area": "account"
+  },
+  "p4.reply": {
+   "area": "chat"
+  },
+  "p4.reactions": {
+   "area": "chat"
+  },
+  "p4.bookmark": {
+   "area": "inbox"
+  },
+  "p4.edit": {
+   "area": "chat"
+  },
+  "p4.delete": {
+   "area": "chat"
+  },
+  "p4.pin": {
+   "area": "chat"
+  },
+  "p4.copy-text": {
+   "area": "chat"
+  },
+  "p4.copy-id": {
+   "area": "chat"
+  },
+  "p4.menu": {
+   "area": "chat"
+  },
+  "p4.forward": {
+   "area": "chat"
+  },
+  "p4.forward-e2ee": {
+   "area": "chat"
+  },
+  "p4.thread": {
+   "area": "chat"
+  },
+  "p4.thread-lifecycle": {
+   "area": "chat"
+  },
+  "p4.reminder": {
+   "area": "chat"
+  },
+  "p4.unread": {
+   "area": "chat"
+  },
+  "p4.copy-link": {
+   "area": "chat"
+  },
+  "p4.report": {
+   "area": "chat"
+  },
+  "p4.apps-entry": {
+   "area": "chat"
+  },
+  "p4.group-create": {
+   "area": "dm"
+  },
+  "p4.group-membership": {
+   "area": "dm"
+  },
+  "p4.group-message": {
+   "area": "dm"
+  },
+  "p4.group-rekey": {
+   "area": "dm"
+  },
+  "p4.group-call": {
+   "area": "voice"
+  },
+  "p4.invite-search": {
+   "area": "servers"
+  },
+  "p4.invite-per-recipient": {
+   "area": "servers"
+  },
+  "p4.invite-link": {
+   "area": "servers"
+  },
+  "p4.invite-expiry": {
+   "area": "servers"
+  },
+  "p4.invite-target": {
+   "area": "servers"
+  },
+  "p4.invite-private-warning": {
+   "area": "servers"
+  },
+  "p4.media-open": {
+   "area": "chat"
+  },
+  "p4.media-download": {
+   "area": "chat"
+  },
+  "p4.media-close": {
+   "area": "chat"
+  },
+  "p4.media-author": {
+   "area": "chat"
+  },
+  "p4.media-zoom": {
+   "area": "chat"
+  },
+  "p4.media-gallery": {
+   "area": "chat"
+  },
+  "p4.media-forward": {
+   "area": "chat"
+  },
+  "p4.media-menu": {
+   "area": "chat"
+  },
+  "p5.profile-fields": {
+   "area": "account"
+  },
+  "p5.profile-avatar": {
+   "area": "account"
+  },
+  "p5.profile-banner": {
+   "area": "account"
+  },
+  "p5.profile-cosmetics": {
+   "area": "account"
+  },
+  "p5.profile-preview": {
+   "area": "account"
+  },
+  "p5.profile-note": {
+   "area": "servers"
+  },
+  "p5.profile-actions": {
+   "area": "servers"
+  },
+  "p5.three-columns": {
+   "area": "account"
+  },
+  "p5.scope": {
+   "area": "account"
+  },
+  "p5.animated-banner": {
+   "area": "account"
+  },
+  "p5.theme-colors": {
+   "area": "account"
+  },
+  "p5.free-cosmetics": {
+   "area": "account"
+  },
+  "p5.board-tabs": {
+   "area": "servers"
+  },
+  "p5.widget-library": {
+   "area": "account"
+  },
+  "p5.widget-order": {
+   "area": "account"
+  },
+  "p5.favorite-game": {
+   "area": "servers"
+  },
+  "p5.liked-games": {
+   "area": "servers"
+  },
+  "p5.rotation-games": {
+   "area": "servers"
+  },
+  "p5.wishlist": {
+   "area": "servers"
+  },
+  "p5.game-link-widgets": {
+   "area": "servers"
+  },
+  "p5.watching-status": {
+   "area": "account"
+  },
+  "p5.badges-tags": {
+   "area": "servers"
+  },
+  "p5.manual-links": {
+   "area": "account"
+  },
+  "p5.link-cards": {
+   "area": "servers"
+  },
+  "p6.desktop": {
+   "not_applicable": "Needs system notifications, which the phone has not today: a separate decision."
+  },
+  "p6.taskbar-flash": {
+   "not_applicable": "No taskbar."
+  },
+  "p6.stream-notifications": {
+   "area": "inbox"
+  },
+  "p6.friend-anniversary": {
+   "area": "inbox"
+  },
+  "p6.online-friends": {
+   "area": "inbox"
+  },
+  "p6.profile-updates": {
+   "area": "inbox"
+  },
+  "p6.reaction-notifications": {
+   "area": "account"
+  },
+  "p6.event-crud": {
+   "area": "servers"
+  },
+  "p6.event-rsvp": {
+   "area": "servers"
+  },
+  "p6.event-scheduler": {
+   "area": "inbox"
+  },
+  "p6.sound-pack": {
+   "area": "shared"
+  },
+  "p6.sound-message": {
+   "area": "shared"
+  },
+  "p6.sound-current-channel": {
+   "area": "shared"
+  },
+  "p6.sound-incoming": {
+   "area": "voice"
+  },
+  "p6.sound-mute-all": {
+   "area": "shared"
+  },
+  "p6.badge": {
+   "area": "shared"
+  },
+  "p6.email-communication": {
+   "area": "account"
+  },
+  "p6.email-social": {
+   "area": "account"
+  },
+  "p6.email-updates": {
+   "area": "account"
+  },
+  "p6.email-tips": {
+   "area": "account"
+  },
+  "p6.email-recommendations": {
+   "area": "account"
+  },
+  "p6.unsubscribe-all": {
+   "area": "account"
+  },
+  "p6.advanced": {
+   "area": "account"
+  },
+  "p6.email-queue": {
+   "area": "account"
+  },
+  "p7.preview": {
+   "area": "account"
+  },
+  "p7.text-size": {
+   "area": "account"
+  },
+  "p7.underline-links": {
+   "area": "account"
+  },
+  "p7.display-name-styles": {
+   "area": "account"
+  },
+  "p7.ui-density": {
+   "area": "account"
+  },
+  "p7.message-density": {
+   "area": "account"
+  },
+  "p7.message-gap": {
+   "area": "account"
+  },
+  "p7.zoom": {
+   "not_applicable": "The phone's own text and display size take its place."
+  },
+  "p7.saturation": {
+   "area": "account"
+  },
+  "p7.custom-color-saturation": {
+   "area": "account"
+  },
+  "p7.high-contrast": {
+   "area": "account"
+  },
+  "p7.sync-contrast": {
+   "area": "account"
+  },
+  "p7.role-colors": {
+   "area": "account"
+  },
+  "p7.official-messages": {
+   "area": "account"
+  },
+  "p7.switch-indicators": {
+   "area": "account"
+  },
+  "p7.reduced-motion": {
+   "area": "account"
+  },
+  "p7.sync-motion": {
+   "area": "account"
+  },
+  "p7.notification-duration": {
+   "area": "account"
+  },
+  "p7.gif-playback": {
+   "area": "account"
+  },
+  "p7.emoji-animation": {
+   "area": "account"
+  },
+  "p7.sticker-animation": {
+   "area": "account"
+  },
+  "p7.speech-rate": {
+   "area": "account"
+  },
+  "p7.image-descriptions": {
+   "area": "account"
+  },
+  "p7.legacy-composer": {
+   "not_applicable": "The composer is already the system's own text field."
+  },
+  "p7.language": {
+   "area": "account"
+  },
+  "p7.time-format": {
+   "area": "account"
+  },
+  "p8.autostart": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.start-minimized": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.close-to-tray": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.hardware-acceleration": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.custom-keybinds": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.shortcut-registry": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.message-shortcuts": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.navigation-shortcuts": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.drag-shortcuts": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.chat-shortcuts": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.voice-shortcuts": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.other-shortcuts": {
+   "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+  },
+  "p8.system-helper": {
+   "not_applicable": "A desktop process."
+  },
+  "p8.performance-trace": {
+   "area": "account"
+  },
+  "p8.developer-mode": {
+   "area": "account"
+  },
+  "p8.owned-app-registry": {
+   "area": "account"
+  },
+  "p8.app-grants": {
+   "area": "account"
+  },
+  "p8.app-invoke": {
+   "area": "chat"
+  },
+  "p8.test-mode": {
+   "area": "account"
+  },
+  "p8.linked-games": {
+   "area": "account"
+  },
+  "p8.game-message-delivery": {
+   "area": "account"
+  },
+  "p9.input-device": {
+   "area": "voice"
+  },
+  "p9.output-device": {
+   "area": "voice"
+  },
+  "p9.microphone-level": {
+   "area": "voice"
+  },
+  "p9.output-level": {
+   "area": "voice"
+  },
+  "p9.noise-processing": {
+   "area": "voice"
+  },
+  "p9.ptt": {
+   "area": "voice"
+  },
+  "p9.camera-preview": {
+   "area": "voice"
+  },
+  "p9.camera-live-switch": {
+   "area": "voice"
+  },
+  "p9.camera-cancel": {
+   "area": "voice"
+  },
+  "p9.screenshare": {
+   "area": "voice"
+  },
+  "p9.share-audio": {
+   "area": "voice"
+  },
+  "p9.share-quality": {
+   "area": "voice"
+  },
+  "p9.voice-effects": {
+   "area": "voice"
+  },
+  "p9.soundboard": {
+   "area": "voice"
+  },
+  "p9.call-reconnect": {
+   "area": "voice"
+  },
+  "p9.device-acceptance": {
+   "area": "voice"
+  },
+  "p10.youtube-play": {
+   "area": "voice"
+  },
+  "p10.controls": {
+   "area": "voice"
+  },
+  "p10.playlist": {
+   "area": "voice"
+  },
+  "p10.search": {
+   "area": "voice"
+  },
+  "p10.queue-identity": {
+   "area": "voice"
+  },
+  "p10.queue-remove": {
+   "area": "voice"
+  },
+  "p10.queue-reorder": {
+   "area": "voice"
+  },
+  "p10.seek": {
+   "area": "voice"
+  },
+  "p10.shuffle": {
+   "area": "voice"
+  },
+  "p10.repeat": {
+   "area": "voice"
+  },
+  "p10.personal-volume": {
+   "area": "voice"
+  },
+  "p10.queue-persistence": {
+   "area": "voice"
+  },
+  "p10.restart-paused": {
+   "area": "voice"
+  },
+  "p10.reconnect": {
+   "area": "voice"
+  },
+  "p10.encrypted-room": {
+   "area": "voice"
+  },
+  "p10.errors": {
+   "area": "voice"
+  },
+  "p10.music-release": {
+   "area": "voice"
+  },
+  "p11.detect-games": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.manual-game": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.recent-games": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.game-metadata": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.activity-global": {
+   "area": "account"
+  },
+  "p11.online-share": {
+   "area": "account"
+  },
+  "p11.stream-share": {
+   "area": "account"
+  },
+  "p11.new-server-policy": {
+   "area": "account"
+  },
+  "p11.server-search-sort": {
+   "area": "account"
+  },
+  "p11.server-sharing": {
+   "area": "account"
+  },
+  "p11.friend-join": {
+   "area": "account"
+  },
+  "p11.voice-join": {
+   "area": "account"
+  },
+  "p11.join-protocol": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-current-game": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-master": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-compatibility": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-report": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-hotkey": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-focus": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-click-through": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-widgets": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-reset": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.voice-widget-preview": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.avatar-size": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.name-display": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.user-display": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.max-users": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.voice-widget-pin": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-message": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-welcome": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-live": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-game-activity": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p11.overlay-now-playing": {
+   "not_applicable": "Finds, joins or draws over games on Windows."
+  },
+  "p0.excluded-phone": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.excluded-family": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.excluded-age": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.excluded-age-commands": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.excluded-ios-age": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.excluded-payment": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.excluded-oauth": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.excluded-native-mobile": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.excluded-exclusive-fullscreen": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.github-integration": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p0.windows-update": {
+   "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+  },
+  "p1.mobile-layout": {
+   "area": "shared"
+  },
+  "p1.mobile-drawers": {
+   "area": "shared"
+  },
+  "p1.mobile-header": {
+   "area": "shared"
+  },
+  "p1.mobile-tab-bar": {
+   "area": "shared"
+  },
+  "p1.mobile-keyboard-offset": {
+   "area": "shared"
+  },
+  "p1.mobile-safe-area": {
+   "area": "shared"
+  },
+  "p1.mobile-app-resume": {
+   "area": "shared"
+  },
+  "p1.mobile-back-button": {
+   "area": "shared"
+  },
+  "p1.admin-platform-access": {
+   "area": "admin"
+  },
+  "p1.admin-livekit-instances": {
+   "area": "admin"
+  },
+  "p1.admin-livekit-metrics": {
+   "area": "admin"
+  },
+  "p1.admin-livekit-quota": {
+   "area": "admin"
+  },
+  "p1.admin-servers": {
+   "area": "admin"
+  },
+  "p1.admin-users": {
+   "area": "admin"
+  },
+  "p1.admin-logs": {
+   "area": "admin"
+  },
+  "p1.admin-delivery-health": {
+   "area": "admin"
+  },
+  "p1.admin-feedback": {
+   "area": "admin"
+  },
+  "p1.admin-connections": {
+   "not_applicable": "Chooses the desktop app's backend; the phone's is fixed when it is built."
+  },
+  "p1.server-general-admin": {
+   "area": "servers"
+  },
+  "p1.server-channel-admin": {
+   "area": "servers"
+  },
+  "p1.server-roles": {
+   "area": "servers"
+  },
+  "p1.server-member-roles": {
+   "area": "servers"
+  },
+  "p1.server-nickname": {
+   "area": "servers"
+  },
+  "p1.server-expressions-admin": {
+   "area": "servers"
+  },
+  "p1.server-invite-admin": {
+   "area": "servers"
+  },
+  "p1.server-ownership-transfer": {
+   "area": "servers"
+  },
+  "p3.server-kick": {
+   "area": "servers"
+  },
+  "p3.server-ban": {
+   "area": "servers"
+  },
+  "p3.server-timeout": {
+   "area": "servers"
+  },
+  "p3.server-audit-log": {
+   "area": "servers"
+  },
+  "p3.voice-moderation": {
+   "area": "voice"
+  },
+  "p3.platform-ban": {
+   "area": "admin"
+  },
+  "p3.admin-reports": {
+   "area": "admin"
+  },
+  "p5.admin-badges": {
+   "area": "admin"
+  },
+  "p6.admin-email-campaigns": {
+   "area": "admin"
+  },
+  "p9.mobile-voice-card": {
+   "area": "voice"
+  },
+  "p9.mobile-background-call": {
+   "area": "voice"
+  },
+  "p9.mobile-native-voice": {
+   "area": "voice"
+  },
+  "p9.mobile-native-voice-drop": {
+   "area": "voice"
+  },
+  "p9.mobile-audio-interruption": {
+   "area": "voice"
+  },
+  "p9.mobile-native-screenshare": {
+   "area": "voice"
+  },
+  "p9.soundboard-panel": {
+   "area": "voice"
+  },
+  "p9.soundboard-upload": {
+   "area": "voice"
+  },
+  "p9.soundboard-delete": {
+   "area": "voice"
+  },
+  "p9.soundboard-rename": {
+   "area": "voice"
+  },
+  "p9.soundboard-live-sync": {
+   "area": "voice"
+  },
+  "p9.soundboard-indicator": {
+   "area": "voice"
+  },
+  "p9.entrance-personal": {
+   "area": "voice"
+  },
+  "p9.entrance-listener": {
+   "area": "voice"
+  },
+  "p9.entrance-server": {
+   "area": "voice"
+  },
+  "p9.entrance-mutes": {
+   "area": "voice"
+  }
+ }
+}

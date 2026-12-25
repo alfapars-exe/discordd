@@ -3,7 +3,8 @@
  * everything else. `document` only says whether the app is in front; settings
  * the client writes to its styles are dropped, and nothing can be drawn.
  */
-import { AppState } from 'react-native';
+import { useSyncExternalStore } from 'react';
+import { AccessibilityInfo, AppState, Platform } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import { createMMKV } from 'react-native-mmkv';
 import { install } from 'react-native-quick-crypto';
@@ -99,6 +100,55 @@ web.CustomEvent ??= PlainCustomEvent;
 
 // `window` is the global object: the client sends itself events through it.
 Object.assign(web, eventTarget());
+
+/** What the system's own settings answer to the media queries the client asks. */
+const system = eventTarget();
+const settings: Record<string, boolean> = {};
+function setting(
+  query: string,
+  name: 'reduceMotionChanged' | 'highTextContrastChanged' | 'darkerSystemColorsChanged',
+  read: () => Promise<boolean>,
+) {
+  const set = (on: boolean) => {
+    if (on === !!settings[query]) return;
+    settings[query] = on;
+    system.dispatchEvent(new PlainEvent(query) as unknown as Event);
+  };
+  read().then(set, () => {});
+  AccessibilityInfo.addEventListener(name, set);
+}
+setting('(prefers-reduced-motion: reduce)', 'reduceMotionChanged', () =>
+  AccessibilityInfo.isReduceMotionEnabled(),
+);
+if (Platform.OS === 'ios') {
+  setting('(prefers-contrast: more)', 'darkerSystemColorsChanged', () =>
+    AccessibilityInfo.isDarkerSystemColorsEnabled(),
+  );
+} else {
+  setting('(prefers-contrast: more)', 'highTextContrastChanged', () =>
+    AccessibilityInfo.isHighTextContrastEnabled(),
+  );
+}
+web.matchMedia = (query: string) => ({
+  media: query,
+  get matches() {
+    return !!settings[query];
+  },
+  addEventListener: (_type: string, listener: Listener) => system.addEventListener(query, listener),
+  removeEventListener: (_type: string, listener: Listener) =>
+    system.removeEventListener(query, listener),
+});
+
+/** One of those settings, live. */
+export function useSystemSetting(query: string): boolean {
+  return useSyncExternalStore(
+    (changed) => {
+      system.addEventListener(query, changed);
+      return () => system.removeEventListener(query, changed);
+    },
+    () => !!settings[query],
+  );
+}
 
 const unstyled = {
   style: { setProperty() {}, removeProperty() {} },

@@ -1,10 +1,11 @@
-import { StyleSheet, Text } from 'react-native';
+import { Text } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { Page } from './Screen';
-import { space, theme } from './theme';
+import { space, themed } from './theme';
 
 /** Holds the place of a page that is not on the phone yet. */
 export function Soon() {
+  const styles = useStyles();
   const { t } = useTranslation('common');
   return (
     <Page>
@@ -13,6 +14,6 @@ export function Soon() {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed((theme) => ({
   text: { padding: space[5], color: theme.muted, textAlign: 'center' },
-});
+}));
