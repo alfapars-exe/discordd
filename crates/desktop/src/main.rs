@@ -25,6 +25,7 @@ mod identity;
 mod key_listener;
 mod leases;
 mod navigation;
+mod overlay;
 mod processes;
 mod relay;
 mod settings;
