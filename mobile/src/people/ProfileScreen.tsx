@@ -17,11 +17,11 @@ import { useP2PCallStore } from '../../../client/src/stores/p2pCallStore';
 import { usePreferencesStore } from '../../../client/src/stores/preferencesStore';
 import { usePresenceStore } from '../../../client/src/stores/presenceStore';
 import { useToastStore } from '../../../client/src/stores/toastStore';
-import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { showApiError } from '../../../client/src/utils/apiError';
 import { copyToClipboard } from '../../../client/src/utils/constants';
 import { formatFullDateTime } from '../../../client/src/utils/dateFormat';
 import type { Routes } from '../routes';
+import { useSocket } from '../Session';
 import { Button, Heading, IconButton, Row } from '../ui/controls';
 import { SelectRow } from '../ui/inputs';
 import { Page } from '../ui/Screen';
@@ -105,10 +105,11 @@ const STATUSES = ['online', 'idle', 'dnd', 'offline'] as const;
 
 function OwnStatus() {
   const { t } = useTranslation('common');
+  const { sendWS } = useSocket();
   const status = useAuthStore((s) => s.manualStatus);
   const choose = (next: UserStatus) => {
     useAuthStore.getState().setManualStatus(next);
-    useVoiceStore.getState()._wsSend?.('presence_update', { status: next, is_auto: false });
+    sendWS('presence_update', { status: next, is_auto: false });
   };
   return (
     <SelectRow<UserStatus>
@@ -145,15 +146,11 @@ function Contact({ who }: { who: Identity }) {
     if (sure) await tell(store.removeFriend(who.id));
   };
   const add = async () => {
-    const { success, error } = await store.sendRequest(who.username);
-    useToastStore
-      .getState()
-      .addToast(
-        success ? 'success' : 'error',
-        success
-          ? t('friendRequestSent', { username: who.username })
-          : error || t('somethingWentWrong'),
-      );
+    const { success } = await store.sendRequest(who.username);
+    const text = success
+      ? t('friendRequestSent', { username: who.username })
+      : t('somethingWentWrong');
+    useToastStore.getState().addToast(success ? 'success' : 'error', text);
   };
   return (
     <>

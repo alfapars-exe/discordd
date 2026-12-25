@@ -6,7 +6,6 @@ import { useBadgeStore } from '../../../client/src/stores/badgeStore';
 import { useBlockStore } from '../../../client/src/stores/blockStore';
 import { usePreferencesStore } from '../../../client/src/stores/preferencesStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
-import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { Permissions } from '../../../client/src/utils/permissions';
 import { sent, server, signIn, push, Socket } from '../../test/app';
 import { navigation } from '../navigation';
@@ -316,12 +315,13 @@ describe('a profile', () => {
   it('changes only the own status on the own profile', async () => {
     server.answers['GET /users/u1/profile-showcase'] = showcase();
     await signIn();
-    const send = jest.fn();
-    await act(async () => useVoiceStore.getState().registerWsSend(send));
     await go('Profile', { userId: 'u1' });
     await press('own-status');
     await press('own-status-dnd');
-    expect(send).toHaveBeenCalledWith('presence_update', { status: 'dnd', is_auto: false });
+    expect(Socket.last.sent.map((text) => JSON.parse(text))).toContainEqual({
+      op: 'presence_update',
+      d: { status: 'dnd', is_auto: false },
+    });
     expect(screen.queryByTestId('profile-message')).toBeNull();
     expect(screen.queryByTestId('profile-report')).toBeNull();
   });
@@ -518,7 +518,7 @@ describe('friends', () => {
     expect(await screen.findByTestId('friend-remove')).toBeTruthy();
   });
 
-  it('answers requests and says when they cannot be loaded', async () => {
+  it('answers requests, and says when the friends cannot be loaded', async () => {
     server.answers['GET /friends/requests'] = {
       incoming: [friendship('f1', 'u2', 'berk', { status: 'pending' })],
       outgoing: [friendship('f2', 'u3', 'cem', { status: 'pending' })],
@@ -551,7 +551,7 @@ describe('friends', () => {
     await press('friends-add');
     await type('add-friend-name', 'berk ');
     await press('add-friend-send');
-    expect(await screen.findByText('user not found')).toBeTruthy();
+    expect(await screen.findByText(/İstek gönderilemedi|could not be sent/)).toBeTruthy();
     server.answers['POST /friends/requests'] = friendship('f1', 'u2', 'berk', {
       status: 'pending',
     });

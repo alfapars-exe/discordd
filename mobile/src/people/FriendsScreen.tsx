@@ -293,9 +293,10 @@ function AddFriend({ onClose }: { onClose: () => void }) {
     const username = name.trim();
     if (!username) return;
     setResult({});
-    const { success, error, friendship } = await useFriendStore.getState().sendRequest(username);
+    const { success, friendship } = await useFriendStore.getState().sendRequest(username);
     if (!success) {
-      setResult({ error: error || t('somethingWentWrong') });
+      // The store answers with internal codes and English sentences only.
+      setResult({ error: t('phone:people.friendError') });
       return;
     }
     setResult({ sent: t('friendRequestSent', { username }) });
