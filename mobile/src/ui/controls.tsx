@@ -248,7 +248,7 @@ const useStyles = themed((theme) => ({
   },
   error: { color: theme.danger },
   row: {
-    minHeight: 52,
+    minHeight: theme.row(),
     flexDirection: 'row',
     alignItems: 'center',
     gap: space[3],

@@ -9,6 +9,7 @@
 import { StyleSheet, type ImageStyle, type TextStyle, type ViewStyle } from 'react-native';
 import { useAccessibilityStore } from '../../../client/src/stores/accessibilityStore';
 import { useSettingsStore } from '../../../client/src/stores/settingsStore';
+import { useTimeFormatStore } from '../../../client/src/stores/timeFormatStore';
 import { THEMES, type ThemeId } from '../../../client/src/styles/themes';
 import { radius, redesignMidnightColors, space, target, type } from '../../../client/src/ui/tokens';
 import { useSystemSetting } from '../client/globals';
@@ -25,7 +26,11 @@ export function saturate(color: string, saturation: number): string {
   return `#${mixed.map((part) => part.toString(16).padStart(2, '0')).join('')}`;
 }
 
-function build(id: ThemeId, contrast: boolean, saturation: number) {
+/** How far apart things are, by the density of the accessibility settings. */
+export const spread = { compact: 0.85, default: 1, cozy: 1.15 };
+type Density = keyof typeof spread;
+
+function build(id: ThemeId, contrast: boolean, saturation: number, density: Density) {
   const colors: Record<string, string> = {
     '--on-primary': '#ffffff',
     ...THEMES[id].colors,
@@ -50,6 +55,8 @@ function build(id: ThemeId, contrast: boolean, saturation: number) {
     danger: color('red'),
     good: color('green'),
     warning: color('yellow'),
+    /** The height of a row at the chosen density, never too low to touch. */
+    row: (height = 52) => Math.max(target.touch, Math.round(height * spread[density])),
   };
 }
 export type Theme = ReturnType<typeof build>;
@@ -61,17 +68,25 @@ export function useTheme(): Theme {
   const asked = useAccessibilityStore((s) => s.highContrast);
   const follow = useAccessibilityStore((s) => s.syncHighContrast);
   const saturation = useAccessibilityStore((s) => s.saturation);
+  const density = useAccessibilityStore((s) => s.density);
+  useTimeFormatStore((s) => s.timeFormat); // read by the date helpers
   const system = useSystemSetting('(prefers-contrast: more)');
   const contrast = asked || (follow && system);
-  const key = `${id} ${contrast} ${saturation}`;
+  const key = `${id} ${contrast} ${saturation} ${density}`;
   let theme = built.get(key);
   if (!theme) {
     // Dragging the saturation slider must not pile them up.
     if (built.size > 8) built.clear();
-    theme = build(id, contrast, saturation);
+    theme = build(id, contrast, saturation, density);
     built.set(key, theme);
   }
   return theme;
+}
+
+/** For the colours people chose, such as a role's: softened only where the reader asked for it. */
+export function useCustomColor(): (color: string) => string {
+  const saturation = useAccessibilityStore((s) => (s.saturateCustomColors ? s.saturation : 100));
+  return (color) => saturate(color, saturation);
 }
 
 type Styles<T> = { [K in keyof T]: ViewStyle | TextStyle | ImageStyle };

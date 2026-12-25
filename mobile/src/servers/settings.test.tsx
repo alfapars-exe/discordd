@@ -1,8 +1,8 @@
 /* eslint-disable no-bitwise -- permissions are bits */
 import { launchImageLibrary } from 'react-native-image-picker';
-import { fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { Permissions } from '../../../client/src/utils/permissions';
-import { channel, push, sent, server } from '../../test/app';
+import { channel, push, sent, server, Socket } from '../../test/app';
 import {
   be,
   beOwner,
@@ -142,6 +142,65 @@ test('makes, orders and deletes roles', async () => {
   await fireEvent.press(await screen.findByTestId('confirm-yes'));
   await waitFor(() => expect(sent('DELETE', '/servers/s1/roles/r9')).toHaveLength(1));
   await waitFor(() => expect(screen.queryByTestId('delete-role')).toBeNull());
+});
+
+test('a role is dragged to its place, and goes back when the server refuses', async () => {
+  beOwner();
+  server.answers['GET /servers/s1/roles'] = [owner, boss, helper, guest, everyone];
+  server.answers['PATCH /servers/s1/roles/reorder'] = () => [500, 'down'];
+  await visitSection('roles');
+  // Screen readers use the menu, so the grips are hidden from them.
+  const hidden = { includeHiddenElements: true };
+  const grip = (name: string) => screen.queryByTestId(`drag-${name}`, hidden);
+  const names = () => screen.getAllByTestId(/^role-/).map((row) => row.props.testID.slice(5));
+  const drag = async (name: string, distance: number) => {
+    const at = (pageY: number) => ({ nativeEvent: { pageY } });
+    for (const line of screen.getAllByTestId(/^drag-/, hidden))
+      await fireEvent(line, 'layout', { nativeEvent: { layout: { height: 50 } } });
+    await fireEvent(grip(name)!, 'responderGrant', at(300));
+    await fireEvent(grip(name)!, 'responderMove', at(300 + distance));
+  };
+  const drop = (name: string) => fireEvent(grip(name)!, 'responderRelease');
+
+  expect(await screen.findByTestId('drag-Guest', hidden)).toBeTruthy();
+  expect(grip('Owner')).toBeNull();
+  expect(grip('everyone')).toBeNull();
+  await drag('Guest', -400);
+  expect(names()).toEqual(['Owner', 'Guest', 'Boss', 'Helper', 'everyone']);
+  await drop('Guest');
+  expect(await screen.findByText(text('settings:roleReorderError'))).toBeTruthy();
+  await waitFor(() => expect(names()).toEqual(['Owner', 'Boss', 'Helper', 'Guest', 'everyone']));
+
+  server.answers['PATCH /servers/s1/roles/reorder'] = [
+    owner,
+    { ...helper, position: 4 },
+    { ...boss, position: 3 },
+    guest,
+    everyone,
+  ];
+  await drag('Boss', 55);
+  await drop('Boss');
+  await waitFor(() => expect(sent('PATCH', '/servers/s1/roles/reorder')).toHaveLength(2));
+  expect(body(sent('PATCH', '/servers/s1/roles/reorder')[1]).items).toEqual([
+    { id: 'r3', position: 4 },
+    { id: 'r4', position: 3 },
+    { id: 'r2', position: 2 },
+  ]);
+  await waitFor(() => expect(names()).toEqual(['Owner', 'Helper', 'Boss', 'Guest', 'everyone']));
+});
+
+test('a role changed elsewhere shows at once', async () => {
+  const live = (op: string, d: object) =>
+    act(async () => Socket.last.onmessage?.({ data: JSON.stringify({ op, server_id: 's1', d }) }));
+  be(Permissions.Admin, [everyone, { ...owner, permissions: Permissions.Admin }]);
+  server.answers['GET /servers/s1/roles'] = [owner, guest, everyone];
+  await visitSection('roles');
+  await screen.findByTestId('role-Guest');
+  server.answers['GET /servers/s1/roles'] = [owner, { ...guest, name: 'Konuk' }, everyone];
+  await live('role_update', { ...guest, name: 'Konuk' });
+  expect(await screen.findByTestId('role-Konuk')).toBeTruthy();
+  await live('role_delete', { id: 'r2' });
+  await waitFor(() => expect(screen.queryByTestId('role-Konuk')).toBeNull());
 });
 
 const emoji = {

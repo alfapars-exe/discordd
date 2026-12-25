@@ -23,7 +23,7 @@ export function BlockedUsers() {
   const styles = useStyles();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { blockedUsers, isLoading } = useBlockedUsers();
+  const { blockedUsers, isLoading, failed, retry } = useBlockedUsers();
   const { ignoredUsers = {} } = usePrivacy();
   const [query, setQuery] = useState('');
 
@@ -57,7 +57,18 @@ export function BlockedUsers() {
           <Form>
             <Note>{t('blockedUsersDesc')}</Note>
             {isLoading && <Note>{t('loading')}</Note>}
-            {!isLoading && !blocked.length && <Note>{t('noBlockedUsers')}</Note>}
+            {failed && (
+              <>
+                <Note tone="error">{t('phone:people.blockedError')}</Note>
+                <Button
+                  title={t('phone:people.retry')}
+                  kind="plain"
+                  onPress={retry}
+                  testID="blocked-retry"
+                />
+              </>
+            )}
+            {!isLoading && !failed && !blocked.length && <Note>{t('noBlockedUsers')}</Note>}
           </Form>
         ) : (
           <View>

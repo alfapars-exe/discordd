@@ -64,7 +64,7 @@ function Conversation({ row, onOpen }: { row: InboxDMRow; onOpen: (row: InboxDMR
 
 const useStyles = themed((theme) => ({
   row: {
-    minHeight: 60,
+    minHeight: theme.row(60),
     flexDirection: 'row',
     alignItems: 'center',
     gap: space[3],

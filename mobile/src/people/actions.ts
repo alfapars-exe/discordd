@@ -24,6 +24,14 @@ export function errorText(answer: APIResponse<unknown>): string {
   return i18n.t(messageKey as 'errors:unknown', values) as string;
 }
 
+/** Why a friend request was not sent. */
+export function friendProblem(answer: APIResponse<unknown>): string {
+  if (answer.status === 404) return i18n.t('phone:people.friendUnknown');
+  if (answer.status === 409) return i18n.t('phone:people.friendAlready');
+  if (answer.status === 403) return i18n.t('phone:people.friendRefused');
+  return errorText(answer);
+}
+
 /** Runs one action at a time, so that a second tap does nothing. */
 export function useBusy() {
   const running = useRef(false);

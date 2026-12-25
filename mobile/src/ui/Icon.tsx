@@ -34,6 +34,7 @@ const paths = {
   down: 'M5 9l7 7 7-7',
   check: 'M5 13l4 4L19 7',
   search: 'M4 11a7 7 0 1014 0a7 7 0 10-14 0M21 21l-5-5',
+  grip: 'M5 9h14M5 15h14',
   more: 'M5 12h.01M12 12h.01M19 12h.01',
   send: 'M4 12l16-8-6 16-3-7z',
   trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',

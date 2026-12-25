@@ -1,9 +1,47 @@
 import { useState } from 'react';
+import { Platform } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { exportDiagnostics, submitDiagnosticsReport } from '../../../client/src/api/diagnostics';
-import { Button, Field, Heading } from '../ui/controls';
+import { Button, Field, Heading, Row } from '../ui/controls';
 import { Form, Note } from './parts';
 import { useRequests, useUnsaved } from './requests';
+
+/** What the phone app can do of what the web client lists for its device. */
+const capabilities = [
+  ['media', true, 'capabilityMedia'],
+  ['screen', Platform.OS === 'android', 'capabilityScreen'],
+  ['systemAudio', false, 'capabilityScreenSound'],
+  ['output', true, 'capabilityOutput'],
+  ['notifications', false, 'capabilityNotifications'],
+  ['startup', false, 'capabilityOnComputer'],
+  ['tray', false, 'capabilityOnComputer'],
+  ['globalShortcuts', false, 'capabilityOnComputer'],
+  ['systemHelper', false, 'capabilityOnComputer'],
+] as const;
+
+function Capabilities() {
+  const { t } = useTranslation('phone');
+  return (
+    <>
+      <Heading>{t('settings:capabilities.title')}</Heading>
+      {capabilities.map(([name, able, detail]) => {
+        const text = name === 'screen' && !able ? 'capabilityNoScreen' : detail;
+        const state = t(
+          able ? 'settings:capabilities.available' : 'settings:capabilities.unavailable',
+        );
+        return (
+          <Row
+            key={name}
+            title={t(`settings:capabilities.${name}`)}
+            detail={`${state}. ${t(`preferences.${text}`)}`}
+            icon={able ? 'check' : 'close'}
+            testID={`capability-${name}`}
+          />
+        );
+      })}
+    </>
+  );
+}
 
 export function Diagnostics() {
   const { t } = useTranslation('phone');
@@ -69,6 +107,7 @@ export function Diagnostics() {
         />
       </Form>
       <Note>{t('preferences.diagnosticsPrivacy')}</Note>
+      <Capabilities />
     </>
   );
 }

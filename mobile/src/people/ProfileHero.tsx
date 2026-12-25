@@ -2,6 +2,7 @@ import { Image, Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import type { UserBadge, UserProfile } from '../../../client/src/types';
 import { useReducedMotion } from '../../../client/src/hooks/useReducedMotion';
+import { useAccessibilityStore } from '../../../client/src/stores/accessibilityStore';
 import { useUserCosmetics } from '../../../client/src/hooks/useUserCosmetics';
 import { nameStyleReadable } from '../../../client/src/utils/cosmeticContrast';
 import {
@@ -13,7 +14,7 @@ import {
 import { resolveAssetUrl } from '../../../client/src/utils/constants';
 import { formatDate } from '../../../client/src/utils/dateFormat';
 import { Avatar } from '../ui/Avatar';
-import { space, type, themed, useTheme } from '../ui/theme';
+import { space, type, themed, useCustomColor, useTheme } from '../ui/theme';
 import { BadgePill } from './Badges';
 import { Gradient } from './Gradient';
 import { StatusDot } from './Person';
@@ -47,7 +48,9 @@ export function ProfileHero({ who, profile, status, badges, serverId }: Props) {
   const still = useReducedMotion();
   const worn = useUserCosmetics(who.id, serverId ?? null);
   const look = themeOf(worn.profile_theme);
-  const style = nameStyleOf(worn.name_style);
+  const custom = useCustomColor();
+  const styled = useAccessibilityStore((s) => s.showDisplayNameStyles);
+  const style = styled ? nameStyleOf(worn.name_style) : null;
   const frame = frameOf(worn.avatar_frame);
 
   const moving = (animated?: string | null, plain?: string | null) =>
@@ -58,13 +61,22 @@ export function ProfileHero({ who, profile, status, badges, serverId }: Props) {
     frame?.kind === 'frame_raster' ? moving(frame.asset.animated_url, frame.asset.url) : undefined;
   const name = who.nickname || who.display_name || who.username;
   const nameColor =
-    style && nameStyleReadable(style.stops, theme.background) ? style.stops[0] : theme.title;
+    style && nameStyleReadable(style.stops, theme.background)
+      ? custom(style.stops[0]!)
+      : theme.title;
 
   return (
     <View>
-      <View style={[styles.banner, !!accent && { backgroundColor: accent }]} testID="banner">
+      <View
+        style={[styles.banner, !!accent && { backgroundColor: custom(accent) }]}
+        testID="banner"
+      >
         {banner ? (
-          <Image source={{ uri: resolveAssetUrl(banner) }} style={styles.fill} />
+          <Image
+            source={{ uri: resolveAssetUrl(banner) }}
+            style={styles.fill}
+            testID="banner-picture"
+          />
         ) : (
           look && <Gradient colors={look.gradient} angle={look.angle} />
         )}

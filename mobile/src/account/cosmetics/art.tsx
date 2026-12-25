@@ -19,7 +19,7 @@ import {
 import { nameStyleReadable } from '../../../../client/src/utils/cosmeticContrast';
 import { assetSource } from '../../client/assets';
 import { Avatar } from '../../ui/Avatar';
-import { themed } from '../../ui/theme';
+import { themed, useCustomColor } from '../../ui/theme';
 
 type Item = { item?: EquippedCosmetic };
 
@@ -84,12 +84,13 @@ const mix = (from: string, to: string, part: number) =>
 export function StyledName({ name, item, style }: Item & { name: string; style?: TextStyle }) {
   const styles = useStyles();
   const background = useThemeBackground();
+  const custom = useCustomColor();
   const asset = nameStyleOf(item);
   const font = asset && asset.font !== 'default' && styles[asset.font];
   if (!asset || !nameStyleReadable(asset.stops, background)) {
     return <Text style={[styles.name, style, font]}>{name}</Text>;
   }
-  const [from, to = from] = asset.stops as [string, string?];
+  const [from, to = from] = asset.stops.map(custom) as [string, string?];
   // Scripts whose letters join or combine must not be cut into letters.
   const letters = /^[ -\u024f]*$/.test(name) ? [...name] : [name];
   return (

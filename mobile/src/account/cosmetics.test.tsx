@@ -1,4 +1,5 @@
-import { screen, waitFor } from '@testing-library/react-native';
+import { act, screen, waitFor, within } from '@testing-library/react-native';
+import { useAccessibilityStore } from '../../../client/src/stores/accessibilityStore';
 import { useCosmeticsStore } from '../../../client/src/stores/cosmeticsStore';
 import { sent, server, signIn } from '../../test/app';
 import { answerWithCodes, fails } from './codedErrors';
@@ -91,6 +92,11 @@ test('warns of a name that cannot be read and draws every kind', async () => {
   await press('cosmetic-name_style');
   expect(await screen.findByText(/okunaklı değil/)).toBeTruthy();
   await press('cosmetic-item-b_name_gold');
+  const inCard = () => within(screen.getByTestId('profile-card')).queryByLabelText('Ada');
+  expect(inCard()).toBeTruthy();
+  await act(async () => useAccessibilityStore.setState({ showDisplayNameStyles: false }));
+  expect(inCard()).toBeNull();
+  await act(async () => useAccessibilityStore.setState({ showDisplayNameStyles: true }));
   await press('cosmetic-profile_theme');
   await press('cosmetic-item-dusk');
   await press('cosmetic-avatar_frame');

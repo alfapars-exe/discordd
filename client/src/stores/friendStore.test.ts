@@ -209,3 +209,20 @@ it("drops old-account pending request snapshots instead of leaking incoming/outg
 });
 
 it("does not establish ready/nonfriend from malformed friend rows",async()=>{vi.mocked(friendsApi.listFriends).mockResolvedValueOnce({success:true,data:[null] as unknown as FriendshipWithUser[]});await useFriendStore.getState().fetchFriends();expect(useFriendStore.getState()).toMatchObject({friendsStatus:"error",isLoading:false,friends:[]});});
+
+it("passes on why a request was refused",async()=>{
+  vi.mocked(friendsApi.sendRequest).mockResolvedValueOnce({success:false,error:"no",code:"FORBIDDEN",status:403});
+  expect(await useFriendStore.getState().sendRequest("alice")).toMatchObject({success:false,code:"FORBIDDEN",status:403});
+});
+
+it("tells a failed list of requests from an empty one, and keeps what was known",async()=>{
+  const row=makeRow({status:"pending"});
+  useFriendStore.setState({incoming:[row]});
+  for(const failure of [async()=>({success:false}),async()=>{throw new Error("offline");}]){
+    vi.mocked(friendsApi.listRequests).mockImplementationOnce(failure);
+    await useFriendStore.getState().fetchRequests();
+    expect(useFriendStore.getState()).toMatchObject({requestsStatus:"error",incoming:[row]});
+  }
+  await useFriendStore.getState().fetchRequests();
+  expect(useFriendStore.getState()).toMatchObject({requestsStatus:"ready",incoming:[]});
+});

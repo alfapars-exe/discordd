@@ -2,15 +2,13 @@ import { Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useAccessibilityStore } from '../../../client/src/stores/accessibilityStore';
 import { useAuthStore } from '../../../client/src/stores/authStore';
-import { useTimeFormatStore } from '../../../client/src/stores/timeFormatStore';
 import { formatTime } from '../../../client/src/utils/dateFormat';
 import { Avatar } from '../ui/Avatar';
 import { Heading } from '../ui/controls';
-import { radius, saturate, space, themed } from '../ui/theme';
+import { radius, space, spread, themed, useCustomColor } from '../ui/theme';
 
 /** The colour of a role is the server's own, not the theme's. */
 const ROLE = '#57f287';
-const spread = { compact: 0.85, default: 1, cozy: 1.15 };
 
 /** Two sample messages that follow every choice at once. */
 export function Preview() {
@@ -67,10 +65,8 @@ export function Preview() {
 
 function Author({ name }: { name: string }) {
   const styles = useStyles();
-  const { roleColorMode, saturateCustomColors, saturation, showDisplayNameStyles } =
-    useAccessibilityStore();
-  useTimeFormatStore((s) => s.timeFormat); // read by formatTime()
-  const color = saturateCustomColors ? saturate(ROLE, saturation) : ROLE;
+  const { roleColorMode, showDisplayNameStyles } = useAccessibilityStore();
+  const color = useCustomColor()(ROLE);
   const colored = showDisplayNameStyles && roleColorMode === 'names';
   return (
     <View style={styles.head}>
