@@ -5,7 +5,10 @@
     "haveReset": "Sıfırlama bağlantım var",
     "resetHint": "E-postadaki sıfırlama bağlantısını yapıştır ve yeni şifreni belirle.",
     "emailedLink": "E-postadaki bağlantı",
-    "usernameRule": "Kullanıcı adı 3-32 karakter olmalı; yalnızca İngilizce harf, rakam ve alt çizgi kullanılabilir."
+    "usernameRule": "Kullanıcı adı 3-32 karakter olmalı; yalnızca İngilizce harf, rakam ve alt çizgi kullanılabilir.",
+    "copyFailed": "Panoya kopyalanamadı.",
+    "openAuthenticator": "Doğrulayıcı uygulamada aç",
+    "noAuthenticator": "Bağlantıyı açabilecek bir doğrulayıcı uygulama yok. Anahtarı kopyalayıp uygulamaya elle ekle."
   },
   "en": {
     "serverSilent": "The server is not responding. Try again in a few minutes.",
@@ -13,6 +16,9 @@
     "haveReset": "I have a reset link",
     "resetHint": "Paste the reset link from the email and choose a new password.",
     "emailedLink": "Link from the email",
-    "usernameRule": "A username has 3-32 characters: English letters, digits and underscores only."
+    "usernameRule": "A username has 3-32 characters: English letters, digits and underscores only.",
+    "copyFailed": "Could not copy to the clipboard.",
+    "openAuthenticator": "Open in authenticator app",
+    "noAuthenticator": "No authenticator app can open this link. Copy the key and add it to your app by hand."
   }
 }

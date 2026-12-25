@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { Pressable, Text, View, type TextInputProps } from 'react-native';
 import { useTranslation } from 'react-i18next';
-import { Field } from '../ui/controls';
+import { Button, Field } from '../ui/controls';
 import { space, target, themed } from '../ui/theme';
 
 /** Fields and buttons of a page, with room around them. */
@@ -51,6 +51,66 @@ export function PasswordField(props: TextInputProps & { label: string }) {
         onPress={() => setShown(!shown)}
       />
     </View>
+  );
+}
+
+/** The password, and the second factor where the account has one. */
+export function Proof({
+  password,
+  code,
+  onPassword,
+  onCode,
+}: {
+  password: string;
+  code: string;
+  onPassword: (value: string) => void;
+  onCode: (value: string) => void;
+}) {
+  const { t } = useTranslation('settings');
+  return (
+    <>
+      <PasswordField
+        label={t('currentPassword')}
+        value={password}
+        onChangeText={onPassword}
+        testID="proof-password"
+      />
+      <ExactField
+        label={t('mfa.code')}
+        value={code}
+        onChangeText={onCode}
+        autoComplete="one-time-code"
+        maxLength={64}
+        testID="proof-code"
+      />
+      <Note>{t('sessions.factorHint')}</Note>
+    </>
+  );
+}
+
+/** Why there is nothing to show yet, and the way to ask again. */
+export function Loaded({
+  loading,
+  failed,
+  error,
+  refresh,
+  onRefresh,
+}: {
+  loading: boolean;
+  failed: boolean;
+  error: string;
+  refresh: string;
+  onRefresh: () => void;
+}) {
+  return (
+    <>
+      {failed && !loading && (
+        <Note tone="error" testID="load-error">
+          {error}
+        </Note>
+      )}
+      <Button title={refresh} kind="plain" busy={loading} onPress={onRefresh} testID="refresh" />
+    </>
   );
 }
 

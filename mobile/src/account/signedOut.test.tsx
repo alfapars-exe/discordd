@@ -1,19 +1,11 @@
 import { BackHandler } from 'react-native';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, render, screen, waitFor } from '@testing-library/react-native';
 import App from '../App';
-import { sent, server, user } from '../../test/app';
+import { sent, server } from '../../test/app';
 import { answerWithCodes, fails } from './codedErrors';
+import { bodies, press, session, turn, type } from './testHelp';
 
 beforeAll(answerWithCodes);
-
-const type = (id: string, text: string) => fireEvent.changeText(screen.getByTestId(id), text);
-const press = (id: string) => fireEvent.press(screen.getByTestId(id));
-const bodies = (path: string) => sent('POST', path).map(({ body }) => JSON.parse(body));
-const session = () => ({
-  access_token: `x.${btoa(JSON.stringify({ exp: 4102444800, sid: 's', user_id: 'u1' }))}.x`,
-  refresh_token: '',
-  user,
-});
 
 async function start() {
   await render(<App />);
@@ -49,13 +41,13 @@ test('a disabled account comes back only when the person says so', async () => {
   server.answers['POST /auth/login'] = ({ body }: { body: string }) =>
     JSON.parse(body).reactivate ? [200, session()] : fails(403, 'ACCOUNT_DISABLED');
   await logIn();
-  const restore = await screen.findByTestId('login-restore');
+  await screen.findByTestId('login-restore');
   await press('login-submit');
-  expect(bodies('/auth/login')).toHaveLength(1);
-  await fireEvent(restore, 'valueChange', true);
+  expect(bodies('POST', '/auth/login')).toHaveLength(1);
+  await turn('login-restore', true);
   await press('login-submit');
   expect(await screen.findByTestId('tab-you')).toBeTruthy();
-  expect(bodies('/auth/login')[1]).toMatchObject({ reactivate: true });
+  expect(bodies('POST', '/auth/login')[1]).toMatchObject({ reactivate: true });
 });
 
 test('registers after checking the form, and says when a name is taken', async () => {
@@ -69,8 +61,8 @@ test('registers after checking the form, and says when a name is taken', async (
   await type('register-password', 'long enough');
   await type('register-again', 'something else');
   await press('register-submit');
-  expect(bodies('/auth/register')).toHaveLength(0);
-  await fireEvent(screen.getByTestId('register-agree'), 'valueChange', true);
+  expect(bodies('POST', '/auth/register')).toHaveLength(0);
+  await turn('register-agree', true);
   await press('register-submit');
   expect(await screen.findByTestId('register-error')).toHaveTextContent('Şifreler eşleşmiyor');
   await type('register-again', 'long enough');
@@ -81,7 +73,7 @@ test('registers after checking the form, and says when a name is taken', async (
   taken = false;
   await press('register-submit');
   expect(await screen.findByTestId('tab-you')).toBeTruthy();
-  expect(bodies('/auth/register')[1]).toEqual({
+  expect(bodies('POST', '/auth/register')[1]).toEqual({
     username: 'ada',
     password: 'long enough',
     email: 'ada@example.com',
@@ -103,7 +95,7 @@ test('resets a forgotten password with the link from the email', async () => {
   await type('forgot-name', 'ada');
   await press('forgot-submit');
   expect(await screen.findByText('E-postanı kontrol et!')).toBeTruthy();
-  expect(bodies('/auth/forgot-password')).toEqual([{ identifier: 'ada' }]);
+  expect(bodies('POST', '/auth/forgot-password')).toEqual([{ identifier: 'ada' }]);
 
   await press('forgot-have-link');
   await type('reset-link', 'old');
@@ -128,7 +120,7 @@ test('verifies an address with the link from the email', async () => {
   expect(sent('POST', '/auth/verify-email')).toHaveLength(0);
   await type('verify-link', `https://hichat.example/verify-email#token=${token}`);
   await press('verify-submit');
-  await waitFor(() => expect(bodies('/auth/verify-email')).toEqual([{ token }]));
+  await waitFor(() => expect(bodies('POST', '/auth/verify-email')).toEqual([{ token }]));
   expect(await screen.findByTestId('verify-error')).toBeTruthy();
   server.answers['POST /auth/verify-email'] = { verified: true };
   await press('verify-submit');
@@ -161,5 +153,5 @@ test('waits for a sleeping server and signs in when it is up', async () => {
   };
   await logIn();
   expect(await screen.findByTestId('tab-you')).toBeTruthy();
-  expect(bodies('/auth/login').length).toBeGreaterThan(1);
+  expect(bodies('POST', '/auth/login').length).toBeGreaterThan(1);
 });
