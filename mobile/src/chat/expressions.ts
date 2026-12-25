@@ -8,8 +8,17 @@ import {
   type MdNode,
 } from '../../../client/src/utils/markdownLite';
 import type { MemberWithRoles } from '../../../client/src/types';
-import { parseCustomEmojiToken } from '../../../client/src/utils/expressionTokens';
-import { parseStickerToken } from '../../../client/src/utils/stickerTokens';
+import type { LocalMediaInput } from '../../../client/src/hooks/useLocalMediaAnalysis';
+import {
+  emojiAnimatedUrl,
+  emojiStaticUrl,
+  parseCustomEmojiToken,
+} from '../../../client/src/utils/expressionTokens';
+import {
+  parseStickerToken,
+  stickerAnimatedUrl,
+  stickerStaticUrl,
+} from '../../../client/src/utils/stickerTokens';
 
 export const INVITE = /^https?:\/\/[^\s/]+\/invite\/([a-f0-9]{16})$/i;
 export const KLIPY = /^https?:\/\/static\.klipy\.com\/[^\s]+$/;
@@ -28,14 +37,31 @@ export const isJumbo = (text: string) =>
 export const gifOf = (text: string) => (KLIPY.test(text.trim()) ? text.trim() : null);
 export const stickerOf = (text: string) => parseStickerToken(text.trim());
 
-const holds = (nodes: MdNode[], test: (atom: string) => boolean): boolean =>
-  nodes.some((node) =>
-    'children' in node ? holds(node.children, test) : node.type === 'atom' && test(node.value),
-  );
+const atomsOf = (nodes: MdNode[]): string[] =>
+  nodes.flatMap((node) => {
+    if ('children' in node) return atomsOf(node.children);
+    return node.type === 'atom' ? [node.value] : [];
+  });
+
+export const emojiPicture = ({ id, animated }: { id: string; animated: boolean }) =>
+  animated
+    ? { url: emojiAnimatedUrl(id), mimeType: 'image/gif' }
+    : { url: emojiStaticUrl(id), mimeType: 'image/png' };
 
 /** Pictures drawn as part of the text wait for the reader's media settings. */
-export const hasExpressions = (text: string) =>
-  !!gifOf(text) || !!stickerOf(text) || holds(parse(text), (atom) => !!parseCustomEmojiToken(atom));
+export function picturesIn(text: string): LocalMediaInput[] {
+  const gif = gifOf(text);
+  if (gif) return [{ url: gif, mimeType: 'image/gif' }];
+  const sticker = stickerOf(text);
+  if (sticker) {
+    const { id, animated } = sticker;
+    return animated
+      ? [{ url: stickerAnimatedUrl(id), mimeType: 'image/gif' }]
+      : [{ url: stickerStaticUrl(id), mimeType: 'image/png' }];
+  }
+  const emoji = atomsOf(parse(text)).flatMap((atom) => parseCustomEmojiToken(atom) ?? []);
+  return [...new Map(emoji.map(emojiPicture).map((one) => [one.url, one])).values()];
+}
 
 /** Links that get a card; never one behind a spoiler. */
 export function previewLinks(text: string): string[] {

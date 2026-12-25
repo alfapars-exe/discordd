@@ -21,7 +21,7 @@ import { Icon } from '../ui/Icon';
 import { radius, space, target, themed, useTheme } from '../ui/theme';
 import { Attachments, hasPictures } from './Attachments';
 import { LinkCard } from './Cards';
-import { hasExpressions, previewLinks, roleColor, roleType } from './expressions';
+import { picturesIn, previewLinks, roleColor, roleType } from './expressions';
 import { useLook } from './look';
 import { useMediaGate } from './media';
 import { useCanStartThread, type Acting } from './MessageMenu';
@@ -156,10 +156,11 @@ function Contents({
 }) {
   const styles = useStyles();
   const { t } = useTranslation('chat');
-  const gate = useMediaGate(message);
   const text = readable ? message.content ?? '' : '';
+  const gate = useMediaGate(message, text);
   const links = previewLinks(text);
-  const waiting = !gate.shown && (hasPictures(message) || hasExpressions(text) || !!links.length);
+  const waiting =
+    !gate.shown && (hasPictures(message) || !!picturesIn(text).length || !!links.length);
   const menu = () => act('menu');
   return (
     <>
@@ -177,6 +178,17 @@ function Contents({
           button={gate.mode === 'blur' && t('mediaSafetyReveal')}
           onPress={gate.reveal}
           testID="reveal-media"
+        />
+      )}
+      {waiting && gate.status === 'loading' && (
+        <Text style={styles.note}>{t('mediaAnalysisLoading')}</Text>
+      )}
+      {waiting && gate.status === 'error' && (
+        <Notice
+          text={t('mediaAnalysisUnknown')}
+          button={t('mediaAnalysisRetry')}
+          onPress={gate.retry}
+          testID="analyse-again"
         />
       )}
       {(gate.shown || !hasPictures(message)) && (

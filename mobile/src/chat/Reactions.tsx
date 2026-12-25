@@ -11,7 +11,8 @@ import { reactionMediaScopes } from '../../../client/src/utils/reactionMediaPoli
 import { IconButton } from '../ui/controls';
 import { radius, space, target, themed } from '../ui/theme';
 import { CustomEmoji } from './Expression';
-import { useUnclassifiedMode } from './media';
+import { emojiPicture } from './expressions';
+import { useAnalysedMode } from './media';
 
 type Props = { message: ChatMessage; onAdd: () => void };
 
@@ -74,7 +75,8 @@ function useReactionShown(reaction: ReactionGroup): boolean {
   const { mode, members } = useChatContext();
   const viewerId = useAuthStore((s) => s.user?.id);
   const { ownerId, authGeneration, friendsStatus, friends } = useFriendStore();
-  const unclassified = useUnclassifiedMode(
+  const key = parseReactionKey(reaction.emoji);
+  const { mode: shownAs } = useAnalysedMode(
     reactionMediaScopes({
       kind: mode,
       viewerId,
@@ -86,8 +88,9 @@ function useReactionShown(reaction: ReactionGroup): boolean {
       participantIds: members.map((member) => member.id),
       participantsReady: members.length > 0,
     }),
+    key.custom ? [emojiPicture(key)] : [],
   );
-  return unclassified === 'show';
+  return shownAs === 'show';
 }
 
 const useStyles = themed((theme) => ({
