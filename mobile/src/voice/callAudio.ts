@@ -3,11 +3,12 @@
  * keeps it going in the background. Voice rooms and both kinds of calls hold
  * them together, so that one ending cannot cut off the next.
  */
-import { useEffect } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { NativeModules, PermissionsAndroid, Platform } from 'react-native';
 import { AndroidAudioTypePresets, AudioSession } from '@livekit/react-native';
 
 const holders = new Set<object>();
+const listeners = new Set<() => void>();
 let running = false;
 let work = Promise.resolve();
 
@@ -48,9 +49,19 @@ export function useCallAudio(active: boolean) {
     const holder = {};
     holders.add(holder);
     settle();
+    listeners.forEach((listener) => listener());
     return () => {
       holders.delete(holder);
       settle();
+      listeners.forEach((listener) => listener());
     };
   }, [active]);
 }
+
+const watch = (listener: () => void) => {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+};
+
+/** Whether a voice channel or a call has the sound of the phone now. */
+export const useCallRuns = () => useSyncExternalStore(watch, () => holders.size > 0);

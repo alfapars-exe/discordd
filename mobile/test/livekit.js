@@ -22,5 +22,6 @@ module.exports = {
     React.createElement(View, {
       testID: `video-${trackRef.participant.identity}-${trackRef.source}`,
     }),
+  useTrackVolume: () => 0.4,
   registerGlobals: () => {},
 };

@@ -20,7 +20,15 @@
     "flipFailed": "Kamera çevrilemedi.",
     "music": "Müzik",
     "settings": "Ses ayarları",
-    "options": "Arama seçenekleri"
+    "options": "Arama seçenekleri",
+    "microphone": "Mikrofon",
+    "sound": "Ses",
+    "screen": "Ekran paylaşımı",
+    "pushToTalkHint": "Ses kanalında ve aramada, konuşurken ekrandaki düğmeyi basılı tut.",
+    "noiseHint": "Arka plan sesini telefonun kendi filtresi azaltır.",
+    "level": "Mikrofon seviyesi",
+    "levelLater": "Mikrofon seviyen, bir ses kanalında veya grup aramasında mikrofonun açıkken burada görünür.",
+    "outputLater": "Bir ses kanalında veya aramadayken seçebilirsin."
   },
   "en": {
     "noMicrophone": "HiChat may not use the microphone. Allow it in the phone's settings to talk.",
@@ -43,6 +51,14 @@
     "flipFailed": "The camera could not be flipped.",
     "music": "Music",
     "settings": "Voice settings",
-    "options": "Call options"
+    "options": "Call options",
+    "microphone": "Microphone",
+    "sound": "Sound",
+    "screen": "Screen sharing",
+    "pushToTalkHint": "In a voice channel or a call, hold the button on the screen while you talk.",
+    "noiseHint": "The phone's own filter reduces background noise.",
+    "level": "Microphone level",
+    "levelLater": "Your microphone level appears here while your microphone is on in a voice channel or a group call.",
+    "outputLater": "You can choose it while in a voice channel or a call."
   }
 }

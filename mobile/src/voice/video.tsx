@@ -81,9 +81,9 @@ export function Picture({ video, whole }: { video: Video; whole?: boolean }) {
   );
 }
 
-/** One picture over everything; a tap anywhere, Back or the button closes it. */
 type FullProps = { open: boolean; onClose: () => void; children: ReactNode };
 
+/** One picture over everything; a tap anywhere, Back or the button closes it. */
 export function FullScreen({ open, onClose, children }: FullProps) {
   const styles = useStyles();
   const { t } = useTranslation('voice');
