@@ -4,17 +4,17 @@ import { useTranslation } from 'react-i18next';
 import * as serverApi from '../../../client/src/api/servers';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
-import type { APIResponse, Server } from '../../../client/src/types';
+import type { Server } from '../../../client/src/types';
 import { showApiError } from '../../../client/src/utils/apiError';
 import { Permissions } from '../../../client/src/utils/permissions';
-import { pickPictures } from '../client/pick';
+import { AvatarCrop } from '../account/profile/AvatarCrop';
+import { choosePicture } from '../account/profile/choosePicture';
 import { Avatar } from '../ui/Avatar';
 import { Button, Field, Heading, SwitchRow } from '../ui/controls';
 import { SelectRow } from '../ui/inputs';
 import { space, themed } from '../ui/theme';
 import { Notice, tell, usePermission } from './shared';
 
-const maxIcon = 8 * 1024 * 1024;
 type Draft = { name: string; invite: boolean; community: boolean; afk: number };
 
 const settingsOf = (server: Server): Draft => ({
@@ -60,6 +60,7 @@ function Basics({ server, onSaved }: { server: Server; onSaved: (server: Server)
   const [draft, setDraft] = useState<Partial<Draft>>({});
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [cropping, setCropping] = useState<File>();
   const saved = settingsOf(server);
   const shown = { ...saved, ...draft };
   const changed = (Object.keys(saved) as (keyof Draft)[]).some((key) => shown[key] !== saved[key]);
@@ -84,22 +85,23 @@ function Basics({ server, onSaved }: { server: Server; onSaved: (server: Server)
     );
     tell(true, t('serverSaved'), '');
   };
-  const upload = async () => {
-    let res: APIResponse<Server>;
-    try {
-      const [file] = await pickPictures();
-      if (!file) return;
-      if (file.size > maxIcon) return tell(false, '', t('avatarUploadError'));
-      setUploading(true);
-      res = await serverApi.uploadServerIcon(server.id, file);
-    } catch {
-      return tell(false, '', t('avatarUploadError'));
-    } finally {
-      setUploading(false);
-    }
+  const upload = async (file: File) => {
+    setCropping(undefined);
+    setUploading(true);
+    // A picture that is gone from the phone fails before anything is sent.
+    const res = await serverApi
+      .uploadServerIcon(server.id, file)
+      .catch(() => ({ success: false, data: undefined }));
+    setUploading(false);
     if (!res.data) return showApiError(res, { fallbackKey: 'settings:avatarUploadError' });
     onSaved(res.data);
     tell(true, t('serverSaved'), '');
+  };
+  const choose = async () => {
+    const chosen = await choosePicture('avatarUploadError');
+    // Cutting would leave one still picture of a GIF.
+    if (chosen?.kind === 'gif') await upload(chosen.file);
+    else setCropping(chosen?.file);
   };
 
   return (
@@ -110,10 +112,18 @@ function Basics({ server, onSaved }: { server: Server; onSaved: (server: Server)
           title={t('serverIcon')}
           kind="plain"
           busy={uploading}
-          onPress={upload}
+          onPress={choose}
           testID="server-icon"
         />
       </View>
+      {cropping && (
+        <AvatarCrop
+          square
+          file={cropping}
+          onClose={() => setCropping(undefined)}
+          onDone={(file) => void upload(file)}
+        />
+      )}
       <View style={styles.form}>
         <Field
           label={t('serverName')}

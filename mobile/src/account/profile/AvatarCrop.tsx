@@ -14,7 +14,7 @@ import { useToastStore } from '../../../../client/src/stores/toastStore';
 import { pickedFile } from '../../client/files';
 import { Button } from '../../ui/controls';
 import { Slider } from '../../ui/inputs';
-import { space, themed, type } from '../../ui/theme';
+import { radius, space, themed, type } from '../../ui/theme';
 import { useTask } from '../hooks';
 
 const MAX_ZOOM = 3;
@@ -35,10 +35,16 @@ function fingers({ nativeEvent: { touches } }: GestureResponderEvent) {
   };
 }
 
-type Props = { file: File; onClose: () => void; onDone: (file: File) => void };
+type Props = {
+  file: File;
+  /** For the icon of a server, which is not round. */
+  square?: boolean;
+  onClose: () => void;
+  onDone: (file: File) => void;
+};
 
-/** Moves and enlarges a picture under a round window. */
-export function AvatarCrop({ file, onClose, onDone }: Props) {
+/** Moves and enlarges a picture under a window in its final shape. */
+export function AvatarCrop({ file, square, onClose, onDone }: Props) {
   const { t } = useTranslation('settings');
   const styles = useStyles();
   const insets = useSafeAreaInsets();
@@ -144,7 +150,10 @@ export function AvatarCrop({ file, onClose, onDone }: Props) {
             last.current = fingers(event);
           }}
           onResponderMove={onMove}
-          style={[styles.window, { width: side, height: side, borderRadius: side / 2 }]}
+          style={[
+            styles.window,
+            { width: side, height: side, borderRadius: square ? radius.control : side / 2 },
+          ]}
           testID="crop-area"
         >
           {image && (

@@ -7,8 +7,6 @@ import { useAuthStore } from '../../../../client/src/stores/authStore';
 import { useToastStore } from '../../../../client/src/stores/toastStore';
 import type { APIResponse, User } from '../../../../client/src/types';
 import { showApiError } from '../../../../client/src/utils/apiError';
-import { sniffImageKind } from '../../../../client/src/utils/imageSniff';
-import { pickPictures } from '../../client/pick';
 import { Button, Field, Heading, Row, SwitchRow } from '../../ui/controls';
 import { SelectRow } from '../../ui/inputs';
 import { ProfileCard } from '../cosmetics/ProfileCard';
@@ -16,10 +14,10 @@ import { useDraft, useOwner, useTask } from '../hooks';
 import { ExactField, Form, Note } from '../parts';
 import { setPrivacy, usePrivacy } from '../privacy';
 import { AvatarCrop } from './AvatarCrop';
+import { choosePicture } from './choosePicture';
 import { ColorField, isColor } from './ColorField';
 
 const BIO = 190;
-const MAX_SIZE = 8 * 1024 * 1024;
 
 type Key =
   | 'username'
@@ -69,35 +67,14 @@ function Editor({ user }: { user: User }) {
     testID: `profile-${key}`,
   });
 
-  /** A picture from the phone that the server will take. */
-  const choose = async (failure: string) => {
-    try {
-      const [file] = await pickPictures();
-      if (!file) return undefined;
-      if (file.size > MAX_SIZE) {
-        toast('error', t('avatarMaxSize'));
-        return undefined;
-      }
-      const kind = await sniffImageKind(file);
-      if (kind === 'webp-animated') {
-        toast('error', t('avatarAnimatedWebpUnsupported'));
-        return undefined;
-      }
-      return { file, kind };
-    } catch {
-      toast('error', t(failure));
-      return undefined;
-    }
-  };
-
   const chooseAvatar = async () => {
-    const chosen = await choose('avatarUploadError');
+    const chosen = await choosePicture('avatarUploadError');
     // Cutting would leave one still picture of a GIF; the server cuts those.
     if (chosen?.kind === 'gif') setAvatar(chosen.file);
     else setCropping(chosen?.file);
   };
   const chooseBanner = async () => {
-    const chosen = await choose('profileBannerUploadError');
+    const chosen = await choosePicture('profileBannerUploadError');
     if (chosen) setBanner(chosen.file);
   };
 
