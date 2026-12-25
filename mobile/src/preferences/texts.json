@@ -1,4 +1,10 @@
 {
-  "tr": {},
-  "en": {}
+  "tr": {
+    "avatarsStill": "Hareketi Azalt açık; hareketli avatarlar oynatılmaz.",
+    "speechLater": "Telefon henüz mesajları sesli okuyamıyor. Seçimin hesabına kaydedilir ve web ile masaüstünde geçerli olur."
+  },
+  "en": {
+    "avatarsStill": "Reduce Motion is on, so animated avatars do not play.",
+    "speechLater": "The phone cannot read messages aloud yet. Your choice is saved to your account and applies on the web and desktop."
+  }
 }
