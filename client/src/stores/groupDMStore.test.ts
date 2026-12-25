@@ -58,7 +58,7 @@ beforeEach(() => {
   publishAuthOwnerChange("me");
   // Auth-owner changes synchronously clear account-scoped E2EE state.
   useE2EEStore.setState({localDeviceId:"device",initStatus:"ready"});
-  useGroupDMStore.setState({ ownerId:"me",authGeneration:getAuthGeneration(),groups: [], messages: {},hasMoreAfterByGroup:{},scrollTarget:null, loading: false, error: null,uploadRecoveries:{},pendingSends:{},groupsReady:true,restoreStatus:"ready",restoreDeviceId:"device",restoreScope:null,restoreBlocked:[],restoredQueue:{} });
+  useGroupDMStore.setState({ ownerId:"me",authGeneration:getAuthGeneration(),groups: [], messages: {},hasMoreByGroup:{},hasMoreAfterByGroup:{},scrollTarget:null, loading: false, error: null,uploadRecoveries:{},pendingSends:{},groupsReady:true,restoreStatus:"ready",restoreDeviceId:"device",restoreScope:null,restoreBlocked:[],restoredQueue:{} });
 });
 
 function outcome(id:string,phase:GroupSendOutcome["operation"]["phase"],message?:GroupDMMessage):GroupSendOutcome{return {operation:{request_id:id,group_id:"g1",message_id:message?.id??"saved",file_count:0,phase,failed_indices:[],created_at:"2026-10-24T00:00:00Z",updated_at:"2026-10-24T00:00:00Z"},message}}
@@ -75,6 +75,46 @@ it("orders same-second group sources with exact BIGINT metadata and retains lega
   useGroupDMStore.setState({messages:{g1:[]}});
   vi.mocked(api.listGroupDMMessages).mockResolvedValueOnce({success:true,data:{messages:[groupMessage("legacy-z","2026-01-01T00:00:00Z"),groupMessage("legacy-a","2026-01-01T00:00:00Z")]}});
   expect(await useGroupDMStore.getState().fetchMessages("g1")).toBe(true);expect(useGroupDMStore.getState().messages.g1.map(m=>m.id)).toEqual(["legacy-a","legacy-z"]);
+});
+describe("older pages",()=>{
+  const page=(from:number,count:number)=>Array.from({length:count},(_,i)=>groupMessage(`m${String(from+i).padStart(3,"0")}`,new Date(Date.UTC(2026,0,1,0,from+i)).toISOString()));
+  const answer=(messages:GroupDMMessage[])=>vi.mocked(api.listGroupDMMessages).mockResolvedValueOnce({success:true,data:{messages}});
+  const ids=()=>useGroupDMStore.getState().messages.g1.map(m=>m.id);
+  const more=()=>useGroupDMStore.getState().hasMoreByGroup.g1;
+  beforeEach(async()=>{
+    useGroupDMStore.setState({groups:[group("g1")]});vi.mocked(api.listGroupDMMessages).mockClear();
+    answer(page(100,50));expect(await useGroupDMStore.getState().fetchMessages("g1")).toBe(true);
+  });
+  it("reads one page before the first message, until a page is not full",async()=>{
+    expect(more()).toBe(true);
+    answer(page(50,50));expect(await useGroupDMStore.getState().fetchOlderMessages("g1")).toBe(true);
+    expect(vi.mocked(api.listGroupDMMessages).mock.lastCall?.slice(0,3)).toEqual(["g1","m100",50]);
+    expect(ids()).toHaveLength(100);expect(ids()[0]).toBe("m050");expect(more()).toBe(true);
+    answer(page(40,10));expect(await useGroupDMStore.getState().fetchOlderMessages("g1")).toBe(true);
+    expect(ids()).toHaveLength(110);expect(more()).toBe(false);
+    expect(await useGroupDMStore.getState().fetchOlderMessages("g1")).toBe(false);
+    expect(api.listGroupDMMessages).toHaveBeenCalledTimes(3);
+    answer(page(100,50));await useGroupDMStore.getState().fetchMessages("g1");
+    expect(ids()).toHaveLength(110);expect(more()).toBe(false);
+  });
+  it("keeps what is shown when the page cannot be read, and can try again",async()=>{
+    vi.mocked(api.listGroupDMMessages).mockResolvedValueOnce({success:false,error:"down"});
+    expect(await useGroupDMStore.getState().fetchOlderMessages("g1")).toBe(false);
+    expect(useGroupDMStore.getState().error).toBe("down");expect(ids()).toHaveLength(50);expect(more()).toBe(true);
+    answer(page(99,1));expect(await useGroupDMStore.getState().fetchOlderMessages("g1")).toBe(true);
+    expect(useGroupDMStore.getState().error).toBeNull();expect(ids()[0]).toBe("m099");
+  });
+  it("continues from a window around one message, and drops a page asked for before it",async()=>{
+    let late!:(value:Awaited<ReturnType<typeof api.listGroupDMMessages>>)=>void;
+    vi.mocked(api.listGroupDMMessages).mockReturnValueOnce(new Promise(resolve=>{late=resolve}));
+    const pending=useGroupDMStore.getState().fetchOlderMessages("g1");
+    vi.mocked(api.getGroupDMMessagesAround).mockResolvedValueOnce({success:true,data:{messages:page(20,5),has_more:true,has_more_after:true}});
+    expect(await useGroupDMStore.getState().fetchMessagesAround("g1","m022")).toBe(true);
+    late({success:true,data:{messages:page(50,50)}});expect(await pending).toBe(false);
+    expect(ids()).toHaveLength(5);expect(more()).toBe(true);
+    answer(page(10,10));expect(await useGroupDMStore.getState().fetchOlderMessages("g1")).toBe(true);
+    expect(vi.mocked(api.listGroupDMMessages).mock.lastCall?.[1]).toBe("m020");expect(ids()).toHaveLength(15);
+  });
 });
 it("merges detached live sources into a later present window by immutable source order",async()=>{
   useGroupDMStore.setState({groups:[group("g1")],hasMoreAfterByGroup:{g1:true}});

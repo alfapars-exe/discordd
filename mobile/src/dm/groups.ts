@@ -12,7 +12,7 @@ export const groupError = (error: string) =>
     ? i18n.t(`common:${error}` as 'common:error')
     : i18n.t('common:somethingWentWrong');
 
-/** The store has no single older page: this reads all there is. */
+/** Reads the whole group, to search in it. */
 export async function readAllMessages(groupId: string): Promise<boolean> {
   useGroupDMStore.setState({ error: null });
   const all = await useGroupDMStore.getState().searchMessages(groupId, '');

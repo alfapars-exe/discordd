@@ -17,11 +17,8 @@ import { pinCurrentGroupDMMessage } from '../../../client/src/utils/groupDMPins'
 import { Button } from '../ui/controls';
 import { Banner } from './Banner';
 import { toastError } from './dms';
-import { readAllMessages } from './groups';
 
 const NOBODY: string[] = [];
-/** The least a full page or a window around one message holds; fewer means there is no more. */
-const FULL = 25;
 
 const unknown = (id: string): PublicUser =>
   ({ id, username: '?', display_name: null, avatar_url: null } as PublicUser);
@@ -62,6 +59,7 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
   const me = useAuthStore((s) => s.user?.id);
   const draftKey = composerKey(me, 'group', id);
   const stored = useGroupDMStore((s) => s.messages[id]);
+  const hasMore = useGroupDMStore((s) => s.hasMoreByGroup[id] ?? false);
   const hasMoreAfter = useGroupDMStore((s) => s.hasMoreAfterByGroup[id] ?? false);
   const target = useGroupDMStore((s) => (s.scrollTarget?.groupId === id ? s.scrollTarget : null));
   const draft = useComposerDraftStore((s) => s.drafts[draftKey]);
@@ -69,7 +67,6 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
   const keys = useE2EEStore((s) => s.initStatus);
   const device = useE2EEStore((s) => s.localDeviceId);
   const [asked, setAsked] = useState<'loaded' | 'failed'>();
-  const [first, setFirst] = useState<string>();
   const [older, setOlder] = useState(false);
   const addFilesRef = useRef<((files: File[]) => void) | null>(null);
 
@@ -101,11 +98,10 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
     setAsked(useGroupDMStore.getState().messages[id] ? 'loaded' : 'failed');
   }, [id, ready, keys, device, epoch]);
 
-  /** The store has no single older page: it reads all that is left, once. */
   const fetchOlderMessages = useCallback(async () => {
     if (older) return;
     setOlder(true);
-    if (await readAllMessages(id)) setFirst(useGroupDMStore.getState().messages[id]?.[0]?.id);
+    await useGroupDMStore.getState().fetchOlderMessages(id);
     setOlder(false);
   }, [id, older]);
 
@@ -138,7 +134,7 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
       messages,
       isLoading: !stored && !asked,
       isLoadingMore: older,
-      hasMore: messages.length >= FULL && messages[0].id !== first,
+      hasMore,
       hasMoreAfter,
       replyingTo,
       scrollToMessageId: target?.messageId ?? null,
@@ -182,7 +178,7 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
     stored,
     asked,
     older,
-    first,
+    hasMore,
     hasMoreAfter,
     replyingTo,
     target,
