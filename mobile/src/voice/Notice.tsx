@@ -32,19 +32,23 @@ export function Notice({ text, actions = [] }: { text: string; actions?: (Action
   );
 }
 
+/** Opens this app's page in the settings of the phone. */
+export function useSettingsAction(): Action {
+  const { t } = useTranslation('phone');
+  return {
+    title: t('voice.openSettings'),
+    onPress: () => void Linking.openSettings(),
+    testID: 'voice-settings-open',
+  };
+}
+
 /** The phone's own question was answered with no; only its settings can change that. */
 export function DeniedNotice({ device }: { device: 'microphone' | 'camera' }) {
   const { t } = useTranslation();
   return (
     <Notice
       text={t(device === 'camera' ? 'phone:voice.noCamera' : 'phone:voice.noMicrophone')}
-      actions={[
-        {
-          title: t('phone:voice.openSettings'),
-          onPress: () => void Linking.openSettings(),
-          testID: 'voice-settings-open',
-        },
-      ]}
+      actions={[useSettingsAction()]}
     />
   );
 }

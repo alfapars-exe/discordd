@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useNavigation } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
-import * as entranceApi from '../../../client/src/api/entrance';
 import { useChannelPermissions } from '../../../client/src/hooks/useChannelPermissions';
 import { useChannelPermissionStore } from '../../../client/src/stores/channelPermissionStore';
 import { useChannelStore } from '../../../client/src/stores/channelStore';
@@ -18,10 +17,10 @@ import {
   resolveChannelPermissions,
 } from '../../../client/src/utils/permissions';
 import { useMe } from '../people/access';
-import { tell } from '../servers/shared';
 import { Heading, Row, SwitchRow } from '../ui/controls';
 import { Slider } from '../ui/inputs';
 import { Sheet } from '../ui/Sheet';
+import { useEntranceMute } from './entrance';
 
 type Props = { serverId: string; person: VoiceState; onClose: () => void };
 
@@ -45,45 +44,6 @@ function useMoveTargets(serverId: string, from: string) {
     );
 }
 
-function EntranceMute({ serverId, person }: Omit<Props, 'onClose'>) {
-  const { t } = useTranslation('entrance');
-  const [muted, setMuted] = useState<boolean>();
-  const [busy, setBusy] = useState(false);
-  const { user_id: id } = person;
-  useEffect(() => {
-    let current = true;
-    void entranceApi.listMutes(serverId).then((answer) => {
-      const ids = answer.success && answer.data?.user_ids;
-      if (current && Array.isArray(ids)) setMuted(ids.includes(id));
-    });
-    return () => {
-      current = false;
-    };
-  }, [serverId, id]);
-  if (muted === undefined) return null;
-  const change = async () => {
-    setBusy(true);
-    const answer = await (muted ? entranceApi.unmuteMember : entranceApi.muteMember)(serverId, id);
-    setBusy(false);
-    if (answer.success) setMuted(!muted);
-    const name = person.display_name || person.username;
-    tell(
-      answer.success,
-      t(muted ? 'unmutedToast' : 'mutedToast', { name }),
-      t(entranceApi.entranceErrorKey(answer)),
-    );
-  };
-  return (
-    <SwitchRow
-      title={t('muteEntrance')}
-      value={muted}
-      disabled={busy}
-      onChange={() => void change()}
-      testID="person-entrance"
-    />
-  );
-}
-
 /** What one can do about someone else in the voice channel. */
 export function PersonSheet({ serverId, person, onClose }: Props) {
   const { t } = useTranslation(['voice', 'common']);
@@ -91,7 +51,6 @@ export function PersonSheet({ serverId, person, onClose }: Props) {
   const { user_id: id, channel_id: channelId } = person;
   const name = person.display_name || person.username;
   const { hasChannelPerm: may } = useChannelPermissions(channelId, serverId);
-  const me = useMe(serverId);
   const volumes = useVoiceStore((s) => s.userVolumes);
   const screenVolumes = useVoiceStore((s) => s.screenShareVolumes);
   const quiet = useVoiceStore((s) => ownVoicePeerValue(s.localMutedUsers, id) ?? false);
@@ -109,7 +68,7 @@ export function PersonSheet({ serverId, person, onClose }: Props) {
   const mute = may(Permissions.MuteMembers);
   const deafen = may(Permissions.DeafenMembers);
   const move = may(Permissions.MoveMembers);
-  const entrance = hasPermission(me?.effective_permissions ?? 0, Permissions.MuteMembers);
+  const entrance = useEntranceMute({ serverId, userId: id, name }, true);
 
   if (moving) {
     return (
@@ -188,7 +147,18 @@ export function PersonSheet({ serverId, person, onClose }: Props) {
           testID="person-server-mute"
         />
       )}
-      {entrance && <EntranceMute serverId={serverId} person={person} />}
+      {entrance && (
+        <Row
+          icon={entrance.icon}
+          title={entrance.title}
+          danger={entrance.danger}
+          onPress={() => {
+            onClose();
+            entrance.onPress();
+          }}
+          testID={entrance.testID}
+        />
+      )}
       {deafen && (
         <SwitchRow
           title={t('serverDeafen')}

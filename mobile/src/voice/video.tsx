@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Modal, Pressable, StyleSheet, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import {
@@ -82,18 +82,20 @@ export function Picture({ video, whole }: { video: Video; whole?: boolean }) {
 }
 
 /** One picture over everything; a tap anywhere, Back or the button closes it. */
-export function FullScreen({ video, onClose }: { video?: Video; onClose: () => void }) {
+type FullProps = { open: boolean; onClose: () => void; children: ReactNode };
+
+export function FullScreen({ open, onClose, children }: FullProps) {
   const styles = useStyles();
   const { t } = useTranslation('voice');
   const insets = useSafeAreaInsets();
   return (
     <Modal
-      visible={!!video}
+      visible={open}
       supportedOrientations={['portrait', 'landscape']}
       onRequestClose={onClose}
     >
       <Pressable accessible={false} onPress={onClose} style={styles.screen} testID="voice-full">
-        {video && <Picture video={video} whole />}
+        {children}
         <View style={[styles.close, { top: insets.top }]}>
           <IconButton
             icon="close"

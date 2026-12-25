@@ -1,23 +1,19 @@
 import { useState } from 'react';
-import { Platform, View } from 'react-native';
+import { View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { IconButton } from '../ui/controls';
 import { Menu } from '../ui/Menu';
-import { Sheet } from '../ui/Sheet';
 import { space, themed, useTheme } from '../ui/theme';
 import { mayUse, useVoiceActions } from './actions';
 import { useLiveRoom } from './liveRoom';
-import { MusicPanel } from './music';
 import { OutputSheet } from './OutputSheet';
+import { canShareScreen } from './ScreenShare';
 import { SoundboardSheet } from './soundboard';
 import { TalkButton } from './TalkButton';
 import { cameraOf, flipCamera } from './useMediaControls';
-
-/** On an iPhone it takes a part of the app that is not there yet (see the voice notes). */
-export const canShareScreen = () => Platform.OS === 'android';
 
 type Props = { serverId: string; channelId: string; onDeniedCamera: () => void };
 
@@ -37,7 +33,7 @@ export function Controls({ serverId, channelId, onDeniedCamera }: Props) {
   const camera = useVoiceStore((s) => s.isCameraEnabled);
   const streaming = useVoiceStore((s) => s.isStreaming);
   const talk = useVoiceStore((s) => s.inputMode === 'push_to_talk');
-  const [open, setOpen] = useState<'more' | 'output' | 'soundboard' | 'music'>();
+  const [open, setOpen] = useState<'more' | 'output' | 'soundboard'>();
   const close = () => setOpen(undefined);
   const muted = isMuted || isServerMuted || isDeafened || isServerDeafened;
 
@@ -135,7 +131,7 @@ export function Controls({ serverId, channelId, onDeniedCamera }: Props) {
           {
             title: t('phone:voice.music'),
             icon: 'music',
-            onPress: () => setOpen('music'),
+            onPress: () => navigation.navigate('Music', { serverId, channelId }),
             testID: 'voice-music',
           },
           {
@@ -153,9 +149,6 @@ export function Controls({ serverId, channelId, onDeniedCamera }: Props) {
         ]}
       />
       <OutputSheet open={open === 'output'} onClose={close} />
-      <Sheet open={open === 'music'} onClose={close} title={t('phone:voice.music')}>
-        <MusicPanel serverId={serverId} channelId={channelId} />
-      </Sheet>
       <SoundboardSheet open={open === 'soundboard'} onClose={close} />
     </View>
   );

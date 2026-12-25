@@ -19,7 +19,8 @@
     "flip": "Kamerayı çevir",
     "flipFailed": "Kamera çevrilemedi.",
     "music": "Müzik",
-    "settings": "Ses ayarları"
+    "settings": "Ses ayarları",
+    "options": "Arama seçenekleri"
   },
   "en": {
     "noMicrophone": "HiChat may not use the microphone. Allow it in the phone's settings to talk.",
@@ -41,6 +42,7 @@
     "flip": "Flip camera",
     "flipFailed": "The camera could not be flipped.",
     "music": "Music",
-    "settings": "Voice settings"
+    "settings": "Voice settings",
+    "options": "Call options"
   }
 }

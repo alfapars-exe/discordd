@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Dimensions, PixelRatio } from 'react-native';
+import { Platform } from 'react-native';
 import {
   RoomEvent,
   Track,
@@ -11,22 +11,16 @@ import i18n from '../../../client/src/i18n';
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { resolveScreenSharePublishDefaults } from '../../../client/src/utils/screenShareProfile';
+import { screenPixels } from './screenCapture';
 
-const pixels = () => {
-  const { width, height } = Dimensions.get('screen');
-  const [long, short] = [Math.max(width, height), Math.min(width, height)];
-  return {
-    width: PixelRatio.getPixelSizeForLayoutSize(long),
-    height: PixelRatio.getPixelSizeForLayoutSize(short),
-    refreshRate: 60,
-  };
-};
+/** On an iPhone it takes a part of the app that is not there yet (see the voice notes). */
+export const canShareScreen = () => Platform.OS === 'android';
 
 /** The phone asks for consent itself, every time. It gives the picture only, no sound. */
 export function shareScreen(participant: LocalParticipant) {
   const { screenShareCapture, screenSharePublish } = resolveScreenSharePublishDefaults(
     useVoiceStore.getState(),
-    pixels(),
+    screenPixels(),
   );
   return participant.setScreenShareEnabled(
     true,

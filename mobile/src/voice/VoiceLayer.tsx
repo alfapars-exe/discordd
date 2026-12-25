@@ -4,8 +4,11 @@ import { useVoiceActivityReporter } from '../../../client/src/hooks/useVoiceActi
 import { useVoiceStore } from '../../../client/src/stores/voiceStore';
 import { useSocket } from '../Session';
 import { VoiceActionsContext } from './actions';
+import { CallLayer } from './calls/CallLayer';
 import { AfkNotice } from './Notice';
 import { VoiceRoom } from './VoiceRoom';
+// Without it the entrance sounds of others stay silent.
+import './soundboard/audioElement';
 
 export { VoiceBar } from './VoiceBar';
 
@@ -24,6 +27,7 @@ export function VoiceLayer({ children }: { children: ReactNode }) {
     <VoiceActionsContext.Provider value={actions}>
       <VoiceRoom />
       {children}
+      <CallLayer />
       <AfkNotice />
     </VoiceActionsContext.Provider>
   );

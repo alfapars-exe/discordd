@@ -70,7 +70,7 @@ test('sets the volume of one person and silences them for oneself', async () => 
 
 test('a moderator mutes, deafens, moves and sends out', async () => {
   be(speak + mod);
-  server.answers['GET /servers/s1/entrance/mutes'] = { user_ids: [] };
+  server.answers['GET /servers/s1/entrance-mutes'] = { user_ids: [] };
   await withBora('microphone');
   await fireEvent.press(screen.getByTestId('person-bora'));
   await flip('person-server-mute');
@@ -79,6 +79,7 @@ test('a moderator mutes, deafens, moves and sends out', async () => {
     { target_user_id: 'u2', is_server_muted: true },
     { target_user_id: 'u2', is_server_deafened: true },
   ]);
+  expect(await screen.findByTestId('member-entrance-mute')).toBeTruthy();
   await fireEvent.press(screen.getByTestId('person-move'));
   expect(screen.queryByTestId('person-move-Salon')).toBeNull();
   await fireEvent.press(screen.getByTestId('person-move-Mutfak'));
@@ -237,4 +238,16 @@ describe('sharing the screen', () => {
     expect(screen.queryByTestId('screen-u2')).toBeNull();
     expect(bora.getTrackPublication('screen_share').subscribed).toBe(false);
   });
+});
+
+test("the music bot's volume is the listener's own, and its page opens from the room", async () => {
+  const room = await joinVoice();
+  let bot!: ReturnType<FakeRoom['enter']>;
+  await act(async () => void (bot = room.enter('__music_bot__:v1', 'microphone')));
+  await act(async () => useVoiceStore.getState().setUserVolume('__music_bot__:v1', 40));
+  expect(bot.volumes.microphone).toBe(0.4);
+  await fireEvent.press(screen.getByTestId('voice-more'));
+  await fireEvent.press(screen.getByTestId('voice-music'));
+  expect(await screen.findByTestId('music-panel')).toBeTruthy();
+  expect(room.state).toBe('connected');
 });

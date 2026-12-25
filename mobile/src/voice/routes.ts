@@ -1,14 +1,17 @@
 import type { Page } from '../routes';
-import { Soon } from '../ui/Soon';
+import { CallScreen } from './calls/CallScreen';
+import { MusicScreen } from './MusicScreen';
 import { VoiceScreen } from './VoiceScreen';
 
 export type VoiceRoutes = {
   Voice: { serverId?: string; channelId: string; name: string };
+  Music: { serverId: string; channelId: string };
   /** A call between two people; `channelId` as in the shared `p2p` destination. */
   Call: { channelId: string; name: string };
 };
 
 export const voicePages: Page[] = [
   { name: 'Voice', component: VoiceScreen },
-  { name: 'Call', component: Soon },
+  { name: 'Music', component: MusicScreen },
+  { name: 'Call', component: CallScreen },
 ];

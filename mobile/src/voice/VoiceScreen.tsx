@@ -23,7 +23,7 @@ import { DeniedNotice, VoiceNotices } from './Notice';
 import { PersonSheet } from './PersonSheet';
 import type { VoiceRoutes } from './routes';
 import { Tile } from './Tile';
-import { FullScreen, useVideos, type Video } from './video';
+import { FullScreen, Picture, useVideos, type Video } from './video';
 import { useChannelName } from './VoiceBar';
 
 const nobody: VoiceState[] = [];
@@ -87,6 +87,7 @@ export function VoiceScreen() {
   const cameras = videos.filter(({ source }) => source === Track.Source.Camera);
   const [chosen, setChosen] = useState<string>();
   const [full, setFull] = useState<string>();
+  const shown = videos.find(({ id }) => id === full);
   const person = chosen && people.find(({ user_id: id }) => id === chosen);
 
   const nameOf = (id: string) => {
@@ -184,7 +185,9 @@ export function VoiceScreen() {
       {person && (
         <PersonSheet serverId={serverId} person={person} onClose={() => setChosen(undefined)} />
       )}
-      <FullScreen video={videos.find(({ id }) => id === full)} onClose={() => setFull(undefined)} />
+      <FullScreen open={!!shown} onClose={() => setFull(undefined)}>
+        {shown && <Picture video={shown} whole />}
+      </FullScreen>
     </View>
   );
 }
