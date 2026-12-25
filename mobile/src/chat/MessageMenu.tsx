@@ -189,9 +189,11 @@ function Open({ acting, setActing, onEdit, actions = {} }: Props & { acting: Act
     onCopyID: () => copy(message.id, undefined, t('common:shortcutCopyFailed')),
   });
 
+  // Everyone in a DM may pin, but only the author may delete.
+  const refused = mode === 'dm' && message.user_id !== userId ? 'delete' : undefined;
   const items: MenuItem[] = all
     // Nothing on the phone can read a message aloud yet.
-    .filter(({ id }) => id !== 'speak' && actions[id] !== false)
+    .filter(({ id }) => id !== 'speak' && id !== refused && actions[id] !== false)
     .map((action) => {
       const own = actions[action.id];
       return {

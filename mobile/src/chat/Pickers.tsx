@@ -11,6 +11,8 @@ import {
   matchStickerQuery,
   stickerStaticUrl,
 } from '../../../client/src/utils/stickerTokens';
+import { KLIPY_REGEX } from '../../../client/src/utils/messagePatterns';
+import { MAX_GIF_FAVORITES, useGifFavorites } from '../../../client/src/hooks/useGifFavorites';
 import { assetSource } from '../client/assets';
 import { Field, IconButton } from '../ui/controls';
 import { Segments } from '../ui/inputs';
@@ -18,8 +20,6 @@ import { ListState } from '../ui/ListState';
 import { radius, space, target, themed } from '../ui/theme';
 import { linesOf, type Cell } from './emoji';
 import { CustomEmoji } from './Expression';
-import { KLIPY } from './expressions';
-import { MOST, useGifFavorites } from './gifFavorites';
 import { useLook } from './look';
 import { Panel } from './Panel';
 
@@ -192,7 +192,7 @@ function GifList({ onPick }: { onPick: (url: string) => void }) {
   const styles = useStyles();
   const { t } = useTranslation(['chat', 'expressions']);
   const { still, autoplayGifs } = useLook();
-  const { favorites, has, toggle } = useGifFavorites();
+  const { favorites, isFavorite, toggle } = useGifFavorites();
   const [query, setQuery] = useState('');
   const [starred, setStarred] = useState(false);
   const [round, setRound] = useState(0);
@@ -213,7 +213,7 @@ function GifList({ onPick }: { onPick: (url: string) => void }) {
           .then((answer) => {
             if (!wanted) return;
             setFound({
-              gifs: (answer?.data?.results ?? []).filter(({ url }) => KLIPY.test(url)),
+              gifs: (answer?.data?.results ?? []).filter(({ url }) => KLIPY_REGEX.test(url)),
               loading: false,
               failed: !answer?.success,
             });
@@ -227,8 +227,10 @@ function GifList({ onPick }: { onPick: (url: string) => void }) {
   }, [query, round]);
 
   const star = (gif: GifResult) => {
-    if (!toggle(gif))
-      useToastStore.getState().addToast('warning', t('expressions:favoritesFull', { max: MOST }));
+    if (toggle(gif) === 'full')
+      useToastStore
+        .getState()
+        .addToast('warning', t('expressions:favoritesFull', { max: MAX_GIF_FAVORITES }));
   };
   const gifs = starred ? favorites : found.gifs;
   return (
@@ -289,8 +291,10 @@ function GifList({ onPick }: { onPick: (url: string) => void }) {
             <View style={styles.star}>
               <IconButton
                 icon="star"
-                label={t(has(item.id) ? 'expressions:removeFavorite' : 'expressions:addFavorite')}
-                selected={has(item.id)}
+                label={t(
+                  isFavorite(item.id) ? 'expressions:removeFavorite' : 'expressions:addFavorite',
+                )}
+                selected={isFavorite(item.id)}
                 onPress={() => star(item)}
                 testID={`gif-star-${item.id}`}
               />

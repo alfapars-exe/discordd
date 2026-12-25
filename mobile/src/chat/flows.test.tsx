@@ -179,8 +179,9 @@ test('a thread starts from a message, opens, and is read-only once archived', as
   });
   await fireEvent.press(await screen.findByRole('link'));
   await waitFor(() =>
-    expect(navigation.getRootState()!.routes.filter(isThread).length).toBeGreaterThan(1),
+    expect(server.calls.some(({ path }) => /t1\/messages.*around=t1m/.test(path))).toBe(true),
   );
+  expect(navigation.getRootState()!.routes.filter(isThread)).toHaveLength(1);
   expect(await screen.findByText('konu içinde')).toBeTruthy();
 
   await act(async () =>
@@ -206,7 +207,12 @@ test('a reminder is set and a message is reported', async () => {
   expect(second.request_id).toBe(first.request_id);
 
   await choose('m2', 'report');
-  expect(await screen.findByTestId('report-send')).toBeTruthy();
+  await fireEvent.press(await screen.findByTestId('reason-spam'));
+  await fireEvent.changeText(screen.getByTestId('report-text'), 'aynı bağlantıyı sürekli atıyor');
+  await fireEvent.press(screen.getByTestId('report-send'));
+  await waitFor(() =>
+    expect(server.calls.some((c) => c.method === 'POST' && /report/.test(c.path))).toBe(true),
+  );
 });
 
 test('a bot is asked to act on a message', async () => {
@@ -238,6 +244,33 @@ test('an unsent text is there again after leaving, with its mention', async () =
   await fireEvent.press(screen.getByTestId('send'));
   await waitFor(() => expect(sent('POST', `${BASE}/messages`)).toHaveLength(1));
   expect(sent('POST', `${BASE}/messages`)[0]!.body).toContain('<@u2>');
+  await waitFor(() => expect(screen.getByTestId('composer').props.value).toBe(''));
+});
+
+test('a message still on its way leaves the draft of another channel alone', async () => {
+  await open();
+  server.answers['GET /servers/s1/channels/c2/messages'] = { messages: [], has_more: false };
+  const { fetch } = globalThis;
+  let arrive = () => {};
+  const arrived = new Promise<void>((done) => (arrive = done));
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST' && String(url).endsWith(`${BASE}/messages`)) await arrived;
+    return fetch(url, init);
+  }) as typeof globalThis.fetch;
+  try {
+    await type('bir');
+    await fireEvent.press(screen.getByTestId('send'));
+    await act(async () => navigation.goBack());
+    await fireEvent.press(await screen.findByTestId('channel-duyuru'));
+    await fireEvent.changeText(await screen.findByTestId('composer'), 'iki');
+    await act(async () => arrive());
+    await waitFor(() => expect(sent('POST', `${BASE}/messages`)).toHaveLength(1));
+  } finally {
+    globalThis.fetch = fetch;
+  }
+  expect(screen.getByTestId('composer').props.value).toBe('iki');
+  await act(async () => navigation.goBack());
+  await openChannel();
   await waitFor(() => expect(screen.getByTestId('composer').props.value).toBe(''));
 });
 

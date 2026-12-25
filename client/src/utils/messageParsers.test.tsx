@@ -23,7 +23,8 @@ vi.mock("../stores/accessibilityStore", () => ({
     selector({ stickerAnimation: "always" }),
 }));
 
-import { getMessagePreviewUrls, renderMessageContent } from "./messageParsers";
+import { renderMessageContent } from "./messageParsers";
+import { getMessagePreviewUrls } from "./messagePatterns";
 
 const ID = "0123456789abcdef";
 const roles = [{ id: "r1", name: "Mods", color: "#ff0000", position: 1 }];

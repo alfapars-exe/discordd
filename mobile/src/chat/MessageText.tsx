@@ -8,12 +8,20 @@ import {
   parseCustomEmojiToken,
   SPOILER_PLACEHOLDER,
 } from '../../../client/src/utils/expressionTokens';
-import type { MdNode } from '../../../client/src/utils/markdownLite';
+import { parseMarkdownLite, type MdNode } from '../../../client/src/utils/markdownLite';
+import {
+  getHighestRoleColor,
+  INVITE_REGEX,
+  isJumboEmojiMessage,
+  KLIPY_REGEX,
+  TOKEN_REGEX,
+  URL_ATOM,
+} from '../../../client/src/utils/messagePatterns';
+import { parseStickerToken } from '../../../client/src/utils/stickerTokens';
 import { memberName } from '../people/names';
 import { radius, space, themed, useTheme } from '../ui/theme';
 import { InviteCard } from './Cards';
 import { CustomEmoji, Gif, Sticker } from './Expression';
-import { gifOf, INVITE, isJumbo, parse, roleColor, stickerOf, URL_ATOM } from './expressions';
 import { useOpenLink } from './links';
 import { useLook } from './look';
 
@@ -30,9 +38,9 @@ type Props = {
 export function MessageText({ text, pictures, after, onLongPress }: Props) {
   const styles = useStyles();
   const look = useLook();
-  const blocks = useMemo(() => split(parse(text)), [text]);
-  const gif = gifOf(text);
-  const sticker = stickerOf(text);
+  const blocks = useMemo(() => split(parseMarkdownLite(text, TOKEN_REGEX)), [text]);
+  const gif = KLIPY_REGEX.test(text.trim()) ? text.trim() : null;
+  const sticker = parseStickerToken(text.trim());
   if (pictures && gif)
     return (
       <>
@@ -54,7 +62,7 @@ export function MessageText({ text, pictures, after, onLongPress }: Props) {
         {after}
       </Text>
     );
-  const large = isJumbo(text);
+  const large = isJumboEmojiMessage(text.trim());
   const emojiSize = look.size * (large ? 3 : 1.4);
   return (
     <>
@@ -70,7 +78,7 @@ export function MessageText({ text, pictures, after, onLongPress }: Props) {
                   </Text>
                 </ScrollView>
               ) : (
-                <InviteCard code={INVITE.exec(block.value)![1]!} />
+                <InviteCard code={INVITE_REGEX.exec(block.value)![1]!} />
               )}
               {last && after && <Text>{after}</Text>}
             </Fragment>
@@ -102,7 +110,7 @@ type Block = MdNode[] | Extract<MdNode, { type: 'codeBlock' | 'atom' }>;
 function split(nodes: MdNode[]): Block[] {
   const blocks: Block[] = [];
   for (const node of nodes) {
-    if (node.type === 'codeBlock' || (node.type === 'atom' && INVITE.test(node.value))) {
+    if (node.type === 'codeBlock' || (node.type === 'atom' && INVITE_REGEX.test(node.value))) {
       blocks.push(node);
       continue;
     }
@@ -198,7 +206,7 @@ function Atom({ value, pictures, emojiSize, onLongPress }: Inline & { value: str
     ? !roleMark && members.find((one) => one.id === id)
     : !role && members.find((one) => one.username.toLowerCase() === word);
   if (!id && !role && !member) return value;
-  const color = look.color(role ? role.color : member ? roleColor(member) : undefined);
+  const color = look.color(role ? role.color : member ? getHighestRoleColor(member) : undefined);
   const name = role
     ? role.name
     : member

@@ -1,4 +1,4 @@
-import {KLIPY_REGEX} from './messageParsers';
+import {KLIPY_REGEX} from './messagePatterns';
 import {CUSTOM_EMOJI_TOKEN,emojiAnimatedUrl,emojiStaticUrl,parseCustomEmojiToken} from './expressionTokens';
 import {parseStickerToken,stickerAnimatedUrl,stickerStaticUrl} from './stickerTokens';
 import {scanCodeSegments} from './markdownLite';
