@@ -61,11 +61,16 @@ describe("Tauri contract list", () => {
     }
     expect(invoke).not.toHaveBeenCalled();
 
-    const local = ["removeMaximizedListener", "removePTTListeners", "removeMuteHotkeyListeners"];
-    for (const name of names("implemented").filter((member) => !local.includes(member))) {
+    // They only forget, or hear what the shell sends without asking for it.
+    const passive = new Set([
+      "removeMaximizedListener", "removePTTListeners", "removeMuteHotkeyListeners",
+      "removeCaptureListeners", "removeScreenPickerRefreshListener",
+    ]);
+    const heard = /^on(ShowScreenPicker|ScreenPicker|SystemCapture|CaptureAudio)/;
+    for (const name of names("implemented").filter((member) => !passive.has(member) && !heard.test(member))) {
       // A page of its own: some members share one subscription.
       const fresh = members();
-      fresh.api[name](() => {});
+      Promise.resolve(fresh.api[name](() => {})).catch(() => {});
       await vi.waitFor(() => expect(fresh.invoke, name).toHaveBeenCalled());
     }
   });

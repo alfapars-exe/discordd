@@ -188,6 +188,9 @@ pub fn process_failed(app: &AppHandle, failure: &Failure) {
         shell.retire_page();
         // Nobody is left to tell about the recording.
         shell.trace.stop();
+        shell.media.process_failed();
+    } else if failure.kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED {
+        shell.media.gpu_failed();
     }
     if shell.shutdown.quitting() || windows_is_ending() {
         return;

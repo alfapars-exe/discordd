@@ -24,6 +24,7 @@ mod hotkeys;
 mod identity;
 mod key_listener;
 mod leases;
+mod media;
 mod navigation;
 mod processes;
 mod relay;
@@ -51,6 +52,7 @@ use games::Games;
 use hotkeys::Hotkeys;
 use identity::Identity;
 use leases::Leases;
+use media::Media;
 use relay::Relay;
 use settings::Settings;
 use shutdown::{Shutdown, Stop};
@@ -73,6 +75,7 @@ pub struct Shell {
     pub hotkeys: Hotkeys,
     pub games: Games,
     pub cs2: Cs2Join,
+    pub media: Media,
     settings: Mutex<Settings>,
     maximized: Mutex<Option<Channel<bool>>>,
 }
@@ -94,6 +97,7 @@ impl Shell {
         self.relay.leases.retire(MAIN);
         self.hotkeys.retire();
         self.cs2.retire();
+        self.media.retire();
     }
 
     pub fn send_maximized(&self, now: bool) {
@@ -161,7 +165,12 @@ pub fn quit(app: &AppHandle) {
         app.clone(),
     );
     tauri::async_runtime::spawn(async move {
+        let media = app.clone();
         let owners: Vec<(&'static str, Stop)> = vec![
+            (
+                "capture",
+                Box::pin(async move { media.state::<Shell>().media.shut_down().await }),
+            ),
             (
                 "cookies",
                 Box::pin(async move {
@@ -280,6 +289,7 @@ fn main() {
         hotkeys: Hotkeys::new(|bindings| key_listener::create(bindings, identity.hooks.clone())),
         games: Games::new(identity.games.clone(), games::ThisMachine),
         maximized: Mutex::default(),
+        media: Media::new(&identity),
         identity,
     };
     let app = tauri::Builder::default()
@@ -330,6 +340,19 @@ fn main() {
             game_commands::set_registered_game_overlay,
             game_commands::sync_game_join_context,
             game_commands::launch_cs2_game_join,
+            media::commands::open_display_capture,
+            media::commands::update_display_capture,
+            media::commands::stop_display_capture,
+            media::commands::refresh_screen_picker,
+            media::commands::answer_screen_picker,
+            media::commands::get_desktop_sources,
+            media::commands::reserve_system_capture,
+            media::commands::start_system_capture,
+            media::commands::wait_system_capture,
+            media::commands::stop_system_capture,
+            media::commands::get_system_capture_status,
+            media::commands::start_system_capture_diagnostic,
+            media::commands::stop_system_capture_diagnostic,
         ])
         .setup(move |app| {
             let app = app.handle().clone();
@@ -366,6 +389,7 @@ fn main() {
             quit(app);
         }
         RunEvent::Exit => {
+            media::transport::forget();
             webview::forget_requests();
             diagnostics::flush();
         }
