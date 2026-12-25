@@ -1,5 +1,3 @@
-// Without this the shared store can neither load nor save an account's choices.
-import '../../../client/src/bootstrapPreferences';
 import type { Section } from '../ui/sections';
 import { Accessibility } from './Accessibility';
 import { ActivityPrivacy } from './ActivityPrivacy';

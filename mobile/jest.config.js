@@ -35,8 +35,7 @@ module.exports = {
     '/i18n$': '<rootDir>/src/client/i18n.ts',
     '/voiceCues$': '<rootDir>/src/client/voiceCues.ts',
     '^react-native-audio-api$': '<rootDir>/test/audio.js',
-    '^@react-native-community/netinfo$':
-      '@react-native-community/netinfo/jest/netinfo-mock.js',
+    '^@react-native-community/netinfo$': '@react-native-community/netinfo/jest/netinfo-mock.js',
     '/microphonePipeline$': '<rootDir>/src/client/microphonePipeline.ts',
     '/captureOwnedMicrophone$': '<rootDir>/src/client/captureOwnedMicrophone.ts',
     '/MicrophoneTrackProcessor$': '<rootDir>/src/client/MicrophoneTrackProcessor.ts',
