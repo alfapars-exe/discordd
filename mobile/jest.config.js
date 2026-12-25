@@ -1,0 +1,31 @@
+// The same resolution as metro.config.js.
+module.exports = {
+  preset: '@react-native/jest-preset',
+  roots: ['<rootDir>/src'],
+  setupFiles: ['<rootDir>/test/setup.ts'],
+  resolver: '<rootDir>/test/resolver.js',
+  // The shared stores keep timers running for as long as the app lives.
+  forceExit: true,
+  modulePaths: ['<rootDir>/node_modules'],
+  moduleNameMapper: {
+    '\\?(url|worker)': '<rootDir>/test/empty.js',
+    '^@capacitor/core$': '<rootDir>/src/client/capacitor.ts',
+    '^@capacitor/app$': '<rootDir>/src/client/capacitorApp.ts',
+    '^@capacitor/status-bar$': '<rootDir>/src/client/capacitorStatusBar.ts',
+    '^react-native-nitro-modules$': '<rootDir>/test/empty.js',
+    '^react-native-quick-crypto$': '<rootDir>/test/crypto.js',
+    '^@react-native-clipboard/clipboard$':
+      '@react-native-clipboard/clipboard/jest/clipboard-mock.js',
+    '/client/src/i18n$': '<rootDir>/src/client/i18n.ts',
+    '/i18n$': '<rootDir>/src/client/i18n.ts',
+    '/utils/sounds$': '<rootDir>/src/client/sounds.ts',
+    '^\\./sounds$': '<rootDir>/src/client/sounds.ts',
+    '/microphonePipeline$': '<rootDir>/src/client/microphonePipeline.ts',
+  },
+  transform: {
+    '\\.[jt]sx?$': ['babel-jest', { configFile: require.resolve('./babel.config.js') }],
+  },
+  transformIgnorePatterns: [
+    'node_modules/(?!((jest-)?react-native|@react-native(-community)?|@react-navigation|@noble|livekit-client|test-renderer|idb)/|react-native)',
+  ],
+};
