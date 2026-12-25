@@ -13,8 +13,8 @@ type AdminFile = {
   id: string;
   filename: string;
   file_url: string;
-  file_size: number | null;
-  mime_type: string | null;
+  file_size?: number | null;
+  mime_type?: string | null;
 };
 
 /** What someone attached to a report or to feedback. */

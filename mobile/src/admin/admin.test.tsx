@@ -374,3 +374,126 @@ test('quota: a changed number is saved on leaving the field and comes back when 
   expect(await screen.findByText(/Kotası yoktur/)).toBeTruthy();
   expect(screen.queryByTestId('quota-monthly')).toBeNull();
 });
+
+test('logs: filtered and paged by the server, details open, all cleared after a question', async () => {
+  const log = (id: string) => ({
+    id,
+    level: 'error',
+    category: 'voice',
+    user_id: null,
+    server_id: null,
+    message: `olay ${id}`,
+    metadata: '{"oda":"r1","deneme":2}',
+    created_at: '2026-12-24 09:00:00',
+    username: null,
+    display_name: null,
+  });
+  server.answers['GET /admin/logs'] = down;
+  server.answers['GET /admin/logs/health'] = {
+    error_queue: 0,
+    normal_queue: 0,
+    error_capacity: 10,
+    normal_capacity: 10,
+    dropped_error: 2,
+    dropped_warn: 0,
+    dropped_info: 0,
+    write_failures: 1,
+    failed_events: 0,
+    retention_days: 30,
+  };
+  await openAdmin('platform-logs');
+  expect(await screen.findByText('Günlükler yüklenemedi')).toBeTruthy();
+  expect(await screen.findByText(/Kaydedilemeyen olaylar — hata: 2/)).toBeTruthy();
+  server.answers['GET /admin/logs'] = { logs: [log('l1')], total: 60 };
+  await press('retry');
+  await press('log-l1');
+  expect(screen.getByText('oda')).toBeTruthy();
+  expect(screen.getByText('2')).toBeTruthy();
+  const asked = () => sent('GET', '/admin/logs').at(-1)!.path;
+  await press('page-after');
+  await waitFor(() => expect(asked()).toContain('offset=50'));
+  await press('logs-level');
+  await press('logs-level-warn');
+  await press('logs-more-filters');
+  await write('logs-event_code', 'join');
+  await waitFor(() => expect(asked()).toMatch(/level=warn.*event_code=join.*offset=0/));
+
+  await press('logs-clear');
+  await press('confirm-no');
+  expect(sent('DELETE', '/admin/logs')).toHaveLength(0);
+  server.answers['GET /admin/logs'] = { logs: [], total: 0 };
+  await press('logs-clear');
+  await press('confirm-yes');
+  expect(await screen.findByText('Günlük bulunamadı')).toBeTruthy();
+  expect(sent('DELETE', '/admin/logs')).toHaveLength(1);
+});
+
+test('message delivery shows the queue, or that it cannot be read', async () => {
+  server.answers['GET /admin/channel-delivery/health'] = () => [404, 'not available'];
+  await openAdmin('platform-delivery');
+  expect(await screen.findByText('Teslimat durumu alınamadı')).toBeTruthy();
+  server.answers['GET /admin/channel-delivery/health'] = {
+    pending: 14,
+    preparing: 0,
+    retrying: 0,
+    oldest_pending_seconds: 75,
+    max_attempts: 0,
+  };
+  await press('retry');
+  expect(await screen.findByText('14')).toBeTruthy();
+  expect(screen.getByText('75 sn')).toBeTruthy();
+});
+
+test('feedback: filtered, answered, its state changed, and a ticket written', async () => {
+  const ticket = {
+    id: 'f1',
+    user_id: 'u2',
+    type: 'bug',
+    subject: 'Ses yok',
+    content: 'Odada ses gelmiyor',
+    status: 'open',
+    created_at,
+    updated_at: created_at,
+    username: 'can',
+    display_name: null,
+    reply_count: 1,
+  };
+  const replies = [
+    { id: 'a1', ticket_id: 'f1', user_id: 'u2', is_admin: false, content: 'Hâlâ yok', created_at },
+  ];
+  server.answers['GET /admin/feedback'] = { tickets: [ticket], total: 1 };
+  server.answers['GET /admin/feedback/f1'] = { ticket, replies };
+  await openAdmin('platform-feedback');
+  await press('feedback-filter-type');
+  await press('feedback-filter-type-bug');
+  await waitFor(() => expect(sent('GET', '/admin/feedback').at(-1)!.path).toContain('type=bug'));
+  await press('feedback-f1');
+  expect(await screen.findByText('Hâlâ yok')).toBeTruthy();
+
+  server.answers['POST /admin/feedback/f1/reply'] = down;
+  await write('feedback-reply', ' Bakıyoruz ');
+  await press('feedback-reply-send');
+  expect(await screen.findByText('Yanıt gönderilemedi')).toBeTruthy();
+  expect(screen.getByTestId('feedback-reply').props.value).toBe(' Bakıyoruz ');
+  expect(body('POST', '/admin/feedback/f1/reply')).toEqual({ content: 'Bakıyoruz' });
+  server.answers['POST /admin/feedback/f1/reply'] = replies[0];
+  await press('feedback-reply-send');
+  await waitFor(() => expect(screen.getByTestId('feedback-reply').props.value).toBe(''));
+
+  await press('feedback-status');
+  await press('feedback-status-resolved');
+  await waitFor(() =>
+    expect(body('PATCH', '/admin/feedback/f1/status')).toEqual({ status: 'resolved' }),
+  );
+
+  await act(async () => navigation.goBack());
+  await press('feedback-new');
+  await write('feedback-subject', 'Öneri');
+  await write('feedback-content', 'kısa');
+  await press('feedback-send');
+  expect(sent('POST', '/feedback')).toHaveLength(0);
+  await write('feedback-content', 'Yeterince uzun bir metin');
+  await press('feedback-send');
+  await waitFor(() => expect(screen.queryByTestId('feedback-subject')).toBeNull());
+  expect(body('POST', '/feedback')).toMatchObject({ type: 'bug', subject: 'Öneri' });
+});

@@ -1,5 +1,8 @@
 import type { Section } from '../ui/sections';
+import { Delivery } from './Delivery';
+import { Feedback } from './Feedback';
 import { LiveKit } from './LiveKit';
+import { Logs } from './Logs';
 import { Quota } from './Quota';
 import { Reports } from './Reports';
 import { Servers } from './Servers';
@@ -45,5 +48,26 @@ export const adminSections: Section<AdminProps>[] = [
     group,
     icon: 'shield',
     component: Reports,
+  },
+  {
+    id: 'platform-feedback',
+    title: 'settings:feedback',
+    group,
+    icon: 'message',
+    component: Feedback,
+  },
+  {
+    id: 'platform-logs',
+    title: 'settings:platformLogsTab',
+    group,
+    icon: 'search',
+    component: Logs,
+  },
+  {
+    id: 'platform-delivery',
+    title: 'phone:admin.delivery',
+    group,
+    icon: 'send',
+    component: Delivery,
   },
 ];

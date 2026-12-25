@@ -32,7 +32,21 @@
     "screenSharers": "Ekran paylaşan",
     "screenViewers": "Ekran paylaşımı izleyen",
     "latest": "son: {{value}}",
-    "highest": "en yüksek: {{value}}"
+    "highest": "en yüksek: {{value}}",
+    "pageBefore": "Önceki sayfa",
+    "pageAfter": "Sonraki sayfa",
+    "level": "Seviye",
+    "category": "Kategori",
+    "moreFilters": "Diğer filtreler",
+    "sender": "Gönderen",
+    "delivery": "Mesaj teslimatı",
+    "deliveryFailed": "Teslimat durumu alınamadı",
+    "deliveryPending": "Bekleyen",
+    "deliveryPreparing": "Hazırlanan",
+    "deliveryRetrying": "Yeniden denenen",
+    "deliveryOldest": "En eski bekleyen",
+    "deliveryAttempts": "En çok deneme",
+    "seconds": "{{count}} sn"
   },
   "en": {
     "noAccess": "Only platform administrators can see this page.",
@@ -67,6 +81,20 @@
     "screenSharers": "Sharing a screen",
     "screenViewers": "Watching a shared screen",
     "latest": "latest: {{value}}",
-    "highest": "highest: {{value}}"
+    "highest": "highest: {{value}}",
+    "pageBefore": "Previous page",
+    "pageAfter": "Next page",
+    "level": "Level",
+    "category": "Category",
+    "moreFilters": "More filters",
+    "sender": "Sent by",
+    "delivery": "Message delivery",
+    "deliveryFailed": "The delivery state could not be loaded",
+    "deliveryPending": "Waiting",
+    "deliveryPreparing": "Being prepared",
+    "deliveryRetrying": "Being retried",
+    "deliveryOldest": "Oldest waiting",
+    "deliveryAttempts": "Most attempts",
+    "seconds": "{{count}} s"
   }
 }
