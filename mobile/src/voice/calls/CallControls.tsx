@@ -9,7 +9,6 @@ import { Sheet } from '../../ui/Sheet';
 import { space, themed, useTheme } from '../../ui/theme';
 import { mayUse, useVoiceActions } from '../actions';
 import { OutputSheet } from '../OutputSheet';
-import { canShareScreen } from '../ScreenShare';
 import { TalkButton } from '../TalkButton';
 import { flipCamera } from '../useMediaControls';
 import { ScreenQuality } from './ScreenQuality';
@@ -89,16 +88,14 @@ export function CallControls(props: Props) {
           onPress={() => void toggleCamera()}
           testID="call-camera"
         />
-        {canShareScreen() && (
-          <IconButton
-            icon="screen"
-            label={t(sharing ? 'stopScreenShare' : 'screenShare')}
-            selected={sharing}
-            disabled={!ready || props.shareBusy}
-            onPress={props.onShare}
-            testID="call-screen"
-          />
-        )}
+        <IconButton
+          icon="screen"
+          label={t(sharing ? 'stopScreenShare' : 'screenShare')}
+          selected={sharing}
+          disabled={!ready || props.shareBusy}
+          onPress={props.onShare}
+          testID="call-screen"
+        />
         <IconButton
           icon="more"
           label={t('phone:voice.options')}
@@ -133,12 +130,9 @@ export function CallControls(props: Props) {
           }}
           testID="call-settings"
         />
-        {canShareScreen() && (
-          <>
-            <Heading>{t('screenShare')}</Heading>
-            <ScreenQuality />
-          </>
-        )}
+        <Heading>{t('screenShare')}</Heading>
+        <ScreenQuality />
+
         <OutputSheet open={output} onClose={() => setOutput(false)} />
       </Sheet>
     </View>

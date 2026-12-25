@@ -10,6 +10,7 @@ import {
   media,
   openVoice,
   roomToken,
+  settle,
   setUp,
   state,
   told,
@@ -211,6 +212,41 @@ describe('sharing the screen', () => {
     await waitFor(() => expect(useVoiceStore.getState().isStreaming).toBe(false));
     expect(room.published).toEqual(['microphone']);
     expect(told('voice_state_update_request')).not.toContainEqual({ is_streaming: true });
+  });
+
+  test('another quality reaches a running share and stays after a loss of the connection', async () => {
+    const { room } = await withBora();
+    await act(async () => {
+      useVoiceStore.getState().setScreenShareQuality('720p');
+      useVoiceStore.getState().setScreenShareFps(30);
+    });
+    await fireEvent.press(screen.getByTestId('voice-screen'));
+    const encoding = () =>
+      room.localParticipant.getTrackPublication('screen_share')?.options.screenShareEncoding;
+    await waitFor(() => expect(encoding()).toEqual({ maxBitrate: 1_500_000, maxFramerate: 30 }));
+    const { mediaStreamTrack } = room.localParticipant.getTrackPublication('screen_share').track;
+
+    await fireEvent.press(screen.getByTestId('voice-more'));
+    await fireEvent.press(screen.getByTestId('voice-settings'));
+    await fireEvent.press(await screen.findByTestId('screen-quality'));
+    await fireEvent.press(await screen.findByTestId('screen-quality-1080p'));
+    await fireEvent.press(await screen.findByTestId('screen-fps'));
+    await fireEvent.press(await screen.findByTestId('screen-fps-60'));
+    const better = { maxBitrate: 8_000_000, maxFramerate: 60 };
+    await waitFor(() => expect(encoding()).toEqual(better));
+
+    await act(async () => void room.emit('reconnecting'));
+    await act(async () => void room.emit('reconnected'));
+    await settle(300);
+    expect(encoding()).toEqual(better);
+    await act(async () => useVoiceStore.getState().setScreenShareFps(30));
+    await waitFor(() => expect(encoding()).toEqual({ maxBitrate: 5_000_000, maxFramerate: 30 }));
+    // The same picture all along: the person was asked once, and others saw it go on.
+    const now = room.localParticipant.getTrackPublication('screen_share').track.mediaStreamTrack;
+    expect(now).toBe(mediaStreamTrack);
+    expect(now.enabled).toBe(true);
+    expect(media.asked.filter((one: string) => one === 'screen')).toHaveLength(1);
+    expect(told('voice_state_update_request')).not.toContainEqual({ is_streaming: false });
   });
 
   test('leaving ends it', async () => {

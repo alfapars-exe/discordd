@@ -10,7 +10,6 @@ import { space, themed, useTheme } from '../ui/theme';
 import { mayUse, useVoiceActions } from './actions';
 import { useLiveRoom } from './liveRoom';
 import { OutputSheet } from './OutputSheet';
-import { canShareScreen } from './ScreenShare';
 import { SoundboardSheet } from './soundboard';
 import { TalkButton } from './TalkButton';
 import { cameraOf, flipCamera } from './useMediaControls';
@@ -85,16 +84,14 @@ export function Controls({ serverId, channelId, onDeniedCamera }: Props) {
           onPress={() => void toggleCamera()}
           testID="voice-camera"
         />
-        {canShareScreen() && (
-          <IconButton
-            icon="screen"
-            label={t(streaming ? 'stopScreenShare' : 'screenShare')}
-            selected={streaming}
-            disabled={!room && !streaming}
-            onPress={toggleScreenShare}
-            testID="voice-screen"
-          />
-        )}
+        <IconButton
+          icon="screen"
+          label={t(streaming ? 'stopScreenShare' : 'screenShare')}
+          selected={streaming}
+          disabled={!room && !streaming}
+          onPress={toggleScreenShare}
+          testID="voice-screen"
+        />
         <IconButton
           icon="speaker"
           label={t('phone:voice.output')}

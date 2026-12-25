@@ -7,6 +7,7 @@ import {
 } from '../../../../client/src/stores/voicePreferenceMaps';
 import { useVoiceStore } from '../../../../client/src/stores/voiceStore';
 import { useCallAudio } from '../callAudio';
+import { stopAsking } from '../screenCapture';
 import { useCameraInFront } from '../useMediaControls';
 import { closePages } from './closePages';
 import { IncomingCall } from './IncomingCall';
@@ -89,6 +90,8 @@ export function CallLayer() {
     [],
   );
   const id = useP2PCallStore((s) => s.activeCall?.id);
+  // A question about sharing the screen ends with its call.
+  useEffect(() => (id ? stopAsking : undefined), [id]);
   return (
     <>
       {!!id && <CallCamera key={id} />}
