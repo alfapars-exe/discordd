@@ -28,6 +28,7 @@ import { useToastStore } from '../../../client/src/stores/toastStore';
 import { copyToClipboard } from '../../../client/src/utils/constants';
 import { speakMessage, supportsTextToSpeech } from '../../../client/src/utils/textToSpeech';
 import { memberName } from '../people/names';
+import '../preferences/speech';
 import { ReportSheet } from '../people/ReportSheet';
 import type { IconName } from '../ui/Icon';
 import { Menu, type MenuItem } from '../ui/Menu';

@@ -155,8 +155,7 @@
       "area": "chat"
     },
     "p3.classification-failure": {
-      "area": "chat",
-      "done": "chat/actions.test.tsx: a picture nothing could classify follows the strictest of the two settings"
+      "area": "chat"
     },
     "p3.server-dm-selector": {
       "area": "preferences",
