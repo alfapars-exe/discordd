@@ -52,19 +52,19 @@ export function describe(message: ChatMessage, file: ChatAttachment, index: numb
 }
 
 /** Pictures and videos wait for the reader's media settings. */
-export const hasPictures = (message: ChatMessage) =>
-  (message.attachments ?? []).some((file, index) =>
-    /^(image|video)\//.test(describe(message, file, index).type),
-  );
+export const isVisual = ({ type }: Shown) => /^(image|video)\//.test(type);
 
-type Props = { message: ChatMessage; onForward?: () => void; onLongPress?: () => void };
+type Props = {
+  message: ChatMessage;
+  /** The ones to show; the viewer goes through these and no others. */
+  files: Shown[];
+  onForward?: () => void;
+  onLongPress?: () => void;
+};
 
-export function Attachments({ message, onForward, onLongPress }: Props) {
-  const styles = useStyles();
+export function Attachments({ message, files, onForward, onLongPress }: Props) {
   const { t, i18n } = useTranslation(['chat', 'e2ee', 'common']);
   const [large, setLarge] = useState<string>();
-  const files = (message.attachments ?? []).map((file, index) => describe(message, file, index));
-  const preparing = (message.attachment_states ?? []).filter((state) => state.status !== 'ready');
   const pictures = files.filter(isPicture);
   const start = pictures.findIndex(({ file }) => file.id === large);
 
@@ -90,18 +90,26 @@ export function Attachments({ message, onForward, onLongPress }: Props) {
           onClose={() => setLarge(undefined)}
         />
       )}
-      {preparing.map((state) => (
-        <View key={`preparing-${state.index}`} style={styles.card}>
-          <Text style={styles.name}>
-            {message.e2ee_file_keys?.[state.index]?.filename ?? state.filename}
-          </Text>
-          <Text style={styles.note}>
-            {t(state.status === 'preparing' ? 'attachmentPreparing' : 'attachmentFailed')}
-          </Text>
-        </View>
-      ))}
     </>
   );
+}
+
+/** Files the server has not finished with, or could not. */
+export function Preparing({ message }: { message: ChatMessage }) {
+  const styles = useStyles();
+  const { t } = useTranslation('chat');
+  return (message.attachment_states ?? [])
+    .filter((state) => state.status !== 'ready')
+    .map((state) => (
+      <View key={`preparing-${state.index}`} style={styles.card}>
+        <Text style={styles.name}>
+          {message.e2ee_file_keys?.[state.index]?.filename ?? state.filename}
+        </Text>
+        <Text style={styles.note}>
+          {t(state.status === 'preparing' ? 'attachmentPreparing' : 'attachmentFailed')}
+        </Text>
+      </View>
+    ));
 }
 
 const isPicture = ({ encrypted, secret, type }: Shown) =>

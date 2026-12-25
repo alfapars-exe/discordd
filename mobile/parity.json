@@ -158,7 +158,8 @@
       "done": "preferences/chatLook.test.tsx: spam is hidden from strangers, from everyone or from nobody"
     },
     "p3.classifier": {
-      "area": "chat"
+      "area": "chat",
+      "done": "chat/labels.test.tsx: of an encrypted picture the server learns only where it is and what it was called"
     },
     "p3.classification-failure": {
       "area": "chat",

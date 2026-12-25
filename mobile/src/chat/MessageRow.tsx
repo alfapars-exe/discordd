@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { Fragment, memo } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
@@ -22,15 +22,15 @@ import { FramedAvatar, StyledName } from '../account/cosmetics/art';
 import { Preview } from '../inbox/Preview';
 import { BadgePill } from '../people/Badges';
 import { memberName } from '../people/names';
-import { Button } from '../ui/controls';
 import { Icon } from '../ui/Icon';
-import { radius, space, target, themed, useTheme } from '../ui/theme';
-import { Attachments, hasPictures } from './Attachments';
+import { space, target, themed, useTheme } from '../ui/theme';
+import { Attachments, Preparing, describe, isVisual, type Shown } from './Attachments';
 import { LinkCard } from './Cards';
 import { useLook } from './look';
-import { useMediaGate } from './media';
+import { MediaGate } from './MediaGate';
 import { useCanStartThread, type Acting } from './MessageMenu';
 import { MessageText } from './MessageText';
+import { Notice } from './Notice';
 import { Reactions } from './Reactions';
 import { openThread } from './openThread';
 
@@ -149,7 +149,7 @@ export const MessageRow = memo(function Row(props: Props) {
             )}
           </Text>
         ) : null}
-        {!hidden && <Contents message={message} readable={readable} act={act} />}
+        {!hidden && <Contents message={message} kind={kind} readable={readable} act={act} />}
       </View>
     </Pressable>
   );
@@ -157,85 +157,126 @@ export const MessageRow = memo(function Row(props: Props) {
 
 function Contents({
   message,
+  kind,
   readable,
   act,
 }: {
   message: ChatMessage;
+  kind: Props['kind'];
   readable: boolean;
   act: (view: Acting['view']) => void;
 }) {
   const styles = useStyles();
   const { t } = useTranslation('chat');
+  const { channelId } = useChatContext();
   const text = readable ? message.content ?? '' : '';
-  const gate = useMediaGate(message, text);
-  const links = getMessagePreviewUrls(text);
-  const waiting =
-    !gate.shown &&
-    (hasPictures(message) || !!collectExpressionMedia(text).length || !!links.length);
+  const expressions = collectExpressionMedia(text);
   const menu = () => act('menu');
+  const words = (pictures: boolean) =>
+    (!!text || !!message.edited_at) && (
+      <MessageText
+        text={text}
+        pictures={pictures}
+        onLongPress={menu}
+        after={message.edited_at ? <Text style={styles.note}> {t('edited')}</Text> : undefined}
+      />
+    );
   return (
     <>
-      {(!!text || !!message.edited_at) && (
-        <MessageText
-          text={text}
-          pictures={gate.shown}
-          onLongPress={menu}
-          after={message.edited_at ? <Text style={styles.note}> {t('edited')}</Text> : undefined}
-        />
+      {expressions.length ? (
+        <MediaGate
+          message={message}
+          kind={kind}
+          identity={JSON.stringify([kind, channelId, message.id, 'body', expressions])}
+          inputs={expressions}
+        >
+          {words}
+        </MediaGate>
+      ) : (
+        words(true)
       )}
-      {waiting && (
-        <Notice
-          text={t(gate.mode === 'block' ? 'mediaSafetyBlocked' : 'mediaSafetyUnknown')}
-          button={gate.mode === 'blur' && t('mediaSafetyReveal')}
-          onPress={gate.reveal}
-          testID="reveal-media"
-        />
-      )}
-      {waiting && gate.status === 'loading' && (
-        <Text style={styles.note}>{t('mediaAnalysisLoading')}</Text>
-      )}
-      {waiting && gate.status === 'error' && (
-        <Notice
-          text={t('mediaAnalysisUnknown')}
-          button={t('mediaAnalysisRetry')}
-          onPress={gate.retry}
-          testID="analyse-again"
-        />
-      )}
-      {(gate.shown || !hasPictures(message)) && (
-        <Attachments message={message} onForward={() => act('forward')} onLongPress={menu} />
-      )}
-      {gate.shown && links.map((url) => <LinkCard key={url} url={url} onLongPress={menu} />)}
-      <Reactions message={message} onAdd={() => act('react')} />
+      <Files message={message} kind={kind} onForward={() => act('forward')} onLongPress={menu} />
+      {getMessagePreviewUrls(text).map((url) => (
+        <MediaGate
+          key={url}
+          message={message}
+          kind={kind}
+          identity={`${message.id}:${url}`}
+          // The web shows no link cards in groups, so there is nothing to share a label with.
+          labelled={kind !== 'group'}
+        >
+          {(shown) => shown && <LinkCard url={url} onLongPress={menu} />}
+        </MediaGate>
+      ))}
+      <Reactions message={message} kind={kind} onAdd={() => act('react')} />
       <Thread message={message} />
     </>
   );
 }
 
-function Notice({
-  text,
-  detail,
-  button,
-  onPress,
-  testID,
+/** The attachments. As on the web, a group decides on each one and other chats on all at once. */
+function Files({
+  message,
+  kind,
+  ...rest
 }: {
-  text: string;
-  detail?: string;
-  button?: string | false;
-  onPress: () => void;
-  testID?: string;
+  message: ChatMessage;
+  kind: Props['kind'];
+  onForward: () => void;
+  onLongPress: () => void;
 }) {
-  const styles = useStyles();
+  const { channelId } = useChatContext();
+  const files = (message.attachments ?? []).map((file, index) => describe(message, file, index));
+  const preparing = <Preparing message={message} />;
+  const show = (some: Shown[]) => <Attachments message={message} files={some} {...rest} />;
+  if (kind === 'group')
+    return (
+      <>
+        {files.map((shown) => (
+          <Fragment key={shown.file.id}>
+            {isVisual(shown) ? (
+              <MediaGate
+                message={message}
+                kind={kind}
+                identity={`${channelId}:${message.id}:${shown.file.id}`}
+                inputs={[toLookAt(shown)]}
+              >
+                {(allowed) => allowed && show([shown])}
+              </MediaGate>
+            ) : (
+              show([shown])
+            )}
+          </Fragment>
+        ))}
+        {preparing}
+      </>
+    );
+  const all = (
+    <>
+      {show(files)}
+      {preparing}
+    </>
+  );
+  const visual = files.filter(isVisual);
+  if (!visual.length) return all;
   return (
-    <View style={styles.notice}>
-      <Text style={styles.note}>{text}</Text>
-      {!!detail && <Text style={styles.note}>{detail}</Text>}
-      {!!button && (
-        <Button kind="plain" title={button} onPress={onPress} testID={testID ?? 'show-message'} />
-      )}
-    </View>
+    <MediaGate
+      message={message}
+      kind={kind}
+      identity={`${message.id}:${files.map(({ file }) => file.id).join(',')}`}
+      inputs={visual.map(toLookAt)}
+    >
+      {(allowed) => allowed && all}
+    </MediaGate>
   );
 }
+
+const toLookAt = ({ file, type, secret }: Shown) => ({
+  url: file.file_url,
+  mimeType: type,
+  size: file.file_size,
+  fileMeta: secret,
+});
 
 const useProfile = (userId: string) => {
   const navigation = useNavigation();
@@ -382,13 +423,6 @@ const useStyles = themed((theme) => ({
   },
   note: { color: theme.muted, fontSize: 12 },
   locked: { color: theme.muted, fontStyle: 'italic' },
-  notice: {
-    marginTop: space[1],
-    padding: space[3],
-    gap: space[2],
-    borderRadius: radius.control,
-    backgroundColor: theme.field,
-  },
   reply: { flexDirection: 'row', alignItems: 'center', gap: space[1], paddingBottom: space[1] },
   quote: { flex: 1, color: theme.muted, fontSize: 13 },
   thread: {

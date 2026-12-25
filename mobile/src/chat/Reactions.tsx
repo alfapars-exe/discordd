@@ -1,22 +1,25 @@
 import { Pressable, Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useChatContext, type ChatMessage } from '../../../client/src/hooks/useChatContext';
+import { useReactionScopes } from '../../../client/src/hooks/useReactionScopes';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useEmojiStore } from '../../../client/src/stores/emojiStore';
-import { useFriendStore } from '../../../client/src/stores/friendStore';
-import { getAuthGeneration } from '../../../client/src/api/client';
 import type { ReactionGroup } from '../../../client/src/types';
-import { parseReactionKey } from '../../../client/src/utils/expressionTokens';
-import { reactionMediaScopes } from '../../../client/src/utils/reactionMediaPolicy';
+import {
+  emojiAnimatedUrl,
+  emojiStaticUrl,
+  parseReactionKey,
+} from '../../../client/src/utils/expressionTokens';
 import { IconButton } from '../ui/controls';
 import { radius, space, target, themed } from '../ui/theme';
 import { CustomEmoji } from './Expression';
 import { countEmoji } from './frequentEmoji';
-import { emojiPicture, useAnalysedMode } from './media';
+import { MediaGate } from './MediaGate';
 
-type Props = { message: ChatMessage; onAdd: () => void };
+type Kind = 'channel' | 'dm' | 'group';
+type Props = { message: ChatMessage; kind: Kind; onAdd: () => void };
 
-export function Reactions({ message, onAdd }: Props) {
+export function Reactions({ message, kind, onAdd }: Props) {
   const styles = useStyles();
   const { t } = useTranslation('chat');
   const { toggleReaction } = useChatContext();
@@ -26,6 +29,8 @@ export function Reactions({ message, onAdd }: Props) {
       {message.reactions.map((reaction) => (
         <Reaction
           key={reaction.emoji}
+          message={message}
+          kind={kind}
           reaction={reaction}
           onPress={() => void toggleReaction(message.id, reaction.emoji)}
         />
@@ -35,35 +40,80 @@ export function Reactions({ message, onAdd }: Props) {
   );
 }
 
-function Reaction({ reaction, onPress }: { reaction: ReactionGroup; onPress: () => void }) {
+type One = { message: ChatMessage; kind: Kind; reaction: ReactionGroup; onPress: () => void };
+
+function Reaction(props: One) {
+  const key = parseReactionKey(props.reaction.emoji);
+  return key.custom ? <CustomReaction {...props} emoji={key} /> : <ReactionButton {...props} />;
+}
+
+/** Whose pictures these are is decided by who reacted, not by who wrote the message. */
+function CustomReaction({ emoji, ...props }: One & { emoji: { id: string; animated: boolean } }) {
+  const { message, kind, reaction } = props;
+  const { channelId } = useChatContext();
+  const scopes = useReactionScopes({ reaction, sourceKind: kind, sourceChannelId: channelId });
+  const users = [...reaction.users].sort();
+  return (
+    <MediaGate
+      message={message}
+      kind={kind}
+      identity={JSON.stringify([
+        kind,
+        channelId,
+        message.id,
+        'reaction',
+        reaction.emoji,
+        users,
+        reaction.count,
+        scopes,
+      ])}
+      inputs={[emojiPicture(emoji)]}
+      reactionScopes={scopes}
+      // The web's groups show reactions as text, so there is nothing to share a label with.
+      labelled={kind !== 'group'}
+    >
+      {(shown, openLabel) => (
+        <ReactionButton {...props} emoji={emoji} shown={shown} onLabel={openLabel} />
+      )}
+    </MediaGate>
+  );
+}
+
+type ButtonProps = One & {
+  emoji?: { id: string; animated: boolean };
+  shown?: boolean;
+  /** Lets the reader call the picture something; behind a long press. */
+  onLabel?: () => void;
+};
+
+function ReactionButton({ reaction, onPress, emoji, shown = false, onLabel }: ButtonProps) {
   const styles = useStyles();
-  const { t } = useTranslation('expressions');
+  const { t } = useTranslation(['expressions', 'chat']);
   const userId = useAuthStore((s) => s.user?.id);
-  const key = parseReactionKey(reaction.emoji);
-  const known = useEmojiStore((s) => (key.custom ? s.byId[key.id]?.name : undefined));
-  const shown = useReactionShown(reaction);
+  const known = useEmojiStore((s) => (emoji ? s.byId[emoji.id]?.name : undefined));
   const mine = !!userId && reaction.users.includes(userId);
-  const name = key.custom ? known ?? t('unknownEmoji') : reaction.emoji;
+  const name = emoji ? known ?? t('unknownEmoji') : reaction.emoji;
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`${name} ${reaction.count}`}
       accessibilityState={{ selected: mine }}
+      accessibilityActions={
+        onLabel && [{ name: 'longpress', label: t('chat:mediaAnnotationTitle') }]
+      }
+      onAccessibilityAction={onLabel}
       hitSlop={6}
       onPress={() => {
         if (!mine) countEmoji(reaction.emoji);
         onPress();
       }}
+      onLongPress={onLabel}
       style={[styles.reaction, mine && styles.mine]}
       testID={`reaction-${name}`}
     >
-      {key.custom ? (
+      {emoji ? (
         <Text style={styles.text}>
-          <CustomEmoji
-            emoji={{ id: key.id, animated: key.animated, name }}
-            size={20}
-            shown={shown}
-          />
+          <CustomEmoji emoji={{ ...emoji, name }} size={20} shown={shown} />
         </Text>
       ) : (
         <Text style={styles.emoji}>{reaction.emoji}</Text>
@@ -73,28 +123,10 @@ function Reaction({ reaction, onPress }: { reaction: ReactionGroup; onPress: () 
   );
 }
 
-/** Whose pictures these are is decided by who reacted, not by who wrote the message. */
-function useReactionShown(reaction: ReactionGroup): boolean {
-  const { mode, members } = useChatContext();
-  const viewerId = useAuthStore((s) => s.user?.id);
-  const { ownerId, authGeneration, friendsStatus, friends } = useFriendStore();
-  const key = parseReactionKey(reaction.emoji);
-  const { mode: shownAs } = useAnalysedMode(
-    reactionMediaScopes({
-      kind: mode,
-      viewerId,
-      users: reaction.users,
-      count: reaction.count,
-      friendIds: friends.map((friend) => friend.user_id),
-      friendsReady:
-        ownerId === viewerId && authGeneration === getAuthGeneration() && friendsStatus === 'ready',
-      participantIds: members.map((member) => member.id),
-      participantsReady: members.length > 0,
-    }),
-    key.custom ? [emojiPicture(key)] : [],
-  );
-  return shownAs === 'show';
-}
+const emojiPicture = ({ id, animated }: { id: string; animated: boolean }) =>
+  animated
+    ? { url: emojiAnimatedUrl(id), mimeType: 'image/gif' }
+    : { url: emojiStaticUrl(id), mimeType: 'image/png' };
 
 const useStyles = themed((theme) => ({
   row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: space[1] },
