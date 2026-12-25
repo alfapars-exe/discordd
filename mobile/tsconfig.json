@@ -13,5 +13,5 @@
       "*": ["./node_modules/@types/*", "./node_modules/*"]
     }
   },
-  "include": ["src", "types.d.ts", "index.js"]
+  "include": ["src", "test/*.ts*", "types.d.ts", "index.js"]
 }

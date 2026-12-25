@@ -1,22 +1,28 @@
 import { FlatList, Pressable, SectionList, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { useNavigation } from '@react-navigation/native';
 import { useTranslation } from 'react-i18next';
-import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useChannelStore } from '../../../client/src/stores/channelStore';
 import { useReadStateStore } from '../../../client/src/stores/readStateStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
 import type { Channel } from '../../../client/src/types';
-import type { Routes } from '../App';
 import { ConnectionBanner } from '../ui/ConnectionBanner';
 import { Avatar } from '../ui/Avatar';
+import { Badge } from '../ui/controls';
+import { Icon, type IconName } from '../ui/Icon';
 import { radius, space, target, theme, type } from '../ui/theme';
 
-const signs: Record<Channel['type'], string> = { text: '#', voice: '🔊', audit: '🛡', thread: '↳' };
+const signs: Record<Channel['type'], IconName> = {
+  text: 'hash',
+  voice: 'speaker',
+  audit: 'shield',
+  thread: 'reply',
+};
 
 /** Servers on the left, the chosen server's channels beside them. */
-export function ChannelsScreen({ navigation }: NativeStackScreenProps<Routes, 'Channels'>) {
-  const { t } = useTranslation(['channels', 'servers', 'auth']);
+export function ChannelsScreen() {
+  const navigation = useNavigation();
+  const { t } = useTranslation(['channels', 'servers']);
   const insets = useSafeAreaInsets();
   const servers = useServerStore((s) => s.servers);
   const serverId = useServerStore((s) => s.activeServerId);
@@ -24,8 +30,6 @@ export function ChannelsScreen({ navigation }: NativeStackScreenProps<Routes, 'C
   const categories = useChannelStore((s) => s.categories);
   const loading = useChannelStore((s) => s.isLoading);
   const unread = useReadStateStore((s) => s.unreadCounts);
-  const user = useAuthStore((s) => s.user);
-  const logout = useAuthStore((s) => s.logout);
   const server = servers.find((s) => s.id === serverId);
 
   const open = (channel: Channel) => {
@@ -35,7 +39,7 @@ export function ChannelsScreen({ navigation }: NativeStackScreenProps<Routes, 'C
   };
 
   return (
-    <View style={[styles.screen, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+    <View style={[styles.screen, { paddingTop: insets.top }]}>
       <ConnectionBanner />
       <View style={styles.columns}>
         <View style={styles.rail}>
@@ -87,7 +91,7 @@ export function ChannelsScreen({ navigation }: NativeStackScreenProps<Routes, 'C
                   style={({ pressed }) => [styles.channel, pressed && styles.pressed]}
                   testID={`channel-${item.name}`}
                 >
-                  <Text style={styles.sign}>{signs[item.type]}</Text>
+                  <Icon name={signs[item.type]} size={20} />
                   <Text
                     numberOfLines={1}
                     style={[
@@ -98,28 +102,11 @@ export function ChannelsScreen({ navigation }: NativeStackScreenProps<Routes, 'C
                   >
                     {item.name}
                   </Text>
-                  {count > 0 && <Text style={styles.badge}>{count > 99 ? '99+' : count}</Text>}
+                  <Badge count={count} />
                 </Pressable>
               );
             }}
           />
-          <View style={styles.account}>
-            <Avatar
-              name={user?.display_name || user?.username || ''}
-              url={user?.avatar_url}
-              size={32}
-            />
-            <Text numberOfLines={1} style={styles.name}>
-              {user?.display_name || user?.username}
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => void logout()}
-              style={styles.logout}
-            >
-              <Text style={styles.logoutText}>{t('auth:logout')}</Text>
-            </Pressable>
-          </View>
         </View>
       </View>
     </View>
@@ -152,29 +139,8 @@ const styles = StyleSheet.create({
     borderRadius: radius.control,
   },
   pressed: { backgroundColor: theme.field },
-  sign: { width: 22, color: theme.muted, fontSize: 16, textAlign: 'center' },
   name: { flex: 1, color: theme.text, fontSize: 16 },
   unread: { color: theme.title, fontWeight: '700' },
   closed: { color: theme.muted },
-  badge: {
-    overflow: 'hidden',
-    paddingHorizontal: space[2],
-    borderRadius: radius.panel,
-    backgroundColor: theme.danger,
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: '700',
-    lineHeight: 20,
-  },
   empty: { padding: space[4], color: theme.muted, textAlign: 'center' },
-  account: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space[2],
-    padding: space[3],
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: theme.border,
-  },
-  logout: { minHeight: target.touch, justifyContent: 'center', paddingHorizontal: space[2] },
-  logoutText: { color: theme.muted },
 });

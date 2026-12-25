@@ -8,18 +8,32 @@ import '../../client/src/i18n';
 import { useAuthStore } from '../../client/src/stores/authStore';
 import { initAppLifecycle } from '../../client/src/utils/nativePlugins';
 import { SessionProvider } from './Session';
-import { ChannelsScreen } from './screens/ChannelsScreen';
-import { ChatScreen } from './screens/ChatScreen';
-import { LoginScreen } from './screens/LoginScreen';
+import { LoginScreen } from './account/LoginScreen';
+import { accountPages } from './account/routes';
+import { adminPages } from './admin/routes';
+import { chatPages } from './chat/routes';
+import { dmPages } from './dm/routes';
+import { inboxPages } from './inbox/routes';
+import type { Routes } from './routes';
+import { serverPages } from './servers/routes';
+import { Tabs } from './Tabs';
+import { Confirm } from './ui/Confirm';
 import { Toasts } from './ui/Toasts';
 import { theme } from './ui/theme';
-
-export type Routes = {
-  Channels: undefined;
-  Chat: { serverId: string; channelId: string; name: string };
-};
+import { voicePages } from './voice/routes';
+import { VoiceLayer } from './voice/VoiceLayer';
 
 const Stack = createNativeStackNavigator<Routes>();
+
+const pages = [
+  ...serverPages,
+  ...chatPages,
+  ...dmPages,
+  ...voicePages,
+  ...inboxPages,
+  ...accountPages,
+  ...adminPages,
+];
 
 const navigationTheme = {
   ...DarkTheme,
@@ -49,6 +63,7 @@ export default function App() {
     <SafeAreaProvider>
       <StatusBar barStyle="light-content" />
       {!ready ? <Starting /> : userId ? <Session key={userId} /> : <LoginScreen />}
+      <Confirm />
       <Toasts />
     </SafeAreaProvider>
   );
@@ -68,20 +83,16 @@ function Starting() {
 function Session() {
   return (
     <SessionProvider>
-      <NavigationContainer theme={navigationTheme}>
-        <Stack.Navigator>
-          <Stack.Screen
-            name="Channels"
-            component={ChannelsScreen}
-            options={{ headerShown: false }}
-          />
-          <Stack.Screen
-            name="Chat"
-            component={ChatScreen}
-            options={({ route }) => ({ title: `# ${route.params.name}` })}
-          />
-        </Stack.Navigator>
-      </NavigationContainer>
+      <VoiceLayer>
+        <NavigationContainer theme={navigationTheme}>
+          <Stack.Navigator>
+            <Stack.Screen name="Tabs" component={Tabs} options={{ headerShown: false }} />
+            {pages.map((page) => (
+              <Stack.Screen key={page.name} {...page} />
+            ))}
+          </Stack.Navigator>
+        </NavigationContainer>
+      </VoiceLayer>
     </SessionProvider>
   );
 }

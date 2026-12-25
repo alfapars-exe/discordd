@@ -122,5 +122,6 @@ def buildVault = tasks.register("buildVault", Exec) {
         android.ndkDirectory.path, vaultLibraries.get().asFile.path] + abis
     commandLine(command)
 }
-android.sourceSets.main.jniLibs.srcDir(vaultLibraries)
+// A plain folder: the Android plugin takes no Provider here, preBuild fills it.
+android.sourceSets.main.jniLibs.srcDir(vaultLibraries.get().asFile)
 preBuild.dependsOn(buildVault)

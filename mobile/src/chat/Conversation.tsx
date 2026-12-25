@@ -12,44 +12,35 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useHeaderHeight } from '@react-navigation/elements';
-import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useTranslation } from 'react-i18next';
+import { useChatContext, type ChatMessage } from '../../../client/src/hooks/useChatContext';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
-import { useMessageStore } from '../../../client/src/stores/messageStore';
-import { useReadStateStore } from '../../../client/src/stores/readStateStore';
-import { useServerStore } from '../../../client/src/stores/serverStore';
-import type { Message } from '../../../client/src/types';
-import type { Routes } from '../App';
-import { useSocket } from '../Session';
 import { Avatar } from '../ui/Avatar';
 import { ConnectionBanner } from '../ui/ConnectionBanner';
 import { radius, space, target, theme } from '../ui/theme';
 
-const none: Message[] = [];
-const nobody: string[] = [];
+type Props = {
+  /** Messages here are end-to-end encrypted, so writing waits for this phone's keys. */
+  encrypted: boolean;
+  /** Shown while there is nothing to read yet. */
+  welcome: string;
+  placeholder: string;
+};
 
-export function ChatScreen({ route }: NativeStackScreenProps<Routes, 'Chat'>) {
-  const { serverId, channelId, name } = route.params;
+/** A chat of any kind; the provider around it (channel or DM) says which. */
+export function Conversation({ encrypted, welcome, placeholder }: Props) {
   const { t } = useTranslation(['chat', 'common', 'e2ee']);
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
-  const messages = useMessageStore((s) => s.messagesByChannel[channelId]) ?? none;
-  const loading = useMessageStore((s) => s.isLoadingByChannel[channelId]);
-  const typing = useMessageStore((s) => s.typingUsers[channelId]) ?? nobody;
-  const encrypted = useServerStore(
-    (s) => s.activeServer?.id === serverId && s.activeServer.e2ee_enabled,
-  );
+  const { messages, isLoading, hasMore, typingUsers, fetchMessages, fetchOlderMessages } =
+    useChatContext();
   const keys = useE2EEStore((s) => s.initStatus);
   const newestFirst = useMemo(() => [...messages].reverse(), [messages]);
-  const newest = newestFirst[0]?.id;
 
   // The store drops what it could not decrypt yet once this phone's keys are ready.
   useEffect(() => {
-    void useMessageStore.getState().fetchMessages(channelId, serverId);
-  }, [channelId, serverId, keys]);
-  useEffect(() => {
-    if (newest) useReadStateStore.getState().markAsRead(channelId, newest);
-  }, [channelId, newest]);
+    void fetchMessages();
+  }, [fetchMessages, keys]);
 
   return (
     <KeyboardAvoidingView
@@ -64,25 +55,24 @@ export function ChatScreen({ route }: NativeStackScreenProps<Routes, 'Chat'>) {
         keyExtractor={(message) => message.id}
         contentContainerStyle={styles.messages}
         onEndReached={() => {
-          const state = useMessageStore.getState();
-          if (state.hasMoreByChannel[channelId]) void state.fetchOlderMessages(channelId, serverId);
+          if (hasMore) void fetchOlderMessages();
         }}
         ListEmptyComponent={
-          loading ? (
+          isLoading ? (
             <ActivityIndicator color={theme.primary} />
           ) : (
-            <Text style={styles.hint}>{t('chat:welcomeChannel', { channel: name })}</Text>
+            <Text style={styles.hint}>{welcome}</Text>
           )
         }
         renderItem={({ item, index }) => (
           <Row message={item} grouped={sameGroup(item, newestFirst[index + 1])} />
         )}
       />
-      {typing.length > 0 && (
+      {typingUsers.length > 0 && (
         <Text style={styles.typing}>
-          {typing.length === 1
-            ? t('chat:typing', { user: typing[0] })
-            : t('chat:typingMultiple', { count: typing.length })}
+          {typingUsers.length === 1
+            ? t('chat:typing', { user: typingUsers[0] })
+            : t('chat:typingMultiple', { count: typingUsers.length })}
         </Text>
       )}
       {encrypted && keys === 'error' ? (
@@ -90,26 +80,23 @@ export function ChatScreen({ route }: NativeStackScreenProps<Routes, 'Chat'>) {
       ) : encrypted && keys !== 'ready' ? (
         <ActivityIndicator color={theme.primary} style={styles.hint} />
       ) : (
-        <Composer serverId={serverId} channelId={channelId} name={name} />
+        <Composer placeholder={placeholder} />
       )}
     </KeyboardAvoidingView>
   );
 }
 
-function Composer({ serverId, channelId, name }: Routes['Chat']) {
-  const { t } = useTranslation(['chat', 'common']);
-  const { sendTyping } = useSocket();
+function Composer({ placeholder }: { placeholder: string }) {
+  const { t } = useTranslation('common');
+  const { canSend, sendMessage, sendTyping } = useChatContext();
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
-  const ready = !!text.trim() && !sending;
+  const ready = !!text.trim() && canSend && !sending;
 
   const send = async () => {
     if (!ready) return;
     setSending(true);
-    const sent = await useMessageStore
-      .getState()
-      .sendMessage(channelId, text.trim(), undefined, undefined, serverId)
-      .catch(() => false);
+    const sent = await sendMessage(text.trim()).catch(() => false);
     setSending(false);
     // A refusal has already raised a notice; the text stays for another try.
     if (sent) setText('');
@@ -118,15 +105,15 @@ function Composer({ serverId, channelId, name }: Routes['Chat']) {
   return (
     <View style={styles.composer}>
       <TextInput
-        accessibilityLabel={t('chat:messagePlaceholder', { channel: name })}
-        placeholder={t('chat:messagePlaceholder', { channel: name })}
+        accessibilityLabel={placeholder}
+        placeholder={placeholder}
         placeholderTextColor={theme.muted}
-        editable={!sending}
+        editable={canSend && !sending}
         multiline
         value={text}
         onChangeText={(value) => {
           setText(value);
-          if (value.trim()) sendTyping(channelId);
+          if (value.trim()) sendTyping();
         }}
         style={styles.input}
         testID="composer"
@@ -139,19 +126,19 @@ function Composer({ serverId, channelId, name }: Routes['Chat']) {
         style={[styles.send, !ready && styles.disabled]}
         testID="send"
       >
-        <Text style={styles.sendText}>{t('common:send')}</Text>
+        <Text style={styles.sendText}>{t('send')}</Text>
       </Pressable>
     </View>
   );
 }
 
 /** Messages of one person within five minutes share one header. */
-export function sameGroup(message: Message, before: Message | undefined): boolean {
+export function sameGroup(message: ChatMessage, before: ChatMessage | undefined): boolean {
   if (!before || before.user_id !== message.user_id || message.reply_to_id) return false;
   return Date.parse(message.created_at) - Date.parse(before.created_at) < 5 * 60_000;
 }
 
-function Row({ message, grouped }: { message: Message; grouped: boolean }) {
+function Row({ message, grouped }: { message: ChatMessage; grouped: boolean }) {
   const { t, i18n } = useTranslation(['chat', 'common']);
   const author = message.author.display_name || message.author.username;
   const locked = message.encryption_version === 1 && message.content === null;
