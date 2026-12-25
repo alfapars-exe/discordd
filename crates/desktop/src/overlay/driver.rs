@@ -394,8 +394,13 @@ impl Overlay {
 
     // --- The main window's page ---
 
+    /// A new page starts with new windows: one that failed under the page
+    /// before it, perhaps in the same crash, is not held against it.
     pub fn subscribe_main(&self, page: Page) {
-        self.core().main = Some(page);
+        self.with(|core, env| {
+            core.hud.close(env);
+            core.main = Some(page);
+        });
     }
 
     /// The page is gone, and with it everything it asked for.

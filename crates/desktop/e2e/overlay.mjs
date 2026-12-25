@@ -12,12 +12,14 @@
  * registered and no other program is looked at.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  Page, check, clientDist, crate, exited, failures, finish, home, hooks, hooksFile, listen, runStopped, start, until,
+  Page, check, clientDist, crate, exited, failures, finish, home, hooks, hooksFile, listen, ownBrowsers, runStopped, start, temp,
+  until,
 } from "./harness.mjs";
 
 const play = async (...lines) => {
@@ -59,6 +61,16 @@ const BASE = {
   position: "bottom-left", speakingOnly: false, voiceOverlayAvatarSize: "small", voiceOverlayNameDisplay: "always",
   voiceOverlayMaxParticipants: 25,
 };
+/** The browser process of this run, not one of its children. */
+function browserProcess() {
+  const script = "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Where-Object { $_.CommandLine -and "
+    + "$_.CommandLine.Contains($env:E2E_TEMP) -and -not $_.CommandLine.Contains('--type=') } | ForEach-Object { $_.ProcessId }";
+  const found = execFileSync("powershell", ["-NoProfile", "-Command", script], {
+    env: { ...process.env, E2E_TEMP: temp }, encoding: "utf8", windowsHide: true,
+  }).split(/\s+/).filter(Boolean);
+  assert.equal(found.length, 1);
+  return Number(found[0]);
+}
 const FAIL = "const fail = (p) => p.then((v) => v, (e) => e.message);";
 const program = join(crate, "target", "debug", "hichat-desktop.exe");
 
@@ -316,6 +328,21 @@ try {
     await until("the overlay to hide", () => !shown(id));
   });
 
+  await check("after a crash of the main page the overlay works again", async () => {
+    await send();
+    await until("the overlay", async () => shown((await windows()).hud?.id));
+    const { id } = (await windows()).hud;
+    await page.run("window.old = true");
+    page.send("Page.crash").catch(() => {});
+    await until("the overlay to hide", () => !shown(id), 15_000);
+    await until("the new page", async () => {
+      page = await Page.connect();
+      return !(await page.run("return window.old").catch(() => true));
+    }, 30_000);
+    await send();
+    await until("a new overlay", async () => shown((await windows()).hud?.id), 15_000);
+  });
+
   await check("no message, session or program path is in the log", () => {
     for (const word of ["hello", "compose-1", "voice-1", "explorer.exe"]) assert.ok(!child.log.includes(word), word);
     assert.doesNotMatch(child.log, /panicked/);
@@ -327,6 +354,24 @@ try {
     await page.quit();
     assert.equal(await exited(child), 0);
     assert.doesNotMatch(child.log, /\[shutdown\]|panicked/);
+  });
+
+  await check("after the end of the browser process the new shell has an overlay again", async () => {
+    ({ child, page } = await start());
+    await send();
+    await Page.connect(surface("hud"));
+    await until("the overlay", async () => shown((await windows()).hud?.id));
+    process.kill(browserProcess());
+    await exited(child);
+    // The new shell reads the script from its start.
+    writeFileSync(`${hooksFile}.overlay`, "");
+    page = await Page.connect();
+    await send();
+    await Page.connect(surface("hud"));
+    await until("the overlay of the new shell", async () => shown((await windows()).hud?.id), 15_000);
+    await page.quit();
+    await until("the new shell to end", () => ownBrowsers().length === 0, 20_000);
+    assert.doesNotMatch(child.log, /panicked/);
   });
 
   if (existsSync(join(clientDist, "overlay.html"))) await check("the real client draws the overlay without errors", async () => {

@@ -451,7 +451,13 @@ pub fn show_focused(app: &AppHandle, id: Id) {
         && !hooked(app, &format!("overlay-focus {id}"))
     {
         window::report(window.show());
-        window::report(window.set_focus());
+        // Not `set_focus`: when Windows refuses it, that presses Alt, and the
+        // game would get the key. A click on our window has just been the
+        // last input, so Windows allows this; the page follows by itself.
+        if let Some(hwnd) = view(id, |view| view.hwnd) {
+            // SAFETY: our own window.
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
     }
 }
 
