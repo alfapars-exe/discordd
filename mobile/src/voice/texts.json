@@ -1,4 +1,46 @@
 {
-  "tr": {},
-  "en": {}
+  "tr": {
+    "noMicrophone": "Mikrofona izin verilmedi. Sesli konuşmak için telefonun ayarlarından izin ver.",
+    "noCamera": "Kameraya izin verilmedi. Görüntünü paylaşmak için telefonun ayarlarından izin ver.",
+    "openSettings": "Telefon ayarlarını aç",
+    "output": "Ses çıkışı",
+    "outputSpeaker": "Hoparlör",
+    "outputEarpiece": "Ahize",
+    "outputHeadset": "Kablolu kulaklık",
+    "outputBluetooth": "Bluetooth",
+    "outputDefault": "Otomatik",
+    "outputNone": "Seçilebilecek bir ses çıkışı bulunamadı.",
+    "outputFailed": "Ses çıkışı değiştirilemedi.",
+    "talk": "Konuşmak için basılı tut",
+    "talking": "Konuşuyorsun, bitirmek için bırak",
+    "talkMuted": "Bas-konuş için önce mikrofonunu aç",
+    "moderation": "Yönetim",
+    "more": "Diğer seçenekler",
+    "flip": "Kamerayı çevir",
+    "flipFailed": "Kamera çevrilemedi.",
+    "music": "Müzik",
+    "settings": "Ses ayarları"
+  },
+  "en": {
+    "noMicrophone": "HiChat may not use the microphone. Allow it in the phone's settings to talk.",
+    "noCamera": "HiChat may not use the camera. Allow it in the phone's settings to share your picture.",
+    "openSettings": "Open phone settings",
+    "output": "Audio output",
+    "outputSpeaker": "Speaker",
+    "outputEarpiece": "Earpiece",
+    "outputHeadset": "Wired headphones",
+    "outputBluetooth": "Bluetooth",
+    "outputDefault": "Automatic",
+    "outputNone": "No audio output to choose from was found.",
+    "outputFailed": "The audio output could not be changed.",
+    "talk": "Hold to talk",
+    "talking": "You are live, let go to stop",
+    "talkMuted": "Unmute first to use push to talk",
+    "moderation": "Moderation",
+    "more": "More options",
+    "flip": "Flip camera",
+    "flipFailed": "The camera could not be flipped.",
+    "music": "Music",
+    "settings": "Voice settings"
+  }
 }

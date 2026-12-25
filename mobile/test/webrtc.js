@@ -47,7 +47,105 @@ const create = (kind) => (participant, transport) => {
   return (cryptors[name] = new RTCFrameCryptor(name));
 };
 
+/** A track of a microphone, a camera or the screen; `live` lists those not stopped. */
+class MediaStreamTrack extends EventTarget {
+  id = `track${++made}`;
+  enabled = true;
+  muted = false;
+  readyState = 'live';
+  settings = {};
+  constructor(kind) {
+    super();
+    this.kind = kind;
+    media.live.add(this);
+  }
+  stop() {
+    this.readyState = 'ended';
+    media.live.delete(this);
+  }
+  /** As when the phone takes the device away. */
+  end() {
+    this.stop();
+    this.dispatchEvent(new Event('ended'));
+  }
+  getSettings() {
+    return this.settings;
+  }
+  getConstraints() {
+    return {};
+  }
+  async applyConstraints(constraints) {
+    Object.assign(this.settings, constraints);
+  }
+  clone() {
+    return new MediaStreamTrack(this.kind);
+  }
+  _setVolume(volume) {
+    this.volume = volume;
+  }
+}
+class MediaStream {
+  id = `stream${++made}`;
+  constructor(tracks = []) {
+    this.tracks = [...(tracks.getTracks?.() ?? tracks)];
+  }
+  getTracks = () => [...this.tracks];
+  getAudioTracks = () => this.tracks.filter((track) => track.kind === 'audio');
+  getVideoTracks = () => this.tracks.filter((track) => track.kind === 'video');
+  addTrack = (track) => void this.tracks.push(track);
+  removeTrack = (track) => void (this.tracks = this.tracks.filter((other) => other !== track));
+  toURL = () => this.id;
+}
+const refused = () => Object.assign(new Error('refused'), { name: 'NotAllowedError' });
+
+/** The phone's devices: which it lets us use, and what is running. */
+const media = {
+  live: new Set(),
+  asked: [],
+  allowed: { microphone: true, camera: true, screen: true },
+  reset() {
+    this.live.clear();
+    this.asked.length = 0;
+    this.allowed = { microphone: true, camera: true, screen: true };
+  },
+};
+const mediaDevices = {
+  async getUserMedia({ audio, video }) {
+    media.asked.push(audio ? 'microphone' : 'camera');
+    if (audio && !media.allowed.microphone) throw refused();
+    if (video && !media.allowed.camera) throw refused();
+    return new MediaStream([
+      ...(audio ? [new MediaStreamTrack('audio')] : []),
+      ...(video ? [new MediaStreamTrack('video')] : []),
+    ]);
+  },
+  async getDisplayMedia() {
+    media.asked.push('screen');
+    if (!media.allowed.screen) throw refused();
+    return new MediaStream([new MediaStreamTrack('video')]);
+  },
+  enumerateDevices: async () => [],
+  addEventListener() {},
+  removeEventListener() {},
+};
+if (!global.MediaStream) {
+  Object.assign(global, { MediaStream, MediaStreamTrack });
+  Object.defineProperty(navigator, 'mediaDevices', { value: mediaDevices, configurable: true });
+}
+
 module.exports = {
+  media,
+  mediaDevices,
+  MediaStream,
+  MediaStreamTrack,
+  RTCView: (props) =>
+    require('react').createElement(require('react-native').View, {
+      testID: `stream-${props.streamURL}`,
+    }),
+  permissions: {
+    request: async ({ name }) => media.allowed[name],
+    query: async ({ name }) => (media.allowed[name] ? 'granted' : 'denied'),
+  },
   broken: false,
   log,
   cryptors,
