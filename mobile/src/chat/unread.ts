@@ -16,3 +16,18 @@ export function unreadOnOpen(channelId: string): number {
   const just = cleared?.channelId === channelId && Date.now() - cleared.at < 1000;
   return just ? cleared!.count : 0;
 }
+
+/**
+ * The shared handler counts a new message of an open thread as unread, because a
+ * thread cannot be `uiStore.destination`, and does so after the page has read it.
+ */
+export function readInThread(channelId: string, messageId: string) {
+  const { markAsRead } = useReadStateStore.getState();
+  markAsRead(channelId, messageId);
+  const stop = useReadStateStore.subscribe(({ unreadCounts }) => {
+    if (!unreadCounts[channelId]) return;
+    stop();
+    markAsRead(channelId, messageId);
+  });
+  setTimeout(stop, 1000);
+}

@@ -1,9 +1,10 @@
 import { AppState } from 'react-native';
-import { act, fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { useComposerDraftStore } from '../../../client/src/stores/composerDraftStore';
 import { usePreferencesStore } from '../../../client/src/stores/preferencesStore';
 import { useReadStateStore } from '../../../client/src/stores/readStateStore';
-import { message, openChannel, push, server, signIn } from '../../test/app';
+import { useToastStore } from '../../../client/src/stores/toastStore';
+import { channel, message, openChannel, push, sent, server, signIn } from '../../test/app';
 
 const bora = { id: 'u2', username: 'bora', display_name: 'Bora', avatar_url: null };
 const byBora = (id: string, content: string | null, more: object = {}) => ({
@@ -46,17 +47,35 @@ test('a GIF of someone else stays closed until it is asked for, and always where
   expect(screen.queryByTestId('reveal-media')).toBeNull();
 });
 
-test('what cannot be decrypted says so and offers no copy', async () => {
+test('a message that cannot be decrypted has nothing to copy, and its file is not forwarded', async () => {
   server.encrypted = true;
+  server.answers['GET /servers/s1/channels'] = [
+    {
+      category: { id: '', name: '', position: 0 },
+      channels: [{ ...channel, effective_permissions: 0x7fffff }],
+    },
+  ];
   await signIn();
   await openChannel();
-  await push('message_create', byBora('m2', null, { encryption_version: 1 }));
+  await push(
+    'message_create',
+    byBora('m2', null, {
+      encryption_version: 1,
+      attachments: [
+        { id: 'a1', filename: 'x', file_url: '/api/uploads/x', file_size: 9, mime_type: null },
+      ],
+    }),
+  );
   await fireEvent(await screen.findByTestId('message-row-m2'), 'longPress');
   expect(await screen.findByTestId('message-reply')).toBeTruthy();
   expect(screen.queryByTestId('message-copy')).toBeNull();
+  await fireEvent.press(screen.getByTestId('message-forward'));
+  await fireEvent.press(await screen.findByTestId('forward-channel-c1'));
+  await waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.type).toBe('error'));
+  expect(sent('POST', '/servers/s1/channels/c1/messages')).toHaveLength(0);
 });
 
-test('nothing counts as read while the app is in the background', async () => {
+test('the page reads what came in the background once the app is in front again', async () => {
   let change: (state: 'active' | 'background') => void = () => {};
   jest.spyOn(AppState, 'addEventListener').mockImplementation((_, listener) => {
     const before = change;

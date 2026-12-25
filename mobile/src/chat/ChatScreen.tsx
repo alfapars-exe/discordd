@@ -4,7 +4,6 @@ import { useNavigation } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useTranslation } from 'react-i18next';
 import ChannelChatProvider from '../../../client/src/components/chat/ChannelChatProvider';
-import { useOpenAtMessage } from '../../../client/src/hooks/useOpenAtMessage';
 import { usePinStore } from '../../../client/src/stores/pinStore';
 import { useReadStateStore } from '../../../client/src/stores/readStateStore';
 import { useServerStore } from '../../../client/src/stores/serverStore';
@@ -19,8 +18,9 @@ import { Sheet } from '../ui/Sheet';
 import { space, themed } from '../ui/theme';
 import { Conversation } from './Conversation';
 import { useCanStartThread } from './MessageMenu';
-import { unreadOnOpen } from './unread';
+import { readInThread, unreadOnOpen } from './unread';
 import { useChannel } from './useChannel';
+import { useOpenMessage } from './openMessage';
 
 /** One text channel, or a thread of one. */
 export function ChatScreen({ navigation, route }: NativeStackScreenProps<Routes, 'Chat'>) {
@@ -36,8 +36,11 @@ export function ChatScreen({ navigation, route }: NativeStackScreenProps<Routes,
   );
   const [unread] = useState(() => unreadOnOpen(channelId));
   const onRead = useCallback(
-    (messageId: string) => useReadStateStore.getState().markAsRead(channelId, messageId),
-    [channelId],
+    (messageId: string) =>
+      isThread
+        ? readInThread(channelId, messageId)
+        : useReadStateStore.getState().markAsRead(channelId, messageId),
+    [channelId, isThread],
   );
   useEffect(() => {
     if (readable) void usePinStore.getState().fetchPins(channelId, serverId);
@@ -103,14 +106,14 @@ function Threads({ serverId, channelId }: { serverId: string; channelId: string 
 
 function ThreadSource({ serverId, thread }: { serverId: string; thread: Channel }) {
   const { t } = useTranslation('chat');
-  const { openAtMessage } = useOpenAtMessage();
+  const openMessage = useOpenMessage();
   const { parent_channel_id: parent, starter_message_id: starter } = thread;
   if (!parent || !starter) return null;
   return (
     <Row
       icon="thread"
       title={t('threadSource')}
-      onPress={() => void openAtMessage(serverId, parent, starter)}
+      onPress={() => void openMessage(serverId, parent, starter)}
       testID="thread-source"
     />
   );
