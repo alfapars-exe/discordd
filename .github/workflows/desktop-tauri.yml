@@ -1,0 +1,48 @@
+name: Desktop shell (Tauri)
+on:
+  pull_request:
+    paths:
+      - 'crates/desktop/**'
+      - 'client/src/platform/**'
+      - 'client/scripts/build-tauri-adapter.mjs'
+      - 'icons/hlogo.ico'
+      - 'package.json'
+      - '.github/workflows/desktop-tauri.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/desktop
+    steps:
+      # The program's icon is in LFS.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          lfs: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 22
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.99.1
+      - run: cargo fmt -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Build the client
+        working-directory: client
+        run: |
+          npm ci
+          npx vitest run src/platform
+          npm run build
+      # The real shell, hidden, against a server on the runner itself.
+      - name: End-to-end check
+        run: |
+          cargo build --locked
+          node e2e/check.mjs
