@@ -24,7 +24,7 @@ it('retains only same-account confirmed rows on failure and deduplicates retry c
  useFriendStore.setState({friendsStatus:'error',friends:[{id:'f',user_id:'friend',username:'Cached friend',user_status:'online'} as never]});
  render(<FriendsView/>);expect(screen.getByText('Cached friend')).toBeTruthy();expect(screen.getByRole('alert')).toBeTruthy();
  let finish!:()=>void;fetchFriends.mockImplementation(()=>new Promise<void>(resolve=>{finish=resolve;}));
- fireEvent.click(screen.getByText('retry'));fireEvent.click(screen.getByText('retry'));expect(fetchFriends).toHaveBeenCalledTimes(2);
+ fireEvent.click(screen.getByText('errorBoundary.retry'));fireEvent.click(screen.getByText('errorBoundary.retry'));expect(fetchFriends).toHaveBeenCalledTimes(2);
  await act(async()=>{finish();});expect(screen.getByText('Cached friend')).toBeTruthy();
  act(()=>useFriendStore.setState({ownerId:'foreign'}));expect(screen.queryByText('Cached friend')).toBeNull();expect(screen.queryByText('noFriendsYet')).toBeNull();
 });

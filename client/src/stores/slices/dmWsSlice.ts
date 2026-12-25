@@ -184,6 +184,12 @@ export const createDMWsSlice: StateCreator<
       messagesByChannel: updateMessageInRecord(
         state.messagesByChannel, message.dm_channel_id, message, preserveDMSourceSequence
       ),
+      // The inbox preview must not go on showing the text before the edit.
+      channels: state.channels.map((ch) =>
+        ch.id === message.dm_channel_id && ch.last_message?.id === message.id
+          ? { ...ch, last_message: { ...ch.last_message, content: message.content, encryption_version: message.encryption_version } }
+          : ch
+      ),
     }));
   },
 

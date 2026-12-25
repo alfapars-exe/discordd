@@ -77,7 +77,7 @@ class FakeCtx {
   }
 }
 
-import { playNotificationSound, playJoinSound, previewIncomingCallSound, playWatchStartSound, playVoiceEventSound, VOICE_SOUND_EVENTS, VOICE_SOUND_PREFERENCES, VOICE_SOUND_ASSETS, playToneAt, closeAudioContext, prepareAudioContext, releaseAudioContextWhenIdle } from "./sounds";
+import { playNotificationSound, playJoinSound, previewIncomingCallSound, previewNotificationSound, playWatchStartSound, playVoiceEventSound, VOICE_SOUND_EVENTS, VOICE_SOUND_PREFERENCES, VOICE_SOUND_ASSETS, playToneAt, closeAudioContext, prepareAudioContext, releaseAudioContextWhenIdle } from "./sounds";
 const subscriptionsAtModuleImport = h.voiceListeners.length;
 
 beforeEach(() => {
@@ -287,6 +287,11 @@ describe("bounded event sound authorization",()=>{
  it("never starts a deferred resume after notification permission is revoked",async()=>{
   let finish!:()=>void;h.initialContextState="suspended";h.resumePromise=new Promise<void>(done=>{finish=done});playNotificationSound();await vi.advanceTimersByTimeAsync(1);h.prefs.messageSound=false;h.preferenceListeners.forEach(fn=>fn());h.contexts[0].state="running";finish();await vi.advanceTimersByTimeAsync(100);expect(h.oscillators).toBe(0);
  });
+});
+
+it.each([["classic",2],["soft",2],["minimal",1]])("previews the %s sound pack despite DND and a silent message preference, but not despite global silence",async(pack,count)=>{
+ h.prefs.soundPack=pack;h.prefs.messageSound=false;h.auth.manualStatus="dnd";previewNotificationSound();await vi.advanceTimersByTimeAsync(100);expect(h.oscillators).toBe(count);
+ h.prefs.muteAllSounds=true;previewNotificationSound();await vi.advanceTimersByTimeAsync(100);expect(h.oscillators).toBe(count);
 });
 
 it("does not resurrect a second note when notification permission is revoked and restored before its timer",async()=>{

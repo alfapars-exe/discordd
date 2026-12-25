@@ -15,7 +15,9 @@ export function useBlockedUsers() {
     generation: number;
     blockedIds: string[];
     users: FriendshipWithUser[];
+    failed?: boolean;
   } | null>(null);
+  const [round, setRound] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -23,16 +25,25 @@ export function useBlockedUsers() {
     if (ownerId) {
       void blockApi.listBlocked({ expectedUserId: ownerId, isCurrent }).then((response) => {
         if (isCurrent()) {
-          setSnapshot({ ownerId, generation, blockedIds, users: response.success && response.data ? response.data : [] });
+          setSnapshot({ ownerId, generation, blockedIds, users: response.data ?? [], failed: !response.success });
         }
       }).catch(() => {
-        if (isCurrent()) setSnapshot({ ownerId, generation, blockedIds, users: [] });
+        if (isCurrent()) setSnapshot({ ownerId, generation, blockedIds, users: [], failed: true });
       });
     }
     return () => { cancelled = true; };
-  }, [ownerId, generation, blockedIds]);
+  }, [ownerId, generation, blockedIds, round]);
 
   // Hide the prior session or relationship revision immediately, before effects run.
   const current = snapshot?.ownerId === ownerId && snapshot?.generation === generation && snapshot?.blockedIds === blockedIds;
-  return { blockedUsers: current && snapshot ? snapshot.users : [], isLoading: Boolean(ownerId) && !current };
+  const retry = () => {
+    setSnapshot(null);
+    setRound((n) => n + 1);
+  };
+  return {
+    blockedUsers: current && snapshot ? snapshot.users : [],
+    isLoading: Boolean(ownerId) && !current,
+    failed: current && snapshot?.failed === true,
+    retry,
+  };
 }

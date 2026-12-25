@@ -1,7 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const fixture = vi.hoisted(() => ({ supported:true, install:vi.fn(async (..._args: unknown[]) => true), workers:[] as {terminate:ReturnType<typeof vi.fn>}[] }));
-vi.mock("livekit-client", () => ({ isE2EESupported:() => fixture.supported }));
+vi.mock("livekit-client", () => ({ ExternalE2EEKeyProvider:class {}, isE2EESupported:() => fixture.supported }));
 vi.mock("../audio/voiceEncryptionKeys", () => ({ IndexedVoiceKeyProvider:class { scope:string; constructor(scope:string) { this.scope=scope; } setIndexedKey(...args:unknown[]) { return fixture.install(...args); } }, isMediaKeyVersion:(index:number,epoch:number) => Number.isSafeInteger(epoch) && epoch>=0 && index===epoch%256 }));
 import { publishAuthGenerationChange, publishAuthOwnerChange } from "../api/authSessionEvents";
 import { useE2EEKeyProvider } from "./useE2EEKeyProvider";

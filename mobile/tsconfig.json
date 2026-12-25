@@ -1,0 +1,17 @@
+{
+  "extends": "@react-native/typescript-config",
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["jest", "node"],
+    // The shared client code has no node_modules of its own in this app.
+    "paths": {
+      "@capacitor/core": ["./src/client/capacitor.ts"],
+      "@capacitor/app": ["./src/client/capacitorApp.ts"],
+      "@capacitor/status-bar": ["./src/client/capacitorStatusBar.ts"],
+      "react-native": ["./node_modules/react-native/types_generated/index.d.ts"],
+      "*": ["./node_modules/@types/*", "./node_modules/*"]
+    }
+  },
+  "include": ["src", "test/*.ts*", "types.d.ts", "index.js"]
+}

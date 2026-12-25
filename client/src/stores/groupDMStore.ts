@@ -3,7 +3,9 @@ import { create } from "zustand";
 import * as api from "../api/groupDM";
 import { getAuthGeneration } from "../api/client";
 import { getAuthSessionSnapshot, subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../api/authSessionEvents";
-import { cacheGroupMessage } from "../crypto/groupMessageCache";
+import { cacheGroupMessage,groupCacheScope,missingFromHistory } from "../crypto/groupMessageCache";
+import { deleteCachedDMMessage,getCachedDMSequences } from "../crypto/keyStorage";
+import { completeMessageDeletion } from "../utils/completeMessageDeletion";
 import { decryptGroupDMMessages, encryptGroupDMMessage } from "../crypto/dmEncryption";
 import { encodePayload } from "../crypto/e2eePayload";
 import type { GroupDM, GroupDMMessage, GroupDMReadState } from "../types/groupDM";
@@ -27,7 +29,10 @@ type GroupDMState = {
   authGeneration: number;
   groups: GroupDM[];
   messages: Record<string, GroupDMMessage[]>;
+  /** Whether the server has messages older than the first one here. */
+  hasMoreByGroup: Record<string, boolean>;
   hasMoreAfterByGroup: Record<string, boolean>;
+  lastDeleted: { id: string; group_id: string } | null;
   scrollTarget: { groupId: string; messageId: string; request: number; accountId: string; authGeneration: number } | null;
   loading: boolean;
   error: string | null;
@@ -51,6 +56,7 @@ type GroupDMState = {
   create: (name: string, userIds: string[]) => Promise<GroupDM | null>;
   fetchMessages: (groupId: string, options?: { jumpToPresent?: boolean }) => Promise<boolean>;
   fetchMessagesAround: (groupId: string, messageId: string, options?: { isCurrent?: () => boolean; timeoutMs?: number }) => Promise<boolean>;
+  fetchOlderMessages: (groupId: string) => Promise<boolean>;
   jumpToPresent: (groupId: string) => void;
   setScrollTarget: (groupId: string, messageId: string) => number | null;
   clearScrollTarget: (request: number) => void;
@@ -70,7 +76,8 @@ type GroupDMState = {
   handleDelete: (groupId: string) => void;
   handleMessage: (message: GroupDMMessage) => Promise<GroupMessageAcceptance>;
   handleMessageUpdate: (message: GroupDMMessage) => Promise<void>;
-  handleMessageDelete: (groupId: string, messageId: string) => void;
+  /** Leaves the page at once; resolves when the text kept on this device is gone too. */
+  handleMessageDelete: (groupId: string, messageId: string) => Promise<void>;
   handleReactionUpdate: (groupId: string, messageId: string, reactions: GroupDMMessage["reactions"]) => void;
 };
 
@@ -94,6 +101,8 @@ let scrollTargetRequest=0;
 const groupLifetimes=new Map<string,number>();
 const historyRequests=new Map<string,number>();
 const messageVersions=new Map<string,Map<string,number>>();
+const HISTORY_PAGE=50;
+const deletedMessages=new Set<string>();
 const messageCreateVersions=new Map<string,Map<string,number>>();
 const aroundPending=new Map<string,AbortController>();
 const aroundLoaded=new Set<string>();
@@ -142,6 +151,24 @@ function mergeHistory(groupId:string,fresh:GroupDMMessage[],current:GroupDMMessa
   const safe=fresh.filter(m=>m.group_id===groupId && (messageVersions.get(groupId)?.get(m.id)??0)<=started);
   return mergeUniqueGroupMessages(current, safe);
 }
+/** Read before a page is asked for: what is stored later may be too new for that page. */
+const keptMessages=async(groupId:string)=>getCachedDMSequences(groupCacheScope(groupId)).catch(()=>new Map<string,bigint>());
+/** Deletes the texts kept here of messages that are gone from the server. */
+async function forgetMessages(groupId:string,ids:string[],isCurrent:(id:string)=>boolean):Promise<void>{
+  for(const id of ids){
+    if(!isCurrent(id))continue;
+    try{await deleteCachedDMMessage(id,groupCacheScope(groupId),()=>isCurrent(id))}
+    catch{if(isCurrent(id))console.warn("[groupDM] deleted-message cache cleanup failed")}
+  }
+}
+/** Compares one page with what was kept; `before` is the message it was asked up to. */
+async function forgetMissing(groupId:string,kept:Promise<Map<string,bigint>>,page:GroupDMMessage[],ends:{first:boolean;last:boolean;before?:GroupDMMessage},started:number):Promise<void>{
+  // A page before a message that is gone itself is empty and says nothing.
+  if(ends.before&&!page.length)return;
+  const account=captureAccount(),upTo=ends.before??page.at(-1);
+  const bounds={...(ends.first?{}:{after:page[0]?.source_sequence}),...(ends.last?{}:{before:upTo?.source_sequence})};
+  await forgetMessages(groupId,missingFromHistory(await kept,page,bounds),id=>account()&&(messageVersions.get(groupId)?.get(id)??0)<=started);
+}
 function sortGroupMessages(messages:GroupDMMessage[]):GroupDMMessage[]{
   return sortDMBySource(messages, "id");
 }
@@ -175,7 +202,7 @@ function preserveNewerReadState(group:GroupDM,current:GroupDM|undefined):GroupDM
 }
 
 export const useGroupDMStore = create<GroupDMState>((set, get) => ({
-  ownerId:getAuthSessionSnapshot().ownerId,authGeneration:getAuthSessionSnapshot().generation,groups: [], messages: {}, hasMoreAfterByGroup:{},scrollTarget:null,loading: false, error: null,uploadRecoveries:{},pendingSends:{},groupsReady:false,restoreStatus:"idle",restoreScope:null,restoreDeviceId:null,restoreBlocked:[],restoredQueue:{},
+  ownerId:getAuthSessionSnapshot().ownerId,authGeneration:getAuthSessionSnapshot().generation,groups: [], messages: {}, hasMoreByGroup:{},hasMoreAfterByGroup:{},lastDeleted:null,scrollTarget:null,loading: false, error: null,uploadRecoveries:{},pendingSends:{},groupsReady:false,restoreStatus:"idle",restoreScope:null,restoreDeviceId:null,restoreBlocked:[],restoredQueue:{},
   restorePendingSends:async(force=false)=>{
     const account=captureAccount(),accountId=useAuthStore.getState().user?.id,deviceId=useE2EEStore.getState().localDeviceId;
     if(!accountId||!deviceId||!get().groupsReady||useE2EEStore.getState().initStatus!=="ready")return;
@@ -250,8 +277,9 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
     const isCurrent=()=>groupCurrent()&&historyRequests.get(groupId)===request&&getAuthGeneration()===authGeneration&&
       (useAuthStore.getState().user?.id??null)===ownerId&&useE2EEStore.getState().localDeviceId===deviceId;
     if(!isCurrent())return false;
+    const kept=keptMessages(groupId);
     try{
-      const res = await api.listGroupDMMessages(groupId,undefined,50,{isCurrent,timeoutMs:15_000});
+      const res = await api.listGroupDMMessages(groupId,undefined,HISTORY_PAGE,{isCurrent,timeoutMs:15_000});
       if(!isCurrent())return false;
       if (!res.success || !res.data) { set({ error: res.error ?? "group_dm_messages_failed" }); return false; }
       const loaded = await decryptGroupDMMessages((res.data.messages ?? []).filter(m=>m.group_id===groupId),isCurrent,m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
@@ -259,6 +287,7 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
       const messages=loaded.filter(m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
       void registerSpamBatch(messages.map((message) => ({ ...message, content: message.content ?? null })), "group", groupId);
       if(!isCurrent())return false;
+      const hasMore=(res.data.messages??[]).length===HISTORY_PAGE;
       if(jump){
         const current=get().messages[groupId]??[];
         const created=messageCreateVersions.get(groupId);
@@ -266,10 +295,13 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
         const held=detachedWsMessages.get(groupId)??[];
         const tail=mergeUniqueGroupMessages(messages,liveAfterStart,held);
         detachedWsMessages.delete(groupId);aroundLoaded.delete(groupId);
-        set(state=>({messages:{...state.messages,[groupId]:tail},hasMoreAfterByGroup:{...state.hasMoreAfterByGroup,[groupId]:false},error:null}));
+        set(state=>({messages:{...state.messages,[groupId]:tail},hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:hasMore},hasMoreAfterByGroup:{...state.hasMoreAfterByGroup,[groupId]:false},error:null}));
       }else{
-        set((state) => ({ messages: { ...state.messages, [groupId]: mergeHistory(groupId,messages,state.messages[groupId]??[],started) } }));
+        set((state) => ({ messages: { ...state.messages, [groupId]: mergeHistory(groupId,messages,state.messages[groupId]??[],started) },
+          // Older pages read before are kept, and so is what is known about them.
+          hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:state.hasMoreByGroup[groupId]??hasMore} }));
       }
+      if(res.data.messages)await forgetMissing(groupId,kept,res.data.messages,{first:!hasMore,last:true},started);
       return true;
     }catch{
       if(isCurrent())set({error:"group_dm_messages_failed"});
@@ -288,6 +320,7 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
       getAuthGeneration()===authGeneration&&(useAuthStore.getState().user?.id??null)===ownerId&&
       useE2EEStore.getState().localDeviceId===deviceId&&externalCurrent();
     const release=()=>{if(aroundPending.get(groupId)===controller)aroundPending.delete(groupId)};
+    const kept=keptMessages(groupId);
     try{
       const res=await api.getGroupDMMessagesAround(groupId,messageId,50,{signal:controller.signal,timeoutMs:options?.timeoutMs??15_000,isCurrent});
       if(!isCurrent())return false;
@@ -317,12 +350,38 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
       aroundLoaded.add(groupId);
       void registerSpamBatch(fresh.map(message=>({...message,content:message.content??null})),"group",groupId);
       if(!isCurrent())return false;
-      set(state=>({messages:{...state.messages,[groupId]:visible},hasMoreAfterByGroup:{...state.hasMoreAfterByGroup,[groupId]:hasMoreAfter},error:null}));
-      return true;
+      set(state=>({messages:{...state.messages,[groupId]:visible},hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:Boolean(page.has_more)},hasMoreAfterByGroup:{...state.hasMoreAfterByGroup,[groupId]:hasMoreAfter},error:null}));
+      await forgetMissing(groupId,kept,raw,{first:page.has_more===false,last:page.has_more_after===false},started);
+      return isCurrent();
     }catch{
       if(isCurrent())set({error:"group_dm_messages_failed"});
       return false;
     }finally{if(aroundPending.get(groupId)===controller){pendingAroundUpdates.delete(groupId);release()}}
+  },
+  fetchOlderMessages: async groupId => {
+    const anchor=get().messages[groupId]?.[0],first=anchor?.id,groupCurrent=captureGroup(groupId),started=messageClock;
+    const deviceId=useE2EEStore.getState().localDeviceId;
+    // A jump in the meantime shows other messages, to which this page does not belong.
+    const isCurrent=()=>groupCurrent()&&useE2EEStore.getState().localDeviceId===deviceId&&get().messages[groupId]?.[0]?.id===first;
+    if(!first||!get().hasMoreByGroup[groupId]||!isCurrent())return false;
+    const kept=keptMessages(groupId);
+    try{
+      const res=await api.listGroupDMMessages(groupId,first,HISTORY_PAGE,{isCurrent,timeoutMs:15_000});
+      if(!isCurrent())return false;
+      if(!res.success||!res.data){set({error:res.error??"group_dm_messages_failed"});return false}
+      const raw=res.data.messages??[];
+      const older=await decryptGroupDMMessages(raw.filter(m=>m.group_id===groupId),isCurrent,m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
+      if(!isCurrent())return false;
+      void registerSpamBatch(older.map(message=>({...message,content:message.content??null})),"group",groupId);
+      if(!isCurrent())return false;
+      set(state=>({messages:{...state.messages,[groupId]:mergeHistory(groupId,older,state.messages[groupId]??[],started)},
+        hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:raw.length===HISTORY_PAGE},error:null}));
+      await forgetMissing(groupId,kept,raw,{first:raw.length<HISTORY_PAGE,last:false,before:anchor},started);
+      return true;
+    }catch{
+      if(isCurrent())set({error:"group_dm_messages_failed"});
+      return false;
+    }
   },
   jumpToPresent: groupId => {
     if(!get().hasMoreAfterByGroup[groupId])return;
@@ -340,23 +399,29 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
   clearScrollTarget: request => set(state=>state.scrollTarget?.request===request?{scrollTarget:null}:state),
   searchMessages: async (groupId, query) => {
     const isCurrent=captureGroup(groupId),started=messageClock;if(!isCurrent())return [];
-    let before: string | undefined;
+    const kept=keptMessages(groupId);
+    let before: GroupDMMessage | undefined;
+    let complete=false;
     let all: GroupDMMessage[] = [];
     for (let page = 0; page < 100; page += 1) {
-      const res = await api.listGroupDMMessages(groupId, before, 100,{isCurrent,timeoutMs:15_000});
+      const res = await api.listGroupDMMessages(groupId, before?.id, 100,{isCurrent,timeoutMs:15_000});
       if(!isCurrent())return [];
       if (!res.success || !res.data) { set({ error: res.error ?? "group_dm_search_failed" }); break; }
       const decrypted = await decryptGroupDMMessages((res.data.messages ?? []).filter(m=>m.group_id===groupId),isCurrent,m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
       if(!isCurrent())return [];
       all = [...decrypted, ...all];
+      complete=(res.data.messages??[]).length<100;
+      if(res.data.messages)await forgetMissing(groupId,kept,res.data.messages,{first:complete,last:!before,before},started);
+      if(!isCurrent())return [];
       if (decrypted.length < 100) break;
-      before = decrypted[0]?.id;
+      before = decrypted[0];
       if (!before) break;
     }
     const unique = mergeUniqueGroupMessages(all).filter(m=>(messageVersions.get(groupId)?.get(m.id)??0)<=started);
     void registerSpamBatch(unique.map((message) => ({ ...message, content: message.content ?? null })), "group", groupId);
     if(!isCurrent())return [];
-    set((state) => ({messages:{...state.messages,[groupId]:mergeHistory(groupId,unique,state.messages[groupId]??[],started)}}));
+    set((state) => ({messages:{...state.messages,[groupId]:mergeHistory(groupId,unique,state.messages[groupId]??[],started)},
+      ...(complete?{hasMoreByGroup:{...state.hasMoreByGroup,[groupId]:false}}:{})}));
     const normalized = query.trim().toLocaleLowerCase();
     return normalized ? unique.filter((message) => (message.content ?? "").toLocaleLowerCase().includes(normalized)) : unique;
   },
@@ -589,13 +654,16 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
       const res=await api.editGroupDMMessage(groupId,messageId,{ciphertext,sender_device_id:localDeviceId,e2ee_metadata:JSON.stringify({key_epoch:group.key_epoch}),key_epoch:group.key_epoch},{isCurrent,timeoutMs:30_000});
       if(!isCurrent())return false;
       if(!res.success||!res.data||res.data.group_id!==groupId||res.data.id!==messageId){set({error:res.error??"group_dm_edit_failed"});return false}
-      try{await cacheGroupMessage(res.data,{content,file_keys:original.e2ee_file_keys},isCurrent)}catch{console.warn("[groupDM] committed edit cache write failed")}
+      try{await cacheGroupMessage(res.data,{content,file_keys:original.e2ee_file_keys},()=>isCurrent()&&!deletedMessages.has(messageId))}catch{
+        console.warn("[groupDM] committed edit cache write failed");
+        await forgetMessages(groupId,[messageId],isCurrent);
+      }
       if(!isCurrent())return false;
       mutateMessage(groupId,messageId);
       set((s)=>({messages:{...s.messages,[groupId]:(s.messages[groupId]??[]).map((m)=>m.id===messageId?{...res.data!,content,e2ee_file_keys:original.e2ee_file_keys}:m)}}));return true;
     }catch(error){if(isCurrent())set({error:error instanceof Error?error.message:"group_dm_edit_failed"});return false}
   },
-  removeMessage: async(groupId,messageId)=>{const res=await api.deleteGroupDMMessage(groupId,messageId);if(!res.success){set({error:res.error??"group_dm_delete_failed"});return false};get().handleMessageDelete(groupId,messageId);return true},
+  removeMessage: async(groupId,messageId)=>{const res=await api.deleteGroupDMMessage(groupId,messageId);if(!res.success){set({error:res.error??"group_dm_delete_failed"});return false};await get().handleMessageDelete(groupId,messageId);return true},
   toggleReaction: async(groupId,messageId,emoji)=>{const res=await api.toggleGroupDMReaction(groupId,messageId,emoji);if(!res.success){set({error:res.error??"group_dm_reaction_failed"});return false};return true},
   markRead: async(groupId,messageId)=>{
     const groupCurrent=captureGroup(groupId),group=get().groups.find(g=>g.id===groupId);
@@ -690,7 +758,7 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
   handleDelete: (groupId) => {
     groupProjectionVersions.set(groupId,++groupProjectionClock);
     groupLifetimes.set(groupId,(groupLifetimes.get(groupId)??0)+1);messageVersions.delete(groupId);messageCreateVersions.delete(groupId);historyRequests.delete(groupId);aroundPending.get(groupId)?.abort();aroundPending.delete(groupId);aroundLoaded.delete(groupId);detachedWsMessages.delete(groupId);pendingAroundUpdates.delete(groupId);
-    set((state) => { const messages = { ...state.messages },hasMoreAfterByGroup={...state.hasMoreAfterByGroup},uploadRecoveries={...state.uploadRecoveries},pendingSends={...state.pendingSends},restoredQueue={...state.restoredQueue}; delete messages[groupId];delete hasMoreAfterByGroup[groupId];delete uploadRecoveries[groupId];delete pendingSends[groupId];delete restoredQueue[groupId]; return { groups: state.groups.filter((item) => item.id !== groupId), messages,hasMoreAfterByGroup,scrollTarget:state.scrollTarget?.groupId===groupId?null:state.scrollTarget,uploadRecoveries,pendingSends,restoredQueue }; });
+    set((state) => { const messages = { ...state.messages },hasMoreByGroup={...state.hasMoreByGroup},hasMoreAfterByGroup={...state.hasMoreAfterByGroup},uploadRecoveries={...state.uploadRecoveries},pendingSends={...state.pendingSends},restoredQueue={...state.restoredQueue}; delete messages[groupId];delete hasMoreByGroup[groupId];delete hasMoreAfterByGroup[groupId];delete uploadRecoveries[groupId];delete pendingSends[groupId];delete restoredQueue[groupId]; return { groups: state.groups.filter((item) => item.id !== groupId), messages,hasMoreByGroup,hasMoreAfterByGroup,scrollTarget:state.scrollTarget?.groupId===groupId?null:state.scrollTarget,uploadRecoveries,pendingSends,restoredQueue }; });
   },
   handleMessage: async (message):Promise<GroupMessageAcceptance> => {
     const rejected={status:"rejected"} as const;
@@ -731,7 +799,12 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
   handleMessageUpdate: async (message) => {
     const current=captureGroup(message.group_id);if(!current())return;
     const visible=get().messages[message.group_id]??[],held=detachedWsMessages.get(message.group_id)??[];
-    if(get().hasMoreAfterByGroup[message.group_id]&&!aroundPending.has(message.group_id)&&!visible.some(item=>item.id===message.id)&&!held.some(item=>item.id===message.id))return;
+    if(get().hasMoreAfterByGroup[message.group_id]&&!aroundPending.has(message.group_id)&&!visible.some(item=>item.id===message.id)&&!held.some(item=>item.id===message.id)){
+      // Not on the page, but the text kept here must not stay the old one.
+      const seen=messageVersions.get(message.group_id)?.get(message.id);
+      await decryptGroupDMMessages([message],()=>current()&&messageVersions.get(message.group_id)?.get(message.id)===seen);
+      return;
+    }
     const version=mutateMessage(message.group_id,message.id),isCurrent=()=>current()&&messageVersions.get(message.group_id)?.get(message.id)===version;
     const [decrypted] = await decryptGroupDMMessages([message],isCurrent);
     if (!isCurrent() || !decrypted) return;
@@ -745,7 +818,12 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
     }
     set((state) => ({ messages: { ...state.messages, [message.group_id]: mergeUniqueGroupMessages(state.messages[message.group_id]??[],[decrypted]) } }));
   },
-  handleMessageDelete:(groupId,messageId)=>{mutateMessage(groupId,messageId);detachedWsMessages.set(groupId,(detachedWsMessages.get(groupId)??[]).filter(message=>message.id!==messageId));set((s)=>({messages:{...s.messages,[groupId]:(s.messages[groupId]??[]).filter((m)=>m.id!==messageId)},scrollTarget:s.scrollTarget?.groupId===groupId&&s.scrollTarget.messageId===messageId?null:s.scrollTarget}))},
+  handleMessageDelete:(groupId,messageId)=>{
+    const account=captureAccount();
+    const leavePage=()=>{mutateMessage(groupId,messageId);deletedMessages.add(messageId);detachedWsMessages.set(groupId,(detachedWsMessages.get(groupId)??[]).filter(message=>message.id!==messageId));set((s)=>({lastDeleted:{id:messageId,group_id:groupId},messages:{...s.messages,[groupId]:(s.messages[groupId]??[]).filter((m)=>m.id!==messageId)},scrollTarget:s.scrollTarget?.groupId===groupId&&s.scrollTarget.messageId===messageId?null:s.scrollTarget}))};
+    if(!account()){leavePage();return Promise.resolve()}
+    return completeMessageDeletion([leavePage],()=>forgetMessages(groupId,[messageId],account),account,{kind:"dm",channelId:groupCacheScope(groupId)});
+  },
   handleReactionUpdate:(groupId,messageId,reactions)=>{const held=detachedWsMessages.get(groupId);if(held)detachedWsMessages.set(groupId,held.map(message=>message.id===messageId?{...message,reactions}:message));set((s)=>({messages:{...s.messages,[groupId]:(s.messages[groupId]??[]).map((m)=>m.id===messageId?{...m,reactions}:m)}}))},
 }));
 
@@ -755,9 +833,9 @@ function resetGroupAuthScope(){
   const {ownerId, generation}=getAuthSessionSnapshot();
   const current=useGroupDMStore.getState();
   if(current.ownerId===ownerId&&current.authGeneration===generation)return;
-  accountEpoch++;listRequest++;groupProjectionClock=0;groupProjectionVersions.clear();restoreRequest++;retiredSends.clear();readRequests.clear();historyRequests.clear();messageVersions.clear();messageCreateVersions.clear();groupLifetimes.clear();pendingCreates.clear();preparingSends.clear();recoverySendOrigins.clear();aroundPending.forEach(controller=>controller.abort());aroundPending.clear();aroundLoaded.clear();detachedWsMessages.clear();pendingAroundUpdates.clear();
+  accountEpoch++;listRequest++;groupProjectionClock=0;groupProjectionVersions.clear();restoreRequest++;retiredSends.clear();readRequests.clear();historyRequests.clear();messageVersions.clear();messageCreateVersions.clear();deletedMessages.clear();groupLifetimes.clear();pendingCreates.clear();preparingSends.clear();recoverySendOrigins.clear();aroundPending.forEach(controller=>controller.abort());aroundPending.clear();aroundLoaded.clear();detachedWsMessages.clear();pendingAroundUpdates.clear();
   useComposerDraftStore.getState().reset();
-  useGroupDMStore.setState({ownerId,authGeneration:generation,groups:[],messages:{},hasMoreAfterByGroup:{},scrollTarget:null,loading:false,error:null,uploadRecoveries:{},pendingSends:{},groupsReady:false,restoreStatus:"idle",restoreScope:null,restoreDeviceId:null,restoreBlocked:[],restoredQueue:{}});
+  useGroupDMStore.setState({ownerId,authGeneration:generation,groups:[],messages:{},hasMoreByGroup:{},hasMoreAfterByGroup:{},lastDeleted:null,scrollTarget:null,loading:false,error:null,uploadRecoveries:{},pendingSends:{},groupsReady:false,restoreStatus:"idle",restoreScope:null,restoreDeviceId:null,restoreBlocked:[],restoredQueue:{}});
 }
 resetGroupAuthScope();
 subscribeAuthOwnerChanges(resetGroupAuthScope);

@@ -25,7 +25,7 @@ vi.mock("../../stores/authStore", () => ({ useAuthStore: { getState: () => ({ us
 vi.mock("../../stores/messageStore", () => ({ useMessageStore: { getState: () => ({ messagesByChannel: { visible: [{ id: state.newest }] }, hasMoreAfterByChannel: { visible: state.detached }, handleMessageCreate: state.handleMessageCreate, handleMessageUpdate: state.handleMessageUpdate }) } }));
 vi.mock("../../stores/readStateStore", () => ({ useReadStateStore: { getState: () => ({ registerChannel: vi.fn(), markAsRead: state.markAsRead, incrementUnread: state.incrementUnread }) } }));
 vi.mock("../../stores/serverStore", () => ({ useServerStore: { getState: () => ({ isServerMuted: () => false }) } }));
-vi.mock("../../stores/channelStore", () => ({ useChannelStore: { getState: () => ({ mutedChannelIds: new Set(), categories: [], fetchChannels: state.fetchChannels, handleChannelDelete: state.handleChannelDelete, handleChannelUpdate: state.handleChannelUpdate }) } }));
+vi.mock("../../stores/channelStore", () => ({ useChannelStore: { getState: () => ({ mutedChannelIds: new Set(), categories: [], categoriesByServer: {}, fetchChannels: state.fetchChannels, handleChannelDelete: state.handleChannelDelete, handleChannelUpdate: state.handleChannelUpdate }) } }));
 vi.mock("../../stores/voiceStore", () => ({ useVoiceStore: { getState: () => ({ handleChannelDeleted: state.handleDeletedChannel, markVoiceChannelCreated: state.markVoiceChannelCreated, markVoiceChannelDeleted: state.markVoiceChannelDeleted }) } }));
 vi.mock("../../stores/threadStore", () => ({ useThreadStore: { getState: () => ({ remember: state.rememberThread, remove: state.removeThread, removeParent: state.removeParentThreads }) } }));
 vi.mock("../../stores/pinStore", () => ({ usePinStore: {} }));
@@ -35,6 +35,8 @@ vi.mock("../../crypto/channelEncryption", () => ({ decryptChannelMessage: state.
 vi.mock("../../crypto/keyStorage", () => ({ cacheDecryptedMessage: state.cache }));
 vi.mock("../../utils/sounds", () => ({ playNotificationSound: state.sound }));
 vi.mock("../../utils/notifications", () => ({ showNotification: vi.fn() }));
+import { renderHook } from "@testing-library/react";
+import { useNewestBeingRead } from "../useNewestBeingRead";
 import { handleChannelEvent } from "./channelEventHandlers";
 
 beforeEach(() => {
@@ -119,6 +121,19 @@ describe("single-view unread routing", () => {
     expect(state.markAsRead).toHaveBeenCalledWith("visible", "m");
     expect(state.incrementUnread).not.toHaveBeenCalled();
     expect(state.sound).not.toHaveBeenCalled();
+  });
+
+  it("counts a message the open channel does not show, until it is shown", async () => {
+    const view = renderHook(({ shown }) => useNewestBeingRead("visible", shown), { initialProps: { shown: false } });
+    await handleChannelEvent({ op: "message_create", d: { id: "m", channel_id: "visible", user_id: "other", author: { id: "other" } } } as WSMessage);
+    expect(state.markAsRead).not.toHaveBeenCalled();
+    expect(state.incrementUnread).toHaveBeenCalledExactlyOnceWith("visible");
+    view.rerender({ shown: true });
+    expect(state.markAsRead).toHaveBeenCalledExactlyOnceWith("visible", "m");
+    view.rerender({ shown: false });
+    view.rerender({ shown: true });
+    expect(state.markAsRead).toHaveBeenCalledOnce();
+    view.unmount();
   });
 
   it("does not move the read cursor for an older replay or an open historical window", async () => {

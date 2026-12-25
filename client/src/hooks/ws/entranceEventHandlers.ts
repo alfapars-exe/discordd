@@ -38,7 +38,10 @@ function clamp01(n: number): number {
   return Math.min(1, Math.max(0, n));
 }
 
-function track(stop: () => void, playMs: number): void {
+/** A clip counts as playing while it loads, but not for longer than this. */
+const LOAD_MAX_MS = 10_000;
+
+function track(stop: () => void, playMs: number): Playback {
   const entry: Playback = {
     stop,
     timer: setTimeout(() => {
@@ -47,6 +50,7 @@ function track(stop: () => void, playMs: number): void {
     }, playMs),
   };
   active.add(entry);
+  return entry;
 }
 
 /** Stops every in-flight entrance sound (also used by tests). */
@@ -94,8 +98,13 @@ function playEntrance(d: EntranceSoundPlayEvent): void {
     const stop = () => {
       audio.pause();
     };
-    track(stop, playMs);
-    audio.play().catch(() => {});
+    // Its time starts with the sound, not with the download.
+    const loading = track(stop, LOAD_MAX_MS);
+    const loaded = () => {
+      clearTimeout(loading.timer);
+      return active.delete(loading);
+    };
+    audio.play().then(() => { if (loaded()) track(stop, playMs); }, loaded);
     return;
   }
 

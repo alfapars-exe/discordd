@@ -49,6 +49,10 @@ type AuditState = {
   handleAuditEvent: (event: AuditLog) => void;
   /** Drop cached events for a server (called on leave/refresh). */
   clearServer: (serverId: string) => void;
+  /** After a reconnect: fetch what was missed for the servers already read. */
+  refresh: () => void;
+  /** Another account: forget everything, answers on their way included. */
+  reset: () => void;
 };
 
 // PAGE_SIZE — bumped from 50 → 200 so opening the audit channel surfaces
@@ -60,11 +64,27 @@ type AuditState = {
 // scroll-to-load-more path.
 const PAGE_SIZE = 200;
 
-export const useAuditStore = create<AuditState>((set, get) => ({
+const EMPTY = {
   eventsByServer: {},
   hasMoreByServer: {},
   isLoadingByServer: {},
   initialFetchedByServer: {},
+};
+let session = 0;
+
+export const useAuditStore = create<AuditState>((set, get) => ({
+  ...EMPTY,
+
+  refresh: () => {
+    const servers = Object.keys(get().initialFetchedByServer);
+    set({ initialFetchedByServer: {} });
+    for (const serverId of servers) void get().fetchInitial(serverId);
+  },
+
+  reset: () => {
+    session++;
+    set(EMPTY);
+  },
 
   fetchInitial: async (serverId) => {
     const state = get();
@@ -74,9 +94,11 @@ export const useAuditStore = create<AuditState>((set, get) => ({
     if (state.initialFetchedByServer[serverId] || state.isLoadingByServer[serverId]) {
       return;
     }
+    const asked = session;
     set((s) => ({ isLoadingByServer: { ...s.isLoadingByServer, [serverId]: true } }));
     try {
       const res = await listServerAudit(serverId, { limit: PAGE_SIZE });
+      if (asked !== session) return;
       if (res.success && res.data) {
         // Snapshot the narrowed payload so the `set` callback below keeps
         // its non-undefined type — TS doesn't preserve control-flow
@@ -114,7 +136,7 @@ export const useAuditStore = create<AuditState>((set, get) => ({
         });
       }
     } finally {
-      set((s) => ({ isLoadingByServer: { ...s.isLoadingByServer, [serverId]: false } }));
+      if (asked === session) set((s) => ({ isLoadingByServer: { ...s.isLoadingByServer, [serverId]: false } }));
     }
   },
 
@@ -127,6 +149,7 @@ export const useAuditStore = create<AuditState>((set, get) => ({
 
     // The OLDEST cached entry is at index 0 because we sorted ascending.
     const oldest = current[0];
+    const asked = session;
     set((s) => ({ isLoadingByServer: { ...s.isLoadingByServer, [serverId]: true } }));
     try {
       const res = await listServerAudit(serverId, {
@@ -134,6 +157,7 @@ export const useAuditStore = create<AuditState>((set, get) => ({
         before: oldest.created_at,
         beforeId: oldest.id,
       });
+      if (asked !== session) return;
       if (res.success && res.data) {
         // Snapshot the narrowed payload — see fetchInitial for the
         // reasoning (TS drops narrowing inside the set() closure).
@@ -152,7 +176,7 @@ export const useAuditStore = create<AuditState>((set, get) => ({
         }));
       }
     } finally {
-      set((s) => ({ isLoadingByServer: { ...s.isLoadingByServer, [serverId]: false } }));
+      if (asked === session) set((s) => ({ isLoadingByServer: { ...s.isLoadingByServer, [serverId]: false } }));
     }
   },
 

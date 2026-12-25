@@ -88,7 +88,7 @@ describe("handleEntranceEvent", () => {
     expect(handleEntranceEvent({ op: "soundboard_play", d: {} } as unknown as WSMessage)).toBe(false);
   });
 
-  it("plays a valid clip at listener × master volume and stops at play_ms", () => {
+  it("plays a valid clip at listener × master volume and stops at play_ms", async () => {
     h.voice.masterVolume = 50;
     expect(handleEntranceEvent(clipEvent())).toBe(true);
     expect(FakeAudio.instances).toHaveLength(1);
@@ -96,19 +96,40 @@ describe("handleEntranceEvent", () => {
     expect(a.src.endsWith(URL_OK)).toBe(true);
     expect(a.volume).toBeCloseTo(0.35, 6);
     expect(a.play).toHaveBeenCalled();
-    vi.advanceTimersByTime(1499);
+    await vi.advanceTimersByTimeAsync(1499);
     expect(a.pause).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(a.pause).toHaveBeenCalledTimes(1);
     expect(activeEntranceSoundCount()).toBe(0);
   });
 
-  it("clamps play_ms to 5000", () => {
+  it("counts a clip's time from its first sound, and frees the place of one that fails", async () => {
+    const settle: { play: () => void; fail: () => void }[] = [];
+    const slow = class extends FakeAudio {
+      play = vi.fn(() => new Promise<void>((play, fail) => { settle.push({ play, fail }); }));
+    };
+    vi.stubGlobal("Audio", slow);
+    handleEntranceEvent(clipEvent());
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(FakeAudio.instances[0].pause).not.toHaveBeenCalled();
+    settle[0].play();
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(FakeAudio.instances[0].pause).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeAudio.instances[0].pause).toHaveBeenCalled();
+
+    handleEntranceEvent(clipEvent());
+    settle[1].fail();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(activeEntranceSoundCount()).toBe(0);
+  });
+
+  it("clamps play_ms to 5000", async () => {
     handleEntranceEvent(clipEvent({ play_ms: 999999 }));
     const a = FakeAudio.instances[0];
-    vi.advanceTimersByTime(4999);
+    await vi.advanceTimersByTimeAsync(4999);
     expect(a.pause).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(1);
+    await vi.advanceTimersByTimeAsync(1);
     expect(a.pause).toHaveBeenCalled();
   });
 
@@ -163,10 +184,10 @@ describe("handleEntranceEvent", () => {
     expect(playPreset).not.toHaveBeenCalled();
   });
 
-  it(`drops entrance sounds beyond ${MAX_CONCURRENT} concurrent`, () => {
+  it(`drops entrance sounds beyond ${MAX_CONCURRENT} concurrent`, async () => {
     for (let i = 0; i < MAX_CONCURRENT + 2; i++) handleEntranceEvent(clipEvent());
     expect(FakeAudio.instances).toHaveLength(MAX_CONCURRENT);
-    vi.advanceTimersByTime(1500);
+    await vi.advanceTimersByTimeAsync(1500);
     handleEntranceEvent(clipEvent());
     expect(FakeAudio.instances).toHaveLength(MAX_CONCURRENT + 1);
   });

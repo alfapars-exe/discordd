@@ -5,6 +5,7 @@ import DMSearchPanel from "./DMSearchPanel";
 import type { DMMessage } from "../../types";
 import { useDMStore } from "../../stores/dmStore";
 import { useE2EEStore } from "../../stores/e2eeStore";
+import { publishForgottenText } from "../../crypto/cachedMessageDeletions";
 import { getCachedDecryptedMessage } from "../../crypto/keyStorage";
 
 const openAtDMMessage = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
@@ -267,6 +268,21 @@ it("fills the visible DM page after a live deletion without repeating the search
   expect(screen.queryByText("live match 25")).not.toBeInTheDocument();
   expect(screen.getByText("25", { selector: ".search-count" })).toBeInTheDocument();
   expect(snapshotReferences).toHaveBeenCalledTimes(1);
+});
+
+it("drops a visible hit whose edit cannot be read here", async () => {
+  vi.useFakeTimers();
+  useDMStore.setState(state => ({ channels: state.channels.map(c => ({ ...c, e2ee_enabled: true })) }));
+  useE2EEStore.setState({ initStatus: "ready" });
+  snapshotReferences.mockResolvedValueOnce([{ messageId: "edited", timestamp: 1 }]);
+  vi.mocked(getCachedDecryptedMessage).mockResolvedValue({ messageId: "edited", timestamp: 1, channelId: "", dmChannelId: "dm", content: "old words" });
+  render(<DMSearchPanel channelId="dm" onClose={() => {}} />);
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "old words" } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+  await act(async () => publishForgottenText("other", "edited"));
+  expect(screen.getByText("old words")).toBeInTheDocument();
+  await act(async () => publishForgottenText("dm", "edited"));
+  expect(screen.queryByText("old words")).not.toBeInTheDocument();
 });
 
 it.each(["cache reset","session replacement","device replacement","input clear"] as const)("clears visible encrypted results and disposes the index on %s", async mode => {

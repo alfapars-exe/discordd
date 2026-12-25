@@ -15,6 +15,7 @@ import { useServerStore } from "./serverStore";
 import { useChannelStore } from "./channelStore";
 import { useDMStore } from "./dmStore";
 import { useMobileStore } from "./mobileStore";
+import { isOpenableChannel } from "./shared/openableChannel";
 import { UI_SHELL_V2 } from "../utils/uiShell";
 import {
   insertSplit,
@@ -217,7 +218,7 @@ export const useUIStore = create<UIState>((set, get) => ({
       target = { ...destination, serverInfo };
       if (servers.activeServerId !== server.id) servers.setActiveServer(server.id);
       const tree = useChannelStore.getState().categoriesByServer[server.id];
-      if (target.type !== "server-home" && tree && !tree.some((group) => group.channels.some((channel) => channel.id === target.channelId))) {
+      if (target.type !== "server-home" && tree && !isOpenableChannel(server.id, tree, target.channelId)) {
         target = serverDestination(serverInfo);
       }
       if (target.type === "text" || target.type === "audit") {
@@ -255,7 +256,7 @@ export const useUIStore = create<UIState>((set, get) => ({
     if (!server) return;
     const remembered = get().lastChannelByServer[serverId];
     const cached = useChannelStore.getState().categoriesByServer[serverId];
-    const stillVisible = remembered && cached?.some((group) => group.channels.some((channel) => channel.id === remembered.channelId));
+    const stillVisible = remembered && cached && isOpenableChannel(serverId, cached, remembered.channelId);
     get().navigate(stillVisible ? remembered : serverDestination({ serverId: server.id, serverName: server.name, serverIconUrl: server.icon_url }), { closeDrawers: false });
   },
 

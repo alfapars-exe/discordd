@@ -7,11 +7,8 @@ import { useAccessibilityStore } from "../stores/accessibilityStore";
 import { getNotificationPreferences } from "./notificationPreferences";
 import { getAuthSessionSnapshot, subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../api/authSessionEvents";
 
-import joinUrl from "../assets/voice-sounds/join.m4a?url&no-inline";
-import leaveUrl from "../assets/voice-sounds/leave.m4a?url&no-inline";
-import streamStartUrl from "../assets/voice-sounds/streamStart.m4a?url&no-inline";
-import streamStopUrl from "../assets/voice-sounds/streamStop.m4a?url&no-inline";
-import watchStartUrl from "../assets/voice-sounds/watchStart.m4a?url&no-inline";
+import { loadVoiceCue, VOICE_SOUND_ASSETS } from "./voiceCues";
+export { VOICE_SOUND_ASSETS };
 
 /** Lazily initialized — created on first sound play or voice join start, resumed if suspended. */
 let audioCtx: AudioContext | null = null;
@@ -316,7 +313,6 @@ export function playToneAt(
   }
 }
 
-export const VOICE_SOUND_ASSETS = { join: joinUrl, leave: leaveUrl, streamStart: streamStartUrl, streamStop: streamStopUrl, watchStart: watchStartUrl } as const;
 const audioBuffers = new Map<string, Promise<AudioBuffer>>();
 function playRecordedSound(url: string, authorized: () => boolean, audibleWhenDeafened = false): void {
   let source: AudioBufferSourceNode | undefined;
@@ -338,10 +334,7 @@ function playRecordedSound(url: string, authorized: () => boolean, audibleWhenDe
     requests.add(request);
     let buffer = audioBuffers.get(url);
     if (!buffer) {
-      buffer = awaitAudioStep(fetch(url, { signal: AbortSignal.timeout(10000) }).then(response => {
-        if (!response.ok) throw new Error("Voice cue unavailable");
-        return response.arrayBuffer();
-      }).then(data => ctx.decodeAudioData(data)), "Voice cue decode");
+      buffer = awaitAudioStep(loadVoiceCue(ctx, url), "Voice cue decode");
       audioBuffers.set(url, buffer);
       void buffer.catch(() => { audioBuffers.delete(url); });
     }
@@ -406,7 +399,6 @@ export function playWatchStopSound(): void { playVoiceEventSound("watchStop"); }
 export function playNotificationSound(): void {
   const revision = notificationRevision;
   const authorized = () => revision === notificationRevision && notificationsAllowed();
-  const notificationPrefs = getNotificationPreferences();
   if (!authorized()) return;
   const manualStatus = useAuthStore.getState().manualStatus;
   if (manualStatus === "dnd" || manualStatus === "offline") return;
@@ -414,10 +406,20 @@ export function playNotificationSound(): void {
   const { soundsEnabled } = useVoiceStore.getState();
   if (!soundsEnabled || !effectsAllowed()) return;
 
+  playSoundPack(authorized);
+}
+
+/** The chosen sound pack, heard on purpose: ignores DND and the message switch, not global silence. */
+export function previewNotificationSound(): void {
+  const authorized = () => !getNotificationPreferences().muteAllSounds;
+  if (authorized()) playSoundPack(authorized);
+}
+
+function playSoundPack(authorized: () => boolean): void {
   const pct = useAccessibilityStore.getState().notificationSoundVolume;
   const volume = (Math.max(0, Math.min(100, pct)) / 100) * 0.6;
   if (volume <= 0) return;
-  const pack = notificationPrefs.soundPack;
+  const pack = getNotificationPreferences().soundPack;
   const first = pack === "soft" ? 620 : pack === "minimal" ? 760 : 800;
   const second = pack === "soft" ? 720 : pack === "minimal" ? 760 : 1000;
   const duration = pack === "minimal" ? 0.05 : 0.06;

@@ -16,14 +16,14 @@ export function desiredEngine(s: MicrophoneSettings): string {
   if (s.micProfile === "muzik" || !s.noiseReduction) return "none";
   return s.noiseReductionEngine === "krisp" ? "rnnoise" : s.noiseReductionEngine;
 }
-export function captureConstraints(s: MicrophoneSettings, engine = desiredEngine(s)): MediaTrackConstraints {
+export function captureConstraints(s: MicrophoneSettings, engine = desiredEngine(s)) {
   const music = s.micProfile === "muzik";
   return {
     echoCancellation: !music, autoGainControl: !music,
     noiseSuppression: !music && engine === "webrtc",
     channelCount: music ? 2 : 1,
     ...(s.inputDevice ? { deviceId: { exact: s.inputDevice } } : {}),
-  };
+  } satisfies MediaTrackConstraints;
 }
 export function settingsEqual(a: MicrophoneSettings, b: MicrophoneSettings) {
   return (Object.keys(a) as (keyof MicrophoneSettings)[]).every((key) => a[key] === b[key]);

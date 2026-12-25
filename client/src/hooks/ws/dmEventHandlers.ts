@@ -24,7 +24,7 @@ import { getNotificationPreferences, shouldFlashTaskbar } from "../../utils/noti
 import { speakIncomingMessage } from "../../utils/textToSpeech";
 import { resolveMessageSpamDisposition,getMessageSpamDisposition } from "../../utils/messageSpamPolicy";
 import { registerSpamMessage } from "../../utils/registerSpamMessage";
-import {cacheDMMessage,readDMMessageCache} from "../../crypto/dmMessageCache";
+import {cacheDMMessage,forgetOutdatedDMMessage,readDMMessageCache} from "../../crypto/dmMessageCache";
 import {useComposerDraftStore} from "../../stores/composerDraftStore";
 import {observeDMMessage} from "../../crypto/dmMessageVersions";
 import {deleteCachedDMMessage} from "../../crypto/keyStorage";
@@ -111,7 +111,12 @@ export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = (
       return true;
     }
     case "group_dm_message_update": await useGroupDMStore.getState().handleMessageUpdate(msg.d); notifyGroupDMPinsChanged(msg.d.group_id, isCurrent); return true;
-    case "group_dm_message_delete": useGroupDMStore.getState().handleMessageDelete(msg.d.group_id,msg.d.id); notifyGroupDMPinsChanged(msg.d.group_id, isCurrent); return true;
+    case "group_dm_message_delete": {
+      const forgotten=useGroupDMStore.getState().handleMessageDelete(msg.d.group_id,msg.d.id);
+      notifyGroupDMPinsChanged(msg.d.group_id, isCurrent);
+      await forgotten;
+      return true;
+    }
     case "group_dm_pins_update": notifyGroupDMPinsChanged(msg.d.group_id, isCurrent); return true;
     case "group_dm_reaction_update": useGroupDMStore.getState().handleReactionUpdate(msg.d.group_id,msg.d.message_id,msg.d.reactions); return true;
     case "group_dm_read": {
@@ -253,6 +258,7 @@ export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = (
 
     case "dm_message_update": {
       let dmUpdateMsg = msg.d;
+      let unreadable = false;
       const dmEditCurrentUserId = useAuthStore.getState().user?.id;
       const generation=useComposerDraftStore.getState().generation,device=useE2EEStore.getState().localDeviceId;
       const authGeneration=getAuthGeneration();
@@ -295,9 +301,11 @@ export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = (
             dmUpdateMsg = { ...dmUpdateMsg, content: payload?.content ?? null, e2ee_file_keys: payload?.file_keys };
 
             if (payload) void cacheDMMessage(dmUpdateMsg,payload,current).catch(()=>{});
+            else unreadable = true;
           } catch (err) {
             if(!current())return true;
             console.error("[ws] DM edit decrypt failed:", err);
+            unreadable = true;
             dmUpdateMsg = { ...dmUpdateMsg, content: null };
           }
         }
@@ -305,6 +313,7 @@ export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = (
 
       if(!current())return true;
       useDMStore.getState().handleDMMessageUpdate(dmUpdateMsg);
+      if (unreadable) await forgetOutdatedDMMessage(dmUpdateMsg,current,true);
       return true;
     }
 

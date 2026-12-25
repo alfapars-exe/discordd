@@ -92,7 +92,7 @@ vi.mock("../../stores/badgeStore", () => ({ useBadgeStore: { getState: () => ({}
 vi.mock("../../stores/soundboardStore", () => ({
   useSoundboardStore: { getState: () => ({}) },
 }));
-vi.mock("../../stores/auditStore", () => ({ useAuditStore: { getState: () => ({}) } }));
+vi.mock("../../stores/auditStore", () => ({ useAuditStore: { getState: () => ({ refresh: () => {} }) } }));
 vi.mock("../../stores/notificationStore", () => ({
   useNotificationStore: { getState: () => ({ fetchCount: vi.fn() }) },
 }));

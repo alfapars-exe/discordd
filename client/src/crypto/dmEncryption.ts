@@ -20,13 +20,13 @@ import { prepareDMDeviceRoster, prepareGroupDMDeviceRoster, type GroupDMRosterOp
 import * as e2eeApi from "../api/e2ee";
 import { logToServer } from "../api/clientLog";
 import * as keyStorage from "./keyStorage";
-import { cacheGroupMessage,groupMessageCacheTag,restoreGroupSourceSequence } from "./groupMessageCache";
+import { cacheGroupMessage,emptyOutdatedGroupMessage,groupCacheScope,groupMessageCacheTag,restoreGroupSourceSequence } from "./groupMessageCache";
 import { groupAttachmentKey } from "../utils/groupAttachmentKeys";
 import * as deviceManager from "./deviceManager";
 import { decodePayload, type E2EEPayload } from "./e2eePayload";
 import { useE2EEStore } from "../stores/e2eeStore";
 import {useComposerDraftStore} from "../stores/composerDraftStore";
-import {cacheDMMessage,readDMMessageCache} from "./dmMessageCache";
+import {cacheDMMessage,forgetOutdatedDMMessage,readDMMessageCache} from "./dmMessageCache";
 import type { EncryptedEnvelope, DMMessage, GroupDMMessage } from "../types";
 import type { SignalWireMessage } from "./types";
 
@@ -881,6 +881,7 @@ export async function decryptDMMessages(
         } else {
           // No envelope found for this device
           result.push({ ...msg, content: null,e2ee_file_keys:undefined });
+          await forgetOutdatedDMMessage(msg,current);
         }
       } catch (err) {
         if(!contextCurrent())return [];
@@ -896,6 +897,7 @@ export async function decryptDMMessages(
           timestamp: Date.now(),
         });
         result.push({ ...msg, content: null,e2ee_file_keys:undefined });
+        await forgetOutdatedDMMessage(msg,current);
       }
     } else {
       // Plaintext message — pass through
@@ -922,11 +924,16 @@ export async function decryptGroupDMMessages(messages: GroupDMMessage[],isCurren
     const cached = await keyStorage.getCachedDecryptedMessage(msg.id).catch(() => null);
     if(!isCurrent())return [];
     if(!isMessageCurrent(msg))continue;
+    const sameScope=cached?.dmChannelId===groupCacheScope(msg.group_id) && cached.channelId==="";
+    const forgetOutdated=async(tag:string)=>{
+      if(!cached||!sameScope||!msg.edited_at||!cached.encryptedSourceTag||cached.encryptedSourceTag===tag)return;
+      try{await emptyOutdatedGroupMessage(cached,active)}catch{console.warn("[groupDM] outdated text cleanup failed")}
+    };
+    let tag="";
     try {
-      const tag=await groupMessageCacheTag(msg);
+      tag=await groupMessageCacheTag(msg);
       if(!isCurrent())return [];
       if(!isMessageCurrent(msg))continue;
-      const sameScope=cached?.dmChannelId===`group:${msg.group_id}` && cached.channelId==="";
       const hasFileKeys=!msg.attachments?.length || msg.attachments.every((attachment,index)=>Boolean(groupAttachmentKey(cached?.fileKeys,attachment,index)));
       const legacyOriginal=sameScope && !cached.encryptedSourceTag && !msg.edited_at && !msg.attachments?.length;
       if(cached && sameScope && hasFileKeys && (cached.encryptedSourceTag===tag || legacyOriginal)){
@@ -946,7 +953,8 @@ export async function decryptGroupDMMessages(messages: GroupDMMessage[],isCurren
       if(!isCurrent())return [];
       if(!isMessageCurrent(msg))continue;
       result.push({ ...msg, content: payload?.content ?? null, e2ee_file_keys: payload?.file_keys,decryption_error:!payload&&cached?"version_unavailable":undefined });
-      if (payload) {
+      if (!payload) await forgetOutdated(tag);
+      else {
         // A cache failure does not invalidate successfully decrypted content.
         try{await cacheGroupMessage(msg,payload,active,tag)}catch{console.warn("[groupDM] decrypted version cache write failed")}
       }
@@ -954,6 +962,7 @@ export async function decryptGroupDMMessages(messages: GroupDMMessage[],isCurren
       if(!isCurrent())return [];
       if(!isMessageCurrent(msg))continue;
       result.push({ ...msg, content: null,e2ee_file_keys:undefined,decryption_error:cached?"version_unavailable":undefined });
+      if(tag)await forgetOutdated(tag);
     }
   }
   return isCurrent()?result.filter(isMessageCurrent):[];

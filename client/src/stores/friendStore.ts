@@ -18,7 +18,7 @@ const EMPTY_OUTGOING: FriendshipWithUser[] = [];
 let relationshipRevision=0,friendRead=0,requestRead=0;
 function resetFriendScope(ownerId:string|null,authGeneration:number):void{
   ++relationshipRevision;++friendRead;++requestRead;
-  useFriendStore.setState({ownerId,authGeneration,friendsStatus:"idle",friends:EMPTY_FRIENDS,incoming:EMPTY_INCOMING,outgoing:EMPTY_OUTGOING,isLoading:false});
+  useFriendStore.setState({ownerId,authGeneration,friendsStatus:"idle",requestsStatus:"idle",friends:EMPTY_FRIENDS,incoming:EMPTY_INCOMING,outgoing:EMPTY_OUTGOING,isLoading:false});
 }
 function friendSessionGuard():()=>boolean{
   const owner=useAuthStore.getState().user?.id,generation=getAuthGeneration();
@@ -33,6 +33,10 @@ function friendEventCurrent():boolean{
 export type SendFriendRequestResult = {
   success: boolean;
   error?: string;
+  /** What the server gave as the reason, for classifyApiError(). */
+  code?: string;
+  status?: number;
+  isNetworkError?: boolean;
   /** On success: the created (or mutually auto-accepted) row — `user_id` is the TARGET. */
   friendship?: FriendshipWithUser;
 };
@@ -42,6 +46,7 @@ type FriendState = {
   ownerId:string|null;
   authGeneration:number;
   friendsStatus:FriendsStatus;
+  requestsStatus:FriendsStatus;
   friends: FriendshipWithUser[];
   incoming: FriendshipWithUser[];
   outgoing: FriendshipWithUser[];
@@ -68,6 +73,7 @@ export const useFriendStore = create<FriendState>((set, get) => ({
   ownerId:getAuthSessionSnapshot().ownerId,
   authGeneration:getAuthSessionSnapshot().generation,
   friendsStatus:"idle",
+  requestsStatus:"idle",
   friends: EMPTY_FRIENDS,
   incoming: EMPTY_INCOMING,
   outgoing: EMPTY_OUTGOING,
@@ -96,6 +102,8 @@ export const useFriendStore = create<FriendState>((set, get) => ({
   fetchRequests: async () => {
     const current=friendSessionGuard(),revision=relationshipRevision,request=++requestRead;
     if(!current())return;
+    set({requestsStatus:"loading"});
+    let applied=false;
     const sourceCurrent=()=>current()&&revision===relationshipRevision&&request===requestRead;
     try {
       const res = await friendsApi.listRequests({expectedUserId:useAuthStore.getState().user?.id,isCurrent:sourceCurrent});
@@ -103,10 +111,13 @@ export const useFriendStore = create<FriendState>((set, get) => ({
         set({
           incoming: res.data.incoming.filter(row=>!useBlockStore.getState().isBlocked(row.user_id)),
           outgoing: res.data.outgoing.filter(row=>!useBlockStore.getState().isBlocked(row.user_id)),
-        });
+          requestsStatus:"ready",
+        });applied=true;
       }
     } catch {
-      // Silent — toast is handler's responsibility
+      // Keep the last confirmed lists when a refresh fails.
+    } finally {
+      if(current()&&request===requestRead&&!applied)set({requestsStatus:"error"});
     }
   },
 
@@ -131,7 +142,7 @@ export const useFriendStore = create<FriendState>((set, get) => ({
       }
       return { success: true, friendship: res.data };
     }
-    return { success: false, error: res.error };
+    return { success: false, error: res.error, code: res.code, status: res.status, isNetworkError: res.isNetworkError };
   },
 
   acceptRequest: async (requestId: string) => {

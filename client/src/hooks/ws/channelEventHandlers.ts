@@ -8,6 +8,7 @@ import i18n from "../../i18n";
 
 import { useChannelStore } from "../../stores/channelStore";
 import { useBlockStore } from "../../stores/blockStore";
+import { isOpenableChannel } from "../../stores/shared/openableChannel";
 import { captureHistoryAccess } from "../../stores/shared/channelHistoryAccess";
 import { useMessageStore } from "../../stores/messageStore";
 import { useServerStore } from "../../stores/serverStore";
@@ -15,6 +16,7 @@ import { useReadStateStore } from "../../stores/readStateStore";
 import { useAuthStore } from "../../stores/authStore";
 import { getAuthGeneration } from "../../api/client";
 import { getAuthSessionOwner } from "../../api/authSessionEvents";
+import { countMissed, isNewestBeingRead } from "../useNewestBeingRead";
 import { useUIStore } from "../../stores/uiStore";
 import { usePinStore } from "../../stores/pinStore";
 import { useChannelPermissionStore } from "../../stores/channelPermissionStore";
@@ -172,9 +174,10 @@ export async function handleChannelEvent(msg: WSMessage, isCurrent: () => boolea
       if (isViewingThisChannel&&disposition==="allow") {
         const history = useMessageStore.getState();
         if (history.hasMoreAfterByChannel[message.channel_id]) {
-          useReadStateStore.getState().incrementUnread(message.channel_id);
+          countMissed(message.channel_id);
         } else if (history.messagesByChannel[message.channel_id]?.at(-1)?.id === message.id) {
-          useReadStateStore.getState().markAsRead(message.channel_id, message.id);
+          if (isNewestBeingRead(message.channel_id)) useReadStateStore.getState().markAsRead(message.channel_id, message.id);
+          else countMissed(message.channel_id);
         }
         if (getNotificationPreferences().currentChannelSound) playNotificationSound();
       } else if(isViewingThisChannel){
@@ -195,7 +198,7 @@ export async function handleChannelEvent(msg: WSMessage, isCurrent: () => boolea
             message.author?.display_name ||
             message.author?.username ||
             "";
-          showNotification({
+          const announce = () => showNotification({
             title: authorName || "HiChat!",
             body: disposition==="pending"?i18n.t("chat:spamPendingNotification"):message.content??"",
             icon: message.author?.avatar_url ?? null,
@@ -207,8 +210,8 @@ export async function handleChannelEvent(msg: WSMessage, isCurrent: () => boolea
               const serverId = message.server_id;
               if (!serverId) return false;
               const server = useServerStore.getState().servers.find((item) => item.id === serverId);
-              const groups = serverId ? channels.categoriesByServer[serverId] : undefined;
-              const channelKnown = !groups || groups.some((group) => group.channels.some((channel) => channel.id === message.channel_id));
+              const groups = channels.categoriesByServer[serverId];
+              const channelKnown = !groups || isOpenableChannel(serverId, groups, message.channel_id);
               const activeUI = useUIStore.getState();
               const activePanel = activeUI.panels[activeUI.activePanelId];
               const destination = UI_SHELL_V2 ? activeUI.destination : activePanel?.tabs.find((tab) => tab.id === activePanel.activeTabId);
@@ -220,6 +223,11 @@ export async function handleChannelEvent(msg: WSMessage, isCurrent: () => boolea
                 && !(message.author?.id && useBlockStore.getState().isBlocked(message.author.id));
             },
           });
+          // A thread this session has not seen is not in the tree: ask for it first.
+          const tree = msgServerId ? useChannelStore.getState().categoriesByServer[msgServerId] : undefined;
+          if (msgServerId && tree && !isOpenableChannel(msgServerId, tree, message.channel_id)) {
+            void useThreadStore.getState().loadThread(msgServerId, message.channel_id).then(announce);
+          } else announce();
         }
       }
       return true;

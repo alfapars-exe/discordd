@@ -81,6 +81,8 @@ export class MicrophoneTrackProcessor implements TrackProcessor<Track.Kind.Audio
     const constraints = captureConstraints(this.settings, restored?.getStatus().activeEngine ?? "none");
     void this.localTrack.applyConstraints(constraints).catch(() => {});
   }
+  /** Whether these settings need the microphone opened again; the phone app has its own answer. */
+  needsCapture(_settings: MicrophoneSettings) { return false; }
   cancel() { this.abort.abort(); }
   async destroy() {
     this.source = undefined;
