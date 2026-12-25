@@ -34,6 +34,9 @@ export function DmScreen({ route, navigation }: Props) {
   const notes = isNotes(dm, me);
   const notice = useNotice(dm, me);
   useOpened(channelId);
+  // Asked for before the messages are fetched, which already counts as reading them.
+  const [unread] = useState(() => useDMStore.getState().dmUnreadCounts[channelId] ?? 0);
+  const onRead = useCallback(() => useDMStore.getState().clearDMUnread(channelId), [channelId]);
 
   const known = !!dm;
   useEffect(
@@ -51,6 +54,8 @@ export function DmScreen({ route, navigation }: Props) {
         welcome={notes ? t('dm:myNotesHint') : t('chat:welcomeDM', { user: title })}
         placeholder={notes ? title : t('chat:dmPlaceholder', { user: title })}
         notice={notice}
+        unread={unread}
+        onRead={onRead}
       />
     </DMChatProvider>
   );
@@ -86,16 +91,14 @@ function HeaderActions({ channelId, notes }: { channelId: string; notes: boolean
 
 /** Tells the store what is being read, so that its messages do not count as unread. */
 function useOpened(channelId: string) {
-  const newest = useDMStore((s) => s.messagesByChannel[channelId]?.at(-1)?.id);
   const keys = useE2EEStore((s) => s.initStatus);
   const before = useRef(keys);
   useFocusEffect(
     useCallback(() => {
-      const { selectDM, clearDMUnread } = useDMStore.getState();
+      const { selectDM } = useDMStore.getState();
       selectDM(channelId);
-      if (newest) clearDMUnread(channelId);
       return () => selectDM(null);
-    }, [channelId, newest]),
+    }, [channelId]),
   );
   // What was fetched before this phone's keys were ready could not be read.
   useEffect(() => {
