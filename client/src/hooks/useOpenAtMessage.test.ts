@@ -25,7 +25,7 @@ vi.mock("react-i18next", () => ({
 
 vi.mock("../stores/uiStore", async () => {
   const { create } = await vi.importActual<typeof import("zustand")>("zustand");
-  return { useUIStore: create(() => ({ openTab: vi.fn() })) };
+  return { useUIStore: create(() => ({ openTab: vi.fn(), navigationRevision: 0 })) };
 });
 vi.mock("../stores/serverStore", async () => {
   const { create } = await vi.importActual<typeof import("zustand")>("zustand");
@@ -41,6 +41,8 @@ vi.mock("../stores/channelStore", async () => {
   return {
     useChannelStore: create(() => ({
       categories: [{ id: "cat", channels: [{ id: "ch-1", name: "genel" }] }],
+      categoriesByServer: {},
+      fetchChannels: vi.fn(),
       selectChannel: vi.fn(),
     })),
   };
@@ -68,7 +70,8 @@ vi.mock("../stores/dmStore", async () => {
     })),
   };
 });
-vi.mock("../api/authSessionEvents",()=>({getAuthSessionSnapshot:()=>({ownerId:"me",generation:1})}));
+vi.mock("../api/authSessionEvents",()=>({getAuthSessionSnapshot:()=>({ownerId:"me",generation:1}),subscribeAuthOwnerChanges:()=>()=>{},subscribeAuthGenerationChanges:()=>()=>{}}));
+vi.mock("../api/threads",()=>({getThread:vi.fn(),listThreads:vi.fn()}));
 vi.mock("../stores/e2eeStore",()=>({useE2EEStore:{getState:()=>({localDeviceId:"device"})}}));
 vi.mock("../stores/groupDMStore", async()=>{
  const {create}=await vi.importActual<typeof import("zustand")>("zustand");
@@ -88,6 +91,9 @@ vi.mock("../stores/toastStore", async () => {
 });
 
 import { useOpenAtMessage } from "./useOpenAtMessage";
+import { getThread } from "../api/threads";
+import { useThreadStore } from "../stores/threadStore";
+import type { CategoryWithChannels, Channel } from "../types";
 import { useUIStore } from "../stores/uiStore";
 import { useChannelStore } from "../stores/channelStore";
 import { useMessageStore } from "../stores/messageStore";
@@ -181,6 +187,72 @@ describe("useOpenAtMessage — channel", () => {
     expect(ok).toBe(false);
     expect(addToast()).toHaveBeenCalledWith("info", "saved:messageGone");
     expect(setScroll()).not.toHaveBeenCalled();
+  });
+});
+
+describe("useOpenAtMessage — a thread this session has not seen", () => {
+  const thread = { id: "topic", name: "Topic", type: "thread", parent_channel_id: "ch-2" } as Channel;
+  const tree = { "srv-2": [{ channels: [{ id: "ch-2", name: "two" }] }] as CategoryWithChannels[] };
+  const other = { serverId: "srv-2", serverName: "Other", serverIconUrl: null };
+  const jump = (result: { current: ReturnType<typeof useOpenAtMessage> }, channelId = "topic") =>
+    result.current.openAtMessage("srv-2", channelId, "m-1");
+
+  beforeEach(() => {
+    shell.enabled = true;
+    useThreadStore.setState({ byID: {}, byParent: {}, serverIdByThread: {}, statusByThread: {} });
+    useChannelStore.setState({ categoriesByServer: tree });
+    useUIStore.setState({ navigationRevision: 0 });
+    openTab().mockImplementation((channelId, type, label, serverInfo) => {
+      useUIStore.setState((now) => ({ destination: { channelId, type, label, serverInfo }, navigationRevision: now.navigationRevision + 1 }));
+    });
+    fetchAround().mockResolvedValue(true);
+    vi.mocked(getThread).mockResolvedValue({ success: true, data: thread });
+  });
+
+  it("loads the channels and the thread, then opens it by its name", async () => {
+    useChannelStore.setState({ categoriesByServer: {} });
+    vi.mocked(useChannelStore.getState().fetchChannels).mockImplementation(async () => { useChannelStore.setState({ categoriesByServer: tree }); });
+    const { result } = renderHook(() => useOpenAtMessage());
+    await act(async () => { expect(await jump(result)).toBe(true); });
+    expect(useChannelStore.getState().fetchChannels).toHaveBeenCalledExactlyOnceWith("srv-2");
+    expect(openTab()).toHaveBeenCalledExactlyOnceWith("topic", "text", "Topic", other);
+    expect(setScroll()).toHaveBeenCalledWith("m-1");
+  });
+
+  it.each([
+    ["is refused", { success: false, error: "forbidden" }],
+    ["belongs to a hidden channel", { success: true, data: { ...thread, parent_channel_id: "hidden" } }],
+  ])("ends at the server's home and says so when it %s", async (_, answer) => {
+    vi.mocked(getThread).mockResolvedValue(answer);
+    const { result } = renderHook(() => useOpenAtMessage());
+    await act(async () => { expect(await jump(result)).toBe(false); });
+    // uiStore turns a target it may not open into the server's home.
+    expect(openTab()).toHaveBeenCalledExactlyOnceWith("topic", "text", "", other);
+    expect(addToast()).toHaveBeenCalledExactlyOnceWith("error", "common:shellChannelUnavailable");
+    expect(fetchAround()).not.toHaveBeenCalled();
+  });
+
+  it("opens only the last choice, and nothing after the user went elsewhere", async () => {
+    const answers: Record<string, () => void> = {};
+    vi.mocked(getThread).mockImplementation((_server, id) => new Promise((resolve) => {
+      answers[id] = () => resolve({ success: true, data: { ...thread, id } });
+    }));
+    const { result } = renderHook(() => useOpenAtMessage());
+    const opening = [jump(result, "first"), jump(result, "second")];
+    await act(async () => { answers.first(); answers.second(); await Promise.all(opening); });
+    expect(openTab().mock.calls.map(([id]) => id)).toEqual(["second"]);
+
+    const late = jump(result, "third");
+    useUIStore.setState({ navigationRevision: 9 });
+    await act(async () => { answers.third(); await late; });
+    expect(openTab()).toHaveBeenCalledOnce();
+  });
+
+  it("opens a listed channel at once", () => {
+    const { result } = renderHook(() => useOpenAtMessage());
+    act(() => { void jump(result, "ch-2"); });
+    expect(openTab()).toHaveBeenCalledOnce();
+    expect(getThread).not.toHaveBeenCalled();
   });
 });
 
