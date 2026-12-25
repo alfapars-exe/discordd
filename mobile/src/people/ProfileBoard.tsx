@@ -1,48 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Linking, Pressable, Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
-import {
-  getUserProfileShowcase,
-  type ProfileShowcase,
-  type ProfileWidget,
-} from '../../../client/src/api/profile';
+import type { ProfileShowcase, ProfileWidget } from '../../../client/src/api/profile';
+import { useProfileShowcase } from '../../../client/src/hooks/useUserProfileShowcase';
 import { Segments } from '../ui/inputs';
 import { radius, space, target, themed } from '../ui/theme';
 import { Gradient } from './Gradient';
 import { Note, useGame } from './Person';
 
 type Tab = 'board' | 'activity' | 'wishlist';
-type Loaded = { value?: ProfileShowcase; failed?: boolean };
-
-/**
- * What someone put on their profile. The shared useUserProfileShowcase() answers
- * null both while loading and after a failure, so this asks for itself.
- */
-function useShowcase(userId: string, serverId?: string) {
-  const [state, setState] = useState<Loaded>({});
-  const [round, setRound] = useState(0);
-  useEffect(() => {
-    let current = true;
-    void getUserProfileShowcase(userId, serverId).then((answer) => {
-      if (!current) return;
-      setState(answer.success ? { value: answer.data ?? nothing } : { failed: true });
-    });
-    const changed = (event: Event) => {
-      const { detail } = event as CustomEvent<{ userId?: string }>;
-      if (detail?.userId === userId) setRound((n) => n + 1);
-    };
-    window.addEventListener('hichat:profile-invalidated', changed);
-    return () => {
-      current = false;
-      window.removeEventListener('hichat:profile-invalidated', changed);
-    };
-  }, [userId, serverId, round]);
-  const retry = () => {
-    setState({});
-    setRound((n) => n + 1);
-  };
-  return { ...state, retry };
-}
 const nothing: ProfileShowcase = {
   theme: { primary: '', secondary: '' },
   widgets: [],
@@ -65,7 +31,7 @@ export function ProfileBoard({
 }) {
   const { t } = useTranslation();
   const [tab, setTab] = useState<Tab>('board');
-  const { value, failed, retry } = useShowcase(userId, serverId);
+  const { value, loading, failed, retry } = useProfileShowcase(userId, serverId ?? null);
   const tabs = (['board', 'activity', 'wishlist'] as const).map((id) => ({
     value: id,
     title: t(`settings:profileTab_${id}`),
@@ -83,12 +49,12 @@ export function ProfileBoard({
       )}
       {failed ? (
         <Note text={t('settings:profileShowcaseLoadError')} onRetry={retry} />
-      ) : !value ? (
+      ) : loading ? (
         <Note text={t('common:loading')} />
       ) : tab === 'board' ? (
-        <Board showcase={value} />
+        <Board showcase={value ?? nothing} />
       ) : (
-        tab === 'wishlist' && <Wishlist widgets={value.widgets} />
+        tab === 'wishlist' && <Wishlist widgets={(value ?? nothing).widgets} />
       )}
     </>
   );

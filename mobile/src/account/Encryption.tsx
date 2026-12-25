@@ -83,10 +83,12 @@ function Devices() {
   const toast = useToastStore((s) => s.addToast);
   const here = useE2EEStore((s) => s.localDeviceId);
   const devices = useE2EEStore((s) => s.devices);
+  const status = useE2EEStore((s) => s.devicesStatus);
   const alerts = useE2EEStore((s) => s.peerTrustAlerts);
   const trust = useE2EEStore((s) => s.clearPeerTrustAlert);
   const [busy, run] = useTask();
-  useEffect(() => void useE2EEStore.getState().fetchDevices(), []);
+  const load = () => void useE2EEStore.getState().fetchDevices();
+  useEffect(load, []);
 
   type Device = (typeof devices)[number];
   const unknown = (device: Device) =>
@@ -120,7 +122,19 @@ function Devices() {
       <Heading>{t('devicesTitle')}</Heading>
       <Form>
         <Note>{t('devicesDescription')}</Note>
-        {!devices.length && <Note>{t('noDevices')}</Note>}
+        {status === 'loading' && !devices.length && <Note>{t('settings:loading')}</Note>}
+        {status === 'ready' && !devices.length && <Note>{t('noDevices')}</Note>}
+        {status === 'error' && (
+          <>
+            <Note tone="error">{t('phone:account.devicesError')}</Note>
+            <Button
+              title={t('phone:people.retry')}
+              kind="plain"
+              onPress={load}
+              testID="devices-retry"
+            />
+          </>
+        )}
       </Form>
       {sorted.map((device) => {
         const { device_id: id } = device;

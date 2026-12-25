@@ -1,5 +1,5 @@
 import { AccessibilityInfo, Text } from 'react-native';
-import { act, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import { useAccessibilityStore } from '../../../client/src/stores/accessibilityStore';
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import { signIn } from '../../test/app';
@@ -7,6 +7,7 @@ import { press } from '../account/testHelp';
 import { useSettingsStore } from '../../../client/src/stores/settingsStore';
 import { Avatar } from './Avatar';
 import { SwitchRow } from './controls';
+import { Menu } from './Menu';
 import { Sheet } from './Sheet';
 import { Toasts } from './Toasts';
 
@@ -42,6 +43,46 @@ test('sheets stand still for whoever wants less motion, here or on the phone', a
   expect(motion()).toBe('slide');
   await choose({ reduceMotion: true });
   expect(motion()).toBe('none');
+});
+
+describe('a menu', () => {
+  const chosen = jest.fn();
+  const menu = (open: boolean) => (
+    <Menu
+      open={open}
+      onClose={() => {}}
+      items={[{ title: 'Sil', testID: 'delete', onPress: chosen }]}
+    />
+  );
+  beforeEach(() => {
+    jest.useFakeTimers();
+    chosen.mockClear();
+  });
+  afterEach(() => jest.useRealTimers());
+
+  test('acts once, as soon as the phone says that the menu is gone', async () => {
+    await render(menu(true));
+    const { onDismiss } = screen.container.queryAll((one) => one.type === 'Modal')[0]!.props;
+    await fireEvent.press(screen.getByTestId('delete'));
+    await screen.rerender(menu(false));
+    expect(chosen).not.toHaveBeenCalled();
+    await act(async () => onDismiss());
+    expect(chosen).toHaveBeenCalledTimes(1);
+    await act(async () => jest.runAllTimers());
+    expect(chosen).toHaveBeenCalledTimes(1);
+  });
+
+  test('acts also when its owner took it away, and not when nothing was chosen', async () => {
+    await render(menu(true));
+    await fireEvent.press(screen.getByTestId('delete'));
+    await screen.unmount();
+    await act(async () => jest.runAllTimers());
+    expect(chosen).toHaveBeenCalledTimes(1);
+    await render(menu(true));
+    await screen.rerender(menu(false));
+    await act(async () => jest.runAllTimers());
+    expect(chosen).toHaveBeenCalledTimes(1);
+  });
 });
 
 test('a picture moves only for whoever chose that and does not want less motion', async () => {

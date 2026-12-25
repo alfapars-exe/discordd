@@ -1046,3 +1046,18 @@ describe("e2eeStore — identity key change ingestion", () => {
     expect(signalMocks.onIdentityKeyChange).toHaveBeenCalled();
   });
 });
+
+describe("fetchDevices", () => {
+  it("tells a failure from an empty list and keeps the known devices", async () => {
+    const device = { id: "1", device_id: "d1" } as never;
+    vi.mocked(e2eeApi.listMyDevices).mockResolvedValueOnce({ success: true, data: [device] });
+    await useE2EEStore.getState().fetchDevices();
+    expect(useE2EEStore.getState()).toMatchObject({ devicesStatus: "ready", devices: [device] });
+    vi.mocked(e2eeApi.listMyDevices).mockResolvedValueOnce({ success: false });
+    await useE2EEStore.getState().fetchDevices();
+    expect(useE2EEStore.getState()).toMatchObject({ devicesStatus: "error", devices: [device] });
+    vi.mocked(e2eeApi.listMyDevices).mockRejectedValueOnce(new Error("offline"));
+    await useE2EEStore.getState().fetchDevices();
+    expect(useE2EEStore.getState().devicesStatus).toBe("error");
+  });
+});

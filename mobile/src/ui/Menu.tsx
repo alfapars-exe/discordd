@@ -1,4 +1,4 @@
-import { Platform } from 'react-native';
+import { useRef } from 'react';
 import type { IconName } from './Icon';
 import { Row } from './controls';
 import { Sheet } from './Sheet';
@@ -27,8 +27,13 @@ export function Menu({
   open: boolean;
   onClose: () => void;
 }) {
+  const chosen = useRef<() => void>(undefined);
+  const act = () => {
+    chosen.current?.();
+    chosen.current = undefined;
+  };
   return (
-    <Sheet open={open} onClose={onClose} title={title}>
+    <Sheet open={open} onClose={onClose} onClosed={act} title={title}>
       {items.map(
         (item) =>
           item && (
@@ -42,9 +47,8 @@ export function Menu({
               testID={item.testID}
               onPress={() => {
                 if (item.keepOpen) return item.onPress();
+                chosen.current = item.onPress;
                 onClose();
-                // iOS shows no second modal while the first is still sliding away.
-                setTimeout(item.onPress, Platform.OS === 'ios' ? 400 : 0);
               }}
             />
           ),

@@ -27,7 +27,7 @@ import { SelectRow } from '../ui/inputs';
 import { Page } from '../ui/Screen';
 import { radius, space, themed } from '../ui/theme';
 import { useAccess, useLoadedMembers } from './access';
-import { openDm, tell, useBusy } from './actions';
+import { friendProblem, openDm, tell, useBusy } from './actions';
 import { BadgeSheet } from './Badges';
 import { BanSheet, NicknameSheet, RolesSheet, TimeoutSheet } from './Moderation';
 import { memberName } from './names';
@@ -146,11 +146,11 @@ function Contact({ who }: { who: Identity }) {
     if (sure) await tell(store.removeFriend(who.id));
   };
   const add = async () => {
-    const { success } = await store.sendRequest(who.username);
-    const text = success
+    const answer = await store.sendRequest(who.username);
+    const text = answer.success
       ? t('friendRequestSent', { username: who.username })
-      : t('somethingWentWrong');
-    useToastStore.getState().addToast(success ? 'success' : 'error', text);
+      : friendProblem(answer);
+    useToastStore.getState().addToast(answer.success ? 'success' : 'error', text);
   };
   return (
     <>

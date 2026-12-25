@@ -69,6 +69,8 @@ type E2EEState = {
   /** null = not yet registered */
   localDeviceId: string | null;
   devices: DeviceInfo[];
+  /** How the last fetchDevices() went; a failed one keeps the known devices. */
+  devicesStatus: "idle" | "loading" | "ready" | "error";
   hasRecoveryBackup: boolean;
   /** A successful lookup/setup is required before treating no backup as fact. */
   recoveryBackupChecked: boolean;
@@ -172,6 +174,7 @@ export const useE2EEStore = create<E2EEState>((set, get) => ({
   legacyArchive: null,
   localDeviceId: null,
   devices: [],
+  devicesStatus: "idle",
   hasRecoveryBackup: false,
   recoveryBackupChecked: false,
   decryptionErrors: [],
@@ -564,15 +567,18 @@ export const useE2EEStore = create<E2EEState>((set, get) => ({
   fetchDevices: async () => {
     const isCurrent = captureStoreScope();
     if (!isCurrent()) return;
+    set({ devicesStatus: "loading" });
     try {
       const response = await e2eeApi.listMyDevices();
       if (!isCurrent()) return;
-      if (response.success && response.data) {
-        set({ devices: response.data });
+      if (response.success) {
+        set({ devices: response.data ?? [], devicesStatus: "ready" });
+        return;
       }
     } catch (err) {
       console.error("[e2eeStore] fetchDevices error:", err);
     }
+    if (isCurrent()) set({ devicesStatus: "error" });
   },
 
   removeDevice: async (deviceId: string) => {
@@ -714,6 +720,7 @@ export const useE2EEStore = create<E2EEState>((set, get) => ({
       legacyArchive: null,
       localDeviceId: null,
       devices: [],
+      devicesStatus: "idle",
       hasRecoveryBackup: false,
       recoveryBackupChecked: false,
       decryptionErrors: [],

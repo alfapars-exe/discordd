@@ -551,13 +551,35 @@ describe('friends', () => {
     await press('friends-add');
     await type('add-friend-name', 'berk ');
     await press('add-friend-send');
-    expect(await screen.findByText(/İstek gönderilemedi|could not be sent/)).toBeTruthy();
+    expect(await screen.findByText(/kullanıcı yok|no user with/)).toBeTruthy();
     server.answers['POST /friends/requests'] = friendship('f1', 'u2', 'berk', {
       status: 'pending',
     });
     await press('add-friend-send');
     await waitFor(() => expect(screen.getByTestId('add-friend-name').props.value).toBe(''));
     expect(body('POST', '/friends/requests')).toEqual({ username: 'berk' });
+  });
+
+  it('says when requests or blocked people cannot be loaded, and why a request is refused', async () => {
+    let broken = true;
+    const answers = { incoming: [], outgoing: [] };
+    server.answers['GET /friends/requests'] = () => (broken ? [500, 'down'] : [200, answers]);
+    server.answers['GET /users/blocked'] = () => (broken ? [500, 'down'] : [200, []]);
+    server.answers['POST /friends/requests'] = () => [403, 'no'];
+    await signIn();
+    await go('Friends');
+    for (const tab of ['pending', 'blocked']) {
+      broken = true;
+      await press(`friends-tab-${tab}`);
+      await screen.findByTestId('retry');
+      broken = false;
+      await press('retry');
+      await waitFor(() => expect(screen.queryByTestId('retry')).toBeNull());
+    }
+    await press('friends-add');
+    await type('add-friend-name', 'berk');
+    await press('add-friend-send');
+    expect(await screen.findByText(/kabul etmiyor|does not accept/)).toBeTruthy();
   });
 
   it('shows blocked people and lets them go', async () => {
