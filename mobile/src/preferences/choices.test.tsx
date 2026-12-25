@@ -123,7 +123,8 @@ test('privacy: someone ignored is shown by name and can be heard again', async (
   await open('privacy');
   expect(await screen.findByTestId('unignore-u3')).toBeTruthy();
   expect(screen.queryByTestId('unignore-u4')).toBeNull();
-  await fireEvent.changeText(screen.getByTestId('privacy-ignored-search'), 'u2');
+  await fireEvent.changeText(screen.getByTestId('privacy-ignored-search'), 'can');
+  expect(await screen.findByText('Can')).toBeTruthy();
   expect(screen.queryByTestId('unignore-u3')).toBeNull();
   await press('unignore-u2');
   expect(screen.queryByTestId('unignore-u2')).toBeNull();

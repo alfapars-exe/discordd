@@ -218,7 +218,7 @@ function NewTicket({ requests, onDraft, onDone }: PartProps) {
       <Form>
         <Button
           title={t(busy ? 'feedbackSubmitting' : 'feedbackSubmit')}
-          disabled={busy || !subject.trim() || content.trim().length < 10}
+          disabled={busy || subject.trim().length < 3 || content.trim().length < 10}
           onPress={() => void send()}
           testID="feedback-send"
         />

@@ -18,7 +18,7 @@ import {
 } from '../../../client/src/utils/entrancePreset';
 import { Button, Field, Heading, IconButton, Row, SwitchRow } from '../ui/controls';
 import { SelectRow, Slider } from '../ui/inputs';
-import { Form, Note } from './parts';
+import { Form, Note, SyncStatus } from './parts';
 import { useRequests } from './requests';
 
 type Requests = ReturnType<typeof useRequests>;
@@ -117,6 +117,7 @@ export function EntranceSound() {
         </>
       )}
       <Heading>{t('listenerTitle')}</Heading>
+      <SyncStatus />
       <SwitchRow
         title={t('listenerEnabled')}
         value={prefs.enabled}

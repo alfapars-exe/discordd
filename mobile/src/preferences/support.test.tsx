@@ -140,9 +140,11 @@ test('diagnostics: the report keeps its text when it fails, and is sent with the
   await signIn();
   await open('diagnostics');
   await type('diagnostics-description', 'Ses yok');
+  expect(screen.getByTestId('diagnostics-send')).toBeDisabled();
+  await type('diagnostics-description', 'Hiç ses gelmiyor');
   await press('diagnostics-send');
   expect(await screen.findByTestId('diagnostics-problem')).toBeTruthy();
-  expect(screen.getByTestId('diagnostics-description').props.value).toBe('Ses yok');
+  expect(screen.getByTestId('diagnostics-description').props.value).toBe('Hiç ses gelmiyor');
   server.answers['POST /feedback'] = ticket;
   await waitFor(() => expect(screen.getByTestId('diagnostics-send')).toBeEnabled());
   await press('diagnostics-send');

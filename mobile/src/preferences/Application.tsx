@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   invokeApplicationTest,
@@ -27,6 +27,8 @@ type ApplicationProps = {
   onChanged: (app: ApplicationIdentity) => void;
   onManifest: (manifest: ApplicationManifest) => void;
   onRemoved: () => void;
+  /** Something typed here would be lost by leaving. */
+  onDraft: (unsaved: boolean) => void;
   reload: () => Promise<void>;
   requests: ReturnType<typeof useRequests>;
 };
@@ -123,9 +125,16 @@ export function Application(props: ApplicationProps) {
   );
 }
 
+function useDraft(unsaved: boolean, onDraft: (unsaved: boolean) => void) {
+  useEffect(() => {
+    onDraft(unsaved);
+    return () => onDraft(false);
+  }, [onDraft, unsaved]);
+}
+
 type PartProps = ApplicationProps & { onDone: () => void };
 
-function Manifest({ app, manifest, onManifest, onDone, requests }: PartProps) {
+function Manifest({ app, manifest, onManifest, onDone, onDraft, requests }: PartProps) {
   const { busy, setNotice, isCurrent, run } = requests;
   const { t } = useTranslation('settings');
   const [description, setDescription] = useState(manifest?.description ?? '');
@@ -133,6 +142,13 @@ function Manifest({ app, manifest, onManifest, onDone, requests }: PartProps) {
   const [actions, setActions] = useState<ApplicationAction[]>(manifest?.actions ?? []);
   const [name, setName] = useState('');
   const [label, setLabel] = useState('');
+  const saved = manifest?.actions ?? [];
+  const changed =
+    description !== (manifest?.description ?? '') ||
+    testMode !== (manifest?.test_mode ?? false) ||
+    actions.map((action) => action.name + action.label).join() !==
+      saved.map((action) => action.name + action.label).join();
+  useDraft(changed || !!name || !!label, onDraft);
 
   const add = () => {
     setActions([...actions, { name, label: label.trim(), context: 'message' }]);
@@ -249,10 +265,11 @@ function Manifest({ app, manifest, onManifest, onDone, requests }: PartProps) {
   );
 }
 
-function Transfer({ app, onDone, requests }: PartProps) {
+function Transfer({ app, onDone, onDraft, requests }: PartProps) {
   const { busy, setNotice, isCurrent, run } = requests;
   const { t } = useTranslation('settings');
   const [recipient, setRecipient] = useState('');
+  useDraft(!!recipient, onDraft);
   const send = () =>
     run(t('applications.transferError'), async () => {
       const res = await requestApplicationTransfer(app.id, recipient.trim(), isCurrent);
@@ -282,7 +299,14 @@ function Transfer({ app, onDone, requests }: PartProps) {
   );
 }
 
-function Remove({ app, name, onRemoved, reload, requests }: ApplicationProps & { name: string }) {
+function Remove({
+  app,
+  name,
+  onRemoved,
+  onDraft,
+  reload,
+  requests,
+}: ApplicationProps & { name: string }) {
   const { busy, setProblem, setNotice, isCurrent, run } = requests;
   const { t } = useTranslation('settings');
   const confirm = useConfirm();
@@ -291,6 +315,7 @@ function Remove({ app, name, onRemoved, reload, requests }: ApplicationProps & {
   const [code, setCode] = useState('');
   const [typed, setTyped] = useState('');
   const [consent, setConsent] = useState(false);
+  useDraft(!!password || !!code || !!typed || consent, onDraft);
 
   const remove = async () => {
     const sure = await confirm({

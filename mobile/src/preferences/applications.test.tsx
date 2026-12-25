@@ -77,6 +77,8 @@ test('test mode and actions are saved, and a saved action can be tried', async (
   await type('app-action-name', 'SOR');
   await press('app-action-add');
   expect(screen.queryByTestId('app-test-sor')).toBeNull();
+  await act(async () => navigation.goBack());
+  await press('confirm-no');
   await press('app-manifest-save');
   expect(await screen.findByTestId('apps-notice')).toBeTruthy();
   expect(body('PUT', '/bots/b1/manifest')).toEqual({
@@ -150,15 +152,18 @@ test('a bot handed over by someone is accepted with a new token', async () => {
     token: 'taze',
   };
   await openApplications();
-  server.answers['GET /application-transfer-requests'] = { requests: [] };
+  // Taking over worked; only the list could not be loaded afterwards.
+  server.answers['GET /bots'] = () => [500, 'down'];
   await press('transfer-accept-r1');
   expect(await screen.findByText('taze')).toBeTruthy();
   expect(screen.queryByTestId('transfer-accept-r1')).toBeNull();
+  expect(screen.getByTestId('apps-notice')).toHaveTextContent(/Sahiplik kabul edildi/);
+  expect(screen.getByTestId('apps-problem')).toHaveTextContent(/listesi alınamadı/);
 });
 
 test('a list that could not be loaded is not shown as empty', async () => {
   server.answers['GET /bots'] = () => [500, 'down'];
   await openApplications();
   expect(screen.getByTestId('apps-problem')).toBeTruthy();
-  expect(screen.queryByText('You do not own any applications.')).toBeNull();
+  expect(screen.queryByText('Sahip olduğun uygulama yok.')).toBeNull();
 });

@@ -9,7 +9,8 @@ export function Diagnostics() {
   const { t } = useTranslation('phone');
   const { busy, problem, notice, setNotice, isCurrent, run } = useRequests();
   const [description, setDescription] = useState('');
-  useUnsaved(!!description.trim());
+  const length = description.trim().length;
+  useUnsaved(length > 0);
 
   const report = () =>
     run(t('preferences.diagnosticsSendFailed'), async () => {
@@ -50,6 +51,8 @@ export function Diagnostics() {
         <Button
           title={t('preferences.diagnosticsSend')}
           busy={busy}
+          // The server refuses less; without any text the report says so itself.
+          disabled={length > 0 && length < 10}
           onPress={() => void report()}
           testID="diagnostics-send"
         />

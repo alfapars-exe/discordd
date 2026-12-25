@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { getAuthGeneration } from '../../../client/src/api/client';
 import { useConfirm } from '../../../client/src/hooks/useConfirm';
 import { useAuthStore } from '../../../client/src/stores/authStore';
+import { useToastStore } from '../../../client/src/stores/toastStore';
 
 /** The requests of one page: one at a time, and only for the account that opened the page. */
 export function useRequests() {
@@ -14,8 +15,8 @@ export function useRequests() {
   const open = useRef(false);
   const running = useRef(false);
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState('');
-  const [notice, setNotice] = useState('');
+  const [problem, showProblem] = useState('');
+  const [notice, showNotice] = useState('');
   useEffect(() => {
     open.current = true;
     return () => {
@@ -29,13 +30,23 @@ export function useRequests() {
     getAuthGeneration() === owner.generation &&
     useAuthStore.getState().user?.id === owner.id;
 
+  // Also as a toast: the button may be far below the place where the page says it.
+  const setProblem = (text: string) => {
+    showProblem(text);
+    useToastStore.getState().addToast('error', text);
+  };
+  const setNotice = (text: string) => {
+    showNotice(text);
+    useToastStore.getState().addToast('success', text);
+  };
+
   /** `work` throws when it failed; `failure` is then shown. */
   const run = async (failure: string, work: () => Promise<void>) => {
     if (running.current || !isCurrent()) return;
     running.current = true;
     setBusy(true);
-    setProblem('');
-    setNotice('');
+    showProblem('');
+    showNotice('');
     try {
       await work();
     } catch {

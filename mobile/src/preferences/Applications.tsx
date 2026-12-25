@@ -22,7 +22,7 @@ import { useRequests, useUnsaved } from './requests';
 export function Applications() {
   const { t } = useTranslation('settings');
   const requests = useRequests();
-  const { busy, problem, notice, setNotice, isCurrent, run } = requests;
+  const { busy, problem, setProblem, notice, setNotice, isCurrent, run } = requests;
   const [owned, setOwned] = useState<ApplicationIdentity[]>();
   const [manifests, setManifests] = useState<ApplicationManifest[]>([]);
   const [incoming, setIncoming] = useState<ApplicationTransferRequest[]>();
@@ -30,7 +30,8 @@ export function Applications() {
   const [username, setUsername] = useState('');
   const [name, setName] = useState('');
   const [token, setToken] = useState('');
-  useUnsaved(!!token || !!username || !!name);
+  const [draft, setDraft] = useState(false);
+  useUnsaved(!!token || !!username || !!name || draft);
 
   const load = async () => {
     const [bots, transfers, actions] = await Promise.all([
@@ -70,7 +71,9 @@ export function Applications() {
       setNotice(t(accept ? 'applications.transferAccepted' : 'applications.transferDeclined'));
       if (accept) {
         setToken(data.token!);
-        await load();
+        await load().catch(() => {
+          if (isCurrent()) setProblem(t('applications.loadError'));
+        });
       }
     });
 
@@ -83,29 +86,35 @@ export function Applications() {
         </Note>
       )}
       {!!notice && <Note testID="apps-notice">{notice}</Note>}
-      {!!token && <Token token={token} onSaved={() => setToken('')} />}
 
-      <Heading>{t('applications.owned')}</Heading>
-      {owned?.length === 0 && <Note>{t('applications.empty')}</Note>}
-      {owned?.map((app) => (
-        <Application
-          key={app.id}
-          app={app}
-          manifest={manifests.find((m) => m.application_id === app.id)}
-          open={openId === app.id}
-          onToggle={() => setOpenId(openId === app.id ? undefined : app.id)}
-          onChanged={(changed) =>
-            setOwned((all) => all?.map((other) => (other.id === app.id ? changed : other)))
-          }
-          onManifest={(saved) =>
-            setManifests((all) => [...all.filter((m) => m.application_id !== app.id), saved])
-          }
-          onRemoved={() => setOwned((all) => all?.filter(({ id }) => id !== app.id))}
-          reload={load}
-          requests={requests}
+      <Heading>{t('applications.create')}</Heading>
+      <Form>
+        <Field
+          label={t('applications.username')}
+          value={username}
+          onChangeText={setUsername}
+          maxLength={32}
+          autoCapitalize="none"
+          autoCorrect={false}
+          editable={!busy}
+          testID="app-username"
         />
-      ))}
-
+        <Field
+          label={t('applications.displayName')}
+          value={name}
+          onChangeText={setName}
+          maxLength={32}
+          editable={!busy}
+          testID="app-name"
+        />
+        <Button
+          title={t('applications.create')}
+          disabled={busy || !!token || username.trim().length < 3 || !name.trim()}
+          onPress={() => void create()}
+          testID="app-create"
+        />
+      </Form>
+      {!!token && <Token token={token} onSaved={() => setToken('')} />}
       <Heading>{t('applications.incoming')}</Heading>
       {incoming?.length === 0 && <Note>{t('applications.noIncoming')}</Note>}
       {incoming?.map((request) => (
@@ -135,32 +144,29 @@ export function Applications() {
         </Fragment>
       ))}
 
-      <Heading>{t('applications.create')}</Heading>
+      <Heading>{t('applications.owned')}</Heading>
+      {owned?.length === 0 && <Note>{t('applications.empty')}</Note>}
+      {owned?.map((app) => (
+        <Application
+          key={app.id}
+          app={app}
+          manifest={manifests.find((m) => m.application_id === app.id)}
+          open={openId === app.id}
+          onToggle={() => setOpenId(openId === app.id ? undefined : app.id)}
+          onChanged={(changed) =>
+            setOwned((all) => all?.map((other) => (other.id === app.id ? changed : other)))
+          }
+          onManifest={(saved) =>
+            setManifests((all) => [...all.filter((m) => m.application_id !== app.id), saved])
+          }
+          onRemoved={() => setOwned((all) => all?.filter(({ id }) => id !== app.id))}
+          onDraft={setDraft}
+          reload={load}
+          requests={requests}
+        />
+      ))}
+
       <Form>
-        <Field
-          label={t('applications.username')}
-          value={username}
-          onChangeText={setUsername}
-          maxLength={32}
-          autoCapitalize="none"
-          autoCorrect={false}
-          editable={!busy}
-          testID="app-username"
-        />
-        <Field
-          label={t('applications.displayName')}
-          value={name}
-          onChangeText={setName}
-          maxLength={32}
-          editable={!busy}
-          testID="app-name"
-        />
-        <Button
-          title={t('applications.create')}
-          disabled={busy || !!token || username.trim().length < 3 || !name.trim()}
-          onPress={() => void create()}
-          testID="app-create"
-        />
         <Button
           title={t('applications.refresh')}
           kind="plain"
