@@ -49,6 +49,19 @@
     "allow-set-registered-game-sharing",
     "allow-set-registered-game-overlay",
     "allow-sync-game-join-context",
-    "allow-launch-cs2-game-join"
+    "allow-launch-cs2-game-join",
+    "allow-open-display-capture",
+    "allow-update-display-capture",
+    "allow-stop-display-capture",
+    "allow-refresh-screen-picker",
+    "allow-answer-screen-picker",
+    "allow-get-desktop-sources",
+    "allow-reserve-system-capture",
+    "allow-start-system-capture",
+    "allow-wait-system-capture",
+    "allow-stop-system-capture",
+    "allow-get-system-capture-status",
+    "allow-start-system-capture-diagnostic",
+    "allow-stop-system-capture-diagnostic"
   ]
 }

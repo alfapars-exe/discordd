@@ -47,6 +47,19 @@ const COMMANDS: &[&str] = &[
     "set_registered_game_overlay",
     "sync_game_join_context",
     "launch_cs2_game_join",
+    "open_display_capture",
+    "update_display_capture",
+    "stop_display_capture",
+    "refresh_screen_picker",
+    "answer_screen_picker",
+    "get_desktop_sources",
+    "reserve_system_capture",
+    "start_system_capture",
+    "wait_system_capture",
+    "stop_system_capture",
+    "get_system_capture_status",
+    "start_system_capture_diagnostic",
+    "stop_system_capture_diagnostic",
 ];
 
 fn main() {
