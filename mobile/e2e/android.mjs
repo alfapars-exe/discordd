@@ -253,7 +253,7 @@ try {
   if (secret.length !== 7 || /ifreli|gizli|kapal|Yeniden/.test(JSON.stringify(stored))) {
     throw new Error(`the server holds ${secret.length} encrypted messages, or can read one`);
   }
-  const files = secret.flatMap((m) => m.attachments);
+  const files = secret.flatMap((m) => m.attachments ?? []);
   if (files.length !== 2) throw new Error(`the server holds ${files.length} files`);
   for (const { file_url: url } of files) {
     const response = await fetch(new URL(url, API), {

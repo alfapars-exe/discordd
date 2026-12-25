@@ -19,6 +19,7 @@ import { Page } from '../../ui/Screen';
 import { Sheet } from '../../ui/Sheet';
 import { useLoad, useOwner, useTask } from '../hooks';
 import { ExactField, Form, Loaded, Note, Proof } from '../parts';
+import { contains } from '../../client/contains';
 
 const nameOf = (member: MemberWithRoles) => member.display_name || member.username;
 
@@ -175,11 +176,8 @@ function Members({
 }) {
   const { t } = useTranslation(['settings', 'common']);
   const [query, setQuery] = useState('');
-  const words = query.trim().toLocaleLowerCase();
   const found = members.filter((member) =>
-    `${member.display_name ?? ''} ${member.username} ${member.id}`
-      .toLocaleLowerCase()
-      .includes(words),
+    contains(`${member.display_name ?? ''} ${member.username} ${member.id}`, query),
   );
   return (
     <>

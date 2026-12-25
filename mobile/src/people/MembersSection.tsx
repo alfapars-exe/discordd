@@ -44,6 +44,7 @@ export function MembersSection({ serverId }: { serverId: string }) {
             id={member.id}
             name={memberName(member)}
             avatarUrl={member.avatar_url}
+            animatedUrl={member.avatar_animated_url}
             detail={member.roles.map(({ name }) => name).join(', ') || t('memberNoRoles')}
             onPress={() => navigation.navigate('Profile', { userId: member.id, serverId })}
             testID={`member-${member.id}`}

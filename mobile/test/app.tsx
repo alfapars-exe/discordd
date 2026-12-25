@@ -16,6 +16,7 @@ export const user = {
   display_name: 'Ada',
   avatar_url: null,
   status: 'online',
+  has_seen_welcome: true,
 };
 export const channel = { id: 'c1', name: 'genel', type: 'text', category_id: null, position: 0 };
 export const message = (id: string, content: string) => ({
@@ -127,6 +128,8 @@ export async function openChannel() {
 
 export class Socket {
   static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
   static last: Socket;
   readonly sent: string[] = [];
   readyState = 1;

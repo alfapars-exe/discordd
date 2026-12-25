@@ -10,6 +10,7 @@ import { SelectRow } from '../ui/inputs';
 import { useAccountChoice } from './account';
 import { useChoices } from './choices';
 import { Form, Note, SyncStatus } from './parts';
+import { contains } from '../client/contains';
 
 type Media = 'show' | 'blur' | 'block';
 type MediaChoices = { friendDMs?: Media; otherDMs?: Media; channels?: Media };
@@ -42,8 +43,6 @@ const consents = [
 ] as const;
 
 const usePrivacy = () => useChoices<PrivacyChoices>('privacy');
-const contains = (text: string, part: string) =>
-  text.toLocaleLowerCase().includes(part.trim().toLocaleLowerCase());
 
 export function Privacy() {
   const { t } = useTranslation('settings');

@@ -19,6 +19,7 @@ import { Icon } from '../ui/Icon';
 import { radius, space, target, type, themed } from '../ui/theme';
 import { CategoryMenu, ChannelMenu } from './ChannelMenu';
 import { ChannelRow, useVoicePeople } from './ChannelRow';
+import { QuickSwitcher } from './QuickSwitcher';
 import { ServerMenu } from './ServerMenu';
 import { usePermission } from './shared';
 
@@ -32,6 +33,7 @@ export function ChannelsScreen() {
   const serverId = useServerStore((s) => s.activeServerId) ?? '';
   const server = servers.find((s) => s.id === serverId);
   const [menu, setMenu] = useState(false);
+  const [finding, setFinding] = useState(false);
   useAskedEvents();
 
   const choose = (id: string) => useServerStore.getState().setActiveServer(id);
@@ -44,6 +46,14 @@ export function ChannelsScreen() {
             data={servers}
             keyExtractor={(s) => s.id}
             contentContainerStyle={styles.railList}
+            ListHeaderComponent={
+              <IconButton
+                icon="search"
+                label={t('common:quickSwitcher')}
+                onPress={() => setFinding(true)}
+                testID="quick-switcher"
+              />
+            }
             renderItem={({ item }) => (
               <RailServer
                 server={item}
@@ -64,6 +74,7 @@ export function ChannelsScreen() {
               />
             }
           />
+          <QuickSwitcher open={finding} onClose={() => setFinding(false)} />
         </View>
         <View style={styles.list}>
           {server ? (

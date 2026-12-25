@@ -8,6 +8,7 @@ import { formatDateTime } from '../../../client/src/utils/dateFormat';
 import { Button, Heading, Row } from '../ui/controls';
 import { useTask } from './hooks';
 import { Form, Note } from './parts';
+import { RecoveryPassword } from './Recovery';
 
 export function Encryption() {
   const { t } = useTranslation('e2ee');
@@ -22,7 +23,7 @@ export function Encryption() {
         {!ready && <Note>{t('setupRequired')}</Note>}
       </Form>
       {ready && <Fingerprint />}
-      {/* Recovery password, restoring and moving to another device belong here. */}
+      {ready && <RecoveryPassword />}
       {ready && <Devices />}
     </>
   );

@@ -1,4 +1,5 @@
 import { Permissions } from '../../../client/src/utils/permissions';
+import { SoundboardAdmin } from '../voice/soundboard';
 import { ApplicationsSection } from './ApplicationsSection';
 import { ChannelsSection } from './ChannelSettings';
 import { EntranceSection } from './EntranceSection';
@@ -60,6 +61,14 @@ export const serverSections: ServerSection[] = [
     icon: 'bookmark',
     component: StickersSection,
     useAllowed: useManager,
+  },
+  {
+    id: 'soundboard',
+    title: 'soundboard:soundboard',
+    group,
+    icon: 'speaker',
+    component: SoundboardAdmin,
+    useAllowed: allowedWith(Permissions.ManageSoundboard),
   },
   {
     id: 'entrance-sounds',

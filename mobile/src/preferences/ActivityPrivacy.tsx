@@ -7,6 +7,7 @@ import { Button, Field, Heading, SwitchRow } from '../ui/controls';
 import { SelectRow } from '../ui/inputs';
 import { useChoices } from './choices';
 import { Form, Note, Related, SyncStatus } from './parts';
+import { contains } from '../client/contains';
 
 type Overrides = Record<string, boolean>;
 type ActivityChoices = {
@@ -90,8 +91,7 @@ function Servers() {
     if (!tooMany) change({ gameActivityServerOverrides: changed });
   };
 
-  const needle = search.trim().toLocaleLowerCase();
-  const shown = servers.filter(({ name }) => name.toLocaleLowerCase().includes(needle));
+  const shown = servers.filter(({ name }) => contains(name, search));
   if (sort === 'name') {
     shown.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   }

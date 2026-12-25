@@ -7,11 +7,14 @@ import { useTranslation } from 'react-i18next';
 import '../../client/src/i18n';
 import '../../client/src/bootstrapPreferences';
 import { usePreferencesSync } from '../../client/src/hooks/usePreferencesSync';
+import { useReducedMotion } from '../../client/src/hooks/useReducedMotion';
 import { useAuthStore } from '../../client/src/stores/authStore';
 import { initAppLifecycle } from './client/nativePlugins';
 import { SessionProvider } from './Session';
 import { LoginScreen } from './account/LoginScreen';
+import { RecoveryPrompt } from './account/Recovery';
 import { accountPages } from './account/routes';
+import { Welcome } from './account/Welcome';
 import { adminPages } from './admin/routes';
 import { chatPages } from './chat/routes';
 import { dmPages } from './dm/routes';
@@ -86,6 +89,7 @@ function Starting() {
 
 function Session() {
   const theme = useTheme();
+  const still = useReducedMotion();
   const base = theme.light ? DefaultTheme : DarkTheme;
   const colors = {
     ...base,
@@ -103,13 +107,15 @@ function Session() {
     <SessionProvider>
       <VoiceLayer>
         <NavigationContainer ref={navigation} theme={colors} onStateChange={followPages}>
-          <Stack.Navigator>
+          <Stack.Navigator screenOptions={{ animation: still ? 'none' : 'default' }}>
             <Stack.Screen name="Tabs" component={Tabs} options={{ headerShown: false }} />
             {pages.map((page) => (
               <Stack.Screen key={page.name} {...page} />
             ))}
           </Stack.Navigator>
         </NavigationContainer>
+        <Welcome />
+        <RecoveryPrompt />
       </VoiceLayer>
     </SessionProvider>
   );

@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, Text } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useReducedMotion } from '../../../client/src/hooks/useReducedMotion';
 import { radius, space, type, themed } from './theme';
 
 type Props = { open: boolean; onClose: () => void; title?: string; children: ReactNode };
@@ -11,8 +12,14 @@ export function Sheet({ open, onClose, title, children }: Props) {
   const styles = useStyles();
   const { t } = useTranslation('common');
   const insets = useSafeAreaInsets();
+  const still = useReducedMotion();
   return (
-    <Modal visible={open} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal
+      visible={open}
+      transparent
+      animationType={still ? 'none' : 'slide'}
+      onRequestClose={onClose}
+    >
       <KeyboardAvoidingView
         style={styles.fill}
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}

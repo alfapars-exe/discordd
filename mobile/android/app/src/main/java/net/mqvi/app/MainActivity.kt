@@ -17,4 +17,9 @@ class MainActivity : ReactActivity() {
    */
   override fun createReactActivityDelegate(): ReactActivityDelegate =
       DefaultReactActivityDelegate(this, mainComponentName)
+
+  /** Back on the first page leaves the app running, in every Android version, as a call may be on. */
+  override fun invokeDefaultOnBackPressed() {
+    moveTaskToBack(true)
+  }
 }

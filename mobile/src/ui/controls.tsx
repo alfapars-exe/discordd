@@ -8,6 +8,7 @@ import {
   View,
   type TextInputProps,
 } from 'react-native';
+import { useAccessibilityStore } from '../../../client/src/stores/accessibilityStore';
 import { Icon, type IconName } from './Icon';
 import { radius, space, target, themed, useTheme } from './theme';
 
@@ -175,12 +176,18 @@ type SwitchRowProps = {
 export function SwitchRow({ title, detail, value, onChange, disabled, testID }: SwitchRowProps) {
   const styles = useStyles();
   const theme = useTheme();
+  const signs = useAccessibilityStore((s) => s.showSwitchIndicators);
   return (
     <View style={styles.row}>
       <View style={styles.grow}>
         <Text style={styles.rowTitle}>{title}</Text>
         {!!detail && <Text style={styles.detail}>{detail}</Text>}
       </View>
+      {signs && (
+        <Text accessibilityElementsHidden importantForAccessibility="no" style={styles.rowTitle}>
+          {value ? '✓' : '✕'}
+        </Text>
+      )}
       <Switch
         accessibilityLabel={title}
         disabled={disabled}
