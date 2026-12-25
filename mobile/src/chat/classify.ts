@@ -1,28 +1,39 @@
 /**
- * Looks at the pictures of a message on the phone, as the web does in the
- * browser (hooks/useLocalMediaAnalysis.ts): the same models and thresholds.
+ * Looks at the pictures and short videos of a message on the phone, as the web does in the
+ * browser (hooks/useLocalMediaAnalysis.ts): the same models, thresholds and frames.
  * Whatever cannot be looked at stays unclassified, so it stays hidden.
  */
 import { useEffect, useState } from 'react';
+import { Platform } from 'react-native';
 import BlobUtil from 'react-native-blob-util';
 import { getAuthGeneration } from '../../../client/src/api/client';
 import type { LocalMediaInput } from '../../../client/src/hooks/useLocalMediaAnalysis';
 import { aggregateMediaAnalysis } from '../../../client/src/media/aggregateMediaAnalysis';
 import { interpretDisturbingProbabilities } from '../../../client/src/media/disturbingModelContract';
+import {
+  LOCAL_VIDEO_ANALYSIS_TIMEOUT_MS,
+  localVideoMime,
+  videoSampleTimestamps,
+} from '../../../client/src/media/localVideoSampling';
 import { acquireMediaAnalysisSlot } from '../../../client/src/media/mediaAnalysisSlots';
 import {
   MEDIA_MODEL,
   sexualVerdict,
   type MediaAnalysis,
 } from '../../../client/src/media/mediaClassifierContract';
-import { isSupportedStaticImage } from '../../../client/src/media/mediaInputSafety';
+import {
+  inspectAnimatedRaster,
+  isSupportedStaticImage,
+  MAX_MEDIA_PIXELS,
+  sampleFrameIndexes,
+} from '../../../client/src/media/mediaInputSafety';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useE2EEStore } from '../../../client/src/stores/e2eeStore';
 import { resolveAssetUrl, SERVER_URL } from '../../../client/src/utils/constants';
 import { download } from '../client/assets';
 import { decryptFile } from '../client/crypto/fileEncryption';
 import { pathOfFile, pickedFile, uriOf } from '../client/files';
-import Classifier from './NativeClassifier';
+import Classifier, { type Answer } from './NativeClassifier';
 
 export type { LocalMediaInput };
 export type AnalysisStatus = 'none' | 'loading' | 'ready' | 'error';
@@ -32,7 +43,14 @@ const TIME = 45_000;
 /** Remembered while the app runs, for rows that scroll out of sight and back. */
 const known = new Map<string, MediaAnalysis>();
 
-/** A still picture on the account's own server; nothing else is ever fetched to look at it. */
+/** What this phone can decode: Android has no exact frames of an animation, iOS no WebM. */
+const canDecode = (mime: string) =>
+  /^image\/(png|jpeg|webp|bmp)$/.test(mime) ||
+  (Platform.OS === 'ios'
+    ? mime === 'image/gif' || localVideoMime(mime) === 'video/mp4'
+    : !!localVideoMime(mime));
+
+/** Something on the account's own server; nothing else is ever fetched to look at it. */
 function canLookAt({ url, mimeType, size, fileMeta }: LocalMediaInput): boolean {
   const server = SERVER_URL.replace(/\/+$/, '');
   const address = resolveAssetUrl(url);
@@ -40,18 +58,21 @@ function canLookAt({ url, mimeType, size, fileMeta }: LocalMediaInput): boolean 
     address.startsWith(`${server}/`) &&
     /^\/(api\/)?uploads\/[^?#\\]+$/.test(address.slice(server.length)) &&
     !/(^|\/)(\.|%2e)+(\/|$)/i.test(address.slice(server.length)) &&
-    /^image\/(png|jpeg|webp|bmp)$/.test(fileMeta?.mimeType ?? mimeType) &&
+    canDecode(fileMeta?.mimeType ?? mimeType) &&
     Number(size ?? 0) <= LIMIT + (fileMeta ? 16 : 0) &&
     Number(fileMeta?.originalSize ?? 0) <= LIMIT
   );
 }
 
 async function fetched({ url, mimeType, fileMeta }: LocalMediaInput, signal: AbortSignal) {
+  const mime = fileMeta?.mimeType ?? mimeType;
   if (fileMeta) {
     const file = await decryptFile(url, fileMeta, { signal, maxBytes: LIMIT + 16 });
-    return { path: await pathOfFile(file), mime: fileMeta.mimeType };
+    return { path: await pathOfFile(file), mime };
   }
-  return { path: await download(url, 'picture', { signal, maxBytes: LIMIT }), mime: mimeType };
+  // An iPhone tells the format of a video by the name of its file.
+  const name = localVideoMime(mime)?.replace('/', '.') ?? 'picture';
+  return { path: await download(url, name, { signal, maxBytes: LIMIT }), mime };
 }
 
 async function lookAt(input: LocalMediaInput, signal: AbortSignal): Promise<MediaAnalysis> {
@@ -59,22 +80,73 @@ async function lookAt(input: LocalMediaInput, signal: AbortSignal): Promise<Medi
   try {
     // One byte more than allowed, to see that there is no more.
     const content = await pickedFile(uriOf(path), { size: LIMIT + 1 }).arrayBuffer();
-    if (content.byteLength > LIMIT || !isSupportedStaticImage(new Uint8Array(content), mime)) {
-      throw new Error('media_unsupported');
-    }
+    if (content.byteLength > LIMIT) throw new Error('media_unsupported');
     if (signal.aborted) throw new Error('media_analysis_cancelled');
-    const { sexual, disturbing } = await Classifier!.classify(path);
-    return {
-      model: MEDIA_MODEL.id,
-      sexual: sexualVerdict(sexual),
-      sexualProbability: sexual,
-      ...disturbingPart(disturbing),
+    if (localVideoMime(mime)) return await lookAtVideo(path, signal);
+    const bytes = new Uint8Array(content);
+    if (isSupportedStaticImage(bytes, mime)) return verdict(await Classifier!.classify(path));
+    const animation = Platform.OS === 'ios' && inspectAnimatedRaster(bytes, mime);
+    if (!animation) throw new Error('media_unsupported');
+    const { frameCount, width, height } = animation;
+    const indexes = sampleFrameIndexes(frameCount);
+    const analysis = await lookAtFrames(indexes, signal, Date.now(), (index) =>
+      Classifier!.classifyFrame(path, index, frameCount, width, height),
+    );
+    const sampledFrameCount = indexes.length;
+    analysis.frameSampling = {
+      sampledFrameCount,
+      totalFrameCount: frameCount,
+      attachmentCount: 1,
     };
+    return analysis;
   } finally {
     // The file lies alone in a folder of its own.
     await BlobUtil.fs.unlink(path.slice(0, path.lastIndexOf('/'))).catch(() => {});
   }
 }
+
+async function lookAtVideo(path: string, signal: AbortSignal): Promise<MediaAnalysis> {
+  const start = Date.now();
+  const { duration, width, height } = await Classifier!.videoInfo(path);
+  const times = videoSampleTimestamps(duration);
+  if (times.length < 2 || !(width >= 1 && height >= 1 && width * height <= MAX_MEDIA_PIXELS)) {
+    throw new Error('media_dimensions');
+  }
+  const analysis = await lookAtFrames(times, signal, start, (seconds) =>
+    Classifier!.classifyVideoFrame(path, seconds, width, height),
+  );
+  analysis.videoSampling = {
+    sampledFrameCount: times.length,
+    durationSeconds: duration,
+    attachmentCount: 1,
+  };
+  return analysis;
+}
+
+/** The caller notes how much was sampled; for that, `analyse` takes back what was cleared. */
+async function lookAtFrames(
+  places: number[],
+  signal: AbortSignal,
+  start: number,
+  look: (place: number) => Promise<Answer>,
+): Promise<MediaAnalysis> {
+  const results: MediaAnalysis[] = [];
+  for (const place of places) {
+    if (signal.aborted) throw new Error('media_analysis_cancelled');
+    results.push(verdict(await look(place)));
+    if (Date.now() - start >= LOCAL_VIDEO_ANALYSIS_TIMEOUT_MS) {
+      throw new Error('media_analysis_timeout');
+    }
+  }
+  return aggregateMediaAnalysis(results);
+}
+
+const verdict = ({ sexual, disturbing }: Answer): MediaAnalysis => ({
+  model: MEDIA_MODEL.id,
+  sexual: sexualVerdict(sexual),
+  sexualProbability: sexual,
+  ...disturbingPart(disturbing),
+});
 
 function disturbingPart(
   values: number[],
