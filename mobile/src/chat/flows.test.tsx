@@ -1,3 +1,4 @@
+import { Platform } from 'react-native';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { useChannelStore } from '../../../client/src/stores/channelStore';
 import { useComposerDraftStore } from '../../../client/src/stores/composerDraftStore';
@@ -53,7 +54,10 @@ const type = async (text: string) => {
   await fireEvent.changeText(screen.getByTestId('composer'), text);
 };
 
-afterEach(() => useComposerDraftStore.setState({ drafts: {} }));
+afterEach(() => {
+  useComposerDraftStore.setState({ drafts: {} });
+  jest.restoreAllMocks();
+});
 
 test('a message is forwarded to another channel; a refusal says so and stays open', async () => {
   await open(byBora('m2', 'haber'));
@@ -318,6 +322,7 @@ test('the pictures of a message open as a gallery, a video plays in its place', 
   await fireEvent.press(await screen.findByTestId('picture-bir.png'));
   expect(await screen.findByTestId('viewer')).toBeTruthy();
   await fireEvent.press(await screen.findByTestId('viewer-next'));
+  jest.replaceProperty(Platform, 'OS', 'android');
   await fireEvent.press(screen.getByTestId('viewer-menu'));
   await fireEvent.press(await screen.findByTestId('viewer-forward'));
   expect(await screen.findByTestId('forward')).toBeTruthy();

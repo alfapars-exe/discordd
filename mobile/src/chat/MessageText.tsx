@@ -206,7 +206,8 @@ function Atom({ value, pictures, emojiSize, onLongPress }: Inline & { value: str
     ? !roleMark && members.find((one) => one.id === id)
     : !role && members.find((one) => one.username.toLowerCase() === word);
   if (!id && !role && !member) return value;
-  const color = look.color(role ? role.color : member ? getHighestRoleColor(member) : undefined);
+  const own = role ? role.color : member ? getHighestRoleColor(member) : undefined;
+  const color = look.roleColorMode === 'names' ? look.color(own) : undefined;
   const name = role
     ? role.name
     : member

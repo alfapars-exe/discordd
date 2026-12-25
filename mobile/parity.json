@@ -532,7 +532,8 @@
       "done": "preferences/chatLook.test.tsx: messages of channels and private conversations have the chosen text size"
     },
     "p7.underline-links": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: links in the text and on cards are underlined when that is chosen"
     },
     "p7.display-name-styles": {
       "area": "preferences",
@@ -570,7 +571,8 @@
       "done": "ui/theme.test.tsx: what is on screen follows the theme, contrast and saturation"
     },
     "p7.role-colors": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: names, mentions and shields have the colour of a role only when names may"
     },
     "p7.official-messages": {
       "area": "preferences",
@@ -593,14 +595,16 @@
       "done": "ui/shell.test.tsx: notices stay at least as long as chosen, and longer ones are not cut short"
     },
     "p7.gif-playback": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: GIFs wait for a tap in messages and in the viewer unless they may play"
     },
     "p7.emoji-animation": {
       "area": "preferences",
       "done": "preferences/chatLook.test.tsx: moving emoji stand still in messages and reactions when that is chosen"
     },
     "p7.sticker-animation": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: a sticker moves always, when touched or never"
     },
     "p7.speech-rate": {
       "area": "preferences",
@@ -618,7 +622,8 @@
       "done": "preferences/look.test.tsx: the language changes only once the server has taken it"
     },
     "p7.time-format": {
-      "area": "preferences"
+      "area": "preferences",
+      "done": "chat/look.test.tsx: times of messages and of found ones follow the chosen clock"
     },
     "p8.autostart": {
       "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."

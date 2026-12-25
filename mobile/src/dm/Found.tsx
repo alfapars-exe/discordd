@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
+import { useTimeFormatStore } from '../../../client/src/stores/timeFormatStore';
+import { formatFullDateTime } from '../../../client/src/utils/dateFormat';
 import { Preview } from '../inbox/Preview';
 import { memberName } from '../people/names';
 import { Avatar } from '../ui/Avatar';
@@ -34,6 +36,7 @@ export function Found({
 }) {
   const styles = useStyles();
   const { t, i18n } = useTranslation('common');
+  useTimeFormatStore((s) => s.timeFormat); // read by the date helper
   const name = writer ? memberName(writer) : '?';
   const locked = message.encryption_version === 1 && message.content === null;
   const files = message.attachments?.map((file) => file.filename).join(', ');
@@ -50,10 +53,7 @@ export function Found({
           <Text style={styles.time}>
             <Text style={styles.name}>{name}</Text>
             {'  '}
-            {new Date(message.created_at).toLocaleString(i18n.language, {
-              dateStyle: 'medium',
-              timeStyle: 'short',
-            })}
+            {formatFullDateTime(message.created_at, i18n.language)}
           </Text>
           <Preview
             kind={kind}

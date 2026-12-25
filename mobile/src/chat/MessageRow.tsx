@@ -278,7 +278,7 @@ function Header({ message, spoken }: { message: ChatMessage; spoken: object }) {
           style={{ ...styles.author, ...named }}
         />
       </Text>
-      {role && <Icon name="shield" size={13} color={color} />}
+      {role && <Icon name="shield" size={13} color={named?.color} />}
       {badges.map((held) => held.badge && <BadgePill key={held.id} badge={held.badge} />)}
       {author.is_bot && <Text style={styles.bot}>BOT</Text>}
       {message.application_id && !serverId && message.application_id !== message.user_id && (
