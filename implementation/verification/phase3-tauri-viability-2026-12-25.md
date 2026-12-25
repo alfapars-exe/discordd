@@ -1,6 +1,6 @@
 # Phase 3: can the Windows shell move to Tauri?
 
-Trial shell: `spikes/tauri-viability`. Tauri 2.13.1, WebView2 159, Windows 11 26300,
+Trial shell: `spikes/tauri-viability` in commit b908dd82, removed since. Tauri 2.13.1, WebView2 159, Windows 11 26300,
 Ryzen 9 7950X3D, RTX 5080, 2560x1440 at 239 Hz. One run per figure unless stated.
 A full-screen game was open on this machine during at least the overlay runs, so
 frame rates and CPU are figures from a busy machine, not a quiet one.
