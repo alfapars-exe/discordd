@@ -11,6 +11,7 @@ function harness(packaged = true) {
   const sent: unknown[][] = [], tray: string[] = [], installed: boolean[][] = [];
   const timers = new Set<() => void>(), notifications: FakeNotification[] = [];
   let checks = 0, downloaded = 0;
+  const diagnostics: Array<{ msg: string; meta?: Record<string, unknown> }> = [];
   const network = { failed: false };
   const installation = { failed: false };
   const startup = { failed: false };
@@ -40,11 +41,12 @@ function harness(packaged = true) {
       if (name === "./update-installation") return { requestUpdateInstallation };
       if (name === "./runtime-updater") return { startRuntimeUpdater };
       if (name === "./window") return { getMainWindow: () => ({ webContents: { send: (...args: unknown[]) => { sent.push(args); } } }), setUpdateDownloaded: () => { downloaded++; } };
+      if (name === "./diagnostic-log") return { appendDiagnostic: (entry: { msg: string; meta?: Record<string, unknown> }) => { diagnostics.push(entry); } };
       if (name === "./tray") return { setTrayUpdateReady: (version: string) => { tray.push(version); } };
       throw new Error(`Unexpected updater dependency: ${name}`);
     },
   });
-  return { api: exports, updater, app, sent, tray, installed, timers, notifications, network, installation, startup, checks: () => checks, downloaded: () => downloaded };
+  return { api: exports, updater, app, sent, tray, installed, timers, notifications, diagnostics, network, installation, startup, checks: () => checks, downloaded: () => downloaded };
 }
 
 test("failed runtime setup allows retry without leaving an initialized marker", () => {
@@ -144,7 +146,7 @@ test("repeated notification clicks request installation only once", () => {
   h.updater.emit("update-downloaded", { version: "2.0.0" });
   h.notifications[0].emit("click");
   h.notifications[0].emit("click");
-  h.updater.emit("update-downloaded", { version: "2.0.0" });
+  h.updater.emit("update-downloaded", { version: "2.0.1" });
   h.notifications[1].emit("click");
   assert.deepEqual(h.installed, [[true, true]]);
 });
@@ -169,4 +171,27 @@ test("runtime events retain public channels and the poller performs another chec
   assert.deepEqual(h.sent, [["update-available", info], ["update-progress", progress], ["update-error", "offline"]]);
   for (const poll of h.timers) poll();
   assert.equal(h.checks(), 2);
+});
+
+test("cached downloads re-emitted by polling show and log each version once", () => {
+  const h = harness(); h.api.setupAutoUpdater();
+  for (let poll = 0; poll < 3; poll++) {
+    h.updater.emit("update-available", { version: "2.0.0" });
+    h.updater.emit("update-downloaded", { version: "2.0.0" });
+  }
+  assert.equal(h.notifications.length, 1);
+  assert.equal(h.tray.length, 3);
+  assert.equal(h.sent.length, 6);
+  assert.equal(h.downloaded(), 3);
+  assert.deepEqual(h.diagnostics.map(entry => entry.msg), ["update_available", "update_downloaded"]);
+  h.updater.emit("update-downloaded", { version: "2.0.1" });
+  assert.equal(h.notifications.length, 2);
+});
+
+test("updater errors are recorded without local paths", () => {
+  const h = harness(); h.api.setupAutoUpdater();
+  const secret = "C:/Users/someone/hichat-setup.exe";
+  h.updater.emit("error", Object.assign(new Error(`ENOENT ${secret}`), { code: "ENOENT" }));
+  assert.equal(h.diagnostics[0].msg, "update_error");
+  assert.ok(!JSON.stringify(h.diagnostics).includes(secret));
 });
