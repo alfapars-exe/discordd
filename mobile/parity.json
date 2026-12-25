@@ -136,10 +136,12 @@
       "done": "account/profile.test.tsx: chooses who sees the profile and hears of its changes"
     },
     "p2.persistent-call-identity": {
-      "area": "account"
+      "area": "account",
+      "done": "client/crypto/crypto.interop.test.ts: a changed identity is reported once and loses its verification"
     },
     "p2.recording": {
-      "area": "account"
+      "area": "account",
+      "done": "voice/clip.test.tsx: makes a clip of those who agree, plays it to its end or until stopped, and drops it"
     },
     "p3.sensitive-sexual": {
       "area": "preferences"
@@ -266,7 +268,7 @@
     },
     "p4.group-call": {
       "area": "voice",
-      "done": "voice/group/group.test.tsx: shows the own camera and shares the screen, and stops both"
+      "done": "voice/group/group.test.tsx: runs a whole call: joined by its button, with people, sound, camera, screen and an end"
     },
     "p4.invite-search": {
       "area": "servers",
@@ -688,7 +690,8 @@
       "done": "voice/room.test.tsx: push to talk lets go when the app leaves the screen"
     },
     "p9.camera-preview": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/settings/settings.test.tsx: previews the chosen camera, and opens nothing once the page was left"
     },
     "p9.camera-live-switch": {
       "area": "voice",
@@ -710,7 +713,8 @@
       "done": "voice/people.test.tsx: another quality reaches a running share and stays after a loss of the connection"
     },
     "p9.voice-effects": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/settings/settings.test.tsx: play and are tried as chosen, one by one and all together"
     },
     "p9.soundboard": {
       "area": "voice",
@@ -1114,7 +1118,8 @@
       "done": "voice/entrance/entrance.test.tsx: somebody’s clip is heard on entering, unless the listener turned that off"
     },
     "p9.entrance-server": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/entranceServer.test.tsx: turns entrance sounds on, limits their length and leaves out a channel"
     },
     "p9.entrance-mutes": {
       "area": "voice",
