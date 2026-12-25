@@ -180,6 +180,8 @@ async function accountChecks() {
     const [result, second, idle] = await page.run(`${REQUEST} ${fail}
       const idle = await electronAPI.cancelPerformanceTrace();
       const trace = electronAPI.capturePerformanceTrace();
+      // Two calls sent together may arrive in either order.
+      await new Promise((r) => setTimeout(r, 200));
       const second = await fail(electronAPI.capturePerformanceTrace());
       for (let i = 0; i < 8; i++) {
         await new Promise((r) => setTimeout(r, 200));

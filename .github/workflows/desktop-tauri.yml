@@ -46,3 +46,4 @@ jobs:
         run: |
           cargo build --locked
           node e2e/check.mjs
+          node e2e/account.mjs
