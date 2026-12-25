@@ -3,7 +3,8 @@ import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   type NotificationPreferences,
 } from '../../../client/src/utils/notificationPreferenceDefaults';
-import { Heading, SwitchRow } from '../ui/controls';
+import { previewNotificationSound } from '../../../client/src/utils/sounds';
+import { Heading, Row, SwitchRow } from '../ui/controls';
 import { SelectRow } from '../ui/inputs';
 import { NotificationDuration, SoundVolume, TextToSpeech } from './Accessibility';
 import { useChoices } from './choices';
@@ -78,6 +79,14 @@ export function Notifications() {
         disabled={chosen.muteAllSounds}
         onChange={(soundPack) => change({ soundPack })}
         testID="notify-soundPack"
+      />
+      <Row
+        title={t('acc.preview')}
+        detail={t('notifications.soundPack')}
+        icon="speaker"
+        disabled={chosen.muteAllSounds}
+        onPress={previewNotificationSound}
+        testID="notify-soundPack-preview"
       />
       <Note>{t('notifications.voiceEffectsDesc')}</Note>
       {voiceSounds.map(([field, name]) =>

@@ -5,6 +5,7 @@ import { message, openChannel, push, signIn, user } from '../../test/app';
 import { navigation } from '../navigation';
 import { openSettings, press, turn } from '../account/testHelp';
 import { changes, choose as pick, storePreferences } from './testing';
+import { useAuthStore } from '../../../client/src/stores/authStore';
 
 const wait = (ms: number) => act(async () => new Promise((done) => setTimeout(done, ms)));
 const tones = jest.spyOn(AudioContext.prototype, 'createOscillator');
@@ -71,6 +72,45 @@ test('a sound pack changes how messages sound, and stays chosen', async () => {
   const sentChoices = await changes();
   expect(sentChoices[0]).toMatchObject({ notifications: { soundPack: 'minimal' } });
 });
+
+test('each sound pack can be heard, and the choice is there again after signing in anew', async () => {
+  storePreferences({ notifications: { messageSound: false } });
+  await signIn();
+  await openSettings('notifications');
+  const heard = async () => {
+    notes();
+    await press('notify-soundPack-preview');
+    await wait(300);
+    return notes().map((note) => [note.type, note.frequency.value]);
+  };
+  // Heard on purpose, so also where messages make no sound.
+  expect(await heard()).toEqual([
+    ['sine', 900],
+    ['sine', 1000],
+  ]);
+  await pick('notify-soundPack', 'minimal');
+  expect(await heard()).toEqual([['sine', 760]]);
+  await pick('notify-soundPack', 'soft');
+  const soft = [
+    ['triangle', 720],
+    ['triangle', 720],
+  ];
+  expect(await heard()).toEqual(soft);
+  await turn('notify-muteAllSounds', true);
+  expect(await screen.findByTestId('notify-soundPack-preview')).toBeDisabled();
+  expect(await heard()).toEqual([]);
+  await turn('notify-muteAllSounds', false);
+
+  const kept = (await changes()).at(-1)!;
+  expect(kept).toMatchObject({ notifications: { soundPack: 'soft' } });
+  await act(() => useAuthStore.getState().logout({ localOnly: true }));
+  await screen.unmount();
+  localStorage.clear();
+  storePreferences(kept);
+  await signIn();
+  await openSettings('notifications');
+  await waitFor(async () => expect(await heard()).toEqual(soft));
+}, 15_000);
 
 test('a call rings as chosen until it is accepted or declined', async () => {
   await signIn();
