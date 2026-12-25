@@ -92,6 +92,14 @@ test('cuts an avatar, sends a GIF whole and refuses what is too large', async ()
   expect(await screen.findByText(/^Maksimum 8MB/)).toBeTruthy();
 
   await pick('me.png', 'PNG');
+  jest.mocked(ImageEditor.cropImage).mockRejectedValueOnce(new Error('no memory'));
+  await press('change-avatar');
+  await waitFor(() => expect(screen.getByTestId('crop-apply')).toBeEnabled());
+  await press('crop-apply');
+  await waitFor(() => expect(screen.queryByTestId('crop-area')).toBeNull());
+  expect(screen.getByText('Avatar yüklenirken hata oluştu')).toBeTruthy();
+
+  await pick('me.png', 'PNG');
   await press('change-avatar');
   const area = await screen.findByTestId('crop-area');
   await waitFor(() => expect(screen.getByTestId('crop-apply')).toBeEnabled());

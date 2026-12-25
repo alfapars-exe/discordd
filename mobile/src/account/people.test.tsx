@@ -22,6 +22,7 @@ test('unblocks someone, and keeps them listed while that fails', async () => {
   await openSettings('blocked-users');
   await press('unblock-u2');
   await waitFor(() => expect(sent('DELETE', '/users/u2/block')).toHaveLength(1));
+  expect(await screen.findByText('Engel kaldırılamadı.')).toBeTruthy();
   expect(screen.getByTestId('blocked-u2')).toBeTruthy();
   server.answers['DELETE /users/u2/block'] = () => {
     server.answers['GET /users/blocked'] = [];
@@ -43,11 +44,13 @@ test('finds an ignored person and stops ignoring only them', async () => {
   await type('search-ignored', 'B');
   expect(screen.queryByTestId('ignored-aa')).toBeNull();
   await press('unignore-bb');
+  expect(screen.queryByTestId('ignored-bb')).toBeNull();
   await waitFor(() => expect(sent('PATCH', '/users/me/preferences')).toHaveLength(1), {
     timeout: 3000,
   });
   expect(bodies('PATCH', '/users/me/preferences')[0].data.privacy.ignoredUsers).toEqual({
     aa: true,
+    bb: false,
   });
 });
 

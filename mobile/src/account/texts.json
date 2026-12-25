@@ -15,7 +15,8 @@
     "avatarRule": "En fazla 8 MB; JPG, PNG, WebP veya GIF.",
     "linkRule": "Bağlantı http:// veya https:// ile başlayan geçerli bir adres olmalı.",
     "linkLabelRule": "Bağlantıya bir ad ver.",
-    "cosmeticsNotLoaded": "Süsler yüklenemedi."
+    "cosmeticsNotLoaded": "Süsler yüklenemedi.",
+    "notUnblocked": "Engel kaldırılamadı."
   },
   "en": {
     "serverSilent": "The server is not responding. Try again in a few minutes.",
@@ -33,6 +34,7 @@
     "avatarRule": "At most 8 MB; JPG, PNG, WebP or GIF.",
     "linkRule": "The link must be a valid address that starts with http:// or https://.",
     "linkLabelRule": "Give the link a name.",
-    "cosmeticsNotLoaded": "Could not load the cosmetics."
+    "cosmeticsNotLoaded": "Could not load the cosmetics.",
+    "notUnblocked": "Could not unblock this person."
   }
 }

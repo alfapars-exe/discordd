@@ -5,9 +5,10 @@ import { useTranslation } from 'react-i18next';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useBlockedUsers } from '../../../client/src/hooks/useBlockedUsers';
 import { useBlockStore } from '../../../client/src/stores/blockStore';
+import { useToastStore } from '../../../client/src/stores/toastStore';
 import { Avatar } from '../ui/Avatar';
 import { Button, Heading, Row } from '../ui/controls';
-import { themed } from '../ui/theme';
+import { space, themed } from '../ui/theme';
 import { useTask } from './hooks';
 import { ExactField, Form, Note } from './parts';
 import { setPrivacy, usePrivacy } from './privacy';
@@ -75,14 +76,18 @@ export function BlockedUsers() {
         )
       }
       renderItem={({ item, section }: { item: Person; section: Part }) => (
-        <Row
-          title={item.name ?? item.id}
-          detail={item.username && `@${item.username}`}
-          start={item.name && <Avatar name={item.name} url={item.avatar} size={40} />}
-          onPress={() => navigation.navigate('Profile', { userId: item.id })}
-          end={section.key === 'blocked' ? <Unblock id={item.id} /> : <Unignore id={item.id} />}
-          testID={`${section.key}-${item.id}`}
-        />
+        <View style={styles.person}>
+          <View style={styles.name}>
+            <Row
+              title={item.name ?? item.id}
+              detail={item.username && `@${item.username}`}
+              start={item.name && <Avatar name={item.name} url={item.avatar} size={40} />}
+              onPress={() => navigation.navigate('Profile', { userId: item.id })}
+              testID={`${section.key}-${item.id}`}
+            />
+          </View>
+          {section.key === 'blocked' ? <Unblock id={item.id} /> : <Unignore id={item.id} />}
+        </View>
       )}
     />
   );
@@ -91,13 +96,18 @@ export function BlockedUsers() {
 function Unblock({ id }: { id: string }) {
   const { t } = useTranslation('settings');
   const unblock = useBlockStore((s) => s.unblockUser);
+  const toast = useToastStore((s) => s.addToast);
   const [busy, run] = useTask();
+  const onPress = () =>
+    run(async () => {
+      if (!(await unblock(id))) toast('error', t('phone:account.notUnblocked'));
+    });
   return (
     <Button
       title={t('unblock')}
       kind="plain"
       busy={busy}
-      onPress={() => void run(() => unblock(id))}
+      onPress={() => void onPress()}
       testID={`unblock-${id}`}
     />
   );
@@ -105,12 +115,9 @@ function Unblock({ id }: { id: string }) {
 
 function Unignore({ id }: { id: string }) {
   const { t } = useTranslation('settings');
+  // Preferences are merged on the server: a person merely left out would come back.
   const unignore = () =>
-    setPrivacy(({ ignoredUsers }) => {
-      const others = { ...ignoredUsers };
-      delete others[id];
-      return { ignoredUsers: others };
-    });
+    setPrivacy(({ ignoredUsers }) => ({ ignoredUsers: { ...ignoredUsers, [id]: false } }));
   return (
     <Button
       title={t('privacyControls.unignore')}
@@ -123,4 +130,6 @@ function Unignore({ id }: { id: string }) {
 
 const useStyles = themed((theme) => ({
   list: { flex: 1, backgroundColor: theme.background },
+  person: { flexDirection: 'row', alignItems: 'center', paddingRight: space[4] },
+  name: { flex: 1 },
 }));

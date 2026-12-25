@@ -118,7 +118,9 @@ export function AvatarCrop({ file, onClose, onDone }: Props) {
         });
         onDone(pickedFile(cut.uri, { name: 'avatar.png', type: 'image/png', size: cut.size }));
       } catch {
+        // Notices are shown behind this window.
         toast('error', t('avatarUploadError'));
+        onClose();
       }
     });
 
