@@ -35,7 +35,8 @@ const QUIET: Duration = Duration::from_secs(30);
 struct Control {
     stop: AtomicBool,
     wake: Event,
-    wanted: Mutex<Wanted>,
+    /// With a number that goes up with every change.
+    wanted: Mutex<(Wanted, u32)>,
 }
 
 #[derive(Default)]
@@ -83,7 +84,7 @@ impl Captures {
         let control = Arc::new(Control {
             stop: AtomicBool::new(false),
             wake: Event::new().map_err(|e| e.to_string())?,
-            wanted: Mutex::new(wanted),
+            wanted: Mutex::new((wanted, 0)),
         });
         let id = {
             let mut all = self.all();
@@ -128,17 +129,16 @@ impl Captures {
         Ok(current.then_some(Started { id, size }))
     }
 
-    pub fn update(&self, id: u32, wanted: Wanted) -> bool {
-        let all = self.all();
-        let Some(control) = all.running.get(&id) else {
-            return false;
-        };
-        *control
+    /// The number that the first picture made to the new wishes carries.
+    pub fn update(&self, id: u32, wanted: Wanted) -> Option<u32> {
+        let control = Arc::clone(self.all().running.get(&id)?);
+        let mut now = control
             .wanted
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = wanted;
+            .unwrap_or_else(PoisonError::into_inner);
+        *now = (wanted, now.1 + 1);
         let _ = control.wake.set();
-        true
+        Some(now.1)
     }
 
     pub fn stop(&self, id: u32) -> bool {
@@ -161,7 +161,7 @@ impl Control {
         let _ = self.wake.set();
     }
 
-    fn wanted(&self) -> Wanted {
+    fn wanted(&self) -> (Wanted, u32) {
         *self.wanted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -254,17 +254,19 @@ impl Worker {
         .map_err(text)?;
         let control = Arc::clone(&self.control);
         let arrived = Box::new(move || drop(control.wake.set()));
-        let mut wanted = self.control.wanted();
+        let (mut wanted, mut revision) = self.control.wanted();
         let mut session =
             Session::start(&device, &item, wanted.cursor, Some(arrived)).map_err(text)?;
 
         let started = Instant::now();
         let mut looked = started;
         let mut sent = started;
+        // Kept after it was sent: new wishes need it again.
         let mut newest: Option<Frame> = None;
+        let mut unsent = false;
         let mut converter: Option<Converter> = None;
         loop {
-            let pause = if newest.is_some() {
+            let pause = if unsent {
                 (self.due - self.now()).max(0.0) / 1_000.0
             } else {
                 f64::from(REPEAT.subsec_millis()) / 2.0
@@ -286,11 +288,13 @@ impl Worker {
                 }
             }
             let now = self.control.wanted();
-            let resized = now != wanted;
-            if now.cursor != wanted.cursor {
-                session.show_cursor(now.cursor);
+            if now.1 != revision {
+                if now.0.cursor != wanted.cursor {
+                    session.show_cursor(now.0.cursor);
+                }
+                (wanted, revision) = now;
+                unsent = newest.is_some();
             }
-            wanted = now;
             // A minimised window has no picture; its last one stays.
             let fresh = session.newest().map_err(text)?;
             if let Some(frame) = fresh
@@ -299,6 +303,7 @@ impl Worker {
                 && !self.target.minimised()
             {
                 newest = Some(frame);
+                unsent = true;
             }
             if self.first.is_some() && started.elapsed() > FIRST_FRAME {
                 let size = item.Size().map_err(text)?;
@@ -307,7 +312,7 @@ impl Worker {
             if self.now() < self.due {
                 continue;
             }
-            if let Some(frame) = &newest {
+            if unsent && let Some(frame) = &newest {
                 let to = wanted.fit(frame.content);
                 if !converter.as_ref().is_some_and(|c| c.fits(frame, to)) {
                     converter = Some(Converter::new(&device, self.path, frame, to));
@@ -321,16 +326,18 @@ impl Worker {
                 };
                 // Without a free slot the frame waits for the next time, or
                 // for a newer one to take its place.
-                if self.send(to, wanted, picture)? {
+                if self.send(to, (wanted, revision), picture)? {
                     sent = Instant::now();
                     let source = frame.source;
-                    newest = None;
+                    unsent = false;
                     session.follow(source).map_err(text)?;
                     self.answer(to);
                 }
             } else if let Some(converter) = &converter
-                && (sent.elapsed() > REPEAT || resized)
-                && self.send(converter.to, wanted, |out| converter.read(&device, out))?
+                && sent.elapsed() > REPEAT
+                && self.send(converter.to, (wanted, revision), |out| {
+                    converter.read(&device, out)
+                })?
             {
                 sent = Instant::now();
             }
@@ -347,7 +354,7 @@ impl Worker {
     fn send(
         &mut self,
         size: (u32, u32),
-        wanted: Wanted,
+        (wanted, revision): (Wanted, u32),
         picture: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> std::result::Result<bool, String> {
         let need = nv12_len(size);
@@ -374,7 +381,7 @@ impl Worker {
             "video",
             json!({
                 "capture": self.id, "id": ring.id, "slot": slot,
-                "width": size.0, "height": size.1, "at": self.last_at,
+                "width": size.0, "height": size.1, "at": self.last_at, "revision": revision,
             }),
         );
         Ok(true)
@@ -423,13 +430,14 @@ mod tests {
         let control = Arc::new(Control {
             stop: AtomicBool::new(false),
             wake: Event::new().expect("event"),
-            wanted: Mutex::new(Wanted::check(&json!({})).expect("wanted")),
+            wanted: Mutex::new((Wanted::check(&json!({})).expect("wanted"), 0)),
         });
         captures.all().running.insert(7, Arc::clone(&control));
         let epoch = captures.epoch();
         let other = Wanted::check(&json!({ "frameRate": 5 })).expect("wanted");
-        assert!(captures.update(7, other) && !captures.update(8, other));
-        assert_eq!(control.wanted(), other);
+        assert_eq!(captures.update(8, other), None);
+        assert_eq!(captures.update(7, other), Some(1));
+        assert_eq!(control.wanted(), (other, 1));
         captures.retire();
         assert!(control.stop.load(SeqCst));
         assert_ne!(captures.epoch(), epoch);

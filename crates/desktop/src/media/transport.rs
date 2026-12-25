@@ -210,6 +210,8 @@ impl Ring {
 impl Drop for Ring {
     fn drop(&mut self) {
         let id = self.id;
+        // After the last message about a slot, so the page can let go too.
+        super::tell(&self.app, "buffer-end", serde_json::json!({ "id": id }));
         let _ = self.app.run_on_main_thread(move || {
             if let Some(buffer) = BUFFERS.with_borrow_mut(|all| all.remove(&id)) {
                 // SAFETY: main thread; the only writer has just gone.

@@ -58,10 +58,13 @@ describe("Tauri contract list", () => {
     }
     expect(invoke).not.toHaveBeenCalled();
 
+    // They hear what the shell sends without asking for it, or only forget.
+    const passive = new Set(["removeMaximizedListener", "removeCaptureListeners", "removeScreenPickerRefreshListener"]);
     for (const name of names("implemented")) {
+      if (/^on(ShowScreenPicker|ScreenPicker|SystemCapture|CaptureAudio)/.test(name)) passive.add(name);
       invoke.mockClear();
       api[name](() => {});
-      if (name !== "removeMaximizedListener") expect(invoke, name).toHaveBeenCalledOnce();
+      if (!passive.has(name)) expect(invoke, name).toHaveBeenCalledOnce();
     }
   });
 });

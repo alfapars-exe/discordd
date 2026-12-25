@@ -3,7 +3,7 @@
 use std::mem::ManuallyDrop;
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -22,8 +22,8 @@ use windows_core::{HSTRING, Interface, Result};
 use super::convert::{Bgra, nv12_len, scale, to_nv12};
 use super::sources::Target;
 
-/// Newest, being converted, being drawn.
-const POOL: i32 = 3;
+/// The one last shown, the newest, and two for Windows to draw into.
+const POOL: i32 = 4;
 
 /// How the pictures are made. Tests force the later two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,12 +194,20 @@ pub fn item(target: Target) -> Result<GraphicsCaptureItem> {
 }
 
 pub struct Frame {
+    /// Windows draws into the texture again as soon as this is closed.
+    frame: Direct3D11CaptureFrame,
     texture: ID3D11Texture2D,
     texture_size: (u32, u32),
     /// The part of the texture with the picture in it.
     pub content: (u32, u32),
     /// What the source measures now, which the next frames should have.
     pub source: (u32, u32),
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        let _ = self.frame.Close();
+    }
 }
 
 /// One running Windows capture.
@@ -263,10 +271,12 @@ impl Session {
 
     /// The newest frame; older ones go back to Windows.
     pub fn newest(&self) -> Result<Option<Frame>> {
-        let mut newest = None;
+        let mut newest: Option<Direct3D11CaptureFrame> = None;
         // "No frame" is an error to the bindings.
         while let Ok(frame) = self.pool.TryGetNextFrame() {
-            newest = Some(frame);
+            if let Some(older) = newest.replace(frame) {
+                let _ = older.Close();
+            }
         }
         let Some(frame) = newest else {
             return Ok(None);
@@ -280,6 +290,7 @@ impl Session {
         unsafe { texture.GetDesc(&mut desc) };
         let source = (source.Width.max(0) as u32, source.Height.max(0) as u32);
         Ok(Some(Frame {
+            frame,
             texture,
             texture_size: (desc.Width, desc.Height),
             content: (source.0.min(desc.Width), source.1.min(desc.Height)),

@@ -95,7 +95,7 @@ pub async fn update_display_capture(
     shell: State<'_, Shell>,
     id: Value,
     wanted: Value,
-) -> Answer<bool> {
+) -> Answer<Option<u32>> {
     trusted(&window)?;
     let (id, wanted) = (capture_id(&id)?, Wanted::check(&wanted)?);
     Ok(shell.media.captures.update(id, wanted))
