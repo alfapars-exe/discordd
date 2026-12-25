@@ -69,7 +69,7 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
   const keys = useE2EEStore((s) => s.initStatus);
   const device = useE2EEStore((s) => s.localDeviceId);
   const [asked, setAsked] = useState<'loaded' | 'failed'>();
-  const [whole, setWhole] = useState(false);
+  const [first, setFirst] = useState<string>();
   const [older, setOlder] = useState(false);
   const addFilesRef = useRef<((files: File[]) => void) | null>(null);
 
@@ -105,7 +105,7 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
   const fetchOlderMessages = useCallback(async () => {
     if (older) return;
     setOlder(true);
-    if (await readAllMessages(id)) setWhole(true);
+    if (await readAllMessages(id)) setFirst(useGroupDMStore.getState().messages[id]?.[0]?.id);
     setOlder(false);
   }, [id, older]);
 
@@ -138,7 +138,7 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
       messages,
       isLoading: !stored && !asked,
       isLoadingMore: older,
-      hasMore: !whole && messages.length >= FULL,
+      hasMore: messages.length >= FULL && messages[0].id !== first,
       hasMoreAfter,
       replyingTo,
       scrollToMessageId: target?.messageId ?? null,
@@ -154,10 +154,7 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
       fetchMessages,
       fetchOlderMessages,
       fetchNewerMessages: async () => {},
-      jumpToPresent: () => {
-        setWhole(false);
-        store.jumpToPresent(id);
-      },
+      jumpToPresent: () => store.jumpToPresent(id),
       toggleReaction: (messageId, emoji) => void store.toggleReaction(id, messageId, emoji),
       setReplyingTo: (message) =>
         useComposerDraftStore
@@ -185,7 +182,7 @@ export function GroupProvider({ group, children }: { group: GroupDM; children: R
     stored,
     asked,
     older,
-    whole,
+    first,
     hasMoreAfter,
     replyingTo,
     target,

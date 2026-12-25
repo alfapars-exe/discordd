@@ -262,6 +262,35 @@ describe('pins and search of a group', () => {
     expect(useGroupDMStore.getState().messages.g1.map(({ id }) => id)).toEqual(['m0']);
   });
 
+  it('can still read older messages after a jump, though all were read before', async () => {
+    const many = Array.from({ length: 30 }, (_, index) => groupMessage(`m${100 + index}`));
+    const window30 = Array.from({ length: 30 }, (_, index) => groupMessage(`m${50 + index}`));
+    server.answers['GET /group-dms/g1/messages'] = (call: Call) => [
+      200,
+      call.path.includes('around=')
+        ? { messages: window30, has_more: true, has_more_after: true }
+        : history(many),
+    ];
+    server.answers['GET /group-dms/g1/pinned'] = { messages: [window30[15]] };
+    await open();
+    const older = () =>
+      sent('GET', '/group-dms/g1/messages').filter(({ path }) => path.includes('limit=100'));
+    const top = async () => {
+      const [shown] = await screen.findAllByText(unavailable());
+      await fireEvent(shown, 'endReached');
+    };
+    await top();
+    await waitFor(() => expect(older()).toHaveLength(1));
+    await top();
+    expect(older()).toHaveLength(1);
+    await press('open-details');
+    await press('open-pins');
+    await press('found-m65');
+    await waitFor(() => expect(page()?.name).toBe('GroupDm'));
+    await top();
+    await waitFor(() => expect(older()).toHaveLength(2));
+  });
+
   it('finds words on this phone without telling them to the server', async () => {
     server.answers[POST] = kept('m2');
     await open();

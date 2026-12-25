@@ -15,8 +15,10 @@ export const groupError = (error: string) =>
 /** The store has no single older page: this reads all there is. */
 export async function readAllMessages(groupId: string): Promise<boolean> {
   useGroupDMStore.setState({ error: null });
-  await useGroupDMStore.getState().searchMessages(groupId, '');
-  return !useGroupDMStore.getState().error;
+  const all = await useGroupDMStore.getState().searchMessages(groupId, '');
+  const { error, messages } = useGroupDMStore.getState();
+  // An interrupted read answers with nothing, without an error.
+  return !error && (all.length > 0 || !messages[groupId]?.length);
 }
 
 /** Goes to one message of a group, from its pins or from a search. */
