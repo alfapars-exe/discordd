@@ -686,7 +686,8 @@
       "area": "voice"
     },
     "p9.soundboard": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: sounds are searched and played, and who plays one is shown"
     },
     "p9.call-reconnect": {
       "area": "voice"
@@ -695,34 +696,44 @@
       "area": "voice"
     },
     "p10.youtube-play": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: plays a playlist link and says that some of it was left out"
     },
     "p10.controls": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: pauses, resumes, skips and stops"
     },
     "p10.playlist": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: plays a playlist link and says that some of it was left out"
     },
     "p10.search": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: searches for a song and adds it to the queue"
     },
     "p10.queue-identity": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: follows the live events, and an old button does not touch the next track"
     },
     "p10.queue-remove": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: moves and removes tracks by their own ids"
     },
     "p10.queue-reorder": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: moves and removes tracks by their own ids"
     },
     "p10.seek": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: seeks, shuffles and repeats"
     },
     "p10.shuffle": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: seeks, shuffles and repeats"
     },
     "p10.repeat": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: seeks, shuffles and repeats"
     },
     "p10.personal-volume": {
       "area": "voice"
@@ -731,16 +742,19 @@
       "area": "voice"
     },
     "p10.restart-paused": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: goes on with the queue that a restart of the server paused"
     },
     "p10.reconnect": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: offers another try when the state does not load, and comes back by itself"
     },
     "p10.encrypted-room": {
       "area": "voice"
     },
     "p10.errors": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: says so when the server refuses, and refreshes after a conflict"
     },
     "p10.music-release": {
       "area": "voice"
@@ -1036,34 +1050,43 @@
       "area": "voice"
     },
     "p9.soundboard-panel": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: sounds are searched and played, and who plays one is shown"
     },
     "p9.soundboard-upload": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: a file is cut, listened to and uploaded"
     },
     "p9.soundboard-delete": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: in the settings a sound is renamed and deleted without being in a call"
     },
     "p9.soundboard-rename": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: in the settings a sound is renamed and deleted without being in a call"
     },
     "p9.soundboard-live-sync": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: changes by others appear at once"
     },
     "p9.soundboard-indicator": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: sounds are searched and played, and who plays one is shown"
     },
     "p9.entrance-personal": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/entrance/entrance.test.tsx: a file becomes a clip of at most five seconds with a name"
     },
     "p9.entrance-listener": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/entrance/entrance.test.tsx: somebody’s clip is heard on entering, unless the listener turned that off"
     },
     "p9.entrance-server": {
       "area": "voice"
     },
     "p9.entrance-mutes": {
-      "area": "voice"
+      "area": "voice",
+      "done": "voice/entrance/entrance.test.tsx: a moderator mutes and unmutes a member; a refusal is said"
     }
   }
 }
