@@ -87,6 +87,13 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+        // react-native-quick-base64 ships generated code that calls a function
+        // React Native has deprecated, and its files are built with -Werror.
+        externalNativeBuild {
+            cmake {
+                cppFlags "-Wno-error=deprecated-declarations"
+            }
+        }
     }
     buildTypes {
         release {
