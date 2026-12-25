@@ -43,12 +43,10 @@ const TIME = 45_000;
 /** Remembered while the app runs, for rows that scroll out of sight and back. */
 const known = new Map<string, MediaAnalysis>();
 
-/** What this phone can decode: Android has no exact frames of an animation, iOS no WebM. */
+/** What this phone can decode; iOS has no WebM. */
 const canDecode = (mime: string) =>
-  /^image\/(png|jpeg|webp|bmp)$/.test(mime) ||
-  (Platform.OS === 'ios'
-    ? mime === 'image/gif' || localVideoMime(mime) === 'video/mp4'
-    : !!localVideoMime(mime));
+  /^image\/(png|jpeg|webp|bmp|gif)$/.test(mime) ||
+  (Platform.OS === 'ios' ? localVideoMime(mime) === 'video/mp4' : !!localVideoMime(mime));
 
 /** Something on the account's own server; nothing else is ever fetched to look at it. */
 function canLookAt({ url, mimeType, size, fileMeta }: LocalMediaInput): boolean {
@@ -66,12 +64,13 @@ function canLookAt({ url, mimeType, size, fileMeta }: LocalMediaInput): boolean 
 
 async function fetched({ url, mimeType, fileMeta }: LocalMediaInput, signal: AbortSignal) {
   const mime = fileMeta?.mimeType ?? mimeType;
-  if (fileMeta) {
-    const file = await decryptFile(url, fileMeta, { signal, maxBytes: LIMIT + 16 });
-    return { path: await pathOfFile(file), mime };
-  }
   // An iPhone tells the format of a video by the name of its file.
   const name = localVideoMime(mime)?.replace('/', '.') ?? 'picture';
+  if (fileMeta) {
+    const about = { ...fileMeta, filename: name };
+    const file = await decryptFile(url, about, { signal, maxBytes: LIMIT + 16 });
+    return { path: await pathOfFile(file), mime };
+  }
   return { path: await download(url, name, { signal, maxBytes: LIMIT }), mime };
 }
 
@@ -85,7 +84,9 @@ async function lookAt(input: LocalMediaInput, signal: AbortSignal): Promise<Medi
     if (localVideoMime(mime)) return await lookAtVideo(path, signal);
     const bytes = new Uint8Array(content);
     if (isSupportedStaticImage(bytes, mime)) return verdict(await Classifier!.classify(path));
-    const animation = Platform.OS === 'ios' && inspectAnimatedRaster(bytes, mime);
+    // Android has no exact frames of a moving PNG.
+    const possible = Platform.OS === 'ios' || mime !== 'image/png';
+    const animation = possible && inspectAnimatedRaster(bytes, mime);
     if (!animation) throw new Error('media_unsupported');
     const { frameCount, width, height } = animation;
     const indexes = sampleFrameIndexes(frameCount);

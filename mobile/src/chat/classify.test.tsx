@@ -46,6 +46,21 @@ const gif = (frames: number) =>
     ...Array(frames).fill(Buffer.from([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0, 0])),
     Buffer.from([0x3b]),
   ]);
+/** The same as a WebP. */
+const webp = (frames: number) => {
+  const part = (type: string, content: Buffer) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32LE(content.length);
+    return Buffer.concat([Buffer.from(type), length, content]);
+  };
+  const content = Buffer.concat([
+    Buffer.from('WEBP'),
+    part('VP8X', Buffer.from([2, 0, 0, 0, 0, 0, 0, 0, 0, 0])),
+    part('ANIM', Buffer.alloc(6)),
+    ...Array(frames).fill(part('ANMF', Buffer.alloc(16))),
+  ]);
+  return part('RIFF', content);
+};
 const CLEAN = { sexual: 0.01, disturbing: [0.01, 0.01, 0.98] };
 
 /** What lies on the server, what was asked for, and what the models were given. */
@@ -241,6 +256,7 @@ const deleted = () => expect(seen.some((path) => existsSync(path))).toBe(false);
 test('a short animation is shown once every frame of it is cleared', async () => {
   await theirs({ 'a.gif': gif(2) }, {}, GIF);
   expect(await screen.findByTestId('picture-a.gif')).toBeTruthy();
+  expect(screen.getByText(/2 karenin 2 tanesi/)).toBeTruthy();
   expect(frames).toEqual([
     [0, 2, 1, 1],
     [1, 2, 1, 1],
@@ -262,6 +278,7 @@ test('five clean frames do not clear a longer animation', async () => {
   expect(screen.queryByTestId('picture-a.gif')).toBeNull();
   await fireEvent.press(screen.getByTestId('reveal-media'));
   expect(await screen.findByTestId('picture-a.gif')).toBeTruthy();
+  expect(screen.getByText(/9 karenin 5 tanesi/)).toBeTruthy();
 });
 
 test('an animation with a frame that cannot be decoded stays hidden', async () => {
@@ -273,12 +290,24 @@ test('an animation with a frame that cannot be decoded stays hidden', async () =
   deleted();
 });
 
-test('Android cannot decode single frames, so animations stay hidden there', async () => {
+test('Android looks at the frames of a GIF and a WebP', async () => {
   jest.replaceProperty(Platform, 'OS', 'android');
   await theirs({ 'a.gif': gif(2) }, {}, GIF);
-  await screen.findByTestId('reveal-media');
-  await act(async () => new Promise((done) => setTimeout(done, 300)));
-  expect(asked).toEqual([]);
+  expect(await screen.findByTestId('picture-a.gif')).toBeTruthy();
+  await theirs({ 'b.webp': webp(3) }, {}, { mime_type: 'image/webp' });
+  expect(await screen.findByTestId('picture-b.webp')).toBeTruthy();
+  expect(frames).toEqual([
+    [0, 2, 1, 1],
+    [1, 2, 1, 1],
+    [0, 3, 1, 1],
+    [1, 3, 1, 1],
+    [2, 3, 1, 1],
+  ]);
+  deleted();
+});
+
+test('Android cannot decode the frames of a moving PNG, so it stays hidden there', async () => {
+  jest.replaceProperty(Platform, 'OS', 'android');
   const size = '\0\0\0\x01';
   const frameControl = chunk('fcTL', `${size}${size}${size}\0\0\0\0\0\0\0\0`.padEnd(26, '\0'));
   const moving = Buffer.concat([
@@ -377,22 +406,67 @@ test('an iPhone does not fetch a video in a format it cannot decode', async () =
   expect(seen[0]!.endsWith('/video.webm')).toBe(true);
 });
 
+/** Files of one encrypted message, in the given types. */
+const sealed = async (some: Record<string, [type: string, content: Buffer]>) => {
+  const keys: object[] = [];
+  const bytes: Record<string, Buffer> = {};
+  for (const [name, [type, content]] of Object.entries(some)) {
+    const file = new File([new Uint8Array(content)], name, { type });
+    const { encryptedBlob, meta } = await encryptFile(file);
+    keys.push(meta);
+    bytes[`${name}.bin`] = Buffer.from(await encryptedBlob.arrayBuffer());
+  }
+  await theirs(
+    bytes,
+    { encryption_version: 1, content: '', e2ee_file_keys: keys },
+    { mime_type: 'application/octet-stream' },
+  );
+};
+const VIDEO: [string, Buffer] = ['video/mp4', Buffer.from('video')];
+
+test('an encrypted video waits hidden, and its decrypted copy is deleted', async () => {
+  useE2EEStore.setState({ localDeviceId: 'phone' });
+  await sealed({ 'a.avi': VIDEO });
+  expect(await screen.findByText(/8 saniyelik videoda 5 kare/)).toBeTruthy();
+  expect(screen.queryByText('a.avi')).toBeNull();
+  expect(seen.every((path) => path.endsWith('/video.mp4'))).toBe(true);
+  deleted();
+  await fireEvent.press(screen.getByTestId('reveal-media'));
+  expect(await screen.findByText('a.avi')).toBeTruthy();
+
+  frame = () => null;
+  await sealed({ 'b.mp4': VIDEO });
+  expect(await screen.findByTestId('analyse-again')).toBeTruthy();
+  expect(screen.queryByText('b.mp4')).toBeNull();
+  deleted();
+});
+
+test('a clean picture sent with an encrypted video stays hidden with it', async () => {
+  useE2EEStore.setState({ localDeviceId: 'phone' });
+  await sealed({ 'a.png': ['image/png', png('clean')], 'a.mp4': VIDEO });
+  expect(await screen.findByText(/8 saniyelik videoda 5 kare/)).toBeTruthy();
+  await waits();
+  expect(screen.queryByText('a.mp4')).toBeNull();
+  deleted();
+});
+
+test('an encrypted file called a picture or video waits even if it cannot be decoded', async () => {
+  useE2EEStore.setState({ localDeviceId: 'phone' });
+  await sealed({ 'a.mov': ['video/quicktime', Buffer.from('video')] });
+  expect(await screen.findByTestId('reveal-media')).toBeTruthy();
+  await sealed({ 'b.svg': ['image/svg+xml', Buffer.from('<svg/>')] });
+  await waitFor(() => expect(screen.getAllByTestId('reveal-media')).toHaveLength(2));
+  await sealed({ 'c.pdf': ['application/pdf', Buffer.from('text')] });
+  expect(await screen.findByText('c.pdf')).toBeTruthy();
+  expect(asked).toEqual([]);
+});
+
 test('the decrypted copy of an animation is deleted, also on failure', async () => {
   useE2EEStore.setState({ localDeviceId: 'phone' });
-  const sealed = async (name: string, content: Buffer) => {
-    const { encryptedBlob, meta } = await encryptFile(
-      new File([new Uint8Array(content)], name, { type: 'image/gif' }),
-    );
-    await theirs(
-      { [`${name}.bin`]: Buffer.from(await encryptedBlob.arrayBuffer()) },
-      { encryption_version: 1, content: '', e2ee_file_keys: [meta] },
-      { mime_type: 'application/octet-stream' },
-    );
-  };
-  await sealed('a.gif', gif(2));
+  await sealed({ 'a.gif': ['image/gif', gif(2)] });
   expect(await screen.findByTestId('picture-a.gif')).toBeTruthy();
   frame = () => null;
-  await sealed('b.gif', gif(3));
+  await sealed({ 'b.gif': ['image/gif', gif(3)] });
   expect(await screen.findByTestId('analyse-again')).toBeTruthy();
   expect(new Set(seen).size).toBe(2);
   deleted();
