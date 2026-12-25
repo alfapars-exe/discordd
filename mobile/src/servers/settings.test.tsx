@@ -1,6 +1,10 @@
 /* eslint-disable no-bitwise -- permissions are bits */
+import { Image } from 'react-native';
+import ImageEditor from '@react-native-community/image-editor';
+import BlobUtil from 'react-native-blob-util';
 import { launchImageLibrary } from 'react-native-image-picker';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { useToastStore } from '../../../client/src/stores/toastStore';
 import { Permissions } from '../../../client/src/utils/permissions';
 import { channel, push, sent, server, Socket } from '../../test/app';
 import {
@@ -17,6 +21,11 @@ import {
   visit,
   visitSection,
 } from './testing';
+
+jest.mock('@react-native-community/image-editor', () => ({
+  __esModule: true,
+  default: { cropImage: jest.fn() },
+}));
 
 const ev = {
   id: 's1',
@@ -55,6 +64,48 @@ test('general settings keep what could not be saved', async () => {
     afk_timeout_minutes: 60,
   });
   expect(screen.getByTestId('save-server')).toBeDisabled();
+});
+
+test('the icon is cut to a square, a GIF is sent whole and a refusal is told', async () => {
+  jest.spyOn(Image, 'getSize').mockResolvedValue({ width: 1000, height: 2000 } as never);
+  const cropImage = jest.mocked(ImageEditor.cropImage);
+  cropImage.mockResolvedValue({ uri: 'file:///cache/cut.png', size: 500 } as Awaited<
+    ReturnType<typeof ImageEditor.cropImage>
+  >);
+  /** `head` is how the file begins. */
+  const choose = async (fileName: string, head: string) => {
+    const path = `${BlobUtil.fs.dirs.CacheDir}/${fileName}`;
+    await BlobUtil.fs.writeFile(path, new TextEncoder().encode(head) as never);
+    jest.mocked(launchImageLibrary).mockResolvedValueOnce({
+      assets: [{ uri: `file://${path}`, fileName, type: 'image/png', fileSize: 1000 }],
+    });
+    await fireEvent.press(await screen.findByTestId('server-icon'));
+  };
+  const uploads = () => sent('POST', '/servers/s1/icon');
+  // Without the notices of the test before.
+  useToastStore.setState({ toasts: [] });
+  beOwner();
+  server.answers['GET /servers/s1'] = { ...ev, livekit_instance_id: null };
+  server.answers['POST /servers/s1/icon'] = () => [413, 'too large'];
+  await visitSection('server-general');
+
+  await choose('icon.png', 'PNG');
+  await waitFor(() => expect(screen.getByTestId('crop-apply')).toBeEnabled());
+  expect(uploads()).toHaveLength(0);
+  await fireEvent.press(screen.getByTestId('crop-apply'));
+  await waitFor(() => expect(uploads()).toHaveLength(1));
+  expect(screen.queryByTestId('crop-area')).toBeNull();
+  expect(cropImage).toHaveBeenCalledWith(
+    expect.stringContaining('icon.png'),
+    expect.objectContaining({ offset: { x: 0, y: 500 }, size: { width: 1000, height: 1000 } }),
+  );
+  expect(await screen.findByText(text('settings:avatarUploadError'))).toBeTruthy();
+
+  server.answers['POST /servers/s1/icon'] = { ...ev, icon_url: '/api/uploads/i.gif' };
+  await choose('moving.gif', 'GIF89a');
+  expect(await screen.findByText(text('settings:serverSaved'))).toBeTruthy();
+  expect(uploads()).toHaveLength(2);
+  expect(cropImage).toHaveBeenCalledTimes(1);
 });
 
 test('the owner changes the voice server and deletes the server by typing its name', async () => {

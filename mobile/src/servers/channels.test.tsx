@@ -96,6 +96,28 @@ test('mutes a channel for a while and moves it below the next one', async () => 
   expect(await screen.findByText(text('channels:reorderError'))).toBeTruthy();
 });
 
+test('moves a category above the one before it', async () => {
+  const other = { id: 'k2', name: 'Film', position: 1 };
+  server.answers['GET /servers/s1/channels'] = [
+    { category, channels: [voice] },
+    { category: other, channels: [second] },
+  ];
+  server.answers['PATCH /servers/s1/categories/reorder'] = ok;
+  be(Permissions.ManageChannels);
+  await signIn();
+  await fireEvent(await screen.findByTestId('category-Film'), 'longPress');
+  await fireEvent.press(await screen.findByTestId('category-up'));
+  await waitFor(() =>
+    expect(body(sent('PATCH', '/servers/s1/categories/reorder')[0]).items).toEqual([
+      { id: 'k2', position: 0 },
+      { id: 'k1', position: 1 },
+    ]),
+  );
+  // It is the first one now.
+  expect(screen.getByTestId('category-up')).toBeDisabled();
+  expect(screen.getByTestId('category-down')).toBeEnabled();
+});
+
 test('reorders, mutes and leaves servers', async () => {
   be(0);
   server.answers['POST /servers/s2/mute'] = ok;

@@ -17,6 +17,7 @@ import { Button } from '../../ui/controls';
 import { radius, space, themed } from '../../ui/theme';
 import { useLoad, useOwner, useTask } from '../hooks';
 import { ExactField, Form, Loaded, Note, PasswordField } from '../parts';
+import { QrImage } from './QrImage';
 
 const problems: Record<string, string> = {
   MFA_INVALID: 'mfa.invalid',
@@ -95,6 +96,8 @@ export function Mfa() {
 
       {setup && (
         <>
+          <Note>{t('phone:account.scanCode')}</Note>
+          <QrImage text={setup.uri} label={t('phone:account.qrCode')} testID="mfa-qr" />
           <Note>{t('mfa.setupInstructions')}</Note>
           <Secret label={t('mfa.setupKey')} text={setup.secret} testID="mfa-secret" />
           <Button

@@ -3,6 +3,7 @@ import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useUIStore } from '../../../client/src/stores/uiStore';
 import { navigation } from '../navigation';
+import { text } from '../servers/testing';
 import { sent, server, signIn, user } from '../../test/app';
 import { adminSections } from './sections';
 
@@ -10,8 +11,8 @@ const token = `x.${btoa(JSON.stringify({ exp: 4102444800, sid: 'session', user_i
 const created_at = '2026-12-24T09:00:00Z';
 const down = () => [500, 'down'];
 const press = async (id: string) => fireEvent.press(await screen.findByTestId(id));
-const write = async (id: string, text: string) =>
-  fireEvent.changeText(await screen.findByTestId(id), text);
+const write = async (id: string, words: string) =>
+  fireEvent.changeText(await screen.findByTestId(id), words);
 const body = (method: string, path: string) => JSON.parse(sent(method, path).at(-1)!.body);
 
 /** Signs in as a platform admin and opens a section of the Admin page. */
@@ -152,7 +153,73 @@ test('servers: move to another instance, write to the owner, delete', async () =
   );
 });
 
-test('a report past the newest hundred still opens, and stays open when its state changes', async () => {
+test('reports past the newest hundred are loaded, filtered and opened', async () => {
+  const report = (id: string, more = {}) => ({
+    id,
+    reporter_id: 'u3',
+    reported_user_id: 'u2',
+    reason: 'other',
+    description: `eski ${id}`,
+    status: 'pending',
+    created_at,
+    reporter_username: 'ece',
+    reported_username: 'can',
+    attachments: [],
+    ...more,
+  });
+  const all = Array.from({ length: 150 }, (_, i) =>
+    report(`r${i}`, i === 149 && { status: 'resolved', reported_username: 'son' }),
+  );
+  let isDown = false;
+  // As the server does it: no more than a hundred, and only the pending ones apart.
+  server.answers['GET /admin/reports'] = ({ path }: { path: string }) => {
+    const asked = new URLSearchParams(path.split('?')[1]);
+    const offset = Number(asked.get('offset'));
+    if (isDown && offset) return [500, 'down'];
+    const found = all.filter(
+      (one) => asked.get('status') !== 'pending' || one.status === 'pending',
+    );
+    return [200, { reports: found.slice(offset, offset + 100), total: found.length }];
+  };
+  const asked = () => sent('GET', '/admin/reports').at(-1)!.path;
+  await openAdmin('platform-reports');
+  await fireEvent.changeText(await screen.findByTestId('admin-search'), 'son');
+  await screen.findByTestId('admin-more');
+  expect(screen.queryByTestId('report-r149')).toBeNull();
+  await press('admin-more');
+  await press('report-r149');
+  // Its page looks through the parts for it.
+  expect(await screen.findByText('eski r149')).toBeTruthy();
+  expect(asked()).toContain('offset=100');
+  await act(async () => navigation.goBack());
+  await waitFor(() => expect(screen.getByTestId('report-r149')).toBeTruthy());
+  expect(screen.queryByTestId('admin-more')).toBeNull();
+
+  await fireEvent.changeText(screen.getByTestId('admin-search'), '');
+  await press('report-filter');
+  // A part that fails is told under the ones already here.
+  await press('report-filter-pending');
+  await screen.findByTestId('admin-more');
+  isDown = true;
+  await press('admin-more');
+  await press('retry');
+  expect(screen.getByTestId('report-r0')).toBeTruthy();
+  isDown = false;
+  await press('retry');
+  await waitFor(() => expect(screen.queryByTestId('retry')).toBeNull());
+
+  await press('report-filter');
+  await press('report-filter-resolved');
+  await waitFor(() => expect(asked()).toContain('status=resolved'));
+  await waitFor(() => expect(screen.queryByTestId('report-r0')).toBeNull());
+  // None among the newest, but there are older ones.
+  expect(screen.getByText(text('settings:platformReportNoResults'))).toBeTruthy();
+  await press('admin-more');
+  expect(await screen.findByTestId('report-r149')).toBeTruthy();
+  expect(screen.queryByTestId('admin-more')).toBeNull();
+});
+
+test('an open report stays when its new state takes it off the list', async () => {
   const old = {
     id: 'r9',
     reporter_id: 'u3',
@@ -165,13 +232,8 @@ test('a report past the newest hundred still opens, and stays open when its stat
     reported_username: 'can',
     attachments: [],
   };
-  server.answers['GET /admin/reports'] = ({ path }: { path: string }) => [
-    200,
-    path.includes('status=pending') ? { reports: [old], total: 1 } : { reports: [], total: 0 },
-  ];
+  server.answers['GET /admin/reports'] = { reports: [old], total: 1 };
   await openAdmin('platform-reports');
-  await press('report-filter');
-  await press('report-filter-pending');
   await press('report-r9');
   expect(await screen.findByText('eski')).toBeTruthy();
   server.answers['GET /admin/reports'] = { reports: [], total: 0 };

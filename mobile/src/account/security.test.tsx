@@ -94,6 +94,9 @@ test('sets up the second factor, shows the recovery codes once and turns it off 
   await type('proof-password', 'correct horse');
   await press('mfa-begin');
   expect(await screen.findByTestId('mfa-secret')).toHaveTextContent('TESTKEY');
+  // The code is drawn on the phone, and its name does not give the key away.
+  expect(screen.getByRole('image', { name: 'Doğrulayıcı uygulama için QR kodu' })).toBeTruthy();
+  expect(server.calls.map((call) => JSON.stringify(call)).join()).not.toContain('TESTKEY');
   await press('open-authenticator');
   expect(opened).toHaveBeenCalledWith(uri);
   expect(await error()).toHaveTextContent(/doğrulayıcı uygulama yok/);

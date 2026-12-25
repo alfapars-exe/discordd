@@ -1,7 +1,9 @@
 /** The choices on the accessibility and privacy pages, as the rest of the app shows them. */
-import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react-native';
 import { useAccessibilityStore } from '../../../client/src/stores/accessibilityStore';
+import { useCosmeticsStore } from '../../../client/src/stores/cosmeticsStore';
 import { useUIStore } from '../../../client/src/stores/uiStore';
+import type { CosmeticSlots } from '../../../client/src/types/cosmetics';
 import { DEFAULT_ACCESSIBILITY } from '../../../client/src/utils/accessibilityPreferenceDefaults';
 import { message, openChannel, push, sent, server, signIn, user } from '../../test/app';
 import { berk, conversations, dm, dmMessage, friendship, history } from '../dm/testing';
@@ -107,12 +109,64 @@ test('styled names are plain where the reader does not want them', async () => {
   expect(screen.getAllByText('Bora').length).toBeGreaterThan(0);
 
   await fireEvent.press(screen.getByTestId('author-m2'));
-  const name = () => styleOf(screen.getByTestId('profile-name'));
-  await screen.findByTestId('profile-name');
-  expect(name().color).not.toBe('#ffe9a8');
-  expect(name().fontFamily).toBeUndefined();
+  const name = async () => within(await screen.findByTestId('profile-name'));
+  expect((await name()).getByText('Bora')).toBeTruthy();
   await look({ showDisplayNameStyles: true });
-  expect(name()).toMatchObject({ color: '#ffe9a8', fontFamily: 'monospace' });
+  expect(styleOf((await name()).getByLabelText('Bora')).fontFamily).toBe('monospace');
+  expect(styleOf((await name()).getByText('B')).color).toBe('#ffe9a8');
+  expect(styleOf((await name()).getByText('a')).color).toBe('#ffc94d');
+});
+
+test('frames move only on a profile, and plates are only behind the members of a server', async () => {
+  const still = '/api/uploads/cosmetics/0123456789abcdef.png';
+  const moving = '/api/uploads/cosmetics/fedcba9876543210.gif';
+  const animated = {
+    v: 1,
+    url: still,
+    animated_url: moving,
+  };
+  const plate = { v: 1, stops: ['#112233', '#445566'], angle: 90, pattern: 'grain' };
+  const wears = (format: string, asset: object) => ({
+    avatar_frame: { item_id: 'f', format, animated: true, asset },
+    nameplate: { item_id: 'p', format: 'css', animated: false, asset: plate },
+  });
+  const raster = wears('raster', animated);
+  server.answers['GET /servers/s1/cosmetics'] = { users: { u2: raster } };
+  server.answers['GET /users/u2/profile'] = { ...bora, created_at: '2024-03-05T12:00:00Z' };
+  withRoles();
+  await signIn();
+  await openChannel();
+  await push('message_create', byBora('m2', 'selam'));
+  await waitFor(() => expect(pictures()).toContain(still));
+  expect(pictures()).not.toContain(moving);
+
+  await act(async () => navigation.navigate('Members', { serverId: 's1' }));
+  const row = within(await screen.findByTestId('member-u2'));
+  expect(row.getByTestId('frame')).toBeTruthy();
+  expect(row.getByTestId('nameplate')).toBeTruthy();
+  expect(row.getAllByTestId('pattern-grain')).toHaveLength(2);
+  expect(within(screen.getByTestId('member-u1')).queryByTestId('nameplate')).toBeNull();
+  expect(pictures()).not.toContain(moving);
+
+  await fireEvent.press(screen.getByTestId('member-u2'));
+  await screen.findByTestId('profile-name');
+  expect(pictures()).toContain(moving);
+  await look({ reduceMotion: true });
+  expect(pictures()).not.toContain(moving);
+
+  const { setState } = useCosmeticsStore;
+  await act(async () =>
+    setState((s) => ({
+      byServer: {
+        ...s.byServer,
+        s1: { u2: wears('svg', { v: 1, frame: 'aurora' }) as CosmeticSlots },
+      },
+    })),
+  );
+  expect(screen.getAllByTestId('frame').length).toBeGreaterThan(0);
+  expect(screen.queryByTestId('frame-moving')).toBeNull();
+  await look({ reduceMotion: false });
+  expect(screen.getAllByTestId('frame-moving')).toHaveLength(1);
 });
 
 test('rows are lower or higher with the density, but never too low to touch', async () => {

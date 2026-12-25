@@ -9,7 +9,8 @@ import {
   useGameActivityStore,
 } from '../../../client/src/stores/gameActivityStore';
 import { usePresenceStore } from '../../../client/src/stores/presenceStore';
-import { Avatar } from '../ui/Avatar';
+import type { CosmeticSlots } from '../../../client/src/types/cosmetics';
+import { FramedAvatar, Nameplate } from '../account/cosmetics/art';
 import { Button, Row } from '../ui/controls';
 import { space, themed, useTheme } from '../ui/theme';
 
@@ -58,6 +59,8 @@ type Props = {
   status?: string;
   detail?: string | null;
   serverId?: string;
+  /** For lists that show a frame and a nameplate. */
+  worn?: CosmeticSlots;
   end?: ReactNode;
   onPress?: () => void;
   testID?: string;
@@ -72,6 +75,7 @@ export function PersonRow({
   status,
   detail,
   serverId,
+  worn,
   end,
   ...rest
 }: Props) {
@@ -85,14 +89,23 @@ export function PersonRow({
       title={name}
       detail={playing || detail || undefined}
       start={
-        <View>
-          <Avatar name={name} url={avatarUrl} animatedUrl={animatedUrl} size={40} />
-          {!!status && (
-            <View style={styles.dot}>
-              <StatusDot status={status} />
-            </View>
-          )}
-        </View>
+        <>
+          <Nameplate item={worn?.nameplate} />
+          <View>
+            <FramedAvatar
+              name={name}
+              url={avatarUrl}
+              animatedUrl={animatedUrl}
+              size={40}
+              frame={worn?.avatar_frame}
+            />
+            {!!status && (
+              <View style={styles.dot}>
+                <StatusDot status={status} />
+              </View>
+            )}
+          </View>
+        </>
       }
       end={end}
       {...rest}

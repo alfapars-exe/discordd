@@ -1,7 +1,9 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react-native';
 import { playSoundboardAudio } from '../../../../client/src/audio/soundboardPlayback';
+import { useEmojiStore } from '../../../../client/src/stores/emojiStore';
 import { useSoundboardStore } from '../../../../client/src/stores/soundboardStore';
 import { useVoiceStore } from '../../../../client/src/stores/voiceStore';
+import type { ServerEmoji } from '../../../../client/src/types/expression';
 import { Permissions } from '../../../../client/src/utils/permissions';
 import { be, body, text, visit } from '../../servers/testing';
 import { push, sent, server, type Call } from '../../../test/app';
@@ -71,6 +73,24 @@ afterEach(async () => {
     useVoiceStore.setState({ currentVoiceServerId: null, currentVoiceChannelId: null });
   });
 });
+
+test('an emoji of a server cannot stand for a sound', async () => {
+  const kedi = { id: '0123456789abcdef', server_id: 's1', name: 'drumcat', animated: false };
+  await open('admin');
+  await act(async () => useEmojiStore.setState({ byServer: { s1: [kedi as ServerEmoji] } }));
+  await press('sound-edit-a');
+  await press('sound-emoji');
+  await fireEvent.changeText(await screen.findByTestId('emoji-search'), 'drum');
+  expect(screen.getByTestId('emoji-drum_with_drumsticks')).toBeTruthy();
+  expect(screen.queryByTestId('emoji-drumcat')).toBeNull();
+});
+
+async function pickDrum() {
+  await press('sound-emoji');
+  await fireEvent.changeText(await screen.findByTestId('emoji-search'), 'drum');
+  await press('emoji-drum_with_drumsticks');
+  expect(screen.queryByTestId('emoji-picker')).toBeNull();
+}
 
 test('sounds are searched and played, and who plays one is shown', async () => {
   await open('sheet');
@@ -164,7 +184,7 @@ test('a file is cut, listened to and uploaded', async () => {
   expect(screen.getByLabelText(text('soundboard:stop'))).toBeTruthy();
   await act(async () => played.at(-1)!.onended!());
   expect(screen.getByLabelText(text('soundboard:preview'))).toBeTruthy();
-  await fireEvent.changeText(screen.getByTestId('sound-emoji'), '🥁');
+  await pickDrum();
   await press('sound-save');
   expect(await screen.findByTestId('sound-problem')).toHaveTextContent('full');
   full = false;
@@ -205,9 +225,13 @@ test('in the settings a sound is renamed and deleted without being in a call', a
   await press('sound-save');
   expect(await screen.findByText('🔊 Büyük gong')).toBeTruthy();
   await press('sound-edit-a');
-  await fireEvent.changeText(screen.getByTestId('sound-emoji'), '🥁');
+  await pickDrum();
   await press('sound-save');
   expect(await screen.findByText('🥁 Büyük gong')).toBeTruthy();
+  await press('sound-edit-a');
+  await press('sound-emoji-remove');
+  await press('sound-save');
+  expect(await screen.findByText('🔊 Büyük gong')).toBeTruthy();
   await press('sound-edit-a');
   await press('sound-delete');
   await press('sound-delete-yes');
@@ -222,6 +246,7 @@ test('in the settings a sound is renamed and deleted without being in a call', a
   expect(sent('PATCH', `${path}/a`).map(body)).toEqual([
     { name: 'Büyük gong' },
     { name: 'Büyük gong', emoji: '🥁' },
+    { name: 'Büyük gong', emoji: '🔊' },
   ]);
 });
 

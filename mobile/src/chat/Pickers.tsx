@@ -2,7 +2,10 @@ import { useEffect, useMemo, useState } from 'react';
 import { FlatList, Image, Pressable, Text, useWindowDimensions, View } from 'react-native';
 import { useTranslation } from 'react-i18next';
 import { searchGifs, trendingGifs, type GifResult } from '../../../client/src/api/gif';
-import { useEmojiCatalog } from '../../../client/src/hooks/useEmojiCatalog';
+import {
+  useEmojiCatalog,
+  type EmojiCatalogServer,
+} from '../../../client/src/hooks/useEmojiCatalog';
 import { useStickerCatalog } from '../../../client/src/hooks/useStickerCatalog';
 import { useToastStore } from '../../../client/src/stores/toastStore';
 import { buildEmojiToken, toReactionKey } from '../../../client/src/utils/expressionTokens';
@@ -62,6 +65,28 @@ export function ReactionPicker({
   );
 }
 
+/** Picks an emoji for a place that shows plain text, where those of a server would stay a code. */
+export function EmojiPicker({
+  onPick,
+  onClose,
+}: {
+  onPick: (emoji: string) => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation('chat');
+  return (
+    <Panel title={t('emoji')} onClose={onClose} testID="emoji-picker">
+      <EmojiList
+        plain
+        onPick={(emoji) => {
+          onClose();
+          onPick(emoji);
+        }}
+      />
+    </Panel>
+  );
+}
+
 type Tab = 'emoji' | 'gif' | 'sticker';
 
 /** Emoji go into the text; a GIF or a sticker is a message of its own. */
@@ -114,11 +139,20 @@ export function ExpressionPicker({
   );
 }
 
-function EmojiList({ onPick }: { onPick: (value: string) => void }) {
+type EmojiListProps = {
+  /** Without the emoji of the servers. */
+  plain?: boolean;
+  onPick: (value: string) => void;
+};
+
+const NONE: EmojiCatalogServer[] = [];
+
+function EmojiList({ plain, onPick }: EmojiListProps) {
   const styles = useStyles();
   const { t } = useTranslation(['common', 'phone', 'chat']);
   const { width } = useWindowDimensions();
-  const { servers } = useEmojiCatalog(true);
+  const catalog = useEmojiCatalog(!plain);
+  const servers = plain ? NONE : catalog.servers;
   const [query, setQuery] = useState('');
   const [skins, setSkins] = useState<string[]>();
   // Read once, so that nothing moves under the finger.

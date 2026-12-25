@@ -63,6 +63,7 @@ export function ProfileCard({ username, cosmetics = {}, ...profile }: Props) {
         <Effect item={cosmetics.profile_effect} />
         <View style={styles.avatar}>
           <FramedAvatar
+            moving
             name={name}
             url={(!still && profile.animatedAvatarUrl) || profile.avatarUrl}
             size={AVATAR}

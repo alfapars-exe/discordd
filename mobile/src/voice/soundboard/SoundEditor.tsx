@@ -5,7 +5,8 @@ import { createSound, deleteSound, updateSound } from '../../../../client/src/ap
 import { useSoundboardStore } from '../../../../client/src/stores/soundboardStore';
 import { useVoiceStore } from '../../../../client/src/stores/voiceStore';
 import type { APIResponse, SoundboardSound } from '../../../../client/src/types';
-import { Button, Field } from '../../ui/controls';
+import { EmojiPicker } from '../../chat/Pickers';
+import { Button, Field, IconButton, Row } from '../../ui/controls';
 import { space, themed, type } from '../../ui/theme';
 import { ClipTrimmer } from './ClipTrimmer';
 import { useClip } from './useClip';
@@ -40,6 +41,7 @@ export function SoundEditor({ serverId, sound, onClose, onSaved, onDeleted }: Pr
   const clip = useClip(MAX_MS, previewVolume);
   const [name, setName] = useState(sound?.name ?? '');
   const [emoji, setEmoji] = useState(sound?.emoji ?? '');
+  const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
   const [deleting, setDeleting] = useState(false);
@@ -64,23 +66,17 @@ export function SoundEditor({ serverId, sound, onClose, onSaved, onDeleted }: Pr
       async () => {
         const wanted = name.trim();
         if (sound) {
-          const changed = emoji.trim() !== (sound.emoji ?? '');
+          const changed = emoji !== (sound.emoji ?? '');
           // An empty emoji would leave the web client's button without a sign.
           return updateSound(serverId, sound.id, {
             name: wanted,
-            ...(changed && { emoji: emoji.trim() || DEFAULT_EMOJI }),
+            ...(changed && { emoji: emoji || DEFAULT_EMOJI }),
           });
         }
         const { start, end, file } = clip;
         const wav = await clip.render();
         const upload = new File([wav], `${withoutEnding(file!.name)}.wav`, { type: 'audio/wav' });
-        return createSound(
-          serverId,
-          upload,
-          wanted,
-          Math.round(end - start),
-          emoji.trim() || undefined,
-        );
+        return createSound(serverId, upload, wanted, Math.round(end - start), emoji || undefined);
       },
       (saved) => saved && onSaved(saved),
     );
@@ -140,15 +136,27 @@ export function SoundEditor({ serverId, sound, onClose, onSaved, onDeleted }: Pr
         editable={!busy}
         testID="sound-name"
       />
-      <Field
-        label={t('emoji')}
-        placeholder={DEFAULT_EMOJI}
-        value={emoji}
-        onChangeText={setEmoji}
-        maxLength={16}
-        editable={!busy}
-        testID="sound-emoji"
-      />
+      <View style={styles.line}>
+        <View style={styles.grow}>
+          <Row
+            title={t('emoji')}
+            disabled={busy}
+            end={<Text style={styles.emoji}>{emoji || DEFAULT_EMOJI}</Text>}
+            onPress={() => setPicking(true)}
+            testID="sound-emoji"
+          />
+        </View>
+        {!!emoji && (
+          <IconButton
+            icon="close"
+            label={t('phone:voice.removeEmoji')}
+            disabled={busy}
+            onPress={() => setEmoji('')}
+            testID="sound-emoji-remove"
+          />
+        )}
+      </View>
+      {picking && <EmojiPicker onPick={setEmoji} onClose={() => setPicking(false)} />}
       {!!problem && <Problem>{problem}</Problem>}
       <Button
         title={t(sound ? 'save' : 'upload')}
@@ -194,4 +202,7 @@ const useStyles = themed((theme) => ({
   question: { color: theme.title, fontSize: 16 },
   hint: { color: theme.muted, fontSize: 14 },
   problem: { color: theme.danger },
+  line: { flexDirection: 'row', alignItems: 'center' },
+  grow: { flex: 1 },
+  emoji: { color: theme.title, fontSize: 28 },
 }));

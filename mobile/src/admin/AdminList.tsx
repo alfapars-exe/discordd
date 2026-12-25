@@ -24,6 +24,8 @@ type Props<T> = {
   empty: string;
   noResults: string;
   onReload: () => void;
+  /** Given while the server has older rows than these. */
+  onMore?: () => void;
   searchHint: string;
   /** The words a search looks through. */
   words: (row: T) => (string | null)[];
@@ -43,6 +45,7 @@ export function AdminList<T extends { id: string }>({
   empty,
   noResults,
   onReload,
+  onMore,
   searchHint,
   words,
   sorts,
@@ -111,6 +114,24 @@ export function AdminList<T extends { id: string }>({
           empty={rows.length > 0 ? noResults : empty}
           onRetry={onReload}
         />
+      }
+      ListFooterComponent={
+        onMore &&
+        (error ? (
+          sortedRows.length > 0 && (
+            <ListState loading={false} error={error} empty={empty} onRetry={onReload} />
+          )
+        ) : (
+          <View style={styles.search}>
+            <Button
+              title={t('common:showMore')}
+              kind="plain"
+              busy={loading}
+              onPress={onMore}
+              testID="admin-more"
+            />
+          </View>
+        ))
       }
       onRefresh={onReload}
       refreshing={loading && rows.length > 0}
