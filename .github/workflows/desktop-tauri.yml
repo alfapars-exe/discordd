@@ -44,7 +44,7 @@ jobs:
         working-directory: client
         run: |
           npm ci --ignore-scripts
-          npx vitest run src/platform
+          npx --no-install vitest run src/platform
           npm run build
       # The real shell, hidden, against a server on the runner itself.
       - name: End-to-end check
