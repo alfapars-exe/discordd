@@ -55,7 +55,12 @@ export async function openWeb({ username, password, server, channel }) {
         return pictures.some((picture) => picture.naturalWidth === 90);
       });
     },
-    sees: (text) => page.locator('.messages-scroll').getByText(text, { exact: true }).waitFor(),
+    /** A message that follows one of the same person has the time behind its text. */
+    sees: (text) => {
+      const words = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const message = new RegExp(`^\\s*${words}\\s*(\\d{1,2}:\\d{2}.*)?$`, 'u');
+      return page.locator('.messages-scroll').getByText(message).waitFor();
+    },
     screenshot: (path) => page.screenshot({ path }),
     close: () => browser.close(),
   };
