@@ -32,7 +32,7 @@ export async function openWeb({ username, password, server, channel }) {
   }
   await page
     .getByRole('navigation', { name: 'Servers', exact: true })
-    .getByRole('button', { name: server, exact: true })
+    .getByTitle(server, { exact: true }) // Its label also counts unread messages.
     .click();
   await page.locator('button.ch-tree-item', { hasText: channel }).first().click();
   const composer = page.getByPlaceholder(/^Message #/i);
