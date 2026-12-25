@@ -2,7 +2,6 @@ import { act, screen, waitFor } from '@testing-library/react-native';
 import { useBlockStore } from '../../../client/src/stores/blockStore';
 import { useDMStore } from '../../../client/src/stores/dmStore';
 import { useGroupDMStore } from '../../../client/src/stores/groupDMStore';
-import { useToastStore } from '../../../client/src/stores/toastStore';
 import { sent, server, signIn, user } from '../../test/app';
 import { navigation } from '../navigation';
 import {
@@ -14,9 +13,11 @@ import {
   friendship,
   group,
   hold,
+  page,
   person,
   press,
   text,
+  toasts,
   type,
 } from './testing';
 
@@ -34,8 +35,6 @@ async function openList() {
   await press('tab-messages');
   await screen.findByTestId('my-notes');
 }
-const page = () => navigation.getCurrentRoute();
-const toasts = () => useToastStore.getState().toasts.map((toast) => toast.message);
 
 describe('the list of conversations', () => {
   it('has the notes, the groups and the people, and finds one by name', async () => {

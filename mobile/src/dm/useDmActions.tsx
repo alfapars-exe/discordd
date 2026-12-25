@@ -7,13 +7,14 @@ import { useDeveloperSettingsStore } from '../../../client/src/stores/developerS
 import { useDMStore } from '../../../client/src/stores/dmStore';
 import { useFriendStore } from '../../../client/src/stores/friendStore';
 import { useToastStore } from '../../../client/src/stores/toastStore';
+import { useUIStore } from '../../../client/src/stores/uiStore';
 import type { DMChannelWithUser } from '../../../client/src/types';
 import { copyToClipboard } from '../../../client/src/utils/constants';
 import { tell } from '../people/actions';
 import { memberName } from '../people/names';
 import { ReportSheet } from '../people/ReportSheet';
 import { Menu, type MenuItem } from '../ui/Menu';
-import { changeDm, toastError } from './dms';
+import { changeDm, dmById, toastError } from './dms';
 
 type Actions = { items: (MenuItem | false | undefined)[]; sheets: ReactNode };
 
@@ -57,6 +58,10 @@ export function useDmActions(dm: DMChannelWithUser | undefined): Actions {
     });
     if (sure) await tell(useBlockStore.getState().blockUser(person.id));
   };
+  const hide = async () => {
+    await changeDm(id, store.hideDM(id), (now) => !now);
+    if (!dmById(id)) useUIStore.getState().closeDMTab(id);
+  };
   const copy = () =>
     copyToClipboard(person.id).then(
       () => useToastStore.getState().addToast('success', t('userIdCopied')),
@@ -95,6 +100,12 @@ export function useDmActions(dm: DMChannelWithUser | undefined): Actions {
         testID: 'dm-profile',
       },
       {
+        title: t('searchInMessages'),
+        icon: 'search',
+        onPress: () => navigation.navigate('DmSearch', { channelId: id }),
+        testID: 'dm-search',
+      },
+      {
         title: t('markAsRead'),
         icon: 'check',
         disabled: unread === 0,
@@ -125,7 +136,7 @@ export function useDmActions(dm: DMChannelWithUser | undefined): Actions {
       {
         title: t('closeDM'),
         icon: 'close',
-        onPress: () => void changeDm(id, store.hideDM(id), (now) => !now),
+        onPress: () => void hide(),
         testID: 'dm-close',
       },
       {

@@ -1,3 +1,4 @@
+import { StackActions, useNavigation } from '@react-navigation/native';
 import { useAuthStore } from '../../../client/src/stores/authStore';
 import { useDMStore } from '../../../client/src/stores/dmStore';
 import { usePresenceStore } from '../../../client/src/stores/presenceStore';
@@ -37,4 +38,26 @@ export async function changeDm(
 ) {
   await action;
   if (!worked(dmById(id))) toastError();
+}
+
+/** Goes to one message of a conversation, from its pins or from a search. */
+export function useShowMessage(channelId: string) {
+  const navigation = useNavigation();
+  return async (messageId: string) => {
+    const { fetchMessagesAround, setScrollToMessageId } = useDMStore.getState();
+    const dm = dmById(channelId);
+    if (!dm || !(await fetchMessagesAround(channelId, messageId))) return toastError();
+    if (!navigation.isFocused()) return;
+    setScrollToMessageId(messageId);
+    navigation.dispatch(StackActions.popTo('Dm', { channelId, name: dmName(dm) }));
+  };
+}
+
+/** Lists come still encrypted; what the conversation has already read is shown readable. */
+export function readable<T extends { id: string; content: string | null }>(
+  message: T,
+  loaded: { id: string; content: string | null }[] | undefined,
+): T {
+  const known = loaded?.find((other) => other.id === message.id);
+  return message.content === null && known ? { ...message, content: known.content } : message;
 }

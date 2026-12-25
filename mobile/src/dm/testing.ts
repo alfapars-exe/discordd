@@ -1,7 +1,12 @@
 /** What the tests of the conversations share. */
-import { fireEvent, screen } from '@testing-library/react-native';
+import { act, fireEvent, screen } from '@testing-library/react-native';
 import i18n from '../../../client/src/i18n';
-import { sent, server, user } from '../../test/app';
+import { useToastStore } from '../../../client/src/stores/toastStore';
+import { useUIStore } from '../../../client/src/stores/uiStore';
+import { sent, server, signIn, user } from '../../test/app';
+import NativeVault from '../client/crypto/NativeVault';
+import type { generateAllKeys } from '../client/crypto/signalProtocol';
+import { navigation } from '../navigation';
 
 export const person = (id: string, username: string, more: object = {}) => ({
   id,
@@ -69,3 +74,61 @@ export const hold = async (id: string) => fireEvent(await screen.findByTestId(id
 export const type = async (id: string, value: string) =>
   fireEvent.changeText(await screen.findByTestId(id), value);
 export const body = (method: string, path: string) => JSON.parse(sent(method, path).at(-1)!.body);
+
+export const dmMessage = (id: string, channelId: string, content: string | null, more = {}) => ({
+  id,
+  dm_channel_id: channelId,
+  user_id: 'u2',
+  content,
+  created_at: '2026-12-20T09:00:00Z',
+  edited_at: null,
+  is_pinned: false,
+  reply_to_id: null,
+  referenced_message: null,
+  author: berk,
+  attachments: [],
+  reactions: [],
+  encryption_version: 0,
+  ciphertext: null,
+  sender_device_id: null,
+  e2ee_metadata: null,
+  ...more,
+});
+export const history = (messages: object[], more = false) => ({ messages, has_more: more });
+
+/** Opens a conversation the way the rest of the app does. */
+export async function openTalk(id: string, kind: 'dm' | 'group-dm' = 'dm') {
+  await signIn();
+  await screen.findByTestId('server-menu');
+  await act(async () => useUIStore.getState().openTab(id, kind, 'Sohbet'));
+}
+export const page = () => navigation.getCurrentRoute();
+export const toasts = () => useToastStore.getState().toasts.map((toast) => toast.message);
+
+/** A device of someone else with its real keys, made by the same Rust code as this phone's. */
+export function deviceOf(userId: string) {
+  const keys = JSON.parse(NativeVault.call(`peer-${userId}`, JSON.stringify({ op: 'generate' })))
+    .value as Awaited<ReturnType<typeof generateAllKeys>>;
+  const [first] = keys.oneTimePreKeys;
+  return {
+    device_id: `device-${userId}`,
+    registration_id: keys.registrationId,
+    identity_key: keys.identityPublicKey,
+    signing_key: keys.signingPublicKey,
+    signed_prekey_id: keys.signedPreKey.id,
+    signed_prekey: keys.signedPreKey.publicKey,
+    signed_prekey_signature: keys.signedPreKey.signature,
+    one_time_prekey_id: first.id,
+    one_time_prekey: first.publicKey,
+  };
+}
+/** The devices the server tells of, before an encrypted message is sent. */
+export function devices(...userIds: string[]) {
+  server.answers['GET /dms/send-capabilities'] = {};
+  server.answers['GET /users/u1/prekey-bundles'] = [];
+  for (const id of userIds) {
+    const device = deviceOf(id);
+    server.answers[`GET /users/${id}/prekey-bundles`] = [device];
+    server.answers[`GET /users/${id}/devices`] = [device];
+  }
+}
