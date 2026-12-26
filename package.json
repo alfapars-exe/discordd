@@ -31,7 +31,7 @@
     "electron": "^45",
     "electron-builder": "26.18.0",
     "rcedit": "^5.0.2",
-    "typescript": "~7.0.2"
+    "typescript": "~7.1.2"
   },
   "overrides": {
     "app-builder-lib": {
