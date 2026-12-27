@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error -- a build script without types
 import { buildAdapter, output } from "../../../scripts/build-tauri-adapter.mjs";
@@ -84,7 +85,7 @@ describe("Tauri adapter", () => {
 
   it("runs as a plain script", () => {
     const { shell } = page();
-    new Function("window", buildAdapter())(shell);
+    runInNewContext(buildAdapter(), { window: shell });
     expect(shell.electronAPI?.getVersion).toBeTypeOf("function");
     expect(shell.hichatDesktopShell).toBe("tauri");
   });
