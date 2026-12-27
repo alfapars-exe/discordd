@@ -14,7 +14,7 @@
 
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { isElectron } from "../../utils/constants";
+import { isDesktopShell } from "../../utils/constants";
 import { useToastStore } from "../../stores/toastStore";
 import PlatformCapabilities from "./PlatformCapabilities";
 import { useSettingsDraft } from "./settingsWorkspaceContext";
@@ -23,6 +23,7 @@ import {
   openLogsFolder,
   submitDiagnosticsReport,
 } from "../../api/diagnostics";
+import { getDesktopApi } from "../../platform/desktop";
 
 const card: React.CSSProperties = {
   background: "var(--bg-3)",
@@ -58,13 +59,14 @@ function DiagnosticsSettings() {
   const [traceSeconds, setTraceSeconds] = useState(30);
   useSettingsDraft(!!description || reporting);
 
-  const electron = isElectron();
+  const desktop = isDesktopShell();
 
   useEffect(() => {
-    if (electron && window.electronAPI?.getDiagnosticVerbose) {
-      window.electronAPI.getDiagnosticVerbose().then(setVerbose).catch(() => {});
+    const api = getDesktopApi();
+    if (desktop && api?.getDiagnosticVerbose) {
+      api.getDiagnosticVerbose().then(setVerbose).catch(() => {});
     }
-  }, [electron]);
+  }, [desktop]);
 
   useEffect(() => {
     if (!tracing) return;
@@ -73,11 +75,12 @@ function DiagnosticsSettings() {
   }, [tracing]);
 
   async function handleTrace() {
-    if (!window.electronAPI?.capturePerformanceTrace) return;
+    const api = getDesktopApi();
+    if (!api?.capturePerformanceTrace) return;
     setTraceSeconds(30);
     setTracing(true);
     try {
-      const result = await window.electronAPI.capturePerformanceTrace();
+      const result = await api.capturePerformanceTrace();
       if (result.saved) addToast("success", t("performanceTrace.saved"));
     } catch {
       addToast("error", t("performanceTrace.error"));
@@ -88,7 +91,7 @@ function DiagnosticsSettings() {
 
   async function handleCancelTrace() {
     try {
-      await window.electronAPI?.cancelPerformanceTrace?.();
+      await getDesktopApi()?.cancelPerformanceTrace?.();
     } finally {
       setTracing(false);
     }
@@ -135,7 +138,7 @@ function DiagnosticsSettings() {
     const next = !verbose;
     setVerbose(next);
     try {
-      await window.electronAPI?.setDiagnosticVerbose?.(next);
+      await getDesktopApi()?.setDiagnosticVerbose?.(next);
     } catch {
       setVerbose(!next); // revert on failure
       addToast("error", "Ayar kaydedilemedi.", 4000);
@@ -197,7 +200,7 @@ function DiagnosticsSettings() {
           <button style={btn} onClick={handleExport} disabled={exporting}>
             {exporting ? "Kaydediliyor…" : "Tanılamayı dışa aktar"}
           </button>
-          {electron && (
+          {desktop && (
             <button style={btn} onClick={() => void openLogsFolder()}>
               Log klasörünü aç
             </button>
@@ -206,7 +209,7 @@ function DiagnosticsSettings() {
       </div>
 
       {/* Verbose toggle (Electron only) */}
-      {electron && (
+      {desktop && (
         <div style={card}>
           <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, cursor: "pointer" }}>
             <span>
@@ -222,7 +225,7 @@ function DiagnosticsSettings() {
         </div>
       )}
 
-      {electron && (
+      {desktop && (
         <div style={card}>
           <h3 style={{ fontSize: 15, fontWeight: 600, color: "var(--t1)", marginBottom: 8 }}>
             {t("performanceTrace.title")}

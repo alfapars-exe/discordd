@@ -1,12 +1,13 @@
 import { useLayoutEffect } from "react";
 import { subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../api/authSessionEvents";
+import { getDesktopApi } from "../platform/desktop";
 
 /** Explicitly clear the native widget when the authenticated layout disappears. */
 export function useVoiceOverlayCleanup() {
   useLayoutEffect(() => {
     const clear = () => {
       // Older preloads return void; neither void nor failure is an acknowledgement.
-      void Promise.resolve(window.electronAPI?.sendVoiceOverlaySnapshot?.({
+      void Promise.resolve(getDesktopApi()?.sendVoiceOverlaySnapshot?.({
       enabled: false, voiceOverlayMode: "desktop", participants: [], speakingOpacity: 100,
       idleOpacity: 35, scale: 100, position: "bottom-left", speakingOnly: false,
       voiceOverlayAvatarSize: "small", voiceOverlayNameDisplay: "always", voiceOverlayMaxParticipants: 0,

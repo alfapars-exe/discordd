@@ -6,6 +6,7 @@ vi.mock("../utils/constants", () => ({
   API_BASE_URL: "https://api.test.local/api",
   SERVER_URL: "https://api.test.local",
   isElectron: () => true,
+  isDesktopShell: () => true,
   isCapacitor: () => false,
   isAppProtocolPage: () => true,
 }));

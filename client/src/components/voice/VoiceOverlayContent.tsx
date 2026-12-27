@@ -3,6 +3,7 @@ import GameActivityNotices from "./GameActivityNotices";
 import { visibleOverlayGameActivityNotices, type OverlayGameActivityNotice } from "../../../../electron/voice-overlay-contract";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { getDesktopApi } from "../../platform/desktop";
 
 export type VoiceOverlaySnapshot = {
   unlocked?: boolean;
@@ -84,13 +85,13 @@ function VoiceOverlayToolbar({ snapshot }: { snapshot: VoiceOverlaySnapshot }) {
   const actionBusy = useRef(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const actionsEnabled = (snapshot.unlocked || snapshot.voiceOverlayClickableActions) && !!window.electronAPI?.sendOverlayVoiceAction;
+  const actionsEnabled = (snapshot.unlocked || snapshot.voiceOverlayClickableActions) && !!getDesktopApi()?.sendOverlayVoiceAction;
   async function act(action: "toggle-mute" | "toggle-deafen") {
     if (!actionsEnabled || actionBusy.current || !snapshot.voiceActionSession) return;
     actionBusy.current = true;
     setActionPending(true);
     setActionFailed(false);
-    try { if (await window.electronAPI!.sendOverlayVoiceAction!(action, snapshot.voiceActionSession) !== true && mounted.current) setActionFailed(true); }
+    try { if (await getDesktopApi()!.sendOverlayVoiceAction!(action, snapshot.voiceActionSession) !== true && mounted.current) setActionFailed(true); }
     catch { if (mounted.current) setActionFailed(true); }
     finally { if (mounted.current) { actionBusy.current = false; setActionPending(false); } }
   }
@@ -109,7 +110,7 @@ function NotificationInboxButton({ session, replySession, replyButtons = [] }: {
   const mounted = useRef(true);
   const busy = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const send = window.electronAPI?.sendOverlayOpenInbox;
+  const send = getDesktopApi()?.sendOverlayOpenInbox;
   async function openInbox() {
     if (!send || busy.current) return;
     busy.current = true;
@@ -125,9 +126,10 @@ function NotificationInboxButton({ session, replySession, replyButtons = [] }: {
     }
   }
   async function prepareReply(notificationId: string) {
-    if (!replySession || !window.electronAPI?.sendOverlayPrepareNotificationReply || busy.current) return;
+    const api = getDesktopApi();
+    if (!replySession || !api?.sendOverlayPrepareNotificationReply || busy.current) return;
     busy.current = true; setPending(true); setFailed(false);
-    try { if (await window.electronAPI.sendOverlayPrepareNotificationReply({ session: replySession, notificationId }) !== true && mounted.current) setFailed(true); }
+    try { if (await api.sendOverlayPrepareNotificationReply({ session: replySession, notificationId }) !== true && mounted.current) setFailed(true); }
     catch { if (mounted.current) setFailed(true); }
     finally { busy.current = false; if (mounted.current) setPending(false); }
   }
@@ -135,7 +137,7 @@ function NotificationInboxButton({ session, replySession, replyButtons = [] }: {
     && Number.isInteger(item.row) && item.row >= 0 && item.row < 3 && all.findIndex(other => other.id === item.id || other.row === item.row) === index);
   return <div className="voice-overlay-notification-action-surface" style={{ height: 20 + (buttons.length ? Math.max(...buttons.map(item => item.row)) + 1 : 0) * 32 }}>
     {replySession && buttons.map(item => <button key={item.id} type="button" tabIndex={-1} style={{ position: "absolute", top: 20 + item.row * 32 + 6, left: 0 }}
-      disabled={pending || !window.electronAPI?.sendOverlayPrepareNotificationReply} aria-label={t("overlayPrepareReply")} onClick={() => void prepareReply(item.id)}>{t("overlayPrepareReply")}</button>)}
+      disabled={pending || !getDesktopApi()?.sendOverlayPrepareNotificationReply} aria-label={t("overlayPrepareReply")} onClick={() => void prepareReply(item.id)}>{t("overlayPrepareReply")}</button>)}
     <button type="button" tabIndex={-1} disabled={!send || pending} aria-label={t("overlayOpenInbox")} title={t(failed ? "overlayOpenInboxFailed" : "overlayOpenInbox")}
       onClick={() => void openInbox()}>{t("overlayOpenInbox")}</button>
     {failed && <span className="voice-overlay-inbox-error" role="alert" aria-label={t("overlayOpenInboxFailed")} title={t("overlayOpenInboxFailed")}>!</span>}
@@ -150,8 +152,8 @@ function ChatActionSurface({ openSession, composeSession }: { openSession?: stri
   const busy = useRef(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const openChat = window.electronAPI?.sendOverlayOpenChat;
-  const openComposer = window.electronAPI?.sendOverlayOpenChatComposer;
+  const openChat = getDesktopApi()?.sendOverlayOpenChat;
+  const openComposer = getDesktopApi()?.sendOverlayOpenChatComposer;
   const send = async (kind: "main" | "composer") => {
     const session = kind === "main" ? openSession : composeSession;
     const callback = kind === "main" ? openChat : openComposer;
@@ -186,9 +188,9 @@ function ChatComposer({ session, label }: { session: string; label?: string }) {
   const busy = useRef(false);
   const textarea = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { mounted.current = true; textarea.current?.focus(); return () => { mounted.current = false; }; }, []);
-  const sendMessage = window.electronAPI?.sendOverlayChatMessage;
-  const closeComposer = window.electronAPI?.closeOverlayChatComposer;
-  useEffect(() => window.electronAPI?.onOverlayChatComposerClosed?.((event) => {
+  const sendMessage = getDesktopApi()?.sendOverlayChatMessage;
+  const closeComposer = getDesktopApi()?.closeOverlayChatComposer;
+  useEffect(() => getDesktopApi()?.onOverlayChatComposerClosed?.((event) => {
     if (event?.session !== session || !mounted.current) return;
     setDraft("");
     setResult(null);

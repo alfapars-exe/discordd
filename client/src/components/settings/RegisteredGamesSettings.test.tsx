@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ElectronRegisteredGame, ElectronRegisteredGamesSnapshot } from "../../types/electron";
+import type { DesktopRegisteredGame, DesktopRegisteredGamesSnapshot } from "../../platform/desktopApi";
 import RegisteredGamesSettings from "./RegisteredGamesSettings";
 
 const { translate, createFeedbackTicket } = vi.hoisted(() => ({
@@ -14,7 +14,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => ({ t: translate, i18n: { language: "en" } }),
 }));
 
-const game: ElectronRegisteredGame = {
+const game: DesktopRegisteredGame = {
   id: "12345678-1234-1234-1234-123456789012",
   displayName: "Sample Game",
   executableName: "sample.exe",
@@ -166,8 +166,8 @@ describe("RegisteredGamesSettings", () => {
   });
 
   it("does not let an older poll restore a game after a confirmed removal", async () => {
-    let resolvePoll!: (snapshot: ElectronRegisteredGamesSnapshot) => void;
-    const delayedPoll = new Promise<ElectronRegisteredGamesSnapshot>((resolve) => { resolvePoll = resolve; });
+    let resolvePoll!: (snapshot: DesktopRegisteredGamesSnapshot) => void;
+    const delayedPoll = new Promise<DesktopRegisteredGamesSnapshot>((resolve) => { resolvePoll = resolve; });
     const removeRegisteredGame = vi.fn().mockResolvedValue(true);
     const getRegisteredGames = vi.fn()
       .mockResolvedValueOnce({ detection: "available", backgroundDetectionEnabled: false, games: [game] })

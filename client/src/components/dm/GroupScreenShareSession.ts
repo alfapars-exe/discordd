@@ -1,6 +1,6 @@
 import {SystemAudioCaptureSession}from "../../audio/systemAudioCaptureSession";
 import {subscribeCaptureAdmission}from "../../audio/microphoneAdmission";
-import {isElectron}from "../../utils/constants";
+import {isDesktopShell}from "../../utils/constants";
 import {SCREEN_SHARE_AUDIO_PUBLISH}from "../../hooks/useScreenSharePublishDefaults";
 import { ConnectionState, LocalAudioTrack, LocalVideoTrack, Track, type LocalTrack, type Room, type TrackPublishOptions } from "livekit-client";
 import { captureAdmissionCurrent } from "../../audio/microphoneAdmission";
@@ -34,9 +34,9 @@ export class GroupScreenShareSession {
     this.started = true;
     // Browser audio is supplied only by the explicit source-picker choice.
     // Electron uses a separate non-stealing process-exclusive capture lease.
-    const captured = await this.room.localParticipant.createScreenTracks({ audio: audioRequested&&!isElectron()?{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:2}:false, resolution: privateScreenResolution(settings, this.display), contentHint });
+    const captured = await this.room.localParticipant.createScreenTracks({ audio: audioRequested&&!isDesktopShell()?{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:2}:false, resolution: privateScreenResolution(settings, this.display), contentHint });
     const tracks = captured.filter(track => track.kind === Track.Kind.Video);
-    const capturedAudio=captured.filter(track=>track.kind===Track.Kind.Audio&&audioRequested&&!isElectron()).slice(0,1);
+    const capturedAudio=captured.filter(track=>track.kind===Track.Kind.Audio&&audioRequested&&!isDesktopShell()).slice(0,1);
     captured.filter(track=>!tracks.includes(track)&&!capturedAudio.includes(track)).forEach(track=>track.stop());
     if (!this.current() || tracks.length === 0) { captured.forEach(track => track.stop()); return false; }
     this.tracks = [...tracks,...capturedAudio];
@@ -59,7 +59,7 @@ export class GroupScreenShareSession {
       }
       if(audioRequested&&this.current()){
         this.audioNotify("starting");
-        if(isElectron()){
+        if(isDesktopShell()){
           await this.startNativeAudio();
         }else if(capturedAudio.length){for(const track of capturedAudio)await this.publishAudio(track);}
         else this.audioNotify("not_returned");

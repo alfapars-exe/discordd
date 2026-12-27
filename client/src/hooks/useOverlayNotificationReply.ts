@@ -20,6 +20,7 @@ import { useOpenAtMessage } from "./useOpenAtMessage";
 import { notificationReplyBinding, prepareOverlayNotificationReply, primeOverlayNotificationReplyAccess, resolveOverlayNotificationReplySource } from "../utils/overlayNotificationReply";
 import type { OverlayNotification } from "../utils/overlayNotifications";
 import i18n from "../i18n";
+import { getDesktopApi } from "../platform/desktop";
 
 export function useOverlayNotificationReply(connected: boolean, notifications: readonly OverlayNotification[]) {
   const owner = useAuthStore(s => s.user?.id);
@@ -32,7 +33,7 @@ export function useOverlayNotificationReply(connected: boolean, notifications: r
   const dmOpenRef = useRef(openAtDMMessage);
   const openRef = useRef(openAtMessage), connectedRef = useRef(connected);
   useLayoutEffect(() => { openRef.current = openAtMessage; dmOpenRef.current = openAtDMMessage; groupOpenRef.current = openAtGroupMessage; connectedRef.current = connected; }, [openAtMessage, openAtDMMessage, openAtGroupMessage, connected]);
-  const bridge = window.electronAPI;
+  const bridge = getDesktopApi();
   const supported = !!bridge?.onOverlayPrepareNotificationReply && !!bridge.confirmOverlayPrepareNotificationReply;
   const ids = notifications.slice(0, 3).map(item => item.id), idsKey = JSON.stringify(ids);
   useEffect(() => {

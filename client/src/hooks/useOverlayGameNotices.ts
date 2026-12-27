@@ -12,6 +12,7 @@ import { useAccessibilityStore } from "../stores/accessibilityStore";
 import { projectAuthorizedOverlayActivity } from "../utils/overlayActivity";
 import { OverlayGameNoticeTracker, type OverlayGameNotice, type OverlayGameTransition } from "../utils/overlayGameNotices";
 import { isGameActivitySourceBlocked, subscribeGameActivityMutations } from "../utils/gameActivityMutation";
+import { getDesktopApi } from "../platform/desktop";
 
 const EMPTY: OverlayGameNotice[] = [];
 let liveProjection: (() => OverlayGameNotice[]) | null = null;
@@ -27,7 +28,7 @@ export function attachOverlayGameNotices(connected: boolean, onChange: (notices:
     const activity = useGameActivityStore.getState(), friends = useFriendStore.getState(), block = useBlockStore.getState();
     const prefs = usePreferencesStore.getState(), voice = useVoiceStore.getState();
     const owned = !!owner && activity.ownerId === owner && activity.authGeneration === generation;
-    const ready = !disposed && connected && !!window.electronAPI && owned && !!activity.epoch && voice.voiceOverlayEnabled
+    const ready = !disposed && connected && !!getDesktopApi() && owned && !!activity.epoch && voice.voiceOverlayEnabled
       && prefs.accountId === owner && prefs.isLoaded && block.ownerId === owner && block.authGeneration === generation && block.snapshotReady
       && auth.manualStatus !== "dnd" && auth.manualStatus !== "offline";
     return {
@@ -51,7 +52,7 @@ export function attachOverlayGameNotices(connected: boolean, onChange: (notices:
     // React can publish a fresh full snapshot. Never resend stale participants.
     const removed = last.filter(item => item.expiresAt > Date.now() && !next.some(current => current.noticeId === item.noticeId)).map(item => item.noticeId);
     if (removed.length) {
-      void window.electronAPI?.clearOverlayGameNotices?.().catch(() => undefined);
+      void getDesktopApi()?.clearOverlayGameNotices?.().catch(() => undefined);
       next = tracker.remintRetainedNoticeIds();
     }
     last = next; onChange(next);
@@ -76,7 +77,8 @@ export function attachOverlayGameNotices(connected: boolean, onChange: (notices:
   ];
   async function poll() {
     const voice = useVoiceStore.getState(), auth = useAuthStore.getState(), owner = auth.user?.id, generation = getAuthGeneration();
-    if (!connected || !owner || !voice.voiceOverlayEnabled || !voice.voiceOverlayNowPlayingNotifications || !window.electronAPI?.getRegisteredGameActivity) {
+    const api = getDesktopApi();
+    if (!connected || !owner || !voice.voiceOverlayEnabled || !voice.voiceOverlayNowPlayingNotifications || !api?.getRegisteredGameActivity) {
       localGame = null; ++pollRevision; update(); return;
     }
     if (inFlight || disposed) return;
@@ -84,7 +86,7 @@ export function attachOverlayGameNotices(connected: boolean, onChange: (notices:
     const revision = ++pollRevision, epoch = useGameActivityStore.getState().epoch;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await Promise.race([window.electronAPI.getRegisteredGameActivity(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 4500); })]);
+      const result = await Promise.race([api.getRegisteredGameActivity(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 4500); })]);
       if (disposed || revision !== pollRevision || owner !== useAuthStore.getState().user?.id || generation !== getAuthGeneration() || epoch !== useGameActivityStore.getState().epoch) return;
       localGame = result?.enabled && result.game && !isGameActivitySourceBlocked(result.game.id) ? { id: result.game.id, ...(result.game.canonicalGameId === "steam:730" ? { canonicalGameId: "steam:730" } : {}) } : null;
       localAt = Date.now();
@@ -101,7 +103,7 @@ export function attachOverlayGameNotices(connected: boolean, onChange: (notices:
   return () => {
     disposed = true; ++pollRevision; localGame = null;
     subscriptions.forEach(unsubscribe => unsubscribe()); clearInterval(refresh); clearInterval(expire);
-    if (liveProjection === project) { liveProjection = null; void window.electronAPI?.clearOverlayGameNotices?.().catch(() => undefined); }
+    if (liveProjection === project) { liveProjection = null; void getDesktopApi()?.clearOverlayGameNotices?.().catch(() => undefined); }
   };
 }
 

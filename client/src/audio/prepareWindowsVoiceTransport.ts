@@ -1,4 +1,4 @@
-import { isElectron } from "../utils/constants";
+import { isDesktopShell } from "../utils/constants";
 
 export const VOICE_TRANSPORT_PREPARATION_TIMEOUT_MS = 2_000;
 let preparation: Promise<void> | undefined;
@@ -7,7 +7,7 @@ const listeners = new Set<() => void>();
 
 function canPrepare() {
   // Match manualNativeVideo's Windows desktop policy without importing video/SDK code.
-  return isElectron() && /Windows/i.test(navigator.userAgent)
+  return isDesktopShell() && /Windows/i.test(navigator.userAgent)
     && typeof VideoEncoder !== "undefined" && typeof VideoEncoder.isConfigSupported === "function";
 }
 

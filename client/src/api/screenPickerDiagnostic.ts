@@ -32,7 +32,8 @@
  */
 
 import { logToServer } from "./clientLog";
-import { isElectron } from "../utils/constants";
+import { isDesktopShell } from "../utils/constants";
+import { getDesktopApi } from "../platform/desktop";
 
 let installed = false;
 
@@ -50,8 +51,8 @@ function levelFor(phase: string): "info" | "warn" | "error" {
 
 export function installScreenPickerDiagnosticForwarder(): void {
   if (installed) return;
-  if (!isElectron()) return;
-  const api = window.electronAPI;
+  if (!isDesktopShell()) return;
+  const api = getDesktopApi();
   if (!api?.onScreenPickerDiagnostic) return;
   installed = true;
 

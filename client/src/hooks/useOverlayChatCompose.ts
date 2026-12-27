@@ -7,6 +7,7 @@ import { useMessageStore } from "../stores/messageStore";
 import { useDMStore } from "../stores/dmStore";
 import { useGroupDMStore } from "../stores/groupDMStore";
 import { getLiveOverlayChatTarget } from "../utils/overlayChatAccess";
+import { getDesktopApi } from "../platform/desktop";
 
 type ChatSendRequest = { session: string; requestId: string; text: string };
 type ChatSendResult = "sent" | "failed" | "unavailable";
@@ -49,7 +50,7 @@ export function useOverlayChatCompose(connected: boolean, chatReady: boolean): s
   const enabled = useVoiceStore((s) => !s.voiceOverlayCompatibility && s.voiceOverlayEnabled && s.voiceOverlayChat
     && s.voiceOverlayChatActions && s.voiceOverlayChatCompose);
   const destination = useUIStore((s) => s.destination);
-  const composeBridge = window.electronAPI;
+  const composeBridge = getDesktopApi();
   const [sessionEpoch, setSessionEpoch] = useState(0);
   const initialTarget = getLiveOverlayChatTarget(true);
   const channelId = initialTarget?.channelId;

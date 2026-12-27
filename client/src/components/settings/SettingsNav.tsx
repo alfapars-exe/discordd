@@ -6,11 +6,12 @@ import { useSettingsStore } from "../../stores/settingsStore";
 import { useAuthStore } from "../../stores/authStore";
 import { useActiveMembers } from "../../stores/memberStore";
 import { useIsMobile } from "../../hooks/useMediaQuery";
-import { isElectron } from "../../utils/constants";
+import { isDesktopShell } from "../../utils/constants";
 import type { SettingsTab } from "../../stores/settingsStore";
 import { UI_SHELL_V2 } from "../../utils/uiShell";
 import { getSettingsGroups, SETTINGS_SECTIONS } from "./settingsNavigation";
 import { SettingsWorkspaceContext } from "./settingsWorkspaceContext";
+import { getDesktopApi } from "../../platform/desktop";
 
 function SettingsNav() {
   const { t } = useTranslation("settings");
@@ -32,14 +33,14 @@ function SettingsNav() {
   // Live app version — read once from electron main (bundled package.json).
   const [appVersion, setAppVersion] = useState<string | null>(null);
   useEffect(() => {
-    window.electronAPI?.getVersion().then(setAppVersion).catch(() => {});
+    getDesktopApi()?.getVersion().then(setAppVersion).catch(() => {});
   }, []);
 
   const isPlatformAdmin = user?.is_platform_admin ?? false;
 
   // Build the allowed navigation first. Searching must never reveal an
   // admin-only or desktop-only destination that was previously hidden.
-  const groups = getSettingsGroups(perms, isPlatformAdmin, isElectron(), UI_SHELL_V2 ? context : undefined);
+  const groups = getSettingsGroups(perms, isPlatformAdmin, isDesktopShell(), UI_SHELL_V2 ? context : undefined);
   const search = query.trim().toLocaleLowerCase();
   const visibleGroups = groups.map((group) => ({ ...group, items: group.items.filter((item) =>
     !search || `${t(group.label)} ${t(item.labelKey)} ${(SETTINGS_SECTIONS[item.id] ?? []).map((section) => t(section.labelKey)).join(" ")} ${activeTab === item.id ? workspace?.sections.map((section) => section.label).join(" ") ?? "" : ""}`.toLocaleLowerCase().includes(search)

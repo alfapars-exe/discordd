@@ -1,7 +1,7 @@
 import {beforeEach,expect,it,vi} from "vitest";
 import {startScreenShare,stopScreenShare} from "./p2pScreenShare";
 const platform=vi.hoisted(()=>({native:false}));
-vi.mock("../utils/constants",()=>({isElectron:()=>platform.native}));
+vi.mock("../utils/constants",()=>({isElectron:()=>platform.native,isDesktopShell:()=>platform.native}));
 const capture=vi.fn();
 function track(){return{kind:"video",enabled:true,readyState:"live",stop:vi.fn(),applyConstraints:vi.fn().mockResolvedValue(undefined)} as unknown as MediaStreamTrack;}
 function fixture(){const camera=track();const sender={track:camera,getParameters:()=>({encodings:[{}]}),setParameters:vi.fn().mockResolvedValue(undefined),replaceTrack:vi.fn(async(next:MediaStreamTrack)=>{sender.track=next;})};const pc={signalingState:"stable",getSenders:()=>[sender]};return{sender,pc:pc as unknown as RTCPeerConnection};}

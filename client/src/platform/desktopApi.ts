@@ -1,24 +1,25 @@
 /**
- * Electron preload API type declarations.
+ * Contract between the client and the desktop shell it runs in.
  *
- * Types for contextBridge.exposeInMainWorld("electronAPI", ...) in electron/preload.ts.
- * window.electronAPI is only available in Electron — undefined in browser mode.
+ * electron/preload.ts provides it as window.electronAPI, and
+ * electron/desktop-api-contract.test.ts keeps the two member sets equal.
+ * Client code reads it through getDesktopApi() in ./desktop.
  */
 
-interface ElectronUpdateInfo {
+interface DesktopUpdateInfo {
   version: string;
   releaseNotes?: string;
   releaseName?: string;
 }
 
-interface ElectronDownloadProgress {
+interface DesktopDownloadProgress {
   percent: number;
   bytesPerSecond: number;
   transferred: number;
   total: number;
 }
 
-interface ElectronDesktopSource {
+interface DesktopSource {
   id: string;
   name: string;
   thumbnail: string;
@@ -31,14 +32,14 @@ interface ElectronDesktopSource {
 }
 
 /** Audio capture header — format info from native audio-capture.exe */
-interface ElectronCaptureAudioHeader {
+interface DesktopCaptureAudioHeader {
   sampleRate: number;
   channels: number;
   bitsPerSample: number;
   formatTag: number; // 1=PCM, 3=IEEE_FLOAT
 }
 
-export interface ElectronRegisteredGame {
+export interface DesktopRegisteredGame {
   id: string;
   displayName: string;
   executableName: string;
@@ -52,16 +53,16 @@ export interface ElectronRegisteredGame {
   lastSeenAt: string | null;
 }
 
-export interface ElectronRegisteredGamesSnapshot {
+export interface DesktopRegisteredGamesSnapshot {
   detection: "available" | "unsupported" | "unavailable";
   /** Helper presence only; available does not imply runtime compatibility. */
   overlaySupport?: "available" | "unavailable" | "unsupported";
   backgroundDetectionEnabled: boolean;
-  games: ElectronRegisteredGame[];
+  games: DesktopRegisteredGame[];
 }
 
 /** Path-free local activity projection; process detection is never triggered by its getter. */
-export interface ElectronRegisteredGameActivity {
+export interface DesktopRegisteredGameActivity {
   enabled: boolean;
   game: { id: string; name: string; canonicalGameId?: "steam:730" } | null;
 }
@@ -71,7 +72,7 @@ export interface ElectronRegisteredGameActivity {
  * or child-process-gone events. Drained by `consumeLastCrash()` on the next
  * launch's first successful login and forwarded to /api/client-log.
  */
-interface ElectronCrashRecord {
+interface DesktopCrashRecord {
   kind: "render-process-gone" | "child-process-gone";
   reason: string;
   exitCode?: number;
@@ -87,7 +88,7 @@ interface ElectronCrashRecord {
   dumpFile?: string;
 }
 
-interface ElectronAPI {
+export interface DesktopAPI {
   reserveApiRequest?: (binding: { url: string; method: string; upstream: string }) => Promise<string>;
   cancelApiRequest?: (id: string) => Promise<boolean>;
   getVersion: () => Promise<string>;
@@ -96,7 +97,7 @@ interface ElectronAPI {
    * Read & clear the persisted crash record (if any) from the previous run.
    * Returns null when there's nothing to report.
    */
-  consumeLastCrash: () => Promise<ElectronCrashRecord | null>;
+  consumeLastCrash: () => Promise<DesktopCrashRecord | null>;
 
   /**
    * Append a structured entry to the always-on local diagnostic log
@@ -125,11 +126,11 @@ interface ElectronAPI {
 
   /** Whether update check was already performed at splash */
   wasUpdateChecked: () => Promise<boolean>;
-  checkUpdate: () => Promise<ElectronUpdateInfo | null>;
+  checkUpdate: () => Promise<DesktopUpdateInfo | null>;
   downloadUpdate: () => Promise<boolean>;
   installUpdate: () => Promise<void>;
 
-  getDesktopSources: () => Promise<ElectronDesktopSource[]>;
+  getDesktopSources: () => Promise<DesktopSource[]>;
 
   /**
    * Physical-pixel metrics of the monitor the app window currently sits on.
@@ -167,14 +168,14 @@ interface ElectronAPI {
   resolveOverlayChatSend?: (value: { session: string; requestId: string; result: "sent" | "failed" | "unavailable" }) => void;
   onOverlayOpenChat?: (callback: (value: { session: string }) => void) => (() => void);
   /** Read local Windows registered-game state; no executable paths are exposed. */
-  getRegisteredGames?: () => Promise<ElectronRegisteredGamesSnapshot>;
+  getRegisteredGames?: () => Promise<DesktopRegisteredGamesSnapshot>;
   syncGameJoinContext?: (context: { origin: string; ownerId: string; generation: number; nonce: string } | null) => Promise<{ accepted: boolean; scopeNonce: string | null }>;
   launchCS2GameJoin?: (request: { scopeNonce: string; ticketId: string; ticket: string; targetUserId: string; offerRevision: number; accessToken: string; requestId: string }) => Promise<"forwarded" | "denied" | "expired" | "busy" | "unavailable" | "error">;
   setRegisteredGameJoinAdapter?: (id: string, adapter: "none" | "cs2-steam") => Promise<boolean>;
-  getRegisteredGameActivity?: () => Promise<ElectronRegisteredGameActivity>;
+  getRegisteredGameActivity?: () => Promise<DesktopRegisteredGameActivity>;
   setRegisteredGamesBackgroundDetection?: (enabled: boolean) => Promise<boolean>;
   /** Ask the main process to select and register a local .exe; paths never cross IPC. */
-  addRegisteredGame?: () => Promise<ElectronRegisteredGame | null>;
+  addRegisteredGame?: () => Promise<DesktopRegisteredGame | null>;
   removeRegisteredGame?: (id: string) => Promise<boolean>;
   /** Local consent groundwork only; game activity upload is not implemented. */
   setRegisteredGameName?: (id: string, name: string) => Promise<boolean>;
@@ -182,7 +183,7 @@ interface ElectronAPI {
   /** Local foreground-window voice-overlay opt-in; unrelated to activity sharing. */
   setRegisteredGameOverlay?: (id: string, allowed: boolean) => Promise<boolean>;
   /** Main process requests screen picker — delivers sources */
-  onShowScreenPicker: (cb: (sources: ElectronDesktopSource[]) => void) => void | (() => void);
+  onShowScreenPicker: (cb: (sources: DesktopSource[]) => void) => void | (() => void);
   /**
    * Re-query desktop sources while the picker is open. Useful when the
    * target window appeared after the picker first opened.
@@ -190,7 +191,7 @@ interface ElectronAPI {
   refreshScreenPickerSources?: () => void;
   /** Result delivered after refreshScreenPickerSources(). */
   onScreenPickerRefreshResult?: (
-    cb: (sources: ElectronDesktopSource[]) => void,
+    cb: (sources: DesktopSource[]) => void,
   ) => void | (() => void);
   /** Detach the refresh-result listener (on picker close). */
   removeScreenPickerRefreshListener?: () => void;
@@ -229,7 +230,7 @@ interface ElectronAPI {
   stopSystemCaptureDiagnostic?: (token: string) => Promise<boolean>;
   /** Remove all capture-related IPC listeners to prevent accumulation */
   removeCaptureListeners: () => void;
-  onCaptureAudioHeader: (cb: (header: ElectronCaptureAudioHeader) => void) => void;
+  onCaptureAudioHeader: (cb: (header: DesktopCaptureAudioHeader) => void) => void;
   onCaptureAudioData: (cb: (data: Uint8Array) => void) => void;
   onCaptureAudioStopped: (cb: () => void) => void;
   onCaptureAudioError: (cb: (msg: string) => void) => void;
@@ -310,17 +311,15 @@ interface ElectronAPI {
   /** Clipboard write via main process IPC — always works */
   writeClipboard: (text: string) => Promise<void>;
 
-  onUpdateAvailable: (cb: (info: ElectronUpdateInfo) => void) => (() => void);
-  onUpdateProgress: (cb: (progress: ElectronDownloadProgress) => void) => (() => void);
-  onUpdateDownloaded: (cb: (info: ElectronUpdateInfo) => void) => (() => void);
+  onUpdateAvailable: (cb: (info: DesktopUpdateInfo) => void) => (() => void);
+  onUpdateProgress: (cb: (progress: DesktopDownloadProgress) => void) => (() => void);
+  onUpdateDownloaded: (cb: (info: DesktopUpdateInfo) => void) => (() => void);
   onUpdateError: (cb: (message: string) => void) => (() => void);
 }
 
 declare global {
   interface Window {
-    /** Only available in Electron, undefined in browser */
-    electronAPI?: ElectronAPI;
+    /** Provided by the desktop shell, undefined in a browser or mobile app. */
+    electronAPI?: DesktopAPI;
   }
 }
-
-export {};

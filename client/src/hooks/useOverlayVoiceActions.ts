@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { getAuthGeneration } from "../api/client";
 import { useVoiceStore } from "../stores/voiceStore";
+import { getDesktopApi } from "../platform/desktop";
 
 // Module-level listener is registered before renderer subscriptions: every policy
 // transition invalidates old opaque grants, even if toggled twice before paint.
@@ -18,7 +19,7 @@ export function useOverlayVoiceActions(toggleMute: () => void, toggleDeafen: () 
   useEffect(() => { callbacks.current = { toggleMute, toggleDeafen }; }, [toggleMute, toggleDeafen]);
   useEffect(() => {
     let disposed = false;
-    const unsubscribe = window.electronAPI?.onOverlayVoiceAction?.((value) => {
+    const unsubscribe = getDesktopApi()?.onOverlayVoiceAction?.((value) => {
     const state = useVoiceStore.getState();
     if (disposed || state.voiceOverlayCompatibility || !state.voiceOverlayEnabled || !state.voiceOverlayQuickActions || !state.currentVoiceChannelId
       || value.session !== getOverlayVoiceSession()) return;

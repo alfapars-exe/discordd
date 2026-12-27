@@ -28,7 +28,7 @@ import { uploadWallpaper, deleteWallpaper } from "../../api/profile";
 import { resolveAssetUrl } from "../../utils/constants";
 import { clearWallpaperCache } from "../../utils/wallpaperCache";
 import { THEMES, THEME_ORDER, type ThemeId } from "../../styles/themes";
-import { isElectron } from "../../utils/constants";
+import { isDesktopShell } from "../../utils/constants";
 import { SHELL_REDESIGN } from "../../utils/uiRedesign";
 
 function AppearanceSettings() {
@@ -540,7 +540,7 @@ function AppearanceSettings() {
         </label>
       )}
 
-      {isElectron() && (
+      {isDesktopShell() && (
         <>
           <label className="settings-toggle-row">
             <span>{t("transparentEnable")}</span>

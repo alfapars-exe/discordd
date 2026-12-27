@@ -66,7 +66,7 @@ import { isScreenShareReconfiguring, LiveKitScreenShareUpdater } from "../webrtc
 import { parkedScreenShareAudio, parkScreenShare, takeParkedScreenShare } from "../webrtc/parkedScreenShare";
 import { captureAdmissionSuspended } from "../audio/microphoneAdmission";
 import {
-  isElectron,
+  isDesktopShell,
   isCapacitor,
   isMobileBrowser,
   canBrowserScreenShare,
@@ -252,7 +252,7 @@ type ShareBranch = "capacitor" | "electron-audio" | "browser";
 function computeShareBranch(): ShareBranch {
   if (isCapacitor()) return "capacitor";
   // The picker can change audio intent while video capture is pending.
-  if (isElectron()) return "electron-audio";
+  if (isDesktopShell()) return "electron-audio";
   return "browser";
 }
 

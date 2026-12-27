@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.mock("../utils/constants", () => ({
   API_BASE_URL: "https://api.test.local/api", SERVER_URL: "https://api.test.local",
-  isElectron: () => false, isCapacitor: () => false, isAppProtocolPage: () => false,
+  isElectron: () => false, isDesktopShell: () => false, isCapacitor: () => false, isAppProtocolPage: () => false,
 }));
 
 const json = (body: unknown) => new Response(JSON.stringify(body), {

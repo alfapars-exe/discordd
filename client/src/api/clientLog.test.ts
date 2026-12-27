@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({ apiClient: vi.fn().mockResolvedValue({ success: true }) }));
 vi.mock("./client", () => ({ apiClient: mocks.apiClient }));
-vi.mock("../utils/constants", () => ({ isElectron: () => false, isCapacitor: () => false }));
+vi.mock("../utils/constants", () => ({ isElectron: () => false, isDesktopShell: () => false, isCapacitor: () => false }));
 
 import { logOptionalTelemetry } from "./clientLog";
 import { usePreferencesStore } from "../stores/preferencesStore";

@@ -6,7 +6,7 @@ import { useSettingsStore } from "../../stores/settingsStore";
 import { useAuthStore } from "../../stores/authStore";
 import { useServerStore } from "../../stores/serverStore";
 import { useActiveMembers } from "../../stores/memberStore";
-import { isElectron, SERVER_URL } from "../../utils/constants";
+import { isDesktopShell, SERVER_URL } from "../../utils/constants";
 import { UI_SHELL_V2 } from "../../utils/uiShell";
 import { getSettingsGroups } from "./settingsNavigation";
 // SettingsNav stays eager — it's the always-visible left rail.
@@ -74,7 +74,7 @@ function SettingsModal() {
   const user = useAuthStore((s) => s.user);
   const members = useActiveMembers();
   const permissions = members.find((member) => member.id === user?.id)?.effective_permissions ?? 0;
-  const allowedTabs = getSettingsGroups(permissions, user?.is_platform_admin ?? false, isElectron(), UI_SHELL_V2 ? context : undefined)
+  const allowedTabs = getSettingsGroups(permissions, user?.is_platform_admin ?? false, isDesktopShell(), UI_SHELL_V2 ? context : undefined)
     .flatMap((group) => group.items.map((item) => item.id));
   const isAllowed = allowedTabs.includes(activeTab) && (!UI_SHELL_V2 || context !== "server" || (!!contextServerId && contextServerId === activeServerId));
   const dialogRef = useRef<HTMLDivElement>(null);

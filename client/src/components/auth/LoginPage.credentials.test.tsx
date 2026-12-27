@@ -8,6 +8,7 @@ import LoginPage from "./LoginPage";
 vi.mock("../../utils/constants", async (original) => ({
   ...await original<typeof import("../../utils/constants")>(),
   isElectron: () => true,
+  isDesktopShell: () => true,
   SERVER_URL: "https://chat.example",
 }));
 vi.mock("react-i18next", () => ({

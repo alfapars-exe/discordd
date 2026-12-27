@@ -25,6 +25,7 @@ vi.mock("../../utils/constants", async () => {
     ...actual,
     isNativeApp: () => true,
     isElectron: () => false,
+    isDesktopShell: () => false,
   };
 });
 

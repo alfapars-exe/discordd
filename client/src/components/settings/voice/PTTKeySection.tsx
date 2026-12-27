@@ -6,7 +6,7 @@
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useVoiceStore } from "../../../stores/voiceStore";
-import { isElectron } from "../../../utils/constants";
+import { isDesktopShell } from "../../../utils/constants";
 import { formatKeyCode } from "./keyCodeLabel";
 import { beginShortcutCapture } from "../../../stores/shortcutCaptureStore";
 
@@ -55,7 +55,7 @@ function PTTKeySection() {
         {isListeningKey ? t("pttListening") : formatKeyCode(pttKey)}
       </button>
       <div className="vs-desc">{t("pttKeyHint")}</div>
-      {!isElectron() && (
+      {!isDesktopShell() && (
         <div className="vs-desc vs-warning">
           {t("pttWebOnly")}
         </div>

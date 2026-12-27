@@ -4,6 +4,7 @@ import { useAuthStore } from "../stores/authStore";
 import { useVoiceStore } from "../stores/voiceStore";
 import { useUIStore } from "../stores/uiStore";
 import { getLiveOverlayChatTarget } from "../utils/overlayChatAccess";
+import { getDesktopApi } from "../platform/desktop";
 
 /** Opens the already-authorized channel in the main application; never sends a message. */
 export function useOverlayChatActions(connected: boolean, chatReady: boolean) {
@@ -31,12 +32,12 @@ export function useOverlayChatActions(connected: boolean, chatReady: boolean) {
       const target = getLiveOverlayChatTarget();
       return target?.type === targetType && target.channelId === channelId && target.serverInfo?.serverId === serverId ? target : null;
     };
-    const unsubscribe = window.electronAPI?.onOverlayOpenChat?.((value) => {
+    const unsubscribe = getDesktopApi()?.onOverlayOpenChat?.((value) => {
       if (busy || value.session !== session || !currentTarget()) return;
       busy = true;
       void (async () => {
         try {
-          if (await window.electronAPI?.confirmOverlayOpenChat?.(session) !== true) return;
+          if (await getDesktopApi()?.confirmOverlayOpenChat?.(session) !== true) return;
           const target = currentTarget();
           if (target) useUIStore.getState().navigate(target);
         } finally { busy = false; }

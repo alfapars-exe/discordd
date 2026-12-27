@@ -12,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import { ownSubscriptions } from "../../utils/ownSubscriptions";
 import { SHELL_REDESIGN } from "../../utils/uiRedesign";
 import { setTitleBarSlot } from "../../utils/titleBarSlot";
+import { getDesktopApi, tellDesktop } from "../../platform/desktop";
 
 function CustomTitleBar() {
   const { t } = useTranslation("settings");
@@ -19,7 +20,7 @@ function CustomTitleBar() {
   const [updateReady, setUpdateReady] = useState(false);
 
   useEffect(() => {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api) return;
 
     return ownSubscriptions([
@@ -29,19 +30,19 @@ function CustomTitleBar() {
   }, []);
 
   function handleMinimize() {
-    window.electronAPI?.minimizeWindow();
+    tellDesktop((api) => api.minimizeWindow());
   }
 
   function handleMaximize() {
-    window.electronAPI?.maximizeWindow();
+    tellDesktop((api) => api.maximizeWindow());
   }
 
   function handleClose() {
-    window.electronAPI?.closeWindow();
+    tellDesktop((api) => api.closeWindow());
   }
 
   function handleUpdate() {
-    void window.electronAPI?.installUpdate().catch(() => {
+    void getDesktopApi()?.installUpdate().catch(() => {
       console.warn("[updater] Install request failed");
     });
   }

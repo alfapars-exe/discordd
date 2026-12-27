@@ -5,13 +5,14 @@ import { useTranslation } from "react-i18next";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuthStore } from "../../stores/authStore";
 import { useToastStore } from "../../stores/toastStore";
-import { isElectron, isNativeApp, SERVER_URL } from "../../utils/constants";
+import { isDesktopShell, isNativeApp, SERVER_URL } from "../../utils/constants";
 import { detectOS, shouldShowDownloadPrompt } from "../../utils/detectOS";
 import { localizeAuthError } from "../../utils/authErrors";
 import { sanitizeReturnUrl } from "../../utils/returnUrl";
 import { useServerWakeUp } from "../../hooks/useServerWakeUp";
 import type { APIResponse, AuthTokens } from "../../types";
 import { loginCredentialOperation } from "./loginCredentialOperation";
+import { getDesktopApi } from "../../platform/desktop";
 
 function LoginPage() {
   // ─── Hooks ───
@@ -59,15 +60,15 @@ function LoginPage() {
   // worth an account rather than a session. The password field stays empty;
   // the user sees a filled username and an immediate sign-in, same as before.
   useEffect(() => {
-    if (!isElectron()) return;
+    if (!isDesktopShell()) return;
     let cancelled = false;
     void (async () => {
-      const saved = await window.electronAPI?.loadCredentials();
+      const saved = await getDesktopApi()?.loadCredentials();
       if (cancelled || !saved) return;
       setUsername(saved.username);
       setRememberMe(true);
       try {
-        const { body } = await window.electronAPI!.loginWithSavedCredentials(SERVER_URL);
+        const { body } = await getDesktopApi()!.loginWithSavedCredentials(SERVER_URL);
         if (cancelled) return;
         // The main process returns the upstream envelope untouched, so this
         // is the same shape authApi.login resolves to and goes through the
@@ -93,9 +94,9 @@ function LoginPage() {
     if (success) {
       wakeUp.reset();
       // Electron: save or clear credentials
-      if (isElectron()) {
+      if (isDesktopShell()) {
         try {
-          await loginCredentialOperation(window.electronAPI, rememberMe, u, p, SERVER_URL);
+          await loginCredentialOperation(getDesktopApi(), rememberMe, u, p, SERVER_URL);
         } catch {
           useToastStore.getState().addToast("warning", t(rememberMe ? "rememberSaveFailed" : "rememberClearFailed"));
         }
@@ -231,7 +232,7 @@ function LoginPage() {
           </div>
 
           {/* Electron: Remember me checkbox */}
-          {isElectron() && (
+          {isDesktopShell() && (
             <label className="auth-remember">
               <input
                 type="checkbox"
