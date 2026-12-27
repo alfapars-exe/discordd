@@ -316,7 +316,7 @@ async function flush(): Promise<void> {
         if (!discard) validatePreferenceResponse(res, usePreferencesStore.getState().accountId, "preferences_save_failed");
         accepted = true;
         parts = rest;
-        inFlight = rest.reduce(merge, {});
+        inFlight = rest.reduce((joined, part) => merge(joined, part), {});
         refused ||= discard;
         await (discard ? discardRefusedValue(version) : acknowledgePatch(version, sent, res.data?.data, refused));
         if (!current(version)) return;
