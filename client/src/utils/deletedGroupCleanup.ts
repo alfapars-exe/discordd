@@ -22,6 +22,15 @@ function captureScope(): (() => boolean) | null {
 
 const isLive = (groupId: string) => useGroupDMStore.getState().groups.some((group) => group.id === groupId);
 
+async function forget(groupIds: string[], isCurrent: () => boolean): Promise<void> {
+  for (const groupId of groupIds) {
+    if (!isCurrent()) return;
+    if (isLive(groupId)) continue;
+    try { await deleteCachedGroupMessages(groupId, isCurrent); }
+    catch { console.warn("[groupDM] deleted group message cleanup failed"); }
+  }
+}
+
 async function run(isCurrent: () => boolean, expectedUserId: string): Promise<void> {
   const cached = (await listCachedGroupIds()).filter((id) => LOOKUP_ID.test(id) && !isLive(id));
   for (let start = 0; start < cached.length; start += BATCH) {
@@ -30,13 +39,8 @@ async function run(isCurrent: () => boolean, expectedUserId: string): Promise<vo
     const res = await listDeletedGroupDMs(asked, { expectedUserId, isCurrent });
     // The text may not be recoverable. Anything but a well-formed answer keeps it.
     const deleted: unknown = res.success ? res.data?.deleted_group_ids : null;
-    if (!Array.isArray(deleted) || !isCurrent()) return;
-    for (const groupId of asked) {
-      if (!deleted.includes(groupId) || isLive(groupId)) continue;
-      if (!isCurrent()) return;
-      try { await deleteCachedGroupMessages(groupId, isCurrent); }
-      catch { console.warn("[groupDM] deleted group message cleanup failed"); }
-    }
+    if (!Array.isArray(deleted)) return;
+    await forget(asked.filter((id) => deleted.includes(id)), isCurrent);
   }
 }
 
