@@ -33,9 +33,11 @@ test("the Tauri installer is recognised as the installed HiChat", () => {
 test("the installer looks for WebView2 before it ends the old version", () => {
   const script = code("build/tauri-installer.nsh");
   assert.ok(script.indexOf("findWebView2") >= 0);
-  assert.ok(script.indexOf("Quit") < script.indexOf("taskkill"));
+  assert.ok(script.indexOf("Quit") < script.indexOf("!insertmacro closeHiChat"));
   // The updating shell is the parent of the installer.
   assert.doesNotMatch(script, /taskkill[^\n]*\/T/);
+  const closing = (text) => /!macro closeHiChat\n[^]*?!macroend/.exec(text)[0];
+  assert.equal(closing(script), closing(code("build/installer.nsh")));
 });
 
 test("a licence is accepted only when a whole choice of it is", () => {

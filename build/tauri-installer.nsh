@@ -22,6 +22,30 @@
   ${EndIf}
 !macroend
 
+; The same as in installer.nsh. Never with /T: the shell that updates itself is
+; the parent of this installer. Nothing may be left running for the uninstaller
+; of an older Electron version, which still uses /T.
+!macro closeHiChat
+  Push $0
+  Push $1
+  StrCpy $1 0
+  ${Do}
+    nsExec::Exec 'taskkill /F /IM "HiChat.exe"'
+    Pop $0
+    ${If} $0 != 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $1 $1 + 1
+    Sleep 500
+  ${LoopUntil} $1 >= 10
+  nsExec::Exec 'taskkill /F /IM "audio-capture.exe"'
+  Pop $0
+  nsExec::Exec 'taskkill /F /IM "game-window.exe"'
+  Pop $0
+  Pop $1
+  Pop $0
+!macroend
+
 !macro customInit
   !insertmacro findWebView2
   ${If} $0 == ""
@@ -42,12 +66,7 @@
     ${EndIf}
   ${EndIf}
 
-  ; As in installer.nsh, but without /T: the shell that updates itself is the
-  ; parent of this installer, and /T would end the installer with it.
-  nsExec::Exec 'taskkill /F /IM "HiChat.exe"'
-  Pop $0
-  nsExec::Exec 'taskkill /F /IM "audio-capture.exe"'
-  Pop $0
+  !insertmacro closeHiChat
   Sleep 500
 
   Delete "$SMPROGRAMS\Electron.lnk"
@@ -55,8 +74,7 @@
 !macroend
 
 !macro customUnInit
-  nsExec::Exec 'taskkill /F /IM "HiChat.exe"'
-  Pop $0
+  !insertmacro closeHiChat
   Sleep 500
 !macroend
 
