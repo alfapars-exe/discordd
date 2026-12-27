@@ -11,7 +11,7 @@ import (
 const MaxDeletedGroupLookup = 100
 
 func validGroupLookupID(id string) bool {
-	if len(id) == 0 || len(id) > 128 {
+	if id == "" || len(id) > 128 {
 		return false
 	}
 	for _, c := range []byte(id) {
