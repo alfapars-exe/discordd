@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:tauri-adapter": "node scripts/build-tauri-adapter.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "test": "vitest run",

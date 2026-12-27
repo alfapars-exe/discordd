@@ -19,7 +19,7 @@ import { apiClient } from "./client";
 import { isDesktopShell, isElectron, isCapacitor } from "../utils/constants";
 import { pushDiagnostic } from "./diagnosticBuffer";
 import { usePreferencesStore } from "../stores/preferencesStore";
-import { getDesktopApi } from "../platform/desktop";
+import { getDesktopApi, isTauriShell } from "../platform/desktop";
 
 type LogLevel = "info" | "warn" | "error";
 
@@ -53,6 +53,8 @@ function getElectronVersion(): Promise<string | null> {
 }
 
 function getPlatform(): string {
+  // The Tauri shell exists for Windows only.
+  if (isTauriShell()) return "tauri-win";
   if (isElectron()) {
     // The userAgent in Electron contains "Electron/X.Y.Z" — sufficient for
     // breakdown by Electron version. OS family is inferred server-side from
