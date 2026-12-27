@@ -447,4 +447,32 @@ mod tests {
         }
         assert!(n > 5, "{n}");
     }
+
+    /// services/group_dm_deleted.go.
+    #[test]
+    fn deleted_lookup_like_go() {
+        let ids = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            service::missing(&ids(&["z", "alive", "a", "z"]), ids(&["alive"])),
+            ids(&["z", "a"])
+        );
+        assert!(service::missing(&[], Vec::new()).is_empty());
+        assert!(service::valid_lookup_id("gdm_0aZ-9"));
+        assert!(service::valid_lookup_id(&"x".repeat(128)));
+        for bad in ["", "a b", "a\0", "\u{131}", &"x".repeat(129)] {
+            assert!(!service::valid_lookup_id(bad), "{bad:?}");
+        }
+        for (body, want) in [
+            (r#"{"group_ids":["a","b"]}"#, Some(ids(&["a", "b"]))),
+            (r#"{"group_ids":null}"#, Some(Vec::new())),
+            ("{}", Some(Vec::new())),
+            ("", None),
+            (r#"{"group_ids":"a"}"#, None),
+            (r#"{"group_ids":[1]}"#, None),
+            (r#"{"group_ids":[],"x":1}"#, None),
+            (r#"{"group_ids":[]} {}"#, None),
+        ] {
+            assert_eq!(service::decode_group_ids(body.as_bytes()), want, "{body}");
+        }
+    }
 }

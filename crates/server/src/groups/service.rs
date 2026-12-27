@@ -13,6 +13,7 @@ use crate::messages::hubcast;
 use sqlx::PgConnection;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::Postgres;
+use std::collections::HashSet;
 
 /// decodeGroupJSON: at most 2 MiB, one JSON value and nothing but
 /// whitespace after it, no unknown field, no type error.
@@ -67,6 +68,34 @@ pub fn decode_update(body: &[u8]) -> Option<UpdateReq> {
 pub fn decode_user_id(body: &[u8]) -> Option<String> {
     let mut id = String::new();
     strict(body, &["user_id"], |_, v| str(&mut id, v)).then_some(id)
+}
+
+/// `{"group_ids": []string}` of Deleted.
+pub fn decode_group_ids(body: &[u8]) -> Option<Vec<String>> {
+    let mut ids: Slice<String> = Slice::new();
+    let ok = strict(body, &["group_ids"], |_, v| ids.set(v, string_elem));
+    let ids = ids.finish();
+    ok.then_some(ids)
+}
+
+/// MaxDeletedGroupLookup.
+const MAX_DELETED_LOOKUP: usize = 100;
+
+/// validGroupLookupID.
+pub(super) fn valid_lookup_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+/// The asked ids without a group, each once and in the order asked.
+pub(super) fn missing(ids: &[String], existing: Vec<String>) -> Vec<String> {
+    let mut seen: HashSet<String> = existing.into_iter().collect();
+    ids.iter()
+        .filter(|id| seen.insert((*id).clone()))
+        .cloned()
+        .collect()
 }
 
 /// models.ToggleDMReactionRequest.
@@ -553,6 +582,19 @@ impl Groups {
         Self::broadcast_group(c, group, None).await?;
         rekey(&remaining, group, epoch);
         Ok(())
+    }
+
+    /// DeletedGroups: a device drops a group's decrypted messages on this
+    /// answer, so any doubt is an error and never a deleted id.
+    pub async fn deleted_groups(&self, ids: &[String]) -> GroupResult<Vec<String>> {
+        if ids.len() > MAX_DELETED_LOOKUP {
+            return Err(bad("at most 100 group_ids"));
+        }
+        if !ids.iter().all(|id| valid_lookup_id(id)) {
+            return Err(bad("invalid group_ids"));
+        }
+        let c = &mut *self.conn().await?;
+        Ok(missing(ids, repo::existing_groups(c, ids).await?))
     }
 
     /// enrichMessageHistory.

@@ -85,6 +85,18 @@ pub async fn is_member(c: &mut PgConnection, group: &str, user: &str) -> GroupRe
     Ok(n > 0)
 }
 
+/// FilterExisting: the ids that still have a group.
+pub async fn existing_groups(c: &mut PgConnection, ids: &[String]) -> GroupResult<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar("SELECT id FROM group_dm_channels WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(c)
+        .await
+        .map_err(db)
+}
+
 /// ListMemberIDs: in joining order.
 pub async fn member_ids(c: &mut PgConnection, group: &str) -> GroupResult<Vec<String>> {
     sqlx::query_scalar(
