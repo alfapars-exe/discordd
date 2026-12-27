@@ -81,6 +81,30 @@ func TestSQLitePreferencesRecursiveMergeAndCompatibility(t *testing.T) {
 	}
 }
 
+func TestSQLitePreferencesNullRemovesServerDMOverride(t *testing.T) {
+	db, repo := preferencesTestRepo(t)
+	ctx := context.Background()
+	// The first step creates the row, the others merge into it.
+	for _, step := range []struct{ patch, want string }{
+		{`{"privacy":{"serverDMDefault":false,"serverDMOverrides":{"a":null,"b":true,"c":false}}}`, `{"privacy":{"serverDMDefault":false,"serverDMOverrides":{"b":true,"c":false}}}`},
+		{`{"privacy":{"serverDMOverrides":{"b":null}}}`, `{"privacy":{"serverDMDefault":false,"serverDMOverrides":{"c":false}}}`},
+		{`{"privacy":{"serverDMOverrides":{"b":null}}}`, `{"privacy":{"serverDMDefault":false,"serverDMOverrides":{"c":false}}}`},
+		{`{"privacy":{"serverDMOverrides":{"c":null}}}`, `{"privacy":{"serverDMDefault":false,"serverDMOverrides":{}}}`},
+	} {
+		got, err := repo.Upsert(ctx, "prefs-user", json.RawMessage(step.patch))
+		if err != nil {
+			t.Fatalf("%s: %v", step.patch, err)
+		}
+		var stored string
+		if err := db.Conn.QueryRow(`SELECT data FROM user_preferences WHERE user_id = ?`, "prefs-user").Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored != step.want || string(got.Data) != step.want {
+			t.Fatalf("%s: stored %s, returned %s, want %s", step.patch, stored, got.Data, step.want)
+		}
+	}
+}
+
 func TestSQLitePreferencesGetManyStrictIsBoundedAndDefaultsMissingRows(t *testing.T) {
 	_, repo := preferencesTestRepo(t)
 	ctx := context.Background()

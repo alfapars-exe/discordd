@@ -48,7 +48,7 @@ func dm(raw string) string {
 	var p struct {
 		Privacy struct {
 			ServerDMDefault   *bool           `json:"serverDMDefault"`
-			ServerDMOverrides map[string]bool `json:"serverDMOverrides"`
+			ServerDMOverrides map[string]*bool `json:"serverDMOverrides"`
 		} `json:"privacy"`
 	}
 	if err := json.Unmarshal(data, &p); err != nil {
@@ -60,7 +60,8 @@ func dm(raw string) string {
 	}
 	var o []string
 	for k, v := range p.Privacy.ServerDMOverrides {
-		o = append(o, fmt.Sprintf("%s=%v", k, v))
+		if v == nil { continue }
+		o = append(o, fmt.Sprintf("%s=%v", k, *v))
 	}
 	sort.Strings(o)
 	s := ""
@@ -152,7 +153,7 @@ func main() {
 	for _, raw := range []string{"{}", "null", "[]", `{"privacy":null}`, `{"privacy":1}`, `{"privacy":{"friendRequests":null}}`, `{"privacy":{"friendRequests":{}}}`, `{"privacy":{"friendRequests":{"everyone":false,"mutual":true}}}`, `{"Privacy":{"FRIENDREQUESTS":{"Server":true}}}`, `{"privacy":{"friendRequests":{"everyone":"yes"}}}`, `{"privacy":{"friendRequests":{"mutual":true}},"privacy":{"friendRequests":{"server":true}}}`, `{"Privacy":{"friendRequests":{"mutual":true}},"privacy":{"friendRequests":{"server":true}}}`, `{"Privacy":{"friendRequests":{"mutual":true}},"privacy":{"friendRequests":null}}`, `{"privacy":{"friendRequests":{"mutual":true,"mutual":null}}}`, `{"privacy":{"friendRequeſts":{"ſerver":true}}}`, `{"privacy":{"friendRequests":{"everyone":true}}} x`} {
 		fmt.Printf("rules %s => %s\n", raw, rules(raw))
 	}
-	for _, raw := range []string{"{}", `{"privacy":{"serverDMDefault":false}}`, `{"privacy":{"serverDMDefault":false,"serverDMDefault":null}}`, `{"privacy":{"serverDMOverrides":{"a":true,"b":null}}}`, `{"Privacy":{"serverDMOverrides":{"a":true}},"privacy":{"serverDMOverrides":{"c":false}}}`, `{"Privacy":{"serverDMOverrides":{"a":true}},"privacy":{"serverDMOverrides":null}}`, `{"privacy":{"serverdmoverrides":{"A":true}}}`, `{"privacy":{"serverDMOverrides":[]}}`, `{"privacy":{"serverDMDefault":0}}`} {
+	for _, raw := range []string{"{}", `{"privacy":{"serverDMDefault":false}}`, `{"privacy":{"serverDMDefault":false,"serverDMDefault":null}}`, `{"privacy":{"serverDMOverrides":{"a":true,"b":null}}}`, `{"Privacy":{"serverDMOverrides":{"a":true}},"privacy":{"serverDMOverrides":{"c":false}}}`, `{"Privacy":{"serverDMOverrides":{"a":true}},"privacy":{"serverDMOverrides":null}}`, `{"Privacy":{"serverDMOverrides":{"a":true,"b":true}},"privacy":{"serverDMOverrides":{"a":null}}}`, `{"privacy":{"serverdmoverrides":{"A":true}}}`, `{"privacy":{"serverDMOverrides":[]}}`, `{"privacy":{"serverDMDefault":0}}`} {
 		fmt.Printf("dm %s => %s\n", raw, dm(raw))
 	}
 	fmt.Println("email nil =>", emailCategoryAllowed(sql.NullString{}, "social"))

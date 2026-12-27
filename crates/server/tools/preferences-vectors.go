@@ -132,6 +132,10 @@ func main() {
 		`{"privacy":{"friendRequests":{"everyone":true,"mutual":false}}}`, `{"privacy":{"spamRestoredMessages":{"m":"` + strings.Repeat("x", 64) + `"}}}`,
 		`{"privacy":{"spamRestoredMessages":{"m":"` + strings.Repeat("x", 65) + `"}}}`,
 		`{"privacy":{"sensitiveMedia":{"friendDMs":"blur","channels":"block"}}}`,
+		`{"privacy":{"serverDMOverrides":{"s1":true,"s2":false}}}`, `{"privacy":{"serverDMOverrides":{"s1":null}}}`,
+		`{"privacy":{"serverDMOverrides":{"s1":null,"s2":"yes"}}}`, `{"privacy":{"serverDMOverrides":{"":null}}}`,
+		`{"privacy":{"serverDMOverrides":null}}`, `{"privacy":{"serverDMDefault":null}}`,
+		`{"privacy":{"ignoredUsers":{"u1":null}}}`, `{"privacy":{"gameActivityServerOverrides":{"s1":null}}}`,
 		`{"gif_favorites":[]}`, `{"gif_favorites":null}`, `{"gif_favorites":[{}]}`,
 		`{"theme":"a"} `, `{"theme":"a"}x`, `{"theme":"\ud800"}`, "{\"theme\":\"\xff\"}",
 		`{"sidebar_sections":{"a":true,"b":false}}`, `{"sidebar_expanded":1}`,
@@ -213,6 +217,8 @@ func main() {
 		{`{}`, `{"a":1}`}, {`{"a":{"b":1,"c":2}}`, `{"a":{"b":3}}`}, {`{"a":1}`, `{"a":{"b":2}}`}, {`{"a":{"b":1}}`, `{"a":5}`},
 		{`{"a":1,"b":2}`, `{"a":null}`}, {`{"a":{"b":1}}`, `{"a":{"b":null,"c":null}}`}, {`{"z":[1,{"b":2,"a":1}]}`, `{"y":"<&>"}`},
 		{`{"n":1.50}`, `{"m":-0,"o":1E+2}`}, {`{"a":1}x`, `{}`}, {`{"a":1} {`, `{}`}, {`[]`, `{}`}, {`null`, `{}`}, {``, `{}`},
+		{`{"privacy":{"serverDMOverrides":{"s1":false,"s2":true}}}`, `{"privacy":{"serverDMOverrides":{"s1":null}}}`},
+		{`{}`, `{"privacy":{"serverDMOverrides":{"s1":null}}}`},
 		{`{"a":1,"a":2}`, `{"b":{"c":1,"c":2}}`}, {"{\"s\":\"\\ud800x\"}", `{}`},
 	}
 	for _, m := range merges {

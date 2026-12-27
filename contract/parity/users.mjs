@@ -113,6 +113,20 @@ try {
   out.p10 = sum(await patch({ data: { voice_settings: { userVolumes: { "": 1 } } } }));
   out.p11 = sum(await patch({ data: { sidebar_sections: { "\u00e9": true, e: false, E: true } } }));
   out.s11 = stored();
+  // null takes back one server's DM choice, on a first row and on an existing
+  // one; everywhere else it is refused and changes nothing
+  out.pNullFirst = sum(await patch({ data: { privacy: { serverDMOverrides: { s1: null, s2: true } } } }, "carol"));
+  out.sNullFirst = stored("carol");
+  q(`DELETE FROM user_preferences WHERE user_id='${users.carol.id}'`);
+  out.pDmSet = sum(await patch({ data: { privacy: { serverDMOverrides: { s1: false, s2: true } } } }));
+  out.pDmNull = sum(await patch({ data: { privacy: { serverDMOverrides: { s1: null } } } }));
+  out.pDmNullAgain = sum(await patch({ data: { privacy: { serverDMOverrides: { s1: null } } } }));
+  out.sDmNull = stored();
+  const refusedNulls = [];
+  for (const privacy of [{ serverDMOverrides: null }, { serverDMOverrides: { "": null } }, { serverDMOverrides: { s2: null, s3: "x" } },
+    { serverDMDefault: null }, { ignoredUsers: { u: null } }, { gameActivityServerOverrides: { s1: null } }]) refusedNulls.push(sum(await patch({ data: { privacy } })));
+  out.refusedNulls = refusedNulls;
+  out.sRefusedNulls = stored();
   out.getAfter = sum(await get("/api/users/me/preferences"));
 
   // ---- stored documents written behind the server's back

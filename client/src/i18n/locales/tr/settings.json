@@ -271,6 +271,7 @@
     "saving": "Hesap ayarları kaydediliyor…",
     "saved": "Hesap ayarları eşitlendi. Cihaz ayarları bu cihazda kalır.",
     "error": "Hesap ayarları eşitlenemedi. Bekleyen değişiklikler korundu; Ayarlar’dan yeniden deneyebilirsin.",
+    "refused": "Sunucu değişikliklerinden birini kabul etmedi; o ayar kayıtlı değerine geri döndü. Diğer değişiklikler etkilenmedi.",
     "accountChanged": "Başka bir sekmede hesap değişmiş olabilir. Bu hesabın ayarları eşitlenemedi. Sayfayı yenileyip doğru hesapla giriş yaptıktan sonra yeniden dene.",
     "retry": "Yeniden dene",
     "legacyDescription": "Bu cihazın eski görünüm ve erişilebilirlik seçimlerinin yedeği var. Yalnızca bu hesapta henüz ayarlanmamış seçimler içe aktarılsın mı?",

@@ -27,8 +27,9 @@ func NewServerDMPolicy(prefs profilePreferenceReader, servers friendRequestServe
 
 type serverDMPreferences struct {
 	Privacy struct {
-		ServerDMDefault   *bool           `json:"serverDMDefault"`
-		ServerDMOverrides map[string]bool `json:"serverDMOverrides"`
+		ServerDMDefault *bool `json:"serverDMDefault"`
+		// A null entry means "no choice for this server", never "deny".
+		ServerDMOverrides map[string]*bool `json:"serverDMOverrides"`
 	} `json:"privacy"`
 }
 
@@ -52,8 +53,8 @@ func parseServerDMPreferences(data json.RawMessage) (serverDMPreferences, error)
 }
 
 func serverDMAllowed(prefs serverDMPreferences, serverID string) bool {
-	if allowed, exists := prefs.Privacy.ServerDMOverrides[serverID]; exists {
-		return allowed
+	if allowed := prefs.Privacy.ServerDMOverrides[serverID]; allowed != nil {
+		return *allowed
 	}
 	return prefs.Privacy.ServerDMDefault == nil || *prefs.Privacy.ServerDMDefault
 }

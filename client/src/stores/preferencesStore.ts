@@ -7,7 +7,7 @@ import { APPEARANCE_STORAGE_KEYS } from "./appearancePreferences";
 import { SERVER_URL } from "../utils/constants";
 import { getPreferenceScopeGeneration, retirePreferenceScope } from "./preferenceScope";
 
-import { decodeLegacyAppearance, object, sanitize, merge, nonempty, cacheable, type PreferencesData } from "./preferencesCodec";
+import { decodeLegacyAppearance, object, sanitize, merge, applyPatch, splitPatch, nonempty, cacheable, cacheablePatch, type PreferencesData } from "./preferencesCodec";
 
 type SyncStatus = "idle" | "loading" | "pending" | "saving" | "saved" | "error";
 type PreferencesState = {
@@ -31,6 +31,9 @@ type PreferencesState = {
 const CACHE_LIMIT = 64 * 1024;
 const LEGACY_BACKUP_KEY = "hichat.preferences.legacy-presentation.v1";
 const DEBOUNCE_MS = 1000;
+const VALUE_REFUSED = "preferences_value_refused";
+/** What PATCH answers when the content itself is at fault, as opposed to the connection or the session. */
+const REFUSAL_CODES = new Set(["VALIDATION_FAILED", "BAD_REQUEST", "PAYLOAD_TOO_LARGE"]);
 let cacheKey: string | null = null;
 let snapshotKey: string | null = null;
 let legacyImportKey: string | null = null;
@@ -53,10 +56,10 @@ let presentationRetry: (PresentationPlan & { preparation: boolean }) | null = nu
 let preparation: Promise<void> = Promise.resolve();
 let controller = new AbortController();
 
-function persistCache(key: string | null, data: PreferencesData): boolean {
+function persistCache(key: string | null, data: PreferencesData, codec = cacheable): boolean {
   if (!key) return false;
   try {
-    const value = cacheable(data);
+    const value = codec(data);
     if (!nonempty(value)) localStorage.removeItem(key);
     else {
       const raw = JSON.stringify(value);
@@ -66,11 +69,11 @@ function persistCache(key: string | null, data: PreferencesData): boolean {
     return true;
   } catch { return false; /* Memory state remains authoritative when storage is unavailable. */ }
 }
-function persistPending(): boolean { return persistCache(cacheKey, merge(inFlight, pending)); }
-function readCache(key: string): PreferencesData {
+function persistPending(): boolean { return persistCache(cacheKey, merge(inFlight, pending), cacheablePatch); }
+function readCache(key: string, codec = cacheable): PreferencesData {
   try {
     const raw = localStorage.getItem(key);
-    return raw && raw.length <= CACHE_LIMIT ? cacheable(sanitize(JSON.parse(raw))) : {};
+    return raw && raw.length <= CACHE_LIMIT ? codec(sanitize(JSON.parse(raw))) : {};
   } catch { return {}; }
 }
 function legacyPresentation(data: PreferencesData): PreferencesData {
@@ -217,9 +220,13 @@ function validatePreferenceResponse(
   if (!response.success) throw new Error(failure);
 }
 
-function handlePreferenceWriteFailure(version: number, sent: PreferencesData, accepted: boolean, error: unknown): void {
+function handlePreferenceWriteFailure(version: number, accepted: boolean, error: unknown): void {
   if (!current(version)) return;
   clearTimer();
+  // Whatever the server has not yet accepted or refused goes back to the queue.
+  pending = merge(inFlight, pending);
+  inFlight = {};
+  persistPending();
   if (accepted) {
     // The server already committed this patch. A local presenter failure
     // must not turn it back into an outbound edit or overwrite newer data
@@ -228,20 +235,52 @@ function handlePreferenceWriteFailure(version: number, sent: PreferencesData, ac
     usePreferencesStore.setState({ syncStatus: "error", syncError: "preferences_apply_failed", hasPendingChanges: nonempty(pending) });
     return;
   }
-  pending = merge(sent, pending);
-  inFlight = {};
-  persistPending();
   if (error instanceof PreferencePresentationError) presentationRetry = { ...error.plan, preparation: false };
   let syncError = "preferences_save_failed";
   if (error instanceof PreferencePresentationError) syncError = "preferences_apply_failed";
   else if (error instanceof Error && error.message === "preferences_account_mismatch") syncError = "preferences_account_mismatch";
-  usePreferencesStore.setState({ syncStatus: "error", syncError, hasPendingChanges: true });
+  usePreferencesStore.setState({ syncStatus: "error", syncError, hasPendingChanges: nonempty(pending) });
 }
 
 function loadedPreferenceSyncStatus(): SyncStatus {
   if (nonempty(inFlight)) return "saving";
   if (nonempty(pending)) return "pending";
   return "saved";
+}
+
+/** The server read this patch and will never take it; sending it again cannot help. */
+function refusesPatch(response: Awaited<ReturnType<typeof preferencesApi.updatePreferences>>): boolean {
+  return !response.success && REFUSAL_CODES.has(response.code ?? "");
+}
+
+function writeProgress(refused: boolean): Pick<PreferencesState, "syncStatus" | "syncError" | "hasPendingChanges"> {
+  const hasPendingChanges = nonempty(inFlight) || nonempty(pending);
+  if (refused && !nonempty(inFlight)) return { syncStatus: "error", syncError: VALUE_REFUSED, hasPendingChanges };
+  return { syncStatus: loadedPreferenceSyncStatus(), syncError: null, hasPendingChanges };
+}
+
+async function acknowledgePatch(version: number, sent: PreferencesData, received: unknown, refused: boolean): Promise<void> {
+  const returned = sanitize(received);
+  acknowledged = applyPatch(merge(acknowledged, sent), returned);
+  if (fetchPromise) fetchAcknowledged = merge(fetchAcknowledged, merge(sent, returned));
+  const data = applyPatch(merge(usePreferencesStore.getState().data, returned), merge(inFlight, pending));
+  // Record the validated acknowledgment before observers can throw or
+  // replace the binding. Its accepted patch must not survive in the queue.
+  persistCache(snapshotKey, acknowledged);
+  persistPending();
+  usePreferencesStore.setState({ data, ...writeProgress(refused), legacyImportAvailable: canImportLegacy(data, true) });
+  await applyData(version);
+}
+
+/** Put the saved value back in place of the one value that was refused. */
+async function discardRefusedValue(version: number): Promise<void> {
+  const unsent = merge(inFlight, pending);
+  if (fetchPromise) fetchEdits = unsent;
+  const data = applyPatch(acknowledged, unsent);
+  persistPending();
+  try { usePreferencesStore.setState({ data, ...writeProgress(true), legacyImportAvailable: canImportLegacy(data, true) }); }
+  catch (error) { throw new PreferencePresentationError({ reset: true, preserveSessionState: true }, error); }
+  await applyData(version, true, true);
 }
 
 async function flush(): Promise<void> {
@@ -256,30 +295,34 @@ async function flush(): Promise<void> {
     clearTimer();
     inFlight = pending;
     pending = {};
-    const sent = inFlight;
+    // Normally one request. A refused patch is halved until the refused value
+    // stands alone, so that it cannot hold back the edits queued with it.
+    let parts = [inFlight];
+    let refused = false;
     let accepted = false;
     try {
       persistPending();
       try { usePreferencesStore.setState({ syncStatus: "saving", syncError: null, hasPendingChanges: true }); }
       catch (error) { throw new PreferencePresentationError({ reset: false, preserveSessionState: false }, error); }
       if (!current(version)) return;
-      const res = await preferencesApi.updatePreferences(sent, requestContext(version));
-      if (!current(version)) return;
-      validatePreferenceResponse(res, usePreferencesStore.getState().accountId, "preferences_save_failed");
-      accepted = true;
-      inFlight = {};
-      const returned = sanitize(res.data?.data);
-      acknowledged = merge(merge(acknowledged, sent), returned);
-      if (fetchPromise) fetchAcknowledged = merge(fetchAcknowledged, merge(sent, returned));
-      const data = merge(merge(usePreferencesStore.getState().data, returned), pending);
-      // Record the validated acknowledgment before observers can throw or
-      // replace the binding. Its accepted patch must not survive in the queue.
-      persistCache(snapshotKey, acknowledged);
-      persistPending();
-      usePreferencesStore.setState({ data, syncStatus: nonempty(pending) ? "pending" : "saved", syncError: null, hasPendingChanges: nonempty(pending), legacyImportAvailable: canImportLegacy(data, true) });
-      await applyData(version);
+      while (parts.length > 0) {
+        const [sent, ...rest] = parts;
+        accepted = false;
+        const res = await preferencesApi.updatePreferences(sent, requestContext(version));
+        if (!current(version)) return;
+        const halves = refusesPatch(res) ? splitPatch(sent) : null;
+        if (halves) { parts = [...halves, ...rest]; continue; }
+        const discard = refusesPatch(res);
+        if (!discard) validatePreferenceResponse(res, usePreferencesStore.getState().accountId, "preferences_save_failed");
+        accepted = true;
+        parts = rest;
+        inFlight = rest.reduce(merge, {});
+        refused ||= discard;
+        await (discard ? discardRefusedValue(version) : acknowledgePatch(version, sent, res.data?.data, refused));
+        if (!current(version)) return;
+      }
     } catch (error) {
-      handlePreferenceWriteFailure(version, sent, accepted, error);
+      handlePreferenceWriteFailure(version, accepted, error);
     }
   };
   // Reserve the writer before run notifies synchronous observers. Reentrant
@@ -290,7 +333,8 @@ async function flush(): Promise<void> {
   finally {
     if (current(version) && writePromise === task) {
       writePromise = null;
-      if (nonempty(pending) && usePreferencesStore.getState().syncStatus !== "error") schedule();
+      const { syncStatus, syncError } = usePreferencesStore.getState();
+      if (nonempty(pending) && (syncStatus !== "error" || syncError === VALUE_REFUSED)) schedule();
     }
   }
 }
@@ -310,7 +354,7 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
     snapshotKey = `hichat.preferences.snapshot.v1:${scope}`;
     legacyImportKey = `hichat.preferences.legacy-imported.v1:${scope}`;
     acknowledged = readCache(snapshotKey);
-    pending = readCache(key);
+    pending = readCache(key, cacheablePatch);
     // Rewrite migrated legacy engines in both account caches, including offline starts.
     persistCache(snapshotKey, acknowledged);
     persistPending();
@@ -320,7 +364,7 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
     // bindAccount is synchronous; callers may not fetch until the next render.
     // Observe preparation failures immediately while fetch still receives them.
     void preparation.catch(() => {});
-    set({ accountId: userId, data: merge(acknowledged, pending), hasPendingChanges: nonempty(pending), syncStatus: nonempty(pending) ? "pending" : "idle", legacyImportAvailable: false });
+    set({ accountId: userId, data: applyPatch(acknowledged, pending), hasPendingChanges: nonempty(pending), syncStatus: nonempty(pending) ? "pending" : "idle", legacyImportAvailable: false });
   },
   fetchAndApply: async () => {
     if (!cacheKey) return;
@@ -339,8 +383,8 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
         const res = await preferencesApi.getPreferences(requestContext(version));
         if (!current(version)) return;
         validatePreferenceResponse(res, get().accountId, "preferences_load_failed");
-        acknowledged = merge(sanitize(res.data?.data), fetchAcknowledged);
-        const data = merge(acknowledged, merge(fetchEdits, pending));
+        acknowledged = applyPatch(sanitize(res.data?.data), fetchAcknowledged);
+        const data = applyPatch(acknowledged, merge(fetchEdits, pending));
         persistCache(snapshotKey, acknowledged);
         try {
           set({
@@ -404,7 +448,7 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
       const patch = legacyImportPatch(get().data);
       // Record assignment only after the recovery queue is durable, but before
       // observers can replace the account/marker key during publication.
-      if (!persistCache(cacheKey, merge(inFlight, merge(pending, patch)))) return false;
+      if (!persistCache(cacheKey, merge(inFlight, merge(pending, patch)), cacheablePatch)) return false;
       queued = true;
       const importedKey = legacyImportKey;
       try { if (importedKey) localStorage.setItem(importedKey, "1"); } catch { /* Queue and backup remain recoverable. */ }
@@ -425,7 +469,7 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
     if (!nonempty(patch)) return;
     pending = merge(pending, patch);
     if (fetchPromise) fetchEdits = merge(fetchEdits, patch);
-    const data = merge(get().data, patch);
+    const data = applyPatch(get().data, patch);
     completePreferenceMutation(
       () => set({ data, syncStatus: writePromise ? "saving" : "pending", syncError: null, hasPendingChanges: true, legacyImportAvailable: canImportLegacy(data, get().isLoaded) }),
       () => { if (current(version)) { persistPending(); schedule(); } },
@@ -453,5 +497,5 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
 export function preferencesForDeviceHandoff(ownerId:string):Record<string,unknown>{
  const state=usePreferencesStore.getState();
  if(state.accountId!==ownerId)throw new Error('handoff_preferences_account_mismatch');
- return cacheable(merge(merge(state.data,inFlight),pending));
+ return cacheable(applyPatch(state.data,merge(inFlight,pending)));
 }
