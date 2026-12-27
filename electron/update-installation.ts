@@ -1,14 +1,17 @@
+import { appendDiagnostic, flushDiagnostics } from "./diagnostic-log";
+
 /** Share one install attempt across notification, tray and renderer entry points. */
 type InstallationErrors = {
   on: (event: "error", listener: () => void) => unknown;
   removeListener: (event: "error", listener: () => void) => unknown;
 };
 
-export function createUpdateInstallationGate(): (install: () => void, errors?: InstallationErrors) => void {
+export function createUpdateInstallationGate(requested: () => void = () => undefined): (install: () => void, errors?: InstallationErrors) => void {
   let installing = false;
   return (install, errors) => {
     if (installing) return;
     installing = true;
+    requested();
     let reportedFailure = false;
     const failed = () => { reportedFailure = true; };
     // electron-updater may report a failed synchronous install through its
@@ -26,4 +29,8 @@ export function createUpdateInstallationGate(): (install: () => void, errors?: I
   };
 }
 
-export const requestUpdateInstallation = createUpdateInstallationGate();
+export const requestUpdateInstallation = createUpdateInstallationGate(() => {
+  appendDiagnostic({ category: "updater", msg: "update_install_requested" });
+  // The installer can force-kill this process before the next timed flush.
+  flushDiagnostics();
+});
