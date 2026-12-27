@@ -20,6 +20,8 @@ func TestServerDMPolicyDefaultsAndOverrides(t *testing.T) {
 		{"default denies", `{"privacy":{"serverDMDefault":false}}`, false},
 		{"matching override allows", `{"privacy":{"serverDMDefault":false,"serverDMOverrides":{"shared":true}}}`, true},
 		{"matching override denies", `{"privacy":{"serverDMDefault":true,"serverDMOverrides":{"shared":false}}}`, false},
+		{"null override follows an allowing default", `{"privacy":{"serverDMOverrides":{"shared":null}}}`, true},
+		{"null override follows a denying default", `{"privacy":{"serverDMDefault":false,"serverDMOverrides":{"shared":null}}}`, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

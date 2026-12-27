@@ -276,6 +276,8 @@ pub fn game_activity_audience(data: &[u8]) -> Option<&'static str> {
 
 enum V {
     Bool,
+    /// Or null, which `merge` turns into the removal of the key.
+    OrRemoval(&'static V),
     Str(usize),
     Num(f64, f64),
     Enum(&'static [&'static str]),
@@ -433,7 +435,7 @@ static NAMESPACES: &[(&str, V)] = &[
             ("spamFilter", V::Enum(&["all", "nonfriends", "off"])),
             ("spamRestoredMessages", V::Map(1024, &V::Str(64))),
             ("serverDMDefault", V::Bool),
-            ("serverDMOverrides", V::Map(1024, &V::Bool)),
+            ("serverDMOverrides", V::Map(1024, &V::OrRemoval(&V::Bool))),
             ("sensitiveMedia", MEDIA),
             ("disturbingMedia", MEDIA),
         ]),
@@ -503,6 +505,8 @@ fn float(n: &str) -> Option<f64> {
 fn valid(v: &V, a: &Value) -> bool {
     match (v, a) {
         (V::Bool, Value::Bool(_)) => true,
+        (V::OrRemoval(_), Value::Null) => true,
+        (V::OrRemoval(inner), a) => valid(inner, a),
         (V::Str(max), Value::Str(s)) => s.chars().count() <= *max,
         (V::Num(min, max), Value::Num(n)) => float(n).is_some_and(|f| f >= *min && f <= *max),
         (V::Enum(values), Value::Str(s)) => values.contains(&s.as_str()),

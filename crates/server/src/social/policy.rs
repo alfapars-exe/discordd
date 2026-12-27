@@ -122,7 +122,8 @@ pub fn server_dm_prefs(raw: &str) -> Result<ServerDmPrefs, Invalid> {
                     Value::Object(m) => {
                         for (k, v) in m {
                             match v {
-                                Value::Null => prefs.overrides.insert(k, false),
+                                // No choice for this server, never "deny".
+                                Value::Null => prefs.overrides.remove(&k),
                                 Value::Bool(b) => prefs.overrides.insert(k, b),
                                 _ => return Err(Invalid),
                             };
@@ -271,7 +272,7 @@ mod tests {
             ),
             (
                 "{\"privacy\":{\"serverDMOverrides\":{\"a\":true,\"b\":null}}}",
-                "None a=true,b=false",
+                "None a=true",
             ),
             (
                 "{\"Privacy\":{\"serverDMOverrides\":{\"a\":true}},\"privacy\":{\"serverDMOverrides\":{\"c\":false}}}",
@@ -280,6 +281,10 @@ mod tests {
             (
                 "{\"Privacy\":{\"serverDMOverrides\":{\"a\":true}},\"privacy\":{\"serverDMOverrides\":null}}",
                 "None ",
+            ),
+            (
+                "{\"Privacy\":{\"serverDMOverrides\":{\"a\":true,\"b\":true}},\"privacy\":{\"serverDMOverrides\":{\"a\":null}}}",
+                "None b=true",
             ),
             (
                 "{\"privacy\":{\"serverdmoverrides\":{\"A\":true}}}",

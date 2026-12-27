@@ -181,6 +181,14 @@ try {
   out.polServerDefaultOff = sum(await send("ivan", { username: "hank" }));
   q(`INSERT INTO server_members(server_id,user_id) VALUES ('s2','${users.ivan.id}'), ('s2','${users.hank.id}')`);
   out.polServerYes = sum(await send("ivan", { username: "hank" }));
+  // a stored null override is no choice: the default decides, both ways
+  q(`INSERT INTO server_members(server_id,user_id) VALUES ('s1','${users.erin.id}')`);
+  prefs("hank", '{"privacy":{"friendRequests":{"everyone":false,"server":true},"serverDMDefault":false,"serverDMOverrides":{"s1":null}}}');
+  out.polServerNullDefaultOff = sum(await send("erin", { username: "hank" }));
+  prefs("hank", '{"privacy":{"friendRequests":{"everyone":false,"server":true},"serverDMOverrides":{"s1":null}}}');
+  out.polServerNullDefaultOn = sum(await send("erin", { username: "hank" }));
+  q(`DELETE FROM friendships WHERE user_id='${users.erin.id}' AND friend_id='${users.hank.id}'`);
+  q(`DELETE FROM server_members WHERE user_id='${users.erin.id}'`);
   prefs("judy", 'null');
   out.polNullDoc = sum(await send("ivan", { username: "judy" }));
 

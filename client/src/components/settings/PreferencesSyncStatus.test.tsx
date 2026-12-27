@@ -28,6 +28,13 @@ describe("PreferencesSyncStatus", () => {
     expect(state.retrySync).toHaveBeenCalledOnce();
     expect(screen.getByRole("status")).toHaveTextContent("preferencesSync.error");
   });
+  it("says that a refused value went back, with nothing left to retry", () => {
+    state.syncStatus = "error";
+    state.syncError = "preferences_value_refused";
+    render(<PreferencesSyncStatus />);
+    expect(screen.getByRole("status")).toHaveTextContent("preferencesSync.refused");
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
   it("explains account drift without offering a legacy import into the stale account", () => {
     state.syncStatus = "error";
     state.syncError = "preferences_account_mismatch";

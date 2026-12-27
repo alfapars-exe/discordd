@@ -1,7 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-type SyncState = { syncStatus: string; hasPendingChanges: boolean };
+type SyncState = { syncStatus: string; syncError?: string; hasPendingChanges: boolean };
 type SyncListener = (state: SyncState, previous: SyncState) => void;
 const mocks = vi.hoisted(() => ({
   user: { id: "alice" } as { id: string } | null,
@@ -116,6 +116,13 @@ describe("preference synchronization lifecycle", () => {
     expect(mocks.fetch).not.toHaveBeenCalled();
     expect(mocks.retry).not.toHaveBeenCalled();
     expect(mocks.toast).not.toHaveBeenCalled();
+  });
+
+  it("does not claim that a refused value was kept", () => {
+    renderHook(() => usePreferencesSync());
+    mocks.state = { ...mocks.state, syncError: "preferences_value_refused" } as typeof mocks.state;
+    setStatus("error");
+    expect(mocks.toast.mock.calls).toEqual([["warning", "translated:preferencesSync.refused", 6000]]);
   });
 
   it("replaces listeners when the account changes and removes them on logout", () => {
