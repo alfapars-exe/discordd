@@ -201,6 +201,27 @@ pub fn leave(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     })
 }
 
+/// POST /api/group-dms/deleted: which of the caller's cached groups are gone.
+pub fn deleted(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = check!(user_of(&ctx));
+        check!(account(&ctx, &user));
+        let Some(ids) = service::decode_group_ids(&body(&mut ctx).await) else {
+            return invalid_body();
+        };
+        match app.groups.deleted_groups(&ids).await {
+            Ok(deleted) => ok(
+                StatusCode::OK,
+                &format!(
+                    "{{\"deleted_group_ids\":{}}}",
+                    list_json(&deleted, |id| goresp::json_string(id))
+                ),
+            ),
+            Err(e) => fail(&ctx, &e),
+        }
+    })
+}
+
 /// GET /api/group-dms/{groupId}/messages.
 pub fn list_messages(app: Arc<App>, ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {

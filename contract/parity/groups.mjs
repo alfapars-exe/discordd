@@ -283,6 +283,23 @@ try {
   out.afterLeave = await send("GET", `${G}/${g1}`, undefined, "ali");
   out.listAfter = await send("GET", G, undefined, "cat");
 
+  // Which cached groups are gone: g2 was deleted by its last member, g1 lives
+  // on without its owner. The former member and an outsider ask alike.
+  const D = `${G}/deleted`;
+  out.deleted = {};
+  for (const [k, b] of Object.entries({
+    mixed: { group_ids: [g2, g1, "never-was", g2] }, living: { group_ids: [g1] },
+    empty: { group_ids: [] }, nullIds: { group_ids: null }, none: {}, noBody: "",
+    unknown: { group_ids: [g2], x: 1 }, notList: { group_ids: g2 }, notString: { group_ids: [1] }, nullId: { group_ids: [null] },
+    blank: { group_ids: [""] }, badChar: { group_ids: [g2, "a b"] }, nul: { group_ids: ["a\u0000"] },
+    long: { group_ids: ["x".repeat(129)] }, longest: { group_ids: ["x".repeat(128)] },
+    most: { group_ids: Array(100).fill(g2) }, over: { group_ids: Array(101).fill(g2) }, trailing: `{"group_ids":[]} {}`,
+  })) out.deleted[k] = await send("POST", D, b, "cat");
+  out.deleted.outsider = await send("POST", D, { group_ids: [g2, g1] }, "stu");
+  out.deleted.mismatch = await send("POST", `${D}?expected_user_id=x`, { group_ids: [g2] }, "cat");
+  out.deleted.anonymous = sum(await call("POST", D, JSON.stringify({ group_ids: [g2] })));
+  out.deleted.get = await send("GET", D, undefined, "cat");
+
   // Go's two caps: 50 pins (seeded in Ed's group) and 10 members.
   await h.register(["gus"]);
   const g3members = ["own", "bob", "cat", "dee", "stu", "blk", "fox", "gus"];
