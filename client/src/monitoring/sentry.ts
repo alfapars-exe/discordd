@@ -25,6 +25,7 @@ import * as Sentry from "@sentry/react";
 import type { Breadcrumb, ErrorEvent as SentryErrorEvent } from "@sentry/react";
 import type { ErrorInfo } from "react";
 import { isElectron, isCapacitor } from "../utils/constants";
+import { isTauriShell } from "../platform/desktop";
 
 // Mirrors server/pkg/redact.go's secretParams list exactly — the client
 // must never let a DSN, token, or password reach Sentry's ingest endpoint
@@ -129,8 +130,9 @@ function redactParam(s: string, key: string): string {
   }
 }
 
-/** web / electron / capacitor — same three-way split clientLog.ts uses. */
+/** web / electron / tauri / capacitor — the same split clientLog.ts uses. */
 function detectPlatform(): string {
+  if (isTauriShell()) return "tauri";
   if (isElectron()) return "electron";
   if (isCapacitor()) return "capacitor";
   return "web";

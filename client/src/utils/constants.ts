@@ -4,7 +4,7 @@
  */
 
 import { Capacitor } from "@capacitor/core";
-import { getDesktopApi } from "../platform/desktop";
+import { getDesktopApi, isTauriShell } from "../platform/desktop";
 
 // Single-server deployment: keep the TAYFA server as the only selectable
 // server until multi-server creation is intentionally enabled again.
@@ -18,13 +18,12 @@ export function isDesktopShell(): boolean {
 }
 
 /**
- * Detects the Electron shell itself. Only for behaviour tied to Electron, such
- * as its app:// API proxy or the client names reported to the server; anything
- * a desktop shell provides through DesktopAPI belongs under isDesktopShell().
- * Electron is the only desktop shell today, so both return the same value.
+ * Detects the Electron shell itself, not the Tauri one. Only for naming the
+ * platform in logs; anything a desktop shell provides, its app:// API proxy
+ * included, belongs under isDesktopShell().
  */
 export function isElectron(): boolean {
-  return isDesktopShell();
+  return isDesktopShell() && !isTauriShell();
 }
 
 /**
@@ -52,7 +51,7 @@ export function isNativeApp(): boolean {
 
 /**
  * True when the page itself was served from the packaged app:// scheme
- * (the production Electron shell). The Vite-dev Electron shell loads from
+ * (a packaged desktop shell). The Vite-dev Electron shell loads from
  * http://localhost:3030 and returns false. apiClient uses this to decide
  * whether the same-origin main-process API proxy is available — the proxy
  * URL (app://hichat/api/...) only resolves when the page origin is app://.

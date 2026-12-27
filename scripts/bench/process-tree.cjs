@@ -24,7 +24,7 @@ const TASKKILL = path.join(SYSTEM32, 'taskkill.exe');
 const QUERY = [
   '$ErrorActionPreference="Stop";',
   'Get-CimInstance Win32_Process |',
-  'Select-Object ProcessId,ParentProcessId,Name,PrivatePageCount,WorkingSetSize,KernelModeTime,UserModeTime |',
+  'Select-Object ProcessId,ParentProcessId,Name,CommandLine,PrivatePageCount,WorkingSetSize,KernelModeTime,UserModeTime |',
   'ConvertTo-Json -Compress',
 ].join(' ');
 
@@ -46,7 +46,8 @@ function treeOf(rows, rootPid) {
   }
   const root = rows.find((row) => row.ProcessId === rootPid);
   if (!root) return [];
-  const found = [root];
+  // Playwright starts Electron through a cmd.exe, which is no part of the app.
+  const found = root.Name === 'cmd.exe' ? [] : [root];
   const queue = [rootPid];
   const seen = new Set(queue);
   while (queue.length) {
@@ -67,7 +68,10 @@ function sampleTree(rootPid) {
   const sum = (key) => tree.reduce((total, row) => total + Number(row[key] || 0), 0);
   const byImage = {};
   for (const row of tree) {
-    const entry = byImage[row.Name] || (byImage[row.Name] = { count: 0, privateBytes: 0, workingSet: 0 });
+    // Browser processes are told apart by what they do: gpu-process, renderer, ...
+    const kind = / --type=([a-z-]+)/.exec(row.CommandLine || '')?.[1];
+    const name = kind ? `${row.Name} ${kind}` : row.Name;
+    const entry = byImage[name] || (byImage[name] = { count: 0, privateBytes: 0, workingSet: 0 });
     entry.count += 1;
     entry.privateBytes += Number(row.PrivatePageCount || 0);
     entry.workingSet += Number(row.WorkingSetSize || 0);

@@ -29,8 +29,18 @@ export function createUpdateInstallationGate(requested: () => void = () => undef
   };
 }
 
-export const requestUpdateInstallation = createUpdateInstallationGate(() => {
+const installOnce = createUpdateInstallationGate(() => {
   appendDiagnostic({ category: "updater", msg: "update_install_requested" });
   // The installer can force-kill this process before the next timed flush.
   flushDiagnostics();
 });
+let replacement: (() => void) | null = null;
+
+/** Set only by the desktop bridge, which must export the profile first. */
+export function replaceInstallation(install: (() => void) | null): void {
+  replacement = install;
+}
+
+export const requestUpdateInstallation: typeof installOnce = (install, errors) => {
+  if (replacement) replacement(); else installOnce(install, errors);
+};
