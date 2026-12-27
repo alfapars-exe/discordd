@@ -391,9 +391,16 @@ func (f *voiceStateFanout) shutdown() {
 	f.stopping = true
 	f.cancel()
 	close(f.stop)
-	for len(f.queue) > 0 {
-		<-f.queue
-		f.dropCount.Add(1)
+	// The worker receives without holding mu, so it can take the last item
+	// after any length check. This drain must never wait for an item: the
+	// worker needs mu to finish the one it took, and counts it itself.
+	for drained := false; !drained; {
+		select {
+		case <-f.queue:
+			f.dropCount.Add(1)
+		default:
+			drained = true
+		}
 	}
 	f.mu.Unlock()
 	f.workerWG.Wait()

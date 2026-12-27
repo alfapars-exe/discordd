@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,5 +111,46 @@ func TestVoiceStateFanoutShutdownCancelsActiveAndRejectsLaterSubmissions(t *test
 	case <-delivered:
 		t.Fatal("cancelled lookup delivered an event")
 	default:
+	}
+}
+
+// countingFanoutHub counts audience lookups. The worker does one per channel
+// group, and an empty audience ends the group without counting a drop.
+type countingFanoutHub struct {
+	fanoutTestHub
+	lookups atomic.Uint64
+}
+
+func (h *countingFanoutHub) GetOnlineUserIDsForServer(string) []string {
+	h.lookups.Add(1)
+	return nil
+}
+
+// The worker receives from the queue without holding the fanout mutex, so it
+// can take the last item while shutdown drains under that mutex. A drain that
+// blocks on the then empty queue never releases the mutex the worker needs.
+func TestVoiceStateFanoutShutdownDoesNotBlockWhenWorkerTakesLastItem(t *testing.T) {
+	const rounds = 20_000
+	for round := range rounds {
+		hub := &countingFanoutHub{}
+		service := newFanoutTestService(&hub.fanoutTestHub, fanoutTestMembers{}, nil)
+		service.fanoutAudience.Online = hub
+		fanout := newVoiceStateFanout(service)
+		submitted := round%3 + 1
+		for i := range submitted {
+			// One channel per event makes one audience lookup per event.
+			fanout.submit("server-1", ws.Event{Op: ws.OpVoiceStateUpdate, Data: ws.VoiceStateUpdateBroadcast{ChannelID: fmt.Sprint("channel-", i)}})
+		}
+		stopped := make(chan struct{})
+		go func() { fanout.shutdown(); close(stopped) }()
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("shutdown deadlocked with the worker in round %d", round)
+		}
+		// Every accepted event is either processed or counted as dropped once.
+		if processed, dropped := hub.lookups.Load(), fanout.dropped(); processed+dropped != uint64(submitted) {
+			t.Fatalf("round %d: processed %d + dropped %d, want %d", round, processed, dropped, submitted)
+		}
 	}
 }
