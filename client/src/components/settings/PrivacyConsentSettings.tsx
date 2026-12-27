@@ -78,10 +78,9 @@ export default function PrivacyConsentSettings() {
       return <div className="settings-toggle-row" key={server.id}>
         <span><strong>{server.name}</strong><small>{hasOverride ? t("privacyControls.serverOverrideActive") : t("privacyControls.serverUsesDefault")}</small></span>
         <select className="settings-select" value={hasOverride ? String(serverDMOverrides[server.id]) : "default"} onChange={(event) => {
-          const next = { ...serverDMOverrides };
-          if (event.target.value === "default") delete next[server.id];
-          else next[server.id] = event.target.value === "true";
-          usePreferencesStore.getState().set({ privacy: { ...privacy, serverDMOverrides: next } });
+          // Null removes the choice; merely leaving the key out would keep it.
+          const choice = event.target.value === "default" ? null : event.target.value === "true";
+          usePreferencesStore.getState().set({ privacy: { serverDMOverrides: { [server.id]: choice } } });
         }}>
           <option value="default">{t("privacyControls.serverUseDefault")}</option>
           <option value="true">{t("privacyControls.serverAllow")}</option>
