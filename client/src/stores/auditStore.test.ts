@@ -34,6 +34,7 @@ vi.mock("../api/audit", () => ({
 
 import { useAuditStore } from "./auditStore";
 import { listServerAudit } from "../api/audit";
+import { publishAuthGenerationChange, publishAuthOwnerChange } from "../api/authSessionEvents";
 import type { AuditLog } from "../types";
 
 function makeEvent(overrides: Partial<AuditLog> = {}): AuditLog {
@@ -248,6 +249,16 @@ describe("auditStore across connections and accounts", () => {
     useAuditStore.getState().reset();
     answer({ success: true, data: { entries: [makeEvent()] } });
     await asked;
+    expect(useAuditStore.getState().eventsByServer).toEqual({});
+  });
+
+  it.each([
+    ["the account changes", () => publishAuthOwnerChange("another-user")],
+    ["the session ends", () => publishAuthGenerationChange(7)],
+  ])("forgets everything when %s", (_name, change) => {
+    useAuditStore.getState().handleAuditEvent(makeEvent());
+    expect(useAuditStore.getState().eventsByServer["srv-1"]).toHaveLength(1);
+    change();
     expect(useAuditStore.getState().eventsByServer).toEqual({});
   });
 });

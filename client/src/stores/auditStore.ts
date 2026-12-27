@@ -20,6 +20,7 @@
 import { create } from "zustand";
 
 import { listServerAudit } from "../api/audit";
+import { subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../api/authSessionEvents";
 import type { AuditLog } from "../types";
 
 type AuditState = {
@@ -246,3 +247,6 @@ export const useAuditStore = create<AuditState>((set, get) => ({
     });
   },
 }));
+
+subscribeAuthOwnerChanges(() => useAuditStore.getState().reset());
+subscribeAuthGenerationChanges(() => useAuditStore.getState().reset());

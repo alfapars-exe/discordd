@@ -17,7 +17,6 @@ import { useVoiceStore } from "./voiceStore";
 import { useSettingsStore } from "./settingsStore";
 import { useSavedStore } from "./savedStore";
 import { useUserNoteStore } from "./userNoteStore";
-import { useAuditStore } from "./auditStore";
 import { useEmojiStore } from "./emojiStore";
 import { useStickerStore } from "./stickerStore";
 import { useEntranceStore } from "./entranceStore";
@@ -233,7 +232,6 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     useSavedStore.getState().reset();
     useUserNoteStore.getState().reset();
     useEmojiStore.getState().reset();
-    useAuditStore.getState().reset();
     useStickerStore.getState().reset();
     useEntranceStore.getState().reset();
     useCosmeticsStore.getState().reset();
