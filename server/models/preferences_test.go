@@ -82,6 +82,27 @@ func TestPreferencesValidateRejectsMalformedAndOutOfRange(t *testing.T) {
 	}
 }
 
+// Null is how a client takes back the choice it made for one server. It is a
+// removal for that map alone; no other field, nor the map itself, can be null.
+func TestPreferencesValidateNullRemovesOnlyServerDMOverrides(t *testing.T) {
+	for data, want := range map[string]bool{
+		`{"privacy":{"serverDMOverrides":{"server-1":null}}}`:                  true,
+		`{"privacy":{"serverDMOverrides":{"server-1":null,"server-2":false}}}`: true,
+		`{"privacy":{"serverDMOverrides":{"":null}}}`:                          false,
+		`{"privacy":{"serverDMOverrides":{"__proto__":null}}}`:                 false,
+		`{"privacy":{"serverDMOverrides":{"server-1":null,"server-2":"yes"}}}`: false,
+		`{"privacy":{"serverDMOverrides":null}}`:                               false,
+		`{"privacy":{"serverDMDefault":null}}`:                                 false,
+		`{"privacy":{"ignoredUsers":{"user-1":null}}}`:                         false,
+		`{"privacy":{"gameActivityServerOverrides":{"server-1":null}}}`:        false,
+	} {
+		err := (&UpdatePreferencesRequest{Data: json.RawMessage(data)}).Validate()
+		if (err == nil) != want {
+			t.Errorf("%s: err=%v, want accepted=%v", data, err, want)
+		}
+	}
+}
+
 func TestPreferencesValidateCollectionLimits(t *testing.T) {
 	sections := map[string]bool{}
 	for i := 0; i < 257; i++ {

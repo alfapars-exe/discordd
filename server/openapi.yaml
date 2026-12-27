@@ -6456,7 +6456,7 @@ components:
         data:
           type: object
           additionalProperties: true
-          description: Partial JSON object; present keys are merged into existing data, other keys are left untouched.
+          description: Partial JSON object; present keys are merged into existing data, other keys are left untouched. Null is refused, except for an entry of privacy.serverDMOverrides, where it removes that server's own choice so that privacy.serverDMDefault applies again.
       required: [data]
       example:
         data: { theme: dark }
