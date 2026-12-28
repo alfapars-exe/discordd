@@ -33,6 +33,15 @@ async function forget(row: Row, isCurrent: () => boolean): Promise<void> {
     async () => { await deleteCachedDMMessage(messageId, channelId, isCurrent); }, isCurrent, { kind: "dm", channelId });
 }
 
+async function forgetDeleted(asked: Row[], deleted: Set<unknown>, isCurrent: () => boolean): Promise<void> {
+  for (const row of asked) {
+    if (!deleted.has(row.messageId) || !covered(row)) continue;
+    if (!isCurrent()) return;
+    try { await forget(row, isCurrent); }
+    catch { if (isCurrent()) console.warn("[dm] deleted message cleanup failed"); }
+  }
+}
+
 async function run(isCurrent: () => boolean, expectedUserId: string): Promise<void> {
   const cached = (await listCachedDirectMessages()).filter(covered);
   for (let start = 0; start < cached.length; start += BATCH) {
@@ -42,13 +51,7 @@ async function run(isCurrent: () => boolean, expectedUserId: string): Promise<vo
     // The text may not be recoverable. Anything but a well-formed answer keeps it.
     const answer: unknown = res.success ? res.data?.deleted_message_ids : null;
     if (!Array.isArray(answer)) return;
-    const deleted = new Set<unknown>(answer);
-    for (const row of asked) {
-      if (!deleted.has(row.messageId) || !covered(row)) continue;
-      if (!isCurrent()) return;
-      try { await forget(row, isCurrent); }
-      catch { if (isCurrent()) console.warn("[dm] deleted message cleanup failed"); }
-    }
+    await forgetDeleted(asked, new Set<unknown>(answer), isCurrent);
   }
 }
 

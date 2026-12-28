@@ -1,14 +1,11 @@
-import "fake-indexeddb/auto";
-import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { getAuthSessionSnapshot, publishAuthGenerationChange, publishAuthOwnerChange } from "../api/authSessionEvents";
 import { listDeletedMessages } from "../api/groupDM";
 import * as storage from "../crypto/keyStorage";
 import { useDMStore } from "../stores/dmStore";
-import { useE2EEStore } from "../stores/e2eeStore";
 import { useGroupDMStore } from "../stores/groupDMStore";
 import type { DMMessage } from "../types";
-import type { GroupDM, GroupDMMessage } from "../types/groupDM";
+import type { GroupDMMessage } from "../types/groupDM";
+import { endCleanupTest, kept, refuseToDelete, row, signIn, startCleanupTest } from "../test/deletedCleanup";
 import { cleanupDeletedMessages } from "./deletedMessageCleanup";
 
 vi.mock("../api/groupDM", async (original) => ({ ...await original<typeof import("../api/groupDM")>(), listDeletedMessages: vi.fn() }));
@@ -16,29 +13,16 @@ const lookup = vi.mocked(listDeletedMessages);
 type Answer = Awaited<ReturnType<typeof listDeletedMessages>>;
 const answer = (ids: unknown) => ({ success: true, data: { deleted_message_ids: ids } }) as Answer;
 
-const row = (messageId: string, dmChannelId: string | null, channelId = "") =>
-  ({ messageId, channelId, dmChannelId, content: `text of ${messageId}`, timestamp: 1 });
-const kept = async () => (await storage.getAllCachedMessages()).map((message) => message.messageId).sort();
 const ALL = ["ch", "d1", "d2", "g1", "g2", "l1"];
 
-function signIn(owner: string, groups: string[] = []) {
-  publishAuthOwnerChange(owner);
-  publishAuthGenerationChange(getAuthSessionSnapshot().generation + 1);
-  useE2EEStore.setState({ localDeviceId: "device", initStatus: "ready" });
-  useGroupDMStore.setState({ groupsReady: true, groups: groups.map((id) => ({ id }) as GroupDM) });
-}
-
 beforeEach(async () => {
-  await storage.closeDB(); globalThis.indexedDB = new IDBFactory();
   lookup.mockReset();
-  vi.spyOn(console, "warn").mockImplementation(() => {});
-  signIn("reader", ["live"]);
-  await storage.cacheDecryptedMessages([
+  await startCleanupTest([
     row("d1", "dm"), row("d2", "dm"), row("g1", "group:live"), row("g2", "group:live"),
     row("l1", "group:left"), row("ch", null, "channel"),
   ]);
 });
-afterEach(async () => { vi.restoreAllMocks(); await storage.closeDB(); });
+afterEach(endCleanupTest);
 
 it("forgets messages deleted while offline, on disk and on screen", async () => {
   useDMStore.setState({ messagesByChannel: { dm: [{ id: "d1" }, { id: "d2" }] as DMMessage[] } });
@@ -105,14 +89,10 @@ it("keeps a group's messages when the group was left while the server was answer
 });
 
 it("goes on when one message cannot be deleted", async () => {
-  const original = IDBObjectStore.prototype.delete;
-  const hook = vi.spyOn(IDBObjectStore.prototype, "delete").mockImplementation(function (this: IDBObjectStore, key) {
-    if (this.name === "messageCache" && key === "d1") throw new DOMException("Synthetic failure", "UnknownError");
-    return original.call(this, key);
-  });
+  const allowDeletes = refuseToDelete("d1");
   lookup.mockResolvedValue(answer(["d1", "d2", "g1"]));
   await cleanupDeletedMessages();
-  hook.mockRestore();
+  allowDeletes();
   expect(await kept()).toEqual(["ch", "g2", "l1"]);
 });
 
