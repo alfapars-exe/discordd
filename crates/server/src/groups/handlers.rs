@@ -206,7 +206,7 @@ pub fn deleted(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
         let user = check!(user_of(&ctx));
         check!(account(&ctx, &user));
-        let Some(ids) = service::decode_group_ids(&body(&mut ctx).await) else {
+        let Some(ids) = service::decode_ids(&body(&mut ctx).await, "group_ids") else {
             return invalid_body();
         };
         match app.groups.deleted_groups(&ids).await {
@@ -214,6 +214,28 @@ pub fn deleted(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
                 StatusCode::OK,
                 &format!(
                     "{{\"deleted_group_ids\":{}}}",
+                    list_json(&deleted, |id| goresp::json_string(id))
+                ),
+            ),
+            Err(e) => fail(&ctx, &e),
+        }
+    })
+}
+
+/// POST /api/dms/messages/deleted: which of the caller's cached 1:1 and group
+/// messages are gone.
+pub fn deleted_messages(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
+    Box::pin(async move {
+        let user = check!(user_of(&ctx));
+        check!(account(&ctx, &user));
+        let Some(ids) = service::decode_ids(&body(&mut ctx).await, "message_ids") else {
+            return invalid_body();
+        };
+        match app.groups.deleted_messages(&ids).await {
+            Ok(deleted) => ok(
+                StatusCode::OK,
+                &format!(
+                    "{{\"deleted_message_ids\":{}}}",
                     list_json(&deleted, |id| goresp::json_string(id))
                 ),
             ),

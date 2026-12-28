@@ -2,7 +2,7 @@ import { reserveCachedMessageDeletion } from "./cachedMessageDeletions";
 import { getDB } from "./keyDatabase";
 import { deleteCachedDMMessage } from "./keyStorage";
 
-const GROUP_PREFIX = "group:";
+export const GROUP_PREFIX = "group:";
 
 /** Group ids with decrypted messages on this device. Reads keys, never text. */
 export async function listCachedGroupIds(): Promise<string[]> {
@@ -39,4 +39,20 @@ export async function deleteCachedGroupMessages(groupId: string, isCurrent: () =
     }
     if (failures.length) throw new AggregateError(failures, "group_message_cleanup_failed");
   } finally { finish(); }
+}
+
+/** Every decrypted 1:1 and group message on this device, with its cache channel
+ * ("group:<id>" for a group). Reads keys, never text.
+ */
+export async function listCachedDirectMessages(): Promise<{ messageId: string; channelId: string }[]> {
+  const db = await getDB();
+  const rows: { messageId: string; channelId: string }[] = [];
+  const tx = db.transaction("messageCache", "readonly");
+  let cursor = await tx.store.index("byDMChannel").openKeyCursor(IDBKeyRange.lowerBound("", true));
+  while (cursor) {
+    rows.push({ messageId: cursor.primaryKey as string, channelId: cursor.key as string });
+    cursor = await cursor.continue();
+  }
+  await tx.done;
+  return rows;
 }

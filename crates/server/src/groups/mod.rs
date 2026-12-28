@@ -462,6 +462,10 @@ mod tests {
         for bad in ["", "a b", "a\0", "\u{131}", &"x".repeat(129)] {
             assert!(!service::valid_lookup_id(bad), "{bad:?}");
         }
+        let ids_of = |n: usize| vec!["a".to_string(); n];
+        assert!(service::check_lookup(&ids_of(500), "message_ids", 500).is_ok());
+        assert!(service::check_lookup(&ids_of(501), "message_ids", 500).is_err());
+        assert!(service::check_lookup(&ids(&["a", "a b"]), "message_ids", 500).is_err());
         for (body, want) in [
             (r#"{"group_ids":["a","b"]}"#, Some(ids(&["a", "b"]))),
             (r#"{"group_ids":null}"#, Some(Vec::new())),
@@ -472,7 +476,11 @@ mod tests {
             (r#"{"group_ids":[],"x":1}"#, None),
             (r#"{"group_ids":[]} {}"#, None),
         ] {
-            assert_eq!(service::decode_group_ids(body.as_bytes()), want, "{body}");
+            assert_eq!(
+                service::decode_ids(body.as_bytes(), "group_ids"),
+                want,
+                "{body}"
+            );
         }
     }
 }

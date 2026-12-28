@@ -1,13 +1,11 @@
-import "fake-indexeddb/auto";
-import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { getAuthSessionSnapshot, publishAuthGenerationChange, publishAuthOwnerChange } from "../api/authSessionEvents";
 import { listDeletedGroupDMs } from "../api/groupDM";
 import { deleteCachedGroupMessages, listCachedGroupIds } from "../crypto/cachedGroupMessages";
 import * as storage from "../crypto/keyStorage";
 import { useE2EEStore } from "../stores/e2eeStore";
 import { useGroupDMStore } from "../stores/groupDMStore";
 import type { GroupDM } from "../types/groupDM";
+import { endCleanupTest, kept, refuseToDelete, row, signIn, startCleanupTest } from "../test/deletedCleanup";
 import { cleanupDeletedGroups } from "./deletedGroupCleanup";
 
 vi.mock("../api/groupDM", async (original) => ({ ...await original<typeof import("../api/groupDM")>(), listDeletedGroupDMs: vi.fn() }));
@@ -15,29 +13,16 @@ const lookup = vi.mocked(listDeletedGroupDMs);
 type Answer = Awaited<ReturnType<typeof listDeletedGroupDMs>>;
 const answer = (ids: unknown) => ({ success: true, data: { deleted_group_ids: ids } }) as Answer;
 
-const row = (messageId: string, dmChannelId: string | null, channelId = "") =>
-  ({ messageId, channelId, dmChannelId, content: `text of ${messageId}`, timestamp: 1 });
-const kept = async () => (await storage.getAllCachedMessages()).map((message) => message.messageId).sort();
 const ALL = ["ch", "dm", "g1", "g2", "h1", "l1"];
 
-function signIn(owner: string, groups: string[] = []) {
-  publishAuthOwnerChange(owner);
-  publishAuthGenerationChange(getAuthSessionSnapshot().generation + 1);
-  useE2EEStore.setState({ localDeviceId: "device", initStatus: "ready" });
-  useGroupDMStore.setState({ groupsReady: true, groups: groups.map((id) => ({ id }) as GroupDM) });
-}
-
 beforeEach(async () => {
-  await storage.closeDB(); globalThis.indexedDB = new IDBFactory();
   lookup.mockReset();
-  vi.spyOn(console, "warn").mockImplementation(() => {});
-  signIn("reader", ["live"]);
-  await storage.cacheDecryptedMessages([
+  await startCleanupTest([
     row("g1", "group:gone"), row("g2", "group:gone"), row("h1", "group:here"), row("l1", "group:live"),
     row("dm", "gone"), row("ch", null, "gone"),
   ]);
 });
-afterEach(async () => { vi.restoreAllMocks(); await storage.closeDB(); });
+afterEach(endCleanupTest);
 
 it("forgets a deleted group and keeps groups this account only left", async () => {
   lookup.mockResolvedValue(answer(["gone"]));
@@ -128,13 +113,9 @@ it("runs once more for calls made during a run", async () => {
 });
 
 it("deletes the rest when one message cannot be deleted, and hides that one", async () => {
-  const original = IDBObjectStore.prototype.delete;
-  const hook = vi.spyOn(IDBObjectStore.prototype, "delete").mockImplementation(function (this: IDBObjectStore, key) {
-    if (this.name === "messageCache" && key === "g1") throw new DOMException("Synthetic failure", "UnknownError");
-    return original.call(this, key);
-  });
+  const allowDeletes = refuseToDelete("g1");
   await expect(deleteCachedGroupMessages("gone", () => true)).rejects.toThrow("group_message_cleanup_failed");
-  hook.mockRestore();
+  allowDeletes();
   expect(await kept()).toEqual(["ch", "dm", "h1", "l1"]);
   // Its row is still there, so the next run finds the group again.
   expect(await listCachedGroupIds()).toContain("gone");

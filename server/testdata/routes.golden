@@ -91,6 +91,7 @@ POST /api/dms/{channelId}/messages
 POST /api/dms/{channelId}/messages/idempotent
 PATCH /api/dms/messages/{id}
 DELETE /api/dms/messages/{id}
+POST /api/dms/messages/deleted
 POST /api/dms/messages/{id}/reactions
 POST /api/dms/messages/{id}/pin
 DELETE /api/dms/messages/{id}/pin

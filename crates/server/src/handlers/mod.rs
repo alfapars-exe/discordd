@@ -453,6 +453,10 @@ pub fn registry() -> HashMap<&'static str, Handler> {
     map.insert("GroupDM.Leave", crate::groups::handlers::leave);
     map.insert("GroupDM.Deleted", crate::groups::handlers::deleted);
     map.insert(
+        "GroupDM.DeletedMessages",
+        crate::groups::handlers::deleted_messages,
+    );
+    map.insert(
         "GroupDM.ListMessages",
         crate::groups::handlers::list_messages,
     );
