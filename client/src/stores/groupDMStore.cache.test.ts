@@ -22,6 +22,7 @@ const pages = (from: number, count: number) => Array.from({ length: count }, (_,
 const keep = (...list: GroupDMMessage[]) => Promise.all(list.map(m => cacheGroupMessage(m, { content: `secret ${m.id}`, file_keys: [{ key: "file key" } as never] }, () => true)));
 const kept = async () => (await getAllCachedMessages()).filter(row => row.content).map(row => row.messageId).sort();
 const answer = (messages: GroupDMMessage[]) => vi.mocked(api.listGroupDMMessages).mockResolvedValueOnce({ success: true, data: { messages } });
+const deletedElsewhere = (id: string) => handleDMEvent({ op: "group_dm_message_delete", d: { group_id: "g1", id } } as never, () => true);
 let account = 0;
 
 beforeEach(async () => {
@@ -36,7 +37,7 @@ beforeEach(async () => {
 
 it("forgets the text and file keys of a message that is deleted by someone", async () => {
   await keep(message(1), message(2));
-  await handleDMEvent({ op: "group_dm_message_delete", d: { group_id: "g1", id: "m1" } } as never, () => true);
+  await deletedElsewhere("m1");
   expect(await getCachedDecryptedMessage("m1")).toBeNull();
   expect(await kept()).toEqual(["m2"]);
 });
@@ -51,7 +52,7 @@ it("forgets a message deleted here, but not when the server refuses", async () =
 });
 it("leaves another conversation's record with the same id alone", async () => {
   await keep(message(1, { group_id: "g2" }));
-  await store().handleMessageDelete("g1", "m1");
+  await deletedElsewhere("m1");
   expect(await kept()).toEqual(["m1"]);
 });
 it("forgets what the newest page no longer has, only as far as that page reaches", async () => {
@@ -114,7 +115,7 @@ it("does not keep the text of an edit when the message is deleted meanwhile", as
   useGroupDMStore.setState({ messages: { g1: [message(1, { user_id: useAuthStore.getState().user!.id, content: "secret m1" })] } });
   vi.mocked(encryptGroupDMMessage).mockResolvedValueOnce([]);
   vi.mocked(api.editGroupDMMessage).mockImplementationOnce(async () => {
-    await store().handleMessageDelete("g1", "m1");
+    await deletedElsewhere("m1");
     return { success: true, data: message(1, { edited_at: "2026-01-02T00:00:00Z" }) };
   });
   await store().edit("g1", "m1", "new secret");

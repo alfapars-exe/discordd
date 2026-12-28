@@ -30,6 +30,7 @@ import {observeDMMessage} from "../../crypto/dmMessageVersions";
 import {deleteCachedDMMessage} from "../../crypto/keyStorage";
 import { notifyGroupDMPinsChanged } from "../../utils/groupDMPins";
 import { completeMessageDeletion } from "../../utils/completeMessageDeletion";
+import { captureGroupMessageDeletion, completeGroupMessageDeletion } from "../../utils/groupMessageDeletion";
 import { tellDesktop } from "../../platform/desktop";
 
 export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = () => true): Promise<boolean> {
@@ -112,9 +113,11 @@ export async function handleDMEvent(msg: WSMessage, isCurrent: () => boolean = (
     }
     case "group_dm_message_update": await useGroupDMStore.getState().handleMessageUpdate(msg.d); notifyGroupDMPinsChanged(msg.d.group_id, isCurrent); return true;
     case "group_dm_message_delete": {
-      const forgotten=useGroupDMStore.getState().handleMessageDelete(msg.d.group_id,msg.d.id);
-      notifyGroupDMPinsChanged(msg.d.group_id, isCurrent);
-      await forgotten;
+      const { group_id: groupId, id } = msg.d;
+      await completeGroupMessageDeletion(groupId, id, [
+        () => useGroupDMStore.getState().handleMessageDelete(groupId, id),
+        () => notifyGroupDMPinsChanged(groupId, isCurrent),
+      ], captureGroupMessageDeletion(isCurrent));
       return true;
     }
     case "group_dm_pins_update": notifyGroupDMPinsChanged(msg.d.group_id, isCurrent); return true;

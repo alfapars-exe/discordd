@@ -20,6 +20,10 @@ type GroupDMRepository interface {
 	ListForUser(ctx context.Context, userID string) ([]models.GroupDM, error)
 	ListMemberIDs(ctx context.Context, groupID string) ([]string, error)
 	IsMember(ctx context.Context, groupID, userID string) (bool, error)
+	// FilterExisting returns the ids that still have a group.
+	FilterExisting(ctx context.Context, groupIDs []string) ([]string, error)
+	// FilterExistingMessages returns the ids that still have a 1:1 or group message.
+	FilterExistingMessages(ctx context.Context, messageIDs []string) ([]string, error)
 	// Supplied actor scopes cannot be empty/multiple; public callers pass the authenticated owner.
 	AddMember(ctx context.Context, groupID, userID string, admissionActor ...string) (int64, error)
 	RemoveMember(ctx context.Context, groupID, userID string) (int64, error)
