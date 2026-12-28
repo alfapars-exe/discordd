@@ -6,6 +6,7 @@ import { getAuthSessionSnapshot, subscribeAuthGenerationChanges, subscribeAuthOw
 import { cacheGroupMessage } from "../crypto/groupMessageCache";
 import { decryptGroupDMMessages, encryptGroupDMMessage } from "../crypto/dmEncryption";
 import { encodePayload } from "../crypto/e2eePayload";
+import { captureGroupMessageDeletion, completeGroupMessageDeletion } from "../utils/groupMessageDeletion";
 import type { GroupDM, GroupDMMessage, GroupDMReadState } from "../types/groupDM";
 import { useAuthStore } from "./authStore";
 import { registerSpamBatch, registerSpamMessage } from "../utils/registerSpamMessage";
@@ -95,6 +96,9 @@ const groupLifetimes=new Map<string,number>();
 const historyRequests=new Map<string,number>();
 const messageVersions=new Map<string,Map<string,number>>();
 const messageCreateVersions=new Map<string,Map<string,number>>();
+// Message ids are not reused: a late edit receipt must not cache deleted text again.
+const deletedMessages=new Set<string>();
+const deletedKey=(groupId:string,messageId:string)=>JSON.stringify([groupId,messageId]);
 const aroundPending=new Map<string,AbortController>();
 const aroundLoaded=new Set<string>();
 const detachedWsMessages=new Map<string,GroupDMMessage[]>();
@@ -589,13 +593,20 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
       const res=await api.editGroupDMMessage(groupId,messageId,{ciphertext,sender_device_id:localDeviceId,e2ee_metadata:JSON.stringify({key_epoch:group.key_epoch}),key_epoch:group.key_epoch},{isCurrent,timeoutMs:30_000});
       if(!isCurrent())return false;
       if(!res.success||!res.data||res.data.group_id!==groupId||res.data.id!==messageId){set({error:res.error??"group_dm_edit_failed"});return false}
-      try{await cacheGroupMessage(res.data,{content,file_keys:original.e2ee_file_keys},isCurrent)}catch{console.warn("[groupDM] committed edit cache write failed")}
+      try{await cacheGroupMessage(res.data,{content,file_keys:original.e2ee_file_keys},()=>isCurrent()&&!deletedMessages.has(deletedKey(groupId,messageId)))}catch{console.warn("[groupDM] committed edit cache write failed")}
       if(!isCurrent())return false;
       mutateMessage(groupId,messageId);
       set((s)=>({messages:{...s.messages,[groupId]:(s.messages[groupId]??[]).map((m)=>m.id===messageId?{...res.data!,content,e2ee_file_keys:original.e2ee_file_keys}:m)}}));return true;
     }catch(error){if(isCurrent())set({error:error instanceof Error?error.message:"group_dm_edit_failed"});return false}
   },
-  removeMessage: async(groupId,messageId)=>{const res=await api.deleteGroupDMMessage(groupId,messageId);if(!res.success){set({error:res.error??"group_dm_delete_failed"});return false};get().handleMessageDelete(groupId,messageId);return true},
+  removeMessage: async(groupId,messageId)=>{
+    const isCurrent=captureGroupMessageDeletion();
+    const res=await api.deleteGroupDMMessage(groupId,messageId);
+    if(!isCurrent())return false;
+    if(!res.success){set({error:res.error??"group_dm_delete_failed"});return false}
+    await completeGroupMessageDeletion(groupId,messageId,[()=>get().handleMessageDelete(groupId,messageId)],isCurrent);
+    return true;
+  },
   toggleReaction: async(groupId,messageId,emoji)=>{const res=await api.toggleGroupDMReaction(groupId,messageId,emoji);if(!res.success){set({error:res.error??"group_dm_reaction_failed"});return false};return true},
   markRead: async(groupId,messageId)=>{
     const groupCurrent=captureGroup(groupId),group=get().groups.find(g=>g.id===groupId);
@@ -745,7 +756,7 @@ export const useGroupDMStore = create<GroupDMState>((set, get) => ({
     }
     set((state) => ({ messages: { ...state.messages, [message.group_id]: mergeUniqueGroupMessages(state.messages[message.group_id]??[],[decrypted]) } }));
   },
-  handleMessageDelete:(groupId,messageId)=>{mutateMessage(groupId,messageId);detachedWsMessages.set(groupId,(detachedWsMessages.get(groupId)??[]).filter(message=>message.id!==messageId));set((s)=>({messages:{...s.messages,[groupId]:(s.messages[groupId]??[]).filter((m)=>m.id!==messageId)},scrollTarget:s.scrollTarget?.groupId===groupId&&s.scrollTarget.messageId===messageId?null:s.scrollTarget}))},
+  handleMessageDelete:(groupId,messageId)=>{deletedMessages.add(deletedKey(groupId,messageId));mutateMessage(groupId,messageId);detachedWsMessages.set(groupId,(detachedWsMessages.get(groupId)??[]).filter(message=>message.id!==messageId));set((s)=>({messages:{...s.messages,[groupId]:(s.messages[groupId]??[]).filter((m)=>m.id!==messageId)},scrollTarget:s.scrollTarget?.groupId===groupId&&s.scrollTarget.messageId===messageId?null:s.scrollTarget}))},
   handleReactionUpdate:(groupId,messageId,reactions)=>{const held=detachedWsMessages.get(groupId);if(held)detachedWsMessages.set(groupId,held.map(message=>message.id===messageId?{...message,reactions}:message));set((s)=>({messages:{...s.messages,[groupId]:(s.messages[groupId]??[]).map((m)=>m.id===messageId?{...m,reactions}:m)}}))},
 }));
 
@@ -755,7 +766,7 @@ function resetGroupAuthScope(){
   const {ownerId, generation}=getAuthSessionSnapshot();
   const current=useGroupDMStore.getState();
   if(current.ownerId===ownerId&&current.authGeneration===generation)return;
-  accountEpoch++;listRequest++;groupProjectionClock=0;groupProjectionVersions.clear();restoreRequest++;retiredSends.clear();readRequests.clear();historyRequests.clear();messageVersions.clear();messageCreateVersions.clear();groupLifetimes.clear();pendingCreates.clear();preparingSends.clear();recoverySendOrigins.clear();aroundPending.forEach(controller=>controller.abort());aroundPending.clear();aroundLoaded.clear();detachedWsMessages.clear();pendingAroundUpdates.clear();
+  accountEpoch++;listRequest++;groupProjectionClock=0;groupProjectionVersions.clear();restoreRequest++;retiredSends.clear();readRequests.clear();historyRequests.clear();messageVersions.clear();messageCreateVersions.clear();deletedMessages.clear();groupLifetimes.clear();pendingCreates.clear();preparingSends.clear();recoverySendOrigins.clear();aroundPending.forEach(controller=>controller.abort());aroundPending.clear();aroundLoaded.clear();detachedWsMessages.clear();pendingAroundUpdates.clear();
   useComposerDraftStore.getState().reset();
   useGroupDMStore.setState({ownerId,authGeneration:generation,groups:[],messages:{},hasMoreAfterByGroup:{},scrollTarget:null,loading:false,error:null,uploadRecoveries:{},pendingSends:{},groupsReady:false,restoreStatus:"idle",restoreScope:null,restoreDeviceId:null,restoreBlocked:[],restoredQueue:{}});
 }
