@@ -70,18 +70,32 @@ pub fn decode_user_id(body: &[u8]) -> Option<String> {
     strict(body, &["user_id"], |_, v| str(&mut id, v)).then_some(id)
 }
 
-/// `{"group_ids": []string}` of Deleted.
-pub fn decode_group_ids(body: &[u8]) -> Option<Vec<String>> {
+/// `{"group_ids": []string}` of Deleted, `{"message_ids": []string}` of
+/// DeletedMessages.
+pub fn decode_ids(body: &[u8], field: &str) -> Option<Vec<String>> {
     let mut ids: Slice<String> = Slice::new();
-    let ok = strict(body, &["group_ids"], |_, v| ids.set(v, string_elem));
+    let ok = strict(body, &[field], |_, v| ids.set(v, string_elem));
     let ids = ids.finish();
     ok.then_some(ids)
 }
 
 /// MaxDeletedGroupLookup.
-const MAX_DELETED_LOOKUP: usize = 100;
+const MAX_DELETED_GROUPS: usize = 100;
+/// MaxDeletedMessageLookup.
+const MAX_DELETED_MESSAGES: usize = 500;
 
-/// validGroupLookupID.
+/// missingIDs' checks before the database is asked.
+pub(super) fn check_lookup(ids: &[String], field: &str, limit: usize) -> GroupResult<()> {
+    if ids.len() > limit {
+        return Err(bad(&format!("at most {limit} {field}")));
+    }
+    if !ids.iter().all(|id| valid_lookup_id(id)) {
+        return Err(bad(&format!("invalid {field}")));
+    }
+    Ok(())
+}
+
+/// validLookupID.
 pub(super) fn valid_lookup_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
@@ -89,7 +103,7 @@ pub(super) fn valid_lookup_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
-/// The asked ids without a group, each once and in the order asked.
+/// The asked ids that no longer exist, each once and in the order asked.
 pub(super) fn missing(ids: &[String], existing: Vec<String>) -> Vec<String> {
     let mut seen: HashSet<String> = existing.into_iter().collect();
     ids.iter()
@@ -587,14 +601,16 @@ impl Groups {
     /// DeletedGroups: a device drops a group's decrypted messages on this
     /// answer, so any doubt is an error and never a deleted id.
     pub async fn deleted_groups(&self, ids: &[String]) -> GroupResult<Vec<String>> {
-        if ids.len() > MAX_DELETED_LOOKUP {
-            return Err(bad("at most 100 group_ids"));
-        }
-        if !ids.iter().all(|id| valid_lookup_id(id)) {
-            return Err(bad("invalid group_ids"));
-        }
+        check_lookup(ids, "group_ids", MAX_DELETED_GROUPS)?;
         let c = &mut *self.conn().await?;
         Ok(missing(ids, repo::existing_groups(c, ids).await?))
+    }
+
+    /// DeletedMessages: 1:1 and group messages alike, whoever may read them.
+    pub async fn deleted_messages(&self, ids: &[String]) -> GroupResult<Vec<String>> {
+        check_lookup(ids, "message_ids", MAX_DELETED_MESSAGES)?;
+        let c = &mut *self.conn().await?;
+        Ok(missing(ids, repo::existing_messages(c, ids).await?))
     }
 
     /// enrichMessageHistory.

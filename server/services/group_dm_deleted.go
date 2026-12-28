@@ -10,7 +10,11 @@ import (
 // MaxDeletedGroupLookup bounds one DeletedGroups call.
 const MaxDeletedGroupLookup = 100
 
-func validGroupLookupID(id string) bool {
+// MaxDeletedMessageLookup bounds one DeletedMessages call. A device asks about
+// every direct message it has decrypted, so a call carries more ids.
+const MaxDeletedMessageLookup = 500
+
+func validLookupID(id string) bool {
 	if id == "" || len(id) > 128 {
 		return false
 	}
@@ -27,24 +31,36 @@ func validGroupLookupID(id string) bool {
 // left was deleted later; their devices drop its decrypted messages on this
 // answer, so any doubt must be an error and never a deleted id.
 func (s *groupDMService) DeletedGroups(ctx context.Context, groupIDs []string) ([]string, error) {
-	if len(groupIDs) > MaxDeletedGroupLookup {
-		return nil, fmt.Errorf("%w: at most %d group_ids", pkg.ErrBadRequest, MaxDeletedGroupLookup)
+	return missingIDs(ctx, groupIDs, "group_ids", MaxDeletedGroupLookup, s.groups.FilterExisting)
+}
+
+// DeletedMessages is DeletedGroups for 1:1 and group messages alike. A device
+// that was offline when a message was deleted never got the event. An id is
+// looked up among both kinds, whoever may read it: it is reported only when
+// neither has it, so a mixed-up kind or a lost membership keeps the text.
+func (s *groupDMService) DeletedMessages(ctx context.Context, messageIDs []string) ([]string, error) {
+	return missingIDs(ctx, messageIDs, "message_ids", MaxDeletedMessageLookup, s.groups.FilterExistingMessages)
+}
+
+func missingIDs(ctx context.Context, ids []string, field string, limit int, filterExisting func(context.Context, []string) ([]string, error)) ([]string, error) {
+	if len(ids) > limit {
+		return nil, fmt.Errorf("%w: at most %d %s", pkg.ErrBadRequest, limit, field)
 	}
-	for _, id := range groupIDs {
-		if !validGroupLookupID(id) {
-			return nil, fmt.Errorf("%w: invalid group_ids", pkg.ErrBadRequest)
+	for _, id := range ids {
+		if !validLookupID(id) {
+			return nil, fmt.Errorf("%w: invalid %s", pkg.ErrBadRequest, field)
 		}
 	}
-	existing, err := s.groups.FilterExisting(ctx, groupIDs)
+	existing, err := filterExisting(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{}, len(groupIDs))
+	seen := make(map[string]struct{}, len(ids))
 	for _, id := range existing {
 		seen[id] = struct{}{}
 	}
-	deleted := make([]string, 0, len(groupIDs))
-	for _, id := range groupIDs {
+	deleted := make([]string, 0, len(ids))
+	for _, id := range ids {
 		if _, skip := seen[id]; !skip {
 			seen[id] = struct{}{}
 			deleted = append(deleted, id)

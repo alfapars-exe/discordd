@@ -300,6 +300,25 @@ try {
   out.deleted.anonymous = sum(await call("POST", D, JSON.stringify({ group_ids: [g2] })));
   out.deleted.get = await send("GET", D, undefined, "cat");
 
+  // Which cached messages are gone, 1:1 and group ids in one list. A living
+  // message is never reported, not even to someone who cannot read it.
+  const DM = "/api/dms/messages/deleted";
+  q(`INSERT INTO dm_channels(id,user1_id,user2_id) VALUES ('ddc','${id("own")}','${id("ali")}')`);
+  q(`INSERT INTO dm_messages(id,dm_channel_id,user_id,content) VALUES ('dalive','ddc','${id("own")}','x')`);
+  q(`INSERT INTO group_dm_messages(id,group_id,user_id,ciphertext,sender_device_id,key_epoch) VALUES ('galive','${g3}','${id("edd")}','p','d',1)`);
+  out.deletedMessages = {};
+  for (const [k, b] of Object.entries({
+    mixed: { message_ids: ["gone2", "galive", "dalive", "gone1", "gone2"] }, living: { message_ids: ["dalive", "galive"] }, groupId: { message_ids: [g3] },
+    empty: { message_ids: [] }, nullIds: { message_ids: null }, none: {}, noBody: "", otherField: { group_ids: ["gone1"] },
+    unknown: { message_ids: ["gone1"], x: 1 }, notList: { message_ids: "gone1" }, notString: { message_ids: [1] },
+    blank: { message_ids: [""] }, badChar: { message_ids: ["gone1", "a b"] }, long: { message_ids: ["x".repeat(129)] },
+    most: { message_ids: Array(500).fill("gone1") }, over: { message_ids: Array(501).fill("gone1") }, trailing: `{"message_ids":[]} {}`,
+  })) out.deletedMessages[k] = await send("POST", DM, b, "stu");
+  out.deletedMessages.mismatch = await send("POST", `${DM}?expected_user_id=x`, { message_ids: ["gone1"] }, "stu");
+  out.deletedMessages.anonymous = sum(await call("POST", DM, JSON.stringify({ message_ids: ["gone1"] })));
+  out.deletedMessages.get = await send("GET", DM, undefined, "stu");
+  q(`DELETE FROM group_dm_messages WHERE id='galive'; DELETE FROM dm_messages WHERE id='dalive'; DELETE FROM dm_channels WHERE id='ddc'`);
+
   // Go's two caps: 50 pins (seeded in Ed's group) and 10 members.
   await h.register(["gus"]);
   const g3members = ["own", "bob", "cat", "dee", "stu", "blk", "fox", "gus"];

@@ -66,3 +66,30 @@ func TestDeletedGroupsHTTP(t *testing.T) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body)
 	}
 }
+
+func (s *deletedGroupsService) DeletedMessages(ctx context.Context, ids []string) ([]string, error) {
+	return s.DeletedGroups(ctx, ids)
+}
+
+func TestDeletedMessagesHTTP(t *testing.T) {
+	stub := &deletedGroupsService{}
+	handler := &GroupDMHandler{service: stub}
+	for _, tc := range []struct {
+		query, body, contains string
+		status, asked         int
+	}{
+		{"?expected_user_id=reader", `{"message_ids":["gone","alive"]}`, `"deleted_message_ids":["gone"]`, http.StatusOK, 1},
+		{"?expected_user_id=other", `{"message_ids":["gone"]}`, "GROUP_ACCOUNT_MISMATCH", http.StatusConflict, 0},
+		{"", `{"group_ids":["gone"]}`, "invalid request body", http.StatusBadRequest, 0},
+		{"", `{"message_ids":"gone"}`, "invalid request body", http.StatusBadRequest, 0},
+	} {
+		stub.asked = nil
+		request := httptest.NewRequest(http.MethodPost, "/api/dms/messages/deleted"+tc.query, strings.NewReader(tc.body))
+		request = request.WithContext(context.WithValue(request.Context(), UserContextKey, &models.User{ID: "reader"}))
+		response := httptest.NewRecorder()
+		handler.DeletedMessages(response, request)
+		if response.Code != tc.status || !strings.Contains(response.Body.String(), tc.contains) || len(stub.asked) != tc.asked {
+			t.Fatalf("%s: status=%d body=%s asked=%v", tc.body, response.Code, response.Body, stub.asked)
+		}
+	}
+}
