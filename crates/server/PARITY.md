@@ -630,7 +630,7 @@ enough to move the rate-limit windows the auth suite measures.
 - **The same with the images** (`contract/parity/rollback-images.mjs`,
   2026-12-29): the live Go image and the Rust image on a database set up like
   production, including a killed server, two servers at once and a restored
-  backup. Result, the way back and what is open before the cutover:
+  backup; repeated with Go v2.11.135. Result, the way back and what is open before the cutover:
   `parity-notes/rollback-rehearsal.md`.
 - **The scripts behind these runs** are in `contract/parity/`: `rows.mjs`
   (database rows), `mfa-login.mjs` (Go enables MFA, the server under test

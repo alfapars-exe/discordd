@@ -1,6 +1,6 @@
 # Go sunucusundan Rust sunucusuna canlı geçiş: kontrol listesi
 
-Durum: **hazırlık, 29 Aralık 2026.** Canlıda Go v2.11.134 (`bb0ddf44`) çalışıyor. Bu belge hiçbir şeyi yayınlamaz. Yayın adımlarının her biri proje sahibinin ayrı onayını ister.
+Durum: **hazırlık, 29 Aralık 2026.** Canlıda Go v2.11.135 (`5935f755`) çalışıyor. Bu belge hiçbir şeyi yayınlamaz. Yayın adımlarının her biri proje sahibinin ayrı onayını ister.
 
 Dönüş yolu ayrı belgede: `docs/GO_ROLLBACK.md` ([PR 358](https://github.com/alfapars-exe/discordd/pull/358)). Provanın ayrıntıları: [rollback-rehearsal.md](../crates/server/parity-notes/rollback-rehearsal.md).
 
@@ -14,7 +14,7 @@ Dönüş yolu ayrı belgede: `docs/GO_ROLLBACK.md` ([PR 358](https://github.com/
 4. Son kontroller ve geçiş yapılır (D, E).
 5. Geçiş sonrası kontrol edilir, izlenir, gerekirse dönülür (F, G).
 
-Sıranın nedeni: `main`, canlı sürümden ileride (347, 350, 357 ve 360–366 numaralı PR'lar). İkisi birlikte yayınlanırsa bir sorunun yeni özelliklerden mi yoksa Rust'tan mı geldiği anlaşılmaz.
+Sıranın nedeni: `main`, 2.11.134'ten ilerideydi (347, 350, 357 ve 360–366 numaralı PR'lar). İkisi birlikte yayınlansaydı bir sorunun yeni özelliklerden mi yoksa Rust'tan mı geldiği anlaşılmazdı.
 
 ## Bilinmesi gereken dört tuzak
 
@@ -27,12 +27,12 @@ Sıranın nedeni: `main`, canlı sürümden ileride (347, 350, 357 ve 360–366 
 
 | # | Kim | İş | Geçti sayılır | Durum |
 |---|---|---|---|---|
-| A1 | C | Sürüm numarasını yükselt, değişiklik notunu yaz | PR denetimleri yeşil | ⬜ |
-| A2 | S | "Review and deploy HF Space" iş akışını `main`'den `publish` kapalı çalıştır. Canlıya yazmaz; GitHub'daki kayıtlı anahtarı kullanır | Eklenecek dosyalar beklenen gibi, silinecek dosya listesi açıklanabilir | ⬜ |
-| A3 | S | Aynı commit'ten yayınla (sunucu), ardından istemci sürümünü çıkar | `/api/ready` hazır, giriş ve mesaj çalışıyor | ⬜ |
-| A4 | S | Yayınlanan commit'ten silinmesi ve üzerine yazılması kapalı bir yedek dal oluştur | Dal korumalı | ⬜ |
-| A5 | C | `GO_ROLLBACK.md`'yi A4'teki yeni dala göre güncelle; eski dal da korunur | Belge ve dal aynı commit'i gösterir | ⬜ |
-| A6 | C | `rollback-images.mjs` provasını **bu Go sürümüyle** yinele. Şimdiki prova v2.11.134 ile yapıldı | 0 hata | ⬜ |
+| A1 | C | Sürüm numarasını yükselt, değişiklik notunu yaz | PR denetimleri yeşil | ✅ PR 368 |
+| A2 | S | "Review and deploy HF Space" iş akışını `main`'den `publish` kapalı çalıştır. Canlıya yazmaz; GitHub'daki kayıtlı anahtarı kullanır | Eklenecek dosyalar beklenen gibi, silinecek dosya listesi açıklanabilir | ✅ 29 Aralık |
+| A3 | S | Aynı commit'ten yayınla (sunucu), ardından istemci sürümünü çıkar | `/api/ready` hazır, giriş ve mesaj çalışıyor | Yayınlandı (29 Aralık), sunucu hazır. ⬜ Giriş, mesaj ve sesi S dener |
+| A4 | S | Yayınlanan commit'ten silinmesi ve üzerine yazılması kapalı bir yedek dal oluştur | Dal korumalı | ✅ `backup/go-2026-12-29` |
+| A5 | C | `GO_ROLLBACK.md`'yi A4'teki yeni dala göre güncelle; eski dal da korunur | Belge ve dal aynı commit'i gösterir | ✅ PR 358 (birleştirilmedi) |
+| A6 | C | `rollback-images.mjs` provasını **bu Go sürümüyle** yinele | 0 hata | ✅ 29 Aralık |
 | A7 | S | Birkaç gün izle | Yeni hata yok | ⬜ |
 
 A2'nin önizlemesi yaklaşık 730 Rust kaynak dosyasını da listeler. Go imajı bunları kullanmaz.
@@ -85,7 +85,7 @@ D4 yapılmadan geçmek mümkündür, ama bu açıkça kabul edilmiş bir risk ol
 ## E. Geçiş
 
 1. ⬜ **S:** Canlı Space'in o anki commit'ini not et. Dönüşte gerekir.
-2. ⬜ **S:** `HICHAT_RUN_UID=0` değerini canlı Space'e **Variable** olarak ekle. Bu, Space'i yeniden başlatabilir ya da derletebilir; duyurulan saatin içinde yap. Go bu değeri kullanmaz. Go yeniden hazır olana kadar bekle (`/api/ready`).
+2. ⬜ **S:** `HICHAT_RUN_UID=0` değerini canlı Space'e **Variable** olarak ekle. **Atlanırsa ve klasör root'a aitse Rust açılmaz** (provada görüldü: `FATAL: uid 1000 cannot use the data directory`). Bu, Space'i yeniden başlatabilir ya da derletebilir; duyurulan saatin içinde yap. Go bu değeri kullanmaz. Go yeniden hazır olana kadar bekle (`/api/ready`).
 3. ⬜ **S:** Yayın iş akışını **geçiş dalından**, `publish` kapalı çalıştır. `add_or_update` listesinde yalnız `Dockerfile` ve `Dockerfile.dockerignore` olmalı, `remove_managed_source` boş olmalı. Başka dosya varsa dur. (`source_files` her zaman bütün dosyaları listeler.)
 4. ⬜ **S:** Aynı daldan yayınla: `publish` açık, `expected_space_head` = önizlemedeki `space_parent`, `reviewed_plan_sha256` = önizlemedeki `plan_sha256`. **Kesinti burada başlar.** Süren sesli görüşmeler kopar.
 5. ⬜ **S:** Space günlüğünde derlemeyi izle. Veritabanı ön denetimi "SQL connection verified" yazmalı.
@@ -142,7 +142,7 @@ Derleme hâlâ sürüyorsa bu, tek başına dönüş nedeni değildir. Duyurulan
 
 | Konu | Kanıt | Göstermediği |
 |---|---|---|
-| Go ↔ Rust geçişi ve dönüş | Üç imaj provası, 0 hata (29 Aralık) | Gerçek Space, canlı veri boyutu, geçiş sırasında ses, müzik ve e-posta |
+| Go ↔ Rust geçişi ve dönüş | Üç imaj provası, v2.11.134 ve v2.11.135 ile, 0 hata (29 Aralık) | Gerçek Space, canlı veri boyutu, geçiş sırasında ses, müzik ve e-posta |
 | Ani kapanma | 24 hesap yazarken Rust durduruldu; onaylanan mesajlar kaybolmadı | Yarıda kesilen dosya yükleme ve dışa aktarma |
 | Uzun yük | 15 dakika mesaj yükü, eksik teslim yok | Tek Windows bilgisayarı. İlk çeyrekte teslim p95 yaklaşık 4 sn, nedeni bilinmiyor |
 | Hız | İstek sayısı Go kadar; HTTP p95 daha düşük (yaklaşık 30 ms, Go 51 ms), bellek biraz daha az | Sunucu listesi ve WebSocket bağlantısı Go'dan yavaş |
