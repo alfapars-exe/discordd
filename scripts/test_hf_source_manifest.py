@@ -8,13 +8,31 @@ from hf_source_manifest import MANIFEST, managed, validate_rollback
 
 class RollbackTests(unittest.TestCase):
     def test_boundaries(self):
-        for path in MANIFEST["files"] + ["client/src/App.tsx", "server/main.go"]:
+        for path in MANIFEST["files"] + ["client/src/App.tsx", "server/main.go", "crates/server/src/main.rs", "deploy/rust-image/start.sh"]:
             self.assertTrue(managed(path))
             self.assertTrue(managed(path, rollback=True))
-        for path in ["data/uploads/x", "electron/main.ts", "client/../.env", "server/.env", "client/.env.production", "", "/server/x"]:
+        for path in ["data/uploads/x", "electron/main.ts", "crates/desktop/src/main.rs", "crates/server/.env", "deploy/infra/backup.sh", "deploy/rust-image/../infra/backup.sh", "client/../.env", "server/.env", "client/.env.production", "", "/server/x"]:
             self.assertFalse(managed(path, rollback=True), path)
         self.assertFalse(managed(".gitattributes"))
         self.assertTrue(managed(".gitattributes", rollback=True))
+
+    def test_every_file_the_images_copy_is_managed(self):
+        # The Space builds from managed files only: a COPY source outside the
+        # manifest would be missing there and fail the build.
+        root = Path(__file__).resolve().parents[1]
+        tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).decode().split("\0")
+        for dockerfile in ["Dockerfile", "Dockerfile.rust"]:
+            checked = 0
+            for line in (root / dockerfile).read_text(encoding="utf-8").replace("\\\n", " ").splitlines():
+                words = line.split()
+                if words[:1] not in (["COPY"], ["ADD"]) or any(word.startswith("--from=") for word in words):
+                    continue
+                for source in [word for word in words[1:-1] if not word.startswith("--")]:
+                    files = [path for path in tracked if path == source or path.startswith(source.rstrip("/") + "/")]
+                    self.assertTrue(files, f"{dockerfile}: {source}")
+                    self.assertEqual([path for path in files if not managed(path)], [], dockerfile)
+                    checked += 1
+            self.assertGreater(checked, 5, dockerfile)
 
     def test_real_git_restore(self):
         with tempfile.TemporaryDirectory() as directory:
