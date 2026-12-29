@@ -19,7 +19,7 @@
 // Usage: node contract/parity/rollback-images.mjs <go-image> <rust-image> [owner=root|1000]
 //   owner  whose /data is when Rust takes over: root (as on a bucket that
 //          only root can write) or 1000 (the volume chowned while Go is down)
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -115,7 +115,7 @@ async function writes(by) {
   if (!S.main) {
     S.main = (await w("ann", "POST", "/api/servers", { name: "Srv", host_type: "self_hosted", livekit_url: "wss://lk.example", livekit_key: "key", livekit_secret: "secret" })).id;
     const inv = await w("ann", "POST", `/api/servers/${S.main}/invites`, { max_uses: 0, expires_in: 0 });
-    await w("bob", "POST", "/api/servers/join", { invite_code: inv.code });
+    await w("bob", "POST", "/api/servers/join", { invite_code: S.invite = inv.code });
     const fr = await w("ann", "POST", "/api/friends/requests", { username: "bob" });
     await w("bob", "POST", `/api/friends/requests/${fr.id}/accept`);
     S.dm = (await w("ann", "POST", "/api/dms", { user_id: users.bob.id })).id;
@@ -214,18 +214,35 @@ report.push({ newClientLookupOnOldGo: asked.status });
 
 // ---- crash: Rust killed under load, Go straight after it
 await takeOver("rust");
-const acked = []; let writing = true, attempts = 0;
-const clients = Promise.all(["ann", "bob"].flatMap((user) => S.channels.slice(0, 2).map(async (c, k) => {
-  for (let i = 0; writing; i++) { attempts++; try { const content = `crash ${user}${k}-${i}`, r = await req("POST", `${M()}/channels/${c}/messages`, { user, body: { content } }); if (r.ok) acked.push([r.data.id, content]); else await sleep(200); } catch { return; } }
-})));
-await sleep(6000);
-const tk = Date.now(); run(["kill", server.name]); writing = false;
-server = await ready(start("go"));
-report.push({ crash: { attempts, acknowledged: acked.length, goReadySeconds: seconds(tk) } });
-await clients;
+// Many writers, because one account may send only so much; the kill runs
+// beside them (spawnSync would stop them first).
+const writers = Array.from({ length: 24 }, (_, i) => `writer${i}`);
+for (const u of writers) { await register(u); await w(u, "POST", "/api/servers/join", { invite_code: S.invite }); }
+const acked = [], failed = []; let writing = true, attempts = 0, refused = 0, lastAck = 0;
+const clients = Promise.all(writers.map(async (user, k) => {
+  for (let i = 0; writing; i++) {
+    const content = `crash ${user}-${i}`, began = performance.now(); attempts++;
+    try {
+      const r = await req("POST", `${M()}/channels/${S.channels[k % S.channels.length]}/messages`, { user, body: { content } });
+      if (r.ok) { acked.push([r.data.id, content]); lastAck = performance.now(); } else refused++;
+    } catch { failed.push([began, content]); return; }
+    await sleep(30);
+  }
+}));
+await sleep(300);
+const tk = Date.now(), killing = performance.now(), victim = server.name;
+const killed = await new Promise((r) => spawn("docker", ["kill", victim], { stdio: "ignore" }).on("exit", r)), killMs = performance.now() - killing;
+writing = false; await clients;
+check(killed === 0 && run(["inspect", "-f", "{{.State.ExitCode}}", victim]).stdout.trim() === "137", "crash: Rust was not killed");
+server = await ready(start("go")); const goReadySeconds = seconds(tk);
 const stored = new Map(psql("SELECT id || '|' || content FROM messages WHERE content LIKE 'crash %'").split("\n").map((l) => l.split("|")));
+// Sent before the last acknowledgement and never answered: with the server when it died.
+const cutOff = failed.filter(([began]) => began < lastAck).map(([, c]) => c), contents = new Set(stored.values());
+check(cutOff.length > 0, "crash: no request was cut off, so the kill met an idle server");
+report.push({ crash: { attempts, acknowledged: acked.length, refused, cutOff: cutOff.length, cutOffButStored: cutOff.filter((c) => contents.has(c)).length, lastAckAfterKillStartedMs: Math.round(lastAck - killing), killMs: Math.round(killMs), goReadySeconds } });
 check(acked.length > 0 && acked.every(([i, c]) => stored.get(i) === c), `crash: ${acked.filter(([i]) => !stored.has(i)).length} acknowledged messages lost`);
 check(new Set(stored.values()).size === stored.size, "crash: a message is stored twice");
+for (const u of writers) delete users[u];
 await signIns("after the crash");
 await writes("go");
 

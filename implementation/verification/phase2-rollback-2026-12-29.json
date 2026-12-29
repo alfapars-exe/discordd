@@ -9,15 +9,15 @@
    "owner": "root",
    "report": [
     {
-     "backupSeconds": 0.5
+     "backupSeconds": 0.6
     },
     {
      "takeover": "go > rust",
      "seconds": {
-      "stopped": 1.2,
+      "stopped": 1.3,
       "inMaintenance": 2.4,
-      "maintenanceStopped": 3.4,
-      "open": 6.4
+      "maintenanceStopped": 3.3,
+      "open": 5.2
      },
      "maintenanceExit": "143",
      "uid": "0",
@@ -34,10 +34,10 @@
     {
      "takeover": "rust > go",
      "seconds": {
-      "stopped": 1.3,
-      "inMaintenance": 2.6,
-      "maintenanceStopped": 3.8,
-      "open": 6.6
+      "stopped": 1.7,
+      "inMaintenance": 2.7,
+      "maintenanceStopped": 3.6,
+      "open": 5.6
      },
      "maintenanceExit": "143",
      "uid": "0",
@@ -56,10 +56,10 @@
     {
      "takeover": "go > rust",
      "seconds": {
-      "stopped": 1.1,
-      "inMaintenance": 2.4,
-      "maintenanceStopped": 4,
-      "open": 5.9
+      "stopped": 1.2,
+      "inMaintenance": 2.2,
+      "maintenanceStopped": 3.4,
+      "open": 5.6
      },
      "maintenanceExit": "143",
      "uid": "0",
@@ -72,9 +72,14 @@
     },
     {
      "crash": {
-      "attempts": 148,
+      "attempts": 64,
       "acknowledged": 40,
-      "goReadySeconds": 2.5
+      "refused": 0,
+      "cutOff": 5,
+      "cutOffButStored": 3,
+      "lastAckAfterKillStartedMs": 229,
+      "killMs": 966,
+      "goReadySeconds": 3.9
      }
     },
     {
@@ -82,12 +87,12 @@
     },
     {
      "overlap": "go > rust",
-     "stoppedSeconds": 1.4,
-     "readySeconds": 2.7
+     "stoppedSeconds": 3.1,
+     "readySeconds": 3.1
     },
     {
      "overlap": "rust > go",
-     "stoppedSeconds": 1.3,
+     "stoppedSeconds": 2.6,
      "readySeconds": 2.8
     },
     {
@@ -98,7 +103,7 @@
     },
     {
      "restore": {
-      "seconds": 2.1,
+      "seconds": 3.2,
       "answersCompared": 31,
       "different": 0,
       "messagesWhoseFileIsGone": 1,
@@ -114,15 +119,15 @@
    "owner": "1000",
    "report": [
     {
-     "backupSeconds": 0.5
+     "backupSeconds": 0.6
     },
     {
      "takeover": "go > rust",
      "seconds": {
-      "stopped": 1.2,
-      "inMaintenance": 4.8,
-      "maintenanceStopped": 5.8,
-      "open": 8
+      "stopped": 1.4,
+      "inMaintenance": 4.2,
+      "maintenanceStopped": 5,
+      "open": 6.9
      },
      "maintenanceExit": "143",
      "uid": "1000",
@@ -139,10 +144,10 @@
     {
      "takeover": "rust > go",
      "seconds": {
-      "stopped": 1.2,
-      "inMaintenance": 2.6,
-      "maintenanceStopped": 3.6,
-      "open": 6.1
+      "stopped": 1.8,
+      "inMaintenance": 3,
+      "maintenanceStopped": 3.9,
+      "open": 5.8
      },
      "maintenanceExit": "143",
      "uid": "0",
@@ -161,10 +166,10 @@
     {
      "takeover": "go > rust",
      "seconds": {
-      "stopped": 4.4,
-      "inMaintenance": 5.4,
-      "maintenanceStopped": 6.3,
-      "open": 8.1
+      "stopped": 1.3,
+      "inMaintenance": 2.4,
+      "maintenanceStopped": 3.3,
+      "open": 5.7
      },
      "maintenanceExit": "143",
      "uid": "1000",
@@ -177,9 +182,14 @@
     },
     {
      "crash": {
-      "attempts": 144,
-      "acknowledged": 40,
-      "goReadySeconds": 2.5
+      "attempts": 45,
+      "acknowledged": 21,
+      "refused": 0,
+      "cutOff": 23,
+      "cutOffButStored": 15,
+      "lastAckAfterKillStartedMs": 241,
+      "killMs": 925,
+      "goReadySeconds": 4.2
      }
     },
     {
@@ -187,13 +197,13 @@
     },
     {
      "overlap": "go > rust",
-     "stoppedSeconds": 2,
-     "readySeconds": 2.6
+     "stoppedSeconds": 3.2,
+     "readySeconds": 3.2
     },
     {
      "overlap": "rust > go",
-     "stoppedSeconds": 1.1,
-     "readySeconds": 2.6
+     "stoppedSeconds": 2.7,
+     "readySeconds": 3.2
     },
     {
      "restoredAsPostgres": {
@@ -203,7 +213,7 @@
     },
     {
      "restore": {
-      "seconds": 2.2,
+      "seconds": 3.4,
       "answersCompared": 31,
       "different": 0,
       "messagesWhoseFileIsGone": 1,
@@ -219,15 +229,15 @@
    "owner": "root",
    "report": [
     {
-     "backupSeconds": 0.5
+     "backupSeconds": 0.6
     },
     {
      "takeover": "go > rust",
      "seconds": {
-      "stopped": 1.4,
-      "inMaintenance": 2.9,
-      "maintenanceStopped": 4,
-      "open": 6.3
+      "stopped": 1.1,
+      "inMaintenance": 2.2,
+      "maintenanceStopped": 3,
+      "open": 5
      },
      "maintenanceExit": "143",
      "uid": "0",
@@ -244,10 +254,10 @@
     {
      "takeover": "rust > go",
      "seconds": {
-      "stopped": 1.4,
+      "stopped": 1.7,
       "inMaintenance": 2.8,
-      "maintenanceStopped": 3.9,
-      "open": 6.3
+      "maintenanceStopped": 3.7,
+      "open": 5.7
      },
      "maintenanceExit": "143",
      "uid": "0",
@@ -266,10 +276,10 @@
     {
      "takeover": "go > rust",
      "seconds": {
-      "stopped": 4.3,
-      "inMaintenance": 5.4,
-      "maintenanceStopped": 6.5,
-      "open": 8.3
+      "stopped": 1.2,
+      "inMaintenance": 2.3,
+      "maintenanceStopped": 3.2,
+      "open": 5.5
      },
      "maintenanceExit": "143",
      "uid": "0",
@@ -282,9 +292,14 @@
     },
     {
      "crash": {
-      "attempts": 148,
-      "acknowledged": 40,
-      "goReadySeconds": 2.7
+      "attempts": 67,
+      "acknowledged": 43,
+      "refused": 0,
+      "cutOff": 21,
+      "cutOffButStored": 6,
+      "lastAckAfterKillStartedMs": 227,
+      "killMs": 1019,
+      "goReadySeconds": 3.9
      }
     },
     {
@@ -292,13 +307,13 @@
     },
     {
      "overlap": "go > rust",
-     "stoppedSeconds": 1.9,
-     "readySeconds": 2.5
+     "stoppedSeconds": 3.3,
+     "readySeconds": 3.4
     },
     {
      "overlap": "rust > go",
-     "stoppedSeconds": 1,
-     "readySeconds": 2.6
+     "stoppedSeconds": 2.5,
+     "readySeconds": 2.9
     },
     {
      "restoredAsPostgres": {
@@ -308,7 +323,7 @@
     },
     {
      "restore": {
-      "seconds": 2.1,
+      "seconds": 3,
       "answersCompared": 31,
       "different": 0,
       "messagesWhoseFileIsGone": 1,

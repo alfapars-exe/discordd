@@ -13,7 +13,7 @@ Results: `implementation/verification/phase2-rollback-2026-12-29.json`.
 | Go > Rust > Go > Rust, stopped with `docker stop` | every answer and file the same after each step; sessions, refresh tokens and MFA accepted |
 | Time from `docker stop` to serving, with a maintenance run in between | 6 to 8 s on this PC, almost empty database |
 | Data directory owned by root, or by uid 1000 | each server reads and deletes the files of the other |
-| Rust killed (`docker kill`) while clients write | Go serves about 3 s later; every acknowledged message is there, none twice |
+| Rust killed (`docker kill`) while 24 accounts write | 5 to 23 requests were cut off in each run; Go serves about 4 s later; every acknowledged message is there, none twice. Some cut-off messages were stored although their sender got no answer |
 | The next server started before the old one is stopped | it waits, and serves about 3 s after the old one is told to stop |
 | A direct-message choice that Rust removes (`null`) | Go reads what is left and writes on |
 | Go image built with the Rust `Dockerfile.dockerignore` left behind | builds, and passes the same rehearsal |
@@ -23,7 +23,8 @@ without a difference (two lock takeovers were slower than the 9 s window while
 two images were being built on the same PC; the chains repeated after that
 took 5 to 8 s).
 `rollback.mjs` now also downloads the uploaded files; before, its link pattern
-matched none of them and only their bytes on disk were compared.
+matched none of them and only their bytes on disk were compared. (Its one 404
+is the avatar that the next phase replaced.)
 
 ## Going back
 
@@ -65,8 +66,9 @@ the restored database does not know. v2.11.134 answers 404 and they keep it.
   leaves them out and the build would fail.
 - **"Restore Space" would refuse to undo the cutover.** `validate_rollback`
   accepts only managed files; tried on a throwaway repository, a commit with
-  the Rust files is refused. Once the manifest has them, both work. Until then
-  the way back is to publish the Go sources again.
+  the Rust files is refused. With those three entries added to a scratch copy
+  of the manifest it is accepted, and every file `Dockerfile.rust` copies is
+  covered. Until then the way back is to publish the Go sources again.
 - Publishing the Go sources with a manifest that lacks the Rust paths leaves
   those files on the Space. That is harmless (last row of the table).
 
