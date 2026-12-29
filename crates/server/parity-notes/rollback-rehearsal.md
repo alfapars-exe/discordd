@@ -58,19 +58,18 @@ Start v2.11.134 on a restored database, not a newer server. A newer one answers
 `/api/messages/deleted`, and clients then forget the text of every message that
 the restored database does not know. v2.11.134 answers 404 and they keep it.
 
-## Open before the cutover
+## Publishing to the Space
 
-- **The publish tool cannot send the Rust server to the Space.**
-  `scripts/hf-source-manifest.json` has none of `crates/`,
-  `deploy/rust-image/` and `Dockerfile.dockerignore`, so `publish-hf-space.py`
-  leaves them out and the build would fail.
-- **"Restore Space" would refuse to undo the cutover.** `validate_rollback`
-  accepts only managed files; tried on a throwaway repository, a commit with
-  the Rust files is refused. With those three entries added to a scratch copy
-  of the manifest it is accepted, and every file `Dockerfile.rust` copies is
-  covered. Until then the way back is to publish the Go sources again.
-- Publishing the Go sources with a manifest that lacks the Rust paths leaves
-  those files on the Space. That is harmless (last row of the table).
+- Since PR 366 (merged 2026-12-29) `scripts/hf-source-manifest.json` covers
+  the Rust server: `crates/server/`, `deploy/rust-image/` and
+  `Dockerfile.dockerignore`. Before that, `publish-hf-space.py` left these
+  files out and "Restore Space" refused to undo the cutover.
+- On a throwaway repository `validate_rollback` now accepts a commit with the
+  Rust files. A test checks that every file the images copy is covered.
+- **Still open:** a preview against the real Space, which needs the publish
+  token.
+- Rust files left on the Space next to the Go sources are harmless (last row
+  of the table).
 
 ## Not shown here
 
