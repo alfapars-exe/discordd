@@ -102,6 +102,7 @@ docs/
 !/docs/
 /docs/*
 !/docs/REFACTORING_PLAN.md
+!/docs/RUST_CUTOVER.md
 !/docs/TECHNICAL_DEBT.md
 !/docs/TEST_STRATEGY.md
 !/docs/CODE_QUALITY_STANDARDS.md
