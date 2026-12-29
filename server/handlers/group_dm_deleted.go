@@ -32,7 +32,7 @@ func (h *GroupDMHandler) Deleted(w http.ResponseWriter, r *http.Request) {
 	pkg.JSON(w, http.StatusOK, map[string]any{"deleted_group_ids": deleted})
 }
 
-// DeletedMessages is Deleted for the caller's cached 1:1 and group messages.
+// DeletedMessages is Deleted for the caller's cached messages of every kind.
 func (h *GroupDMHandler) DeletedMessages(w http.ResponseWriter, r *http.Request) {
 	u, ok := groupDMUser(r)
 	if !ok {

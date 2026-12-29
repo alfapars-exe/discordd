@@ -84,7 +84,7 @@ func TestDeletedMessagesHTTP(t *testing.T) {
 		{"", `{"message_ids":"gone"}`, "invalid request body", http.StatusBadRequest, 0},
 	} {
 		stub.asked = nil
-		request := httptest.NewRequest(http.MethodPost, "/api/dms/messages/deleted"+tc.query, strings.NewReader(tc.body))
+		request := httptest.NewRequest(http.MethodPost, "/api/messages/deleted"+tc.query, strings.NewReader(tc.body))
 		request = request.WithContext(context.WithValue(request.Context(), UserContextKey, &models.User{ID: "reader"}))
 		response := httptest.NewRecorder()
 		handler.DeletedMessages(response, request)

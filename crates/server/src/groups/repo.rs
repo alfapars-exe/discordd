@@ -97,13 +97,16 @@ pub async fn existing_groups(c: &mut PgConnection, ids: &[String]) -> GroupResul
         .map_err(db)
 }
 
-/// FilterExistingMessages: the ids that still have a 1:1 or group message.
+/// FilterExistingMessages: the ids that still have a channel, 1:1 or group
+/// message.
 pub async fn existing_messages(c: &mut PgConnection, ids: &[String]) -> GroupResult<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     sqlx::query_scalar(
-        "SELECT id FROM dm_messages WHERE id = ANY($1) UNION ALL SELECT id FROM group_dm_messages WHERE id = ANY($1)",
+        "SELECT id FROM messages WHERE id = ANY($1) \
+         UNION ALL SELECT id FROM dm_messages WHERE id = ANY($1) \
+         UNION ALL SELECT id FROM group_dm_messages WHERE id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(c)

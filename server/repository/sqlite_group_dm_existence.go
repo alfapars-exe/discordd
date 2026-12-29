@@ -18,15 +18,18 @@ func (r *sqliteGroupDMRepo) FilterExisting(ctx context.Context, groupIDs []strin
 	return r.selectExisting(ctx, query, groupIDs)
 }
 
-// FilterExistingMessages returns the given ids that still have a 1:1 or a
-// group message, in no particular order. Deleting a message removes its row.
+// FilterExistingMessages returns the given ids that still have a channel,
+// 1:1 or group message, in no particular order. Deleting a message, or the
+// channel or server it was in, removes its row.
 func (r *sqliteGroupDMRepo) FilterExistingMessages(ctx context.Context, messageIDs []string) ([]string, error) {
 	query := `WITH asked(id) AS (SELECT value FROM json_each(?))
-		SELECT id FROM dm_messages WHERE id IN (SELECT id FROM asked)
+		SELECT id FROM messages WHERE id IN (SELECT id FROM asked)
+		UNION ALL SELECT id FROM dm_messages WHERE id IN (SELECT id FROM asked)
 		UNION ALL SELECT id FROM group_dm_messages WHERE id IN (SELECT id FROM asked)`
 	if database.IsPostgres(r.db) {
 		query = `WITH asked(id) AS (SELECT jsonb_array_elements_text(CAST(? AS jsonb)))
-		SELECT id FROM dm_messages WHERE id IN (SELECT id FROM asked)
+		SELECT id FROM messages WHERE id IN (SELECT id FROM asked)
+		UNION ALL SELECT id FROM dm_messages WHERE id IN (SELECT id FROM asked)
 		UNION ALL SELECT id FROM group_dm_messages WHERE id IN (SELECT id FROM asked)`
 	}
 	return r.selectExisting(ctx, query, messageIDs)

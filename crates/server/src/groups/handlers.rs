@@ -222,8 +222,8 @@ pub fn deleted(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     })
 }
 
-/// POST /api/dms/messages/deleted: which of the caller's cached 1:1 and group
-/// messages are gone.
+/// POST /api/messages/deleted: which of the caller's cached messages, of every
+/// kind, are gone.
 pub fn deleted_messages(app: Arc<App>, mut ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
         let user = check!(user_of(&ctx));

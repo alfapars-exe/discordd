@@ -160,13 +160,15 @@ func (d *routeDeps) registerDMRoutes() {
 	d.mux.Handle("POST /api/dms/channels/{channelId}/accept", d.auth(d.h.DM.AcceptRequest))
 	d.mux.Handle("POST /api/dms/channels/{channelId}/decline", d.auth(d.h.DM.DeclineRequest))
 
+	// Cached messages of every kind: ids alone, so no server is in the path
+	d.mux.Handle("POST /api/messages/deleted", d.auth(d.h.GroupDM.DeletedMessages))
+
 	// DM Messages
 	d.mux.Handle("GET /api/dms/{channelId}/messages", d.auth(d.h.DM.GetMessages))
 	d.mux.Handle("POST /api/dms/{channelId}/messages", d.auth(d.h.DM.SendMessage))
 	d.mux.Handle("POST /api/dms/{channelId}/messages/idempotent", d.auth(d.h.DM.SendIdempotentMessage))
 	d.mux.Handle("PATCH /api/dms/messages/{id}", d.auth(d.h.DM.EditMessage))
 	d.mux.Handle("DELETE /api/dms/messages/{id}", d.auth(d.h.DM.DeleteMessage))
-	d.mux.Handle("POST /api/dms/messages/deleted", d.auth(d.h.GroupDM.DeletedMessages))
 	d.mux.Handle("POST /api/dms/messages/{id}/reactions", d.auth(d.h.DM.ToggleReaction))
 	d.mux.Handle("POST /api/dms/messages/{id}/pin", d.auth(d.h.DM.PinMessage))
 	d.mux.Handle("DELETE /api/dms/messages/{id}/pin", d.auth(d.h.DM.UnpinMessage))
