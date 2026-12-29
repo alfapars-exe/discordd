@@ -237,9 +237,9 @@ and `PGSSLKEY` are no longer read.
 | an empty `PGSSLCERTMODE` | refused, in both |
 | a fragment (`#x`) next to the secrets | refused, or part of the value that sorts last, in both. A fragment that sets the three paths itself (`#a&sslrootcert=pem`) names files, never the secrets, in both |
 
-Outside openPostgres, but on the way to it: **`HICHAT_MAINTENANCE=1`
-(`server/main.go:53`) is not ported.** Go then serves a maintenance page and
-never opens the database; Rust ignores the variable and starts in full.
+Outside openPostgres, but on the way to it: `HICHAT_MAINTENANCE=1`
+(`server/main.go:53`) was not ported when this was written. It is now
+(`src/maintenance_mode.rs`, `w13-startup.md`).
 
 Left, small:
 

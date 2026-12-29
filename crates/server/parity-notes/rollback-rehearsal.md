@@ -66,8 +66,8 @@ the restored database does not know. v2.11.134 answers 404 and they keep it.
   files out and "Restore Space" refused to undo the cutover.
 - On a throwaway repository `validate_rollback` now accepts a commit with the
   Rust files. A test checks that every file the images copy is covered.
-- **Still open:** a preview against the real Space, which needs the publish
-  token.
+- **Still open:** a preview of these files against the real Space: "Review and
+  deploy HF Space" with `publish` off. It writes nothing to the Space.
 - Rust files left on the Space next to the Go sources are harmless (last row
   of the table).
 

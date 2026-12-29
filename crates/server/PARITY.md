@@ -784,6 +784,5 @@ logger with its telemetry rollup and the backup service
 (`parity-notes/w9-notifier.md`). The voice module runs the orphan sweep and the AFK checker (`parity-notes/voice.md`), and
 the export module runs the archive worker (`parity-notes/w2-misc.md`).
 
-Go jobs with no Rust counterpart: the music worker bridge and the music
-network probe (`parity-notes/music.md`). Decide each one before cutover; none
-may be dropped silently.
+The music worker bridge (`src/music/worker/`) and the music network probe
+(`src/music/probe.rs`) are ported too (`parity-notes/music.md`).
