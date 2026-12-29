@@ -108,6 +108,7 @@ docs/
 !/docs/CODE_QUALITY_STANDARDS.md
 !/docs/ARCHITECTURE_IMPROVEMENTS.md
 !/docs/REFACTORING_TASKS.md
+!/docs/GO_ROLLBACK.md
 
 # ========================
 # Deploy build output (contains compiled binary + real configs)
