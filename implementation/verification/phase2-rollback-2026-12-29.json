@@ -1,0 +1,657 @@
+{
+ "date": "2026-12-29",
+ "go": "v2.11.134 bb0ddf44",
+ "rust": "main 0ecb7b00",
+ "images": {
+  "dataOwnedByRoot": {
+   "goImage": "hichat-rehearsal-go:g10",
+   "rustImage": "hichat-rehearsal-rust:g10",
+   "owner": "root",
+   "report": [
+    {
+     "backupSeconds": 0.6
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.3,
+      "inMaintenance": 2.4,
+      "maintenanceStopped": 3.3,
+      "open": 5.2
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "startLine": "hichat-start: WARNING: running as root, because uid 1000 cannot use the data directory: cannot create a file in /data/uploads (Permission denied)",
+     "answersCompared": 34,
+     "different": 0,
+     "filesServed": 4,
+     "sessions": 3,
+     "mfaLogins": 1
+    },
+    {
+     "rust deletes a file of go": true
+    },
+    {
+     "takeover": "rust > go",
+     "seconds": {
+      "stopped": 1.7,
+      "inMaintenance": 2.7,
+      "maintenanceStopped": 3.6,
+      "open": 5.6
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "answersCompared": 38,
+     "different": 0,
+     "filesServed": 6,
+     "sessions": 4,
+     "mfaLogins": 2
+    },
+    {
+     "go deletes a file of rust": true
+    },
+    {
+     "newClientLookupOnOldGo": 404
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.2,
+      "inMaintenance": 2.2,
+      "maintenanceStopped": 3.4,
+      "open": 5.6
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "startLine": "hichat-start: WARNING: running as root, because uid 1000 cannot use the data directory: cannot create a file in /data/uploads (Permission denied)",
+     "answersCompared": 42,
+     "different": 0,
+     "filesServed": 8,
+     "sessions": 5,
+     "mfaLogins": 2
+    },
+    {
+     "crash": {
+      "attempts": 64,
+      "acknowledged": 40,
+      "refused": 0,
+      "cutOff": 5,
+      "cutOffButStored": 3,
+      "lastAckAfterKillStartedMs": 229,
+      "killMs": 966,
+      "goReadySeconds": 3.9
+     }
+    },
+    {
+     "go deletes a file of go": true
+    },
+    {
+     "overlap": "go > rust",
+     "stoppedSeconds": 3.1,
+     "readySeconds": 3.1
+    },
+    {
+     "overlap": "rust > go",
+     "stoppedSeconds": 2.6,
+     "readySeconds": 2.8
+    },
+    {
+     "restoredAsPostgres": {
+      "goServes": false,
+      "says": "permission denied for schema public (SQLSTATE 42501)"
+     }
+    },
+    {
+     "restore": {
+      "seconds": 3.2,
+      "answersCompared": 31,
+      "different": 0,
+      "messagesWhoseFileIsGone": 1,
+      "refreshTokenOfTheBackup": 200
+     }
+    }
+   ],
+   "failures": []
+  },
+  "dataOwnedByUid1000": {
+   "goImage": "hichat-rehearsal-go:g10",
+   "rustImage": "hichat-rehearsal-rust:g10",
+   "owner": "1000",
+   "report": [
+    {
+     "backupSeconds": 0.6
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.4,
+      "inMaintenance": 4.2,
+      "maintenanceStopped": 5,
+      "open": 6.9
+     },
+     "maintenanceExit": "143",
+     "uid": "1000",
+     "startLine": "hichat-start: started as root; uid 1000 can use the data directory, dropping to it",
+     "answersCompared": 34,
+     "different": 0,
+     "filesServed": 4,
+     "sessions": 3,
+     "mfaLogins": 1
+    },
+    {
+     "rust deletes a file of go": true
+    },
+    {
+     "takeover": "rust > go",
+     "seconds": {
+      "stopped": 1.8,
+      "inMaintenance": 3,
+      "maintenanceStopped": 3.9,
+      "open": 5.8
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "answersCompared": 38,
+     "different": 0,
+     "filesServed": 6,
+     "sessions": 4,
+     "mfaLogins": 2
+    },
+    {
+     "go deletes a file of rust": true
+    },
+    {
+     "newClientLookupOnOldGo": 404
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.3,
+      "inMaintenance": 2.4,
+      "maintenanceStopped": 3.3,
+      "open": 5.7
+     },
+     "maintenanceExit": "143",
+     "uid": "1000",
+     "startLine": "hichat-start: started as root; uid 1000 can use the data directory, dropping to it",
+     "answersCompared": 42,
+     "different": 0,
+     "filesServed": 8,
+     "sessions": 5,
+     "mfaLogins": 2
+    },
+    {
+     "crash": {
+      "attempts": 45,
+      "acknowledged": 21,
+      "refused": 0,
+      "cutOff": 23,
+      "cutOffButStored": 15,
+      "lastAckAfterKillStartedMs": 241,
+      "killMs": 925,
+      "goReadySeconds": 4.2
+     }
+    },
+    {
+     "go deletes a file of go": true
+    },
+    {
+     "overlap": "go > rust",
+     "stoppedSeconds": 3.2,
+     "readySeconds": 3.2
+    },
+    {
+     "overlap": "rust > go",
+     "stoppedSeconds": 2.7,
+     "readySeconds": 3.2
+    },
+    {
+     "restoredAsPostgres": {
+      "goServes": false,
+      "says": "permission denied for schema public (SQLSTATE 42501)"
+     }
+    },
+    {
+     "restore": {
+      "seconds": 3.4,
+      "answersCompared": 31,
+      "different": 0,
+      "messagesWhoseFileIsGone": 1,
+      "refreshTokenOfTheBackup": 200
+     }
+    }
+   ],
+   "failures": []
+  },
+  "goBuiltBesideTheRustDockerignore": {
+   "goImage": "hichat-rehearsal-go:g10-back",
+   "rustImage": "hichat-rehearsal-rust:g10",
+   "owner": "root",
+   "report": [
+    {
+     "backupSeconds": 0.6
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.1,
+      "inMaintenance": 2.2,
+      "maintenanceStopped": 3,
+      "open": 5
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "startLine": "hichat-start: WARNING: running as root, because uid 1000 cannot use the data directory: cannot create a file in /data/uploads (Permission denied)",
+     "answersCompared": 34,
+     "different": 0,
+     "filesServed": 4,
+     "sessions": 3,
+     "mfaLogins": 1
+    },
+    {
+     "rust deletes a file of go": true
+    },
+    {
+     "takeover": "rust > go",
+     "seconds": {
+      "stopped": 1.7,
+      "inMaintenance": 2.8,
+      "maintenanceStopped": 3.7,
+      "open": 5.7
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "answersCompared": 38,
+     "different": 0,
+     "filesServed": 6,
+     "sessions": 4,
+     "mfaLogins": 2
+    },
+    {
+     "go deletes a file of rust": true
+    },
+    {
+     "newClientLookupOnOldGo": 404
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.2,
+      "inMaintenance": 2.3,
+      "maintenanceStopped": 3.2,
+      "open": 5.5
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "startLine": "hichat-start: WARNING: running as root, because uid 1000 cannot use the data directory: cannot create a file in /data/uploads (Permission denied)",
+     "answersCompared": 42,
+     "different": 0,
+     "filesServed": 8,
+     "sessions": 5,
+     "mfaLogins": 2
+    },
+    {
+     "crash": {
+      "attempts": 67,
+      "acknowledged": 43,
+      "refused": 0,
+      "cutOff": 21,
+      "cutOffButStored": 6,
+      "lastAckAfterKillStartedMs": 227,
+      "killMs": 1019,
+      "goReadySeconds": 3.9
+     }
+    },
+    {
+     "go deletes a file of go": true
+    },
+    {
+     "overlap": "go > rust",
+     "stoppedSeconds": 3.3,
+     "readySeconds": 3.4
+    },
+    {
+     "overlap": "rust > go",
+     "stoppedSeconds": 2.5,
+     "readySeconds": 2.9
+    },
+    {
+     "restoredAsPostgres": {
+      "goServes": false,
+      "says": "permission denied for schema public (SQLSTATE 42501)"
+     }
+    },
+    {
+     "restore": {
+      "seconds": 3,
+      "answersCompared": 31,
+      "different": 0,
+      "messagesWhoseFileIsGone": 1,
+      "refreshTokenOfTheBackup": 200
+     }
+    }
+   ],
+   "failures": []
+  }
+ },
+ "binaries": {
+  "order": "go > rust > go",
+  "report": [
+   {
+    "writes": "1-go",
+    "count": 63
+   },
+   {
+    "takeover": "go > rust",
+    "startMs": 1529,
+    "answersCompared": 179,
+    "different": 0,
+    "notOk": [],
+    "sessionsAccepted": 5,
+    "mfaLogins": 1
+   },
+   {
+    "writes": "2-rust",
+    "count": 65
+   },
+   {
+    "takeover": "rust > go",
+    "startMs": 2063,
+    "answersCompared": 205,
+    "different": 0,
+    "notOk": [
+     "file /api/uploads/42fca251f7e04afe_avatar.jpg 404"
+    ],
+    "sessionsAccepted": 7,
+    "mfaLogins": 2
+   },
+   {
+    "writes": "3-go",
+    "count": 65
+   },
+   {
+    "tablesWithRows": 58,
+    "tablesEmpty": "account_asset_cleanup account_email_tokens account_lifecycle application_actions application_game_grants application_game_identities application_installations application_invocations application_manifests application_transfer_requests badges channel_entrance_disabled channel_group_sessions channel_message_notification_jobs channel_send_operations channel_sender_key_envelopes data_export_archive_reservations dm_attachments dm_send_receipts email_campaigns email_delivery_attempts email_delivery_jobs email_unsubscribe_tokens feedback_attachments feedback_replies friendship_anniversary_deliveries group_dm_attachments group_dm_send_operations link_previews livekit_monthly_usage member_timeouts music_control_heads music_operation_receipts music_sessions password_reset_tokens private_media_labels report_attachments runtime_telemetry schema_migrations server_entrance_mutes server_entrance_settings server_event_deliveries soundboard_sounds spam_inbox stream_start_deliveries user_badges user_cosmetic_plain_servers user_cosmetics user_dm_settings user_entrance_selection user_entrance_sounds user_equipped voice_usage_credits",
+    "finalReads": 231,
+    "exit": 0,
+    "errorsLogged": []
+   }
+  ],
+  "failures": []
+ },
+ "lockHandover": {
+  "note": "The full run shared the PC with two image builds; its differences are takeovers of 13.3 and 9.4 s against the 9 s window and one count of log lines. The chains ran again afterwards.",
+  "fullRunDifferences": [
+   "chain go>rust>go step 1 takeover.within: \"outside 0..9000ms (13269)\" vs \"0..9000ms\"",
+   "chain go>rust>go step 2 waiting.busyLines: false vs true",
+   "chain rust>go>rust step 2 takeover.within: \"outside 0..9000ms (9409)\" vs \"0..9000ms\""
+  ],
+  "chainsAgainDifferences": [],
+  "chainsAgainMeasured": {
+   "chain go>rust>go": {
+    "kinds": "go>rust>go",
+    "steps": [
+     {
+      "waitedS": 75,
+      "takeoverMs": 5223,
+      "busyLines": 14,
+      "midSessions": [
+       "hichat:idle=10"
+      ],
+      "midHichatSessions": 10,
+      "clusterHolders": 1,
+      "holderBefore": {
+       "pid": 974,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "holderAfterWait": {
+       "pid": 974,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterTakeover": {
+       "pid": 991,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "busySample": "time=2026-12-29T09:21:10.513+03:00 level=WARN msg=\"backend ownership busy; waiting for previous instance to release it\" component=boot max_wait=3m0s holder_pid=974 holder_app=hichat holder_client=172.17.0.1 holder_state=idle holder_since=2026-12-29T06:21:08Z holder_last_change=2026-12-29T06:21:10Z"
+     },
+     {
+      "waitedS": 76,
+      "takeoverMs": 6167,
+      "busyLines": 13,
+      "midSessions": [
+       "hichat:idle=10"
+      ],
+      "midHichatSessions": 10,
+      "clusterHolders": 1,
+      "holderBefore": {
+       "pid": 991,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterWait": {
+       "pid": 991,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "holderAfterTakeover": {
+       "pid": 1054,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "busySample": "time=2026-12-29T09:22:28.511+03:00 level=WARN msg=\"backend ownership busy; waiting for previous instance to release it\" component=boot max_wait=3m0s holder_pid=991 holder_app=hichat holder_client=172.17.0.1 holder_state=idle holder_since=2026-12-29T06:21:10Z holder_last_change=2026-12-29T06:22:27Z"
+     }
+    ],
+    "first": {
+     "bootMs": 2256
+    }
+   },
+   "chain rust>go>rust": {
+    "kinds": "rust>go>rust",
+    "steps": [
+     {
+      "waitedS": 75,
+      "takeoverMs": 5323,
+      "busyLines": 14,
+      "midSessions": [
+       "hichat:idle=10"
+      ],
+      "midHichatSessions": 10,
+      "clusterHolders": 1,
+      "holderBefore": {
+       "pid": 1112,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "holderAfterWait": {
+       "pid": 1112,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterTakeover": {
+       "pid": 1128,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "busySample": "time=2026-12-29T09:23:48.386+03:00 level=WARN msg=\"backend ownership busy; waiting for previous instance to release it\" component=boot max_wait=3m0s holder_pid=1112 holder_app=hichat holder_client=172.17.0.1 holder_state=idle holder_since=2026-12-29T06:23:46Z holder_last_change=2026-12-29T06:23:47Z"
+     },
+     {
+      "waitedS": 80,
+      "takeoverMs": 8157,
+      "busyLines": 14,
+      "midSessions": [
+       "hichat:idle=10"
+      ],
+      "midHichatSessions": 10,
+      "clusterHolders": 1,
+      "holderBefore": {
+       "pid": 1128,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "holderAfterWait": {
+       "pid": 1128,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterTakeover": {
+       "pid": 1194,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "busySample": "time=2026-12-29T09:25:04.099+03:00 level=WARN msg=\"backend ownership busy; waiting for previous instance to release it\" component=boot max_wait=3m0s holder_pid=1128 holder_app=hichat holder_client=172.17.0.1 holder_state=idle holder_since=2026-12-29T06:23:48Z holder_last_change=2026-12-29T06:25:03Z"
+     }
+    ],
+    "first": {
+     "bootMs": 1192
+    }
+   },
+   "chain go>go>go": {
+    "kinds": "go>go>go",
+    "steps": [
+     {
+      "waitedS": 80,
+      "takeoverMs": 8124,
+      "busyLines": 13,
+      "midSessions": [
+       "hichat:idle=10"
+      ],
+      "midHichatSessions": 10,
+      "clusterHolders": 1,
+      "holderBefore": {
+       "pid": 1252,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterWait": {
+       "pid": 1252,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterTakeover": {
+       "pid": 1268,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "busySample": "time=2026-12-29T09:26:33.652+03:00 level=WARN msg=\"backend ownership busy; waiting for previous instance to release it\" component=boot max_wait=3m0s holder_pid=1252 holder_app=hichat holder_client=172.17.0.1 holder_state=idle holder_since=2026-12-29T06:26:29Z holder_last_change=2026-12-29T06:26:33Z"
+     },
+     {
+      "waitedS": 75,
+      "takeoverMs": 5514,
+      "busyLines": 13,
+      "midSessions": [
+       "hichat:idle=10"
+      ],
+      "midHichatSessions": 10,
+      "clusterHolders": 1,
+      "holderBefore": {
+       "pid": 1268,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterWait": {
+       "pid": 1268,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterTakeover": {
+       "pid": 1335,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "busySample": "time=2026-12-29T09:27:53.593+03:00 level=WARN msg=\"backend ownership busy; waiting for previous instance to release it\" component=boot max_wait=3m0s holder_pid=1268 holder_app=hichat holder_client=172.17.0.1 holder_state=idle holder_since=2026-12-29T06:26:33Z holder_last_change=2026-12-29T06:27:53Z"
+     }
+    ],
+    "first": {
+     "bootMs": 4469
+    }
+   },
+   "chain rust>rust>rust": {
+    "kinds": "rust>rust>rust",
+    "steps": [
+     {
+      "waitedS": 75,
+      "takeoverMs": 4841,
+      "busyLines": 14,
+      "midSessions": [
+       "hichat:idle=10"
+      ],
+      "midHichatSessions": 10,
+      "clusterHolders": 1,
+      "holderBefore": {
+       "pid": 1397,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "holderAfterWait": {
+       "pid": 1397,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterTakeover": {
+       "pid": 1414,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "busySample": "time=2026-12-29T09:29:13.743+03:00 level=WARN msg=\"backend ownership busy; waiting for previous instance to release it\" component=boot max_wait=3m0s holder_pid=1397 holder_app=hichat holder_client=172.17.0.1 holder_state=idle holder_since=2026-12-29T06:29:11Z holder_last_change=2026-12-29T06:29:13Z"
+     },
+     {
+      "waitedS": 75,
+      "takeoverMs": 5346,
+      "busyLines": 14,
+      "midSessions": [
+       "hichat:idle=9"
+      ],
+      "midHichatSessions": 9,
+      "clusterHolders": 1,
+      "holderBefore": {
+       "pid": 1414,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 0
+      },
+      "holderAfterWait": {
+       "pid": 1414,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "holderAfterTakeover": {
+       "pid": 1481,
+       "app": "hichat",
+       "state": "idle",
+       "idleS": 1
+      },
+      "busySample": "time=2026-12-29T09:30:28.810+03:00 level=WARN msg=\"backend ownership busy; waiting for previous instance to release it\" component=boot max_wait=3m0s holder_pid=1414 holder_app=hichat holder_client=172.17.0.1 holder_state=idle holder_since=2026-12-29T06:29:13Z holder_last_change=2026-12-29T06:30:27Z"
+     }
+    ],
+    "first": {
+     "bootMs": 1616
+    }
+   }
+  }
+ }
+}
