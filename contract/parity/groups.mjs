@@ -283,6 +283,43 @@ try {
   out.afterLeave = await send("GET", `${G}/${g1}`, undefined, "ali");
   out.listAfter = await send("GET", G, undefined, "cat");
 
+  // Which cached groups are gone: g2 was deleted by its last member, g1 lives
+  // on without its owner. The former member and an outsider ask alike.
+  const D = `${G}/deleted`;
+  out.deleted = {};
+  for (const [k, b] of Object.entries({
+    mixed: { group_ids: [g2, g1, "never-was", g2] }, living: { group_ids: [g1] },
+    empty: { group_ids: [] }, nullIds: { group_ids: null }, none: {}, noBody: "",
+    unknown: { group_ids: [g2], x: 1 }, notList: { group_ids: g2 }, notString: { group_ids: [1] }, nullId: { group_ids: [null] },
+    blank: { group_ids: [""] }, badChar: { group_ids: [g2, "a b"] }, nul: { group_ids: ["a\u0000"] },
+    long: { group_ids: ["x".repeat(129)] }, longest: { group_ids: ["x".repeat(128)] },
+    most: { group_ids: Array(100).fill(g2) }, over: { group_ids: Array(101).fill(g2) }, trailing: `{"group_ids":[]} {}`,
+  })) out.deleted[k] = await send("POST", D, b, "cat");
+  out.deleted.outsider = await send("POST", D, { group_ids: [g2, g1] }, "stu");
+  out.deleted.mismatch = await send("POST", `${D}?expected_user_id=x`, { group_ids: [g2] }, "cat");
+  out.deleted.anonymous = sum(await call("POST", D, JSON.stringify({ group_ids: [g2] })));
+  out.deleted.get = await send("GET", D, undefined, "cat");
+
+  // Which cached messages are gone, channel, 1:1 and group ids in one list. A living
+  // message is never reported, not even to someone who cannot read it.
+  const DM = "/api/messages/deleted";
+  q(`INSERT INTO dm_channels(id,user1_id,user2_id) VALUES ('ddc','${id("own")}','${id("ali")}')`);
+  q(`INSERT INTO dm_messages(id,dm_channel_id,user_id,content) VALUES ('dalive','ddc','${id("own")}','x')`);
+  q(`INSERT INTO group_dm_messages(id,group_id,user_id,ciphertext,sender_device_id,key_epoch) VALUES ('galive','${g3}','${id("edd")}','p','d',1)`);
+  q(`INSERT INTO servers(id,name,owner_id) VALUES ('dsv','s','${id("own")}'); INSERT INTO channels(id,server_id,name,type) VALUES ('dch','dsv','c','text'); INSERT INTO messages(id,channel_id,user_id,content) VALUES ('calive','dch','${id("own")}','x')`);
+  out.deletedMessages = {};
+  for (const [k, b] of Object.entries({
+    mixed: { message_ids: ["gone2", "galive", "calive", "dalive", "gone1", "gone2"] }, living: { message_ids: ["dalive", "calive", "galive"] }, groupId: { message_ids: [g3] },
+    empty: { message_ids: [] }, nullIds: { message_ids: null }, none: {}, noBody: "", otherField: { group_ids: ["gone1"] },
+    unknown: { message_ids: ["gone1"], x: 1 }, notList: { message_ids: "gone1" }, notString: { message_ids: [1] },
+    blank: { message_ids: [""] }, badChar: { message_ids: ["gone1", "a b"] }, long: { message_ids: ["x".repeat(129)] },
+    most: { message_ids: new Array(500).fill("gone1") }, over: { message_ids: new Array(501).fill("gone1") }, trailing: `{"message_ids":[]} {}`,
+  })) out.deletedMessages[k] = await send("POST", DM, b, "stu");
+  out.deletedMessages.mismatch = await send("POST", `${DM}?expected_user_id=x`, { message_ids: ["gone1"] }, "stu");
+  out.deletedMessages.anonymous = sum(await call("POST", DM, JSON.stringify({ message_ids: ["gone1"] })));
+  out.deletedMessages.get = await send("GET", DM, undefined, "stu");
+  q(`DELETE FROM messages WHERE id='calive'; DELETE FROM channels WHERE id='dch'; DELETE FROM servers WHERE id='dsv'; DELETE FROM group_dm_messages WHERE id='galive'; DELETE FROM dm_messages WHERE id='dalive'; DELETE FROM dm_channels WHERE id='ddc'`);
+
   // Go's two caps: 50 pins (seeded in Ed's group) and 10 members.
   await h.register(["gus"]);
   const g3members = ["own", "bob", "cat", "dee", "stu", "blk", "fox", "gus"];

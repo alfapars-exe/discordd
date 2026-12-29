@@ -8,6 +8,7 @@ vi.mock("react-i18next", () => ({
 
 import PrivacyConsentSettings from "./PrivacyConsentSettings";
 import { usePreferencesStore } from "../../stores/preferencesStore";
+import { useServerStore } from "../../stores/serverStore";
 
 describe("PrivacyConsentSettings", () => {
   beforeEach(() => {
@@ -51,5 +52,24 @@ describe("PrivacyConsentSettings", () => {
     const pendingKey = Object.keys(localStorage).find((key) => key.startsWith("hichat.preferences.pending.v1:"));
     expect(pendingKey).toBeDefined();
     expect(JSON.parse(localStorage.getItem(pendingKey!)!).privacy.shareStreamUpdates).toBe(true);
+  });
+
+  it("takes back a server's own DM choice by sending its removal, not by leaving it out", () => {
+    const servers = useServerStore.getState().servers;
+    useServerStore.setState({ servers: [{ id: "s1", name: "First" }, { id: "s2", name: "Second" }] as never });
+    try {
+      usePreferencesStore.getState().set({ privacy: { serverDMOverrides: { s1: false, s2: true } } });
+      render(<PrivacyConsentSettings />);
+      const choice = (name: string) => screen.getByText(name).closest(".settings-toggle-row")!.querySelector("select")!;
+      expect(choice("First")).toHaveValue("false");
+
+      fireEvent.change(choice("First"), { target: { value: "default" } });
+
+      expect(choice("First")).toHaveValue("default");
+      expect(choice("Second")).toHaveValue("true");
+      expect(usePreferencesStore.getState().data.privacy).toEqual({ serverDMOverrides: { s2: true } });
+      const pendingKey = Object.keys(localStorage).find((key) => key.startsWith("hichat.preferences.pending.v1:"));
+      expect(JSON.parse(localStorage.getItem(pendingKey!)!).privacy.serverDMOverrides).toEqual({ s1: null, s2: true });
+    } finally { useServerStore.setState({ servers }); }
   });
 });

@@ -86,6 +86,7 @@ POST /api/dms/channels/{channelId}/mute
 DELETE /api/dms/channels/{channelId}/mute
 POST /api/dms/channels/{channelId}/accept
 POST /api/dms/channels/{channelId}/decline
+POST /api/messages/deleted
 GET /api/dms/{channelId}/messages
 POST /api/dms/{channelId}/messages
 POST /api/dms/{channelId}/messages/idempotent
@@ -102,6 +103,7 @@ POST /api/dms/{channelId}/unread
 PATCH /api/group-dms/{groupId}/settings
 GET /api/group-dms
 POST /api/group-dms
+POST /api/group-dms/deleted
 GET /api/group-dms/{groupId}/device-roster
 GET /api/group-dms/{groupId}
 PATCH /api/group-dms/{groupId}

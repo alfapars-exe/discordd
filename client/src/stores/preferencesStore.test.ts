@@ -1209,3 +1209,203 @@ describe("account-scoped preference synchronization", () => {
 it("preserves account-scoped voice event booleans without leaking them to another account",()=>{
  state().reset();localStorage.clear();state().bindAccount("alice");const keys=["voiceStreamStartSound","voiceStreamStopSound","voiceJoinSound","voiceLeaveSound","voiceWatchStartSound","voiceWatchStopSound","voiceMuteSound","voiceUnmuteSound","voiceDeafenSound","voiceUndeafenSound"];for(const key of keys){state().set({notifications:{[key]:false}});expect(state().data.notifications).toMatchObject({[key]:false});}state().bindAccount("bob");for(const key of keys)expect((state().data.notifications as Record<string,unknown>|undefined)?.[key]).toBeUndefined();
 });
+
+describe("server DM override removal and refused values", () => {
+  const overrides = (value: Record<string, unknown>) => ({ privacy: { serverDMOverrides: value } });
+  const cached = (key: string) => JSON.parse(localStorage.getItem(key) ?? "{}");
+  const sentPatches = () => mocks.update.mock.calls.map(call => call[0]);
+  /** Refuses a whole patch, as both servers do, when `bad` finds something in it. */
+  function refuse(bad: (patch: Record<string, never>) => boolean, code = "VALIDATION_FAILED") {
+    mocks.update.mockImplementation(async patch => bad(patch) ? { success: false, error: "invalid preferences data", code } : ok());
+  }
+  const hasRemoval = (patch: Record<string, never>) => JSON.stringify(patch).includes(":null");
+
+  beforeEach(() => {
+    state().reset();
+    localStorage.clear();
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    mocks.get.mockResolvedValue(ok());
+    mocks.update.mockResolvedValue(ok());
+  });
+  afterEach(async () => {
+    state().reset();
+    await settle();
+    vi.useRealTimers();
+  });
+
+  it("sends the removal, drops the entry locally and keeps its siblings", async () => {
+    await ready(overrides({ s1: false, s2: true }));
+    state().set(overrides({ s1: null }));
+    expect(state().data).toEqual(overrides({ s2: true }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentPatches()).toEqual([overrides({ s1: null })]);
+    expect(state().data).toEqual(overrides({ s2: true }));
+    expect(cached(snapshotKey)).toEqual(overrides({ s2: true }));
+    expect(localStorage.getItem(pendingKey)).toBeNull();
+    expect(state().syncStatus).toBe("saved");
+  });
+
+  it("never shows a removal as a value when there was nothing to remove", async () => {
+    await ready();
+    state().set(overrides({ s1: null }));
+    expect(state().data).toEqual(overrides({}));
+  });
+
+  it("restores a queued removal after a reload", async () => {
+    await ready(overrides({ s1: false, s2: true }));
+    state().set(overrides({ s1: null }));
+    state().reset();
+    state().bindAccount("alice");
+    expect(state().data).toEqual(overrides({ s2: true }));
+    await state().fetchAndApply();
+    expect(state().data).toEqual(overrides({ s2: true }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentPatches()).toEqual([overrides({ s1: null })]);
+  });
+
+  it("lets the last choice win over a queued removal and the other way round", async () => {
+    await ready(overrides({ s1: false }));
+    state().set(overrides({ s1: null }));
+    state().set(overrides({ s1: true }));
+    expect(state().data).toEqual(overrides({ s1: true }));
+    state().set(overrides({ s1: null }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentPatches()).toEqual([overrides({ s1: null })]);
+  });
+
+  it("keeps a removal made while a GET is in flight", async () => {
+    await ready(overrides({ s1: false, s2: true }));
+    const late = deferred<Response>();
+    mocks.get.mockReturnValueOnce(late.promise);
+    const refresh = state().fetchAndApply();
+    await settle();
+    state().set(overrides({ s1: null }));
+    late.resolve(ok(overrides({ s1: false, s2: true })));
+    await refresh;
+    expect(state().data).toEqual(overrides({ s2: true }));
+  });
+
+  it("does not let a stale GET bring back a removal acknowledged meanwhile", async () => {
+    await ready(overrides({ s1: false, s2: true }));
+    const late = deferred<Response>();
+    mocks.get.mockReturnValueOnce(late.promise);
+    const refresh = state().fetchAndApply();
+    await settle();
+    state().set(overrides({ s1: null }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mocks.update).toHaveBeenCalledTimes(1);
+    late.resolve(ok(overrides({ s1: false, s2: true })));
+    await refresh;
+    expect(state().data).toEqual(overrides({ s2: true }));
+    expect(cached(snapshotKey)).toEqual(overrides({ s2: true }));
+  });
+
+  it("keeps a removal made while a PATCH is in flight", async () => {
+    await ready();
+    const first = deferred<Response>();
+    mocks.update.mockReturnValueOnce(first.promise);
+    state().set(overrides({ s1: true }));
+    await vi.advanceTimersByTimeAsync(1000);
+    state().set(overrides({ s1: null }));
+    first.resolve(ok(overrides({ s1: true })));
+    await settle();
+    expect(state().data).toEqual(overrides({}));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentPatches()).toEqual([overrides({ s1: true }), overrides({ s1: null })]);
+  });
+
+  it("requeues a removal after a temporary failure", async () => {
+    await ready(overrides({ s1: false }));
+    mocks.update.mockResolvedValueOnce({ success: false });
+    state().set(overrides({ s1: null }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(state().syncError).toBe("preferences_save_failed");
+    expect(state().hasPendingChanges).toBe(true);
+    expect(cached(pendingKey)).toEqual(overrides({ s1: null }));
+    await state().retrySync();
+    expect(sentPatches()[1]).toEqual(overrides({ s1: null }));
+    expect(state().syncStatus).toBe("saved");
+  });
+
+  it.each(["VALIDATION_FAILED", "BAD_REQUEST", "PAYLOAD_TOO_LARGE"])("saves everything around a value refused with %s", async code => {
+    await ready(overrides({ s1: false }));
+    refuse(hasRemoval, code);
+    state().set({ theme: "dark", appearance: { uiScale: 120 }, privacy: { spamFilter: "off", serverDMOverrides: { s1: null, s2: true } } });
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    const expected = { theme: "dark", appearance: { uiScale: 120 }, privacy: { spamFilter: "off", serverDMOverrides: { s1: false, s2: true } } };
+    expect(state().data).toEqual(expected);
+    expect(cached(snapshotKey)).toEqual(expected);
+    expect(localStorage.getItem(pendingKey)).toBeNull();
+    expect(state().hasPendingChanges).toBe(false);
+    expect(state().syncStatus).toBe("error");
+    expect(state().syncError).toBe("preferences_value_refused");
+
+    mocks.update.mockClear();
+    state().set({ theme: "light" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentPatches()).toEqual([{ theme: "light" }]);
+    expect(state().syncStatus).toBe("saved");
+  });
+
+  it("sends an edit made while a refused value was being isolated", async () => {
+    await ready(overrides({ s1: false }));
+    const first = deferred<Response>();
+    refuse(hasRemoval);
+    mocks.update.mockReturnValueOnce(first.promise);
+    state().set(overrides({ s1: null }));
+    await vi.advanceTimersByTimeAsync(1000);
+    state().set({ theme: "dark" });
+    first.resolve({ success: false, code: "VALIDATION_FAILED" });
+    await settle();
+    expect(state().hasPendingChanges).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentPatches()).toEqual([overrides({ s1: null }), { theme: "dark" }]);
+    expect(state().data).toEqual({ theme: "dark", ...overrides({ s1: false }) });
+    expect(state().hasPendingChanges).toBe(false);
+  });
+
+  it("keeps the unsent rest when the connection drops while isolating", async () => {
+    await ready();
+    mocks.update
+      .mockResolvedValueOnce({ success: false, code: "VALIDATION_FAILED" })
+      .mockResolvedValueOnce(ok())
+      .mockResolvedValueOnce({ success: false });
+    state().set({ theme: "dark", sidebar_expanded: true });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(sentPatches()[1]).toEqual({ theme: "dark" });
+    expect(state().syncError).toBe("preferences_save_failed");
+    expect(cached(pendingKey)).toEqual({ sidebar_expanded: true });
+    expect(cached(snapshotKey)).toEqual({ theme: "dark" });
+    expect(state().data).toEqual({ theme: "dark", sidebar_expanded: true });
+  });
+
+  it("does not bring a refused value back from a refresh already in flight", async () => {
+    await ready(overrides({ s1: false }));
+    refuse(hasRemoval);
+    const late = deferred<Response>();
+    mocks.get.mockReturnValueOnce(late.promise);
+    const refresh = state().fetchAndApply();
+    await settle();
+    state().set(overrides({ s1: null }));
+    await vi.advanceTimersByTimeAsync(1000);
+    late.resolve(ok(overrides({ s1: false })));
+    await refresh;
+    expect(state().data).toEqual(overrides({ s1: false }));
+    expect(state().hasPendingChanges).toBe(false);
+  });
+
+  it("stops isolating when the account changes", async () => {
+    await ready();
+    const first = deferred<Response>();
+    mocks.update.mockReturnValueOnce(first.promise);
+    state().set({ theme: "dark", sidebar_expanded: true });
+    await vi.advanceTimersByTimeAsync(1000);
+    state().bindAccount("bob");
+    first.resolve({ success: false, code: "VALIDATION_FAILED" });
+    await settle();
+    expect(mocks.update).toHaveBeenCalledTimes(1);
+    expect(cached(pendingKey)).toEqual({ theme: "dark", sidebar_expanded: true });
+  });
+});

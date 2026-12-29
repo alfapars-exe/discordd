@@ -85,6 +85,35 @@ pub async fn is_member(c: &mut PgConnection, group: &str, user: &str) -> GroupRe
     Ok(n > 0)
 }
 
+/// FilterExisting: the ids that still have a group.
+pub async fn existing_groups(c: &mut PgConnection, ids: &[String]) -> GroupResult<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar("SELECT id FROM group_dm_channels WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(c)
+        .await
+        .map_err(db)
+}
+
+/// FilterExistingMessages: the ids that still have a channel, 1:1 or group
+/// message.
+pub async fn existing_messages(c: &mut PgConnection, ids: &[String]) -> GroupResult<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM messages WHERE id = ANY($1) \
+         UNION ALL SELECT id FROM dm_messages WHERE id = ANY($1) \
+         UNION ALL SELECT id FROM group_dm_messages WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(c)
+    .await
+    .map_err(db)
+}
+
 /// ListMemberIDs: in joining order.
 pub async fn member_ids(c: &mut PgConnection, group: &str) -> GroupResult<Vec<String>> {
     sqlx::query_scalar(

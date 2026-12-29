@@ -94,6 +94,7 @@ import { useNavigationHistory } from "../../hooks/useNavigationHistory";
 import ShellV2 from "./ShellV2";
 import MessageDeepLinkHandler from "./MessageDeepLinkHandler";
 import { useVoiceChannelTransition } from "./useVoiceChannelTransition";
+import { useDeletedGroupCleanup } from "../../hooks/useDeletedGroupCleanup";
 import "../../styles/voice-overlay.css";
 import { getDesktopApi } from "../../platform/desktop";
 
@@ -104,6 +105,7 @@ function AppLayout() {
   const { sendTyping, sendDMTyping, sendPresenceUpdate, sendVoiceJoin, sendVoiceLeave, sendVoiceStateUpdate, sendWS, connectionStatus, reconnectAttempt } =
     useWebSocket();
   useThreadReconnectRefresh(connectionStatus === "connected");
+  useDeletedGroupCleanup(connectionStatus === "connected");
   const overlayNotificationDurationMs = useAccessibilityStore(s => s.notificationDuration * 1000);
   const overlayGoLive = useVoiceStore(s => s.voiceOverlayGoLive);
   const goLiveSession = useOverlayGoLiveStore(s => s.session);

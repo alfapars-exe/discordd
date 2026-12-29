@@ -187,7 +187,7 @@ const links = new Map();
 // Presence starts over with each server, an error's correlation id is new,
 // and `checked_at` is the clock.
 const settle = (user, text) => text.replace(/"(status|user_status)":"(online|offline)"/g, '"$1":"<presence>"').replace(/"last_seen_at":(null|"[^"]*"),?/g, "")
-  .replace(/"checked_at":\d+/g, '"checked_at":<now>').replace(/"correlation_id":"[^"]*"/g, '"correlation_id":"<id>"').replace(/\/api\/uploads\/[^"\\?]+\?[^"\\]*/g, (m) => { const url = m.replaceAll("\\u0026", "&"); links.set(url.split("?")[0], { user, url }); return `${m.split("?")[0]}?<signed>`; });
+  .replace(/"checked_at":\d+/g, '"checked_at":<now>').replace(/"correlation_id":"[^"]*"/g, '"correlation_id":"<id>"').replace(/\/api\/uploads\/[^"\\?]+/g, (url) => { links.set(url, { user, url }); return url; });
 async function snapshot() {
   const out = {};
   for (const [user, path] of reads()) {
