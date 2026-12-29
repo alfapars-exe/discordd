@@ -606,7 +606,7 @@ impl Groups {
         Ok(missing(ids, repo::existing_groups(c, ids).await?))
     }
 
-    /// DeletedMessages: 1:1 and group messages alike, whoever may read them.
+    /// DeletedMessages: channel, 1:1 and group messages alike, whoever may read them.
     pub async fn deleted_messages(&self, ids: &[String]) -> GroupResult<Vec<String>> {
         check_lookup(ids, "message_ids", MAX_DELETED_MESSAGES)?;
         let c = &mut *self.conn().await?;

@@ -41,17 +41,22 @@ export async function deleteCachedGroupMessages(groupId: string, isCurrent: () =
   } finally { finish(); }
 }
 
-/** Every decrypted 1:1 and group message on this device, with its cache channel
- * ("group:<id>" for a group). Reads keys, never text.
+export type CachedMessageRef = { kind: "channel" | "dm"; messageId: string; channelId: string };
+
+/** Every decrypted message on this device, with its cache channel ("group:<id>"
+ * for a group). Reads keys, never text. A direct message has "" as its server
+ * channel, and a channel message has no entry in the other index.
  */
-export async function listCachedDirectMessages(): Promise<{ messageId: string; channelId: string }[]> {
+export async function listCachedMessages(): Promise<CachedMessageRef[]> {
   const db = await getDB();
-  const rows: { messageId: string; channelId: string }[] = [];
+  const rows: CachedMessageRef[] = [];
   const tx = db.transaction("messageCache", "readonly");
-  let cursor = await tx.store.index("byDMChannel").openKeyCursor(IDBKeyRange.lowerBound("", true));
-  while (cursor) {
-    rows.push({ messageId: cursor.primaryKey as string, channelId: cursor.key as string });
-    cursor = await cursor.continue();
+  for (const [kind, index] of [["dm", "byDMChannel"], ["channel", "byChannel"]] as const) {
+    let cursor = await tx.store.index(index).openKeyCursor(IDBKeyRange.lowerBound("", true));
+    while (cursor) {
+      rows.push({ kind, messageId: cursor.primaryKey as string, channelId: cursor.key as string });
+      cursor = await cursor.continue();
+    }
   }
   await tx.done;
   return rows;

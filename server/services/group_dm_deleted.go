@@ -11,7 +11,7 @@ import (
 const MaxDeletedGroupLookup = 100
 
 // MaxDeletedMessageLookup bounds one DeletedMessages call. A device asks about
-// every direct message it has decrypted, so a call carries more ids.
+// every message it has decrypted, so a call carries more ids.
 const MaxDeletedMessageLookup = 500
 
 func validLookupID(id string) bool {
@@ -34,10 +34,10 @@ func (s *groupDMService) DeletedGroups(ctx context.Context, groupIDs []string) (
 	return missingIDs(ctx, groupIDs, "group_ids", MaxDeletedGroupLookup, s.groups.FilterExisting)
 }
 
-// DeletedMessages is DeletedGroups for 1:1 and group messages alike. A device
+// DeletedMessages is DeletedGroups for channel, 1:1 and group messages alike. A device
 // that was offline when a message was deleted never got the event. An id is
-// looked up among both kinds, whoever may read it: it is reported only when
-// neither has it, so a mixed-up kind or a lost membership keeps the text.
+// looked up among all kinds, whoever may read it: it is reported only when
+// none has it, so a mixed-up kind or a lost membership keeps the text.
 func (s *groupDMService) DeletedMessages(ctx context.Context, messageIDs []string) ([]string, error) {
 	return missingIDs(ctx, messageIDs, "message_ids", MaxDeletedMessageLookup, s.groups.FilterExistingMessages)
 }
