@@ -1,5 +1,12 @@
 # CHANGELOG — SECURE-CODING.md
 
+## 2.11.135 - 2026-12-29
+
+- Remove the decrypted copy of a deleted message from your devices: group messages as soon as they are deleted, and direct, group and channel messages that were deleted while a device was offline the next time it connects.
+- Remove a group's decrypted messages from your devices once the group itself is deleted; leaving a group still keeps them while it exists.
+- Fix "use default" in Settings > Privacy not clearing a server's own direct message choice, and a refused setting blocking the changes saved after it.
+- Fix the server hanging while it shuts down with voice updates still waiting.
+
 ## 2.11.134 - 2026-12-25
 
 - Keep a screen share running for everyone when a viewer is moved to another voice channel, and when its quality is changed after a reconnect.
