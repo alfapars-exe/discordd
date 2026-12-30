@@ -9,6 +9,7 @@ import { trendingGifs, searchGifs, type GifResult } from "../../api/gif";
 import { useGifFavorites, MAX_GIF_FAVORITES } from "../../hooks/useGifFavorites";
 import { useToastStore } from "../../stores/toastStore";
 import "../../styles/expressions.css";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 type GifPickerProps = {
   onSelect: (url: string) => void;
@@ -137,6 +138,10 @@ function GifPicker({ onSelect, onClose }: GifPickerProps) {
               key={gif.id}
               className="gif-picker-item"
               onClick={() => handleGifClick(gif)}
+              role="button"
+              tabIndex={0}
+              aria-label={gif.title}
+              onKeyDown={(e) => activateOnKey(e, () => handleGifClick(gif))}
               title={gif.title}
             >
               <img

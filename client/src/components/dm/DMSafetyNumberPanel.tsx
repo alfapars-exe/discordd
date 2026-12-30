@@ -37,6 +37,7 @@ function DMSafetyNumberPanel({ otherUser, onClose }: Readonly<DMSafetyNumberPane
   const [myPublicKey, setMyPublicKey] = useState<Uint8Array | null>(null);
   const [identities, setIdentities] = useState<TrustedIdentity[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   // Load the local identity key + every pinned identity for this peer.
   useEffect(() => {
@@ -44,24 +45,38 @@ function DMSafetyNumberPanel({ otherUser, onClose }: Readonly<DMSafetyNumberPane
 
     async function load() {
       setIsLoading(true);
-      const [myIdentity, allTrusted] = await Promise.all([
-        keyStorage.getIdentityKeyPair(),
-        keyStorage.getAllTrustedIdentities(),
-      ]);
-      if (cancelled) return;
-      setMyPublicKey(myIdentity?.publicKey ?? null);
-      setIdentities(allTrusted.filter((ti) => ti.userId === otherUser.id));
+      setLoadFailed(false);
+      try {
+        const [myIdentity, allTrusted] = await Promise.all([
+          keyStorage.getIdentityKeyPair(),
+          keyStorage.getAllTrustedIdentities(),
+        ]);
+        if (cancelled) return;
+        setMyPublicKey(myIdentity?.publicKey ?? null);
+        setIdentities(allTrusted.filter((ti) => ti.userId === otherUser.id));
+      } catch {
+        if (cancelled) return;
+        // Never leave another peer's devices, or a "nothing to verify"
+        // message, on screen when the keys could not be read.
+        setIdentities([]);
+        setLoadFailed(true);
+      }
       setIsLoading(false);
     }
 
-    load();
+    void load();
     return () => { cancelled = true; };
   }, [otherUser.id]);
 
   const handleMarkVerified = useCallback(
     async (deviceId: string) => {
-      const ok = await keyStorage.setTrustedIdentityVerified(otherUser.id, deviceId, true);
-      if (!ok) return;
+      const ok = await keyStorage
+        .setTrustedIdentityVerified(otherUser.id, deviceId, true)
+        .catch(() => false);
+      if (!ok) {
+        addToast("error", t("markVerifiedError"));
+        return;
+      }
       clearPeerTrustAlert(otherUser.id, deviceId);
       setIdentities((prev) =>
         prev.map((ti) => (ti.deviceId === deviceId ? { ...ti, verified: true } : ti))
@@ -99,7 +114,9 @@ function DMSafetyNumberPanel({ otherUser, onClose }: Readonly<DMSafetyNumberPane
       <p className="trust-panel-description">{t("trustPanelDescription")}</p>
 
       <div className="trust-list">
-        {!isLoading && sortedIdentities.length === 0 ? (
+        {loadFailed ? (
+          <p className="search-empty" role="alert">{t("trustPanelLoadError")}</p>
+        ) : !isLoading && sortedIdentities.length === 0 ? (
           <p className="search-empty">{t("trustPanelEmpty")}</p>
         ) : (
           sortedIdentities.map((ti) => {

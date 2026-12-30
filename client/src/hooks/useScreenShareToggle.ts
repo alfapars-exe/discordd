@@ -613,7 +613,7 @@ export function useScreenShareToggle(
     let removeListener: (() => void) | null = null;
     let retired = false;
 
-    onNativeScreenShareStopped(() => {
+    void onNativeScreenShareStopped(() => {
       if (retired) return;
       const { isStreaming: currentlyStreaming } = useVoiceStore.getState();
       if (currentlyStreaming) {
@@ -622,6 +622,8 @@ export function useScreenShareToggle(
     }).then((cleanup) => {
       if (retired) cleanup();
       else removeListener = cleanup;
+    }).catch(() => {
+      console.warn("[screenShare] Could not listen for native screen share stops");
     });
 
     return () => {

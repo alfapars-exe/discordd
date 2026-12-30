@@ -37,7 +37,9 @@ if (SHELL_REDESIGN) void import("./styles/ui-redesign.css");
 void configureMobileUI();
 
 // Initialize app lifecycle listeners (background/foreground, back button) — no-op on web/Electron
-initAppLifecycle();
+void initAppLifecycle().catch(() => {
+  console.warn("[main] App lifecycle listeners could not start");
+});
 
 // Capture window-level errors / unhandled rejections / online-offline events
 // for the admin Uygulama Günlükleri panel. Idempotent — safe under StrictMode.

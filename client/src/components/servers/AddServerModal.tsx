@@ -10,6 +10,7 @@ import { useServerStore } from "../../stores/serverStore";
 import { useToastStore } from "../../stores/toastStore";
 import { showApiError } from "../../utils/apiError";
 import type { CreateServerRequest } from "../../types";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 type AddServerModalProps = {
   onClose: () => void;
@@ -184,7 +185,7 @@ function AddServerModal({ onClose }: AddServerModalProps) {
         onKeyDown={(event) => {
           if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); return; }
           if (event.key !== "Tab") return;
-          const controls = dialogRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)");
+          const controls = dialogRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex='0']");
           if (!controls?.length) return;
           const first = controls[0], last = controls[controls.length - 1];
           if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
@@ -284,6 +285,10 @@ function AddServerModal({ onClose }: AddServerModalProps) {
                   <div
                     className={`host-type-card${hostType === "mqvi_hosted" ? " selected" : ""}`}
                     onClick={() => setHostType("mqvi_hosted")}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={hostType === "mqvi_hosted"}
+                    onKeyDown={(e) => activateOnKey(e, () => setHostType("mqvi_hosted"))}
                   >
                     <div className="host-type-radio">
                       <div className="host-type-radio-dot" />
@@ -297,6 +302,10 @@ function AddServerModal({ onClose }: AddServerModalProps) {
                   <div
                     className={`host-type-card${hostType === "self_hosted" ? " selected" : ""}`}
                     onClick={() => setHostType("self_hosted")}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={hostType === "self_hosted"}
+                    onKeyDown={(e) => activateOnKey(e, () => setHostType("self_hosted"))}
                   >
                     <div className="host-type-radio">
                       <div className="host-type-radio-dot" />

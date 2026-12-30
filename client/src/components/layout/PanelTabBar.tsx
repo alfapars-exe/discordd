@@ -10,6 +10,7 @@ import { useUIStore } from "../../stores/uiStore";
 import { useIsMobile } from "../../hooks/useMediaQuery";
 import { resolveAssetUrl } from "../../utils/constants";
 import { IconInbox, IconBell } from "../shared/Icons";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 type PanelTabBarProps = {
   panelId: string;
@@ -122,6 +123,11 @@ function PanelTabBar({ panelId }: PanelTabBarProps) {
                   }
             }
             onClick={() => setActiveTab(panelId, tab.id)}
+            role="button"
+            tabIndex={0}
+            aria-label={tab.label}
+            aria-current={isActive}
+            onKeyDown={(e) => activateOnKey(e, () => setActiveTab(panelId, tab.id))}
             onMouseDown={(e) => {
               if (e.button === 1) e.preventDefault();
             }}

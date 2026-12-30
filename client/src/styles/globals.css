@@ -751,6 +751,7 @@ button.ch-tree-vu-stream.watching { box-shadow:0 0 0 1.5px #fff; }
 .date-divider span { font-size:13px;font-weight:600;color:var(--t3);text-transform:uppercase;letter-spacing:.04em;white-space:nowrap; }
 
 .msg { padding:2px 14px;position:relative; }
+:is(.host-type-card,.create-ch-type-option,.search-result-item,.role-list-item,.admin-log-entry,.gif-picker-item,.member,.panel-tab,.pip-thumb,.wallpaper-dropzone,.e2ee-fingerprint)[role="button"]:focus-visible { outline:2px solid var(--primary);outline-offset:-2px; }
 .msg:focus-visible { outline:2px solid var(--accent, #5865f2);outline-offset:-2px; }
 .group-dm-message [data-message-shortcuts]:focus-visible { outline:2px solid var(--accent, #5865f2);outline-offset:2px; }
 .msg.first-of-group { margin-top:var(--msg-group-gap); }
@@ -3195,7 +3196,7 @@ body.high-contrast :where(button,a,input,select,[tabindex]):focus-visible { outl
 
 /* Message skeleton */
 .sk-message { display:flex;gap:10px;padding:8px 14px;align-items:flex-start; }
-.sk-avatar { width:30px;height:30px;border-radius:50%;background:var(--bg-4);flex-shrink:0;animation:shimmer 1.5s infinite;background:linear-gradient(90deg,var(--bg-4) 25%,var(--bg-5) 50%,var(--bg-4) 75%);background-size:200% 100%; }
+.sk-avatar { width:30px;height:30px;border-radius:50%;flex-shrink:0;animation:shimmer 1.5s infinite;background:linear-gradient(90deg,var(--bg-4) 25%,var(--bg-5) 50%,var(--bg-4) 75%);background-size:200% 100%; }
 .sk-body { flex:1;min-width:0; }
 
 /* Member skeleton */

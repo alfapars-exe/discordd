@@ -13,6 +13,7 @@ import * as channelApi from "../../api/channels";
 import ChannelPermissionEditor from "../settings/ChannelPermissionEditor";
 import EmojiPicker from "../shared/EmojiPicker";
 import type { Channel } from "../../types";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 type CreateChannelModalProps = {
   onClose: () => void;
@@ -171,6 +172,10 @@ function CreateChannelModal({
                 <div
                   className={`host-type-card${mode === "channel" ? " selected" : ""}`}
                   onClick={() => setMode("channel")}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={mode === "channel"}
+                  onKeyDown={(e) => activateOnKey(e, () => setMode("channel"))}
                 >
                   <div className="host-type-radio">
                     <div className="host-type-radio-dot" />
@@ -184,6 +189,10 @@ function CreateChannelModal({
                 <div
                   className={`host-type-card${mode === "category" ? " selected" : ""}`}
                   onClick={() => setMode("category")}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={mode === "category"}
+                  onKeyDown={(e) => activateOnKey(e, () => setMode("category"))}
                 >
                   <div className="host-type-radio">
                     <div className="host-type-radio-dot" />
@@ -258,6 +267,10 @@ function CreateChannelModal({
                       <div
                         className={`create-ch-type-option${channelType === "text" ? " selected" : ""}`}
                         onClick={() => setChannelType("text")}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={channelType === "text"}
+                        onKeyDown={(e) => activateOnKey(e, () => setChannelType("text"))}
                       >
                         <div className="create-ch-type-radio">
                           <div className="create-ch-type-radio-dot" />
@@ -270,6 +283,10 @@ function CreateChannelModal({
                       <div
                         className={`create-ch-type-option${channelType === "voice" ? " selected" : ""}`}
                         onClick={() => setChannelType("voice")}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={channelType === "voice"}
+                        onKeyDown={(e) => activateOnKey(e, () => setChannelType("voice"))}
                       >
                         <div className="create-ch-type-radio">
                           <div className="create-ch-type-radio-dot" />
@@ -284,6 +301,10 @@ function CreateChannelModal({
                       <div
                         className={`create-ch-type-option${channelType === "audit" ? " selected" : ""}`}
                         onClick={() => setChannelType("audit")}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={channelType === "audit"}
+                        onKeyDown={(e) => activateOnKey(e, () => setChannelType("audit"))}
                       >
                         <div className="create-ch-type-radio">
                           <div className="create-ch-type-radio-dot" />

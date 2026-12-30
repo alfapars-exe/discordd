@@ -31,6 +31,7 @@ import { TIMEOUT_PRESETS, TEMPBAN_PRESETS } from "./modDurationPresets";
 import { formatFullDateTime, lastSeenLabel } from "../../utils/dateFormat";
 import { useDeveloperSettingsStore } from "../../stores/developerSettingsStore";
 import GameActivityLabel from "../shared/GameActivityLabel";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 type MemberItemProps = {
   member: MemberWithRoles;
@@ -380,6 +381,10 @@ function MemberItem({ member, isOnline, nowMs }: MemberItemProps) {
       <div
         ref={itemRef}
         onClick={handleClick}
+        role="button"
+        tabIndex={0}
+        aria-expanded={showCard}
+        onKeyDown={(e) => activateOnKey(e, handleClick)}
         onContextMenu={handleContextMenu}
         onMouseEnter={() => setRowHovered(true)}
         onMouseLeave={() => setRowHovered(false)}

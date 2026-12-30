@@ -90,10 +90,12 @@ function AvatarUpload({
     setIsUploading(true);
     try {
       const croppedBlob = await getCroppedImage(cropImage, croppedAreaPixels, isCircle);
-      if (!croppedBlob) return;
+      if (!croppedBlob) throw new Error("The cropped image is empty");
 
       const file = new File([croppedBlob], "avatar.png", { type: "image/png" });
       await onUpload(file);
+    } catch {
+      addToast("error", t("avatarUploadError"));
     } finally {
       setIsUploading(false);
       setCropImage(null);
