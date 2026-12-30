@@ -15,7 +15,7 @@ import Avatar from "../shared/Avatar";
 import SpamPreview from "../chat/SpamPreview";
 import GameMessageOrigin from "../chat/GameMessageOrigin";
 import type { DMMessage } from "../../types";
-import { activateOnKey } from "../../utils/activateOnKey";
+import { activateOnKey, dropPointerFocus } from "../../utils/activateOnKey";
 
 /** Debounce delay (ms) */
 const DEBOUNCE_MS = 300;
@@ -321,6 +321,7 @@ function ScopedDMSearchPanel({ channelId, onClose, encrypted, keysReady }: Reado
               role="button"
               tabIndex={0}
               onKeyDown={(e) => activateOnKey(e, () => void handleSelectResult(msg))}
+              onFocus={dropPointerFocus}
             >
               <div className="search-result-header">
                 <Avatar

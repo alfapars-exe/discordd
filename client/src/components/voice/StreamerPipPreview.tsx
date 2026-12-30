@@ -29,7 +29,7 @@ import { useUIStore } from "../../stores/uiStore";
 import { useSettingsStore } from "../../stores/settingsStore";
 import { useAuthStore } from "../../stores/authStore";
 import { useServerStore } from "../../stores/serverStore";
-import { activateOnKey } from "../../utils/activateOnKey";
+import { activateOnKey, dropPointerFocus } from "../../utils/activateOnKey";
 
 /**
  * PipErrorBoundary — isolates render errors from this floating widget so a
@@ -156,7 +156,7 @@ function StreamerPipPreviewInner() {
           <span className="pip-channel-name">{channelName ?? ""}</span>
         </button>
 
-        <div className="pip-thumb" onClick={goBackToChannel} role="button" tabIndex={0} onKeyDown={(e) => activateOnKey(e, goBackToChannel)}>
+        <div className="pip-thumb" onClick={goBackToChannel} role="button" tabIndex={0} onKeyDown={(e) => activateOnKey(e, goBackToChannel)} onFocus={dropPointerFocus}>
           {/* Why no <VideoTrack> here: rendering the broadcaster's own
               screen-share track inside their own UI creates a frame-by-frame
               capture/display feedback loop. Same trap the self-pause card in

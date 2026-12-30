@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
-import { activateOnKey } from "./activateOnKey";
+import { activateOnKey, dropPointerFocus } from "./activateOnKey";
 
 afterEach(cleanup);
 
@@ -38,4 +38,16 @@ describe("activateOnKey", () => {
     expect(activate).not.toHaveBeenCalled();
     expect(event.defaultPrevented).toBe(false);
   });
+});
+
+describe("dropPointerFocus", () => {
+  it.each([[true, "keeps focus that came from the keyboard"], [false, "releases focus that came from the mouse"]])(
+    "focus-visible %s: %s", (visible) => {
+      render(<div role="button" tabIndex={0} aria-label="row" onFocus={dropPointerFocus} />);
+      const row = screen.getByRole("button");
+      row.matches = () => visible;
+      row.focus();
+      expect(document.activeElement).toBe(visible ? row : document.body);
+    },
+  );
 });

@@ -10,7 +10,7 @@ import { useUIStore } from "../../stores/uiStore";
 import { useIsMobile } from "../../hooks/useMediaQuery";
 import { resolveAssetUrl } from "../../utils/constants";
 import { IconInbox, IconBell } from "../shared/Icons";
-import { activateOnKey } from "../../utils/activateOnKey";
+import { activateOnKey, dropPointerFocus } from "../../utils/activateOnKey";
 
 type PanelTabBarProps = {
   panelId: string;
@@ -128,6 +128,7 @@ function PanelTabBar({ panelId }: PanelTabBarProps) {
             aria-label={tab.label}
             aria-current={isActive}
             onKeyDown={(e) => activateOnKey(e, () => setActiveTab(panelId, tab.id))}
+            onFocus={dropPointerFocus}
             onMouseDown={(e) => {
               if (e.button === 1) e.preventDefault();
             }}
