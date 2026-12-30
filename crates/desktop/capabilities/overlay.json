@@ -1,0 +1,20 @@
+{
+  "identifier": "overlay",
+  "description": "What the overlay's windows may call: their own clicks, chat and video, and nothing of the main window.",
+  "local": false,
+  "remote": { "urls": ["app://hichat/*", "app://hichat/*?*"] },
+  "windows": ["overlay-*"],
+  "permissions": [
+    "allow-subscribe-overlay",
+    "allow-send-overlay-media",
+    "allow-overlay-voice-action",
+    "allow-overlay-open-inbox",
+    "allow-overlay-prepare-notification-reply",
+    "allow-overlay-open-chat",
+    "allow-overlay-open-chat-composer",
+    "allow-overlay-chat-send",
+    "allow-close-overlay-chat-composer",
+    "allow-send-overlay-media-viewport",
+    "allow-set-overlay-media-receiver-ready"
+  ]
+}

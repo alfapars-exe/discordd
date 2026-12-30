@@ -15,6 +15,7 @@ import NoiseReductionSection from "./voice/NoiseReductionSection";
 import MicProfileSection from "./voice/MicProfileSection";
 import CameraSection from "./voice/CameraSection";
 import VoiceWidgetPreview from "./VoiceWidgetPreview";
+import { getDesktopApi } from "../../platform/desktop";
 
 const engineLabels: Record<string, string> = {
   rnnoise: "nrEngineRnnoise", deepfilter: "nrEngineDeepfilter", gtcrn: "nrEngineGtcrn",
@@ -105,7 +106,7 @@ function VoiceSettings() {
     overlayResetMountedRef.current = true;
     return () => { overlayResetMountedRef.current = false; };
   }, []);
-  const resetOverlayLayout = window.electronAPI?.resetOverlayLayout;
+  const resetOverlayLayout = getDesktopApi()?.resetOverlayLayout;
   const handleResetOverlayLayout = async () => {
     if (!resetOverlayLayout || resettingOverlayLayout || overlayResetInFlightRef.current || !overlayResetMountedRef.current) return;
     overlayResetInFlightRef.current = true;
@@ -467,7 +468,7 @@ function VoiceSettings() {
             <label className="vs-label" htmlFor="voice-overlay-max-participants">{t("voiceOverlayMaxParticipants", { count: overlayMaxParticipants === 0 ? t("voiceOverlayMaxParticipantsOff") : overlayMaxParticipants })}</label>
             <input id="voice-overlay-max-participants" type="range" min={0} max={25} step={1} value={overlayMaxParticipants}
               aria-label={t("voiceOverlayMaxParticipantsLabel")} onChange={(e) => setOverlayMaxParticipants(Number(e.target.value))} />
-            {!window.electronAPI && <p className="vs-desc">{t("voiceOverlayDesktopOnly", { defaultValue: "Bu özellik yalnızca HiChat masaüstü uygulamasında kullanılabilir." })}</p>}
+            {!getDesktopApi() && <p className="vs-desc">{t("voiceOverlayDesktopOnly", { defaultValue: "Bu özellik yalnızca HiChat masaüstü uygulamasında kullanılabilir." })}</p>}
           </>
         )}
         <VoiceWidgetPreview enabled={overlayEnabled} mode={overlayMode} speakingOpacity={overlaySpeakingOpacity}

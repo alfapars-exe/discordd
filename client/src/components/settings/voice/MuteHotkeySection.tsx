@@ -14,7 +14,7 @@
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useVoiceStore } from "../../../stores/voiceStore";
-import { isElectron } from "../../../utils/constants";
+import { isDesktopShell } from "../../../utils/constants";
 import { formatKeyCode } from "./keyCodeLabel";
 import { beginShortcutCapture } from "../../../stores/shortcutCaptureStore";
 
@@ -119,7 +119,7 @@ function MuteHotkeySection() {
       </button>
       <div className="vs-desc">{t("muteHotkeyHint")}</div>
 
-      {isElectron() ? (
+      {isDesktopShell() ? (
         <div className="vs-toggle-row">
           <div>
             <div className="vs-label">{t("muteHotkeyGlobal")}</div>

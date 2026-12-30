@@ -94,8 +94,8 @@ export default function GroupDMCall({ credentials, onLeave, callSessionNonce, in
       <div className="group-dm-call-controls">
         {admission.publishReady && <>
           <GroupDMCallAudio room={admission.room} microphoneEnabled={microphoneEnabled} onMicrophoneChange={setMicrophoneEnabled} onCaptureState={setCaptureReady} captureFailure={captureFailure} onCaptureFailure={setCaptureFailure} isCurrentSession={isCurrentSession} conflict={conflict} />
-          <GroupScreenShareControl room={admission.room} groupId={credentials.channel_id} keyEpoch={credentials.e2ee_key_epoch} isCurrentSession={isCurrentSession} />
         </>}
+        <GroupScreenShareControl room={admission.room} admitted={admission.publishReady} groupId={credentials.channel_id} keyEpoch={credentials.e2ee_key_epoch} isCurrentSession={isCurrentSession} />
         <GroupDMCallCamera room={admission.room} admitted={admission.publishReady} current={isCurrentSession}/>
         <DisconnectButton onClick={leaveCurrentRoom}>{t("disconnect")}</DisconnectButton>
       </div>

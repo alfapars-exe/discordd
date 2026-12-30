@@ -41,6 +41,8 @@ type GroupDMService interface {
 	AddMember(context.Context, string, string, string) (*models.GroupDM, error)
 	RemoveMember(context.Context, string, string, string) (*models.GroupDM, error)
 	Leave(context.Context, string, string) error
+	DeletedGroups(context.Context, []string) ([]string, error)
+	DeletedMessages(context.Context, []string) ([]string, error)
 	ListMessages(context.Context, string, string, string, int) ([]models.GroupDMMessage, error)
 	GetMessagesAround(context.Context, string, string, string, int) (*models.GroupDMMessagePage, error)
 	SendMessage(context.Context, string, string, *models.CreateGroupDMMessageRequest) (*models.GroupDMMessage, error)

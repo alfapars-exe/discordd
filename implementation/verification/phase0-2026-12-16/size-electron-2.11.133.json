@@ -1,0 +1,101 @@
+{
+  "label": "baseline-2.11.133",
+  "appDir": "e2e\\.tmp\\baseline-2.11.133",
+  "measuredAt": "2026-12-16T09:56:33.412Z",
+  "installedMB": 442.84,
+  "installerMB": 157.95,
+  "asarMB": 84.73,
+  "unpackedResourcesMB": 1.12,
+  "renderer": {
+    "totalMB": 81.77,
+    "fileCount": 241,
+    "byExtensionMB": {
+      "wasm": 37.25,
+      "onnx": 12.53,
+      "js": 9.07,
+      "bin": 7.61,
+      "gz": 7.61,
+      "(none)": 2.54,
+      "tflite": 1.91,
+      "svg": 0.98,
+      "wav": 0.86,
+      "woff2": 0.38,
+      "txt": 0.33,
+      "css": 0.32,
+      "m4a": 0.14,
+      "json": 0.13,
+      "mjs": 0.07,
+      "md": 0.02,
+      "png": 0.01,
+      "html": 0
+    },
+    "jsTotalMB": 9.07,
+    "entryAndVendorJsMB": 0.66,
+    "largestFiles": [
+      {
+        "path": "client/dist/media-classifier/v2/ort-wasm-simd-threaded.wasm",
+        "MB": 13.58
+      },
+      {
+        "path": "client/dist/media-classifier/v2/model.onnx",
+        "MB": 12.53
+      },
+      {
+        "path": "client/dist/deepfilter/v2/pkg/df_bg.wasm",
+        "MB": 9.18
+      },
+      {
+        "path": "client/dist/audio-engines/v1/deepfilter-model.bin",
+        "MB": 7.61
+      },
+      {
+        "path": "client/dist/deepfilter/v2/models/DeepFilterNet3_onnx.tar.gz",
+        "MB": 7.61
+      },
+      {
+        "path": "client/dist/dtln/tflite_web_api_cc_simd_threaded.wasm",
+        "MB": 3.55
+      },
+      {
+        "path": "client/dist/dtln/tflite_web_api_cc_simd.wasm",
+        "MB": 3.52
+      },
+      {
+        "path": "client/dist/dtln/tflite_web_api_cc_threaded.wasm",
+        "MB": 3.46
+      },
+      {
+        "path": "client/dist/dtln/tflite_web_api_cc.wasm",
+        "MB": 3.43
+      },
+      {
+        "path": "client/dist/media-classifier/v1/group1-shard1of1",
+        "MB": 2.5
+      },
+      {
+        "path": "client/dist/assets/mediaClassifier.worker-C5wpemeH.js",
+        "MB": 1.56
+      },
+      {
+        "path": "client/dist/dtln/tf.min.js",
+        "MB": 1.4
+      },
+      {
+        "path": "client/dist/dtln/model_quant_f16_2.tflite",
+        "MB": 1.21
+      },
+      {
+        "path": "client/dist/dtln/tf-tflite.min.js",
+        "MB": 1.16
+      },
+      {
+        "path": "client/dist/mqvi-icon.svg",
+        "MB": 0.98
+      }
+    ]
+  },
+  "notes": [
+    "Sizes are uncompressed bytes on disk; the web server may send JS compressed",
+    "entryAndVendorJsMB is the JS a cold start must parse before lazy chunks"
+  ]
+}

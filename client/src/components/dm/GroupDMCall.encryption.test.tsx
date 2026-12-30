@@ -3,9 +3,11 @@ vi.mock("../../video/GroupRemoteVideos",()=>({default:()=>null}));
 vi.mock("../../video/useAuthorizedRoomVideos",()=>({useAuthorizedRoomVideos:()=>{},manualNativeVideo:()=>false}));
 vi.mock("../../video/videoPresentation",()=>({isPresentedVideoContext:()=>false,subscribeVideoPresentation:()=>()=>{}}));
 vi.mock("./GroupDMCallCamera",()=>({default:()=>null}));
-vi.mock("./GroupScreenShareControl",()=>({default:()=> <button>screenShare</button>}));
+vi.mock("./GroupScreenShareControl",()=>({default:function ShareControl({admitted}:{admitted:boolean}){useEffect(()=>{shareMounted();},[]);return <button data-admitted={admitted}>screenShare</button>;}}));
+import { useEffect } from "react";
 import { render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+const shareMounted = vi.hoisted(() => vi.fn());
 const fixture = vi.hoisted(() => ({ admission: { room: {} as object | null, connect: true, publishReady: false, error: null as unknown }, room: vi.fn(), toggle: vi.fn(), admissionInput:vi.fn(), epoch:0 }));
 vi.mock("../../stores/voiceStore",()=>{const state={isMuted:false,currentVoiceChannelId:null};return {useVoiceStore:Object.assign((select:(value:unknown)=>unknown)=>select(state),{getState:()=>state,subscribe:()=>()=>{}})};});
 vi.mock("../../stores/p2pCallStore",()=>{const state={activeCall:null};return {useP2PCallStore:Object.assign((select:(value:unknown)=>unknown)=>select(state),{getState:()=>state,subscribe:()=>()=>{}})};});
@@ -33,6 +35,15 @@ describe("group encrypted publication wiring", () => {
   fixture.admission.publishReady = false; view.rerender(<GroupDMCall credentials={credentials} onLeave={vi.fn()} />);
   expect(screen.queryByText("microphone")).toBeNull(); expect(screen.queryByTestId("audio")).toBeNull();
   expect(fixture.room.mock.lastCall?.[0]).toMatchObject({ audio:false, video:false, screen:false });
+ });
+ it("keeps the screen share control mounted while admission is closed on the same room", () => {
+  shareMounted.mockClear();fixture.admission.publishReady = true;
+  const view = render(<GroupDMCall credentials={credentials} onLeave={vi.fn()} />);
+  for (const publishReady of [false, true]) {
+   fixture.admission.publishReady = publishReady; view.rerender(<GroupDMCall credentials={credentials} onLeave={vi.fn()} />);
+   expect(screen.getByText("screenShare")).toHaveAttribute("data-admitted", String(publishReady));
+  }
+  expect(shareMounted).toHaveBeenCalledOnce();
  });
  it("shows a truthful fatal error with exit rather than constructing a fallback capture room", () => {
   fixture.admission = { room:null, connect:false, publishReady:false, error:new Error("worker") };

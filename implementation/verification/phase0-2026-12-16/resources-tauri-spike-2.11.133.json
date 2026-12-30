@@ -1,0 +1,487 @@
+{
+  "label": "tauri-spike-2.11.133",
+  "shell": "tauri",
+  "executable": "spikes\\tauri-shell\\target\\release\\hichat-tauri-shell-spike.exe",
+  "measuredAt": "2026-12-16T10:29:00.975Z",
+  "machine": {
+    "cpu": "AMD Ryzen 9 7950X3D 16-Core Processor          ",
+    "logicalCores": 32,
+    "totalMemGB": 95,
+    "os": "Windows_NT 10.0.26300"
+  },
+  "method": {
+    "scope": "process tree of the launched root PID (Win32_Process ParentProcessId walk); other processes excluded",
+    "memory": "PrivatePageCount (private committed) and WorkingSetSize (resident, includes shared pages), summed over the tree",
+    "cpu": "delta of summed Kernel+User time / wall time, percent of ONE logical core",
+    "settleMs": 20000,
+    "sampleMs": 60000,
+    "intervalMs": 5000,
+    "scrollMs": 20000,
+    "rounds": 3,
+    "fixture": "synthetic renderer fetch/WS mocks, 250 ms response delay, 1000 plain-text messages, 12 members, no network, no media",
+    "crossCheck": "Electron app.getAppMetrics() recorded per scenario (Electron only)",
+    "background": "top-level window of the root process minimized with user32 ShowWindow(SW_MINIMIZE), same call for every shell"
+  },
+  "limitations": [
+    "Synthetic data only; no production network latency, no E2EE, no voice/video/screen share",
+    "Same machine also runs other software (including possibly another HiChat); only this tree is counted, but shared CPU/disk contention is not controlled",
+    "Round 0 starts from an empty profile; later rounds reuse it (warm metadata)",
+    "Electron: updater disabled by removing app-update.yml from the benchmark copy",
+    "Tauri spike: same renderer files, client in web mode (no desktop bridge, tray, PTT or overlay)"
+  ],
+  "summary": {
+    "idle-home": {
+      "privateMB": 245.2,
+      "workingSetMB": 425.1,
+      "cpuPercentOfOneCore": 0.49,
+      "processCount": 7
+    },
+    "idle-channel": {
+      "privateMB": 220.2,
+      "workingSetMB": 443.6,
+      "cpuPercentOfOneCore": 0.8,
+      "processCount": 7
+    },
+    "scroll": {
+      "privateMB": 420.5,
+      "workingSetMB": 580.6,
+      "cpuPercentOfOneCore": 39.66,
+      "processCount": 7,
+      "validRounds": 3,
+      "fps": 241.15,
+      "frameP95Ms": 4.3,
+      "longFramesOver50ms": 0
+    },
+    "background": {
+      "privateMB": 244.8,
+      "workingSetMB": 471.5,
+      "cpuPercentOfOneCore": 0.39,
+      "processCount": 7
+    }
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "scenarios": {
+        "idle-home": {
+          "samples": 12,
+          "privateMB": {
+            "median": 255.2,
+            "max": 281.4
+          },
+          "workingSetMB": {
+            "median": 434.8,
+            "max": 449.1
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.49,
+            "median": 0.28,
+            "p95": 1.67
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 7.9,
+              "workingSetMB": 29.6
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 242.1,
+              "workingSetMB": 395.8
+            }
+          },
+          "appMetrics": null
+        },
+        "idle-channel": {
+          "samples": 11,
+          "privateMB": {
+            "median": 225.3,
+            "max": 241.3
+          },
+          "workingSetMB": {
+            "median": 447.3,
+            "max": 448.2
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.8,
+            "median": 0.83,
+            "p95": 1.93
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.1,
+              "workingSetMB": 29.8
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 216.9,
+              "workingSetMB": 417.2
+            }
+          },
+          "appMetrics": null
+        },
+        "scroll": {
+          "samples": 5,
+          "privateMB": {
+            "median": 427.4,
+            "max": 459.6
+          },
+          "workingSetMB": {
+            "median": 594.3,
+            "max": 624.5
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 64.8,
+            "median": 67.39,
+            "p95": 81.33
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.1,
+              "workingSetMB": 29.8
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 441.6,
+              "workingSetMB": 591.7
+            }
+          },
+          "interaction": {
+            "frames": 4828,
+            "fps": 241.4,
+            "frameMs": {
+              "median": 4.2,
+              "p95": 4.3,
+              "p99": 4.3,
+              "max": 41.7
+            },
+            "longFramesOver50ms": 0,
+            "valid": true,
+            "historyPagesRequested": 22
+          }
+        },
+        "background": {
+          "samples": 12,
+          "privateMB": {
+            "median": 252.9,
+            "max": 254.1
+          },
+          "workingSetMB": {
+            "median": 477.2,
+            "max": 478.3
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.49,
+            "median": 0.28,
+            "p95": 1.75
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.1,
+              "workingSetMB": 29.8
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 244.6,
+              "workingSetMB": 447.3
+            }
+          },
+          "appMetrics": null
+        }
+      },
+      "errors": [],
+      "readyMs": 4780,
+      "foreground": "ok",
+      "minimize": "ok"
+    },
+    {
+      "round": 1,
+      "scenarios": {
+        "idle-home": {
+          "samples": 12,
+          "privateMB": {
+            "median": 245.2,
+            "max": 262
+          },
+          "workingSetMB": {
+            "median": 425.1,
+            "max": 430.3
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.87,
+            "median": 0,
+            "p95": 6.21
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.3,
+              "workingSetMB": 29.9
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 232.4,
+              "workingSetMB": 393.4
+            }
+          },
+          "appMetrics": null
+        },
+        "idle-channel": {
+          "samples": 12,
+          "privateMB": {
+            "median": 218.4,
+            "max": 241.3
+          },
+          "workingSetMB": {
+            "median": 443.6,
+            "max": 446.6
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.49,
+            "median": 0.27,
+            "p95": 1.64
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.3,
+              "workingSetMB": 29.9
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 210.1,
+              "workingSetMB": 413.8
+            }
+          },
+          "appMetrics": null
+        },
+        "scroll": {
+          "samples": 5,
+          "privateMB": {
+            "median": 403.7,
+            "max": 426.5
+          },
+          "workingSetMB": {
+            "median": 574.3,
+            "max": 602
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 34.79,
+            "median": 31.45,
+            "p95": 53.36
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.3,
+              "workingSetMB": 29.9
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 418.2,
+              "workingSetMB": 572
+            }
+          },
+          "interaction": {
+            "frames": 4823,
+            "fps": 241.15,
+            "frameMs": {
+              "median": 4.2,
+              "p95": 4.3,
+              "p99": 4.3,
+              "max": 45.8
+            },
+            "longFramesOver50ms": 0,
+            "valid": true,
+            "historyPagesRequested": 22
+          }
+        },
+        "background": {
+          "samples": 12,
+          "privateMB": {
+            "median": 244.8,
+            "max": 246.2
+          },
+          "workingSetMB": {
+            "median": 471.5,
+            "max": 472.4
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.36,
+            "median": 0.28,
+            "p95": 1.4
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.3,
+              "workingSetMB": 29.9
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 236.5,
+              "workingSetMB": 441.6
+            }
+          },
+          "appMetrics": null
+        }
+      },
+      "errors": [],
+      "readyMs": 4573,
+      "foreground": "ok",
+      "minimize": "ok"
+    },
+    {
+      "round": 2,
+      "scenarios": {
+        "idle-home": {
+          "samples": 12,
+          "privateMB": {
+            "median": 237.2,
+            "max": 259
+          },
+          "workingSetMB": {
+            "median": 418.3,
+            "max": 430.7
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.23,
+            "median": 0,
+            "p95": 1.09
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.6,
+              "workingSetMB": 29.9
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 223.7,
+              "workingSetMB": 385
+            }
+          },
+          "appMetrics": null
+        },
+        "idle-channel": {
+          "samples": 12,
+          "privateMB": {
+            "median": 220.2,
+            "max": 241
+          },
+          "workingSetMB": {
+            "median": 437.1,
+            "max": 439.1
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.9,
+            "median": 0.55,
+            "p95": 2.77
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.6,
+              "workingSetMB": 29.9
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 211.8,
+              "workingSetMB": 407.1
+            }
+          },
+          "appMetrics": null
+        },
+        "scroll": {
+          "samples": 5,
+          "privateMB": {
+            "median": 420.5,
+            "max": 429.8
+          },
+          "workingSetMB": {
+            "median": 580.6,
+            "max": 595.3
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 39.66,
+            "median": 40.85,
+            "p95": 48.28
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.6,
+              "workingSetMB": 29.9
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 421.2,
+              "workingSetMB": 565.4
+            }
+          },
+          "interaction": {
+            "frames": 4770,
+            "fps": 238.5,
+            "frameMs": {
+              "median": 4.2,
+              "p95": 4.3,
+              "p99": 4.4,
+              "max": 54.2
+            },
+            "longFramesOver50ms": 1,
+            "valid": true,
+            "historyPagesRequested": 22
+          }
+        },
+        "background": {
+          "samples": 12,
+          "privateMB": {
+            "median": 244,
+            "max": 244.4
+          },
+          "workingSetMB": {
+            "median": 466.9,
+            "max": 467.3
+          },
+          "cpuPercentOfOneCore": {
+            "overall": 0.39,
+            "median": 0.28,
+            "p95": 1.11
+          },
+          "processCount": 7,
+          "byImage": {
+            "hichat-tauri-shell-spike.exe": {
+              "count": 1,
+              "privateMB": 8.6,
+              "workingSetMB": 29.9
+            },
+            "msedgewebview2.exe": {
+              "count": 6,
+              "privateMB": 235.3,
+              "workingSetMB": 437
+            }
+          },
+          "appMetrics": null
+        }
+      },
+      "errors": [],
+      "readyMs": 4423,
+      "foreground": "ok",
+      "minimize": "ok"
+    }
+  ]
+}

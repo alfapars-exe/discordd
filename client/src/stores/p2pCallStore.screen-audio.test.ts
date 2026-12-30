@@ -3,7 +3,7 @@ import {useP2PCallStore} from "./p2pCallStore";
 import {useAuthStore} from "./authStore";
 import {setTokens} from "../api/client";
 const h=vi.hoisted(()=>({picker:vi.fn(),native:false,cap:true,records:[] as Array<{options:{current:()=>boolean;state:(status:string)=>void};start:ReturnType<typeof vi.fn>;stop:ReturnType<typeof vi.fn>;raw:MediaStreamTrack|null}>}));
-vi.mock("../utils/constants",async original=>({...await original<typeof import("../utils/constants")>(),isElectron:()=>h.native}));
+vi.mock("../utils/constants",async original=>({...await original<typeof import("../utils/constants")>(),isElectron:()=>h.native,isDesktopShell:()=>h.native}));
 vi.mock("../webrtc/p2pMediaController",()=>({registerP2PLocalSource:vi.fn(),getP2PMediaController:()=>({canSendScreenAudio:()=>h.cap,dispose:vi.fn(),getLocalSource:()=>null,setLocalSource:vi.fn(),waitUntilLocalSourceNegotiated:vi.fn()})}));
 vi.mock("../webrtc/p2pScreenShare",()=>({startScreenShare:h.picker,stopScreenShare:vi.fn(async()=>true)}));
 vi.mock("../webrtc/p2pScreenAudioSession",()=>({P2PScreenAudioSession:class{

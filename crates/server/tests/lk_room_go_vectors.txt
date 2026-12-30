@@ -1,0 +1,24 @@
+scenario	mutes	false	false
+step	{"update":{"participants":[{"sid":"PA_x","identity":"bot","version":3,"tracks":[{"sid":"TR_srv","muted":true}]}]}}	mute:TR_srv:false	true	false
+step	{"update":{"participants":[{"sid":"PA_new","identity":"bot","version":3,"tracks":[{"sid":"TR_srv","muted":true}]}]}}	mute:TR_srv:false	true	false
+step	{"update":{"participants":[{"sid":"PA_x","identity":"somebody","version":3,"tracks":[{"sid":"TR_srv","muted":true}]}]}}		true	false
+step	{"update":{"participants":[{"sid":"PA_new","identity":"bot","version":3,"tracks":[{"sid":"TR_srv","muted":false}]}]}}		true	false
+step	{"mute":{"sid":"TR_other","muted":true}}		true	false
+step	{"update":{"participants":[{"sid":"PA_new","identity":"bot","version":3,"tracks":[{"sid":"TR_srv","muted":false}]}]}}		true	false
+step	{"mute":{"sid":"TR_srv","muted":true}}		true	true
+step	{"update":{"participants":[{"sid":"PA_new","identity":"bot","version":3,"tracks":[{"sid":"TR_srv","muted":true}]}]}}		true	true
+step	{"update":{"participants":[{"sid":"PA_new","identity":"bot","version":3,"tracks":[{"sid":"TR_srv","muted":false}]}]}}	mute:TR_srv:true	true	true
+step	{"update":{"participants":[{"sid":"PA_new","identity":"bot","version":3,"tracks":[{"sid":"TR_other","muted":false}]}]}}		true	true
+step	{"mute":{"sid":"TR_srv","muted":false}}		true	false
+step	{"update":{"participants":[{"sid":"PA_new","identity":"bot","version":1,"tracks":[{"sid":"TR_srv","muted":true}]}]}}	mute:TR_srv:false	true	false
+step	{"roomMoved":{"room":{"name":"r2","sid":"RM_2"},"token":"tok2","participant":{"sid":"PA_new","identity":"bot","version":4,"tracks":[{"sid":"TR_srv","muted":true}]}}}	mute:TR_srv:false	true	false
+step	{"trackUnpublished":{"trackSid":"TR_other"}}		true	false
+step	{"trackUnpublished":{"trackSid":"TR_srv"}}	offer:recvonly:0:0	false	-
+step	{"trackUnpublished":{"trackSid":"TR_srv"}}		false	-
+step	{"update":{"participants":[{"sid":"PA_new","identity":"bot","version":5,"tracks":[{"sid":"TR_srv","muted":true}]}]}}		false	-
+scenario	published-muted	true	false
+step	{"update":{"participants":[{"sid":"PA_x","identity":"bot","version":3,"tracks":[{"sid":"TR_srv","muted":true}]}]}}		true	true
+step	{"update":{"participants":[{"sid":"PA_x","identity":"bot","version":3,"tracks":[{"sid":"TR_srv","muted":false}]}]}}	mute:TR_srv:true	true	true
+scenario	unpublished-before-the-answer	false	true
+step	{"trackUnpublished":{"trackSid":"TR_srv"}}		false	-
+step	release	offer:recvonly:0:0	false	-

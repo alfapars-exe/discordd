@@ -6,6 +6,7 @@ import path from "path";
 import { getMainWindow, setUpdateDownloaded } from "./window";
 import { setTrayUpdateReady } from "./tray";
 import { requestUpdateInstallation } from "./update-installation";
+import { appendDiagnostic } from "./diagnostic-log";
 
 let prelaunchChecked = false;
 
@@ -53,6 +54,14 @@ export function setupAutoUpdater(): void {
   if (!app.isPackaged || prelaunchChecked) return;
   prelaunchChecked = true;
   let dispose: (() => void) | undefined;
+  // While an update waits to be installed, every poll re-emits available and
+  // downloaded from the SDK cache. Toast and log each version only once; the
+  // renderer and tray still get every event so a reloaded window catches up.
+  let loggedAvailable: string | null = null;
+  let loggedDownloaded: string | null = null;
+  let notifiedVersion: string | null = null;
+  // Retained so garbage collection cannot drop the click handler.
+  let readyNotification: Notification | null = null;
   try {
     autoUpdater.autoDownload = true;
     autoUpdater.autoInstallOnAppQuit = true;
@@ -60,6 +69,10 @@ export function setupAutoUpdater(): void {
     dispose = startRuntimeUpdater({
       updater: autoUpdater,
       available: info => {
+        if (loggedAvailable !== info.version) {
+          loggedAvailable = info.version;
+          appendDiagnostic({ category: "updater", msg: "update_available", meta: { version: info.version } });
+        }
         getMainWindow()?.webContents.send("update-available", info);
       },
       progress: progress => {
@@ -70,6 +83,11 @@ export function setupAutoUpdater(): void {
         setTrayUpdateReady(info.version);
         // Let the close button quit for installation instead of hiding to tray.
         setUpdateDownloaded();
+        if (loggedDownloaded !== info.version) {
+          loggedDownloaded = info.version;
+          appendDiagnostic({ category: "updater", msg: "update_downloaded", meta: { version: info.version } });
+        }
+        if (notifiedVersion === info.version) return;
         try {
           const notification = new Notification({
             title: "HiChat! — Güncelleme Hazır",
@@ -80,12 +98,18 @@ export function setupAutoUpdater(): void {
             requestUpdateInstallation(() => autoUpdater.quitAndInstall(true, true), autoUpdater);
           });
           notification.show();
+          readyNotification?.removeAllListeners("click");
+          readyNotification = notification;
+          notifiedVersion = info.version;
         } catch (err) {
           // Renderer and tray still surface the ready update if the OS denies a toast.
           console.warn("[auto-updater] notification failed:", err);
         }
       },
       failed: err => {
+        // Codes only: messages can carry local paths, including the OS user name.
+        const { code } = err as NodeJS.ErrnoException;
+        appendDiagnostic({ level: "warn", category: "updater", msg: "update_error", meta: { code: code ?? err.name } });
         getMainWindow()?.webContents.send("update-error", err.message);
       },
       startPolling: check => {

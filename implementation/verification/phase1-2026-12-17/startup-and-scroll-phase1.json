@@ -1,0 +1,160 @@
+{
+  "method": "scripts/measure-windows-startup.cjs, 1 round per launch, 8 launches per copy, alternating control/phase1, same machine and session",
+  "copies": {
+    "control": "2.11.133 app, renderer from its app.asar, unpacked to resources/app",
+    "phase1": "same app, renderer = ui/phase1-foundation built with VITE_UI_REDESIGN=true"
+  },
+  "rounds": {
+    "control": [
+      {
+        "windowMs": 1497,
+        "interactiveMs": 901,
+        "channelMs": 1421,
+        "errors": 0
+      },
+      {
+        "windowMs": 1582,
+        "interactiveMs": 922,
+        "channelMs": 961,
+        "errors": 0
+      },
+      {
+        "windowMs": 1448,
+        "interactiveMs": 926,
+        "channelMs": 969,
+        "errors": 0
+      },
+      {
+        "windowMs": 1574,
+        "interactiveMs": 920,
+        "channelMs": 958,
+        "errors": 0
+      },
+      {
+        "windowMs": 1523,
+        "interactiveMs": 926,
+        "channelMs": 966,
+        "errors": 0
+      },
+      {
+        "windowMs": 1520,
+        "interactiveMs": 914,
+        "channelMs": 951,
+        "errors": 0
+      },
+      {
+        "windowMs": 1501,
+        "interactiveMs": 911,
+        "channelMs": 972,
+        "errors": 0
+      },
+      {
+        "windowMs": 1593,
+        "interactiveMs": 925,
+        "channelMs": 962,
+        "errors": 0
+      }
+    ],
+    "phase1": [
+      {
+        "windowMs": 1479,
+        "interactiveMs": 895,
+        "channelMs": 1433,
+        "errors": 0
+      },
+      {
+        "windowMs": 1482,
+        "interactiveMs": 918,
+        "channelMs": 957,
+        "errors": 0
+      },
+      {
+        "windowMs": 1450,
+        "interactiveMs": 914,
+        "channelMs": 949,
+        "errors": 0
+      },
+      {
+        "windowMs": 1506,
+        "interactiveMs": 961,
+        "channelMs": 998,
+        "errors": 0
+      },
+      {
+        "windowMs": 1492,
+        "interactiveMs": 917,
+        "channelMs": 951,
+        "errors": 0
+      },
+      {
+        "windowMs": 1570,
+        "interactiveMs": 956,
+        "channelMs": 995,
+        "errors": 0
+      },
+      {
+        "windowMs": 1484,
+        "interactiveMs": 932,
+        "channelMs": 974,
+        "errors": 0
+      },
+      {
+        "windowMs": 1551,
+        "interactiveMs": 929,
+        "channelMs": 964,
+        "errors": 0
+      }
+    ]
+  },
+  "scrollRerun": {
+    "method": "measure-windows-resources.cjs --rounds 1 --settle-ms 5000 --sample-ms 5000, alternating control/phase1 three times",
+    "rounds": {
+      "control": [
+        {
+          "fps": 188.6,
+          "frameP95Ms": 6,
+          "longFramesOver50ms": 0,
+          "cpuPercentOfOneCore": 34.11,
+          "privateMB": 569.4
+        },
+        {
+          "fps": 188.3,
+          "frameP95Ms": 6,
+          "longFramesOver50ms": 0,
+          "cpuPercentOfOneCore": 35.72,
+          "privateMB": 575.8
+        },
+        {
+          "fps": 190.6,
+          "frameP95Ms": 6,
+          "longFramesOver50ms": 0,
+          "cpuPercentOfOneCore": 33.13,
+          "privateMB": 586.2
+        }
+      ],
+      "phase1": [
+        {
+          "fps": 187.9,
+          "frameP95Ms": 6,
+          "longFramesOver50ms": 3,
+          "cpuPercentOfOneCore": 35.41,
+          "privateMB": 546.8
+        },
+        {
+          "fps": 189.5,
+          "frameP95Ms": 6,
+          "longFramesOver50ms": 1,
+          "cpuPercentOfOneCore": 33.19,
+          "privateMB": 520.3
+        },
+        {
+          "fps": 189.15,
+          "frameP95Ms": 6.1,
+          "longFramesOver50ms": 1,
+          "cpuPercentOfOneCore": 36.34,
+          "privateMB": 548.5
+        }
+      ]
+    }
+  }
+}

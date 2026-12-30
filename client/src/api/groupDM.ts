@@ -22,6 +22,10 @@ export const updateGroupDM = (groupId: string, name: string, iconUrl: string | n
 export const addGroupDMMember = (groupId: string, userId: string, context:GroupDMMembershipRequestScope={}) => {const request=membershipScope(context);return apiClient<GroupDM>(`/group-dms/${encodeURIComponent(groupId)}/members${request.query}`, { ...request.options,method: "POST", body: { user_id: userId } });};
 export const removeGroupDMMember = (groupId: string, userId: string, context:GroupDMMembershipRequestScope={}) => {const request=membershipScope(context);return apiClient<GroupDM>(`/group-dms/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}${request.query}`, { ...request.options,method: "DELETE" });};
 export const leaveGroupDM = (groupId: string, context:GroupDMMembershipRequestScope={}) => {const request=membershipScope(context);return apiClient<void>(`/group-dms/${encodeURIComponent(groupId)}/leave${request.query}`, { ...request.options,method: "POST" });};
+/** Which of these groups no longer exist. A server that predates the route answers an error. */
+export const listDeletedGroupDMs = (groupIds: string[], context:GroupDMMembershipRequestScope={}) => {const request=membershipScope(context);return apiClient<{ deleted_group_ids: string[] }>(`/group-dms/deleted${request.query}`, { ...request.options,method: "POST", body: { group_ids: groupIds } });};
+/** Which of these channel, 1:1 and group messages no longer exist. A server that predates the route answers an error. */
+export const listDeletedMessages = (messageIds: string[], context:GroupDMMembershipRequestScope={}) => {const request=membershipScope(context);return apiClient<{ deleted_message_ids: string[] }>(`/messages/deleted${request.query}`, { ...request.options,method: "POST", body: { message_ids: messageIds } });};
 export const listGroupDMMessages = (groupId: string, before?: string, limit = 50,scope?:GroupDMRequestScope) => {
   const params = new URLSearchParams({ limit: String(limit) });
   if (before) params.set("before", before);

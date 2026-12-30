@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import PlatformCapabilities from "./PlatformCapabilities";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }), initReactI18next: { type: "3rdParty", init: () => {} } }));
-vi.mock("../../utils/constants", () => ({ isElectron: () => !!window.electronAPI }));
+vi.mock("../../utils/constants", () => ({ isElectron: () => !!window.electronAPI, isDesktopShell: () => !!window.electronAPI }));
 afterEach(() => vi.unstubAllGlobals());
 describe("device capability explanations", () => {
   it("reports unavailable web/native controls without opening device or notification prompts", () => {

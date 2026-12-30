@@ -1,0 +1,163 @@
+/*
+ * Shared UI components (client/src/ui). Every color comes from the theme
+ * variables, so the components follow all themes, light ones included.
+ * No backdrop-filter: flat layers keep compositing cheap.
+ */
+/* Declared on body, not :root: body.high-contrast overrides --t0..--t3 on
+   body, and an alias resolved on :root would keep the normal values. */
+body {
+  --surface-base: var(--bg-0);
+  --surface-panel: var(--bg-1);
+  --surface-content: var(--bg-2);
+  --surface-raised: var(--bg-3);
+  --surface-field: var(--bg-4);
+  --surface-hover: var(--bg-h);
+  --border-subtle: var(--b1);
+  --border-strong: var(--b2);
+  --text-strong: var(--t0);
+  --text-body: var(--t1);
+  --text-muted: var(--t2);
+  --hc-radius-control: 8px;
+  --hc-radius-field: 12px;
+  --hc-radius-panel: 14px;
+  --hc-enter: 120ms;
+  --hc-exit: 80ms;
+}
+
+body.reduce-motion { --hc-enter: 0ms; --hc-exit: 0ms; }
+@media (prefers-reduced-motion: reduce) { body { --hc-enter: 0ms; --hc-exit: 0ms; } }
+
+.hc-focusable:focus-visible,
+.hc-button:focus-visible,
+.hc-icon-button:focus-visible,
+.hc-switch:focus-visible,
+.hc-tab:focus-visible,
+.hc-menu-item:focus-visible,
+.hc-field-input:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* Button */
+.hc-button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 40px; padding: 0 18px; border-radius: var(--hc-radius-control);
+  border: 1px solid transparent; font: inherit; font-size: 14px; font-weight: 700;
+  cursor: pointer; transition: background var(--hc-enter), border-color var(--hc-enter), opacity var(--hc-enter);
+}
+.hc-button[data-size="sm"] { height: 32px; padding: 0 12px; font-size: 13px; }
+.hc-button[data-size="lg"] { height: 44px; padding: 0 22px; }
+.hc-button[data-variant="primary"] { background: var(--primary); color: var(--on-primary); }
+.hc-button[data-variant="primary"]:hover:not(:disabled) { background: var(--primary-h); }
+.hc-button[data-variant="secondary"] { background: var(--surface-field); color: var(--text-strong); border-color: var(--border-strong); }
+.hc-button[data-variant="secondary"]:hover:not(:disabled) { background: var(--surface-hover); }
+.hc-button[data-variant="ghost"] { background: transparent; color: var(--text-body); }
+.hc-button[data-variant="ghost"]:hover:not(:disabled) { background: var(--surface-hover); color: var(--text-strong); }
+/* Darkened so white text keeps 4.5:1 on every theme's red. */
+.hc-button[data-variant="danger"] { background: color-mix(in srgb, var(--red) 80%, black); color: #fff; }
+.hc-button[data-variant="danger"]:hover:not(:disabled) { filter: brightness(0.92); }
+.hc-button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.hc-icon-button {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0; border: 0; border-radius: var(--hc-radius-control);
+  background: transparent; color: var(--text-muted); cursor: pointer;
+  transition: background var(--hc-enter), color var(--hc-enter);
+}
+.hc-icon-button[data-size="touch"] { width: 44px; height: 44px; }
+.hc-icon-button:hover:not(:disabled), .hc-icon-button[aria-pressed="true"] { background: var(--surface-hover); color: var(--text-strong); }
+.hc-icon-button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Text field */
+.hc-field { display: flex; flex-direction: column; gap: 6px; }
+.hc-field-label { font-size: 13px; font-weight: 700; color: var(--text-strong); }
+.hc-field-input {
+  height: 40px; padding: 0 12px; border-radius: var(--hc-radius-control);
+  border: 1px solid var(--border-strong); background: var(--surface-field);
+  color: var(--text-strong); font: inherit; font-size: 14px;
+}
+.hc-field-input::placeholder { color: var(--text-muted); }
+.hc-field-input:focus { border-color: var(--primary); outline: none; }
+.hc-field-input[aria-invalid="true"] { border-color: var(--red); }
+.hc-field-hint { font-size: 12px; color: var(--text-muted); }
+.hc-field-error { font-size: 12px; color: var(--red); }
+
+/* Switch */
+.hc-switch {
+  position: relative; flex: none; width: 46px; height: 26px; padding: 0; border: 0;
+  border-radius: 13px; background: var(--surface-field); box-shadow: inset 0 0 0 1px var(--border-strong);
+  cursor: pointer; transition: background var(--hc-enter);
+}
+.hc-switch[aria-checked="true"] { background: var(--primary); box-shadow: none; }
+.hc-switch-thumb {
+  position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%;
+  background: #fff; transition: transform var(--hc-enter);
+}
+.hc-switch[aria-checked="true"] .hc-switch-thumb { transform: translateX(20px); background: var(--on-primary); }
+.hc-switch:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Slider */
+.hc-slider { display: flex; flex-direction: column; gap: 6px; }
+.hc-slider-head { display: flex; justify-content: space-between; font-size: 13px; font-weight: 700; color: var(--text-strong); }
+.hc-slider-value { color: var(--text-muted); font-weight: 600; }
+.hc-slider-input { width: 100%; accent-color: var(--primary); }
+
+/* Tabs */
+.hc-tabs { display: flex; flex-direction: column; gap: 12px; }
+.hc-tablist { display: inline-flex; align-self: flex-start; gap: 2px; padding: 3px; border-radius: 10px; background: var(--surface-raised); }
+.hc-tab {
+  height: 32px; padding: 0 14px; border: 0; border-radius: var(--hc-radius-control);
+  background: transparent; color: var(--text-muted); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer;
+}
+.hc-tab[aria-selected="true"] { background: var(--primary); color: var(--on-primary); }
+.hc-tab:hover:not([aria-selected="true"]) { color: var(--text-strong); }
+
+/* Tooltip */
+.hc-tooltip-anchor { position: relative; display: inline-flex; }
+.hc-tooltip {
+  position: absolute; left: 50%; bottom: calc(100% + 6px); transform: translateX(-50%);
+  z-index: 1000; padding: 6px 10px; border-radius: 8px; white-space: nowrap; pointer-events: none;
+  background: var(--surface-raised); color: var(--text-strong); border: 1px solid var(--border-strong);
+  font-size: 12px; font-weight: 600; box-shadow: 0 8px 20px rgba(0,0,0,0.35);
+}
+.hc-tooltip[data-side="bottom"] { bottom: auto; top: calc(100% + 6px); }
+
+/* Menu */
+.hc-menu-anchor { position: relative; display: inline-flex; }
+.hc-menu {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 1000; min-width: 200px;
+  padding: 6px; border-radius: 12px; background: var(--surface-raised);
+  border: 1px solid var(--border-strong); box-shadow: 0 12px 32px rgba(0,0,0,0.4);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.hc-menu[data-align="end"] { left: auto; right: 0; }
+.hc-menu-item {
+  display: flex; align-items: center; gap: 10px; min-height: 34px; padding: 0 10px;
+  border: 0; border-radius: var(--hc-radius-control); background: transparent;
+  color: var(--text-body); font: inherit; font-size: 14px; text-align: left; cursor: pointer;
+}
+.hc-menu-item:hover:not(:disabled), .hc-menu-item:focus-visible { background: var(--surface-hover); color: var(--text-strong); }
+.hc-menu-item[data-danger="true"] { color: var(--red); }
+.hc-menu-item:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Dialog */
+.hc-dialog-backdrop {
+  position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center; justify-content: center;
+  padding: 16px; background: rgba(0,0,0,0.6); animation: hc-fade var(--hc-enter) ease-out;
+}
+.hc-dialog {
+  width: min(480px, 100%); max-height: calc(100vh - 32px); overflow: auto; box-sizing: border-box;
+  border-radius: var(--hc-radius-panel); background: var(--surface-content); color: var(--text-body);
+  border: 1px solid var(--border-strong); box-shadow: 0 20px 60px rgba(0,0,0,0.45);
+}
+.hc-dialog[data-size="lg"] { width: min(720px, 100%); }
+.hc-dialog-header { display: flex; align-items: center; gap: 12px; padding: 18px 18px 8px 22px; }
+.hc-dialog-title { flex: 1; margin: 0; font-size: 18px; font-weight: 800; color: var(--text-strong); }
+.hc-dialog-body { padding: 4px 22px 18px; line-height: 1.5; }
+.hc-dialog-footer { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 22px 18px; border-top: 1px solid var(--border-subtle); }
+body.high-contrast .hc-dialog,
+body.high-contrast .hc-menu,
+body.high-contrast .hc-tooltip,
+body.high-contrast .hc-field-input,
+body.high-contrast .hc-button[data-variant="secondary"] { border-color: var(--panel-border); }
+@keyframes hc-fade { from { opacity: 0; } to { opacity: 1; } }

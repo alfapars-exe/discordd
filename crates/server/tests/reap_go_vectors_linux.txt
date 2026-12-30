@@ -1,0 +1,13 @@
+both clean|3000|0|true|true|||0
+both fail|3000|0|exit 1|exit 187|exit status 1|exit status 187|0
+yt pipe held|3000|0|sleep 20 &|true|exec: WaitDelay expired before I/O complete|context canceled|5
+yt pipe held, ffmpeg fails|3000|0|sleep 20 &|exit 1|exec: WaitDelay expired before I/O complete|exit status 1|5
+yt killed, pipe held|3000|0|sleep 20 & kill -KILL $$|true|signal: killed|context canceled|5
+ffmpeg pipe held|3000|0|true|sleep 20 &||exec: WaitDelay expired before I/O complete|5
+both pipes held|3000|0|sleep 20 &|sleep 20 &|exec: WaitDelay expired before I/O complete|context canceled|8
+yt hangs|3000|0|exec sleep 20|true|signal: killed|context canceled|3
+ffmpeg hangs|3000|0|true|exec sleep 20||signal: killed|3
+cancelled, both gone|0|500|true|true|context canceled|context canceled|0
+cancelled, both failed|0|500|exit 1|exit 1|exit status 1|exit status 1|0
+cancelled, both hang|0|500|exec sleep 20|exec sleep 20|signal: killed|signal: killed|0
+cancelled, yt pipe held|0|500|sleep 20 &|true|context canceled|context canceled|5

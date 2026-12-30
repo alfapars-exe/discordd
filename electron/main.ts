@@ -28,6 +28,7 @@ import { isProxyableUrl, proxyApiRequest } from "./api-proxy";
 import { apiRequestCancellation } from "./api-request-cancellation";
 import { setupAutoUpdater } from "./auto-updater";
 import { shutdownCapture } from "./audio-capture";
+import { setupDesktopBridge } from "./desktop-bridge";
 import { setupCrashReporter } from "./crash-reporter";
 import { registerIpcHandlers } from "./ipc-handlers";
 let shutdownIPC: (() => Promise<void>) | null = null;
@@ -323,6 +324,8 @@ app.whenReady().then(async () => {
 
   shutdownIPC = registerIpcHandlers(dispose => { shutdownIPC = dispose; });
   createMainWindow();
+  // First, so that it hears the first check. Off unless the build turns it on.
+  try { setupDesktopBridge(); } catch { console.warn("[desktop-bridge] not started"); }
   setupAutoUpdater();
   createTray();
 }).catch(() => {

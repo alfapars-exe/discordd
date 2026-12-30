@@ -1,8 +1,10 @@
+import { getDesktopApi } from "../platform/desktop";
+
 const REQUEST_HEADER = "X-HiChat-Request-Id";
 
 /** Each HTTP attempt owns one native lease; shared auth refresh never uses it. */
 export function createDesktopRequestOwner(enabled: boolean, signal?: AbortSignal) {
-  const bridge = enabled ? window.electronAPI : undefined;
+  const bridge = enabled ? getDesktopApi() : undefined;
   const reserve = bridge?.reserveApiRequest, cancel = bridge?.cancelApiRequest;
   const leases = new Set<string>();
   let disposed = false;

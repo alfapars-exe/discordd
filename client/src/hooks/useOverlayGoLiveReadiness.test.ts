@@ -21,7 +21,7 @@ vi.mock("../stores/serverStore", () => ({ useServerStore: h.servers }));
 vi.mock("../api/authSessionEvents", () => ({ getAuthSessionSnapshot: () => h.scope,
   subscribeAuthOwnerChanges: (fn: () => void) => { h.identityListeners.add(fn); return () => h.identityListeners.delete(fn); },
   subscribeAuthGenerationChanges: (fn: () => void) => { h.identityListeners.add(fn); return () => h.identityListeners.delete(fn); } }));
-vi.mock("../utils/constants", () => ({ isElectron: () => h.electron, isCapacitor: () => h.capacitor, canBrowserScreenShare: () => h.capture }));
+vi.mock("../utils/constants", () => ({ isElectron: () => h.electron, isDesktopShell: () => h.electron, isCapacitor: () => h.capacitor, canBrowserScreenShare: () => h.capture }));
 vi.mock("../utils/nativePlugins", () => ({ isNativeVoice: () => h.native }));
 import { attachOverlayGoLiveRoom } from "./useOverlayGoLiveReadiness";
 import { useOverlayGoLiveStore } from "../stores/overlayGoLiveStore";

@@ -45,13 +45,14 @@ export default function PreferencesSyncStatus() {
     });
   }
   const accountChanged = status === "error" && syncError === "preferences_account_mismatch";
-  const statusKey = accountChanged ? "accountChanged" : status === "error" && syncError === "preferences_apply_failed" ? "applyError" : status;
+  const refused = status === "error" && syncError === "preferences_value_refused";
+  const statusKey = accountChanged ? "accountChanged" : refused ? "refused" : status === "error" && syncError === "preferences_apply_failed" ? "applyError" : status;
   if (status === "idle" && !legacyAvailable) return null;
   return (
     <>
       {status !== "idle" && <div className={`preferences-sync preferences-sync--${status}`} role="status" aria-live="polite">
         <span>{t(`preferencesSync.${statusKey}`)}</span>
-        {status === "error" && <button type="button" onClick={retryCurrent}>
+        {status === "error" && !refused && <button type="button" onClick={retryCurrent}>
           {t("preferencesSync.retry")}
         </button>}
       </div>}

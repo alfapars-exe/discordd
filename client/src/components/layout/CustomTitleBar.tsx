@@ -10,6 +10,9 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ownSubscriptions } from "../../utils/ownSubscriptions";
+import { SHELL_REDESIGN } from "../../utils/uiRedesign";
+import { setTitleBarSlot } from "../../utils/titleBarSlot";
+import { getDesktopApi, tellDesktop } from "../../platform/desktop";
 
 function CustomTitleBar() {
   const { t } = useTranslation("settings");
@@ -17,7 +20,7 @@ function CustomTitleBar() {
   const [updateReady, setUpdateReady] = useState(false);
 
   useEffect(() => {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api) return;
 
     return ownSubscriptions([
@@ -27,26 +30,30 @@ function CustomTitleBar() {
   }, []);
 
   function handleMinimize() {
-    window.electronAPI?.minimizeWindow();
+    tellDesktop((api) => api.minimizeWindow());
   }
 
   function handleMaximize() {
-    window.electronAPI?.maximizeWindow();
+    tellDesktop((api) => api.maximizeWindow());
   }
 
   function handleClose() {
-    window.electronAPI?.closeWindow();
+    tellDesktop((api) => api.closeWindow());
   }
 
   function handleUpdate() {
-    void window.electronAPI?.installUpdate().catch(() => {
+    void getDesktopApi()?.installUpdate().catch(() => {
       console.warn("[updater] Install request failed");
     });
   }
 
   return (
     <div className="custom-titlebar">
-      <div className="titlebar-drag-region" />
+      {/* Redesigned shell portals its search and navigation into this slot;
+          the slot's empty space still drags the window. */}
+      {SHELL_REDESIGN
+        ? <div className="titlebar-drag-region titlebar-slot" ref={setTitleBarSlot} />
+        : <div className="titlebar-drag-region" />}
 
       {updateReady && (
         <button className="titlebar-update-btn" onClick={handleUpdate}>
@@ -55,16 +62,16 @@ function CustomTitleBar() {
       )}
 
       <div className="titlebar-controls">
-        <button className="titlebar-btn" onClick={handleMinimize}>
-          <svg width="10" height="1" viewBox="0 0 10 1">
+        <button className="titlebar-btn" onClick={handleMinimize} aria-label={t("windowMinimize")}>
+          <svg width="10" height="1" viewBox="0 0 10 1" aria-hidden="true">
             <rect width="10" height="1" fill="currentColor" />
           </svg>
         </button>
 
-        <button className="titlebar-btn" onClick={handleMaximize}>
+        <button className="titlebar-btn" onClick={handleMaximize} aria-label={isMaximized ? t("windowRestore") : t("windowMaximize")}>
           {isMaximized ? (
             // Restore icon (overlapping squares)
-            <svg width="10" height="10" viewBox="0 0 10 10">
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
               <path
                 fill="none"
                 stroke="currentColor"
@@ -73,7 +80,7 @@ function CustomTitleBar() {
               />
             </svg>
           ) : (
-            <svg width="10" height="10" viewBox="0 0 10 10">
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
               <rect
                 x="0.5"
                 y="0.5"
@@ -88,8 +95,8 @@ function CustomTitleBar() {
         </button>
 
         {/* Close → sends to tray */}
-        <button className="titlebar-btn close" onClick={handleClose}>
-          <svg width="10" height="10" viewBox="0 0 10 10">
+        <button className="titlebar-btn close" onClick={handleClose} aria-label={t("windowClose")}>
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
             <path
               stroke="currentColor"
               strokeWidth="1.2"

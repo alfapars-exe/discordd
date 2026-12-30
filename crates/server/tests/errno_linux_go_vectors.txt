@@ -1,0 +1,282 @@
+errno	amd64	0	errno 0
+errno	amd64	1	operation not permitted
+errno	amd64	2	no such file or directory
+errno	amd64	3	no such process
+errno	amd64	4	interrupted system call
+errno	amd64	5	input/output error
+errno	amd64	6	no such device or address
+errno	amd64	7	argument list too long
+errno	amd64	8	exec format error
+errno	amd64	9	bad file descriptor
+errno	amd64	10	no child processes
+errno	amd64	11	resource temporarily unavailable
+errno	amd64	12	cannot allocate memory
+errno	amd64	13	permission denied
+errno	amd64	14	bad address
+errno	amd64	15	block device required
+errno	amd64	16	device or resource busy
+errno	amd64	17	file exists
+errno	amd64	18	invalid cross-device link
+errno	amd64	19	no such device
+errno	amd64	20	not a directory
+errno	amd64	21	is a directory
+errno	amd64	22	invalid argument
+errno	amd64	23	too many open files in system
+errno	amd64	24	too many open files
+errno	amd64	25	inappropriate ioctl for device
+errno	amd64	26	text file busy
+errno	amd64	27	file too large
+errno	amd64	28	no space left on device
+errno	amd64	29	illegal seek
+errno	amd64	30	read-only file system
+errno	amd64	31	too many links
+errno	amd64	32	broken pipe
+errno	amd64	33	numerical argument out of domain
+errno	amd64	34	numerical result out of range
+errno	amd64	35	resource deadlock avoided
+errno	amd64	36	file name too long
+errno	amd64	37	no locks available
+errno	amd64	38	function not implemented
+errno	amd64	39	directory not empty
+errno	amd64	40	too many levels of symbolic links
+errno	amd64	41	errno 41
+errno	amd64	42	no message of desired type
+errno	amd64	43	identifier removed
+errno	amd64	44	channel number out of range
+errno	amd64	45	level 2 not synchronized
+errno	amd64	46	level 3 halted
+errno	amd64	47	level 3 reset
+errno	amd64	48	link number out of range
+errno	amd64	49	protocol driver not attached
+errno	amd64	50	no CSI structure available
+errno	amd64	51	level 2 halted
+errno	amd64	52	invalid exchange
+errno	amd64	53	invalid request descriptor
+errno	amd64	54	exchange full
+errno	amd64	55	no anode
+errno	amd64	56	invalid request code
+errno	amd64	57	invalid slot
+errno	amd64	58	errno 58
+errno	amd64	59	bad font file format
+errno	amd64	60	device not a stream
+errno	amd64	61	no data available
+errno	amd64	62	timer expired
+errno	amd64	63	out of streams resources
+errno	amd64	64	machine is not on the network
+errno	amd64	65	package not installed
+errno	amd64	66	object is remote
+errno	amd64	67	link has been severed
+errno	amd64	68	advertise error
+errno	amd64	69	srmount error
+errno	amd64	70	communication error on send
+errno	amd64	71	protocol error
+errno	amd64	72	multihop attempted
+errno	amd64	73	RFS specific error
+errno	amd64	74	bad message
+errno	amd64	75	value too large for defined data type
+errno	amd64	76	name not unique on network
+errno	amd64	77	file descriptor in bad state
+errno	amd64	78	remote address changed
+errno	amd64	79	can not access a needed shared library
+errno	amd64	80	accessing a corrupted shared library
+errno	amd64	81	.lib section in a.out corrupted
+errno	amd64	82	attempting to link in too many shared libraries
+errno	amd64	83	cannot exec a shared library directly
+errno	amd64	84	invalid or incomplete multibyte or wide character
+errno	amd64	85	interrupted system call should be restarted
+errno	amd64	86	streams pipe error
+errno	amd64	87	too many users
+errno	amd64	88	socket operation on non-socket
+errno	amd64	89	destination address required
+errno	amd64	90	message too long
+errno	amd64	91	protocol wrong type for socket
+errno	amd64	92	protocol not available
+errno	amd64	93	protocol not supported
+errno	amd64	94	socket type not supported
+errno	amd64	95	operation not supported
+errno	amd64	96	protocol family not supported
+errno	amd64	97	address family not supported by protocol
+errno	amd64	98	address already in use
+errno	amd64	99	cannot assign requested address
+errno	amd64	100	network is down
+errno	amd64	101	network is unreachable
+errno	amd64	102	network dropped connection on reset
+errno	amd64	103	software caused connection abort
+errno	amd64	104	connection reset by peer
+errno	amd64	105	no buffer space available
+errno	amd64	106	transport endpoint is already connected
+errno	amd64	107	transport endpoint is not connected
+errno	amd64	108	cannot send after transport endpoint shutdown
+errno	amd64	109	too many references: cannot splice
+errno	amd64	110	connection timed out
+errno	amd64	111	connection refused
+errno	amd64	112	host is down
+errno	amd64	113	no route to host
+errno	amd64	114	operation already in progress
+errno	amd64	115	operation now in progress
+errno	amd64	116	stale file handle
+errno	amd64	117	structure needs cleaning
+errno	amd64	118	not a XENIX named type file
+errno	amd64	119	no XENIX semaphores available
+errno	amd64	120	is a named type file
+errno	amd64	121	remote I/O error
+errno	amd64	122	disk quota exceeded
+errno	amd64	123	no medium found
+errno	amd64	124	wrong medium type
+errno	amd64	125	operation canceled
+errno	amd64	126	required key not available
+errno	amd64	127	key has expired
+errno	amd64	128	key has been revoked
+errno	amd64	129	key was rejected by service
+errno	amd64	130	owner died
+errno	amd64	131	state not recoverable
+errno	amd64	132	operation not possible due to RF-kill
+errno	amd64	133	errno 133
+errno	amd64	134	errno 134
+errno	amd64	135	errno 135
+errno	amd64	136	errno 136
+errno	amd64	137	errno 137
+errno	amd64	138	errno 138
+errno	amd64	139	errno 139
+errno	amd64	140	errno 140
+errno	arm64	0	errno 0
+errno	arm64	1	operation not permitted
+errno	arm64	2	no such file or directory
+errno	arm64	3	no such process
+errno	arm64	4	interrupted system call
+errno	arm64	5	input/output error
+errno	arm64	6	no such device or address
+errno	arm64	7	argument list too long
+errno	arm64	8	exec format error
+errno	arm64	9	bad file descriptor
+errno	arm64	10	no child processes
+errno	arm64	11	resource temporarily unavailable
+errno	arm64	12	cannot allocate memory
+errno	arm64	13	permission denied
+errno	arm64	14	bad address
+errno	arm64	15	block device required
+errno	arm64	16	device or resource busy
+errno	arm64	17	file exists
+errno	arm64	18	invalid cross-device link
+errno	arm64	19	no such device
+errno	arm64	20	not a directory
+errno	arm64	21	is a directory
+errno	arm64	22	invalid argument
+errno	arm64	23	too many open files in system
+errno	arm64	24	too many open files
+errno	arm64	25	inappropriate ioctl for device
+errno	arm64	26	text file busy
+errno	arm64	27	file too large
+errno	arm64	28	no space left on device
+errno	arm64	29	illegal seek
+errno	arm64	30	read-only file system
+errno	arm64	31	too many links
+errno	arm64	32	broken pipe
+errno	arm64	33	numerical argument out of domain
+errno	arm64	34	numerical result out of range
+errno	arm64	35	resource deadlock avoided
+errno	arm64	36	file name too long
+errno	arm64	37	no locks available
+errno	arm64	38	function not implemented
+errno	arm64	39	directory not empty
+errno	arm64	40	too many levels of symbolic links
+errno	arm64	41	errno 41
+errno	arm64	42	no message of desired type
+errno	arm64	43	identifier removed
+errno	arm64	44	channel number out of range
+errno	arm64	45	level 2 not synchronized
+errno	arm64	46	level 3 halted
+errno	arm64	47	level 3 reset
+errno	arm64	48	link number out of range
+errno	arm64	49	protocol driver not attached
+errno	arm64	50	no CSI structure available
+errno	arm64	51	level 2 halted
+errno	arm64	52	invalid exchange
+errno	arm64	53	invalid request descriptor
+errno	arm64	54	exchange full
+errno	arm64	55	no anode
+errno	arm64	56	invalid request code
+errno	arm64	57	invalid slot
+errno	arm64	58	errno 58
+errno	arm64	59	bad font file format
+errno	arm64	60	device not a stream
+errno	arm64	61	no data available
+errno	arm64	62	timer expired
+errno	arm64	63	out of streams resources
+errno	arm64	64	machine is not on the network
+errno	arm64	65	package not installed
+errno	arm64	66	object is remote
+errno	arm64	67	link has been severed
+errno	arm64	68	advertise error
+errno	arm64	69	srmount error
+errno	arm64	70	communication error on send
+errno	arm64	71	protocol error
+errno	arm64	72	multihop attempted
+errno	arm64	73	RFS specific error
+errno	arm64	74	bad message
+errno	arm64	75	value too large for defined data type
+errno	arm64	76	name not unique on network
+errno	arm64	77	file descriptor in bad state
+errno	arm64	78	remote address changed
+errno	arm64	79	can not access a needed shared library
+errno	arm64	80	accessing a corrupted shared library
+errno	arm64	81	.lib section in a.out corrupted
+errno	arm64	82	attempting to link in too many shared libraries
+errno	arm64	83	cannot exec a shared library directly
+errno	arm64	84	invalid or incomplete multibyte or wide character
+errno	arm64	85	interrupted system call should be restarted
+errno	arm64	86	streams pipe error
+errno	arm64	87	too many users
+errno	arm64	88	socket operation on non-socket
+errno	arm64	89	destination address required
+errno	arm64	90	message too long
+errno	arm64	91	protocol wrong type for socket
+errno	arm64	92	protocol not available
+errno	arm64	93	protocol not supported
+errno	arm64	94	socket type not supported
+errno	arm64	95	operation not supported
+errno	arm64	96	protocol family not supported
+errno	arm64	97	address family not supported by protocol
+errno	arm64	98	address already in use
+errno	arm64	99	cannot assign requested address
+errno	arm64	100	network is down
+errno	arm64	101	network is unreachable
+errno	arm64	102	network dropped connection on reset
+errno	arm64	103	software caused connection abort
+errno	arm64	104	connection reset by peer
+errno	arm64	105	no buffer space available
+errno	arm64	106	transport endpoint is already connected
+errno	arm64	107	transport endpoint is not connected
+errno	arm64	108	cannot send after transport endpoint shutdown
+errno	arm64	109	too many references: cannot splice
+errno	arm64	110	connection timed out
+errno	arm64	111	connection refused
+errno	arm64	112	host is down
+errno	arm64	113	no route to host
+errno	arm64	114	operation already in progress
+errno	arm64	115	operation now in progress
+errno	arm64	116	stale file handle
+errno	arm64	117	structure needs cleaning
+errno	arm64	118	not a XENIX named type file
+errno	arm64	119	no XENIX semaphores available
+errno	arm64	120	is a named type file
+errno	arm64	121	remote I/O error
+errno	arm64	122	disk quota exceeded
+errno	arm64	123	no medium found
+errno	arm64	124	wrong medium type
+errno	arm64	125	operation canceled
+errno	arm64	126	required key not available
+errno	arm64	127	key has expired
+errno	arm64	128	key has been revoked
+errno	arm64	129	key was rejected by service
+errno	arm64	130	owner died
+errno	arm64	131	state not recoverable
+errno	arm64	132	operation not possible due to RF-kill
+errno	arm64	133	memory page has hardware error
+errno	arm64	134	errno 134
+errno	arm64	135	errno 135
+errno	arm64	136	errno 136
+errno	arm64	137	errno 137
+errno	arm64	138	errno 138
+errno	arm64	139	errno 139
+errno	arm64	140	errno 140

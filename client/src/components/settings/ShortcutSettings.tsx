@@ -6,6 +6,7 @@ import { useVoiceStore } from "../../stores/voiceStore";
 import { useOverlayShortcutStatus } from "../../hooks/useOverlayShortcut";
 import { shortcutContextLabels } from "../../utils/shortcutContextLabels";
 import { commandBinding, formatShortcut, isShortcutEnabled, shortcutRegistry, type ShortcutId } from "../../utils/shortcutRegistry";
+import { getDesktopApi } from "../../platform/desktop";
 
 export default function ShortcutSettings() {
   const { t } = useTranslation("common");
@@ -33,7 +34,7 @@ export default function ShortcutSettings() {
   }, [recording]);
   return <section aria-label={t("shortcutCustom")}>
     <h3>{t("shortcutCustom")}</h3><p>{t("shortcutDeviceHint")}</p>
-    {window.electronAPI?.setOverlayShortcut && <p>{t("shortcutOverlayHint")}</p>}
+    {getDesktopApi()?.setOverlayShortcut && <p>{t("shortcutOverlayHint")}</p>}
     {overlayFailed && <p role="alert">{t("shortcutOverlayFailed")}</p>}
     {recording && <p role="status">{t("shortcutRecording")}</p>}
     {error && <p role="alert">{t(error)}</p>}

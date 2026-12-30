@@ -14,6 +14,7 @@
   "backgroundPTTUnavailable": "Arka planda bas-konuş kaydedilemedi. Konuşmadan önce yeniden dene.",
   "voiceTextView": "Metin sohbetini aç",
   "voiceRoomView": "Ses görünümüne dön",
+  "voiceRoomControls": "Ses odası denetimleri",
   "clipRecordingStart": "Klip kaydet",
   "clipRecordingStop": "Kaydı durdur",
   "clipRecordingActive": "Yerel kayıt sürüyor · rıza vermeyen {{count}} katılımcı hariç",

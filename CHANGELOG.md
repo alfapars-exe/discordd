@@ -1,5 +1,21 @@
 # CHANGELOG — SECURE-CODING.md
 
+## 2.11.135 - 2026-12-29
+
+- Remove the decrypted copy of a deleted message from your devices: group messages as soon as they are deleted, and direct, group and channel messages that were deleted while a device was offline the next time it connects.
+- Remove a group's decrypted messages from your devices once the group itself is deleted; leaving a group still keeps them while it exists.
+- Fix "use default" in Settings > Privacy not clearing a server's own direct message choice, and a refused setting blocking the changes saved after it.
+- Fix the server hanging while it shuts down with voice updates still waiting.
+
+## 2.11.134 - 2026-12-25
+
+- Keep a screen share running for everyone when a viewer is moved to another voice channel, and when its quality is changed after a reconnect.
+- Keep the chosen frame rate and quality after an encryption key rotation instead of restarting the share with the wrong profile.
+- Keep a group DM screen share running through a reconnect and an encryption key rotation.
+- Show the update-ready notification once per version instead of every few minutes.
+- Fix automatic updates on Windows closing their own installer, which left the old version installed and offered the same update again.
+- Update desktop and client dependencies with published security advisories.
+
 ## 2.11.133 - 2026-11-25
 
 - Keep a screen share running through a voice reconnect and an encryption key rotation instead of stopping it; the share stays paused until encryption is re-admitted, then resumes on the same capture.

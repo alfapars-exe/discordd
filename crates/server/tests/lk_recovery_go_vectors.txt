@@ -1,0 +1,16 @@
+rec	resume ok	resuming+0 resume+0 resumed+0
+rec	resume	resuming+0 resume+0 join+0 join+300 join+1200 join+2700 join+4800 join+7500 join+10800 join+14700 join+19200 disconnected+0
+rec	full	restarting+0 join+0 join+0 join+300 join+1200 join+2700 join+4800 join+7500 join+10800 join+14700 join+19200 disconnected+0
+rec	full ok	restarting+0 join+0
+rec	resume fail ok	resuming+0 resume+0 join+0
+rec	resume full ok	resuming+0 resume+0 join+0
+rec	full fail fail ok	restarting+0 join+0 join+0 join+300
+rec	resume ok/resume ok	resuming+0 resume+0 resumed+0 resume+0 resumed+0
+rec	resume ok/full ok	resuming+0 resume+0 resumed+0 join+0
+rec	resume ok/full fail fail ok	resuming+0 resume+0 resumed+0 join+0 join+300 join+1200
+rec	full close	restarting+0 join+0 disconnected+0
+rec	full fail fail close	restarting+0 join+0 join+0 join+300 disconnected+1200
+rec	resume close	resuming+0 resume+0 disconnected+0
+rec	full leave	restarting+0 join+0 disconnected+0 disconnected+0
+rec	resume leave	resuming+0 resume+0 disconnected+0 disconnected+0
+rec	resume fail leave	resuming+0 resume+0 join+0 disconnected+0 disconnected+300

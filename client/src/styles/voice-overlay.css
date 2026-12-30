@@ -63,3 +63,31 @@ html:has(.voice-overlay-notification-action-surface), html:has(.voice-overlay-no
 .voice-widget-preview-widget[data-avatar-size="large"] .voice-overlay-avatar { width: 36px; height: 36px; flex-basis: 36px; font-size: 15px; }
 .voice-widget-preview-widget[data-avatar-size="large"] .voice-overlay-row { gap: 10px; height: 48px; padding: 6px 11px 6px 6px; }
 .voice-widget-preview-disabled { padding: 6px 8px; border-radius: 6px; background: rgba(12, 14, 20, .78); color: #f4f6fb; font-size: 12px; }
+/* ── Redesign skin for the in-game overlay and its settings preview ──
+   The overlay window gets no theme, so these are literal values from the
+   redesign palette. Electron sizes the overlay windows from fixed numbers,
+   so only colour, corners and shadows change here: no padding, height,
+   gap, border width or font changes. */
+.ui-redesign .voice-overlay-root[data-unlocked="true"] { outline-color: #3b82f6; }
+.ui-redesign .voice-overlay-row { border-radius: 10px; background: rgba(18, 18, 20, .72); color: #f4f4f5; }
+.ui-redesign .voice-overlay-row.speaking { background: rgba(26, 26, 30, .92); box-shadow: 0 0 0 2px #23a55a, 0 2px 12px rgba(0, 0, 0, .35); }
+.ui-redesign .voice-overlay-avatar { background: #3b82f6; }
+.ui-redesign .voice-overlay-widget[data-avatar-size="large"] .voice-overlay-row, .ui-redesign .voice-widget-preview-widget[data-avatar-size="large"] .voice-overlay-row { border-radius: 12px; }
+.ui-redesign .voice-overlay-row b { color: #f87171; }
+.ui-redesign :is(.voice-overlay-activity, .voice-overlay-notifications) { border-radius: 10px; background: rgba(26, 26, 30, .92); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .06); }
+.ui-redesign :is(.voice-overlay-activity-row span, .voice-overlay-activity-empty, .voice-overlay-notification-state) { color: #a1a1aa; }
+.ui-redesign .voice-overlay-notification-row { color: #e4e4e7; }
+.ui-redesign .voice-overlay-notification-dot { background: #3b82f6; }
+.ui-redesign :is(.voice-overlay-actions button, .voice-overlay-notification-action-surface button, .voice-overlay-open-inbox) { border-color: rgba(255, 255, 255, .14); background: #202024; }
+.ui-redesign .voice-overlay-actions button { border-radius: 8px; }
+.ui-redesign :is(.voice-overlay-notification-action-surface button, .voice-overlay-open-inbox) { border-radius: 6px; }
+.ui-redesign .voice-overlay-notification-action-surface button:hover, .ui-redesign .voice-overlay-actions button:hover:not(:disabled) { background: #2a2a2f; }
+.ui-redesign .voice-overlay-actions button[aria-pressed="true"] { background: #da373c; border-color: transparent; }
+.ui-redesign .voice-overlay-notification-action-surface button:focus-visible { outline-color: #60a5fa; }
+.ui-redesign :is(.voice-overlay-action-error, .voice-overlay-inbox-error, .voice-overlay-layout-error) { background: #da373c; }
+.ui-redesign .voice-overlay-pin { background: #202024; }
+/* chat panel and welcome strip carry inline colours; only their surface is overridden */
+.ui-redesign :is(.voice-overlay-chat, .voice-overlay-welcome) { border-radius: 10px !important; background: rgba(26, 26, 30, .94) !important; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .06); }
+.ui-redesign .voice-widget-preview-heading h3 { color: var(--t0); } /* had no colour and vanished in the light theme */
+.ui-redesign .voice-widget-preview-stage { border-radius: 10px; }
+.ui-redesign .voice-widget-preview-disabled { border-radius: 8px; background: rgba(18, 18, 20, .78); }

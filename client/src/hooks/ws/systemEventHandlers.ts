@@ -51,6 +51,7 @@ import type {
   UserStatus,
 } from "../../types";
 import type { WSHandlerContext } from "./types";
+import { tellDesktop } from "../../platform/desktop";
 
 /**
  * Whether we've completed a `ready` handshake at least once in this tab.
@@ -417,7 +418,7 @@ export async function handleSystemEvent(
       const quiet = manualStatus === "dnd" || manualStatus === "offline";
       playNotificationSound();
       if (!quiet) {
-        if (shouldFlashTaskbar()) void window.electronAPI?.flashFrame();
+        if (shouldFlashTaskbar()) void tellDesktop((api) => api.flashFrame());
         useToastStore.getState().addToast("info", i18n.t("inbox:friendRequestToast", { name }));
       }
       showNotification({
@@ -460,7 +461,7 @@ export async function handleSystemEvent(
       const auth = useAuthStore.getState();
       if (!previous && shouldCueStream(msg.d, getNotificationPreferences(), auth.user?.id, auth.manualStatus, document.hasFocus() && !document.hidden)) {
         playNotificationSound();
-        if (shouldFlashTaskbar()) void window.electronAPI?.flashFrame();
+        if (shouldFlashTaskbar()) void tellDesktop((api) => api.flashFrame());
         const name = msg.d.actor?.display_name || msg.d.actor?.username || i18n.t("common:directMessages");
         showNotification({ title: "HiChat", body: i18n.t("inbox:kind.streamStart", { name }), icon: msg.d.actor?.avatar_url, tag: msg.d.id, isStillEligible: () => {
           const latest = useNotificationStore.getState().items.find((item) => item.id === msg.d.id);
@@ -471,7 +472,7 @@ export async function handleSystemEvent(
       }
       if (!previous && shouldCueAnniversary(msg.d, getNotificationPreferences(), auth.user?.id, auth.manualStatus, document.hasFocus() && !document.hidden)) {
         playNotificationSound();
-        if (shouldFlashTaskbar()) void window.electronAPI?.flashFrame();
+        if (shouldFlashTaskbar()) void tellDesktop((api) => api.flashFrame());
         const name = msg.d.actor?.display_name || msg.d.actor?.username || i18n.t("common:directMessages");
         showNotification({ title: "HiChat", body: i18n.t("inbox:kind.friendAnniversary", { name, count: anniversaryYears(msg.d) }), icon: msg.d.actor?.avatar_url, tag: msg.d.id, isStillEligible: () => {
           const latest = useNotificationStore.getState().items.find((item) => item.id === msg.d.id);
@@ -482,7 +483,7 @@ export async function handleSystemEvent(
       }
       if (!previous && shouldCueReaction(msg.d, getNotificationPreferences(), auth.user?.id, auth.manualStatus, destination, document.hasFocus() && !document.hidden)) {
         playNotificationSound();
-        if (shouldFlashTaskbar()) void window.electronAPI?.flashFrame();
+        if (shouldFlashTaskbar()) void tellDesktop((api) => api.flashFrame());
         const name = msg.d.actor?.display_name || msg.d.actor?.username || i18n.t("common:directMessages");
         showNotification({ title: name, body: i18n.t("inbox:kind.reaction", { name, emoji: msg.d.payload.emoji }), icon: msg.d.actor?.avatar_url, tag: msg.d.id, isStillEligible: () => {
           const latest = useNotificationStore.getState().items.find((item) => item.id === msg.d.id);
@@ -511,7 +512,7 @@ export async function handleSystemEvent(
     // ─── P2P Calls ───
     case "p2p_call_initiate":
       useP2PCallStore.getState().handleCallInitiate(msg.d);
-      if (getNotificationPreferences().incomingCallSound && shouldFlashTaskbar()) window.electronAPI?.flashFrame();
+      if (getNotificationPreferences().incomingCallSound && shouldFlashTaskbar()) tellDesktop((api) => api.flashFrame());
       return true;
     case "p2p_call_accept":
       useP2PCallStore.getState().handleCallAccept(msg.d);

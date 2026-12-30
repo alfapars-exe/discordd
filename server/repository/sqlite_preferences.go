@@ -205,20 +205,23 @@ func (r *sqlitePreferencesRepo) Upsert(ctx context.Context, userID string, parti
 	// lose disjoint leaf updates from concurrent clients. Legacy device-local
 	// keys are removed from storage on the next write, even for an unrelated patch.
 	// A corrupt/non-object stored document fails instead of being silently reset.
+	// A null removes its key. The first row goes through json_patch too, so no
+	// null is stored; the merge therefore reads the patch, not excluded.data.
 	const merged = `json_remove(json_patch(
 		CASE WHEN json_type(user_preferences.data) = 'object'
 		THEN user_preferences.data ELSE json('invalid stored preferences') END,
-		excluded.data), '$.voice_settings.inputDevice', '$.voice_settings.outputDevice',
+		?), '$.voice_settings.inputDevice', '$.voice_settings.outputDevice',
 		'$.voice_settings.cameraDevice', '$.voice_settings.muteHotkeyGlobal')`
+	patch := string(filtered)
 	rows, err := r.db.QueryContext(ctx,
 		`INSERT INTO user_preferences (user_id, data, updated_at)
-		 VALUES (?, ?, CURRENT_TIMESTAMP)
+		 VALUES (?, json_patch('{}', ?), CURRENT_TIMESTAMP)
 		 ON CONFLICT(user_id) DO UPDATE SET
 		   data = `+merged+`,
 		   updated_at = CURRENT_TIMESTAMP
 		 WHERE length(CAST(`+merged+` AS BLOB)) <= ?
 		 RETURNING user_id, data, updated_at`,
-		userID, string(filtered), models.MaxPreferencesStoredBytes,
+		userID, patch, patch, patch, models.MaxPreferencesStoredBytes,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("upsert preferences: %w", err)

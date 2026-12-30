@@ -66,7 +66,7 @@ import { isScreenShareReconfiguring, LiveKitScreenShareUpdater } from "../webrtc
 import { parkedScreenShareAudio, parkScreenShare, takeParkedScreenShare } from "../webrtc/parkedScreenShare";
 import { captureAdmissionSuspended } from "../audio/microphoneAdmission";
 import {
-  isElectron,
+  isDesktopShell,
   isCapacitor,
   isMobileBrowser,
   canBrowserScreenShare,
@@ -252,7 +252,7 @@ type ShareBranch = "capacitor" | "electron-audio" | "browser";
 function computeShareBranch(): ShareBranch {
   if (isCapacitor()) return "capacitor";
   // The picker can change audio intent while video capture is pending.
-  if (isElectron()) return "electron-audio";
+  if (isDesktopShell()) return "electron-audio";
   return "browser";
 }
 
@@ -324,9 +324,12 @@ export function useScreenShareToggle(
     const settings = isMobileBrowser()
       ? { ...state, screenShareQuality: "720p", screenShareFps: 30 }
       : state;
-    const opts = resolveScreenSharePublishDefaults(settings, displayRef.current);
+    // A remounted owner has no metrics until they reload. Resolving "Max"/"native"
+    // without them would republish an adopted share at the wrong rate and size.
+    const display = displayRef.current ?? updater.display;
+    const opts = resolveScreenSharePublishDefaults(settings, display);
     return updater.update({ settings, publish: opts.screenSharePublish,
-      contentHint: opts.screenShareCapture.contentHint, display: displayRef.current }).then(applied => {
+      contentHint: opts.screenShareCapture.contentHint, display }).then(applied => {
         if (screenUpdaterRef.current === updater && !updater.active && useVoiceStore.getState().isStreaming) notifyServerStopped();
         return applied;
       });

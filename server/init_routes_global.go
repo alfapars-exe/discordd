@@ -160,6 +160,9 @@ func (d *routeDeps) registerDMRoutes() {
 	d.mux.Handle("POST /api/dms/channels/{channelId}/accept", d.auth(d.h.DM.AcceptRequest))
 	d.mux.Handle("POST /api/dms/channels/{channelId}/decline", d.auth(d.h.DM.DeclineRequest))
 
+	// Cached messages of every kind: ids alone, so no server is in the path
+	d.mux.Handle("POST /api/messages/deleted", d.auth(d.h.GroupDM.DeletedMessages))
+
 	// DM Messages
 	d.mux.Handle("GET /api/dms/{channelId}/messages", d.auth(d.h.DM.GetMessages))
 	d.mux.Handle("POST /api/dms/{channelId}/messages", d.auth(d.h.DM.SendMessage))
@@ -181,6 +184,7 @@ func (d *routeDeps) registerGroupDMRoutes() {
 	d.mux.Handle("PATCH /api/group-dms/{groupId}/settings", d.auth(d.h.GroupDM.SetMuted))
 	d.mux.Handle("GET /api/group-dms", d.auth(d.h.GroupDM.List))
 	d.mux.Handle("POST /api/group-dms", d.auth(d.h.GroupDM.Create))
+	d.mux.Handle("POST /api/group-dms/deleted", d.auth(d.h.GroupDM.Deleted))
 	d.mux.Handle("GET /api/group-dms/{groupId}/device-roster", d.auth(d.h.GroupDMDeviceRoster.Get))
 	d.mux.Handle("GET /api/group-dms/{groupId}", d.auth(d.h.GroupDM.Get))
 	d.mux.Handle("PATCH /api/group-dms/{groupId}", d.auth(d.h.GroupDM.Update))

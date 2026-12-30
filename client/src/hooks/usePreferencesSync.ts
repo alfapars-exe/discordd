@@ -30,7 +30,7 @@ export function usePreferencesSync() {
     };
     const unsubscribe = usePreferencesStore.subscribe((state, previous) => {
       if (state.syncStatus === "error" && previous.syncStatus !== "error") {
-        useToastStore.getState().addToast("warning", t("preferencesSync.error"), 6000);
+        useToastStore.getState().addToast("warning", t(state.syncError === "preferences_value_refused" ? "preferencesSync.refused" : "preferencesSync.error"), 6000);
       }
     });
     window.addEventListener("online", retry);

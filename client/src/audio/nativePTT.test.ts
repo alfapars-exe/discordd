@@ -2,7 +2,7 @@ import {afterEach,beforeEach,expect,it,vi}from "vitest";
 import {bindNativePTT}from "./nativePTT";
 import {publishAuthGenerationChange,publishAuthOwnerChange}from "../api/authSessionEvents";
 import {beginShortcutCapture}from "../stores/shortcutCaptureStore";
-vi.mock("../utils/constants",()=>({isElectron:()=>true}));
+vi.mock("../utils/constants",()=>({isElectron:()=>true,isDesktopShell:()=>true}));
 let listeners:Set<(signal:{leaseId:string;pressed:boolean})=>void>,acquire:ReturnType<typeof vi.fn>,release:ReturnType<typeof vi.fn>;
 const emit=(id:string,pressed:boolean)=>{for(const listener of [...listeners])listener({leaseId:id,pressed});};
 beforeEach(()=>{publishAuthOwnerChange("owner");publishAuthGenerationChange(1);listeners=new Set();acquire=vi.fn(async()=>"lease");release=vi.fn(async()=>{});window.electronAPI={acquirePTTLease:acquire,releasePTTLease:release,onPTTLeaseSignal:(cb:(signal:{leaseId:string;pressed:boolean})=>void)=>{listeners.add(cb);return()=>{listeners.delete(cb);};}} as unknown as Window["electronAPI"];});

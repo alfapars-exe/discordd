@@ -27,6 +27,26 @@ import { skipMusic, pauseMusic, resumeMusic, stopMusic, getMusicState, playMusic
 import { captureMusicScope } from "../../api/musicProtocol";
 import { retryMusicMutation, hasPendingMusicMutation, subscribeMusicRetries } from "../../api/music";
 import type { APIResponse, MusicTrack, MusicBotChannelState } from "../../types";
+import { SHELL_REDESIGN } from "../../utils/uiRedesign";
+
+/** Line icons for the redesigned shell; shipping builds keep the glyphs. */
+const ICON_PATHS = {
+  shuffle: <><path d="M16 3h5v5" /><path d="M4 20 21 3" /><path d="M21 16v5h-5" /><path d="m15 15 6 6" /><path d="M4 4l5 5" /></>,
+  repeat: <><path d="m17 2 4 4-4 4" /><path d="M3 11v-1a4 4 0 0 1 4-4h14" /><path d="m7 22-4-4 4-4" /><path d="M21 13v1a4 4 0 0 1-4 4H3" /></>,
+  repeatOne: <><path d="m17 2 4 4-4 4" /><path d="M3 11v-1a4 4 0 0 1 4-4h14" /><path d="m7 22-4-4 4-4" /><path d="M21 13v1a4 4 0 0 1-4 4H3" /><path d="M11 10h1v4" /></>,
+  play: <path d="M7 4.5v15l12-7.5z" fill="currentColor" />,
+  pause: <><rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" /><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" /></>,
+  skip: <><path d="M5 4.5v15l10-7.5z" fill="currentColor" /><path d="M19 5v14" /></>,
+  stop: <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />,
+  up: <path d="m6 15 6-6 6 6" />,
+  down: <path d="m6 9 6 6 6-6" />,
+  remove: <path d="M18 6 6 18M6 6l12 12" />,
+  note: <><path d="M9 18V5l12-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="16" r="3" /></>,
+};
+function glyph(name: keyof typeof ICON_PATHS, fallback: string) {
+  if (!SHELL_REDESIGN) return fallback;
+  return <svg className="music-bot-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{ICON_PATHS[name]}</svg>;
+}
 
 type MusicBotPanelProps = {
   channelId: string;
@@ -298,12 +318,12 @@ function MusicBotPanel({ channelId }: MusicBotPanelProps) {
                 <span className="music-bot-queue-title" title={q.title}>{q.title}</span>
                 <span className="music-bot-queue-dur">{formatDuration(q.duration_seconds)}</span>
                 {q.queue_item_id && state.revision !== undefined && <>
-                  <button className="music-bot-btn" disabled={pending || i === 0} aria-label={t("moveTrackUp", { title: q.title, position: i + 1, count: state.queue.length })} onClick={() => moveQueueItem(q.queue_item_id!, -1)}>↑</button>
-                  <button className="music-bot-btn" disabled={pending || i === state.queue.length - 1} aria-label={t("moveTrackDown", { title: q.title, position: i + 1, count: state.queue.length })} onClick={() => moveQueueItem(q.queue_item_id!, 1)}>↓</button>
+                  <button className="music-bot-btn" disabled={pending || i === 0} aria-label={t("moveTrackUp", { title: q.title, position: i + 1, count: state.queue.length })} onClick={() => moveQueueItem(q.queue_item_id!, -1)}>{glyph("up", "↑")}</button>
+                  <button className="music-bot-btn" disabled={pending || i === state.queue.length - 1} aria-label={t("moveTrackDown", { title: q.title, position: i + 1, count: state.queue.length })} onClick={() => moveQueueItem(q.queue_item_id!, 1)}>{glyph("down", "↓")}</button>
                 </>}
                 {q.queue_item_id && state.revision !== undefined && <button className="music-bot-btn" disabled={pending}
                   aria-label={t("removeTrack", { title: q.title, position: i + 1, count: state.queue.length })}
-                  onClick={() => void mutateQueue(() => removeMusicQueueItem(serverId, channelId, q.queue_item_id!, state.revision!))}>×</button>}
+                  onClick={() => void mutateQueue(() => removeMusicQueueItem(serverId, channelId, q.queue_item_id!, state.revision!))}>{glyph("remove", "×")}</button>}
               </li>
             ))}
           </ul>
@@ -319,8 +339,8 @@ function MusicBotPanel({ channelId }: MusicBotPanelProps) {
       <strong>{t("restoredTitle")}</strong>
       <p>{t("restoredDescription", { count: state.queue.length })}</p>
       {queueView}
-      <button className="music-bot-btn" disabled={pending} onClick={() => controlRestored(restoreMusicSession)} aria-label={t("restorePlayback")}>▶</button>
-      <button className="music-bot-btn music-bot-btn-danger" disabled={pending} onClick={() => controlRestored(stopMusic)} aria-label={t("stop")}>⏹</button>
+      <button className="music-bot-btn" disabled={pending} onClick={() => controlRestored(restoreMusicSession)} aria-label={t("restorePlayback")}>{glyph("play", "▶")}</button>
+      <button className="music-bot-btn music-bot-btn-danger" disabled={pending} onClick={() => controlRestored(stopMusic)} aria-label={t("stop")}>{glyph("stop", "⏹")}</button>
     </div>;
   }
   if (!state?.is_active || !state.current_track || state.server_id !== serverId) {
@@ -358,15 +378,16 @@ function MusicBotPanel({ channelId }: MusicBotPanelProps) {
       {searchBox}
       {statusMessage}
       <div className="music-bot-now">
-        {track.thumbnail && (
+        {track.thumbnail ? (
           <img src={track.thumbnail} alt="" className="music-bot-thumb" loading="lazy" />
-        )}
+        ) : SHELL_REDESIGN && <span className="music-bot-thumb music-bot-thumb-icon" aria-hidden="true">{glyph("note", "")}</span>}
         <div className="music-bot-now-meta">
           <div className="music-bot-now-label">{t(is_paused ? "paused" : state.started_at ? "nowPlaying" : "buffering")}</div>
           <div className="music-bot-title" title={track.title}>{track.title}</div>
           {track.artist && <div className="music-bot-artist">{track.artist}</div>}
           {total > 0 ? <input
             className="music-bot-progress music-bot-seek"
+            style={SHELL_REDESIGN ? { "--music-pct": `${pct}%` } as React.CSSProperties : undefined}
             type="range"
             min={0}
             max={Math.max(0, total - 1)}
@@ -414,25 +435,25 @@ function MusicBotPanel({ channelId }: MusicBotPanelProps) {
             title={t("shuffle")}
             aria-label={t("shuffle")}
           >
-            🔀
+            {glyph("shuffle", "🔀")}
           </button>
           <button
-            className="music-bot-btn"
+            className={SHELL_REDESIGN && repeatMode !== "off" ? "music-bot-btn is-on" : "music-bot-btn"}
             onClick={() => void mutateQueue(() => setMusicRepeatMode(serverId, channelId, nextRepeatMode))}
             disabled={pending}
             title={t(`repeat_${repeatMode}`)}
             aria-label={t(`repeat_${repeatMode}`)}
           >
-            {repeatMode === "one" ? "🔂" : "🔁"}
+            {repeatMode === "one" ? glyph("repeatOne", "🔂") : glyph("repeat", "🔁")}
           </button>
           <button
-            className="music-bot-btn"
+            className={SHELL_REDESIGN ? "music-bot-btn music-bot-btn-primary" : "music-bot-btn"}
             onClick={() => void control(is_paused ? resumeMusic : pauseMusic)}
             disabled={pending}
             title={is_paused ? t("resume") : t("pause")}
             aria-label={is_paused ? t("resume") : t("pause")}
           >
-            {is_paused ? "▶" : "⏸"}
+            {is_paused ? glyph("play", "▶") : glyph("pause", "⏸")}
           </button>
           <button
             className="music-bot-btn"
@@ -441,7 +462,7 @@ function MusicBotPanel({ channelId }: MusicBotPanelProps) {
             title={t("skip")}
             aria-label={t("skip")}
           >
-            ⏭
+            {glyph("skip", "⏭")}
           </button>
           <button
             className="music-bot-btn music-bot-btn-danger"
@@ -450,7 +471,7 @@ function MusicBotPanel({ channelId }: MusicBotPanelProps) {
             title={t("stop")}
             aria-label={t("stop")}
           >
-            ⏹
+            {glyph("stop", "⏹")}
           </button>
         </div>
       </div>

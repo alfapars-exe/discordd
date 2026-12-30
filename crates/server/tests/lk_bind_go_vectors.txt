@@ -1,0 +1,7 @@
+unbound	<nil>	0
+bound	<nil>	1	1001	109	true	new
+bound-again	<nil>	1	1001	109	true	next
+after-unbind	<nil>	0
+rebound	<nil>	1	1001	111	true	new
+rebound-again	<nil>	1	1001	111	true	next
+closed-pipe	io: read/write on closed pipe	0

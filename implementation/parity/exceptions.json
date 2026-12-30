@@ -1,0 +1,4 @@
+{
+  "note": "Baseline surfaces that are allowed to be missing. Each entry: { \"<kind>:<name>\": { \"movedTo\": \"...\" } } or { \"retired\": \"reason\", \"approvedBy\": \"maintainer\" }.",
+  "entries": {}
+}

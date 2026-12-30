@@ -9,6 +9,7 @@
  * This component only renders visuals — mount/unmount won't affect the connection.
  */
 
+import type { ReactNode } from "react";
 import { useMaybeRoomContext } from "@livekit/components-react";
 import { useVoiceStore } from "../../stores/voiceStore";
 import { useTranslation } from "react-i18next";
@@ -18,7 +19,8 @@ import ScreenShareView from "./ScreenShareView";
 import CameraView from "./CameraView";
 import ConsentClipRecorder from "./ConsentClipRecorder";
 
-function VoiceRoom() {
+/** `controls`: optional in-room control bar (redesigned shell only). */
+function VoiceRoom({ controls }: { controls?: ReactNode } = {}) {
   const { t } = useTranslation("voice");
   const livekitUrl = useVoiceStore((s) => s.livekitUrl);
   const livekitToken = useVoiceStore((s) => s.livekitToken);
@@ -44,6 +46,7 @@ function VoiceRoom() {
       <ConsentClipRecorder />
       <ScreenShareView />
       <CameraView />
+      {controls}
       <VoiceParticipantGrid />
     </div>
   );

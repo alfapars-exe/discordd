@@ -4,6 +4,7 @@
  */
 
 import { Capacitor } from "@capacitor/core";
+import { getDesktopApi, isTauriShell } from "../platform/desktop";
 
 // Single-server deployment: keep the TAYFA server as the only selectable
 // server until multi-server creation is intentionally enabled again.
@@ -11,12 +12,18 @@ export const ALLOW_SERVER_CREATION = false;
 
 // ─── Platform Detection ───
 
+/** Detects if the app is running inside a desktop shell, whichever one it is. */
+export function isDesktopShell(): boolean {
+  return !!getDesktopApi();
+}
+
 /**
- * Detects if the app is running inside an Electron desktop shell.
- * Electron preload script injects window.electronAPI via contextBridge.
+ * Detects the Electron shell itself, not the Tauri one. Only for naming the
+ * platform in logs; anything a desktop shell provides, its app:// API proxy
+ * included, belongs under isDesktopShell().
  */
 export function isElectron(): boolean {
-  return typeof window !== "undefined" && !!window.electronAPI;
+  return isDesktopShell() && !isTauriShell();
 }
 
 /**
@@ -35,16 +42,16 @@ export function getCapacitorPlatform(): string {
 }
 
 /**
- * Detects if the app is running in any native shell (Electron or Capacitor).
+ * Detects if the app is running in any native shell (desktop or Capacitor).
  * These environments need absolute server URLs (no Vite proxy).
  */
 export function isNativeApp(): boolean {
-  return isElectron() || isCapacitor();
+  return isDesktopShell() || isCapacitor();
 }
 
 /**
  * True when the page itself was served from the packaged app:// scheme
- * (the production Electron shell). The Vite-dev Electron shell loads from
+ * (a packaged desktop shell). The Vite-dev Electron shell loads from
  * http://localhost:3030 and returns false. apiClient uses this to decide
  * whether the same-origin main-process API proxy is available — the proxy
  * URL (app://hichat/api/...) only resolves when the page origin is app://.
@@ -55,7 +62,7 @@ export function isAppProtocolPage(): boolean {
 
 /**
  * Detects a *mobile browser* — Android Chrome, iOS Safari, Samsung Internet, etc.
- * Specifically: NOT Electron, NOT Capacitor, but a phone-class touch device.
+ * Specifically: NOT a desktop shell, NOT Capacitor, but a phone-class touch device.
  * Used by useScreenShareToggle to clamp resolution constraints (no 1440p on a
  * pixel-limited phone) and by layout code to differentiate from desktop browsers
  * where the existing flow already worked.
@@ -65,7 +72,7 @@ export function isAppProtocolPage(): boolean {
  * stylus or a Windows touchscreen at 1080p doesn't need the mobile clamp.
  */
 export function isMobileBrowser(): boolean {
-  if (isElectron() || isCapacitor()) return false;
+  if (isDesktopShell() || isCapacitor()) return false;
   if (typeof navigator === "undefined") return false;
   return /Android|iPhone|iPad|iPod|Mobile/.test(navigator.userAgent);
 }
@@ -163,8 +170,9 @@ export function publicAsset(filename: string): string {
  * In Electron file:// context, navigator.clipboard doesn't work.
  */
 export async function copyToClipboard(text: string): Promise<void> {
-  if (isElectron() && window.electronAPI?.writeClipboard) {
-    await window.electronAPI.writeClipboard(text);
+  const api = getDesktopApi();
+  if (api?.writeClipboard) {
+    await api.writeClipboard(text);
     return;
   }
 

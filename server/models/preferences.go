@@ -34,7 +34,8 @@ const MaxPreferencesPatchBytes = 64 * 1024
 const MaxPreferencesStoredBytes = 256 * 1024
 
 // Validate checks the complete patch before json_patch can merge it. Null is
-// deliberately not a deletion operation. gif_favorites is the only array field.
+// accepted only inside privacy.serverDMOverrides, where it removes that server's
+// entry; anywhere else it is refused. gif_favorites is the only array field.
 func (r *UpdatePreferencesRequest) Validate() error {
 	if len(r.Data) == 0 || len(r.Data) > MaxPreferencesPatchBytes {
 		return fmt.Errorf("data is required")
@@ -55,6 +56,10 @@ func (r *UpdatePreferencesRequest) Validate() error {
 type preferenceValidator func(any) bool
 
 func preferenceBool(v any) bool { _, ok := v.(bool); return ok }
+
+// preferenceBoolOrRemoval also takes null, which the merge turns into the
+// removal of the key. It is never stored.
+func preferenceBoolOrRemoval(v any) bool { return v == nil || preferenceBool(v) }
 func preferenceString(max int) preferenceValidator {
 	return func(v any) bool { s, ok := v.(string); return ok && utf8.RuneCountInString(s) <= max }
 }
@@ -196,7 +201,7 @@ var preferenceNamespaces = map[string]preferenceValidator{
 		"spamFilter":                 preferenceEnum("all", "nonfriends", "off"),
 		"spamRestoredMessages":       preferenceMap(1024, preferenceString(64)),
 		"serverDMDefault":            preferenceBool,
-		"serverDMOverrides":          preferenceMap(1024, preferenceBool),
+		"serverDMOverrides":          preferenceMap(1024, preferenceBoolOrRemoval),
 		"sensitiveMedia": preferenceObject(map[string]preferenceValidator{
 			"friendDMs": preferenceEnum("show", "blur", "block"),
 			"otherDMs":  preferenceEnum("show", "blur", "block"),

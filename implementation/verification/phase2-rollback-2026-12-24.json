@@ -1,0 +1,43 @@
+{
+ "order": "go > rust > go",
+ "report": [
+  {
+   "writes": "1-go",
+   "count": 63
+  },
+  {
+   "takeover": "go > rust",
+   "startMs": 1522,
+   "answersCompared": 175,
+   "different": 0,
+   "notOk": [],
+   "sessionsAccepted": 5,
+   "mfaLogins": 1
+  },
+  {
+   "writes": "2-rust",
+   "count": 65
+  },
+  {
+   "takeover": "rust > go",
+   "startMs": 2033,
+   "answersCompared": 197,
+   "different": 0,
+   "notOk": [],
+   "sessionsAccepted": 7,
+   "mfaLogins": 2
+  },
+  {
+   "writes": "3-go",
+   "count": 65
+  },
+  {
+   "tablesWithRows": 58,
+   "tablesEmpty": "account_asset_cleanup account_email_tokens account_lifecycle application_actions application_game_grants application_game_identities application_installations application_invocations application_manifests application_transfer_requests badges channel_entrance_disabled channel_group_sessions channel_message_notification_jobs channel_send_operations channel_sender_key_envelopes data_export_archive_reservations dm_attachments dm_send_receipts email_campaigns email_delivery_attempts email_delivery_jobs email_unsubscribe_tokens feedback_attachments feedback_replies friendship_anniversary_deliveries group_dm_attachments group_dm_send_operations link_previews livekit_monthly_usage member_timeouts music_control_heads music_operation_receipts music_sessions password_reset_tokens private_media_labels report_attachments runtime_telemetry schema_migrations server_entrance_mutes server_entrance_settings server_event_deliveries soundboard_sounds spam_inbox stream_start_deliveries user_badges user_cosmetic_plain_servers user_cosmetics user_dm_settings user_entrance_selection user_entrance_sounds user_equipped voice_usage_credits",
+   "finalReads": 219,
+   "exit": 0,
+   "errorsLogged": []
+  }
+ ],
+ "failures": []
+}

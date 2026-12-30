@@ -5,6 +5,7 @@ import { useVoiceStore } from "../stores/voiceStore";
 import { useUIStore } from "../stores/uiStore";
 import { getLiveOverlayNotificationItems } from "../utils/overlayNotificationAccess";
 import i18n from "../i18n";
+import { getDesktopApi } from "../platform/desktop";
 
 /** Generic inbox entry only; never trusts a native notification target or marks a row read. */
 export function useOverlayNotificationActions(connected: boolean, hasVisibleNotifications: boolean) {
@@ -23,14 +24,14 @@ export function useOverlayNotificationActions(connected: boolean, hasVisibleNoti
         && !voice.voiceOverlayCompatibility && voice.voiceOverlayEnabled && voice.voiceOverlayNotifications && voice.voiceOverlayNotificationActions
         && getLiveOverlayNotificationItems().length > 0;
     };
-    const unsubscribe = window.electronAPI?.onOverlayOpenInbox?.((value) => {
+    const unsubscribe = getDesktopApi()?.onOverlayOpenInbox?.((value) => {
       if (busy || value.session !== session || !current()) return;
       busy = true;
       void (async () => {
         try {
           // Native confirmation consumes a fresh exact-hit intent and focuses only
           // after this main-renderer account check. Recheck again across the await.
-          if (await window.electronAPI?.confirmOverlayOpenInbox?.(session) !== true || !current()) return;
+          if (await getDesktopApi()?.confirmOverlayOpenInbox?.(session) !== true || !current()) return;
           useUIStore.getState().navigate({ type: "inbox", channelId: "inbox", label: i18n.t("common:inbox") });
         } finally { busy = false; }
       })().catch(() => undefined);

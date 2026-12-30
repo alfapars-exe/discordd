@@ -16,9 +16,10 @@
  */
 
 import { apiClient } from "./client";
-import { isElectron, isCapacitor } from "../utils/constants";
+import { isDesktopShell, isElectron, isCapacitor } from "../utils/constants";
 import { pushDiagnostic } from "./diagnosticBuffer";
 import { usePreferencesStore } from "../stores/preferencesStore";
+import { getDesktopApi, isTauriShell } from "../platform/desktop";
 
 type LogLevel = "info" | "warn" | "error";
 
@@ -39,11 +40,12 @@ let commonMetadataCache: Record<string, string> | null = null;
 let electronVersionPromise: Promise<string | null> | null = null;
 
 function getElectronVersion(): Promise<string | null> {
-  if (!isElectron() || !window.electronAPI?.getVersion) {
+  const api = getDesktopApi();
+  if (!isDesktopShell() || !api?.getVersion) {
     return Promise.resolve(null);
   }
   if (!electronVersionPromise) {
-    electronVersionPromise = window.electronAPI
+    electronVersionPromise = api
       .getVersion()
       .catch(() => null);
   }
@@ -51,6 +53,8 @@ function getElectronVersion(): Promise<string | null> {
 }
 
 function getPlatform(): string {
+  // The Tauri shell exists for Windows only.
+  if (isTauriShell()) return "tauri-win";
   if (isElectron()) {
     // The userAgent in Electron contains "Electron/X.Y.Z" — sufficient for
     // breakdown by Electron version. OS family is inferred server-side from
@@ -160,8 +164,9 @@ export async function logToServer(
   // file via IPC; web/Capacitor → in-memory ring. Event-specific metadata only;
   // the env fingerprint lives in the diagnostic log's session_start row.
   try {
-    if (isElectron() && window.electronAPI?.appendDiagnostic) {
-      window.electronAPI.appendDiagnostic({ level, msg: message, meta: metadata });
+    const api = getDesktopApi();
+    if (isDesktopShell() && api?.appendDiagnostic) {
+      api.appendDiagnostic({ level, msg: message, meta: metadata });
     } else {
       pushDiagnostic({ ts: new Date().toISOString(), level, msg: message, meta: metadata });
     }

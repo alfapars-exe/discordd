@@ -94,7 +94,9 @@ import { useNavigationHistory } from "../../hooks/useNavigationHistory";
 import ShellV2 from "./ShellV2";
 import MessageDeepLinkHandler from "./MessageDeepLinkHandler";
 import { useVoiceChannelTransition } from "./useVoiceChannelTransition";
+import { useDeletedGroupCleanup } from "../../hooks/useDeletedGroupCleanup";
 import "../../styles/voice-overlay.css";
+import { getDesktopApi } from "../../platform/desktop";
 
 function AppLayout() {
   const settingsOpen = useSettingsStore(state => state.isOpen);
@@ -103,6 +105,7 @@ function AppLayout() {
   const { sendTyping, sendDMTyping, sendPresenceUpdate, sendVoiceJoin, sendVoiceLeave, sendVoiceStateUpdate, sendWS, connectionStatus, reconnectAttempt } =
     useWebSocket();
   useThreadReconnectRefresh(connectionStatus === "connected");
+  useDeletedGroupCleanup(connectionStatus === "connected");
   const overlayNotificationDurationMs = useAccessibilityStore(s => s.notificationDuration * 1000);
   const overlayGoLive = useVoiceStore(s => s.voiceOverlayGoLive);
   const goLiveSession = useOverlayGoLiveStore(s => s.session);
@@ -150,7 +153,8 @@ function AppLayout() {
   const awaitOverlayPolicy = useCallback(() => overlayPolicyAck.current, []);
   useEffect(() => {
     overlayPolicyAck.current = Promise.resolve(false);
-    if (!window.electronAPI?.sendVoiceOverlaySnapshot) return;
+    const desktopApi = getDesktopApi();
+    if (!desktopApi?.sendVoiceOverlaySnapshot) return;
     const currentScope = getAuthSessionSnapshot();
     if (!overlayRenderOwner || currentScope.ownerId !== overlayRenderOwner || currentScope.generation !== overlayRenderGeneration) return;
     // Match the bounded native IPC contract even in large voice channels.
@@ -160,7 +164,7 @@ function AppLayout() {
     }));
     const notificationActions = { voiceOverlayNotificationActions: overlayNotificationActions, notificationReplyIds, ...(notificationReplySession ? { notificationReplySession } : {}), ...(notificationActionSession ? { notificationActionSession } : {}) };
     const chatSnapshot = { voiceOverlayChat: overlayChatEnabled, ...(overlayChatEnabled ? { ...overlayChat, voiceOverlayChatActions: overlayChatActions, ...(chatActionSession ? { chatActionSession } : {}), voiceOverlayChatCompose: overlayChatCompose, ...(chatComposeSession ? { chatComposeSession, chatComposeLabel } : {}) } : {}) };
-    const acknowledgement = window.electronAPI.sendVoiceOverlaySnapshot({ voiceOverlayGameActivityNotifications: overlayGameActivityNotifications, voiceOverlayNowPlayingNotifications: overlayNowPlayingNotifications, gameActivityNotices: getLiveOverlayGameNotices(), enabled: overlayEnabled, voiceOverlayWelcome: overlayWelcome, voiceOverlayGoLive: overlayGoLive, goLiveEligible, ...(goLiveEligible && goLiveSession ? { goLiveSession } : {}), overlayNotificationDurationMs, ...chatSnapshot, voiceOverlayMode: overlayMode, voiceOverlayPinned: overlayPinned, voiceOverlayActivity: overlayActivityEnabled, voiceOverlayVideo:overlayVideo,voiceOverlayStreams:overlayStreams,mediaHeight:overlayVideo||overlayStreams?320:0, activities: overlayActivityEnabled ? overlayActivities : [], voiceOverlayNotifications: overlayNotificationsEnabled, ...(overlayNotificationsEnabled ? { notifications: overlayNotifications, notificationStatus, ...notificationActions } : {}), voiceOverlayQuickActions: overlayQuickActions, voiceOverlayClickableActions: overlayClickableActions, voiceOverlayCompatibility: overlayCompatibility, ...(getOverlayVoiceSession() ? { voiceActionSession: getOverlayVoiceSession() } : {}), selfMuted: overlaySelfMuted, selfDeafened: overlaySelfDeafened, participants, speakingOpacity: overlaySpeakingOpacity, idleOpacity: overlayIdleOpacity, scale: overlayScale, position: overlayPosition, speakingOnly: overlaySpeakingOnly, voiceOverlayAvatarSize: overlayAvatarSize, voiceOverlayNameDisplay: overlayNameDisplay, voiceOverlayMaxParticipants: overlayMaxParticipants });
+    const acknowledgement = desktopApi.sendVoiceOverlaySnapshot({ voiceOverlayGameActivityNotifications: overlayGameActivityNotifications, voiceOverlayNowPlayingNotifications: overlayNowPlayingNotifications, gameActivityNotices: getLiveOverlayGameNotices(), enabled: overlayEnabled, voiceOverlayWelcome: overlayWelcome, voiceOverlayGoLive: overlayGoLive, goLiveEligible, ...(goLiveEligible && goLiveSession ? { goLiveSession } : {}), overlayNotificationDurationMs, ...chatSnapshot, voiceOverlayMode: overlayMode, voiceOverlayPinned: overlayPinned, voiceOverlayActivity: overlayActivityEnabled, voiceOverlayVideo:overlayVideo,voiceOverlayStreams:overlayStreams,mediaHeight:overlayVideo||overlayStreams?320:0, activities: overlayActivityEnabled ? overlayActivities : [], voiceOverlayNotifications: overlayNotificationsEnabled, ...(overlayNotificationsEnabled ? { notifications: overlayNotifications, notificationStatus, ...notificationActions } : {}), voiceOverlayQuickActions: overlayQuickActions, voiceOverlayClickableActions: overlayClickableActions, voiceOverlayCompatibility: overlayCompatibility, ...(getOverlayVoiceSession() ? { voiceActionSession: getOverlayVoiceSession() } : {}), selfMuted: overlaySelfMuted, selfDeafened: overlaySelfDeafened, participants, speakingOpacity: overlaySpeakingOpacity, idleOpacity: overlayIdleOpacity, scale: overlayScale, position: overlayPosition, speakingOnly: overlaySpeakingOnly, voiceOverlayAvatarSize: overlayAvatarSize, voiceOverlayNameDisplay: overlayNameDisplay, voiceOverlayMaxParticipants: overlayMaxParticipants });
     overlayPolicyAck.current = Promise.resolve(acknowledgement).then(value => value === true, () => false);
   }, [overlayGameNotices, overlayGameActivityNotifications, overlayNowPlayingNotifications, overlayRenderOwner, overlayRenderGeneration, overlayWelcome, overlayGoLive, goLiveEligible, goLiveSession, overlayNotificationDurationMs, overlayEnabled, overlayChatEnabled, overlayChat, overlayChatActions, chatActionSession, overlayChatCompose, chatComposeSession, chatComposeLabel, overlayMode, overlayPinned, overlayActivityEnabled, overlayVideo,overlayStreams,overlayActivities, overlayNotificationsEnabled, overlayNotificationActions, overlayNotifications, notificationStatus, notificationActionSession, notificationReplySession, notificationReplyIds, overlayQuickActions, overlayClickableActions, overlayCompatibility, overlaySelfMuted, overlaySelfDeafened, overlayJoinGeneration, overlaySpeakingOpacity, overlayIdleOpacity, overlayScale, overlayPosition, overlaySpeakingOnly, overlayAvatarSize, overlayNameDisplay, overlayMaxParticipants, voiceStates, overlayChannelId, activeSpeakers]);
   // Project native compatibility before configuring the chord. This prevents

@@ -1,0 +1,80 @@
+[package]
+name = "hichat-server"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "HiChat server, Rust port (Phase 2). Not yet a replacement for server/ (Go)."
+
+[[bin]]
+name = "hichat-server"
+path = "src/main.rs"
+
+# The music publisher against a real LiveKit, for the comparisons with the
+# Go bot in parity-notes/music.md. Dev only: it is built with
+# `--features dev-examples` and by nothing else.
+[[example]]
+name = "lk-join"
+path = "examples/lk-join.rs"
+required-features = ["dev-examples"]
+
+[features]
+dev-examples = []
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "fs", "io-util"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+hmac = "0.13"
+sha2 = "0.11"
+base64 = "0.23"
+uuid = { version = "1.29", features = ["v4"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+# Already in the tree through tokio; named for the keep-alive probes net.Dialer sets.
+socket2 = { version = "0.6", features = ["all"] }
+# Already in the tree through axum; named for hyper::ext::ReasonPhrase.
+hyper = { version = "1", default-features = false, features = ["http1"] }
+subtle = "2"
+getrandom = "0.4"
+aes-gcm = "0.11"
+hkdf = "0.13"
+sha1 = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+webpki-roots = "1"
+# Already in the tree through webrtc; named for the CAs of sslrootcert.
+x509-parser = "0.18"
+regex = { version = "1.13", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+flate2 = "1.1"
+idna = "1.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Music bot audio: a pure-Rust LiveKit publisher (plan-v2 section 15.2).
+# Exact pins: webrtc-rs is pre-1.0 and its API moves between minor versions.
+# webrtc's default features (runtime-tokio, crypto-ring) stay on; turn-tls
+# gives `turns:` ICE servers as pion has them.
+webrtc = { version = "=0.21.5", features = ["turn-tls"] }
+# Named for MediaEngine, SettingEngine, interceptor and RTCP types;
+# crypto-ring and turn-tls arrive through webrtc.
+rtc = { version = "=0.21.5", default-features = false }
+async-trait = "0.1"
+# Already in the tree through webrtc-rs, whose lines music/lk/logs.rs writes.
+log = { version = "0.4", features = ["std"] }
+# Default features include aws_lc_rs: they must stay off (licence gate).
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+hex = "0.4"
+# The paused clock (tokio::time::pause) for tests that measure deadlines.
+tokio = { version = "1.54", features = ["test-util"] }
+# A WebSocket server for the publisher's tests; in the tree through axum.
+tokio-tungstenite = { version = "0.29", default-features = false }
+
+# Upstream's source plus a few marked lines: vendor/README.md.
+[patch.crates-io]
+sqlx-core = { path = "vendor/sqlx-core" }
+sqlx-postgres = { path = "vendor/sqlx-postgres" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

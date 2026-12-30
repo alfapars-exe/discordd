@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:tauri-adapter": "node scripts/build-tauri-adapter.mjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "test": "vitest run",
@@ -59,9 +60,7 @@
       "react": "$react",
       "react-dom": "$react-dom"
     },
-    "@capacitor/cli": {
-      "tar": "^8.1.12"
-    }
+    "tar": "^8.1.12"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.6.0",

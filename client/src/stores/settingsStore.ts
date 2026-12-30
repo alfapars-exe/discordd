@@ -8,7 +8,7 @@
 
 import { completePreferenceMutation } from "./preferenceMutation";
 import { create } from "zustand";
-import { type ThemeId, DEFAULT_THEME, THEMES, applyTheme } from "../styles/themes";
+import { type ThemeId, DEFAULT_THEME, applyTheme, isOfferedTheme } from "../styles/themes";
 import { usePreferencesStore } from "./preferencesStore";
 import { capturePreferenceScope } from "./preferenceScope";
 import { useServerStore } from "./serverStore";
@@ -32,6 +32,7 @@ import {
   type AvatarAnimationMode,
   type AppearancePreferences
 } from "./appearancePreferences";
+import { getDesktopApi, tellDesktop } from "../platform/desktop";
 export { UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_STEP, type AvatarAnimationMode, type AppearancePreferences } from "./appearancePreferences";
 
 const THEME_STORAGE_KEY = "mqvi_theme";
@@ -75,7 +76,7 @@ export function scaleFromPosition(
 function loadPersistedTheme(): ThemeId {
   try {
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
-    if (stored && stored in THEMES) {
+    if (stored && isOfferedTheme(stored)) {
       return stored as ThemeId;
     }
   } catch {
@@ -453,8 +454,9 @@ export const useSettingsStore = create<SettingsState>((set) => ({
       /* localStorage full or inaccessible */
     }
     // Sync to Electron app settings (requires restart to take effect)
-    if (window.electronAPI?.setAppSetting) {
-      window.electronAPI.setAppSetting("transparentBackground", enabled);
+    const api = getDesktopApi();
+    if (api?.setAppSetting) {
+      tellDesktop((shell) => shell.setAppSetting("transparentBackground", enabled));
     }
     // Keep the account's wallpaper choice intact; the renderer applies this
     // device-local override, including after server hydration/account switches.
@@ -534,7 +536,7 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   setPendingWallpaperPreviewUrl: (url) => set({ pendingWallpaperPreviewUrl: url }),
 
   applyFromServer: (themeId: string) => {
-    if (themeId in THEMES) {
+    if (isOfferedTheme(themeId)) {
       const id = themeId as ThemeId;
       applyTheme(id);
       try {

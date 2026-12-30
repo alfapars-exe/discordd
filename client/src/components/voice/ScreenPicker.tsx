@@ -9,6 +9,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useVoiceStore } from "../../stores/voiceStore";
+import { getDesktopApi } from "../../platform/desktop";
 
 interface PickerSource {
   id: string;
@@ -78,7 +79,7 @@ function ScreenPicker() {
   const setScreenShareAudio = useVoiceStore((s) => s.setScreenShareAudio);
 
   useEffect(() => {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api) return;
 
     const stopShow = api.onShowScreenPicker((incoming) => {
@@ -108,18 +109,18 @@ function ScreenPicker() {
   }, []);
 
   const handleSelect = useCallback((sourceId: string) => {
-    window.electronAPI?.sendScreenPickerResult(sourceId);
+    getDesktopApi()?.sendScreenPickerResult(sourceId);
     setSources(null);
   }, []);
 
   const handleCancel = useCallback(() => {
-    window.electronAPI?.sendScreenPickerResult(null);
+    getDesktopApi()?.sendScreenPickerResult(null);
     setSources(null);
   }, []);
 
   const handleRefresh = useCallback(() => {
     setIsRefreshing(true);
-    window.electronAPI?.refreshScreenPickerSources?.();
+    getDesktopApi()?.refreshScreenPickerSources?.();
   }, []);
 
   const dialogRef = useRef<HTMLDialogElement>(null);

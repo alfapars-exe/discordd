@@ -6,6 +6,8 @@
  */
 
 import { UI_SHELL_V2 } from "../utils/uiShell";
+import { UI_REDESIGN } from "../utils/uiRedesign";
+import { graphiteColors, graphiteSwatches, redesignMidnightColors, redesignMidnightSwatches } from "../ui/tokens";
 
 export type ThemeId =
   | "ocean"
@@ -18,7 +20,8 @@ export type ThemeId =
   | "nordicFrost"
   | "obsidianRose"
   | "sageTerminal"
-  | "slateOcean";
+  | "slateOcean"
+  | "graphite";
 
 export type ThemePalette = {
   id: ThemeId;
@@ -492,6 +495,17 @@ const slateOcean: ThemePalette = {
 };
 
 // ────────────────────────────────────────
+// Graphite — Phase 1 redesign, mint accent (values live in ui/tokens.ts)
+// ────────────────────────────────────────
+const graphite: ThemePalette = {
+  id: "graphite",
+  nameKey: "themeGraphite",
+  descKey: "themeGraphiteDesc",
+  swatches: graphiteSwatches,
+  colors: { ...graphiteColors },
+};
+
+// ────────────────────────────────────────
 // Export
 // ────────────────────────────────────────
 
@@ -507,6 +521,7 @@ export const THEMES: Record<ThemeId, ThemePalette> = {
   obsidianRose,
   sageTerminal,
   slateOcean,
+  graphite,
 };
 
 export const THEME_ORDER: ThemeId[] = [
@@ -521,9 +536,21 @@ export const THEME_ORDER: ThemeId[] = [
   "obsidianRose",
   "sageTerminal",
   "slateOcean",
+  // Offered only in redesign builds until the new screens ship.
+  ...(UI_REDESIGN ? (["graphite"] as ThemeId[]) : []),
 ];
 
-export const DEFAULT_THEME: ThemeId = "midnight";
+/**
+ * True for themes this build offers. Stored or server-synced ids go through
+ * this, so a Graphite choice made in a redesign build falls back to the
+ * default in a shipping build instead of reskinning the old UI.
+ */
+export function isOfferedTheme(id: string): id is ThemeId {
+  return (THEME_ORDER as string[]).includes(id);
+}
+
+/** Redesign builds start on Graphite; shipping builds keep Midnight. */
+export const DEFAULT_THEME: ThemeId = UI_REDESIGN ? "graphite" : "midnight";
 
 if (UI_SHELL_V2) {
   midnight.swatches = ["#121214", "#5865F2", "#202024"];
@@ -535,6 +562,12 @@ if (UI_SHELL_V2) {
     "--primary-m": "rgba(88,101,242,.3)", "--t0": "#F2F3F5", "--t1": "#DBDEE1",
     "--t2": "#B5BAC1", "--t3": "#A1A1AA", "--gradient": "none",
   });
+}
+
+// Redesign builds draw the default theme with the approved draft's palette.
+if (UI_REDESIGN) {
+  midnight.swatches = redesignMidnightSwatches;
+  Object.assign(midnight.colors, redesignMidnightColors);
 }
 
 /**
@@ -549,7 +582,10 @@ export function applyTheme(id: ThemeId): void {
 
   root.classList.add("theme-transitioning");
 
-  for (const [key, value] of Object.entries(theme.colors)) {
+  // Themes that do not set --on-primary get white, so switching away from
+  // Graphite never leaves its dark on-accent text behind.
+  const colors = { "--on-primary": "#ffffff", ...theme.colors };
+  for (const [key, value] of Object.entries(colors)) {
     root.style.setProperty(key, value);
   }
 

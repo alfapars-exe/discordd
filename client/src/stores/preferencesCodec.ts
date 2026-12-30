@@ -80,6 +80,40 @@ export function merge(base: PreferencesData, patch: PreferencesData): Preference
   }
   return result;
 }
+function serverDMOverrides(data: PreferencesData): PreferencesData | null {
+  return object(data.privacy) && object(data.privacy.serverDMOverrides) ? data.privacy.serverDMOverrides : null;
+}
+/** In a patch, a null server DM override asks for its removal. It is never a value. */
+function withoutRemovals(data: PreferencesData): PreferencesData {
+  const overrides = serverDMOverrides(data);
+  if (!overrides || !Object.values(overrides).includes(null)) return data;
+  const kept = Object.fromEntries(Object.entries(overrides).filter(([, allowed]) => allowed !== null));
+  return { ...data, privacy: { ...(data.privacy as PreferencesData), serverDMOverrides: kept } };
+}
+/** `merge` joins two patches and keeps removals; this carries them out on a document. */
+export function applyPatch(base: PreferencesData, patch: PreferencesData): PreferencesData {
+  return withoutRemovals(merge(base, patch));
+}
+/** Two smaller patches that together equal this one, or null when it holds a single value. */
+export function splitPatch(patch: PreferencesData): [PreferencesData, PreferencesData] | null {
+  const entries = Object.entries(patch);
+  if (entries.length > 1) {
+    const middle = Math.ceil(entries.length / 2);
+    return [Object.fromEntries(entries.slice(0, middle)), Object.fromEntries(entries.slice(middle))];
+  }
+  if (entries.length === 0) return null;
+  const [key, value] = entries[0];
+  return MERGED_NAMESPACES.has(key) && object(value) ? splitNested(key, value) : null;
+}
+function splitNested(key: string, value: PreferencesData): [PreferencesData, PreferencesData] | null {
+  const entries = Object.entries(value);
+  if (entries.length === 1 && object(entries[0][1])) {
+    const inner = splitNested(entries[0][0], entries[0][1]);
+    return inner && [{ [key]: inner[0] }, { [key]: inner[1] }];
+  }
+  const halves = entries.length > 1 ? splitPatch(value) : null;
+  return halves && [{ [key]: halves[0] }, { [key]: halves[1] }];
+}
 export function nonempty(value: PreferencesData): boolean { return Object.keys(value).length > 0; }
 function validDictionaryField(key: string, value: PreferencesData): boolean {
   if (key === "friendRequests") {
@@ -150,6 +184,14 @@ export function cacheable(data: PreferencesData): PreferencesData {
     if (nonempty(allowed)) out[namespace] = allowed;
   }
   return sanitize(out);
+}
+
+/** The cache of unsent edits, unlike a snapshot, must also remember removals. */
+export function cacheablePatch(data: PreferencesData): PreferencesData {
+  const out = cacheable(withoutRemovals(data));
+  const removals = Object.entries(serverDMOverrides(data) ?? {})
+    .filter(([id, allowed]) => allowed === null && id.length > 0 && id.length <= 128 && !UNSAFE_KEYS.has(id));
+  return removals.length ? merge(out, { privacy: { serverDMOverrides: Object.fromEntries(removals) } }) : out;
 }
 
 export function decodeLegacyAppearance(field: string, raw: string | null): string | boolean | number | undefined {

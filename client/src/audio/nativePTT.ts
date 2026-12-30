@@ -1,11 +1,12 @@
 import {getAuthSessionSnapshot,subscribeAuthGenerationChanges,subscribeAuthOwnerChanges}from "../api/authSessionEvents";
 import {useShortcutCaptureStore}from "../stores/shortcutCaptureStore";
-import {isElectron}from "../utils/constants";
-export const nativePTTAvailable=()=>isElectron()&&typeof window.electronAPI?.acquirePTTLease==="function"&&typeof window.electronAPI?.onPTTLeaseSignal==="function"&&typeof window.electronAPI?.releasePTTLease==="function";
+import {isDesktopShell}from "../utils/constants";
+import { getDesktopApi } from "../platform/desktop";
+export const nativePTTAvailable=()=>isDesktopShell()&&typeof getDesktopApi()?.acquirePTTLease==="function"&&typeof getDesktopApi()?.onPTTLeaseSignal==="function"&&typeof getDesktopApi()?.releasePTTLease==="function";
 /** Callback signals are scoped to one immutable source/auth lease, never media authority. */
 export function bindNativePTT(options:{kind:"guild"|"p2p"|"group";source:string;keyCode:string;current:()=>boolean;onPressed:(pressed:boolean)=>void;onUnavailable?:()=>void;onReady?:()=>void}):()=>void {
  if(!nativePTTAvailable()){let cancelled=false;queueMicrotask(()=>{if(!cancelled)options.onUnavailable?.();});return()=>{cancelled=true;};}
- const api=window.electronAPI!,auth=JSON.stringify(getAuthSessionSnapshot());
+ const api=getDesktopApi()!,auth=JSON.stringify(getAuthSessionSnapshot());
  let active=true,id:string|null=null,pressed=false,composing=false;
  const editable=(value:EventTarget|null)=>value instanceof Element&&!!value.closest("input,textarea,select,[contenteditable],[role=textbox]");
  const inputBlocked=()=>document.hasFocus()&&(composing||editable(document.activeElement));

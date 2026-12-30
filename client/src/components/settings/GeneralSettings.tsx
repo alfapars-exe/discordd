@@ -7,6 +7,7 @@ import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useToastStore } from "../../stores/toastStore";
 import ShortcutSettings from "./ShortcutSettings";
+import { getDesktopApi } from "../../platform/desktop";
 
 /** Settings shape from Electron main process */
 interface AppSettings {
@@ -82,7 +83,7 @@ function GeneralSettings() {
   const captureActionLock = useRef(false);
 
   async function refreshCaptureStatus(allowDuringAction = false) {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     const request = ++statusRequest.current;
     const generation = mountGeneration.current;
     try {
@@ -105,7 +106,7 @@ function GeneralSettings() {
     let active = true;
     async function load() {
       try {
-        const current = await window.electronAPI?.getAppSettings();
+        const current = await getDesktopApi()?.getAppSettings();
         if (!isAppSettings(current)) throw new Error("desktop settings unavailable");
         if (active) {
           setSettings(current);
@@ -136,12 +137,12 @@ function GeneralSettings() {
       requestRef.current++;
       const token = diagnosticToken.current;
       diagnosticToken.current = null;
-      if (token) void window.electronAPI?.stopSystemCaptureDiagnostic?.(token).catch(() => {});
+      if (token) void getDesktopApi()?.stopSystemCaptureDiagnostic?.(token).catch(() => {});
     };
   }, []);
 
   async function startDiagnosticCapture() {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     if (!api?.startSystemCaptureDiagnostic || !api.getSystemCaptureStatus || captureActionLock.current || !["stopped", "error"].includes(captureStatus.state)) return;
     captureActionLock.current = true;
     statusRequest.current++;
@@ -168,7 +169,7 @@ function GeneralSettings() {
   }
 
   async function stopDiagnosticCapture() {
-    const api = window.electronAPI;
+    const api = getDesktopApi();
     const token = diagnosticToken.current;
     if (!api?.stopSystemCaptureDiagnostic || !api.getSystemCaptureStatus || !token || captureActionLock.current) return;
     captureActionLock.current = true;
@@ -195,8 +196,9 @@ function GeneralSettings() {
     const previous = settings[key];
     setSettings((prev) => ({ ...prev, [key]: value }));
     try {
-      if (!window.electronAPI) throw new Error("desktop bridge unavailable");
-      await window.electronAPI.setAppSetting(key, value);
+      const api = getDesktopApi();
+      if (!api) throw new Error("desktop bridge unavailable");
+      await api.setAppSetting(key, value);
       if (key === "hardwareAcceleration") {
         useToastStore.getState().addToast("info", t("restartRequired"));
       }
