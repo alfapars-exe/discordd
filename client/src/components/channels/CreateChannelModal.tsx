@@ -13,6 +13,7 @@ import * as channelApi from "../../api/channels";
 import ChannelPermissionEditor from "../settings/ChannelPermissionEditor";
 import EmojiPicker from "../shared/EmojiPicker";
 import type { Channel } from "../../types";
+import ChoiceCard from "../shared/ChoiceCard";
 import { activateOnKey } from "../../utils/activateOnKey";
 
 type CreateChannelModalProps = {
@@ -169,39 +170,19 @@ function CreateChannelModal({
             <>
               {/* Mode: Channel / Category */}
               <div className="host-type-cards">
-                <div
-                  className={`host-type-card${mode === "channel" ? " selected" : ""}`}
-                  onClick={() => setMode("channel")}
-                  role="button"
-                  tabIndex={0}
-                  aria-pressed={mode === "channel"}
-                  onKeyDown={(e) => activateOnKey(e, () => setMode("channel"))}
-                >
-                  <div className="host-type-radio">
-                    <div className="host-type-radio-dot" />
-                  </div>
-                  <div className="host-type-info">
-                    <div className="host-type-name">{t("channel")}</div>
-                    <div className="host-type-desc">{t("channelDesc")}</div>
-                  </div>
-                </div>
+                <ChoiceCard
+                  selected={mode === "channel"}
+                  onSelect={() => setMode("channel")}
+                  title={t("channel")}
+                  description={t("channelDesc")}
+                />
 
-                <div
-                  className={`host-type-card${mode === "category" ? " selected" : ""}`}
-                  onClick={() => setMode("category")}
-                  role="button"
-                  tabIndex={0}
-                  aria-pressed={mode === "category"}
-                  onKeyDown={(e) => activateOnKey(e, () => setMode("category"))}
-                >
-                  <div className="host-type-radio">
-                    <div className="host-type-radio-dot" />
-                  </div>
-                  <div className="host-type-info">
-                    <div className="host-type-name">{t("category")}</div>
-                    <div className="host-type-desc">{t("categoryDesc")}</div>
-                  </div>
-                </div>
+                <ChoiceCard
+                  selected={mode === "category"}
+                  onSelect={() => setMode("category")}
+                  title={t("category")}
+                  description={t("categoryDesc")}
+                />
               </div>
 
               {/* Name */}

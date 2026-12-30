@@ -10,7 +10,7 @@ import { useServerStore } from "../../stores/serverStore";
 import { useToastStore } from "../../stores/toastStore";
 import { showApiError } from "../../utils/apiError";
 import type { CreateServerRequest } from "../../types";
-import { activateOnKey } from "../../utils/activateOnKey";
+import ChoiceCard from "../shared/ChoiceCard";
 
 type AddServerModalProps = {
   onClose: () => void;
@@ -282,39 +282,19 @@ function AddServerModal({ onClose }: AddServerModalProps) {
               {/* Step 2: Host type */}
               {createStep === 2 && (
                 <div className="host-type-cards">
-                  <div
-                    className={`host-type-card${hostType === "mqvi_hosted" ? " selected" : ""}`}
-                    onClick={() => setHostType("mqvi_hosted")}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={hostType === "mqvi_hosted"}
-                    onKeyDown={(e) => activateOnKey(e, () => setHostType("mqvi_hosted"))}
-                  >
-                    <div className="host-type-radio">
-                      <div className="host-type-radio-dot" />
-                    </div>
-                    <div className="host-type-info">
-                      <div className="host-type-name">{t("mqviHosted")}</div>
-                      <div className="host-type-desc">{t("mqviHostedDesc")}</div>
-                    </div>
-                  </div>
+                  <ChoiceCard
+                    selected={hostType === "mqvi_hosted"}
+                    onSelect={() => setHostType("mqvi_hosted")}
+                    title={t("mqviHosted")}
+                    description={t("mqviHostedDesc")}
+                  />
 
-                  <div
-                    className={`host-type-card${hostType === "self_hosted" ? " selected" : ""}`}
-                    onClick={() => setHostType("self_hosted")}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={hostType === "self_hosted"}
-                    onKeyDown={(e) => activateOnKey(e, () => setHostType("self_hosted"))}
-                  >
-                    <div className="host-type-radio">
-                      <div className="host-type-radio-dot" />
-                    </div>
-                    <div className="host-type-info">
-                      <div className="host-type-name">{t("selfHosted")}</div>
-                      <div className="host-type-desc">{t("selfHostedDesc")}</div>
-                    </div>
-                  </div>
+                  <ChoiceCard
+                    selected={hostType === "self_hosted"}
+                    onSelect={() => setHostType("self_hosted")}
+                    title={t("selfHosted")}
+                    description={t("selfHostedDesc")}
+                  />
                 </div>
               )}
 
