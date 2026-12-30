@@ -86,7 +86,7 @@ const INIT_WAKE_MAX_DELAY_MS = 30_000;
 /** Apply user's DB language preference to i18n (takes priority over browser locale). */
 function syncLanguageFromUser(user: User): void {
   if (user.language && user.language in SUPPORTED_LANGUAGES) {
-    void changeLanguage(user.language as Language);
+    changeLanguage(user.language as Language);
   }
 }
 
@@ -191,14 +191,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   applyLoginResponse: (res) => {
     if (res.success && res.data) {
       establishSession(res.data, get().user, set);
-      void logToServer("info", "auth_login", { userId: res.data.user.id });
+      logToServer("info", "auth_login", { userId: res.data.user.id });
       // Fetch server-side preferences and apply to stores
       hydratePreferences("login");
       return true;
     }
 
     // Event + error message only — never the username/password.
-    void logToServer("warn", "auth_login_failed", { error: res.error ?? "" });
+    logToServer("warn", "auth_login_failed", { error: res.error ?? "" });
     set({ error: res.code === "MFA_REQUIRED" || res.code === "ACCOUNT_DISABLED" ? null : res.error ?? "Login failed", isLoading: false, mfaRequired: res.code === "MFA_REQUIRED" || res.code === "MFA_INVALID", accountDisabled: res.code === "ACCOUNT_DISABLED" });
     return false;
   },
@@ -248,7 +248,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     // A late logout response must not clear a newly signed-in account.
     if (authSessionEpoch !== epoch || get().user?.id !== owner?.id) return;
     clearTokens();
-    void logToServer("info", "auth_logout", {});
+    logToServer("info", "auth_logout", {});
     // Close settings modal if open (SPA doesn't reload between logout → login)
     useSettingsStore.getState().closeSettings();
     set({ user: null, isInitialized: true, initPhase: "idle", manualStatus: "online", mfaRequired: false, accountDisabled: false });
@@ -314,7 +314,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         }
         // Budget exhausted (~2.5 min): give up WITHOUT clearing tokens so the
         // next reload retries against a (hopefully) awake server.
-        void logToServer("warn", "auth_init_wake_exhausted", {});
+        logToServer("warn", "auth_init_wake_exhausted", {});
         set({ isInitialized: true, initPhase: "failed" });
         return;
       }
