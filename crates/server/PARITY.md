@@ -630,7 +630,7 @@ enough to move the rate-limit windows the auth suite measures.
 - **The same with the images** (`contract/parity/rollback-images.mjs`,
   2026-12-29): the live Go image and the Rust image on a database set up like
   production, including a killed server, two servers at once and a restored
-  backup. Result, the way back and what is open before the cutover:
+  backup; repeated with Go v2.11.135. Result, the way back and what is open before the cutover:
   `parity-notes/rollback-rehearsal.md`.
 - **The scripts behind these runs** are in `contract/parity/`: `rows.mjs`
   (database rows), `mfa-login.mjs` (Go enables MFA, the server under test
@@ -784,6 +784,5 @@ logger with its telemetry rollup and the backup service
 (`parity-notes/w9-notifier.md`). The voice module runs the orphan sweep and the AFK checker (`parity-notes/voice.md`), and
 the export module runs the archive worker (`parity-notes/w2-misc.md`).
 
-Go jobs with no Rust counterpart: the music worker bridge and the music
-network probe (`parity-notes/music.md`). Decide each one before cutover; none
-may be dropped silently.
+The music worker bridge (`src/music/worker/`) and the music network probe
+(`src/music/probe.rs`) are ported too (`parity-notes/music.md`).

@@ -26,6 +26,28 @@ took 5 to 8 s).
 matched none of them and only their bytes on disk were compared. (Its one 404
 is the avatar that the next phase replaced.)
 
+## Again with Go v2.11.135
+
+Go v2.11.135 (`5935f755`, live since 2026-12-29, branch
+`backup/go-2026-12-29`) and Rust from the same commit; the Rust server code is
+that of the first rehearsal. Results:
+`implementation/verification/phase2-rollback-images-2.11.135.json`.
+
+- The three image rehearsals pass: no answer or file differs, no acknowledged
+  message is lost or stored twice.
+- This Go answers `/api/messages/deleted`. After Rust it names the deleted
+  message and not the one Rust wrote. The script used to demand a refusal; it
+  now accepts a 404 or the right answer.
+- On the restored database it names a message written after the backup as
+  deleted. That is why a restored database needs v2.11.134 (below).
+- The first attempt used a Rust image built without `HICHAT_RUN_UID=0`. On a
+  data directory owned by root it stops with `FATAL: uid 1000 cannot use the
+  data directory`. The Space needs that variable before the cutover.
+- One run of the third rehearsal killed Rust between two requests, so its
+  crash step showed nothing and the script reported that; it was repeated.
+- Other image builds shared the PC, so the times are longer than above.
+- `rollback.mjs` and `lock-handover.mjs` were not repeated with v2.11.135.
+
 ## Going back
 
 The database and `/data` stay as they are; no restore.
@@ -66,8 +88,9 @@ the restored database does not know. v2.11.134 answers 404 and they keep it.
   files out and "Restore Space" refused to undo the cutover.
 - On a throwaway repository `validate_rollback` now accepts a commit with the
   Rust files. A test checks that every file the images copy is covered.
-- **Still open:** a preview against the real Space, which needs the publish
-  token.
+- A preview from `main` against the real Space listed the Rust sources as
+  expected on 2026-12-29; v2.11.135 was then published with them. The Space
+  still builds the Go `Dockerfile`.
 - Rust files left on the Space next to the Go sources are harmless (last row
   of the table).
 

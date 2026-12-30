@@ -202,15 +202,19 @@ const chown = () => { if (owner === "1000") run(["run", "--rm", "--user", "0", "
 await takeOver("rust", chown);
 await writes("rust");
 await w("ann", "PATCH", "/api/users/me/preferences", { data: { privacy: { serverDMOverrides: { [S.main]: null } } } });
+const deletedByGo = S.gone.id, livingOfRust = psql(`SELECT id FROM messages WHERE content LIKE 'hello <rust%'`).split("\n");
 await takeOver("go");
 await writes("go");
 await w("ann", "PATCH", "/api/users/me/preferences", { data: { privacy: { serverDMOverrides: { third: false } } } });
 const privacy = (await req("GET", "/api/users/me/preferences", { user: "ann" })).data?.data?.privacy;
 check(JSON.stringify(Object.entries(privacy?.serverDMOverrides ?? {}).sort()) === '[["other",true],["third",false]]', `Go after a removed preference: ${JSON.stringify(privacy)}`);
-// A tab still running the newer client asks this; the old server must refuse, or the tab would drop living messages.
-const asked = await req("POST", "/api/messages/deleted", { user: "ann", body: { message_ids: ["x"] } });
-check(!asked.ok, `Go answers the newer client's lookup with ${asked.status}`);
-report.push({ newClientLookupOnOldGo: asked.status });
+// Clients drop their stored text of every message named here. A Go older than
+// this lookup must refuse it; a newer one must name the deleted message and
+// none that Rust wrote and that still lives.
+const lookup = async (ids) => { const r = await req("POST", "/api/messages/deleted", { user: "ann", body: { message_ids: ids } }); return { status: r.status, deleted: r.data?.deleted_message_ids }; };
+const asked = await lookup([deletedByGo, ...livingOfRust]);
+check(livingOfRust.length > 0 && livingOfRust[0] !== "" && (asked.status === 404 || JSON.stringify(asked.deleted) === JSON.stringify([deletedByGo])), `Go answers the deleted-message lookup with ${JSON.stringify(asked)}`);
+report.push({ deletedMessageLookup: { status: asked.status, asked: 1 + livingOfRust.length, namedDeleted: asked.deleted?.length ?? null } });
 
 // ---- crash: Rust killed under load, Go straight after it
 await takeOver("rust");
@@ -285,6 +289,9 @@ const { answersCompared, different } = same("restore", atBackup, restored);
 check(lostFiles.length === 2, `restore: ${lostFiles.length} file links differ, expected the one deleted file for two readers`);
 const oldRefresh = await req("POST", "/api/auth/refresh", { body: { refresh_token: users.ann.refresh } });
 S.gone = null; for (const k of Object.keys(mfa)) delete mfa[k];
+// Written after the backup, so the restored database does not know it.
+const unknown = await lookup(livingOfRust);
+report.push({ lookupOnRestoredDatabase: { status: unknown.status, asked: livingOfRust.length, namedDeleted: unknown.deleted?.length ?? null } });
 await register("afterrestore");
 await w("ann", "POST", `${M()}/channels/${S.channels[0]}/messages`, { content: "after the restore" });
 report.push({ restore: { seconds: restoreSeconds, answersCompared, different, messagesWhoseFileIsGone: lostFiles.length / 2, refreshTokenOfTheBackup: oldRefresh.status } });
