@@ -11,6 +11,7 @@ import ChannelPermissionEditor from "./ChannelPermissionEditor";
 import CreateChannelModal from "../channels/CreateChannelModal";
 import EmojiPicker from "../shared/EmojiPicker";
 import type { Channel, Category } from "../../types";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 type SettingsTab = "channels" | "categories";
 
@@ -194,6 +195,20 @@ function ChannelSettings() {
     ? editCatName.trim() !== selectedCategory.name
     : false;
 
+  // Seed the edit fields with the current values so the panel opens populated.
+  // Its key={selectedChannelId} remounts it when the ID changes, so the seed
+  // becomes the initial state for the new selection.
+  function selectChannel(ch: Channel) {
+    setSelectedChannelId(ch.id);
+    setEditName(ch.name);
+    setEditCategoryId(ch.category_id ?? "");
+  }
+
+  function selectCategory(cat: Category) {
+    setSelectedCategoryId(cat.id);
+    setEditCatName(cat.name);
+  }
+
   return (
     <div className="channel-settings-wrapper">
       {/* Left Panel */}
@@ -234,16 +249,12 @@ function ChannelSettings() {
               <div
                 key={ch.id}
                 className={`role-list-item channel-settings-ch-row${ch.id === selectedChannel?.id ? " active" : ""}`}
-                onClick={() => {
-                  setSelectedChannelId(ch.id);
-                  // Seed the rename buffer with the channel's current
-                  // name/category so the edit panel opens populated. The
-                  // panel's key={selectedChannelId} below remounts when
-                  // ID flips, so this seed becomes the fresh initial
-                  // state for the new selection.
-                  setEditName(ch.name);
-                  setEditCategoryId(ch.category_id ?? "");
-                }}
+                onClick={() => selectChannel(ch)}
+                role="button"
+                tabIndex={0}
+                aria-label={ch.name}
+                aria-current={ch.id === selectedChannel?.id}
+                onKeyDown={(e) => activateOnKey(e, () => selectChannel(ch))}
               >
                 <span className="channel-settings-ch-icon">
                   {ch.type === "voice" ? "\uD83D\uDD0A" : "#"}
@@ -253,7 +264,7 @@ function ChannelSettings() {
                   className="channel-settings-delete"
                   onClick={(e) => {
                     e.stopPropagation();
-                    handleDeleteChannel(ch.id, ch.name);
+                    void handleDeleteChannel(ch.id, ch.name);
                   }}
                   title={t("deleteChannel")}
                 >
@@ -276,10 +287,12 @@ function ChannelSettings() {
                 <div
                   key={cat.id}
                   className={`role-list-item channel-settings-ch-row${cat.id === selectedCategory?.id ? " active" : ""}`}
-                  onClick={() => {
-                    setSelectedCategoryId(cat.id);
-                    setEditCatName(cat.name);
-                  }}
+                  onClick={() => selectCategory(cat)}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={cat.name}
+                  aria-current={cat.id === selectedCategory?.id}
+                  onKeyDown={(e) => activateOnKey(e, () => selectCategory(cat))}
                 >
                   <span className="channel-settings-ch-icon">&#x25BC;</span>
                   <span className="role-list-name">{cat.name}</span>
@@ -287,7 +300,7 @@ function ChannelSettings() {
                     className="channel-settings-delete"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleDeleteCategory(cat.id, cat.name);
+                      void handleDeleteCategory(cat.id, cat.name);
                     }}
                     title={t("deleteCategory")}
                   >
@@ -320,7 +333,7 @@ function ChannelSettings() {
                       value={editName}
                       onChange={(e) => setEditName(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && channelNameChanged) handleRenameChannel();
+                        if (e.key === "Enter" && channelNameChanged) void handleRenameChannel();
                         if (e.key === "Escape") setEditName(selectedChannel.name);
                       }}
                       maxLength={50}
@@ -424,7 +437,7 @@ function ChannelSettings() {
                       value={editCatName}
                       onChange={(e) => setEditCatName(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && catNameChanged) handleRenameCategory();
+                        if (e.key === "Enter" && catNameChanged) void handleRenameCategory();
                         if (e.key === "Escape") setEditCatName(selectedCategory.name);
                       }}
                       maxLength={50}

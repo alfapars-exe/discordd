@@ -168,7 +168,7 @@ function AdminReportList() {
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    void (async () => {
       const res = await listAdminReports(statusFilter || undefined);
       if (cancelled) return;
       if (res.success && res.data) {

@@ -10,6 +10,7 @@ import { useServerStore } from "../../stores/serverStore";
 import { useToastStore } from "../../stores/toastStore";
 import { showApiError } from "../../utils/apiError";
 import type { CreateServerRequest } from "../../types";
+import ChoiceCard from "../shared/ChoiceCard";
 
 type AddServerModalProps = {
   onClose: () => void;
@@ -91,7 +92,7 @@ function AddServerModal({ onClose }: AddServerModalProps) {
     if (createStep < totalCreateSteps) {
       setCreateStep(createStep + 1);
     } else {
-      handleCreateSubmit();
+      void handleCreateSubmit();
     }
   }
 
@@ -184,7 +185,7 @@ function AddServerModal({ onClose }: AddServerModalProps) {
         onKeyDown={(event) => {
           if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); return; }
           if (event.key !== "Tab") return;
-          const controls = dialogRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)");
+          const controls = dialogRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex='0']");
           if (!controls?.length) return;
           const first = controls[0], last = controls[controls.length - 1];
           if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
@@ -281,31 +282,19 @@ function AddServerModal({ onClose }: AddServerModalProps) {
               {/* Step 2: Host type */}
               {createStep === 2 && (
                 <div className="host-type-cards">
-                  <div
-                    className={`host-type-card${hostType === "mqvi_hosted" ? " selected" : ""}`}
-                    onClick={() => setHostType("mqvi_hosted")}
-                  >
-                    <div className="host-type-radio">
-                      <div className="host-type-radio-dot" />
-                    </div>
-                    <div className="host-type-info">
-                      <div className="host-type-name">{t("mqviHosted")}</div>
-                      <div className="host-type-desc">{t("mqviHostedDesc")}</div>
-                    </div>
-                  </div>
+                  <ChoiceCard
+                    selected={hostType === "mqvi_hosted"}
+                    onSelect={() => setHostType("mqvi_hosted")}
+                    title={t("mqviHosted")}
+                    description={t("mqviHostedDesc")}
+                  />
 
-                  <div
-                    className={`host-type-card${hostType === "self_hosted" ? " selected" : ""}`}
-                    onClick={() => setHostType("self_hosted")}
-                  >
-                    <div className="host-type-radio">
-                      <div className="host-type-radio-dot" />
-                    </div>
-                    <div className="host-type-info">
-                      <div className="host-type-name">{t("selfHosted")}</div>
-                      <div className="host-type-desc">{t("selfHostedDesc")}</div>
-                    </div>
-                  </div>
+                  <ChoiceCard
+                    selected={hostType === "self_hosted"}
+                    onSelect={() => setHostType("self_hosted")}
+                    title={t("selfHosted")}
+                    description={t("selfHostedDesc")}
+                  />
                 </div>
               )}
 

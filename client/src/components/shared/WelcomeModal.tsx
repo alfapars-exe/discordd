@@ -26,7 +26,7 @@ function WelcomeModal() {
     if (!user) return;
     setDismissedUserId(user.id);
     updateUser({ has_seen_welcome: true });
-    dismissWelcome();
+    void dismissWelcome();
   }
 
   return (

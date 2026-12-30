@@ -56,7 +56,7 @@ function LinkPreviewCard({ url }: LinkPreviewCardProps) {
       }
     }
 
-    load();
+    void load();
     return () => { cancelled = true; };
   }, [url]);
 

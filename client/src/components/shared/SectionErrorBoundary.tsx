@@ -52,7 +52,7 @@ class SectionErrorBoundary extends Component<Props, State> {
 
     // Same server-side telemetry as the app-level boundary — without it a
     // section crash on mobile/desktop builds is invisible to admins.
-    logToServer("error", "client_section_crash", {
+    void logToServer("error", "client_section_crash", {
       section: this.props.section,
       errorMessage: error.message?.slice(0, 500) ?? "",
       errorName: error.name,

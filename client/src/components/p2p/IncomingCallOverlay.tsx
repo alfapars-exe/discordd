@@ -79,7 +79,8 @@ async function playRingtone(volume01: number): Promise<() => void> {
       clearTimeout(timeout);
       osc1?.stop();
       osc2?.stop();
-      ctx.close();
+      // The ringtone is already silent; a failed close only delays cleanup.
+      void ctx.close().catch(() => {});
     };
   } catch {
     return () => {};

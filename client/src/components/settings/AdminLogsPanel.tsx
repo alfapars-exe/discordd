@@ -13,6 +13,7 @@ import { listAppLogs, clearAppLogs, getAppLogHealth } from "../../api/admin";
 import type { AppLog, AppLogLevel, AppLogHealth } from "../../types";
 import { formatDateTime } from "../../utils/dateFormat";
 import { normalizeLogTimestamp } from "../../utils/logTimestamp";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 const PAGE_SIZE = 50;
 
@@ -223,6 +224,10 @@ function AdminLogsPanel() {
                 key={log.id}
                 className={`admin-log-entry${isExpanded ? " expanded" : ""}`}
                 onClick={() => meta && toggleExpand(log.id)}
+                role={meta ? "button" : undefined}
+                tabIndex={meta ? 0 : undefined}
+                aria-expanded={meta ? isExpanded : undefined}
+                onKeyDown={meta ? (e) => activateOnKey(e, () => toggleExpand(log.id)) : undefined}
                 style={{ cursor: meta ? "pointer" : "default" }}
               >
                 <div className="admin-log-row">

@@ -17,6 +17,7 @@ import { formatDate, formatFullDateTime, formatRelativeFuture } from "../../util
 import ModDurationPicker from "../members/ModDurationPicker";
 import { TIMEOUT_PRESETS } from "../members/modDurationPresets";
 import type { Ban } from "../../types";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 type Tab = "members" | "bans";
 
@@ -306,6 +307,10 @@ function MembersSettings() {
               <div
                 key={member.id}
                 onClick={() => setSelectedMemberId(member.id)}
+                role="button"
+                tabIndex={0}
+                aria-current={member.id === selectedMemberId}
+                onKeyDown={(e) => activateOnKey(e, () => setSelectedMemberId(member.id))}
                 className={`role-list-item${member.id === selectedMemberId ? " active" : ""}`}
               >
                 <div
@@ -361,6 +366,10 @@ function MembersSettings() {
                 <div
                   key={ban.user_id}
                   onClick={() => setSelectedBanUserId(ban.user_id)}
+                  role="button"
+                  tabIndex={0}
+                  aria-current={ban.user_id === selectedBanUserId}
+                  onKeyDown={(e) => activateOnKey(e, () => setSelectedBanUserId(ban.user_id))}
                   className={`role-list-item${ban.user_id === selectedBanUserId ? " active" : ""}`}
                 >
                   <div className="member-settings-avatar member-settings-avatar-banned">

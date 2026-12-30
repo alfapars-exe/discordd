@@ -54,7 +54,7 @@ function AvatarUpload({
     // here and stop. Everything else, still WebP included, gets the crop.
     const kind = await sniffImageKind(file);
     if (kind === "gif") {
-      onUpload(file);
+      void onUpload(file);
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
@@ -90,10 +90,12 @@ function AvatarUpload({
     setIsUploading(true);
     try {
       const croppedBlob = await getCroppedImage(cropImage, croppedAreaPixels, isCircle);
-      if (!croppedBlob) return;
+      if (!croppedBlob) throw new Error("The cropped image is empty");
 
       const file = new File([croppedBlob], "avatar.png", { type: "image/png" });
       await onUpload(file);
+    } catch {
+      addToast("error", t("avatarUploadError"));
     } finally {
       setIsUploading(false);
       setCropImage(null);

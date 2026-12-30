@@ -228,6 +228,13 @@ export type { VoiceStateUpdateData };
 let voiceJoinRequest: AbortController | null = null;
 let voiceRefreshRequest: AbortController | null = null;
 
+/** Native (iOS) voice calls are not awaited by the UI, but a failure is logged. */
+function runNativeVoice(call: Promise<void>): void {
+  void call.catch(() => {
+    console.warn("[voiceStore] Native voice command failed");
+  });
+}
+
 function cancelVoiceTokenRequests(): void {
   voiceJoinRequest?.abort();
   voiceRefreshRequest?.abort();
@@ -491,7 +498,7 @@ export const useVoiceStore = create<VoiceStore>((set, get, store) => ({
 
     // iOS: disconnect native voice
     if (isNativeVoice()) {
-      nativeVoiceDisconnect();
+      runNativeVoice(nativeVoiceDisconnect());
     }
 
     // Stop native foreground service (mobile only)
@@ -631,7 +638,7 @@ export const useVoiceStore = create<VoiceStore>((set, get, store) => ({
   toggleMute: () => {
     const next = toggleVoiceMuteIntent(get());
     set(next);
-    if (isNativeVoice()) nativeVoiceSetMic(!next.isMuted && !get().isServerMuted);
+    if (isNativeVoice()) runNativeVoice(nativeVoiceSetMic(!next.isMuted && !get().isServerMuted));
     saveMuteState(next);
   },
 
@@ -639,8 +646,8 @@ export const useVoiceStore = create<VoiceStore>((set, get, store) => ({
     const next = toggleVoiceDeafenIntent(get());
     set(next);
     if (isNativeVoice()) {
-      nativeVoiceSetDeafened(next.isDeafened);
-      nativeVoiceSetMic(!next.isMuted && !get().isServerMuted);
+      runNativeVoice(nativeVoiceSetDeafened(next.isDeafened));
+      runNativeVoice(nativeVoiceSetMic(!next.isMuted && !get().isServerMuted));
     }
     saveMuteState(next);
   },
@@ -704,7 +711,7 @@ function fenceQueuedUnmute(): void {
   if (!state.isDeafened) return;
   const next: VoiceMuteIntent = { isMuted: true, isDeafened: true, muteBeforeDeafen: true };
   useVoiceStore.setState(next);
-  if (isNativeVoice()) nativeVoiceSetMic(false);
+  if (isNativeVoice()) runNativeVoice(nativeVoiceSetMic(false));
   saveMuteState(next);
 }
 subscribeAuthOwnerChanges(fenceQueuedUnmute);

@@ -139,6 +139,8 @@
   "trustPanelDescription": "Konuştuğunuz kişinin gerçekten o olduğundan emin olmak için bu güvenlik numarasını başka bir kanaldan (yüz yüze, telefonla) karşı tarafla karşılaştırın.",
   "trustPanelHint": "Burada yalnızca bu sohbette gerçekten anahtar alışverişi yapılmış cihazlar listelenir.",
   "trustPanelEmpty": "Henüz doğrulanacak bir cihaz yok — bu kişiyle bir oturum kurulduğunda güvenlik numarası burada görünür.",
+  "trustPanelLoadError": "Bu cihazdaki güvenlik anahtarları okunamadı. Paneli kapatıp yeniden deneyin.",
+  "markVerifiedError": "Cihaz doğrulanmış olarak işaretlenemedi. Yeniden deneyin.",
   "markVerified": "Doğrulanmış Olarak İşaretle",
   "markVerifiedDone": "Cihaz doğrulanmış olarak işaretlendi",
   "verifyAction": "Doğrula",

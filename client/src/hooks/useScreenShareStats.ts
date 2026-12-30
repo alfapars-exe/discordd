@@ -285,7 +285,7 @@ export function useScreenShareStats(localParticipant: LocalParticipant): void {
         }
       }
 
-      logOptionalTelemetry("screen_share_stats", {
+      void logOptionalTelemetry("screen_share_stats", {
         intervalSec: Math.round(dtSec),
         kbps,
         fps,

@@ -13,6 +13,7 @@ import {
 } from "../../crypto/recoveryPassphrase";
 import RecoveryPassphraseStrength from "../shared/RecoveryPassphraseStrength";
 import { formatDateTime } from "../../utils/dateFormat";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 function EncryptionSettings() {
   const { t } = useTranslation("e2ee");
@@ -63,7 +64,7 @@ function EncryptionSettings() {
     }
 
     if (initStatus === "ready") {
-      loadFingerprint();
+      void loadFingerprint();
     }
   }, [initStatus]);
 
@@ -186,7 +187,14 @@ function EncryptionSettings() {
           <p className="settings-hint">{t("keyFingerprintDescription")}</p>
 
           <div className="e2ee-fingerprint-wrap">
-            <code className="e2ee-fingerprint" onClick={handleCopyFingerprint} title={t("fingerprintCopied")}>
+            <code
+              className="e2ee-fingerprint"
+              onClick={handleCopyFingerprint}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => activateOnKey(e, handleCopyFingerprint)}
+              title={t("fingerprintCopied")}
+            >
               {fingerprint}
             </code>
           </div>

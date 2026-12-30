@@ -241,6 +241,18 @@ describe("MemberItem — context menu timeout parity", () => {
     expect(typeof seconds).toBe("number");
   });
 
+  it("opens and closes the member card from the keyboard", () => {
+    mockActiveMembers = [actingMember(0)];
+    const { container } = render(<MemberItem member={makeMember()} isOnline />);
+    const row = container.querySelector<HTMLElement>(".member")!;
+
+    expect(row).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(row, { key: "Enter" });
+    expect(row).toHaveAttribute("aria-expanded", "true");
+    fireEvent.keyDown(row, { key: " " });
+    expect(row).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("renders the timeout clock badge on the row while a timeout is active", () => {
     mockActiveMembers = [actingMember(0)];
     mockTimeout = { expires_at: new Date(Date.now() + 60_000).toISOString() };

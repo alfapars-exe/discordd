@@ -188,7 +188,7 @@ function RecoveryPasswordPrompt() {
                 className="settings-input"
                 autoFocus
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") handleRestore();
+                  if (e.key === "Enter") void handleRestore();
                 }}
               />
             </div>
@@ -246,7 +246,7 @@ function RecoveryPasswordPrompt() {
                   className="settings-input"
                   autoComplete="new-password"
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") handleSetPassword();
+                    if (e.key === "Enter") void handleSetPassword();
                   }}
                 />
               </div>

@@ -82,7 +82,7 @@ function App() {
         const messageParts = ["electron_crash", record.kind, record.reason];
         if (record.processType) messageParts.push(record.processType);
         const message = messageParts.join(":");
-        logToServer(level, message, {
+        void logToServer(level, message, {
           kind: record.kind,
           reason: record.reason,
           exitCode: record.exitCode,

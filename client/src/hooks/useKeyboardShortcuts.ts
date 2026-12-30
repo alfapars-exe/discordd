@@ -125,7 +125,9 @@ export function useKeyboardShortcuts({ toggleMute, toggleDeafen, navigate, conve
 
     return () => {
       disposed = true;
-      api.unregisterMuteHotkeyShortcut?.();
+      void api.unregisterMuteHotkeyShortcut?.().catch(() => {
+        console.warn("[shortcuts] Global mute hotkey could not be released");
+      });
       api.removeMuteHotkeyListeners?.();
       globalMuteActiveRef.current = false;
     };

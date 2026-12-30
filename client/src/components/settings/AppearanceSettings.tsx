@@ -30,6 +30,7 @@ import { clearWallpaperCache } from "../../utils/wallpaperCache";
 import { THEMES, THEME_ORDER, type ThemeId } from "../../styles/themes";
 import { isDesktopShell } from "../../utils/constants";
 import { SHELL_REDESIGN } from "../../utils/uiRedesign";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 function AppearanceSettings() {
   const { t } = useTranslation("settings");
@@ -393,6 +394,7 @@ function AppearanceSettings() {
         onClick={() => !pendingFile && fileInputRef.current?.click()}
         role="button"
         tabIndex={0}
+        onKeyDown={(e) => activateOnKey(e, () => { if (!pendingFile) fileInputRef.current?.click(); })}
         aria-label={t("wallpaperChoose")}
       >
         {currentWallpaperUrl ? (
