@@ -42,7 +42,7 @@ function GifPicker({ onSelect, onClose }: GifPickerProps) {
       }
       setIsLoading(false);
     }
-    loadTrending();
+    void loadTrending();
   }, []);
 
   // Focus search input and check viewport overflow

@@ -24,7 +24,7 @@ function DownloadPromptModal() {
     if (!user) return;
     setDismissedUserId(user.id);
     updateUser({ has_seen_download_prompt: true });
-    dismissDownloadPrompt();
+    void dismissDownloadPrompt();
   }
 
   return (

@@ -49,11 +49,11 @@ export function useOutputDeviceSync(room: Room): void {
     }
 
     if (room.state === ConnectionState.Connected) {
-      applyOutputDevice();
+      void applyOutputDevice();
     }
 
     function handleConnected() {
-      applyOutputDevice();
+      void applyOutputDevice();
     }
 
     room.on(RoomEvent.Connected, handleConnected);

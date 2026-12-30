@@ -39,7 +39,7 @@ function InviteJoinPage() {
       }
       setPreviewLoaded(true);
     }
-    load();
+    void load();
     return () => { cancelled = true; };
   }, [code]);
 

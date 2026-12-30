@@ -54,7 +54,7 @@ function AvatarUpload({
     // here and stop. Everything else, still WebP included, gets the crop.
     const kind = await sniffImageKind(file);
     if (kind === "gif") {
-      onUpload(file);
+      void onUpload(file);
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }

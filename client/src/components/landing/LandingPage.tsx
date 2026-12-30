@@ -46,12 +46,12 @@ function LandingPage() {
   const [guideOS, setGuideOS] = useState<"linux" | "windows">("linux");
 
   useEffect(() => {
-    getPublicStats().then((res) => {
+    void getPublicStats().then((res) => {
       if (res.success && res.data) setTotalUsers(res.data.total_users);
     });
   }, []);
 
-  function handleLangChange(lang: Language) { changeLanguage(lang); }
+  function handleLangChange(lang: Language) { void changeLanguage(lang); }
   function scrollTo(id: string) { document.getElementById(id)?.scrollIntoView({ behavior: "smooth" }); }
 
   const currentLang = i18n.language?.startsWith("tr") ? "tr" : "en";

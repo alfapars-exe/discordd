@@ -63,7 +63,7 @@ function EncryptionSettings() {
     }
 
     if (initStatus === "ready") {
-      loadFingerprint();
+      void loadFingerprint();
     }
   }, [initStatus]);
 

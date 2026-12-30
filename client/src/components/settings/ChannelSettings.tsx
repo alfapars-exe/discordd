@@ -253,7 +253,7 @@ function ChannelSettings() {
                   className="channel-settings-delete"
                   onClick={(e) => {
                     e.stopPropagation();
-                    handleDeleteChannel(ch.id, ch.name);
+                    void handleDeleteChannel(ch.id, ch.name);
                   }}
                   title={t("deleteChannel")}
                 >
@@ -287,7 +287,7 @@ function ChannelSettings() {
                     className="channel-settings-delete"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleDeleteCategory(cat.id, cat.name);
+                      void handleDeleteCategory(cat.id, cat.name);
                     }}
                     title={t("deleteCategory")}
                   >
@@ -320,7 +320,7 @@ function ChannelSettings() {
                       value={editName}
                       onChange={(e) => setEditName(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && channelNameChanged) handleRenameChannel();
+                        if (e.key === "Enter" && channelNameChanged) void handleRenameChannel();
                         if (e.key === "Escape") setEditName(selectedChannel.name);
                       }}
                       maxLength={50}
@@ -424,7 +424,7 @@ function ChannelSettings() {
                       value={editCatName}
                       onChange={(e) => setEditCatName(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && catNameChanged) handleRenameCategory();
+                        if (e.key === "Enter" && catNameChanged) void handleRenameCategory();
                         if (e.key === "Escape") setEditCatName(selectedCategory.name);
                       }}
                       maxLength={50}

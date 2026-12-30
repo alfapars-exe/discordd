@@ -85,7 +85,7 @@ export function useTrackSubscriptions(room: Room): void {
         // verify the SFU forwarded the publication. Absence of this row on
         // any viewer means the publish never propagated (network / SFU
         // misconfiguration), not a subscription bug.
-        logToServer("info", "screen_share_remote_track_published", {
+        void logToServer("info", "screen_share_remote_track_published", {
           publisherIdentity: participant.identity,
           publisherUserId: resolveUserId(participant.identity),
           source: publication.source,
@@ -236,7 +236,7 @@ export function useTrackSubscriptions(room: Room): void {
       const dims = track.kind === Track.Kind.Video
         ? (track as unknown as { dimensions?: { width: number; height: number } }).dimensions
         : undefined;
-      logToServer("info", "screen_share_remote_track_subscribed", {
+      void logToServer("info", "screen_share_remote_track_subscribed", {
         publisherIdentity: participant.identity,
         publisherUserId: resolveUserId(participant.identity),
         source: publication.source,
@@ -258,7 +258,7 @@ export function useTrackSubscriptions(room: Room): void {
       ) {
         return;
       }
-      logToServer("info", "screen_share_remote_track_unsubscribed", {
+      void logToServer("info", "screen_share_remote_track_unsubscribed", {
         publisherIdentity: participant.identity,
         publisherUserId: resolveUserId(participant.identity),
         source: publication.source,

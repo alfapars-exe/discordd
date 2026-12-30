@@ -551,7 +551,7 @@ function Message({
                   }
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
-                    saveAndExit();
+                    void saveAndExit();
                   }
                   if (e.key === "Escape") cancelEdit();
                 }}

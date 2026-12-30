@@ -34,7 +34,7 @@ document.documentElement.classList.toggle("ui-redesign", SHELL_REDESIGN);
 if (SHELL_REDESIGN) void import("./styles/ui-redesign.css");
 
 // Configure mobile-specific UI (safe area insets, status bar, keyboard) — no-op on web/Electron
-configureMobileUI();
+void configureMobileUI();
 
 // Initialize app lifecycle listeners (background/foreground, back button) — no-op on web/Electron
 initAppLifecycle();

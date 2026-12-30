@@ -243,7 +243,7 @@ export function useScreenShareReceiverStats(room: Room): void {
         kbps,
       });
 
-      logOptionalTelemetry("screen_share_receiver_stats", {
+      void logOptionalTelemetry("screen_share_receiver_stats", {
         publisherId: participant.identity,
         publisherName: participant.name || participant.identity,
         trackSid: publication.trackSid,

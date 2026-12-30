@@ -116,7 +116,7 @@ function ServerGeneralEditor() {
       }
       setIsLoaded(true);
     }
-    fetchServer();
+    void fetchServer();
     return () => { cancelled = true; };
   }, [activeServerId, scope]);
 

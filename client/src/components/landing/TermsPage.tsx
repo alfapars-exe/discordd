@@ -11,7 +11,7 @@ function TermsPage() {
 
   function toggleLang() {
     const next: Language = i18n.language === "tr" ? "en" : "tr";
-    changeLanguage(next);
+    void changeLanguage(next);
   }
 
   return (

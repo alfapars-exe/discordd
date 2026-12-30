@@ -91,7 +91,7 @@ function AddServerModal({ onClose }: AddServerModalProps) {
     if (createStep < totalCreateSteps) {
       setCreateStep(createStep + 1);
     } else {
-      handleCreateSubmit();
+      void handleCreateSubmit();
     }
   }
 

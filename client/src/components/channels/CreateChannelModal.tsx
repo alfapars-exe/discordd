@@ -212,7 +212,7 @@ function CreateChannelModal({
                     maxLength={50}
                     className="add-server-input"
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") handleNext();
+                      if (e.key === "Enter") void handleNext();
                     }}
                   />
                   <button

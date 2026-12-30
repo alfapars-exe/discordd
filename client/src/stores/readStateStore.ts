@@ -113,7 +113,7 @@ export const useReadStateStore = create<ReadStateState>((set, get) => ({
     });
 
     // Fire-and-forget to backend
-    readStateApi.markRead(serverId, channelId, lastMessageId);
+    void readStateApi.markRead(serverId, channelId, lastMessageId);
   },
 
   incrementUnread: (channelId) => {

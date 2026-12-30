@@ -65,7 +65,7 @@ export function useRttPolling(room: Room): void {
       }
     }
 
-    pollRtt();
+    void pollRtt();
     const interval = setInterval(pollRtt, POLL_INTERVAL_MS);
 
     return () => {

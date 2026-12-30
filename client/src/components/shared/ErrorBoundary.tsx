@@ -77,7 +77,7 @@ class ErrorBoundary extends Component<Props, State> {
 
     // Server-side telemetry — we can't see mobile DevTools, so without this
     // the crash is invisible to admins. logToServer swallows its own errors.
-    logToServer("error", "client_render_crash", {
+    void logToServer("error", "client_render_crash", {
       errorMessage: error.message?.slice(0, 500) ?? "",
       errorName: error.name,
       errorStack: error.stack?.slice(0, 2000) ?? "",
