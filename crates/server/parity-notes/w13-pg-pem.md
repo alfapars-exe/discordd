@@ -229,7 +229,7 @@ and `PGSSLKEY` are no longer read.
 | `connect_timeout` | limits the dial to each address, as pgx's DialFunc does (pgconn `config.go:1190`); the ten seconds of openPostgres cover the whole connection besides |
 | `target_session_attrs` | `any`, `prefer-standby` (one host: no choice); `read-write` and `primary` are asked of every new connection, as in Go: `(connection_unknown)` at the start, later the request's error; `standby` and `read-only` **refused**: the server could not write |
 | `default_query_exec_mode` | `cache_statement`; the other four **refused** (Go serves with them): they keep prepared statements off the server, sqlx always names them |
-| `sslnegotiation=direct`, `PGSSLNEGOTIATION` | **refused** (Go serves): sqlx always begins with an SSLRequest. Any other value means the default in both |
+| `sslnegotiation=direct`, `PGSSLNEGOTIATION` | applied (patched sqlx, `vendor/README.md`): TLS from the first byte with the protocol name `postgresql`, in the pool, the owner's connection and the one that cancels. Any other value means the default in both |
 | `require_auth`, `channel_binding=require`, `sslcertmode=require`, `min_protocol_version` above 3.0, `service` | **refused** |
 | `sslrootcert=system`, an encrypted key (`sslpassword`) | **refused** |
 | `max_protocol_version` | checked; sqlx speaks 3.0 |

@@ -395,6 +395,12 @@ try {
     for (let i = 0; i < 60 && q(`SELECT count(*) ${APP}`) !== "0"; i++) await sleep(500);
   }
   await serves("sslnegotiationUnknown", { DATABASE_URL: dsn("sslmode=verify-full&sslnegotiation=nonsense"), ...pems() });
+  // The live Space sets the variable. A server that asked with an SSLRequest
+  // would serve here too; that the first byte is TLS is a unit test
+  // (a_direct_negotiation_starts_with_tls, pgconfig_tls_tests.rs).
+  await serves("sslnegotiationDirect", { DATABASE_URL: dsn("sslmode=verify-full&sslnegotiation=direct"), ...pems() });
+  await serves("sslnegotiationDirectVariable", { DATABASE_URL: PLAIN, ...pems(), PGSSLNEGOTIATION: "direct" });
+  await fails("sslnegotiationDirectOtherCa", { DATABASE_URL: PLAIN, ...pems(OTHER_CA[0]), PGSSLNEGOTIATION: "direct" });
   await fails("emptyCertmodeVariable", { DATABASE_URL: PLAIN, ...pems(), PGSSLCERTMODE: "" });
   // Go's first query fails without a statement cache, after the ping.
   for (const n of ["0", "-1", "x"]) await fails(`statementCache:${n}`, { DATABASE_URL: dsn(`sslmode=verify-full&statement_cache_capacity=${n}`), ...pems() });
