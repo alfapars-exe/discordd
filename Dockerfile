@@ -13,7 +13,9 @@
 FROM --platform=$BUILDPLATFORM node:26-alpine AS frontend
 WORKDIR /app/client
 COPY client/package.json client/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+# No dependency runs code at install time (Sonar docker:S6505). Only core-js (a
+# banner) and fsevents (macOS only) have install scripts in the lockfile.
+RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY client ./
 # Pure contracts are shared with the web build. Keep their repository-relative
 # locations without shipping Electron's privileged runtime into this stage.
@@ -177,8 +179,8 @@ RUN set -eux; \
     # all 15 packages resolve to wheels there too, hf imports and runs.
     pip3 install --no-cache-dir --break-system-packages --only-binary :all: "huggingface_hub==${HF_HUB_VERSION}"; \
     BASE="https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}"; \
-    curl -fsSL "${BASE}/yt-dlp" -o /usr/local/bin/yt-dlp; \
-    curl -fsSL "${BASE}/SHA2-256SUMS" -o /tmp/yt-dlp-sums; \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE}/yt-dlp" -o /usr/local/bin/yt-dlp; \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE}/SHA2-256SUMS" -o /tmp/yt-dlp-sums; \
     EXPECTED=$(grep -E '  yt-dlp$' /tmp/yt-dlp-sums | awk '{print $1}'); \
     if [ -z "$EXPECTED" ]; then echo "yt-dlp checksum not found in SHA2-256SUMS"; exit 1; fi; \
     echo "${EXPECTED}  /usr/local/bin/yt-dlp" | sha256sum -c -; \
