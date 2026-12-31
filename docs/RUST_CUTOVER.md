@@ -58,9 +58,13 @@ Gerçek derleme süresini ve veri klasörünün sahipliğini önceden öğrenmen
 | C1 | S | Canlı Space'in donanımını, depolama bağlantı noktalarını, `UPLOAD_DIR` ve `DATA_EXPORT_DIR` değerlerini not et. Aynı donanım ve aynı bağlantı noktalarıyla özel bir Space aç, boş bir bucket bağla | Klasör yolları canlıyla aynı (canlıda `UPLOAD_DIR` için kayıtlı değer `/datav2/uploads`) | ⬜ |
 | C2 | S | Space **Variable** olarak gir: `HICHAT_RUN_UID=0`, `HICHAT_MAINTENANCE=1`, C1'deki `UPLOAD_DIR` ile `DATA_EXPORT_DIR` ve uydurma `DATABASE_URL` (`postgres://` ile başlar), `JWT_SECRET` (en az 32 karakter), `ENCRYPTION_KEY`. Canlıdaki gerçek değerleri **kullanma** | Bu kipte sunucu veritabanına bağlanmaz | ⬜ |
 | C3 | S + C | B dalının temiz bir kopyasından yükle: `hf upload <hesap>/<deneme-space> . . --repo-type space`. **"Review and deploy HF Space" iş akışını kullanma; hedefi sabittir, canlıya yazar** | Derleme biter; `deploy/rust-image/start.sh` bulunur (`Dockerfile.dockerignore` okunuyor demektir) | ⬜ |
-| C4 | S | Derleme süresini not et | 20 dakikanın belirgin altında (Rust derlemesi tek başına 6–8 dakika ölçüldü). Değilse önce B5'i kararlaştır | ⬜ |
-| C5 | S | İlk `hichat-start:` satırını oku | "dropping to it" ya da "WARNING: running as root" olur. `FATAL` ise geçiş yapılmaz | ⬜ |
-| C6 | S | `/api/health` adresini aç, sonra Space'i yeniden başlat | İki seferde de `"status":"maintenance"` | ⬜ |
+| C4 | S | Derleme süresini not et | 20 dakikanın belirgin altında (Rust derlemesi tek başına 6–8 dakika ölçüldü). Değilse önce B5'i kararlaştır | ✅ 31 Aralık: yaklaşık 9 dakika (Rust 6 dk 47 sn) |
+| C5 | S | İlk `hichat-start:` satırını oku | "dropping to it" ya da "WARNING: running as root" olur. `FATAL` ise geçiş yapılmaz | Bucket olmadan "WARNING: running as root". ⬜ Bucket bağlıyken yinelenecek |
+| C6 | S | `/api/health` adresini aç, sonra Space'i yeniden başlat | İki seferde de `"status":"maintenance"` | ✅ 31 Aralık |
+
+31 Aralık denemesi `infinayazilim/hichat-rust-deneme` adlı özel Space'te yapıldı. Dosyalar `hf upload` ile değil, bu dalın commit'inden GitHub üzerinden alındı; bu yüzden C3'teki `Dockerfile.dockerignore` denetimi hâlâ açık.
+
+Hugging Face derlemesinin bir bellek sınırı var ve kayıtta yazmıyor. İlk deneme bellek yetersizliğinden durdu (exit 137): 83 MB'lık istemciyi ikiliye gömmek derleyiciyi yerelde 3,4 GB'a çıkarıyordu. İstemci artık imajda dosya olarak duruyor (`HICHAT_FRONTEND_DIR`) ve tepe değer aynı derleyicide 2,7 GB. Pay dar: sunucu kodu büyürse derleme yeniden durabilir; o zaman B5 gerekir.
 
 `DATABASE_URL` burada Secret olarak girilmemeli: derleme, Secret görünce veritabanına bağlanmayı dener ve durur.
 
