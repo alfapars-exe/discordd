@@ -1,5 +1,13 @@
 # CHANGELOG — SECURE-CODING.md
 
+## 2.11.136 - 2026-12-31
+
+- Open channels, categories, members, search results, GIFs, tabs and cards with the keyboard: they now take focus and react to Enter and Space.
+- Show an error when a contact's safety number keys cannot be read, instead of loading forever or showing the previous contact's devices, and when marking a contact as verified fails.
+- Show an error when the picture chosen for an avatar cannot be read.
+- Android: leave the app's data out of cloud backups and transfers to another device, and refuse unencrypted HTTP.
+- Self-hosting: check the downloaded LiveKit server against a fixed checksum, and download over HTTPS only.
+
 ## 2.11.135 - 2026-12-29
 
 - Remove the decrypted copy of a deleted message from your devices: group messages as soon as they are deleted, and direct, group and channel messages that were deleted while a device was offline the next time it connects.
