@@ -22,11 +22,11 @@ buildscript {
 apply from: "variables.gradle"
 
 // Exact versions of everything resolved are in buildscript-gradle.lockfile (the
-// build plugins), gradle.lockfile and app/gradle.lockfile (the app).
-// After changing a dependency or updating Capacitor, from client/android:
-//   ./gradlew :buildEnvironment :dependencies :app:dependencies --write-locks
+// build plugins) and app/gradle.lockfile (the app). A build that resolves anything
+// else fails. After changing a dependency or updating Capacitor, from client/android:
+//   ./gradlew :buildEnvironment :app:dependencies --write-locks
 // The Capacitor modules live in node_modules, so app/ pins what they bring in.
-configure([rootProject, project(':app')]) {
+project(':app') {
     dependencyLocking {
         lockAllConfigurations()
     }
