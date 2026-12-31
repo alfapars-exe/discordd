@@ -240,6 +240,78 @@ async fn connect(target: Target) -> Result<(), sqlx::Error> {
     crate::db::connect(&target.options).await?.close().await
 }
 
+/// sslnegotiation=direct: the first bytes are the TLS handshake, which offers
+/// PostgreSQL's protocol name and checks the server as ever. A server that
+/// waits for it sees no SSLRequest.
+#[tokio::test]
+async fn a_direct_negotiation_starts_with_tls() {
+    let (ca, other) = (Identity::new("ca", None), Identity::new("other", None));
+    let client = Identity::new("u", Some(&ca));
+    let pg = Identity::new("pg", Some(&ca));
+    let mut config = rustls::ServerConfig::builder_with_provider(ring())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![pg.cert.clone().into()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pg.pkcs8.clone())),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"postgresql".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (saw, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let mut first = [0; 1];
+            tcp.peek(&mut first).await.unwrap();
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                let _ = saw.send((first[0], None));
+                continue;
+            };
+            let _ = saw.send((
+                first[0],
+                tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec),
+            ));
+            let _ = tls.read(&mut [0; 1024]).await;
+            let _ = tls.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await;
+            let _ = tls.read(&mut [0; 1024]).await;
+        }
+    });
+    let dsn = |extra: &str| format!("postgres://u:p@127.0.0.1:{port}/d?sslmode=verify-full{extra}");
+    let direct = dsn("&sslnegotiation=direct");
+    const HANDSHAKE: u8 = 0x16;
+    let name = Some(b"postgresql".to_vec());
+
+    connect(target_of(&direct, &ca.cert_pem(), &client).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(seen.recv().await, Some((HANDSHAKE, name.clone())));
+    // The variable, as the live Space sets it.
+    let env = [
+        ("PGSSLNEGOTIATION", "direct".to_string()),
+        ("HICHAT_PG_CA_PEM", ca.cert_pem()),
+        ("HICHAT_PG_CERT_PEM", client.cert_pem()),
+        ("HICHAT_PG_KEY_PEM", client.key_pem()),
+    ];
+    let by_variable = connect_options(&dsn(""), |wanted| {
+        Some(env.iter().find(|(n, _)| *n == wanted)?.1.clone())
+    });
+    connect(by_variable.unwrap_or_else(|e| panic!("{e}")))
+        .await
+        .unwrap();
+    assert_eq!(seen.recv().await, Some((HANDSHAKE, name)));
+    // Another authority is refused here as well.
+    let refused = connect(target_of(&direct, &other.cert_pem(), &client).unwrap()).await;
+    assert!(matches!(refused, Err(sqlx::Error::Io(_))), "{refused:?}");
+    assert_eq!(seen.recv().await.unwrap().0, HANDSHAKE);
+    // Without the setting: the length of an SSLRequest.
+    let asked = connect(target_of(&dsn(""), &ca.cert_pem(), &client).unwrap()).await;
+    assert!(asked.is_err());
+    assert_eq!(seen.recv().await, Some((0, None)));
+}
+
 /// Go's tls.Config.RootCAs holds what sslrootcert holds. `root_store` is the
 /// function sqlx's handshake itself calls (vendor/README.md).
 #[tokio::test]

@@ -9,7 +9,7 @@ file plus the lines marked `HiChat:`; its licence files stay with it.
 - Upstream checksum (`Cargo.lock` before the change):
   `05b44e85bf579a8eeb4ceaa77a3a523baf2bf0e9bac7e40f405d537b5d2d5ccb`
 - Licence: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`)
-- Size of the patch: 8 files, +216 -62 (`git diff --stat`); the trust rule
+- Size of the patch: 9 files, +252 -62 (`git diff --stat`); the trust rule
   alone 3 files, +36 -13
 
 ### Why
@@ -27,6 +27,7 @@ changed in sqlx-core.
 | **Rules for a CA.** What checks the server's certificate comes from a function of the server's (`SERVER_AUTH`) when a CA is given. It trusts only what Go would: not a CA that ran out, that is none, or that may not sign for a server (`parity-notes/w13-pg-pem.md`, "The authorities themselves"). | the same three |
 | **Client certificate.** Whether to send it is decided by a function of the server's (`CLIENT_AUTH`), which knows the authorities the PostgreSQL server accepts, as crypto/tls does. | the same three |
 | **No client certificate.** An empty certificate with an empty key is none. Upstream takes `PGSSLCERT` and `PGSSLKEY` where it is given none, and has no way to clear them. | `src/net/tls/tls_rustls.rs` |
+| **Protocol name.** The handshake offers the ALPN names it is given (`TlsConfig::alpn_protocols`), for `sslnegotiation=direct` below. | `src/net/tls/mod.rs`, `src/net/tls/tls_rustls.rs` |
 | **Dial.** `connect_tcp` calls a function of the server's (`DIAL`), which applies the DSN's `connect_timeout`, `TCP_NODELAY` and Go's keep-alive. | `src/net/socket/mod.rs`, `src/net/mod.rs`, `src/rt/mod.rs` |
 | **Pool.** `acquire_timeout` is for the check of an idle connection and for opening one. The wait for a connection to come free has its own limit, `WAIT_LIMIT`, 30 seconds; Go has none there but the request's context (`parity-notes/w13-pg-pem.md`, "The wait for a connection"). Opening is one attempt, whose error goes to the caller, also that of `after_connect`; upstream retries a refused connection until the limit. That is as in Go's database/sql. | `src/pool/inner.rs` |
 | **Cut statements.** A connection that comes back to the pool while its statement still runs has one second to answer (`RETURN_LIMIT`); upstream waits for good and keeps its place taken. Then the pool gives the place up and hands the connection to the server's function (`on_abandoned`), which cancels the statement and closes it. The function finds the backend in the connection's `tag`, two numbers that `after_connect` may set and that stay with the connection. Every close that holds a place has a limit (`bounded`); upstream's have none, and over TLS `close_hard()` can wait for good (`parity-notes/w13-limits.md`). | `src/pool/connection.rs`, `src/pool/options.rs`, `src/pool/inner.rs` |
@@ -77,4 +78,8 @@ To see the patch, unpack the `.crate` elsewhere and run
   transaction back and reports no error, and upstream returns `Ok`: a request
   that passed over the failed statement answered 200 with nothing stored. The
   test `a_commit_that_rolled_back_is_an_error` (`src/db.rs`) fails without it.
+- And `PgConnectOptions::ssl_direct` (`src/options/mod.rs`,
+  `src/connection/tls.rs`): `sslnegotiation=direct`, TLS from the first byte
+  instead of after an SSLRequest. Upstream has no such option. Without it the
+  server does not compile.
 - To redo it on another version: as above, with this crate's name.

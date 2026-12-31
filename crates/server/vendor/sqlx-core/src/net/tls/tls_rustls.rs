@@ -194,6 +194,10 @@ where
         config.dangerous().set_certificate_verifier(verifier);
     }
 
+    // HiChat: rustls ends the handshake if the server picks another one. One
+    // that names none is accepted, as in crypto/tls.
+    config.alpn_protocols = tls_config.alpn_protocols;
+
     let host = ServerName::try_from(tls_config.hostname.to_owned()).map_err(Error::tls)?;
 
     let mut socket = RustlsSocket {

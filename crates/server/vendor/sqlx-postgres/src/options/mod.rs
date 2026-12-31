@@ -25,6 +25,8 @@ pub struct PgConnectOptions {
     pub(crate) ssl_root_cert: Option<CertificateInput>,
     pub(crate) ssl_client_cert: Option<CertificateInput>,
     pub(crate) ssl_client_key: Option<CertificateInput>,
+    // HiChat: see `ssl_direct()`.
+    pub(crate) ssl_direct: bool,
     pub(crate) statement_cache_capacity: usize,
     pub(crate) application_name: Option<String>,
     pub(crate) log_settings: LogSettings,
@@ -88,6 +90,7 @@ impl PgConnectOptions {
             // `-----BEGIN CERTIFICATE-----` and so will not attempt to parse
             // a PEM-encoded private key.
             ssl_client_key: var("PGSSLKEY").ok().map(CertificateInput::from),
+            ssl_direct: false,
             ssl_mode: var("PGSSLMODE")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -131,6 +134,15 @@ impl PgConnectOptions {
     /// ```
     pub fn host(mut self, host: &str) -> Self {
         host.clone_into(&mut self.host);
+        self
+    }
+
+    /// HiChat: libpq's `sslnegotiation=direct`. The connection begins with the
+    /// TLS handshake instead of an SSLRequest. It only has an effect with an
+    /// `ssl_mode` of `Require` or above, and never weakens it: there is no
+    /// fall back to an SSLRequest or to plain text.
+    pub fn ssl_direct(mut self, direct: bool) -> Self {
+        self.ssl_direct = direct;
         self
     }
 
