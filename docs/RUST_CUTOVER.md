@@ -62,7 +62,7 @@ Gerçek derleme süresini ve veri klasörünün sahipliğini önceden öğrenmen
 | C5 | S | İlk `hichat-start:` satırını oku | "dropping to it" ya da "WARNING: running as root" olur. `FATAL` ise geçiş yapılmaz | Bucket olmadan "WARNING: running as root". ⬜ Bucket bağlıyken yinelenecek |
 | C6 | S | `/api/health` adresini aç, sonra Space'i yeniden başlat | İki seferde de `"status":"maintenance"` | ✅ 31 Aralık |
 
-31 Aralık denemesi `infinayazilim/hichat-rust-deneme` adlı özel Space'te yapıldı. Dosyalar `hf upload` ile değil, bu dalın commit'inden GitHub üzerinden alındı; bu yüzden C3'teki `Dockerfile.dockerignore` denetimi hâlâ açık.
+31 Aralık denemesi `infinayazilim/hichat-rust-deneme` adlı özel Space'te yapıldı. Dosyalar `hf upload` ile değil, bu dalın commit'inden GitHub üzerinden alındı; bu yüzden C3'teki `Dockerfile.dockerignore` denetimi hâlâ açık. C2 de açık: `HICHAT_RUN_UID=0` ve öteki değerler Space Variable olarak değil, denemenin Dockerfile'ında yazılıydı. Hugging Face'in bu Variable'ı derlemeye geçirdiği henüz görülmedi; canlı geçiş buna bağlı. Bakım kipi istemciyi sunmadığı için istemci dosyaları yalnız yerelde denendi.
 
 Hugging Face derlemesinin bir bellek sınırı var ve kayıtta yazmıyor. İlk deneme bellek yetersizliğinden durdu (exit 137): 83 MB'lık istemciyi ikiliye gömmek derleyiciyi yerelde 3,4 GB'a çıkarıyordu. İstemci artık imajda dosya olarak duruyor (`HICHAT_FRONTEND_DIR`) ve tepe değer aynı derleyicide 2,7 GB. Pay dar: sunucu kodu büyürse derleme yeniden durabilir; o zaman B5 gerekir.
 
