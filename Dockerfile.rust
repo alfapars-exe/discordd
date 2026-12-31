@@ -25,8 +25,8 @@
 #          (pgprobe, media-exec, music-worker, js-exec). They are separate
 #          programs, not part of the server port, and are built exactly as
 #          ./Dockerfile builds them, so the image keeps every tool it has.
-# Stage 3: the Rust server with the client embedded (HICHAT_EMBED_FRONTEND_DIR,
-#          what Go's //go:embed all:dist does) and the migrations compiled in.
+# Stage 3: the Rust server with the migrations compiled in. The client is not:
+#          it is copied beside the server (HICHAT_FRONTEND_DIR, stage 4).
 # Stage 4: Debian runtime, the same contents as ./Dockerfile's.
 
 # ─── Stage 1: React (Vite) ─── (as ./Dockerfile, but without install scripts)
@@ -74,7 +74,7 @@ RUN CGO_ENABLED=1 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/hichat-
     CGO_ENABLED=1 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/hichat-music-worker ./cmd/music-worker && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/hichat-js-exec ./cmd/hichat-js-exec
 
-# ─── Stage 3: Rust server (embeds Stage 1 output) ───
+# ─── Stage 3: Rust server ───
 # The toolchain .github/workflows/rust-server.yml pins (1.99.1), on the same
 # Debian release as the runtime so the binary's glibc symbols exist there.
 FROM rust:1.99.1-bookworm AS backend
@@ -94,13 +94,15 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
 # (the files Go embeds), so Go and Rust can never run different schemas.
 COPY server/database/postgres_migrations /app/server/database/postgres_migrations
 COPY crates/server ./
-COPY --from=frontend /app/client/dist /app/client/dist
 
 # --offline after the fetch above: the build itself downloads nothing.
 # Symbols are stripped, as Go's -ldflags="-s -w" strips them. The target
 # directory is removed in the same layer so it never reaches the cache.
-RUN HICHAT_EMBED_FRONTEND_DIR=/app/client/dist \
-    CARGO_PROFILE_RELEASE_STRIP=symbols \
+#
+# The client is not embedded here (HICHAT_EMBED_FRONTEND_DIR): its 83 MB add
+# about 0.6 GB to the compiler's peak memory, and the Hugging Face builder then
+# stops the build as out of memory.
+RUN CARGO_PROFILE_RELEASE_STRIP=symbols \
     cargo build --release --locked --offline && \
     install -D -m 0755 target/release/hichat-server /out/hichat-server && \
     rm -rf target
@@ -170,6 +172,8 @@ RUN ffmpeg -hide_banner -loglevel error -f lavfi -i anullsrc=r=48000:cl=stereo \
 # leave a file there that root executes after a restart.
 WORKDIR /app
 COPY --from=backend /out/hichat-server /usr/local/bin/hichat-server
+# The web client, owned by root and read-only for the server.
+COPY --from=frontend /app/client/dist /usr/share/hichat/client
 # The licences of everything linked into it (tools/licence-gate.mjs keeps the
 # file current and CI checks it).
 COPY crates/server/THIRD-PARTY-NOTICES /usr/share/doc/hichat-server/THIRD-PARTY-NOTICES
@@ -201,7 +205,8 @@ ENV SERVER_HOST=0.0.0.0 \
     SERVER_PORT=7860 \
     UPLOAD_DIR=/data/uploads \
     DATA_EXPORT_DIR=/data/exports \
-    DATABASE_PATH=/data/hichat.db
+    DATABASE_PATH=/data/hichat.db \
+    HICHAT_FRONTEND_DIR=/usr/share/hichat/client
 
 EXPOSE 7860
 
