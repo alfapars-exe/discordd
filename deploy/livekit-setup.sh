@@ -31,6 +31,13 @@ CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 
 INSTALL_DIR="/opt/livekit"
+LIVEKIT_VERSION="v1.9.12"
+# From checksums.txt of that release; change them together with the version.
+LIVEKIT_SHA256_AMD64="80333fb3b7995ae927ca81216efe073109f6b08639c3b1b7b9a3e147ff708c76"
+LIVEKIT_SHA256_ARM64="6266b1316235497a05645241aa544b04c59d6416dbef0182972b4153de41272c"
+
+# Every download: HTTPS only, redirects included.
+fetch() { curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$@"; }
 
 # Optional environment-supplied configuration
 DOMAIN="${DOMAIN:-}"
@@ -70,7 +77,17 @@ if command -v livekit-server &> /dev/null; then
     echo -e "${GREEN}  LiveKit already installed: ${LK_VERSION}${NC}"
 else
     echo "  Downloading LiveKit binary..."
-    curl -sSL https://get.livekit.io | bash
+    case "$(uname -m)" in
+        x86_64|amd64)  LK_ARCH="amd64"; LK_SHA256="$LIVEKIT_SHA256_AMD64" ;;
+        aarch64|arm64) LK_ARCH="arm64"; LK_SHA256="$LIVEKIT_SHA256_ARM64" ;;
+        *) echo -e "${RED}  Unsupported architecture: $(uname -m)${NC}"; exit 1 ;;
+    esac
+    LK_ARCHIVE="$(mktemp)"
+    fetch --retry 3 -o "$LK_ARCHIVE" "https://github.com/livekit/livekit/releases/download/${LIVEKIT_VERSION}/livekit_${LIVEKIT_VERSION#v}_linux_${LK_ARCH}.tar.gz"
+    echo "${LK_SHA256}  ${LK_ARCHIVE}" | sha256sum -c --quiet -
+    tar xzf "$LK_ARCHIVE" -C /usr/local/bin livekit-server
+    chmod 755 /usr/local/bin/livekit-server
+    rm -f "$LK_ARCHIVE"
     echo -e "${GREEN}  LiveKit installed successfully.${NC}"
 fi
 
@@ -171,9 +188,9 @@ if [ -n "$DOMAIN" ]; then
     # Install Caddy via official Debian/Ubuntu repo, fall back to RHEL if needed.
     if command -v apt-get &> /dev/null; then
         apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl >/dev/null 2>&1
-        curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+        fetch 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
             | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null
-        curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+        fetch 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
             > /etc/apt/sources.list.d/caddy-stable.list
         apt-get update -y >/dev/null 2>&1
         apt-get install -y caddy >/dev/null 2>&1
@@ -221,8 +238,8 @@ echo -e "${YELLOW}Verifying external port accessibility...${NC}"
 
 PORTS_VERIFIED=false
 if [ "$PUBLIC_IP" != "YOUR_SERVER_IP" ]; then
-    HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 "http://${PUBLIC_IP}:7880" 2>/dev/null)
-    if [ "$HTTP_CODE" = "200" ]; then
+    # Only whether the port accepts a connection; nothing is sent over it.
+    if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/7880"' _ "$PUBLIC_IP" 2>/dev/null; then
         PORTS_VERIFIED=true
     fi
 fi

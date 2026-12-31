@@ -35,6 +35,9 @@ INSTALL_DIR="/opt/mqvi"
 DATA_DIR="${INSTALL_DIR}/data"
 SERVICE_USER="mqvi"
 LIVEKIT_VERSION="v1.9.12"
+# From checksums.txt of that release; change them together with the version.
+LIVEKIT_SHA256_AMD64="80333fb3b7995ae927ca81216efe073109f6b08639c3b1b7b9a3e147ff708c76"
+LIVEKIT_SHA256_ARM64="6266b1316235497a05645241aa544b04c59d6416dbef0182972b4153de41272c"
 DEFAULT_PORT="9090"
 
 # ─── Flag defaults ───────────────────────────────────────────────────────────
@@ -47,6 +50,8 @@ NON_INTERACTIVE=0
 log()  { printf '\033[1;34m[mqvi]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[mqvi]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[mqvi]\033[0m %s\n' "$*" >&2; exit 1; }
+# Every download: HTTPS only, redirects included.
+fetch() { curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$@"; }
 
 # PostgreSQL is provisioned separately. Refuse an upgrade from an unmigrated
 # SQLite configuration before downloading/replacing any binaries.
@@ -81,14 +86,14 @@ done
 
 # ─── Detect architecture ─────────────────────────────────────────────────────
 case "$(uname -m)" in
-    x86_64|amd64)  ARCH="amd64" ;;
-    aarch64|arm64) ARCH="arm64" ;;
+    x86_64|amd64)  ARCH="amd64"; LIVEKIT_SHA256="$LIVEKIT_SHA256_AMD64" ;;
+    aarch64|arm64) ARCH="arm64"; LIVEKIT_SHA256="$LIVEKIT_SHA256_ARM64" ;;
     *) die "Unsupported architecture: $(uname -m). mqvi supports x86_64 and arm64." ;;
 esac
 log "Detected architecture: ${ARCH}"
 
 # ─── Required tools ──────────────────────────────────────────────────────────
-for tool in curl tar openssl systemctl; do
+for tool in curl tar openssl sha256sum systemctl; do
     command -v "$tool" >/dev/null 2>&1 || die "Missing required tool: $tool"
 done
 
@@ -108,7 +113,7 @@ elif command -v caddy >/dev/null 2>&1; then
 fi
 
 # ─── Determine public IP (for sslip.io fallback) ─────────────────────────────
-PUBLIC_IP="$(curl -fsSL --max-time 3 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
+PUBLIC_IP="$(fetch --max-time 3 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
 [ -n "$PUBLIC_IP" ] || warn "Could not determine public IP."
 
 # ─── Interactive prompts (only if TTY + not -y) ──────────────────────────────
@@ -195,7 +200,7 @@ mkdir -p "$INSTALL_DIR" "$DATA_DIR/uploads"
 # ─── Download mqvi-server binary ─────────────────────────────────────────────
 MQVI_URL="https://github.com/${REPO}/releases/latest/download/mqvi-server-linux-${ARCH}"
 log "Downloading mqvi-server (linux-${ARCH})..."
-curl -fsSL --retry 3 -o "${INSTALL_DIR}/mqvi-server" "$MQVI_URL" \
+fetch --retry 3 -o "${INSTALL_DIR}/mqvi-server" "$MQVI_URL" \
     || die "Failed to download mqvi-server from ${MQVI_URL}"
 chmod +x "${INSTALL_DIR}/mqvi-server"
 
@@ -203,8 +208,12 @@ chmod +x "${INSTALL_DIR}/mqvi-server"
 if [ ! -x "${INSTALL_DIR}/livekit-server" ]; then
     LK_URL="https://github.com/livekit/livekit/releases/download/${LIVEKIT_VERSION}/livekit_${LIVEKIT_VERSION#v}_linux_${ARCH}.tar.gz"
     log "Downloading LiveKit ${LIVEKIT_VERSION}..."
-    curl -fsSL --retry 3 "$LK_URL" | tar xz -C "$INSTALL_DIR" livekit-server \
-        || die "Failed to download LiveKit from ${LK_URL}"
+    LK_ARCHIVE="$(mktemp)"
+    fetch --retry 3 -o "$LK_ARCHIVE" "$LK_URL" || die "Failed to download LiveKit from ${LK_URL}"
+    echo "${LIVEKIT_SHA256}  ${LK_ARCHIVE}" | sha256sum -c --quiet - \
+        || die "LiveKit checksum mismatch for ${LK_URL}; nothing was installed from it."
+    tar xzf "$LK_ARCHIVE" -C "$INSTALL_DIR" livekit-server || die "Failed to unpack LiveKit"
+    rm -f "$LK_ARCHIVE"
     chmod +x "${INSTALL_DIR}/livekit-server"
 fi
 
@@ -353,9 +362,9 @@ install_caddy() {
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg ca-certificates >/dev/null
-            curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+            fetch https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
                 | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-            curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+            fetch https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
                 > /etc/apt/sources.list.d/caddy-stable.list
             apt-get update -qq
             apt-get install -y caddy >/dev/null

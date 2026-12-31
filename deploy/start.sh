@@ -23,15 +23,20 @@ if [ ! -f ./livekit-server ]; then
     echo "LiveKit server not found. Downloading..."
     ARCH=$(uname -m)
     case "$ARCH" in
-        x86_64|amd64) LK_ARCH="amd64" ;;
-        aarch64|arm64) LK_ARCH="arm64" ;;
+        x86_64|amd64) LK_ARCH="amd64"; LK_SHA256="80333fb3b7995ae927ca81216efe073109f6b08639c3b1b7b9a3e147ff708c76" ;;
+        aarch64|arm64) LK_ARCH="arm64"; LK_SHA256="6266b1316235497a05645241aa544b04c59d6416dbef0182972b4153de41272c" ;;
         *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
     esac
 
+    # LK_SHA256 above is from checksums.txt of this release; change them together.
     LK_VERSION="v1.9.12"
     LK_URL="https://github.com/livekit/livekit/releases/download/${LK_VERSION}/livekit_${LK_VERSION#v}_linux_${LK_ARCH}.tar.gz"
     echo "Downloading: $LK_URL"
-    curl -fsSL "$LK_URL" | tar xz livekit-server
+    LK_ARCHIVE="$(mktemp)"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$LK_ARCHIVE" "$LK_URL"
+    echo "${LK_SHA256}  ${LK_ARCHIVE}" | sha256sum -c --quiet -
+    tar xzf "$LK_ARCHIVE" livekit-server
+    rm -f "$LK_ARCHIVE"
     chmod +x livekit-server
     echo "LiveKit server downloaded."
 fi

@@ -3,11 +3,14 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 
 os.umask(0o077)
-OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/hichat-source-snapshot.db"
+# A new directory only this user can open, so nobody can plant or read the file.
+# TMPDIR chooses the disk; the path is in the JSON line printed at the end.
+OUT = os.path.join(tempfile.mkdtemp(prefix="hichat-snapshot-"), "source.db")
 dsn = os.environ.get("DATABASE_URL", "")
 u = urllib.parse.urlparse(dsn)
 if u.scheme not in ("libsql", "https", "http") or not u.netloc:
@@ -50,9 +53,6 @@ query("BEGIN DEFERRED TRANSACTION")
 if not baton:
     raise RuntimeError("server did not retain snapshot transaction")
 cols, rows = query("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'trigger' THEN 2 WHEN 'view' THEN 3 ELSE 4 END, name")
-os.makedirs(os.path.dirname(OUT) or ".", exist_ok=True)
-try: os.remove(OUT)
-except FileNotFoundError: pass
 db = sqlite3.connect(OUT)
 db.execute("PRAGMA journal_mode=DELETE")
 db.execute("PRAGMA foreign_keys=OFF")

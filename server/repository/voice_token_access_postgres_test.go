@@ -44,7 +44,9 @@ func TestPostgresVoiceTokenAccessSnapshot(t *testing.T) {
 	if repo == nil {
 		t.Fatal("PostgreSQL did not select the snapshot voice access reader")
 	}
-	now := time.Now().UTC()
+	// The first of the month: AddDate from the 31st can land in the same month.
+	today := time.Now().UTC()
+	now := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, time.UTC)
 	previous := now.AddDate(0, -1, 0)
 	execSeed(t, d, []seedStmt{
 		{q: "INSERT INTO livekit_monthly_usage(instance_id,year,month,used_seconds) VALUES('sfu',?,?,1234),('sfu',?,?,99999)",
