@@ -45,3 +45,13 @@ export function newerDMSource(next: Pick<DMMessage,"source_sequence"|"created_at
   const left = dmSourceSequence(next.source_sequence), right = dmSourceSequence(current.source_sequence);
   return left !== null && right !== null ? left >= right : compareMessageTimestamps(next.created_at, current.created_at) >= 0;
 }
+
+/** The server order of cached messages by id, without those whose order is unknown. */
+export function sequencesOf(rows: readonly { messageId: string; sourceSequence?: string }[]): Map<string, bigint> {
+  const sequences = new Map<string, bigint>();
+  for (const row of rows) {
+    const sequence = dmSourceSequence(row.sourceSequence);
+    if (sequence !== null) sequences.set(row.messageId, sequence);
+  }
+  return sequences;
+}

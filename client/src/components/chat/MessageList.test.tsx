@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { isNewestBeingRead } from "../../hooks/useNewestBeingRead";
 import MessageList from "./MessageList";
 
 const virtualizer = {
@@ -63,6 +64,34 @@ it.each(["reply", "mention"])("highlights the %s target after navigation", (sour
     expect(row).not.toHaveClass("msg-highlight");
   } finally {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("reads new messages of a channel only at the bottom of a focused page", () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  conversation.mode = "channel";
+  try {
+    const { container } = render(<MessageList />);
+    const list = container.querySelector(".messages-scroll")!;
+    Object.defineProperties(list, { scrollHeight: { value: 1000 }, clientHeight: { value: 200 } });
+    const scroll = (top: number) => { list.scrollTop = top; fireEvent.scroll(list); };
+    expect(isNewestBeingRead("conversation")).toBe(true);
+    scroll(800);
+    scroll(300);
+    expect(isNewestBeingRead("conversation")).toBe(false);
+    scroll(800);
+    expect(isNewestBeingRead("conversation")).toBe(true);
+    focus.mockReturnValue(false);
+    fireEvent.blur(window);
+    expect(isNewestBeingRead("conversation")).toBe(false);
+    focus.mockReturnValue(true);
+    fireEvent.focus(window);
+    expect(isNewestBeingRead("conversation")).toBe(true);
+  } finally {
+    conversation.mode = "dm";
+    focus.mockRestore();
     vi.unstubAllGlobals();
   }
 });

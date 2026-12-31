@@ -1,0 +1,22 @@
+{
+  "tr": {
+    "loadFailed": "Yüklenemedi",
+    "date": "Tarih",
+    "dateHint": "gg.aa.yyyy",
+    "time": "Saat",
+    "timeHint": "ss:dd",
+    "dateWrong": "Geçerli bir tarih ve saat yaz",
+    "reminders": "Hatırlatıcılar",
+    "pictureFailed": "Resim seçilemedi"
+  },
+  "en": {
+    "loadFailed": "Could not be loaded",
+    "date": "Date",
+    "dateHint": "dd.mm.yyyy",
+    "time": "Time",
+    "timeHint": "hh:mm",
+    "dateWrong": "Enter a valid date and time",
+    "reminders": "Reminders",
+    "pictureFailed": "The picture could not be chosen"
+  }
+}

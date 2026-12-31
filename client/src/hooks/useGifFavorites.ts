@@ -12,7 +12,7 @@
 import { useCallback, useMemo } from "react";
 import type { GifResult } from "../api/gif";
 import { usePreferencesStore } from "../stores/preferencesStore";
-import { KLIPY_REGEX } from "../utils/messageParsers";
+import { KLIPY_REGEX } from "../utils/messagePatterns";
 
 export const GIF_FAVORITES_KEY = "gif_favorites";
 export const MAX_GIF_FAVORITES = 50;

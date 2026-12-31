@@ -9,14 +9,7 @@
  */
 
 import { useEffect, useRef } from "react";
-import { useReadStateStore } from "../stores/readStateStore";
-import { useDMStore } from "../stores/dmStore";
-import { useGroupDMStore } from "../stores/groupDMStore";
-import { getAuthGeneration } from "../api/client";
-import { useAuthStore } from "../stores/authStore";
-import { useServerStore } from "../stores/serverStore";
-import { useNotificationStore } from "../stores/notificationStore";
-import { usePreferencesStore } from "../stores/preferencesStore";
+import { useUnreadTotals } from "./useUnreadTotals";
 import { getDesktopApi, tellDesktop } from "../platform/desktop";
 
 const BADGE_COLOR = "#ED4245";
@@ -139,18 +132,8 @@ function setFavicon(href: string): void {
 
 /** Called in AppLayout. Watches unread stores and updates badge accordingly. */
 export function useNotificationBadge(): void {
-  const channelUnreads = useReadStateStore((s) => s.unreadCounts);
-  const dmUnreads = useDMStore((s) => s.dmUnreadCounts);
-  const dmChannels = useDMStore((s) => s.channels);
-  const groups=useGroupDMStore(s=>s.groups),groupOwner=useGroupDMStore(s=>s.ownerId),groupGeneration=useGroupDMStore(s=>s.authGeneration),groupsReady=useGroupDMStore(s=>s.groupsReady);
-  const owner=useAuthStore(s=>s.user?.id),generation=useAuthStore(()=>getAuthGeneration());
-  const notificationUnread = useNotificationStore((s) => s.badgeUnreadCount);
-  const badgeEnabled = usePreferencesStore((s) => {
-    const value = s.data.notifications;
-    return !value || typeof value !== "object" || Array.isArray(value) || (value as Record<string, unknown>).unreadBadge !== false;
-  });
-  const activeServerId = useServerStore((s) => s.activeServerId);
-  const mutedServerIds = useServerStore((s) => s.mutedServerIds);
+  const { channels, direct, notices } = useUnreadTotals();
+  const total = channels + direct + notices;
 
   /** Original favicon image — loaded once, reused for badge overlay */
   const originalFaviconRef = useRef<HTMLImageElement | null>(null);
@@ -174,20 +157,6 @@ export function useNotificationBadge(): void {
   }, []);
 
   useEffect(() => {
-    // Exclude muted server's channel unreads from badge total
-    const isActiveMuted = activeServerId ? mutedServerIds.has(activeServerId) : false;
-    const channelTotal = isActiveMuted
-      ? 0
-      : Object.values(channelUnreads).reduce((sum, c) => sum + c, 0);
-    // Muted DMs keep their per-row badge but stay out of the app-level total
-    // (same contract as muted channels in CollapsedSidebar).
-    const dmTotal = Object.entries(dmUnreads).reduce((sum, [chId, c]) => {
-      const ch = dmChannels.find((d) => d.id === chId);
-      return ch?.is_muted ? sum : sum + c;
-    }, 0);
-    const groupTotal=groupsReady&&owner===groupOwner&&generation===groupGeneration?groups.reduce((sum,g)=>sum+(!g.is_muted&&(g.read_key_epoch===undefined||g.read_key_epoch===g.key_epoch)&&g.members.some(m=>m.id===owner)&&Number.isSafeInteger(g.unread_count)&&g.unread_count>0?g.unread_count:0),0):0;
-    const total = badgeEnabled ? channelTotal + dmTotal + groupTotal + notificationUnread : 0;
-
     document.title = total > 0
       ? `(${formatNotificationBadge(total)}) ${BASE_TITLE}`
       : BASE_TITLE;
@@ -217,5 +186,5 @@ export function useNotificationBadge(): void {
         }
       }
     }
-  }, [channelUnreads, dmUnreads, dmChannels, groups,groupOwner,groupGeneration,groupsReady,owner,generation,notificationUnread, activeServerId, mutedServerIds, badgeEnabled]);
+  }, [total]);
 }

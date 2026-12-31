@@ -1,0 +1,28 @@
+{
+  "tr": {
+    "details": "Sohbet ayrıntıları",
+    "blocked": "{{name}} engellendi. Yazmak için engeli kaldır.",
+    "encryption": "Uçtan uca şifreleme",
+    "loadOlder": "Daha eski mesajlarda ara",
+    "groupWelcome": "{{name}} grubunun başlangıcı. Mesajlar uçtan uca şifrelidir.",
+    "groupEncryption": "Mesajlar uçtan uca şifrelidir. Üyeler her değiştiğinde anahtar yenilenir: yeni gelen önceki mesajları, ayrılan sonrakileri okuyamaz.",
+    "groupOwner": "Grup sahibi",
+    "removeConfirm": "{{name}} gruptan çıkarılsın mı? Sonraki mesajları okuyamaz.",
+    "leaveConfirm": "{{name}} grubundan ayrılmak istiyor musun? Mesajlarını artık göremezsin.",
+    "leaveOwner": "{{name}} grubundan ayrılmak istiyor musun? Mesajlarını artık göremezsin; grubun sahibi en eski üye olur.",
+    "leaveLast": "{{name}} grubunda senden başka kimse yok. Ayrılırsan grup mesajlarıyla birlikte silinir."
+  },
+  "en": {
+    "details": "Conversation details",
+    "blocked": "You blocked {{name}}. Unblock them to write.",
+    "encryption": "End-to-end encryption",
+    "loadOlder": "Search older messages",
+    "groupWelcome": "This is the start of {{name}}. Messages are end-to-end encrypted.",
+    "groupEncryption": "Messages are end-to-end encrypted. The key changes whenever the members do: someone new cannot read earlier messages, and someone who left cannot read later ones.",
+    "groupOwner": "Group owner",
+    "removeConfirm": "Remove {{name}} from the group? They will not be able to read later messages.",
+    "leaveConfirm": "Leave {{name}}? You will no longer see its messages.",
+    "leaveOwner": "Leave {{name}}? You will no longer see its messages, and the longest-standing member becomes its owner.",
+    "leaveLast": "You are the only one in {{name}}. If you leave, the group is deleted along with its messages."
+  }
+}

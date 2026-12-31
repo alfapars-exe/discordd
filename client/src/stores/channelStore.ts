@@ -7,8 +7,7 @@ import * as channelApi from "../api/channels";
 import { getAuthGeneration } from "../api/client";
 import { useAuthStore } from "./authStore";
 import { useServerStore } from "./serverStore";
-import { getAuthSessionSnapshot } from "../api/authSessionEvents";
-import { useThreadStore } from "./threadStore";
+import { isOpenableChannel, knownServerThreads } from "./shared/openableChannel";
 import { useMessageStore } from "./messageStore";
 import { grantHistoryAccess, historyAccessDenied } from "./shared/channelHistoryAccess";
 import { Permissions, hasPermission } from "../utils/permissions";
@@ -72,13 +71,6 @@ type ChannelState = {
 // refresh, even if both requests concern the same currently visible server.
 const channelFetchTokens = new Map<string, symbol>();
 
-function knownServerThreads(serverId: string): Channel[] {
-  const threads = useThreadStore.getState();
-  const session = getAuthSessionSnapshot();
-  if (!session.ownerId || threads.ownerId !== session.ownerId || threads.authGeneration !== session.generation) return [];
-  return Object.values(threads.byID).filter((thread) => threads.serverIdByThread[thread.id] === serverId);
-}
-
 function reconcileHistoryAccess(serverId: string, previous: CategoryWithChannels[] | undefined, channels: Channel[]): void {
   const byId = new Map(channels.map((channel) => [channel.id, channel]));
   const reconcile = (id: string, permissionChannel: Channel | undefined) => {
@@ -131,7 +123,8 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
     const res = await channelApi.getChannels(serverId);
     if (channelFetchTokens.get(serverId) !== token || (useAuthStore.getState().user?.id ?? null) !== owner || getAuthGeneration() !== generation) return;
     if (res.success && res.data) {
-      const allVisible = res.data.flatMap((group) => group.channels);
+      const tree = res.data;
+      const allVisible = tree.flatMap((group) => group.channels);
       reconcileHistoryAccess(serverId, cached, allVisible);
       // Always update the cache — even if the user has already switched to
       // another server by the time the response arrives. Next time they come
@@ -147,11 +140,11 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
       if (UI_SHELL_V2) {
         const ui = useUIStore.getState();
         const remembered = ui.lastChannelByServer[serverId];
-        if (remembered && !allVisible.some((channel) => channel.id === remembered.channelId)) {
+        if (remembered && !isOpenableChannel(serverId, tree, remembered.channelId)) {
           ui.closeDestination(remembered.channelId);
         }
         const destination = useUIStore.getState().destination;
-        if (destination.serverInfo?.serverId === serverId && destination.type !== "server-home" && !allVisible.some((channel) => channel.id === destination.channelId)) {
+        if (destination.serverInfo?.serverId === serverId && destination.type !== "server-home" && !isOpenableChannel(serverId, tree, destination.channelId)) {
           ui.closeDestination(destination.channelId);
         }
       }
@@ -171,7 +164,7 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
       // themselves looking at a channel they didn't choose, sometimes
       // marking it read by accident. The empty state is fine: users land
       // on the welcome panel and pick a channel deliberately.
-      if (selectedChannelId && !allVisible.some((ch) => ch.id === selectedChannelId)) {
+      if (selectedChannelId && !isOpenableChannel(serverId, tree, selectedChannelId)) {
         selectedChannelId = null;
       }
 

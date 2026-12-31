@@ -32,12 +32,8 @@ import { useLongPress } from "../../hooks/useLongPress";
 import { useMessageEditing } from "../../hooks/useMessageEditing";
 import { useUserBadges } from "../../hooks/useUserBadges";
 import { useActiveRoles } from "../../stores/roleStore";
-import {
-  getHighestRoleColor,
-  getMessagePreviewUrls,
-  getRoleType,
-  renderMessageContent,
-} from "../../utils/messageParsers";
+import { renderMessageContent } from "../../utils/messageParsers";
+import { getHighestRoleColor, getMessagePreviewUrls, getRoleType } from "../../utils/messagePatterns";
 import { plainPreview } from "../../utils/expressionTokens";
 import type { MemberWithRoles, PublicUser } from "../../types";
 import DecoratedAvatar from "../cosmetics/DecoratedAvatar";

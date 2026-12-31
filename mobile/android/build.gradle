@@ -1,0 +1,67 @@
+buildscript {
+    ext {
+        buildToolsVersion = "37.0.0"
+        minSdkVersion = 24
+        compileSdkVersion = 37
+        targetSdkVersion = 37
+        ndkVersion = "28.2.13676358"
+        kotlinVersion = "2.3.21"
+    }
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath("com.android.tools.build:gradle")
+        classpath("com.facebook.react:react-native-gradle-plugin")
+        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin")
+    }
+}
+
+// Some libraries name an older SDK than their own dependencies ask for.
+subprojects {
+    plugins.withId("com.android.library") {
+        androidComponents.finalizeDsl { it.compileSdk = rootProject.ext.compileSdkVersion }
+    }
+}
+
+// Fixes to frame encryption that the LiveKit package does not name yet.
+allprojects {
+    configurations.configureEach {
+        resolutionStrategy.force("io.github.webrtc-sdk:android-prefixed:150.7871.10")
+    }
+}
+
+// The LiveKit package starts the encryption of a track on the JavaScript thread and does everything
+// else with a connection on a thread of its own. Listing the senders disposes the ones listed
+// before, so a track published while the connection was busy failed to be encrypted, and the call
+// ended. This builds the package with that one call on its thread too. WebRTC no longer disposes
+// them (webrtc-sdk/webrtc#355), but no Android release has that yet.
+subprojects { module ->
+    if (module.name != "livekit_react-native-webrtc") return
+    plugins.withId("com.android.library") {
+        def original = module.file("src/main/java")
+        def corrected = rootProject.file(".gradle/hichat/livekit-webrtc")
+        def call = "return frameCryptor.frameCryptorFactoryCreateFrameCryptor(config);"
+        def onItsThread = """try {
+            return ThreadUtils.submitToExecutor((Callable<String>) () ->
+                    frameCryptor.frameCryptorFactoryCreateFrameCryptor(config)).get();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }"""
+        module.delete(corrected)
+        module.copy {
+            from(original)
+            into(corrected)
+        }
+        def source = new File(corrected, "io/livekit/reactnative/webrtc/WebRTCModule.java")
+        def text = source.getText("UTF-8")
+        if (text.count(call) != 1) {
+            throw new GradleException("The LiveKit WebRTC package changed: check whether it still needs this correction")
+        }
+        source.setText(text.replace(call, onItsThread), "UTF-8")
+        module.android.sourceSets.main.java.srcDirs = [corrected]
+    }
+}
+
+apply plugin: "com.facebook.react.rootproject"

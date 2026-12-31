@@ -1,6 +1,6 @@
 import { VoiceFailure } from "../audio/voiceFailure";
 import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { isE2EESupported } from "livekit-client";
+import { startMediaEncryption } from "../audio/mediaEncryption";
 import { getAuthSessionSnapshot, subscribeAuthGenerationChanges, subscribeAuthOwnerChanges } from "../api/authSessionEvents";
 import { IndexedVoiceKeyProvider, isMediaKeyVersion } from "../audio/voiceEncryptionKeys";
 
@@ -25,8 +25,7 @@ export function useE2EEKeyProvider(passphrase: string | null | undefined, option
     let worker: Worker | null = null;
     let error: unknown = null;
     try {
-      if (!isE2EESupported()) throw new VoiceFailure("unsupported");
-      worker = new Worker(new URL("livekit-client/e2ee-worker", import.meta.url), { type: "module" });
+      worker = startMediaEncryption(keyProvider);
     } catch (failure) { error = failure; }
     const failedWorker = worker;
     const failWorker = () => {

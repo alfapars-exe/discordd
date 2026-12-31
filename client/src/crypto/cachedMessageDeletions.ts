@@ -14,6 +14,16 @@ function retire(): void {
 subscribeAuthGenerationChanges(retire);
 subscribeAuthOwnerChanges(retire);
 
+const forgottenListeners = new Set<(channelId: string, messageId: string) => void>();
+/** For open searches: the kept text of a message that still exists is no longer valid. */
+export function subscribeForgottenTexts(listener: (channelId: string, messageId: string) => void): () => void {
+  forgottenListeners.add(listener);
+  return () => { forgottenListeners.delete(listener); };
+}
+export function publishForgottenText(channelId: string, messageId: string): void {
+  for (const listener of [...forgottenListeners]) listener(channelId, messageId);
+}
+
 /** Reserve before publishing a deletion. Keep counts, never message IDs.
  * A retired operation cannot release a replacement session's reservation.
  */

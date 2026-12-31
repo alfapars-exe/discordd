@@ -172,7 +172,7 @@ function FriendsView() {
   function renderFriends(list:FriendshipWithUser[]){
     const status=ownSnapshot?friendsStatus:"idle";
     const retry=async()=>{if(retryPending.current)return;retryPending.current=true;try{await fetchFriends();}finally{retryPending.current=false;}};
-    return <>{status==="error"?<div role="alert"><p>{t("somethingWentWrong")}</p><button type="button" onClick={()=>void retry()}>{t("retry")}</button></div>:status!=="ready"?<p role="status">{t("loading")}</p>:null}
+    return <>{status==="error"?<div role="alert"><p>{t("somethingWentWrong")}</p><button type="button" onClick={()=>void retry()}>{t("errorBoundary.retry")}</button></div>:status!=="ready"?<p role="status">{t("loading")}</p>:null}
       {list.length>0||status==="ready"?renderList(list,"friend"):null}</>;
   }
 

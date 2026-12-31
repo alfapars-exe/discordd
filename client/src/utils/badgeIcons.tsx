@@ -92,7 +92,7 @@ export const BADGE_ICONS: BadgeIconDef[] = [
   {
     key: "skull",
     label: "Skull",
-    svg: <svg {...s}><circle cx="9" cy="12" r="1" fill="currentColor" /><circle cx="15" cy="12" r="1" fill="currentColor" /><path d="M8 20v2h8v-2" /><path d="M12.5 17-.5-1h-1l-.5 1" /><path d="M16 20a2 2 0 001.56-3.25 8 8 0 10-11.12 0A2 2 0 008 20" /></svg>,
+    svg: <svg {...s}><circle cx="9" cy="12" r="1" fill="currentColor" /><circle cx="15" cy="12" r="1" fill="currentColor" /><path d="M8 20v2h8v-2" /><path d="M12 15.5l-.6 1.5h1.2z" /><path d="M16 20a2 2 0 001.56-3.25 8 8 0 10-11.12 0A2 2 0 008 20" /></svg>,
   },
 ];
 

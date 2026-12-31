@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">HiChat</string>
+    <string name="call_channel">Voice call</string>
+    <string name="call_running">Voice call in progress</string>
+</resources>

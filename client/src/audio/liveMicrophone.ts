@@ -93,13 +93,13 @@ class LiveMicrophone {
     const requested = microphoneSettings(useVoiceStore.getState());
     // Let the graph cancel obsolete model preparation immediately, even while
     // the publication queue is waiting for the previous update to finish.
-    const updating = !this.forceReplace && this.processor && this.applied?.inputDevice === requested.inputDevice && this.applied.micProfile === requested.micProfile
+    const updating = !this.forceReplace && this.processor && this.applied?.inputDevice === requested.inputDevice && this.applied.micProfile === requested.micProfile && !this.processor.needsCapture?.(requested)
       ? this.processor.update(requested) : undefined;
     void updating?.catch(() => {});
     this.serial = this.serial.catch(() => {}).then(async () => {
       if (!this.current() || id !== this.generation) return;
       const settings = microphoneSettings(useVoiceStore.getState());
-      const replace = this.forceReplace || !this.track || this.applied?.inputDevice !== settings.inputDevice || this.applied?.micProfile !== settings.micProfile;
+      const replace = this.forceReplace || !this.track || this.applied?.inputDevice !== settings.inputDevice || this.applied?.micProfile !== settings.micProfile || !!this.processor?.needsCapture?.(settings);
       if (replace && this.shouldEnable()) {
         this.report({phase:"capturing"});
         const {track:candidateTrack,source}=await captureOwnedMicrophone(settings,()=>!this.disposed&&id===this.generation&&!this.failed&&this.shouldEnable());

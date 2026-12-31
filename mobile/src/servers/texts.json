@@ -1,0 +1,34 @@
+{
+  "tr": {
+    "moveUp": "Yukarı taşı",
+    "moveDown": "Aşağı taşı",
+    "markRead": "Okundu olarak işaretle",
+    "muted": "Mikrofonu kapalı",
+    "deafened": "Sesi kapalı",
+    "bitrate": "Ses kalitesi",
+    "shareLink": "Bağlantıyı paylaş",
+    "date": "tarih",
+    "dateForm": "YYYY-AA-GG",
+    "time": "Saat",
+    "timeForm": "SS:DD",
+    "noSuchTime": "Tarihi 2026-12-31, saati 20:30 biçiminde yazın.",
+    "endsBeforeStart": "Bitiş, başlangıçtan sonra olmalı.",
+    "colorForm": "Rengi #3498DB biçiminde yazın."
+  },
+  "en": {
+    "moveUp": "Move up",
+    "moveDown": "Move down",
+    "markRead": "Mark as read",
+    "muted": "Muted",
+    "deafened": "Deafened",
+    "bitrate": "Audio quality",
+    "shareLink": "Share link",
+    "date": "date",
+    "dateForm": "YYYY-MM-DD",
+    "time": "Time",
+    "timeForm": "HH:MM",
+    "noSuchTime": "Write the date like 2026-12-31 and the time like 20:30.",
+    "endsBeforeStart": "The end must be after the start.",
+    "colorForm": "Write the colour like #3498DB."
+  }
+}

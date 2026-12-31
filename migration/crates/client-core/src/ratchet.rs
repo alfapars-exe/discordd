@@ -13,6 +13,14 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Key(pub(crate) [u8; 32]);
+impl Key {
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 impl Drop for Key {
     fn drop(&mut self) {
         self.0.zeroize();
@@ -91,7 +99,7 @@ pub struct Wire {
     pub pre_key_info: Option<super::x3dh::PreKeyInfo>,
 }
 
-pub(crate) fn key(s: &str) -> Result<Key, &'static str> {
+pub fn key(s: &str) -> Result<Key, &'static str> {
     if s.len() != 44 {
         return Err("invalid_key");
     }

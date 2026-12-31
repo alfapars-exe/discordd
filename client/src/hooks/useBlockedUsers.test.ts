@@ -46,3 +46,12 @@ it("ends loading on network rejection", async () => {
   await waitFor(() => expect(result.current.isLoading).toBe(false));
   expect(result.current.blockedUsers).toEqual([]);
 });
+
+it("tells a failure from an empty list and loads again on request", async () => {
+  vi.mocked(api.listBlocked).mockResolvedValueOnce({ success: false }).mockResolvedValueOnce({ success: true, data: [bob] });
+  const { result } = renderHook(useBlockedUsers);
+  await waitFor(() => expect(result.current.failed).toBe(true));
+  act(() => result.current.retry());
+  expect(result.current).toMatchObject({ failed: false, isLoading: true });
+  await waitFor(() => expect(result.current.blockedUsers).toEqual([bob]));
+});

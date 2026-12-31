@@ -1,0 +1,4 @@
+<resources>
+    <string name="call_channel">Sesli görüşme</string>
+    <string name="call_running">Sesli görüşme sürüyor</string>
+</resources>

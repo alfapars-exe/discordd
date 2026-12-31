@@ -1,0 +1,102 @@
+name: React Native app
+on:
+  pull_request:
+    paths:
+      - 'mobile/**'
+      - 'client/src/**'
+      - 'electron/*contract.ts'
+      - 'migration/crates/client-core/**'
+      - 'migration/crates/protocol/**'
+      - '.github/workflows/mobile-rn.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mobile-rn-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          lfs: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: cargo clippy --locked --all-targets --manifest-path core/Cargo.toml -- -D warnings
+      # Includes the web client's encryption against the phone's, both ways.
+      - run: npm test
+      # The picture models give the web's results after their conversion.
+      - run: node --test classifier/convert.check.mjs
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          lfs: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - run: npm ci --ignore-scripts
+        working-directory: mobile
+      # The web client is the other side of the encrypted conversation.
+      - run: npm ci --prefix client --ignore-scripts && npm ci --prefix e2e --ignore-scripts
+      # Debug-signed, for the emulator: it only knows the test server.
+      - name: Build the app
+        working-directory: mobile/android
+        env:
+          HICHAT_SERVER_URL: http://localhost:9090
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          bash gradlew --no-daemon assembleDebug -PbundleInDebug -PreactNativeArchitectures=x86_64
+      - name: Start disposable PostgreSQL with mutual TLS
+        run: bash scripts/start-e2e-postgres.sh
+      - name: Use the app on an emulator
+        timeout-minutes: 20
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          bash mobile/e2e/run-android.sh mobile/android/app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/phone"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: android-emulator
+          path: ${{ runner.temp }}/phone
+          if-no-files-found: ignore
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: |
+          if [[ "${HICHAT_E2E_PG_CONTAINER:-}" == hichat-e2e-pg-* ]]; then docker rm -f "$HICHAT_E2E_PG_CONTAINER"; fi
+
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          lfs: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+        working-directory: mobile
+      - run: pod install
+        working-directory: mobile/ios
+      - name: Build for the simulator without signing
+        working-directory: mobile/ios
+        run: |
+          xcodebuild -version
+          xcodebuild -quiet -workspace HiChat.xcworkspace -scheme HiChat -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/hichat-ios" CODE_SIGNING_ALLOWED=NO build

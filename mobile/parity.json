@@ -1,0 +1,1172 @@
+{
+  "about": "Which part of mobile/src owes each item of coverage.json on the phone. \"done\" names the test that shows it.",
+  "items": {
+    "p0.coverage-ledger": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.baseline": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.visual-acceptance": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.release-checks": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.real-device-gate": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.deployment-boundary": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p1.settings-navigation": {
+      "area": "account",
+      "done": "account/settings.test.tsx: finds a setting by the name of a part of it and opens that page"
+    },
+    "p1.settings-dialog": {
+      "area": "account",
+      "done": "account/settings.test.tsx: says so when no setting matches, and shows the list for an unknown section"
+    },
+    "p1.profile-entry": {
+      "area": "account",
+      "done": "ui/shell.test.tsx: the own page opens the profile to change it"
+    },
+    "p1.logout": {
+      "area": "account",
+      "done": "account/settings.test.tsx: signs out"
+    },
+    "p1.appearance": {
+      "area": "preferences",
+      "done": "preferences/look.test.tsx: a theme, the time format and moving avatars are kept on the account"
+    },
+    "p1.related-links": {
+      "area": "preferences",
+      "done": "preferences/look.test.tsx: a theme, the time format and moving avatars are kept on the account"
+    },
+    "p1.preferences": {
+      "area": "preferences",
+      "done": "preferences/look.test.tsx: a choice the server did not take is said and sent again on request"
+    },
+    "p1.capabilities": {
+      "area": "shared",
+      "done": "preferences/support.test.tsx: says what the phone can do and what only a computer can"
+    },
+    "p1.single-shell": {
+      "area": "shared",
+      "done": "shell.test.tsx: one page at a time: the bar changes places, back returns to where one was"
+    },
+    "p1.drafts": {
+      "area": "shared",
+      "done": "chat/flows.test.tsx: a message still on its way leaves the draft of another channel alone"
+    },
+    "p1.channel-header": {
+      "area": "servers",
+      "done": "chat/actions.test.tsx: the header leads to the topic, members, saved messages and channel options"
+    },
+    "p1.voice-binding": {
+      "area": "voice",
+      "done": "voice/room.test.tsx: goes on below other pages, and the strip leads back to its channel"
+    },
+    "p2.password": {
+      "area": "account",
+      "done": "account/security.test.tsx: a new password ends this sign-in"
+    },
+    "p2.totp": {
+      "area": "account",
+      "done": "account/security.test.tsx: sets up the second factor, shows the recovery codes once and turns it off again"
+    },
+    "p2.recovery-codes": {
+      "area": "account",
+      "done": "account/security.test.tsx: sets up the second factor, shows the recovery codes once and turns it off again"
+    },
+    "p2.sessions": {
+      "area": "account",
+      "done": "account/security.test.tsx: ends another sign-in only with the second factor, and this one signs out"
+    },
+    "p2.account-status": {
+      "area": "account",
+      "done": "account/security.test.tsx: shows bans and timeouts page by page, and an error when they cannot be read"
+    },
+    "p2.disable-reactivate": {
+      "area": "account",
+      "done": "account/security.test.tsx: disables the account after a second question"
+    },
+    "p2.delete": {
+      "area": "account",
+      "done": "account/security.test.tsx: an owned server has to be handed over before the account can go"
+    },
+    "p2.account-fields": {
+      "area": "account",
+      "done": "account/security.test.tsx: changes the address and keeps what was typed when the password is wrong"
+    },
+    "p2.security-limits": {
+      "area": "account",
+      "done": "account/security.test.tsx: shows bans and timeouts page by page, and an error when they cannot be read"
+    },
+    "p2.service-data": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
+    },
+    "p2.telemetry-consent": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
+    },
+    "p2.personalization-consent": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
+    },
+    "p2.sponsored-activity": {
+      "not_applicable": "Excluded from the product."
+    },
+    "p2.sponsored-third-party": {
+      "not_applicable": "Excluded from the product."
+    },
+    "p2.export": {
+      "area": "account",
+      "done": "account/security.test.tsx: exports the data, saves it, and says when the export has gone"
+    },
+    "p2.clip-consent": {
+      "area": "account",
+      "done": "account/security.test.tsx: recording of one’s voice in clips is off until it is allowed"
+    },
+    "p2.profile-audience": {
+      "area": "account",
+      "done": "account/profile.test.tsx: chooses who sees the profile and hears of its changes"
+    },
+    "p2.profile-update-sharing": {
+      "area": "account",
+      "done": "account/profile.test.tsx: chooses who sees the profile and hears of its changes"
+    },
+    "p2.persistent-call-identity": {
+      "area": "account",
+      "done": "client/crypto/crypto.interop.test.ts: a changed identity is reported once and loses its verification"
+    },
+    "p2.recording": {
+      "area": "account",
+      "done": "voice/clip.test.tsx: makes a clip of those who agree, plays it to its end or until stopped, and drops it"
+    },
+    "p3.sensitive-sexual": {
+      "area": "preferences",
+      "done": "chat/classify.test.tsx: each kind follows its own setting, with the thresholds of the web"
+    },
+    "p3.sensitive-disturbing": {
+      "area": "preferences",
+      "done": "chat/classify.test.tsx: each kind follows its own setting, with the thresholds of the web"
+    },
+    "p3.spam": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: spam is hidden from strangers, from everyone or from nobody"
+    },
+    "p3.classifier": {
+      "area": "chat",
+      "done": "chat/classify.test.tsx: an encrypted picture is looked at once it is decrypted, on this device only"
+    },
+    "p3.classification-failure": {
+      "area": "chat",
+      "done": "chat/classify.test.tsx: a picture that cannot be looked at stays hidden, until another try or a tap"
+    },
+    "p3.server-dm-selector": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: direct messages of members, in general and for one server"
+    },
+    "p3.direct-messages": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: direct messages of members, in general and for one server"
+    },
+    "p3.message-requests": {
+      "area": "dm",
+      "done": "dm/dm.test.tsx: is accepted, then can be answered"
+    },
+    "p3.friend-everyone": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
+    },
+    "p3.friend-mutual": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
+    },
+    "p3.friend-server": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
+    },
+    "p3.friend-custom-message": {
+      "area": "dm",
+      "done": "dm/messages.test.tsx: begins with the words that go with a friend request"
+    },
+    "p3.ignored": {
+      "area": "account",
+      "done": "account/people.test.tsx: finds an ignored person and stops ignoring only them"
+    },
+    "p3.blocked": {
+      "area": "account",
+      "done": "account/people.test.tsx: unblocks someone, and keeps them listed while that fails"
+    },
+    "p4.reply": {
+      "area": "chat",
+      "done": "chat/messages.test.tsx: a reply names its message, goes with the next one, and a failed one stays"
+    },
+    "p4.reactions": {
+      "area": "chat",
+      "done": "chat/messages.test.tsx: reactions are added from the menu and taken back with a press"
+    },
+    "p4.bookmark": {
+      "area": "inbox",
+      "done": "inbox/inbox.test.tsx: saved messages keep a note, open their source and can be taken off"
+    },
+    "p4.edit": {
+      "area": "chat",
+      "done": "chat/messages.test.tsx: own messages are edited and deleted, others only by who may"
+    },
+    "p4.delete": {
+      "area": "chat",
+      "done": "chat/messages.test.tsx: own messages are edited and deleted, others only by who may"
+    },
+    "p4.pin": {
+      "area": "chat",
+      "done": "chat/messages.test.tsx: a moderator pins, saves and copies the id; the pin is on the pins page"
+    },
+    "p4.copy-text": {
+      "area": "chat",
+      "done": "chat/actions.test.tsx: %s of a message goes to the clipboard"
+    },
+    "p4.copy-id": {
+      "area": "chat",
+      "done": "chat/actions.test.tsx: %s of a message goes to the clipboard"
+    },
+    "p4.menu": {
+      "area": "chat",
+      "done": "chat/conversation.test.tsx: a conversation without a server hides, replaces and sends through its context"
+    },
+    "p4.forward": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a message is forwarded to another channel; a refusal says so and stays open"
+    },
+    "p4.forward-e2ee": {
+      "area": "chat",
+      "done": "chat/media.test.tsx: forwarding an encrypted message encrypts its file anew and sends nothing readable"
+    },
+    "p4.thread": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a thread starts from a message, opens, and is read-only once archived"
+    },
+    "p4.thread-lifecycle": {
+      "area": "chat",
+      "done": "chat/actions.test.tsx: a thread is archived and opened again; a refusal changes nothing"
+    },
+    "p4.reminder": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a reminder is set and a message is reported"
+    },
+    "p4.unread": {
+      "area": "chat",
+      "done": "chat/messages.test.tsx: reading waits for the newest message, and marking unread is not undone"
+    },
+    "p4.copy-link": {
+      "area": "chat",
+      "done": "chat/actions.test.tsx: %s of a message goes to the clipboard"
+    },
+    "p4.report": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a reminder is set and a message is reported"
+    },
+    "p4.apps-entry": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a bot is asked to act on a message"
+    },
+    "p4.group-create": {
+      "area": "dm",
+      "done": "dm/messages.test.tsx: makes a group of the chosen friends"
+    },
+    "p4.group-membership": {
+      "area": "dm",
+      "done": "dm/group.test.tsx: are changed by the owner, who is told when it fails"
+    },
+    "p4.group-message": {
+      "area": "dm",
+      "done": "dm/group.test.tsx: sends only ciphertext, shows the words here, and is read"
+    },
+    "p4.group-rekey": {
+      "area": "dm",
+      "done": "dm/group.test.tsx: leaves out the devices of a member who was removed"
+    },
+    "p4.group-call": {
+      "area": "voice",
+      "done": "voice/group/group.test.tsx: runs a whole call: joined by its button, with people, sound, camera, screen and an end"
+    },
+    "p4.invite-search": {
+      "area": "servers",
+      "done": "servers/invites.test.tsx: finds a friend, and tells when the link could not be made"
+    },
+    "p4.invite-per-recipient": {
+      "area": "servers",
+      "done": "servers/invites.test.tsx: sends friends the shown link, and again only to whom it did not reach"
+    },
+    "p4.invite-link": {
+      "area": "servers",
+      "done": "servers/invites.test.tsx: sends friends the shown link, and again only to whom it did not reach"
+    },
+    "p4.invite-expiry": {
+      "area": "servers",
+      "done": "servers/invites.test.tsx: the settings make an invite and delete one after a question"
+    },
+    "p4.invite-target": {
+      "area": "servers"
+    },
+    "p4.invite-private-warning": {
+      "area": "servers",
+      "done": "servers/invites.test.tsx: another limit or channel makes another link, with a warning for a private channel"
+    },
+    "p4.media-open": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: the pictures of a message open as a gallery, a video plays in its place"
+    },
+    "p4.media-download": {
+      "area": "chat",
+      "done": "chat/media.test.tsx: the original of a picture opens outside the app; a failure is told"
+    },
+    "p4.media-close": {
+      "area": "chat",
+      "done": "chat/actions.test.tsx: a picture shows who sent it and when, is saved, and closes"
+    },
+    "p4.media-author": {
+      "area": "chat",
+      "done": "chat/actions.test.tsx: a picture shows who sent it and when, is saved, and closes"
+    },
+    "p4.media-zoom": {
+      "area": "chat",
+      "done": "chat/media.test.tsx: a picture is enlarged with two fingers, two taps or an accessibility action"
+    },
+    "p4.media-gallery": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: the pictures of a message open as a gallery, a video plays in its place"
+    },
+    "p4.media-forward": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: the pictures of a message open as a gallery, a video plays in its place"
+    },
+    "p4.media-menu": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: the pictures of a message open as a gallery, a video plays in its place"
+    },
+    "p5.profile-fields": {
+      "area": "account",
+      "done": "account/profile.test.tsx: keeps what was typed when saving fails, then saves only what changed"
+    },
+    "p5.profile-avatar": {
+      "area": "account",
+      "done": "account/profile.test.tsx: cuts an avatar, sends a GIF whole and refuses what is too large"
+    },
+    "p5.profile-banner": {
+      "area": "account",
+      "done": "account/profile.test.tsx: keeps a banner the server refused, and takes a saved one away"
+    },
+    "p5.profile-cosmetics": {
+      "area": "account",
+      "done": "account/cosmetics.test.tsx: tries things on, and saves only what changed"
+    },
+    "p5.profile-preview": {
+      "area": "account",
+      "done": "account/cosmetics.test.tsx: tries things on, and saves only what changed"
+    },
+    "p5.profile-note": {
+      "area": "people",
+      "done": "people/people.test.tsx: saves the private note when leaving the page, and keeps it when that fails"
+    },
+    "p5.profile-actions": {
+      "area": "people",
+      "done": "people/people.test.tsx: writes, calls, befriends and ignores"
+    },
+    "p5.three-columns": {
+      "not_applicable": "A phone has one column: the editor, the preview and the board are pages, each with its own item here."
+    },
+    "p5.scope": {
+      "area": "account",
+      "done": "account/profile.test.tsx: builds a board of widgets and links for one server"
+    },
+    "p5.animated-banner": {
+      "area": "account",
+      "done": "people/people.test.tsx: plays a moving banner, but keeps it still for whoever wants less motion"
+    },
+    "p5.theme-colors": {
+      "area": "account",
+      "done": "account/profile.test.tsx: takes a colour only when it is one, and changes the language with the profile"
+    },
+    "p5.free-cosmetics": {
+      "area": "account",
+      "done": "account/cosmetics.test.tsx: tries things on, and saves only what changed"
+    },
+    "p5.board-tabs": {
+      "area": "people",
+      "done": "people/people.test.tsx: shows board, activity and wishlist, and opens only web links"
+    },
+    "p5.widget-library": {
+      "area": "account",
+      "done": "account/profile.test.tsx: builds a board of widgets and links for one server"
+    },
+    "p5.widget-order": {
+      "area": "account",
+      "done": "account/profile.test.tsx: builds a board of widgets and links for one server"
+    },
+    "p5.favorite-game": {
+      "area": "people",
+      "done": "people/people.test.tsx: shows board, activity and wishlist, and opens only web links"
+    },
+    "p5.liked-games": {
+      "area": "people",
+      "done": "people/people.test.tsx: shows board, activity and wishlist, and opens only web links"
+    },
+    "p5.rotation-games": {
+      "area": "people",
+      "done": "people/people.test.tsx: shows board, activity and wishlist, and opens only web links"
+    },
+    "p5.wishlist": {
+      "area": "people",
+      "done": "people/people.test.tsx: shows board, activity and wishlist, and opens only web links"
+    },
+    "p5.game-link-widgets": {
+      "area": "people",
+      "done": "people/people.test.tsx: shows board, activity and wishlist, and opens only web links"
+    },
+    "p5.watching-status": {
+      "area": "account",
+      "done": "account/profile.test.tsx: builds a board of widgets and links for one server"
+    },
+    "p5.badges-tags": {
+      "area": "people",
+      "done": "people/people.test.tsx: shows who it is, with granted badges, join date and roles of the server"
+    },
+    "p5.manual-links": {
+      "area": "account",
+      "done": "account/profile.test.tsx: builds a board of widgets and links for one server"
+    },
+    "p5.link-cards": {
+      "area": "people",
+      "done": "people/people.test.tsx: shows board, activity and wishlist, and opens only web links"
+    },
+    "p6.desktop": {
+      "not_applicable": "Needs system notifications, which the phone has not today: a separate decision."
+    },
+    "p6.taskbar-flash": {
+      "not_applicable": "No taskbar."
+    },
+    "p6.stream-notifications": {
+      "area": "inbox",
+      "done": "inbox/inbox.test.tsx: says what happened and opens the message that was meant"
+    },
+    "p6.friend-anniversary": {
+      "area": "inbox",
+      "done": "inbox/inbox.test.tsx: says what happened and opens the message that was meant"
+    },
+    "p6.online-friends": {
+      "area": "inbox",
+      "done": "inbox/inbox.test.tsx: says what happened and opens the message that was meant"
+    },
+    "p6.profile-updates": {
+      "area": "inbox",
+      "done": "inbox/inbox.test.tsx: says what happened and opens the message that was meant"
+    },
+    "p6.reaction-notifications": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: notifications: only what was changed is sent, and muting everything locks the sounds"
+    },
+    "p6.event-crud": {
+      "area": "servers",
+      "done": "servers/events.test.tsx: creates an event"
+    },
+    "p6.event-rsvp": {
+      "area": "servers",
+      "done": "servers/events.test.tsx: marks interest, and says so when that fails"
+    },
+    "p6.event-scheduler": {
+      "area": "inbox",
+      "done": "inbox/inbox.test.tsx: says what happened and opens the message that was meant"
+    },
+    "p6.sound-pack": {
+      "area": "shared",
+      "done": "preferences/sounds.test.tsx: each sound pack can be heard, and the choice is there again after signing in anew"
+    },
+    "p6.sound-message": {
+      "area": "shared",
+      "done": "preferences/sounds.test.tsx: a new message sounds as chosen: elsewhere, in the open channel, or not at all"
+    },
+    "p6.sound-current-channel": {
+      "area": "shared",
+      "done": "preferences/sounds.test.tsx: a new message sounds as chosen: elsewhere, in the open channel, or not at all"
+    },
+    "p6.sound-incoming": {
+      "area": "voice",
+      "done": "preferences/sounds.test.tsx: a call rings as chosen until it is accepted or declined"
+    },
+    "p6.sound-mute-all": {
+      "area": "shared",
+      "done": "preferences/sounds.test.tsx: a new message sounds as chosen: elsewhere, in the open channel, or not at all"
+    },
+    "p6.badge": {
+      "area": "shared",
+      "done": "shell.test.tsx: the tabs count what is unread, unless that is switched off"
+    },
+    "p6.email-communication": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: email: single categories, and leaving all of them at once"
+    },
+    "p6.email-social": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: email: single categories, and leaving all of them at once"
+    },
+    "p6.email-updates": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: email: single categories, and leaving all of them at once"
+    },
+    "p6.email-tips": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: email: single categories, and leaving all of them at once"
+    },
+    "p6.email-recommendations": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: email: single categories, and leaving all of them at once"
+    },
+    "p6.unsubscribe-all": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: email: single categories, and leaving all of them at once"
+    },
+    "p6.advanced": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: notifications: only what was changed is sent, and muting everything locks the sounds"
+    },
+    "p6.email-queue": {
+      "not_applicable": "The server's own delivery; no client has a part in it."
+    },
+    "p7.preview": {
+      "area": "preferences",
+      "done": "preferences/look.test.tsx: accessibility choices show in the preview and are stored"
+    },
+    "p7.text-size": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: messages of channels and private conversations have the chosen text size"
+    },
+    "p7.underline-links": {
+      "area": "preferences",
+      "done": "chat/look.test.tsx: links in the text and on cards are underlined when that is chosen"
+    },
+    "p7.display-name-styles": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: styled names are plain where the reader does not want them"
+    },
+    "p7.ui-density": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: rows are lower or higher with the density, but never too low to touch"
+    },
+    "p7.message-density": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: compact messages have no picture beside them"
+    },
+    "p7.message-gap": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: groups of messages keep the chosen distance, also after signing in again"
+    },
+    "p7.zoom": {
+      "not_applicable": "The phone's own text and display size take its place."
+    },
+    "p7.saturation": {
+      "area": "preferences",
+      "done": "ui/theme.test.tsx: what is on screen follows the theme, contrast and saturation"
+    },
+    "p7.custom-color-saturation": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: softer colours reach the colours of roles only when that is chosen"
+    },
+    "p7.high-contrast": {
+      "area": "preferences",
+      "done": "ui/theme.test.tsx: what is on screen follows the theme, contrast and saturation"
+    },
+    "p7.sync-contrast": {
+      "area": "preferences",
+      "done": "ui/theme.test.tsx: what is on screen follows the theme, contrast and saturation"
+    },
+    "p7.role-colors": {
+      "area": "preferences",
+      "done": "chat/look.test.tsx: names, mentions and shields have the colour of a role only when names may"
+    },
+    "p7.official-messages": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: messages of bots stand out as chosen, and nobody else can look like one"
+    },
+    "p7.switch-indicators": {
+      "area": "preferences",
+      "done": "ui/shell.test.tsx: a switch shows a sign for on and off when that is chosen"
+    },
+    "p7.reduced-motion": {
+      "area": "preferences",
+      "done": "ui/shell.test.tsx: sheets stand still for whoever wants less motion, here or on the phone"
+    },
+    "p7.sync-motion": {
+      "area": "preferences",
+      "done": "ui/shell.test.tsx: sheets stand still for whoever wants less motion, here or on the phone"
+    },
+    "p7.notification-duration": {
+      "area": "preferences",
+      "done": "ui/shell.test.tsx: notices stay at least as long as chosen, and longer ones are not cut short"
+    },
+    "p7.gif-playback": {
+      "area": "preferences",
+      "done": "chat/look.test.tsx: GIFs wait for a tap in messages and in the viewer unless they may play"
+    },
+    "p7.emoji-animation": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: moving emoji stand still in messages and reactions when that is chosen"
+    },
+    "p7.sticker-animation": {
+      "area": "preferences",
+      "done": "chat/look.test.tsx: a sticker moves always, when touched or never"
+    },
+    "p7.speech-rate": {
+      "area": "preferences",
+      "done": "preferences/speech.test.tsx: reads new messages aloud at the chosen speed, once that is on"
+    },
+    "p7.image-descriptions": {
+      "area": "preferences",
+      "done": "preferences/chatLook.test.tsx: a picture always has a description, and shows it when that is chosen"
+    },
+    "p7.legacy-composer": {
+      "not_applicable": "The composer is already the system's own text field."
+    },
+    "p7.language": {
+      "area": "preferences",
+      "done": "preferences/look.test.tsx: the language changes only once the server has taken it"
+    },
+    "p7.time-format": {
+      "area": "preferences",
+      "done": "chat/look.test.tsx: times of messages and of found ones follow the chosen clock"
+    },
+    "p8.autostart": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.start-minimized": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.close-to-tray": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.hardware-acceleration": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.custom-keybinds": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.shortcut-registry": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.message-shortcuts": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.navigation-shortcuts": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.drag-shortcuts": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.chat-shortcuts": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.voice-shortcuts": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.other-shortcuts": {
+      "not_applicable": "Windows start-up, tray, graphics and keyboard shortcuts."
+    },
+    "p8.system-helper": {
+      "not_applicable": "A desktop process."
+    },
+    "p8.performance-trace": {
+      "not_applicable": "Records the desktop app itself; the web does not offer it either."
+    },
+    "p8.developer-mode": {
+      "area": "preferences",
+      "done": "preferences/look.test.tsx: developer mode stays on this phone"
+    },
+    "p8.owned-app-registry": {
+      "area": "preferences",
+      "done": "preferences/applications.test.tsx: a new bot: its token is shown once, can be copied and is not lost by leaving"
+    },
+    "p8.app-grants": {
+      "area": "preferences",
+      "done": "preferences/games.test.tsx: linked games: one is allowed, silenced and removed"
+    },
+    "p8.app-invoke": {
+      "area": "chat",
+      "done": "chat/flows.test.tsx: a bot is asked to act on a message"
+    },
+    "p8.test-mode": {
+      "area": "preferences",
+      "done": "preferences/applications.test.tsx: test mode and actions are saved, and a saved action can be tried"
+    },
+    "p8.linked-games": {
+      "area": "preferences",
+      "done": "preferences/games.test.tsx: linked games: one is allowed, silenced and removed"
+    },
+    "p8.game-message-delivery": {
+      "area": "preferences",
+      "done": "preferences/games.test.tsx: linked games: one is allowed, silenced and removed"
+    },
+    "p9.input-device": {
+      "area": "voice"
+    },
+    "p9.output-device": {
+      "area": "voice"
+    },
+    "p9.microphone-level": {
+      "area": "voice"
+    },
+    "p9.output-level": {
+      "area": "voice",
+      "done": "voice/calls/calls.test.tsx: sets how loud the other person is, and hears nobody while deafened"
+    },
+    "p9.noise-processing": {
+      "area": "voice"
+    },
+    "p9.ptt": {
+      "area": "voice",
+      "done": "voice/room.test.tsx: push to talk lets go when the app leaves the screen"
+    },
+    "p9.camera-preview": {
+      "area": "voice",
+      "done": "voice/settings/settings.test.tsx: previews the chosen camera, and opens nothing once the page was left"
+    },
+    "p9.camera-live-switch": {
+      "area": "voice",
+      "done": "voice/calls/calls.test.tsx: changes between the front and the back camera, and says so when that fails"
+    },
+    "p9.camera-cancel": {
+      "area": "voice",
+      "done": "voice/people.test.tsx: stays off when the person left before allowing it"
+    },
+    "p9.screenshare": {
+      "area": "voice",
+      "done": "voice/people.test.tsx: starts after the phone said yes, tells the server, and stops"
+    },
+    "p9.share-audio": {
+      "area": "voice"
+    },
+    "p9.share-quality": {
+      "area": "voice",
+      "done": "voice/people.test.tsx: another quality reaches a running share and stays after a loss of the connection"
+    },
+    "p9.voice-effects": {
+      "area": "voice",
+      "done": "voice/settings/settings.test.tsx: play and are tried as chosen, one by one and all together"
+    },
+    "p9.soundboard": {
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: sounds are searched and played, and who plays one is shown"
+    },
+    "p9.call-reconnect": {
+      "area": "voice"
+    },
+    "p9.device-acceptance": {
+      "area": "voice"
+    },
+    "p10.youtube-play": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: plays a playlist link and says that some of it was left out"
+    },
+    "p10.controls": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: pauses, resumes, skips and stops"
+    },
+    "p10.playlist": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: plays a playlist link and says that some of it was left out"
+    },
+    "p10.search": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: searches for a song and adds it to the queue"
+    },
+    "p10.queue-identity": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: follows the live events, and an old button does not touch the next track"
+    },
+    "p10.queue-remove": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: moves and removes tracks by their own ids"
+    },
+    "p10.queue-reorder": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: moves and removes tracks by their own ids"
+    },
+    "p10.seek": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: seeks, shuffles and repeats"
+    },
+    "p10.shuffle": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: seeks, shuffles and repeats"
+    },
+    "p10.repeat": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: seeks, shuffles and repeats"
+    },
+    "p10.personal-volume": {
+      "area": "voice",
+      "done": "voice/people.test.tsx: the volume of the music bot is only for this listener, and its page opens from the room"
+    },
+    "p10.queue-persistence": {
+      "area": "voice"
+    },
+    "p10.restart-paused": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: goes on with the queue that a restart of the server paused"
+    },
+    "p10.reconnect": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: offers another try when the state does not load, and comes back by itself"
+    },
+    "p10.encrypted-room": {
+      "area": "voice"
+    },
+    "p10.errors": {
+      "area": "voice",
+      "done": "voice/music/music.test.tsx: says so when the server refuses, and refreshes after a conflict"
+    },
+    "p10.music-release": {
+      "area": "voice"
+    },
+    "p11.detect-games": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.manual-game": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.recent-games": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.game-metadata": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.activity-global": {
+      "area": "preferences",
+      "done": "preferences/games.test.tsx: activity: sharing in general, with new servers, with one and with all servers"
+    },
+    "p11.online-share": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
+    },
+    "p11.stream-share": {
+      "area": "preferences",
+      "done": "preferences/choices.test.tsx: privacy: filters, friend requests and consents"
+    },
+    "p11.new-server-policy": {
+      "area": "preferences",
+      "done": "preferences/games.test.tsx: activity: sharing in general, with new servers, with one and with all servers"
+    },
+    "p11.server-search-sort": {
+      "area": "preferences",
+      "done": "preferences/games.test.tsx: activity: sharing in general, with new servers, with one and with all servers"
+    },
+    "p11.server-sharing": {
+      "area": "preferences",
+      "done": "preferences/games.test.tsx: activity: sharing in general, with new servers, with one and with all servers"
+    },
+    "p11.friend-join": {
+      "area": "preferences",
+      "done": "preferences/games.test.tsx: activity: sharing in general, with new servers, with one and with all servers"
+    },
+    "p11.voice-join": {
+      "area": "preferences",
+      "done": "preferences/games.test.tsx: activity: sharing in general, with new servers, with one and with all servers"
+    },
+    "p11.join-protocol": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-current-game": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-master": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-compatibility": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-report": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-hotkey": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-focus": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-click-through": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-widgets": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-reset": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.voice-widget-preview": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.avatar-size": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.name-display": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.user-display": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.max-users": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.voice-widget-pin": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-message": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-welcome": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-live": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-game-activity": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p11.overlay-now-playing": {
+      "not_applicable": "Finds, joins or draws over games on Windows."
+    },
+    "p0.excluded-phone": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.excluded-family": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.excluded-age": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.excluded-age-commands": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.excluded-ios-age": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.excluded-payment": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.excluded-oauth": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.excluded-native-mobile": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.excluded-exclusive-fullscreen": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.github-integration": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p0.windows-update": {
+      "not_applicable": "Delivery and evidence bookkeeping, or excluded from the product."
+    },
+    "p1.mobile-layout": {
+      "area": "shared",
+      "done": "shell.test.tsx: one page at a time: the bar changes places, back returns to where one was"
+    },
+    "p1.mobile-drawers": {
+      "not_applicable": "The drawers of the narrow web page: here the Servers tab and the Members page take their place."
+    },
+    "p1.mobile-header": {
+      "area": "shared",
+      "done": "shell.test.tsx: the page of a channel carries its name and leads to the channels and the members"
+    },
+    "p1.mobile-tab-bar": {
+      "area": "shared",
+      "done": "shell.test.tsx: one page at a time: the bar changes places, back returns to where one was"
+    },
+    "p1.mobile-keyboard-offset": {
+      "area": "shared",
+      "done": "shell.test.tsx: the message field moves above the keyboard and down again"
+    },
+    "p1.mobile-safe-area": {
+      "area": "shared",
+      "done": "shell.test.tsx: nothing lies under the notch or the gesture bar, and the status bar can be read"
+    },
+    "p1.mobile-app-resume": {
+      "area": "shared",
+      "done": "shell.test.tsx: coming back to the app connects again without a new sign-in"
+    },
+    "p1.mobile-back-button": {
+      "area": "shared",
+      "done": "shell.test.tsx: the back button of the phone goes back, and on the first page is left to the phone"
+    },
+    "p1.admin-platform-access": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: losing the right closes an open page and stops what was being confirmed"
+    },
+    "p1.admin-livekit-instances": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: a new LiveKit instance needs its key and is not lost by going back"
+    },
+    "p1.admin-livekit-metrics": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: LiveKit: an unreachable instance shows no numbers, only changes are sent, servers move before deletion"
+    },
+    "p1.admin-livekit-quota": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: quota: a changed number is saved on leaving the field and comes back when refused"
+    },
+    "p1.admin-servers": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: servers: move to another instance, write to the owner, delete"
+    },
+    "p1.admin-users": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: people: search, sort, ban with a reason, unban, make admin, delete"
+    },
+    "p1.admin-logs": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: logs: filtered and paged by the server, details open, all cleared after a question"
+    },
+    "p1.admin-delivery-health": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: message delivery shows the queue, or that it cannot be read"
+    },
+    "p1.admin-feedback": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: feedback: filtered, answered, its state changed, and a ticket written"
+    },
+    "p1.admin-connections": {
+      "not_applicable": "Chooses the desktop app's backend; the phone's is fixed when it is built."
+    },
+    "p1.server-general-admin": {
+      "area": "servers",
+      "done": "servers/settings.test.tsx: general settings keep what could not be saved"
+    },
+    "p1.server-channel-admin": {
+      "area": "servers",
+      "done": "servers/channels.test.tsx: makes a channel, renames it and denies a role one permission"
+    },
+    "p1.server-roles": {
+      "area": "servers",
+      "done": "servers/settings.test.tsx: a role is dragged to its place, and goes back when the server refuses"
+    },
+    "p1.server-member-roles": {
+      "area": "people",
+      "done": "people/people.test.tsx: gives roles below the own one, without powers the giver lacks"
+    },
+    "p1.server-nickname": {
+      "area": "people",
+      "done": "people/people.test.tsx: sets a nickname, and says in the sheet when that is refused"
+    },
+    "p1.server-expressions-admin": {
+      "area": "servers",
+      "done": "servers/settings.test.tsx: uploads an emoji once its name is free, and refuses a file that is too large"
+    },
+    "p1.server-invite-admin": {
+      "area": "servers",
+      "done": "servers/invites.test.tsx: the settings make an invite and delete one after a question"
+    },
+    "p1.server-ownership-transfer": {
+      "area": "people",
+      "done": "people/people.test.tsx: is given only after a yes, and then the section is gone"
+    },
+    "p3.server-kick": {
+      "area": "people",
+      "done": "people/people.test.tsx: stays on the page when a kick fails and leaves it when it works"
+    },
+    "p3.server-ban": {
+      "area": "people",
+      "done": "people/people.test.tsx: bans for a while or for good, with the reason"
+    },
+    "p3.server-timeout": {
+      "area": "people",
+      "done": "people/people.test.tsx: times out and lifts it again"
+    },
+    "p3.server-audit-log": {
+      "area": "servers",
+      "done": "servers/events.test.tsx: the audit log loads older entries, shows new ones and closes when the right is taken"
+    },
+    "p3.voice-moderation": {
+      "area": "voice",
+      "done": "voice/people.test.tsx: a moderator mutes, deafens, moves and sends out"
+    },
+    "p3.platform-ban": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: people: search, sort, ban with a reason, unban, make admin, delete"
+    },
+    "p3.admin-reports": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: reports: filter, evidence only when shared, status, ban"
+    },
+    "p5.admin-badges": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: badges: made, changed to an own picture, deleted, given to a person and taken back"
+    },
+    "p6.admin-email-campaigns": {
+      "area": "admin",
+      "done": "admin/admin.test.tsx: a campaign is checked, kept while closed, and published once"
+    },
+    "p9.mobile-voice-card": {
+      "area": "voice",
+      "done": "voice/room.test.tsx: goes on below other pages, and the strip leads back to its channel"
+    },
+    "p9.mobile-background-call": {
+      "area": "voice"
+    },
+    "p9.mobile-native-voice": {
+      "area": "voice"
+    },
+    "p9.mobile-native-voice-drop": {
+      "area": "voice",
+      "done": "voice/room.test.tsx: a lost connection comes back by itself, encrypted anew"
+    },
+    "p9.mobile-audio-interruption": {
+      "area": "voice"
+    },
+    "p9.mobile-native-screenshare": {
+      "area": "voice"
+    },
+    "p9.soundboard-panel": {
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: sounds are searched and played, and who plays one is shown"
+    },
+    "p9.soundboard-upload": {
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: a file is cut, listened to and uploaded"
+    },
+    "p9.soundboard-delete": {
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: in the settings a sound is renamed and deleted without being in a call"
+    },
+    "p9.soundboard-rename": {
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: in the settings a sound is renamed and deleted without being in a call"
+    },
+    "p9.soundboard-live-sync": {
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: changes by others appear at once"
+    },
+    "p9.soundboard-indicator": {
+      "area": "voice",
+      "done": "voice/soundboard/soundboard.test.tsx: sounds are searched and played, and who plays one is shown"
+    },
+    "p9.entrance-personal": {
+      "area": "voice",
+      "done": "voice/entrance/entrance.test.tsx: a file becomes a clip of at most five seconds with a name"
+    },
+    "p9.entrance-listener": {
+      "area": "voice",
+      "done": "voice/entrance/entrance.test.tsx: somebody’s clip is heard on entering, unless the listener turned that off"
+    },
+    "p9.entrance-server": {
+      "area": "voice",
+      "done": "voice/entranceServer.test.tsx: turns entrance sounds on, limits their length and leaves out a channel"
+    },
+    "p9.entrance-mutes": {
+      "area": "voice",
+      "done": "voice/entrance/entrance.test.tsx: a moderator mutes and unmutes a member; a refusal is said"
+    }
+  }
+}

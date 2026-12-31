@@ -103,9 +103,8 @@ function MemberCard({ member, user: userProp, position, onClose }: MemberCardPro
   const privacyPreferences = usePreferencesStore((s) => s.get<{ ignoredUsers?: Record<string, boolean> }>("privacy"));
   const isIgnored = privacyPreferences?.ignoredUsers?.[userId] === true;
   const toggleIgnored = () => {
-    const ignoredUsers = { ...(privacyPreferences?.ignoredUsers ?? {}) };
-    if (isIgnored) delete ignoredUsers[userId];
-    else ignoredUsers[userId] = true;
+    // Preferences are merged key by key, so a removed key would come back.
+    const ignoredUsers = { ...privacyPreferences?.ignoredUsers, [userId]: !isIgnored };
     usePreferencesStore.getState().set({ privacy: { ...privacyPreferences, ignoredUsers } });
   };
 

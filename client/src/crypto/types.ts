@@ -232,6 +232,8 @@ export type CachedDecryptedMessage = {
   timestamp: number;
   /** Optional additive DM/group source version; legacy reuse is caller-scoped. */
   encryptedSourceTag?:string;
+  /** When the version kept here was edited, so that an older edit delivered late cannot remove it. */
+  sourceEditedAt?:string;
   fileKeys?:import("./fileEncryption").EncryptedFileMeta[];
 };
 

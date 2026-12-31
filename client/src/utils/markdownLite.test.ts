@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { MAX_DEPTH, parseMarkdownLite, scanCodeSegments, type MdNode } from "./markdownLite";
-import { TOKEN_REGEX } from "./messageParsers";
+import { TOKEN_REGEX } from "./messagePatterns";
 
 const parse = (s: string) => parseMarkdownLite(s, TOKEN_REGEX);
 const text = (value: string): MdNode => ({ type: "text", value });

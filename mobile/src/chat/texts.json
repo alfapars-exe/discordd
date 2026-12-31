@@ -1,0 +1,38 @@
+{
+  "tr": {
+    "photos": "Fotoğraf veya video",
+    "takePhoto": "Fotoğraf çek",
+    "files": "Dosya",
+    "emoji": {
+      "people": "İfadeler ve insanlar",
+      "nature": "Hayvanlar ve doğa",
+      "foods": "Yiyecek ve içecek",
+      "activity": "Etkinlikler",
+      "places": "Seyahat ve yerler",
+      "objects": "Nesneler",
+      "symbols": "Simgeler",
+      "flags": "Bayraklar"
+    },
+    "newMessages": "Yeni mesajlar",
+    "about": "Kanal hakkında",
+    "channelOptions": "Bildirimler ve kanal seçenekleri"
+  },
+  "en": {
+    "photos": "Photo or video",
+    "takePhoto": "Take a photo",
+    "files": "File",
+    "emoji": {
+      "people": "Smileys and people",
+      "nature": "Animals and nature",
+      "foods": "Food and drink",
+      "activity": "Activities",
+      "places": "Travel and places",
+      "objects": "Objects",
+      "symbols": "Symbols",
+      "flags": "Flags"
+    },
+    "newMessages": "New messages",
+    "about": "About this channel",
+    "channelOptions": "Notifications and channel options"
+  }
+}

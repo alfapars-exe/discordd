@@ -1,4 +1,4 @@
-import { ExternalE2EEKeyProvider, createKeyMaterialFromString } from "livekit-client";
+import { MediaKeyProvider } from "./mediaEncryption";
 
 /** Explicit authoritative epoch and SFrame's 8-bit slot; never infer missed rotations. */
 export function isMediaKeyVersion(index: unknown, epoch: unknown): index is number {
@@ -16,21 +16,19 @@ export function mediaTokenSubject(token: string): string | null {
   } catch { return null; }
 }
 
-export class IndexedVoiceKeyProvider extends ExternalE2EEKeyProvider {
+export class IndexedVoiceKeyProvider extends MediaKeyProvider {
   private requestedEpoch = -1;
   private requestedPassphrase = "";
   private installedEpoch = -1;
   private installedPassphrase = "";
   readonly scope: string;
-  constructor(scope = "") { super({ keyringSize: 256 }); this.scope = scope; }
+  constructor(scope = "") { super(); this.scope = scope; }
   async setIndexedKey(passphrase: string, index: number, epoch: number, current: () => boolean): Promise<boolean> {
     if (!passphrase || !isMediaKeyVersion(index, epoch) || epoch < this.requestedEpoch) throw new Error("Invalid media key version");
     if ((epoch === this.requestedEpoch && passphrase !== this.requestedPassphrase) || (epoch === this.installedEpoch && passphrase !== this.installedPassphrase)) throw new Error("Conflicting media key epoch");
     this.requestedEpoch = epoch;
     this.requestedPassphrase = passphrase;
-    const material = await createKeyMaterialFromString(passphrase);
-    if (!current() || epoch !== this.requestedEpoch) return false;
-    this.onSetEncryptionKey(material, undefined, index);
+    if (!await this.installKey(passphrase, index, () => current() && epoch === this.requestedEpoch)) return false;
     this.installedEpoch = epoch;
     this.installedPassphrase = passphrase;
     return true;
