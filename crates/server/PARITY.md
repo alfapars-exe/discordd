@@ -82,7 +82,7 @@ Caches, pool and speed:
 PostgreSQL connection string:
 
 - Some settings that Go accepts are refused at start, among them
-  `sslnegotiation=direct`, `require_auth`, `channel_binding=require`,
+  `require_auth`, `channel_binding=require`,
   `service`, `sslrootcert=system`, an encrypted client key and all but one
   `default_query_exec_mode`. SCRAM has no channel binding. The full list is
   in `w13-pg-pem.md`.

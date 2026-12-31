@@ -38,7 +38,8 @@ async fn maybe_upgrade<S: Socket>(
         PgSslMode::Require | PgSslMode::VerifyFull | PgSslMode::VerifyCa => {
             tls::error_if_unavailable()?;
 
-            if !request_upgrade(&mut socket, options).await? {
+            // HiChat: sslnegotiation=direct starts with the TLS handshake.
+            if !options.ssl_direct && !request_upgrade(&mut socket, options).await? {
                 // upgrade failed, die
                 return Err(Error::Tls("server does not support TLS".into()));
             }
@@ -58,6 +59,12 @@ async fn maybe_upgrade<S: Socket>(
         root_cert_path: options.ssl_root_cert.as_ref(),
         client_cert_path: options.ssl_client_cert.as_ref(),
         client_key_path: options.ssl_client_key.as_ref(),
+        // HiChat: PostgreSQL refuses a direct handshake without it.
+        alpn_protocols: if options.ssl_direct {
+            vec![b"postgresql".to_vec()]
+        } else {
+            Vec::new()
+        },
     };
 
     tls::handshake(socket, config, SocketIntoBox).await

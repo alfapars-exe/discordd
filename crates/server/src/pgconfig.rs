@@ -132,6 +132,12 @@ pub fn connect_options(
         .map_err(|_| INVALID)?
         .ssl_mode(PgSslMode::VerifyFull)
         .ssl_root_cert_from_pem(tls.roots)
+        // pgx looks for this one word only.
+        .ssl_direct(
+            settings
+                .get("sslnegotiation")
+                .is_some_and(|v| v == "direct"),
+        )
         .application_name(crate::db::APPLICATION_NAME);
     let password = match settings.get("password").filter(|v| !v.is_empty()) {
         Some(password) => password.clone(),
@@ -420,12 +426,8 @@ fn default_host() -> String {
 fn parse_config(settings: &Settings, secrets: Option<(String, [Vec<u8>; 3])>) -> Option<Config> {
     let get = |key: &str| settings.get(key).map(String::as_str).unwrap_or("");
     // sqlx has no service files, no channel binding, no choice of
-    // authentication method, no protocol above 3.0, and always asks for TLS
-    // with an SSLRequest. (pgx looks for the one word "direct" only.)
-    if settings.contains_key("service")
-        || !get("require_auth").is_empty()
-        || get("sslnegotiation") == "direct"
-    {
+    // authentication method and no protocol above 3.0.
+    if settings.contains_key("service") || !get("require_auth").is_empty() {
         return None;
     }
     let certmode = settings.get("sslcertmode").map_or("allow", String::as_str);
@@ -812,7 +814,7 @@ mod tests {
             )
         };
         for (query, want) in [
-            ("sslnegotiation=direct", INVALID.0),
+            ("sslnegotiation=direct", FALLBACK.0),
             ("sslnegotiation=postgres", FALLBACK.0),
             ("sslnegotiation=nonsense", FALLBACK.0),
             ("default_query_exec_mode=cache_statement", FALLBACK.0),
@@ -841,7 +843,7 @@ mod tests {
             assert_eq!(with(query, &no_env), want, "{query}");
         }
         for (var, value, want) in [
-            ("PGSSLNEGOTIATION", "direct", INVALID.0),
+            ("PGSSLNEGOTIATION", "direct", FALLBACK.0),
             ("PGSSLNEGOTIATION", "", FALLBACK.0),
             ("PGSSLCERTMODE", "", INVALID.0),
             ("PGSSLCERTMODE", "disable", FALLBACK.0),

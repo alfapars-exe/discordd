@@ -68,6 +68,8 @@ pub struct TlsConfig<'a> {
     pub root_cert_path: Option<&'a CertificateInput>,
     pub client_cert_path: Option<&'a CertificateInput>,
     pub client_key_path: Option<&'a CertificateInput>,
+    // HiChat: the protocols offered in the handshake (ALPN).
+    pub alpn_protocols: Vec<Vec<u8>>,
 }
 
 pub async fn handshake<S, Ws>(
