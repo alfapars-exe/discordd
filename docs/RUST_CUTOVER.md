@@ -78,16 +78,16 @@ Boş bir bucket, canlıdaki eski dosyaların sahibini göstermez; onu geçişten
 |---|---|---|---|---|
 | D1 | S | Canlı `DATABASE_URL`'i, değerini kimseyle paylaşmadan incele | `sslmode=verify-full` var; [w13-pg-pem.md](../crates/server/parity-notes/w13-pg-pem.md) tablosunda "refused" yazan ayar yok | ⬜ (ortam değişkenleri için D3) |
 | D2 | S | İstemci sertifikasını incele: `openssl x509 -in client.crt -noout -text` | X.509 v3; RSA 2048/3072/4096, P-256, P-384 ya da Ed25519 | ⬜ |
-| D3 | C | Canlıdaki ayar **adlarını** ("Inspect HF deployment status" yazar) Rust'ın okuduklarıyla karşılaştır | `LIVEKIT_INSECURE_TLS` yok ya da bırakılması kabul edildi | ✅ 31 Aralık: yok. Bir engel bulundu: `PGSSLNEGOTIATION=direct` (aşağıda) |
+| D3 | C | Canlıdaki ayar **adlarını** ("Inspect HF deployment status" yazar) Rust'ın okuduklarıyla karşılaştır | `LIVEKIT_INSECURE_TLS` yok ya da bırakılması kabul edildi | ✅ 31 Aralık: yok. Bulunan engel (`PGSSLNEGOTIATION=direct`) bu dalda giderildi (aşağıda) |
 | D4 | S | Gerçek sesli görüşme ve müzik denemesi, Rust sunucusu ve LiveKit ile test ortamında | İki kişi birbirini duyar, YouTube'dan parça çalar | ⬜ |
 | D5 | S | Geçiş saatini seç, kullanıcılara duyur | Süre, C4'te ölçülenin en az iki katı | ❓ |
 | D6 | S | Veritabanının elle yedeğini al, yaş ve boyutuna bak | `last-success` yeni, dosya boş değil | ⬜ |
 | D7 | S | Yedeği **ayrı bir PostgreSQL 18 sunucusuna** (canlı veritabanı sunucusuna değil), uygulama kullanıcısının açabileceği biçimde geri yükle. Prova notundaki komutlardan yalnız `createdb` ve `pg_restore` kullanılır; **`ALTER DATABASE … RENAME` satırları çalıştırılmaz** | Hatasız. `restore-test.sh` tek başına yetmez: `postgres` olarak yüklenen veritabanında Go açılmıyor | ⬜ |
 | D8 | S | `age` kurtarma anahtarının elinde olduğunu doğrula | Yedek açılabiliyor | ⬜ |
 | D9 | S + C | Birleştirme ve Space ayarı dondurulsun | A3'ten bu yana yeni yayın yok | ⬜ |
-| D10 | S | `main`, A3'te yayınlanan sürümden ileride (çoğu istemci dosyası). Bu dalı yayınlamak Rust ile birlikte onları da canlıya çıkarır: 31 Aralık'ta 92 dosya. Önerilen: güncel `main`'i önce Go ile yayınla (A2–A7'yi yinele, yeni yedek dal dahil). Öteki yol: ikisinin birlikte çıkmasını bilerek kabul et | Önerilen yolda E3 listesi yalnız iki dosya | ❓ |
+| D10 | S | `main`, A3'te yayınlanan sürümden ileride (çoğu istemci dosyası). Bu dalı yayınlamak Rust ile birlikte onları da canlıya çıkarır: 31 Aralık'ta 99 dosya. Önerilen: güncel `main`'i önce Go ile yayınla (A2–A7'yi yinele, yeni yedek dal dahil). Öteki yol: ikisinin birlikte çıkmasını bilerek kabul et | Önerilen yolda E3 listesi yalnız iki dosya | ❓ |
 
-**`PGSSLNEGOTIATION=direct`:** canlı Space'te tanımlı ve Go bunu kullanıyor. Rust sunucusu bu değeri reddediyor, yani geçişte hiç açılmayacaktı. Destek [PR 373](https://github.com/alfapars-exe/discordd/pull/373) ile eklendi. **O düzeltme bu dala alınmadan geçiş yapılmaz.** Canlıdaki değişkene dokunulmaz.
+**`PGSSLNEGOTIATION=direct`:** canlı Space'te tanımlı ve Go bunu kullanıyor. Rust sunucusu bu değeri reddediyordu, yani geçişte hiç açılmayacaktı. Destek [PR 373](https://github.com/alfapars-exe/discordd/pull/373) ile eklendi ve 31 Aralık'ta bu dala alındı. Canlıdaki değişkene dokunulmaz.
 
 D4 yapılmadan geçmek mümkündür, ama bu açıkça kabul edilmiş bir risk olur.
 
@@ -95,7 +95,7 @@ D4 yapılmadan geçmek mümkündür, ama bu açıkça kabul edilmiş bir risk ol
 
 1. ⬜ **S:** Canlı Space'in o anki commit'ini not et. Dönüşte gerekir.
 2. ⬜ **S:** `HICHAT_RUN_UID=0` değerini canlı Space'e **Variable** olarak ekle. **Atlanırsa ve klasör root'a aitse Rust açılmaz** (provada görüldü: `FATAL: uid 1000 cannot use the data directory`). Bu, Space'i yeniden başlatabilir ya da derletebilir; duyurulan saatin içinde yap. Go bu değeri kullanmaz. Go yeniden hazır olana kadar bekle (`/api/ready`).
-3. ⬜ **S:** Yayın iş akışını **geçiş dalından**, `publish` kapalı çalıştır. `add_or_update` listesinde yalnız `Dockerfile` ve `Dockerfile.dockerignore` olmalı, `remove_managed_source` boş olmalı. Başka dosya varsa dur. **Bugünkü durumda liste 92 dosyadır; önce D10.** (`source_files` her zaman bütün dosyaları listeler.)
+3. ⬜ **S:** Yayın iş akışını **geçiş dalından**, `publish` kapalı çalıştır. `add_or_update` listesinde yalnız `Dockerfile` ve `Dockerfile.dockerignore` olmalı, `remove_managed_source` boş olmalı. Başka dosya varsa dur. **Bugünkü durumda liste 99 dosyadır; önce D10.** (`source_files` her zaman bütün dosyaları listeler.)
 4. ⬜ **S:** Aynı daldan yayınla: `publish` açık, `expected_space_head` = önizlemedeki `space_parent`, `reviewed_plan_sha256` = önizlemedeki `plan_sha256`. **Kesinti burada başlar.** Süren sesli görüşmeler kopar.
 5. ⬜ **S:** Space günlüğünde derlemeyi izle. Veritabanı ön denetimi "SQL connection verified" yazmalı. Bu denetimi iki imajda da aynı Go aracı yapar ve Space Variable'larını görmez; Rust sunucusunun bağlanabildiğini yalnız `/api/ready` gösterir.
 6. ⬜ **S:** İlk `hichat-start:` satırına bak, sonra `/api/ready` hazır mı kontrol et.
