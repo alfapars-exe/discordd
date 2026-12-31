@@ -177,7 +177,7 @@ function AdminUserList() {
       }
       setIsLoading(false);
     }
-    load();
+    void load();
   }, []);
 
   // ─── Context Menu ───

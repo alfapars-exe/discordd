@@ -8,7 +8,9 @@ FROM node:26-alpine AS development
 
 WORKDIR /app/client
 COPY client/package.json client/package-lock.json ./
-RUN npm ci
+# No dependency runs code at install time (Sonar docker:S6505). Only core-js (a
+# banner) and fsevents (macOS only) have install scripts in the lockfile.
+RUN npm ci --ignore-scripts
 
 COPY client/ ./
 COPY electron/voice-overlay-contract.ts /app/electron/voice-overlay-contract.ts
@@ -23,7 +25,9 @@ FROM node:26-alpine AS build
 
 WORKDIR /app/client
 COPY client/package.json client/package-lock.json ./
-RUN npm ci
+# No dependency runs code at install time (Sonar docker:S6505). Only core-js (a
+# banner) and fsevents (macOS only) have install scripts in the lockfile.
+RUN npm ci --ignore-scripts
 
 COPY client/ ./
 COPY electron/voice-overlay-contract.ts /app/electron/voice-overlay-contract.ts

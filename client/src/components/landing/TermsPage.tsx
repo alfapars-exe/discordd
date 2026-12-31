@@ -1,17 +1,16 @@
 /** TermsPage — Public terms of service page. Reuses landing page styling. */
 
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { changeLanguage, type Language } from "../../i18n";
 import "../../styles/landing.css";
 
 function TermsPage() {
   const { t, i18n } = useTranslation("terms");
-  const navigate = useNavigate();
 
   function toggleLang() {
     const next: Language = i18n.language === "tr" ? "en" : "tr";
-    changeLanguage(next);
+    void changeLanguage(next);
   }
 
   return (
@@ -19,10 +18,10 @@ function TermsPage() {
       <div className="lp-scroll-wrap">
         {/* Nav */}
         <nav className="lp-nav">
-          <div className="lp-nav-left" onClick={() => navigate("/")} style={{ cursor: "pointer" }}>
+          <Link className="lp-nav-left" to="/" style={{ color: "inherit", textDecoration: "none" }}>
             <img src="/hlogo.png" alt="HiChat!" className="lp-nav-logo-img" />
             <span className="lp-nav-brand">{t("appName", { ns: "common" })}</span>
-          </div>
+          </Link>
           <div className="lp-nav-right">
             <button className="lp-lang-toggle" onClick={toggleLang}>
               {i18n.language === "tr" ? "EN" : "TR"}

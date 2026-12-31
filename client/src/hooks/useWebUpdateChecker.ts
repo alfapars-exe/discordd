@@ -65,7 +65,7 @@ export function useWebUpdateChecker(): boolean {
       // and overwrite the baseline.
       if (document.visibilityState !== "visible") return;
       timer = window.setTimeout(() => {
-        check();
+        void check();
         schedule();
       }, POLL_INTERVAL_MS);
     }
@@ -73,11 +73,11 @@ export function useWebUpdateChecker(): boolean {
     function onVisibility() {
       schedule();
       if (document.visibilityState === "visible") {
-        check();
+        void check();
       }
     }
 
-    check();
+    void check();
     schedule();
     document.addEventListener("visibilitychange", onVisibility);
 

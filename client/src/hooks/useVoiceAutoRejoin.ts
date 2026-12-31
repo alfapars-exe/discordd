@@ -66,7 +66,7 @@ export function useVoiceAutoRejoin(isNativeVoice: boolean) {
     if (terminal || c.attempts >= DELAYS.length) {
       clear();
       useVoiceRecoveryStore.setState({ phase: "failed", kind, attempt: c.attempts, retry, leave });
-      logToServer("warn", "voice_recovery", { stage: kind, attempt: c.attempts, outcome: "failed" });
+      void logToServer("warn", "voice_recovery", { stage: kind, attempt: c.attempts, outcome: "failed" });
       return;
     }
     c.busy = true;
@@ -89,7 +89,7 @@ export function useVoiceAutoRejoin(isNativeVoice: boolean) {
         return;
       }
       c.attempts++;
-      logToServer("info", "voice_recovery", { stage: kind, attempt: c.attempts, outcome: "starting" });
+      void logToServer("info", "voice_recovery", { stage: kind, attempt: c.attempts, outcome: "starting" });
       let failure: VoiceFailureKind = "connection";
       let response = null;
       try { response = await useVoiceStore.getState().refreshVoiceToken(channel, true); }
@@ -174,7 +174,7 @@ export function useVoiceAutoRejoin(isNativeVoice: boolean) {
     if (!ready) return;
     clearTimeout(c.timer); c.timer = undefined; c.busy = false; c.evicted = false;
     useVoiceRecoveryStore.setState({ phase: "idle" });
-    logToServer("info", "voice_recovery", { stage: "encrypted_ready", attempt: c.attempts, outcome: "connected" });
+    void logToServer("info", "voice_recovery", { stage: "encrypted_ready", attempt: c.attempts, outcome: "connected" });
     c.stable = setTimeout(() => { c.attempts = 0; }, 30_000);
   }, []);
   return { handleDisconnected, handleFailure, handleConnectionError, markReady, restartId,

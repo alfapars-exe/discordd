@@ -139,6 +139,8 @@
   "trustPanelDescription": "Compare this safety number with the other person through another channel (in person, by phone) to confirm you're talking to them and not an impostor.",
   "trustPanelHint": "Only devices this conversation has actually exchanged keys with are listed here.",
   "trustPanelEmpty": "No devices to verify yet — a safety number appears once a session has been established with this person.",
+  "trustPanelLoadError": "The security keys on this device could not be read. Close this panel and try again.",
+  "markVerifiedError": "The device could not be marked as verified. Try again.",
   "markVerified": "Mark as Verified",
   "markVerifiedDone": "Device marked as verified",
   "verifyAction": "Verify",

@@ -101,7 +101,7 @@ export function installGlobalErrorLogger(): void {
 
   window.addEventListener("error", (event: ErrorEvent) => {
     const err = event.error;
-    logToServer("error", "client_uncaught_error", {
+    void logToServer("error", "client_uncaught_error", {
       message: truncate(event.message || "", MAX_MESSAGE_LEN),
       filename: event.filename || "",
       lineno: event.lineno,
@@ -119,7 +119,7 @@ export function installGlobalErrorLogger(): void {
       return;
     }
     const isError = reason instanceof Error;
-    logToServer("error", "client_unhandled_rejection", {
+    void logToServer("error", "client_unhandled_rejection", {
       reason: truncate(isError ? reason.message : String(reason), MAX_MESSAGE_LEN),
       stack: isError && reason.stack ? truncate(reason.stack, MAX_STACK_LEN) : "",
       errorName: isError ? reason.name : typeof reason,
@@ -128,10 +128,10 @@ export function installGlobalErrorLogger(): void {
   });
 
   window.addEventListener("online", () => {
-    logToServer("info", "network_online", readLiveConnectionInfo());
+    void logToServer("info", "network_online", readLiveConnectionInfo());
   });
 
   window.addEventListener("offline", () => {
-    logToServer("warn", "network_offline", readLiveConnectionInfo());
+    void logToServer("warn", "network_offline", readLiveConnectionInfo());
   });
 }

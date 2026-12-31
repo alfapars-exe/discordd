@@ -217,7 +217,7 @@ function AppLayout() {
     let previousObjectUrl: string | null = null;
     let cancelled = false;
 
-    resolveWallpaperBlobUrl(remoteUrl).then((blobUrl) => {
+    void resolveWallpaperBlobUrl(remoteUrl).then((blobUrl) => {
       if (cancelled) {
         if (blobUrl) URL.revokeObjectURL(blobUrl);
         return;

@@ -117,7 +117,7 @@ describe("joinVoiceChannel — timing marks", () => {
   it("opens no attempt for native voice, whose room the JS client never reports", async () => {
     const native = vi.spyOn(nativePlugins, "isNativeVoice").mockReturnValue(true);
     const connect = vi.spyOn(nativePlugins, "nativeVoiceConnect").mockResolvedValue(undefined as never);
-    const disconnect = vi.spyOn(nativePlugins, "nativeVoiceDisconnect").mockImplementation(() => undefined as never);
+    const disconnect = vi.spyOn(nativePlugins, "nativeVoiceDisconnect").mockImplementation(() => Promise.resolve());
     try {
       await useVoiceStore.getState().joinVoiceChannel("voice");
       expect(useVoiceStore.getState().currentVoiceChannelId).toBe("voice");

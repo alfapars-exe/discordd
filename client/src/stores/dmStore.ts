@@ -644,7 +644,7 @@ export const useDMStore = create<DMStore>((set, get, store) => ({
       const errMsg = err instanceof Error ? err.message : "";
       // Event + reason only — never the message content. channelId + the
       // error code help diagnose "my DM won't send" reports.
-      logToServer("warn", "dm_send_failed", {
+      void logToServer("warn", "dm_send_failed", {
         channelId,
         reason: errMsg || "encrypt_error",
         hadFiles: !!(files && files.length),

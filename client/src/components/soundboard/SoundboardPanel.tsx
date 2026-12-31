@@ -173,7 +173,7 @@ function SoundboardPanel() {
                     className="sb-sound-delete"
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleDelete(sound.id, sound.name);
+                      void handleDelete(sound.id, sound.name);
                     }}
                     title={t("delete")}
                   >

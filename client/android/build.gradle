@@ -14,9 +14,23 @@ buildscript {
         // NOTE: Do not place your application dependencies here; they belong
         // in the individual module build.gradle files
     }
+    configurations.classpath {
+        resolutionStrategy.activateDependencyLocking()
+    }
 }
 
 apply from: "variables.gradle"
+
+// Exact versions of everything resolved are in buildscript-gradle.lockfile (the
+// build plugins) and app/gradle.lockfile (the app). A build that resolves anything
+// else fails. After changing a dependency or updating Capacitor, from client/android:
+//   ./gradlew :buildEnvironment :app:dependencies --write-locks
+// The Capacitor modules live in node_modules, so app/ pins what they bring in.
+project(':app') {
+    dependencyLocking {
+        lockAllConfigurations()
+    }
+}
 
 allprojects {
     // Capacitor's generated Cordova test project also resolves Kotlin transitives.

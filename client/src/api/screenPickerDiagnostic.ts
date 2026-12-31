@@ -77,6 +77,6 @@ export function installScreenPickerDiagnosticForwarder(): void {
         }
       }
     }
-    logToServer(levelFor(phase), `screen_picker_${phase}`, meta);
+    void logToServer(levelFor(phase), `screen_picker_${phase}`, meta);
   });
 }

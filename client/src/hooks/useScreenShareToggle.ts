@@ -137,12 +137,12 @@ function logPublishedTrackDetails(
   try {
     const pub = localParticipant.getTrackPublication(Track.Source.ScreenShare);
     if (!pub) {
-      logToServer("warn", "screen_share_publish_missing", { branch });
+      void logToServer("warn", "screen_share_publish_missing", { branch });
       return;
     }
     const track = pub.track;
     const dims = trackDimensions(track);
-    logToServer("info", "screen_share_publish_details", {
+    void logToServer("info", "screen_share_publish_details", {
       branch,
       trackSid: pub.trackSid ?? "",
       mimeType: pub.mimeType ?? "",
@@ -168,7 +168,7 @@ function logPublishedTrackDetails(
           w === 0 || h === 0
             ? "screen_share_publish_no_frames"
             : "screen_share_publish_first_frame";
-        logToServer(level, message, {
+        void logToServer(level, message, {
           branch,
           trackSid: laterPub?.trackSid ?? "",
           muted: laterTrack?.isMuted ?? null,
@@ -180,7 +180,7 @@ function logPublishedTrackDetails(
       }
     }, 1500);
   } catch (err) {
-    logToServer("warn", "screen_share_publish_inspect_failed", {
+    void logToServer("warn", "screen_share_publish_inspect_failed", {
       branch,
       error: err instanceof Error ? err.message : String(err),
     });
@@ -212,7 +212,7 @@ function logPublishedAudioTrackDetails(
       const pub = localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
       const track = pub?.track;
       if (!pub || !track) {
-        logToServer("warn", "screen_share_audio_publish_missing", { branch });
+        void logToServer("warn", "screen_share_audio_publish_missing", { branch });
         return;
       }
       // `sender` is on the LocalTrack wrapper but not in the public type — same
@@ -224,7 +224,7 @@ function logPublishedAudioTrackDetails(
       const settings = track.mediaStreamTrack?.getSettings?.() as
         | { channelCount?: number }
         | undefined;
-      logToServer("info", "screen_share_audio_publish_details", {
+      void logToServer("info", "screen_share_audio_publish_details", {
         branch,
         trackSid: pub.trackSid ?? "",
         mimeType: opus?.mimeType ?? pub.mimeType ?? "",
@@ -234,7 +234,7 @@ function logPublishedAudioTrackDetails(
         settingsChannelCount: settings?.channelCount ?? 0,
       });
     } catch (err) {
-      logToServer("warn", "screen_share_audio_publish_inspect_failed", {
+      void logToServer("warn", "screen_share_audio_publish_inspect_failed", {
         branch,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -337,7 +337,7 @@ export function useScreenShareToggle(
 
   function reportUpdateFailure(updater: LiveKitScreenShareUpdater, error: unknown) {
     if (screenUpdaterRef.current !== updater) return;
-    logToServer("warn", "screen_share_update_failed", { error: error instanceof Error ? error.message : String(error) });
+    void logToServer("warn", "screen_share_update_failed", { error: error instanceof Error ? error.message : String(error) });
     useToastStore.getState().addToast("error", i18n.t("screenShareQualityFailed", { ns: "voice" }), 6000);
     if (!updater.active) notifyServerStopped();
   }
@@ -413,7 +413,7 @@ export function useScreenShareToggle(
     // crash mid-branch still has the attempt row to correlate against.
     const ss = useVoiceStore.getState();
     const attemptStart = Date.now();
-    logToServer("info", "screen_share_attempt", {
+    void logToServer("info", "screen_share_attempt", {
       branch,
       quality: ssq,
       fps: ssFps,
@@ -435,7 +435,7 @@ export function useScreenShareToggle(
     // `publish_details` doesn't, the crash is inside setScreenShareEnabled.
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     if (shouldCancel()) return;
-    logToServer("info", "screen_share_attempt_post", {
+    void logToServer("info", "screen_share_attempt_post", {
       branch,
       msSinceAttempt: Date.now() - attemptStart,
     });
@@ -499,7 +499,7 @@ export function useScreenShareToggle(
     const errMsg = err instanceof Error ? err.message : String(err);
     const errStack =
       err instanceof Error && err.stack ? err.stack.slice(0, 1024) : "";
-    logToServer(isCancellation ? "info" : "warn", "screen_share_failure", {
+    void logToServer(isCancellation ? "info" : "warn", "screen_share_failure", {
       isCancellation,
       errorName: errName,
       errorMessage: errMsg,
@@ -613,7 +613,7 @@ export function useScreenShareToggle(
     let removeListener: (() => void) | null = null;
     let retired = false;
 
-    onNativeScreenShareStopped(() => {
+    void onNativeScreenShareStopped(() => {
       if (retired) return;
       const { isStreaming: currentlyStreaming } = useVoiceStore.getState();
       if (currentlyStreaming) {
@@ -622,6 +622,8 @@ export function useScreenShareToggle(
     }).then((cleanup) => {
       if (retired) cleanup();
       else removeListener = cleanup;
+    }).catch(() => {
+      console.warn("[screenShare] Could not listen for native screen share stops");
     });
 
     return () => {
@@ -681,7 +683,7 @@ export function useScreenShareToggle(
       getChannelId: () => useVoiceStore.getState().currentVoiceChannelId,
       setRestarting: value => { isRestartingRef.current = value; },
       beforeRestart: () => {
-        logToServer("info", "screen_share_restart", {
+        void logToServer("info", "screen_share_restart", {
           trigger: oldVals.q !== newVals.q ? "quality" : "fps",
           oldQuality: oldVals.q, newQuality: newVals.q,
           oldFps: oldVals.fps, newFps: newVals.fps, branch,

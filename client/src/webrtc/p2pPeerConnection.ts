@@ -37,7 +37,7 @@ export function applyDegradationPreference(pc: RTCPeerConnection): void {
     params.degradationPreference = "balanced";
     sender.setParameters(params).catch((err) => {
       console.warn("[p2p] Failed to set degradationPreference:", err);
-      logToServer("warn", "p2p_degradation_pref_failed", {
+      void logToServer("warn", "p2p_degradation_pref_failed", {
         errorMessage:
           err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
         errorName: err instanceof Error ? err.name : typeof err,
@@ -95,7 +95,7 @@ export function createPeerConnection(
         disconnectedTimer = null;
       }
       console.warn("[p2p] PeerConnection state:", pc.connectionState);
-      logToServer("warn", "p2p_connection_terminated", {
+      void logToServer("warn", "p2p_connection_terminated", {
         connectionState: pc.connectionState,
         iceConnectionState: pc.iceConnectionState,
         signalingState: pc.signalingState,
@@ -115,7 +115,7 @@ export function createPeerConnection(
       if (!disconnectedTimer) {
         // Single log per transient-disconnect cycle — gated by the same
         // `!disconnectedTimer` check that protects against ICE re-check spam.
-        logToServer("info", "p2p_disconnected_transient", {
+        void logToServer("info", "p2p_disconnected_transient", {
           signalingState: pc.signalingState,
           iceConnectionState: pc.iceConnectionState,
           recoveryTimeoutMs: timeout,
@@ -126,7 +126,7 @@ export function createPeerConnection(
           if (!callbacks.isCurrent(pc)) return;
           if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
             console.warn("[p2p] PeerConnection did not recover, ending call");
-            logToServer("warn", "p2p_recovery_timeout", {
+            void logToServer("warn", "p2p_recovery_timeout", {
               finalConnectionState: pc.connectionState,
               iceConnectionState: pc.iceConnectionState,
               signalingState: pc.signalingState,

@@ -13,6 +13,8 @@ import * as channelApi from "../../api/channels";
 import ChannelPermissionEditor from "../settings/ChannelPermissionEditor";
 import EmojiPicker from "../shared/EmojiPicker";
 import type { Channel } from "../../types";
+import ChoiceCard from "../shared/ChoiceCard";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 type CreateChannelModalProps = {
   onClose: () => void;
@@ -168,31 +170,19 @@ function CreateChannelModal({
             <>
               {/* Mode: Channel / Category */}
               <div className="host-type-cards">
-                <div
-                  className={`host-type-card${mode === "channel" ? " selected" : ""}`}
-                  onClick={() => setMode("channel")}
-                >
-                  <div className="host-type-radio">
-                    <div className="host-type-radio-dot" />
-                  </div>
-                  <div className="host-type-info">
-                    <div className="host-type-name">{t("channel")}</div>
-                    <div className="host-type-desc">{t("channelDesc")}</div>
-                  </div>
-                </div>
+                <ChoiceCard
+                  selected={mode === "channel"}
+                  onSelect={() => setMode("channel")}
+                  title={t("channel")}
+                  description={t("channelDesc")}
+                />
 
-                <div
-                  className={`host-type-card${mode === "category" ? " selected" : ""}`}
-                  onClick={() => setMode("category")}
-                >
-                  <div className="host-type-radio">
-                    <div className="host-type-radio-dot" />
-                  </div>
-                  <div className="host-type-info">
-                    <div className="host-type-name">{t("category")}</div>
-                    <div className="host-type-desc">{t("categoryDesc")}</div>
-                  </div>
-                </div>
+                <ChoiceCard
+                  selected={mode === "category"}
+                  onSelect={() => setMode("category")}
+                  title={t("category")}
+                  description={t("categoryDesc")}
+                />
               </div>
 
               {/* Name */}
@@ -212,7 +202,7 @@ function CreateChannelModal({
                     maxLength={50}
                     className="add-server-input"
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") handleNext();
+                      if (e.key === "Enter") void handleNext();
                     }}
                   />
                   <button
@@ -258,6 +248,10 @@ function CreateChannelModal({
                       <div
                         className={`create-ch-type-option${channelType === "text" ? " selected" : ""}`}
                         onClick={() => setChannelType("text")}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={channelType === "text"}
+                        onKeyDown={(e) => activateOnKey(e, () => setChannelType("text"))}
                       >
                         <div className="create-ch-type-radio">
                           <div className="create-ch-type-radio-dot" />
@@ -270,6 +264,10 @@ function CreateChannelModal({
                       <div
                         className={`create-ch-type-option${channelType === "voice" ? " selected" : ""}`}
                         onClick={() => setChannelType("voice")}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={channelType === "voice"}
+                        onKeyDown={(e) => activateOnKey(e, () => setChannelType("voice"))}
                       >
                         <div className="create-ch-type-radio">
                           <div className="create-ch-type-radio-dot" />
@@ -284,6 +282,10 @@ function CreateChannelModal({
                       <div
                         className={`create-ch-type-option${channelType === "audit" ? " selected" : ""}`}
                         onClick={() => setChannelType("audit")}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={channelType === "audit"}
+                        onKeyDown={(e) => activateOnKey(e, () => setChannelType("audit"))}
                       >
                         <div className="create-ch-type-radio">
                           <div className="create-ch-type-radio-dot" />

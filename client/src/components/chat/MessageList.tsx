@@ -185,7 +185,7 @@ function MessageList() {
     restoredForChannelRef.current = null;
 
     if (channelId) {
-      fetchMessages();
+      void fetchMessages();
     }
   }, [channelId, fetchMessages, scrollKey]);
 
@@ -350,7 +350,7 @@ function MessageList() {
 
     if (scrollTop < 100 && hasMore && !isLoadingMore && channelId) {
       const prevScrollHeight = scrollRef.current.scrollHeight;
-      fetchOlderMessages().then(() => {
+      void fetchOlderMessages().then(() => {
         if (scrollRef.current) {
           scrollRef.current.scrollTop =
             scrollRef.current.scrollHeight - prevScrollHeight;

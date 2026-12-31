@@ -32,7 +32,7 @@ function DMPinnedMessages({ channelId, onClose }: DMPinnedMessagesProps) {
       }
     }
 
-    load();
+    void load();
     return () => { cancelled = true; };
   }, [channelId, getPinnedMessages]);
 

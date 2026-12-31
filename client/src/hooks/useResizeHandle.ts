@@ -78,9 +78,9 @@ export function useResizeHandle(options: ResizeHandleOptions): ResizeHandleResul
       setIsDragging(true);
 
       document.body.style.userSelect = "none";
-      document.body.style.cursor = direction === "right" ? "col-resize" : "col-resize";
+      document.body.style.cursor = "col-resize";
     },
-    [width, direction, isMobile]
+    [width, isMobile]
   );
 
   useEffect(() => {

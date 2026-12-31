@@ -285,7 +285,7 @@ function MusicBotPanel({ channelId }: MusicBotPanelProps) {
         setResults([]);
         setQuery(event.target.value);
       }} placeholder={t("searchPlaceholder")} aria-label={t("searchPlaceholder")} />
-      <button className="music-bot-btn" disabled={searching || !query.trim()}>{searching ? t("searching") : t("search")}</button>
+      <button type="submit" className="music-bot-btn" disabled={searching || !query.trim()}>{searching ? t("searching") : t("search")}</button>
     </form>
     {results.length > 0 && <ul className="music-bot-search-results">
       {results.map((result) => <li key={result.video_id}>

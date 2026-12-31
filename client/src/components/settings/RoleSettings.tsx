@@ -11,6 +11,7 @@ import { hasPermission, Permissions } from "../../utils/permissions";
 import PermissionToggle from "./PermissionToggle";
 import ColorPicker from "./ColorPicker";
 import EmojiPicker from "../shared/EmojiPicker";
+import { activateOnKey } from "../../utils/activateOnKey";
 
 const PERMISSION_DEFS = [
   {
@@ -303,6 +304,10 @@ function RoleSettings() {
               >
                 <div
                   onClick={() => selectRole(role.id)}
+                  role="button"
+                  tabIndex={0}
+                  aria-current={role.id === selectedRoleId}
+                  onKeyDown={(e) => activateOnKey(e, () => selectRole(role.id))}
                   className={`role-list-item${role.id === selectedRoleId ? " active" : ""}`}
                 >
                   {draggable && (

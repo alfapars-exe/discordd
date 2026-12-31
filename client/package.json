@@ -60,7 +60,7 @@
       "react": "$react",
       "react-dom": "$react-dom"
     },
-    "tar": "^8.1.9"
+    "tar": "^8.1.12"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.6.0",

@@ -16,6 +16,7 @@ import type { SearchResult } from "../../api/search";
 import type { Message } from "../../types";
 import Avatar from "../shared/Avatar";
 import SpamPreview from "./SpamPreview";
+import { activateOnKey, dropPointerFocus } from "../../utils/activateOnKey";
 
 /** Debounce delay (ms) */
 const DEBOUNCE_MS = 300;
@@ -318,6 +319,10 @@ function ScopedSearchPanel({ channelId, onClose, onSelectResult, activeServerId,
               key={msg.id}
               className="search-result-item"
               onClick={() => void handleResultClick(msg)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => activateOnKey(e, () => void handleResultClick(msg))}
+              onFocus={dropPointerFocus}
             >
               <div className="search-result-header">
                 <Avatar

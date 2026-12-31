@@ -34,7 +34,7 @@ function InviteCard({ code }: InviteCardProps) {
       }
       setPreviewLoaded(true);
     }
-    load();
+    void load();
     return () => { cancelled = true; };
   }, [code]);
 

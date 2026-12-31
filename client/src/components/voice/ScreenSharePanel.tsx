@@ -87,7 +87,7 @@ function ScreenSharePanel({ trackRef }: ScreenSharePanelProps) {
       const h = dims?.height ?? 0;
       if (w > 0 && h > 0) {
         reported = true;
-        logToServer("info", "screen_share_view_first_frame", {
+        void logToServer("info", "screen_share_view_first_frame", {
           publisherIdentity: trackRef.participant.identity,
           publisherUserId: realUserId,
           trackSid: trackRef.publication?.trackSid ?? "",
@@ -108,7 +108,7 @@ function ScreenSharePanel({ trackRef }: ScreenSharePanelProps) {
     const timeout = window.setTimeout(() => {
       if (!reported) {
         const dims = readDims();
-        logToServer("warn", "screen_share_view_no_frames", {
+        void logToServer("warn", "screen_share_view_no_frames", {
           publisherIdentity: trackRef.participant.identity,
           publisherUserId: realUserId,
           trackSid: trackRef.publication?.trackSid ?? "",

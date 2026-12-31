@@ -111,11 +111,13 @@ function WaveformTrimmer({
 
   // Decode audio and compute peaks
   useEffect(() => {
+    let cancelled = false;
     const ctx = new AudioContext();
-    fetch(fileUrl)
+    void fetch(fileUrl)
       .then((r) => r.arrayBuffer())
       .then((buf) => ctx.decodeAudioData(buf))
       .then((audioBuffer) => {
+        if (cancelled) return;
         const data = audioBuffer.getChannelData(0);
         const barCount = Math.floor(containerWidth / (BAR_WIDTH + BAR_GAP)) || 100;
         const blockSize = Math.floor(data.length / barCount);
@@ -132,11 +134,12 @@ function WaveformTrimmer({
         const max = Math.max(...peaks, 0.01);
         peaksRef.current = peaks.map((p) => p / max);
         drawWaveform();
-        ctx.close();
       })
       .catch(() => {
-        ctx.close();
-      });
+        // Without peaks the trimmer still works; only the bars are missing.
+      })
+      .finally(() => ctx.close());
+    return () => { cancelled = true; };
   }, [fileUrl, containerWidth, drawWaveform]);
 
   // Observe container resize

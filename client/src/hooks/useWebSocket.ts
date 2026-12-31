@@ -382,7 +382,7 @@ export function useWebSocket() {
 
       if (reconnectAttemptRef.current >= MAX_RECONNECT_ATTEMPTS) {
         setConnectionStatus("disconnected");
-        logToServer("error", "ws_disconnected_final", {
+        void logToServer("error", "ws_disconnected_final", {
           attempts: reconnectAttemptRef.current,
           maxAttempts: MAX_RECONNECT_ATTEMPTS,
         });
@@ -398,7 +398,7 @@ export function useWebSocket() {
       // Without this gate, a 7-attempt outage would burn the entire
       // 10-token client-log bucket on reconnect telemetry alone.
       if (reconnectAttemptRef.current === 1) {
-        logToServer("info", "ws_reconnect_attempt", {
+        void logToServer("info", "ws_reconnect_attempt", {
           attempt: reconnectAttemptRef.current,
           delayMs: delay,
           maxAttempts: MAX_RECONNECT_ATTEMPTS,
@@ -407,7 +407,7 @@ export function useWebSocket() {
 
       reconnectTimeoutRef.current = setTimeout(() => {
         if (activeConnectionIdRef.current === myId) {
-          doConnect();
+          void doConnect();
         }
       }, delay);
     }
@@ -447,7 +447,7 @@ export function useWebSocket() {
         // under the 10-token per-user rate limit on /client-log.
         const attempt = reconnectAttemptRef.current;
         if (attempt === 0 || attempt === MAX_RECONNECT_ATTEMPTS - 1) {
-          logToServer("warn", "ws_connect_token_refresh_failed", {
+          void logToServer("warn", "ws_connect_token_refresh_failed", {
             attempt,
             maxAttempts: MAX_RECONNECT_ATTEMPTS,
           });
@@ -523,7 +523,7 @@ export function useWebSocket() {
             missedHeartbeatsRef.current++;
 
             if (missedHeartbeatsRef.current >= WS_HEARTBEAT_MAX_MISS) {
-              logToServer("warn", "ws_heartbeat_timeout", {
+              void logToServer("warn", "ws_heartbeat_timeout", {
                 missedHeartbeats: missedHeartbeatsRef.current,
                 maxMissAllowed: WS_HEARTBEAT_MAX_MISS,
                 intervalMs: WS_HEARTBEAT_INTERVAL,
@@ -555,7 +555,7 @@ export function useWebSocket() {
               // would absorb most of it. Log first attempt (initial failure
               // signal) and last attempt (give-up signal) only.
               if (attempt === 0 || attempt === TOKEN_REFRESH_MAX_RETRIES - 1) {
-                logToServer("warn", "ws_token_refresh_attempt_failed", {
+                void logToServer("warn", "ws_token_refresh_attempt_failed", {
                   attempt: attempt + 1,
                   maxRetries: TOKEN_REFRESH_MAX_RETRIES,
                 });
@@ -604,7 +604,7 @@ export function useWebSocket() {
         // attempts would otherwise emit one ws_close per attempt.
         if (!event.wasClean || reconnectAttemptRef.current <= 1) {
           const isNormal = event.code === 1000 || event.code === 1001;
-          logToServer(isNormal ? "info" : "warn", "ws_close", {
+          void logToServer(isNormal ? "info" : "warn", "ws_close", {
             wasClean: event.wasClean,
             code: event.code,
             reason: event.reason?.slice(0, 200) ?? "",
@@ -631,7 +631,7 @@ export function useWebSocket() {
         // info (security restriction); the real reason will follow in
         // onclose. We still log the moment so we have evidence of a
         // transport-level fault that is distinct from a clean close.
-        logToServer("warn", "ws_error", {
+        void logToServer("warn", "ws_error", {
           readyState: socket.readyState,
         });
       };
@@ -662,14 +662,14 @@ export function useWebSocket() {
           setConnectionStatus("disconnected");
           return;
         }
-        doConnect();
+        void doConnect();
       });
     }
 
     const unsubscribeOwner = subscribeAuthOwnerChanges(handleIdentityBoundary);
     const unsubscribeGeneration = subscribeAuthGenerationChanges(handleIdentityBoundary);
 
-    doConnect();
+    void doConnect();
 
     // App resume listener — reconnect WS if socket is closed (mobile background → foreground)
     function onAppResume() {
@@ -679,7 +679,7 @@ export function useWebSocket() {
       if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
         reconnectAttemptRef.current = 0;
         setReconnectAttempt(0);
-        doConnect();
+        void doConnect();
       }
     }
 
@@ -711,7 +711,7 @@ export function useWebSocket() {
       offline = false;
       reconnectAttemptRef.current = 0;
       setReconnectAttempt(0);
-      doConnect();
+      void doConnect();
     }
 
     window.addEventListener("offline", onOffline);

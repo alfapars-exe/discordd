@@ -159,7 +159,7 @@ function AdminServerList() {
       if (instRes.success && instRes.data) setInstances(instRes.data);
       setIsLoading(false);
     }
-    load();
+    void load();
   }, []);
 
   // ─── Instance change ───

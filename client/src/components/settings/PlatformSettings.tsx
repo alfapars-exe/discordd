@@ -80,7 +80,7 @@ function LiveKitTab() {
   // as Promise-callback state (allowed).
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    void (async () => {
       try {
         const res = await listLiveKitInstances();
         if (cancelled) return;
