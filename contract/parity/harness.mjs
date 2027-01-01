@@ -29,7 +29,8 @@ export async function open(exe, port, opts = {}) {
   // A server that already ended on its own (shutdown.mjs) is not killed: its
   // process id may belong to something else by now.
   const stop = () => { if (server && server.exitCode === null && server.signalCode === null) spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" }); server = null; };
-  process.on("exit", () => { stop(); if (created) spawnSync(fixture, ["drop", runDir, runId], { env: fxEnv, stdio: "ignore" }); rmSync(runDir, { recursive: true, force: true }); });
+  if (process.env.VTLOG) setTimeout(() => process.exit(9), 420000).unref();
+  process.on("exit", () => { stop(); if (process.env.VTLOG) { try { writeFileSync(process.env.VTLOG, readFileSync(join(runDir, "server.log"))); } catch {} } if (created) spawnSync(fixture, ["drop", runDir, runId], { env: fxEnv, stdio: "ignore" }); rmSync(runDir, { recursive: true, force: true }); });
 
   if (spawnSync("go", ["build", "-o", fixture, join(root, "e2e", "scripts", "pg-fixture.go")], { cwd: join(root, "server"), env: { ...process.env, CGO_ENABLED: "0" } }).status !== 0) throw new Error("fixture build");
   const c = spawnSync(fixture, ["create", runDir, runId], { env: fxEnv, encoding: "utf8" });
@@ -44,7 +45,7 @@ export async function open(exe, port, opts = {}) {
   const launch = async (extraEnv = {}) => {
     const fd = openSync(logFile, "a");
     const [cmd, args] = opts.wrap ? [resolve(opts.wrap), [resolve(exe)]] : [resolve(exe), []];
-    server = spawn(cmd, args, { cwd: runDir, env: { ...process.env, SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
+    server = spawn(cmd, args, { cwd: runDir, env: { ...process.env, ...(process.env.VTPOOL ? { POSTGRES_MAX_OPEN_CONNS: process.env.VTPOOL } : {}), SERVER_HOST: "127.0.0.1", SERVER_PORT: port, DATABASE_URL: url,
       JWT_SECRET: "hichat-playwright-e2e-secret-key-not-for-production-use", ENCRYPTION_KEY: "0123456789abcdef".repeat(4),
       LIVEKIT_URL: "", LIVEKIT_API_KEY: "", LIVEKIT_API_SECRET: "", APP_URL: "http://localhost:3030/", ENVIRONMENT: "development", ...opts.env, ...extraEnv }, stdio: [opts.wrap ? "pipe" : "ignore", fd, fd] });
     closeSync(fd);

@@ -1,0 +1,43 @@
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { open } from "./harness.mjs";
+import { wsClients } from "./wsclient.mjs";
+const [exe, port, secs] = process.argv.slice(2);
+const h = await open(exe, port); const { q, users, as } = h;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const out = {}; let holder;
+try {
+  await h.register(["owner", "alice", "bob"]);
+  const id = (u) => users[u].id;
+  q(`INSERT INTO servers(id,name,owner_id) VALUES ('s1','P','${id("owner")}');
+  INSERT INTO server_members(server_id,user_id) VALUES ('s1','${id("owner")}'),('s1','${id("alice")}'),('s1','${id("bob")}');
+  INSERT INTO roles(id,server_id,name,color,position,permissions,is_default,is_owner,mentionable) VALUES ('every','s1','@everyone','#99AAB5',0,6176,1,0,0);
+  INSERT INTO user_roles(user_id,role_id,server_id) VALUES ('${id("owner")}','every','s1'),('${id("alice")}','every','s1'),('${id("bob")}','every','s1');
+  INSERT INTO friendships(id,user_id,friend_id,status) VALUES ('fr1','${id("alice")}','${id("bob")}','accepted');
+  INSERT INTO user_preferences(user_id,data) VALUES ('${id("alice")}','{"privacy":{"shareGameActivity":true,"allowFriendsToJoinGame":true,"allowVoiceParticipantsToJoinGame":true}}');`);
+  await h.restart({ POSTGRES_MAX_OPEN_CONNS: process.env.POOL_OPEN });
+  const ws = wsClients(h, port);
+  const c = { alice: await ws.open("alice"), bob: await ws.open("bob") };
+  await sleep(2500); for (const x of Object.values(c)) x.take();
+  const G = (n) => ({ op: "game_activity_update", d: { game: { id: `11111111-1111-4111-8111-11111111111${n}`, name: `game${n}` } } });
+  const url = JSON.parse(readFileSync(join(h.runDir, "hichat-e2e-postgres.json"), "utf8")).url;
+  const db = new URL(url.replace(/^postgres(ql)?:/, "http:")).pathname.slice(1);
+  c.alice.send(G(1)); await sleep(1500);
+  out.free = c.bob.take().filter((f) => f.op.startsWith("game")).map((f) => f.d?.game?.name ?? f.d);
+  holder = spawn("docker", ["exec", "-i", process.env.HICHAT_E2E_PG_CONTAINER, "psql", "-U", "hichat_e2e", "-d", db, "-At"], { stdio: ["pipe", "ignore", "inherit"] });
+  holder.stdin.write("BEGIN;\nLOCK TABLE server_stickers IN ACCESS EXCLUSIVE MODE;\n"); await sleep(1500);
+  const park = () => fetch(`http://127.0.0.1:${port}/api/servers/s1/stickers`, { headers: as("owner") }).then((r) => r.status, () => "no answer");
+  const both = [park(), park()]; 
+  const waiting = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='hichat' AND wait_event_type='Lock'";
+  for (let i = 0; i < 100 && q(waiting) !== "2"; i++) await sleep(100);
+  out.parked = q(waiting);
+  const t0 = Date.now();
+  c.alice.send(G(2)); const seen = [];
+  if (process.env.HEALTH) { const r = await fetch(`http://127.0.0.1:${port}/api/ready`).catch(() => null); out.ready = [r?.status, Date.now() - t0 > 4000]; }
+  const poll = async (until) => { while (Date.now() - t0 < until) { for (const f of c.bob.take()) if (f.op.startsWith("game")) seen.push([Math.round((Date.now() - t0) / 1000), f.d?.game?.name ?? f.d?.game ?? null]); await sleep(200); } };
+  await poll(+secs * 1000);
+  holder.stdin.end("ROLLBACK;\n"); await poll(+secs * 1000 + 5000);
+  out.whileAndAfter = seen; out.both = await Promise.all(both); ws.closeAll();
+} catch (e) { out.error = String(e.stack || e); }
+holder?.kill(); h.done(out);
