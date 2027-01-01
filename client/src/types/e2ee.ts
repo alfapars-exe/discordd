@@ -111,29 +111,3 @@ export type EncryptedEnvelope = {
   message_type: number;   // 2=Whisper, 3=PreKey
   ciphertext: string;     // base64 encoded
 };
-
-/** Sender Key envelope for group messages (single ciphertext for all members). */
-export type SenderKeyEnvelope = {
-  sender_device_id: string;
-  distribution_id: string;
-  ciphertext: string;     // base64 encoded
-};
-
-/** Full E2EE message payload parsed from JSON body in handler layer. */
-export type EncryptedMessagePayload = {
-  encryption_version: 1;
-  sender_device_id: string;
-  encrypted_content: EncryptedEnvelope[] | SenderKeyEnvelope;
-  mentions: string[];
-  reply_to_id?: string;
-};
-
-/** Encrypted file metadata (included in encrypted payload — server cannot see). */
-export type EncryptedAttachmentMeta = {
-  key: string;           // AES-256-GCM key (base64)
-  iv: string;            // Initialization vector (base64)
-  filename: string;
-  mime_type: string;
-  original_size: number;
-  digest: string;        // SHA-256 hash (hex)
-};

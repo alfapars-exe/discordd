@@ -22,16 +22,6 @@ export async function login(data: LoginRequest) {
   });
 }
 
-export async function refreshToken(refresh_token: string) {
-  return apiClient<{ access_token: string; refresh_token: string }>(
-    "/auth/refresh",
-    {
-      method: "POST",
-      body: { refresh_token },
-    }
-  );
-}
-
 export async function logout(refresh_token: string, expectedUserId?: string) {
   return apiClient<{ message: string }>("/auth/logout", {
     method: "POST",

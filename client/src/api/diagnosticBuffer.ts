@@ -31,17 +31,7 @@ export function pushDiagnostic(entry: DiagnosticBufferEntry): void {
   }
 }
 
-/** Snapshot copy of the current ring (newest last). */
-export function snapshotDiagnostics(): DiagnosticBufferEntry[] {
-  return ring.slice();
-}
-
 /** Ring serialized as newline-delimited JSON — same shape as the Electron file. */
 export function serializeDiagnostics(): string {
   return ring.map((e) => JSON.stringify(e)).join("\n");
-}
-
-/** Current number of buffered events (for UI / diagnostics-about-diagnostics). */
-export function diagnosticCount(): number {
-  return ring.length;
 }

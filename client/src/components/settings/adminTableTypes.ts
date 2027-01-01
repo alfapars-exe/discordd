@@ -16,14 +16,3 @@ export type ColumnDef<K extends string> = {
   sortable: boolean;
   align: ColumnAlign;
 };
-
-/** Seed a width map from each column's defaultWidth. */
-export function getDefaultWidths<K extends string>(
-  columns: readonly ColumnDef<K>[],
-): Record<string, number> {
-  const widths: Record<string, number> = {};
-  for (const col of columns) {
-    widths[col.key] = col.defaultWidth;
-  }
-  return widths;
-}

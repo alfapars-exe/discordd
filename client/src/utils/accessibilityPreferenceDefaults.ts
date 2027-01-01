@@ -87,10 +87,6 @@ export const DEFAULT_ACCESSIBILITY: AccessibilityState = {
   legacyComposer: false,
 };
 
-export const ACCESSIBILITY_BOOLEAN_FIELDS = Object.entries(DEFAULT_ACCESSIBILITY)
-  .filter(([, value]) => typeof value === "boolean")
-  .map(([key]) => key);
-
 /** Shared numeric validation bounds; setters clamp while hydration rejects out-of-range input. */
 export const ACCESSIBILITY_NUMBER_RANGES = {
   chatFontSize: [12, 24],

@@ -37,7 +37,3 @@ export type CreateServerRequest = {
   livekit_key?: string;
   livekit_secret?: string;
 };
-
-export type JoinServerRequest = {
-  invite_code: string;
-};

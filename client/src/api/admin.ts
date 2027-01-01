@@ -25,10 +25,6 @@ export async function listLiveKitInstances() {
   return apiClient<LiveKitInstanceAdmin[]>("/admin/livekit-instances");
 }
 
-export async function getLiveKitInstance(id: string) {
-  return apiClient<LiveKitInstanceAdmin>(`/admin/livekit-instances/${id}`);
-}
-
 export async function createLiveKitInstance(
   data: CreateLiveKitInstanceRequest
 ) {

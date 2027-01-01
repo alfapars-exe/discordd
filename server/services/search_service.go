@@ -36,7 +36,7 @@ type ChannelLister interface {
 // ChannelPermissionMapper resolves per-channel effective permissions for a
 // user across a whole server. Search needs PermCanReadChannel (View AND
 // Read, models/role.go:51) — a different bit pair than
-// ChannelVisibilityChecker's boolean CanSee (View only) — so it takes the
+// the View-only check behind channel listing — so it takes the
 // full effective Permission bitmask and applies its own check.
 type ChannelPermissionMapper interface {
 	ResolveUserChannelPermissions(ctx context.Context, userID, serverID string) (*UserChannelPermissions, error)

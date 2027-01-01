@@ -372,21 +372,6 @@ func (h *Hub) RemoveClientServerID(userID, serverID string) {
 	}
 }
 
-// SetClientServerIDs sets all server IDs for a client (at WS connect, from DB).
-// Removes the client from any previously-indexed servers and re-indexes for the new set.
-func (h *Hub) SetClientServerIDs(client *Client, serverIDs []string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	for _, sid := range client.serverIDs {
-		h.removeClientFromServerIndex(client, sid)
-	}
-	client.serverIDs = serverIDs
-	for _, sid := range serverIDs {
-		h.addClientToServerIndex(client, sid)
-	}
-}
-
 // clientHasServer checks if a client is a member of the given server.
 // O(n) where n = number of servers per user (typically 3-10).
 func clientHasServer(client *Client, serverID string) bool {

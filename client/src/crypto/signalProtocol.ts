@@ -837,26 +837,6 @@ export async function hasSessionFor(
   return found;
 }
 
-/** Delete session for a specific user/device pair. */
-export async function deleteSessionFor(
-  userId: string,
-  deviceId: string,
-  isCurrent: () => boolean = () => true
-): Promise<void> {
-  const current = captureAuthGuard(isCurrent);
-  assertAuthCurrent(current);
-  await keyStorage.deleteSession(userId, deviceId);
-  assertAuthCurrent(current);
-}
-
-/** Delete all sessions for a user. */
-export async function deleteAllSessionsFor(userId: string, isCurrent: () => boolean = () => true): Promise<void> {
-  const current = captureAuthGuard(isCurrent);
-  assertAuthCurrent(current);
-  await keyStorage.deleteAllSessionsForUser(userId);
-  assertAuthCurrent(current);
-}
-
 // ──────────────────────────────────
 // Internal Helpers
 // ──────────────────────────────────

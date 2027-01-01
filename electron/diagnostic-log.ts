@@ -156,30 +156,6 @@ export function appendDiagnostic(entry: DiagnosticEntry): void {
   }
 }
 
-/** Shorthand for a main-process event. Mirrors warn/error to the console. */
-export function mainLog(
-  level: DiagnosticLevel,
-  message: string,
-  meta?: Record<string, unknown>,
-): void {
-  appendDiagnostic({ level, source: "main", msg: message, meta });
-  if (level === "error") console.error(`[diag] ${message}`, meta ?? "");
-  else if (level === "warn") console.warn(`[diag] ${message}`, meta ?? "");
-}
-
-/**
- * Verbose-only event — dropped unless verbose mode is on. Use for high-volume
- * or low-signal breadcrumbs that only matter during an active repro session.
- */
-export function debugLog(
-  source: DiagnosticSource,
-  message: string,
-  meta?: Record<string, unknown>,
-): void {
-  if (!verbose) return;
-  appendDiagnostic({ level: "info", source, category: "debug", msg: message, meta });
-}
-
 export function setVerbose(on: boolean): void {
   verbose = on;
 }

@@ -26,19 +26,6 @@ type ChannelVisibilityFilter struct {
 	GrantedChannels map[string]bool
 }
 
-func (f *ChannelVisibilityFilter) CanSee(channelID string) bool {
-	if f.IsAdmin {
-		return true
-	}
-	if f.HiddenChannels[channelID] {
-		return false
-	}
-	if f.GrantedChannels[channelID] {
-		return true
-	}
-	return f.HasBaseView
-}
-
 // ChannelService handles channel CRUD. All list operations are server-scoped.
 type ChannelService interface {
 	GetAllGrouped(ctx context.Context, serverID, userID string) ([]models.CategoryWithChannels, error)

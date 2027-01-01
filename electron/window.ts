@@ -53,10 +53,6 @@ export function setQuitting(v: boolean): void {
   isQuitting = v;
 }
 
-export function isQuittingNow(): boolean {
-  return isQuitting;
-}
-
 /**
  * Called by auto-updater when an installer is downloaded and waiting to
  * apply. Changes close-button semantics so a tray-only user actually

@@ -234,10 +234,6 @@ export function hideDM(channelId: string) {
   return apiClient<void>(`/dms/channels/${channelId}/hide`, { method: "POST" });
 }
 
-export function unhideDM(channelId: string) {
-  return apiClient<void>(`/dms/channels/${channelId}/hide`, { method: "DELETE" });
-}
-
 export function pinDMConversation(channelId: string) {
   return apiClient<void>(`/dms/channels/${channelId}/pin-conversation`, { method: "POST" });
 }

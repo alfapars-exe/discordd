@@ -5,9 +5,6 @@
  * Only the network layer is mocked — decryptFile downloads the ciphertext via
  * global fetch, which we stub with a Response carrying the bytes encryptFile
  * produced. encryptFile itself touches no network and no storage.
- *
- * Out of scope here (jsdom limitation): encryptThumbnail requires
- * createImageBitmap + OffscreenCanvas, neither of which jsdom provides.
  */
 
 import { describe, it, expect, vi, afterEach } from "vitest";

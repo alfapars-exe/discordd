@@ -30,7 +30,6 @@
   "grantsTitle": "Verilen süsler",
   "grantedBy": "{{name}} verdi",
   "grantedByDeleted": "Silinmiş bir kullanıcı verdi",
-  "noGrants": "Henüz verilen süs yok.",
   "serverItemBadge": "Sunucu",
   "errors": {
     "notOwned": "Bu süse sahip değilsin.",

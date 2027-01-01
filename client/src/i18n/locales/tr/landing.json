@@ -8,9 +8,6 @@
   "hero_h1_1": "Arkadaşlarınla sohbet et.",
   "hero_h1_2": "Aç. Konuş. Kapat.",
   "hero_sub": "Ses, görüntü, ekran paylaşımı ve mesajlaşma — hepsi tek yerde. Hafif ve hızlı.",
-  "hero_cta": "Hemen Başla",
-  "hero_cta2": "Özellikleri Gör",
-  "hero_download": "Windows için İndir",
   "hero_download_windows": "Windows için İndir",
   "hero_download_macos": "macOS için İndir",
   "hero_download_linux": "Linux için İndir",
@@ -142,17 +139,10 @@
   "cta_t2": "Ücretsiz.",
   "cta_desc": "Gereksiz takip olmadan özel iletişim. Kaydol ve konuşmaya başla.",
   "cta_btn1": "Hemen Başla",
-  "cta_btn2": "Daha fazla bilgi",
 
   "footer_copy": "© 2026 HiChat! — Özel iletişim.",
   "footer_privacy": "Gizlilik",
   "footer_terms": "Koşullar",
 
-  "ss_title": "Yüklemeden önce",
-  "ss_subtitle": "Windows bir SmartScreen uyarısı gösterebilir. Bu tamamen normaldir ve uygulama güvensiz olduğu anlamına gelmez. Sadece Microsoft'a kod imzalama sertifikası için ödeme yapmadığımız anlamına gelir.",
-  "ss_step1": "Bu ekranı gördüğünüzde, yükleme seçeneğini görmek için \"Ek bilgi\" bağlantısına tıklayın.",
-  "ss_step2": "Ardından yüklemeyi başlatmak için \"Çalıştırma\" butonuna tıklayın. Bu kadar!",
-  "ss_back": "Geri",
-  "ss_next": "İleri",
-  "ss_download": "Anladım, indir"
+  "ss_title": "Yüklemeden önce"
 }

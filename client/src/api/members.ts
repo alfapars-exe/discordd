@@ -11,10 +11,6 @@ export async function getMembers(serverId: string) {
   return apiClient<MemberWithRoles[]>(`/servers/${serverId}/members`);
 }
 
-export async function getMember(serverId: string, id: string) {
-  return apiClient<MemberWithRoles>(`/servers/${serverId}/members/${id}`);
-}
-
 export async function modifyMemberRoles(
   serverId: string,
   targetId: string,

@@ -31,17 +31,3 @@ export function MemberSkeleton({ count = 8 }: { count?: number }) {
     </div>
   );
 }
-
-/** Channel list skeleton */
-export function ChannelSkeleton({ count = 4 }: { count?: number }) {
-  return (
-    <>
-      {Array.from({ length: count }, (_, i) => (
-        <div key={i} className="sk-channel">
-          <div className="sk-ch-icon" />
-          <div className="sk-line sk-ch-name" />
-        </div>
-      ))}
-    </>
-  );
-}
