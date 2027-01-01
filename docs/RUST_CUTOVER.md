@@ -1,6 +1,6 @@
 # Go sunucusundan Rust sunucusuna canlı geçiş: kontrol listesi
 
-Durum: **hazırlık, 29 Aralık 2026.** Canlıda Go v2.11.135 (`5935f755`) çalışıyor. Bu belge hiçbir şeyi yayınlamaz. Yayın adımlarının her biri proje sahibinin ayrı onayını ister.
+Durum: **hazırlık, 1 Ocak 2027.** Canlıda Go v2.11.136 (`858ba1c9`) çalışıyor. Bu belge hiçbir şeyi yayınlamaz. Yayın adımlarının her biri proje sahibinin ayrı onayını ister.
 
 Dönüş yolu ayrı belgede: `docs/GO_ROLLBACK.md` ([PR 358](https://github.com/alfapars-exe/discordd/pull/358)). Provanın ayrıntıları: [rollback-rehearsal.md](../crates/server/parity-notes/rollback-rehearsal.md).
 
@@ -27,22 +27,22 @@ Sıranın nedeni: `main`, 2.11.134'ten ilerideydi (347, 350, 357 ve 360–366 nu
 
 | # | Kim | İş | Geçti sayılır | Durum |
 |---|---|---|---|---|
-| A1 | C | Sürüm numarasını yükselt, değişiklik notunu yaz | PR denetimleri yeşil | ✅ PR 368 |
-| A2 | S | "Review and deploy HF Space" iş akışını `main`'den `publish` kapalı çalıştır. Canlıya yazmaz; GitHub'daki kayıtlı anahtarı kullanır | Eklenecek dosyalar beklenen gibi, silinecek dosya listesi açıklanabilir | ✅ 29 Aralık |
-| A3 | S | Aynı commit'ten yayınla (sunucu), ardından istemci sürümünü çıkar | `/api/ready` hazır, giriş ve mesaj çalışıyor | Yayınlandı (29 Aralık), sunucu hazır. ⬜ Giriş, mesaj ve sesi S dener |
-| A4 | S | Yayınlanan commit'ten silinmesi ve üzerine yazılması kapalı bir yedek dal oluştur | Dal korumalı | ✅ `backup/go-2026-12-29` |
-| A5 | C | `GO_ROLLBACK.md`'yi A4'teki yeni dala göre güncelle; eski dal da korunur | Belge ve dal aynı commit'i gösterir | ✅ PR 358 (birleştirilmedi) |
-| A6 | C | `rollback-images.mjs` provasını **bu Go sürümüyle** yinele | 0 hata | ✅ 29 Aralık |
+| A1 | C | Sürüm numarasını yükselt, değişiklik notunu yaz | PR denetimleri yeşil | ✅ PR 374 (2.11.136) |
+| A2 | S | "Review and deploy HF Space" iş akışını `main`'den `publish` kapalı çalıştır. Canlıya yazmaz; GitHub'daki kayıtlı anahtarı kullanır | Eklenecek dosyalar beklenen gibi, silinecek dosya listesi açıklanabilir | ✅ 1 Ocak: 101 dosya, silinen yok |
+| A3 | S | Aynı commit'ten yayınla (sunucu), ardından istemci sürümünü çıkar | `/api/ready` hazır, giriş ve mesaj çalışıyor | Sunucu ve istemci yayınlandı (1 Ocak), sunucu hazır. ⬜ Giriş, mesaj ve sesi S dener |
+| A4 | S | Yayınlanan commit'ten silinmesi ve üzerine yazılması kapalı bir yedek dal oluştur | Dal korumalı | ✅ `backup/go-2027-01-01` |
+| A5 | C | `GO_ROLLBACK.md`'yi A4'teki yeni dala göre güncelle; eski dal da korunur | Belge ve dal aynı commit'i gösterir | ✅ PR 375 (taslak) |
+| A6 | C | `rollback-images.mjs` provasını **bu Go sürümüyle** yinele | 0 hata | ✅ 1 Ocak, bu daldaki `Dockerfile` ile |
 | A7 | S | Birkaç gün izle | Yeni hata yok | ⬜ |
 
-A2'nin önizlemesi yaklaşık 730 Rust kaynak dosyasını da listeler. Go imajı bunları kullanmaz.
+Bu adımlar ilk kez 29 Aralık'ta v2.11.135 ile, ikinci kez 1 Ocak'ta v2.11.136 ile yapıldı; tablo ikincisini gösterir.
 
 ## B. Geçiş dalı
 
 | # | Kim | İş | Geçti sayılır | Durum |
 |---|---|---|---|---|
-| B1 | C | A3'te yayınlanan commit'ten dal aç. `Dockerfile.rust` içeriğini `Dockerfile`'a, `Dockerfile.rust.dockerignore` içeriğini `Dockerfile.dockerignore`'a **kopyala**; eski adlar kalsın (lisans denetimi ve CI onları okur) | Fark yalnız bu iki dosya | ⬜ |
-| B2 | C | Taslak PR aç. CI, Rust imajını ilk kez derler ve Trivy ile tarar | "Prod image build" yeşil | ⬜ |
+| B1 | C | A3'te yayınlanan commit'ten dal aç. `Dockerfile.rust` içeriğini `Dockerfile`'a, `Dockerfile.rust.dockerignore` içeriğini `Dockerfile.dockerignore`'a **kopyala**; eski adlar kalsın (lisans denetimi ve CI onları okur) | `main` ile fark yalnız bu iki dosya, `Dockerfile.rust` ve bu belge | ✅ [PR 369](https://github.com/alfapars-exe/discordd/pull/369) |
+| B2 | C | Taslak PR aç. CI, Rust imajını ilk kez derler ve Trivy ile tarar | "Prod image build" yeşil | ✅ |
 | B3 | C | SonarCloud'da açık bulguları ayıkla; SHA-1 bulgusu (WebSocket el sıkışması) bilinçli | Yeni gerçek bulgu yok | ⬜ |
 | B4 | S | Dal geçiş gününe kadar `main`'e **birleştirilmesin** | – | ❓ |
 | B5 | S | Derleme uzunsa: imajı önceden derleyip Space'e hazır imaj verme | Karar | ❓ |
@@ -55,12 +55,18 @@ Gerçek derleme süresini ve veri klasörünün sahipliğini önceden öğrenmen
 
 | # | Kim | İş | Geçti sayılır | Durum |
 |---|---|---|---|---|
-| C1 | S | Canlı Space'in donanımını, depolama bağlantı noktalarını, `UPLOAD_DIR` ve `DATA_EXPORT_DIR` değerlerini not et. Aynı donanım ve aynı bağlantı noktalarıyla özel bir Space aç, boş bir bucket bağla | Klasör yolları canlıyla aynı (canlıda `UPLOAD_DIR` için kayıtlı değer `/datav2/uploads`) | ⬜ |
-| C2 | S | Space **Variable** olarak gir: `HICHAT_RUN_UID=0`, `HICHAT_MAINTENANCE=1`, C1'deki `UPLOAD_DIR` ile `DATA_EXPORT_DIR` ve uydurma `DATABASE_URL` (`postgres://` ile başlar), `JWT_SECRET` (en az 32 karakter), `ENCRYPTION_KEY`. Canlıdaki gerçek değerleri **kullanma** | Bu kipte sunucu veritabanına bağlanmaz | ⬜ |
+| C1 | S | Canlı Space'in donanımını, depolama bağlantı noktalarını, `UPLOAD_DIR` ve `DATA_EXPORT_DIR` değerlerini not et. Aynı donanım ve aynı bağlantı noktalarıyla özel bir Space aç, boş bir bucket bağla | Klasör yolları canlıyla aynı (canlıda `UPLOAD_DIR` için kayıtlı değer `/datav2/uploads`) | ✅ 31 Aralık (aşağıda) |
+| C2 | S | Space **Variable** olarak gir: `HICHAT_RUN_UID=0`, `HICHAT_MAINTENANCE=1`, C1'deki `UPLOAD_DIR` ile `DATA_EXPORT_DIR` ve uydurma `DATABASE_URL` (`postgres://` ile başlar), `JWT_SECRET` (en az 32 karakter), `ENCRYPTION_KEY`. Canlıdaki gerçek değerleri **kullanma** | Bu kipte sunucu veritabanına bağlanmaz | ✅ 31 Aralık. `HICHAT_RUN_UID=0` Variable olarak derlemeye ulaşıyor. Uydurma bağlantı ve anahtarlar denemenin Dockerfile'ında kaldı |
 | C3 | S + C | B dalının temiz bir kopyasından yükle: `hf upload <hesap>/<deneme-space> . . --repo-type space`. **"Review and deploy HF Space" iş akışını kullanma; hedefi sabittir, canlıya yazar** | Derleme biter; `deploy/rust-image/start.sh` bulunur (`Dockerfile.dockerignore` okunuyor demektir) | ⬜ |
-| C4 | S | Derleme süresini not et | 20 dakikanın belirgin altında (Rust derlemesi tek başına 6–8 dakika ölçüldü). Değilse önce B5'i kararlaştır | ⬜ |
-| C5 | S | İlk `hichat-start:` satırını oku | "dropping to it" ya da "WARNING: running as root" olur. `FATAL` ise geçiş yapılmaz | ⬜ |
-| C6 | S | `/api/health` adresini aç, sonra Space'i yeniden başlat | İki seferde de `"status":"maintenance"` | ⬜ |
+| C4 | S | Derleme süresini not et | 20 dakikanın belirgin altında (Rust derlemesi tek başına 6–8 dakika ölçüldü). Değilse önce B5'i kararlaştır | ✅ 31 Aralık: yaklaşık 9 dakika (Rust 6 dk 47 sn) |
+| C5 | S | İlk `hichat-start:` satırını oku | "dropping to it" ya da "WARNING: running as root" olur. `FATAL` ise geçiş yapılmaz | ✅ 31 Aralık, iki bucket bağlıyken: "started as root; uid 1000 can use the data directory, dropping to it" |
+| C6 | S | `/api/health` adresini aç, sonra Space'i yeniden başlat | İki seferde de `"status":"maintenance"` | ✅ 31 Aralık |
+
+31 Aralık denemesi `infinayazilim/hichat-rust-deneme` adlı özel Space'te yapıldı. Canlıdaki düzen kopyalandı: ücretsiz "CPU basic" donanımı ve `/datav2` ile `/data` yollarına bağlı iki boş, özel bucket. Canlıda `UPLOAD_DIR=/datav2/uploads`; `DATA_EXPORT_DIR` tanımlı değil, imajın `/data/exports` değeri geçerli.
+
+Dosyalar `hf upload` ile değil, bu dalın commit'inden GitHub üzerinden alındı; bu yüzden C3'teki `Dockerfile.dockerignore` denetimi hâlâ açık. Bakım kipi istemciyi sunmadığı ve veritabanına bağlanmadığı için bunlar yalnız yerelde denendi.
+
+Hugging Face derlemesinin bir bellek sınırı var ve kayıtta yazmıyor. İlk deneme bellek yetersizliğinden durdu (exit 137): 83 MB'lık istemciyi ikiliye gömmek derleyiciyi yerelde 3,4 GB'a çıkarıyordu. İstemci artık imajda dosya olarak duruyor (`HICHAT_FRONTEND_DIR`) ve tepe değer aynı derleyicide 2,7 GB. Pay dar: sunucu kodu büyürse derleme yeniden durabilir; o zaman B5 gerekir.
 
 `DATABASE_URL` burada Secret olarak girilmemeli: derleme, Secret görünce veritabanına bağlanmayı dener ve durur.
 
@@ -70,15 +76,18 @@ Boş bir bucket, canlıdaki eski dosyaların sahibini göstermez; onu geçişten
 
 | # | Kim | İş | Geçti sayılır | Durum |
 |---|---|---|---|---|
-| D1 | S | Canlı `DATABASE_URL`'i, değerini kimseyle paylaşmadan incele | `sslmode=verify-full` var; [w13-pg-pem.md](../crates/server/parity-notes/w13-pg-pem.md) tablosunda "refused" yazan ayar yok | ⬜ |
+| D1 | S | Canlı `DATABASE_URL`'i, değerini kimseyle paylaşmadan incele | `sslmode=verify-full` var; [w13-pg-pem.md](../crates/server/parity-notes/w13-pg-pem.md) tablosunda "refused" yazan ayar yok | ⬜ (ortam değişkenleri için D3) |
 | D2 | S | İstemci sertifikasını incele: `openssl x509 -in client.crt -noout -text` | X.509 v3; RSA 2048/3072/4096, P-256, P-384 ya da Ed25519 | ⬜ |
-| D3 | C | Canlıdaki ayar **adlarını** ("Inspect HF deployment status" yazar) Rust'ın okuduklarıyla karşılaştır | `LIVEKIT_INSECURE_TLS` yok ya da bırakılması kabul edildi | ⬜ |
+| D3 | C | Canlıdaki ayar **adlarını** ("Inspect HF deployment status" yazar) Rust'ın okuduklarıyla karşılaştır | `LIVEKIT_INSECURE_TLS` yok ya da bırakılması kabul edildi | ✅ 31 Aralık: yok. Bulunan engel (`PGSSLNEGOTIATION=direct`) bu dalda giderildi (aşağıda) |
 | D4 | S | Gerçek sesli görüşme ve müzik denemesi, Rust sunucusu ve LiveKit ile test ortamında | İki kişi birbirini duyar, YouTube'dan parça çalar | ⬜ |
 | D5 | S | Geçiş saatini seç, kullanıcılara duyur | Süre, C4'te ölçülenin en az iki katı | ❓ |
 | D6 | S | Veritabanının elle yedeğini al, yaş ve boyutuna bak | `last-success` yeni, dosya boş değil | ⬜ |
 | D7 | S | Yedeği **ayrı bir PostgreSQL 18 sunucusuna** (canlı veritabanı sunucusuna değil), uygulama kullanıcısının açabileceği biçimde geri yükle. Prova notundaki komutlardan yalnız `createdb` ve `pg_restore` kullanılır; **`ALTER DATABASE … RENAME` satırları çalıştırılmaz** | Hatasız. `restore-test.sh` tek başına yetmez: `postgres` olarak yüklenen veritabanında Go açılmıyor | ⬜ |
 | D8 | S | `age` kurtarma anahtarının elinde olduğunu doğrula | Yedek açılabiliyor | ⬜ |
 | D9 | S + C | Birleştirme ve Space ayarı dondurulsun | A3'ten bu yana yeni yayın yok | ⬜ |
+| D10 | S | Bu dalın içerdiği `main`, canlıdaki sürümle aynı olsun. `main` ilerler ve buraya alınırsa, geçiş o dosyaları da Rust ile birlikte canlıya çıkarır; o zaman önce Go ile yayınla (A2–A7'yi yinele, yeni yedek dal dahil) | E3 listesi yalnız iki dosya | ✅ 1 Ocak (v2.11.136 canlıda); geçiş günü yeniden bak |
+
+**`PGSSLNEGOTIATION=direct`:** canlı Space'te tanımlı ve Go bunu kullanıyor. Rust sunucusu bu değeri reddediyordu, yani geçişte hiç açılmayacaktı. Destek [PR 373](https://github.com/alfapars-exe/discordd/pull/373) ile eklendi ve 31 Aralık'ta bu dala alındı. Canlıdaki değişkene dokunulmaz.
 
 D4 yapılmadan geçmek mümkündür, ama bu açıkça kabul edilmiş bir risk olur.
 
@@ -86,9 +95,9 @@ D4 yapılmadan geçmek mümkündür, ama bu açıkça kabul edilmiş bir risk ol
 
 1. ⬜ **S:** Canlı Space'in o anki commit'ini not et. Dönüşte gerekir.
 2. ⬜ **S:** `HICHAT_RUN_UID=0` değerini canlı Space'e **Variable** olarak ekle. **Atlanırsa ve klasör root'a aitse Rust açılmaz** (provada görüldü: `FATAL: uid 1000 cannot use the data directory`). Bu, Space'i yeniden başlatabilir ya da derletebilir; duyurulan saatin içinde yap. Go bu değeri kullanmaz. Go yeniden hazır olana kadar bekle (`/api/ready`).
-3. ⬜ **S:** Yayın iş akışını **geçiş dalından**, `publish` kapalı çalıştır. `add_or_update` listesinde yalnız `Dockerfile` ve `Dockerfile.dockerignore` olmalı, `remove_managed_source` boş olmalı. Başka dosya varsa dur. (`source_files` her zaman bütün dosyaları listeler.)
+3. ⬜ **S:** Yayın iş akışını **geçiş dalından**, `publish` kapalı çalıştır. `add_or_update` listesinde yalnız `Dockerfile` ve `Dockerfile.dockerignore` olmalı, `remove_managed_source` boş olmalı. Başka dosya varsa dur. **`main`, v2.11.136'dan sonra ilerlediyse liste uzar; önce D10.** (`source_files` her zaman bütün dosyaları listeler.)
 4. ⬜ **S:** Aynı daldan yayınla: `publish` açık, `expected_space_head` = önizlemedeki `space_parent`, `reviewed_plan_sha256` = önizlemedeki `plan_sha256`. **Kesinti burada başlar.** Süren sesli görüşmeler kopar.
-5. ⬜ **S:** Space günlüğünde derlemeyi izle. Veritabanı ön denetimi "SQL connection verified" yazmalı.
+5. ⬜ **S:** Space günlüğünde derlemeyi izle. Veritabanı ön denetimi "SQL connection verified" yazmalı. Bu denetimi iki imajda da aynı Go aracı yapar ve Space Variable'larını görmez; Rust sunucusunun bağlanabildiğini yalnız `/api/ready` gösterir.
 6. ⬜ **S:** İlk `hichat-start:` satırına bak, sonra `/api/ready` hazır mı kontrol et.
 
 ## F. Geçişten hemen sonra
@@ -127,7 +136,7 @@ Derleme hâlâ sürüyorsa bu, tek başına dönüş nedeni değildir. Duyurulan
 | Yedek dal | Her zaman | Yayın iş akışını A4'teki daldan önce `publish` kapalı, sonra açık çalıştır |
 
 - Dönüşte veritabanı ve dosyalar **olduğu gibi kalır**; yedekten yükleme yapılmaz. Rust'ın yazdıklarını Go okur (provada doğrulandı).
-- Go'nun yeniden derlenmesi 27 Aralık'ta yaklaşık 4,5 dakika sürdü.
+- Go'nun yeniden derlenmesi 1 Ocak'ta yaklaşık 4 dakika sürdü.
 - **Yalnız veritabanı bozulduysa** yedek yüklenir. Yedekten sonra yazılan her şey kaybolur. Bu durumda A'daki yeni Go değil **v2.11.134** (`backup/go-2026-12-25` dalı) açılır: yeni sunucu, istemcilere geri yüklenen veritabanında bulunmayan mesajların metnini cihazdan sildirir. Komutlar: [rollback-rehearsal.md](../crates/server/parity-notes/rollback-rehearsal.md).
 
 ## H. Geçiş oturduktan sonra
@@ -142,7 +151,7 @@ Derleme hâlâ sürüyorsa bu, tek başına dönüş nedeni değildir. Duyurulan
 
 | Konu | Kanıt | Göstermediği |
 |---|---|---|
-| Go ↔ Rust geçişi ve dönüş | Üç imaj provası, v2.11.134 ve v2.11.135 ile, 0 hata (29 Aralık) | Gerçek Space, canlı veri boyutu, geçiş sırasında ses, müzik ve e-posta |
+| Go ↔ Rust geçişi ve dönüş | Üç imaj provası, v2.11.134, v2.11.135 ve v2.11.136 ile, 0 hata (sonuncusu 1 Ocak) | Gerçek Space, canlı veri boyutu, geçiş sırasında ses, müzik ve e-posta |
 | Ani kapanma | 24 hesap yazarken Rust durduruldu; onaylanan mesajlar kaybolmadı | Yarıda kesilen dosya yükleme ve dışa aktarma |
 | Uzun yük | 15 dakika mesaj yükü, eksik teslim yok | Tek Windows bilgisayarı. İlk çeyrekte teslim p95 yaklaşık 4 sn, nedeni bilinmiyor |
 | Hız | İstek sayısı Go kadar; HTTP p95 daha düşük (yaklaşık 30 ms, Go 51 ms), bellek biraz daha az | Sunucu listesi ve WebSocket bağlantısı Go'dan yavaş |
