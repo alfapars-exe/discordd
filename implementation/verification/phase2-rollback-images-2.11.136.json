@@ -1,0 +1,370 @@
+{
+ "date": "2027-01-01",
+ "go": "v2.11.136 858ba1c9",
+ "rust": "cutover/rust-server 58962a1c, built with HICHAT_RUN_UID=0",
+ "images": {
+  "dataOwnedByRoot": {
+   "goImage": "hichat-rehearsal136:go",
+   "rustImage": "hichat-rehearsal136:rust-root",
+   "owner": "root",
+   "report": [
+    {
+     "backupSeconds": 0.6
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.2,
+      "inMaintenance": 2.3,
+      "maintenanceStopped": 3.5,
+      "open": 5.2
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "startLine": "hichat-start: WARNING: running as root, because uid 1000 cannot use the data directory: cannot create a file in /data/uploads (Permission denied)",
+     "answersCompared": 34,
+     "different": 0,
+     "filesServed": 4,
+     "sessions": 3,
+     "mfaLogins": 1
+    },
+    {
+     "rust deletes a file of go": true
+    },
+    {
+     "takeover": "rust > go",
+     "seconds": {
+      "stopped": 1.1,
+      "inMaintenance": 2.2,
+      "maintenanceStopped": 3.4,
+      "open": 4.9
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "answersCompared": 38,
+     "different": 0,
+     "filesServed": 6,
+     "sessions": 4,
+     "mfaLogins": 2
+    },
+    {
+     "go deletes a file of rust": true
+    },
+    {
+     "deletedMessageLookup": {
+      "status": 200,
+      "asked": 2,
+      "namedDeleted": 1
+     }
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.1,
+      "inMaintenance": 2.2,
+      "maintenanceStopped": 3.3,
+      "open": 4.8
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "startLine": "hichat-start: WARNING: running as root, because uid 1000 cannot use the data directory: cannot create a file in /data/uploads (Permission denied)",
+     "answersCompared": 42,
+     "different": 0,
+     "filesServed": 8,
+     "sessions": 5,
+     "mfaLogins": 2
+    },
+    {
+     "crash": {
+      "attempts": 145,
+      "acknowledged": 121,
+      "refused": 0,
+      "cutOff": 12,
+      "cutOffButStored": 4,
+      "lastAckAfterKillStartedMs": 312,
+      "killMs": 714,
+      "goReadySeconds": 2.6
+     }
+    },
+    {
+     "go deletes a file of go": true
+    },
+    {
+     "overlap": "go > rust",
+     "stoppedSeconds": 1.2,
+     "readySeconds": 2.4
+    },
+    {
+     "overlap": "rust > go",
+     "stoppedSeconds": 1.1,
+     "readySeconds": 2.4
+    },
+    {
+     "restoredAsPostgres": {
+      "goServes": false,
+      "says": "permission denied for schema public (SQLSTATE 42501)"
+     }
+    },
+    {
+     "lookupOnRestoredDatabase": {
+      "status": 200,
+      "asked": 1,
+      "namedDeleted": 1
+     }
+    },
+    {
+     "restore": {
+      "seconds": 1.6,
+      "answersCompared": 31,
+      "different": 0,
+      "messagesWhoseFileIsGone": 1,
+      "refreshTokenOfTheBackup": 200
+     }
+    }
+   ],
+   "failures": []
+  },
+  "dataOwnedByUid1000": {
+   "goImage": "hichat-rehearsal136:go",
+   "rustImage": "hichat-rehearsal136:rust-root",
+   "owner": "1000",
+   "report": [
+    {
+     "backupSeconds": 0.5
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.1,
+      "inMaintenance": 3.1,
+      "maintenanceStopped": 4.3,
+      "open": 5.8
+     },
+     "maintenanceExit": "143",
+     "uid": "1000",
+     "startLine": "hichat-start: started as root; uid 1000 can use the data directory, dropping to it",
+     "answersCompared": 34,
+     "different": 0,
+     "filesServed": 4,
+     "sessions": 3,
+     "mfaLogins": 1
+    },
+    {
+     "rust deletes a file of go": true
+    },
+    {
+     "takeover": "rust > go",
+     "seconds": {
+      "stopped": 1.4,
+      "inMaintenance": 2.5,
+      "maintenanceStopped": 3.6,
+      "open": 5
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "answersCompared": 38,
+     "different": 0,
+     "filesServed": 6,
+     "sessions": 4,
+     "mfaLogins": 2
+    },
+    {
+     "go deletes a file of rust": true
+    },
+    {
+     "deletedMessageLookup": {
+      "status": 200,
+      "asked": 2,
+      "namedDeleted": 1
+     }
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.2,
+      "inMaintenance": 2.2,
+      "maintenanceStopped": 3.4,
+      "open": 4.9
+     },
+     "maintenanceExit": "143",
+     "uid": "1000",
+     "startLine": "hichat-start: started as root; uid 1000 can use the data directory, dropping to it",
+     "answersCompared": 42,
+     "different": 0,
+     "filesServed": 8,
+     "sessions": 5,
+     "mfaLogins": 2
+    },
+    {
+     "crash": {
+      "attempts": 167,
+      "acknowledged": 143,
+      "refused": 0,
+      "cutOff": 9,
+      "cutOffButStored": 4,
+      "lastAckAfterKillStartedMs": 359,
+      "killMs": 820,
+      "goReadySeconds": 2.7
+     }
+    },
+    {
+     "go deletes a file of go": true
+    },
+    {
+     "overlap": "go > rust",
+     "stoppedSeconds": 1.2,
+     "readySeconds": 2.4
+    },
+    {
+     "overlap": "rust > go",
+     "stoppedSeconds": 1,
+     "readySeconds": 2.3
+    },
+    {
+     "restoredAsPostgres": {
+      "goServes": false,
+      "says": "permission denied for schema public (SQLSTATE 42501)"
+     }
+    },
+    {
+     "lookupOnRestoredDatabase": {
+      "status": 200,
+      "asked": 1,
+      "namedDeleted": 1
+     }
+    },
+    {
+     "restore": {
+      "seconds": 1.6,
+      "answersCompared": 31,
+      "different": 0,
+      "messagesWhoseFileIsGone": 1,
+      "refreshTokenOfTheBackup": 200
+     }
+    }
+   ],
+   "failures": []
+  },
+  "goBuiltBesideTheRustDockerignore": {
+   "goImage": "hichat-rehearsal136:go-ign",
+   "rustImage": "hichat-rehearsal136:rust-root",
+   "owner": "root",
+   "report": [
+    {
+     "backupSeconds": 0.5
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.1,
+      "inMaintenance": 2.2,
+      "maintenanceStopped": 3.4,
+      "open": 5
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "startLine": "hichat-start: WARNING: running as root, because uid 1000 cannot use the data directory: cannot create a file in /data/uploads (Permission denied)",
+     "answersCompared": 34,
+     "different": 0,
+     "filesServed": 4,
+     "sessions": 3,
+     "mfaLogins": 1
+    },
+    {
+     "rust deletes a file of go": true
+    },
+    {
+     "takeover": "rust > go",
+     "seconds": {
+      "stopped": 1.1,
+      "inMaintenance": 2.1,
+      "maintenanceStopped": 3.1,
+      "open": 4.6
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "answersCompared": 38,
+     "different": 0,
+     "filesServed": 6,
+     "sessions": 4,
+     "mfaLogins": 2
+    },
+    {
+     "go deletes a file of rust": true
+    },
+    {
+     "deletedMessageLookup": {
+      "status": 200,
+      "asked": 2,
+      "namedDeleted": 1
+     }
+    },
+    {
+     "takeover": "go > rust",
+     "seconds": {
+      "stopped": 1.2,
+      "inMaintenance": 2.2,
+      "maintenanceStopped": 3.3,
+      "open": 4.8
+     },
+     "maintenanceExit": "143",
+     "uid": "0",
+     "startLine": "hichat-start: WARNING: running as root, because uid 1000 cannot use the data directory: cannot create a file in /data/uploads (Permission denied)",
+     "answersCompared": 42,
+     "different": 0,
+     "filesServed": 8,
+     "sessions": 5,
+     "mfaLogins": 2
+    },
+    {
+     "crash": {
+      "attempts": 180,
+      "acknowledged": 156,
+      "refused": 0,
+      "cutOff": 18,
+      "cutOffButStored": 13,
+      "lastAckAfterKillStartedMs": 322,
+      "killMs": 829,
+      "goReadySeconds": 2.8
+     }
+    },
+    {
+     "go deletes a file of go": true
+    },
+    {
+     "overlap": "go > rust",
+     "stoppedSeconds": 1.2,
+     "readySeconds": 2.5
+    },
+    {
+     "overlap": "rust > go",
+     "stoppedSeconds": 1.1,
+     "readySeconds": 2.5
+    },
+    {
+     "restoredAsPostgres": {
+      "goServes": false,
+      "says": "permission denied for schema public (SQLSTATE 42501)"
+     }
+    },
+    {
+     "lookupOnRestoredDatabase": {
+      "status": 200,
+      "asked": 1,
+      "namedDeleted": 1
+     }
+    },
+    {
+     "restore": {
+      "seconds": 1.6,
+      "answersCompared": 31,
+      "different": 0,
+      "messagesWhoseFileIsGone": 1,
+      "refreshTokenOfTheBackup": 200
+     }
+    }
+   ],
+   "failures": []
+  }
+ }
+}
