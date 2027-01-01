@@ -227,7 +227,7 @@ One branch = one concern. If your branch does two things, split it.
 - `strict: true` — no `any`, no `as` without comment
 - Components: one file = one component
 - State: Zustand stores for global, `useState` for local UI only
-- Styling: Tailwind with theme tokens from `globals.css @theme` — no inline styles
+- Styling: plain CSS with theme tokens (CSS variables) from `client/src/styles/globals.css`; Tailwind is not installed — no inline styles
 - i18n: all user-facing strings via `t()` with both EN and TR translations
 
 ### General
@@ -243,7 +243,7 @@ One branch = one concern. If your branch does two things, split it.
 
 ### Prerequisites
 
-- **Go** 1.22+
+- **Go** 1.26.12+
 - **Node.js** 22+
 - **Git**
 - **LiveKit Server** — required for voice/video functionality

@@ -1,31 +1,25 @@
 # HiChat test ve doğrulama stratejisi
 
-26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
+Plan tarihi: 25 Ekim 2026. Durum notu: 2 Ocak 2027.
 
-> 26 Ekim uygulaması: quality:baseline / quality:postgres profilleri, V8 coverage, Go coverage merge ve PostgreSQL CI kapıları eklendi. Aşağıdaki 25 Ekim başlangıç sonuçları tarihsel kayıttır. Yeni sonuçlar REFACTORING_TASKS.md uygulama bölümünde ve implementation/verification/refactoring-*-2026-10-26.json raporlarında izlenir; son CI/cihaz kabulü ayrı kalır.
+Bu belge hangi davranışın hangi katmanda ve nasıl sınanacağını belirler. Açık kalan işler [TECHNICAL_DEBT.md](TECHNICAL_DEBT.md) içinde izlenir. `RF` kimliklerinin ilk tanımı [geçmişteki görev tablosunda](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) durur ve güncellenmez.
 
-Tarih: 25 Ekim 2026. Bu belge, mevcut davranışı koruyan refactoring için uygulanacak test planıdır. Görev kimlikleri [REFACTORING_TASKS.md](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md), fazlar [REFACTORING_PLAN.md](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_PLAN.md) içindedir. Burada önerilen yeni testler, CI değişiklikleri ve coverage eşikleri henüz uygulanmış sayılmaz.
+## 1. Bugünkü denetimler ve sınırları
 
-## 1. Başlangıç durumu ve kanıt sınırı
+`.github/workflows/server-ci.yml` ve yanındaki iş akışları şunları çalıştırır. Tauri kabuğu ve Rust sunucusu işleri yalnız kendi dosyaları değiştiğinde, diğerleri her PR'da çalışır:
 
-İnceleme `313acf8e` HEAD'i üzerinde, çok sayıda önceden var olan değişiklik içeren çalışma ağacında başladı; kapanışta başka çalışmanın `da506e3b` commit'i gözlendi. Testler sırasında kaynak/test dosyaları da değişti; bu nedenle aşağıdaki sonuçlar tek bir değişmez commit'in sürüm onayı değildir. RF02 tamamlanırken temiz bir inceleme commit'i veya dosya özetleriyle sabitlenmiş kapsam üzerinde yeniden üretileceklerdir.
-
-| Kontrol | Gözlenen sonuç | Ne kanıtlamaz? |
+| Denetim | Ne yapar? | Ne kanıtlamaz? |
 |---|---|---|
-| Go `go test ./... -count=1 -timeout=5m -p=2` | Geçti | Yerel koşuda race detector açılmadı; PostgreSQL DSN verilmedi; canlı libSQL/üretim doğrulanmadı. |
-| Electron test komutu | 217 geçti, symlink yeteneğine bağlı 1 test atlandı | Paketlenmiş uygulama, işletim sistemi izinleri, yükleyici, otomatik güncelleme ve gerçek cihaz kabulü. |
-| Playwright | 5 geçti; raporlanan süre 46,1 saniye | Yapılandırma gerçek Go + geçici SQLite + Vite geliştirme sunucusudur; üretim bundle'ı veya bütün özelliklerin E2E kapsamı değildir. |
-| Client lint `--quiet` | Geçti | Uyarıların sıfır olduğunu veya TypeScript/build'in geçtiğini göstermez. |
-| Client production build | Başarısız | `VoiceProvider.tsx:262` ve `GroupDMCall.tsx:60` geçersiz UTF-8 içeriyor; aynı kusur HEAD içeriğinde de doğrulandı. RF01 giriş engelidir. |
-| Client tam Vitest koşusu | **Önceki anlık görüntüde başarısız:** 423 dosyanın 421'i geçti, 2'si başarısız; 4.114 testin 4.106'sı geçti, 8'i başarısız. Süre 310,77 saniye. | 25 Ekim 2026 23:27 başlangıçlı İstanbul koşusu, `--maxWorkers=4`; test dosyası sayısı iç içe `describe`/suite sayısıyla karıştırılmaz. İki suite'in o sıradaki LiveKit mock'u `useTracks` sağlamıyordu. |
-| Sonraki hedefli client koşusu | **Geçti:** ilgili 2 dosya, 9 test; 12,71 saniye | 25 Ekim 2026 23:33:35 İstanbul; dış çalışmanın `da506e3b` fixture düzeltmesinden sonra. Tam suite bu son sürümde yeniden çalıştırılmadı. |
-| Acceptance ledger validator | Yapısal kontrol ve validator'ın 32 testi geçti | Özelliklerin kabul edildiği veya kod coverage oranı. |
-| Python shard/publish yardımcı testleri | 9 geçti | Gerçek yayın, kimlik bilgileri, uzak depolama veya HF runtime sağlığı. |
-| Strict acceptance | 248 bekleyen: 198 `implemented_unverified`, 15 `missing`, 35 `existing`; ayrıca 2 `accepted`, 11 `excluded` | Bu sayılar statement/branch coverage yüzdeleri değildir; strict kabul tamamlanmış değildir. |
+| Kaynak kodlaması | İzlenen metin dosyalarının geçerli UTF-8 olduğunu doğrular | Çevirinin doğruluğunu |
+| Go testleri | Yarış denetimiyle, parçalara bölünmüş çalışır; kapsam birleştirilir ve alt sınırı uygulanır | Canlı ortamın sağlığını |
+| PostgreSQL | Gerçek PostgreSQL 18.6 üzerinde çalışır; gerekli testin atlanması hatadır | Canlı verinin büyüklüğünde hızı |
+| İstemci | Lint, tip denetimi, Vitest, kapsam alt sınırları ve üretim derlemesi | Gerçek mikrofon, kamera ve ekranı |
+| Uçtan uca | Gerçek Go sunucusu, geçici PostgreSQL ve üretim istemcisiyle Playwright | Üçüncü taraf servislerin çalıştığını |
+| Masaüstü ve native | Electron testleri, Windows ses sözleşmesi testi, Tauri kabuğu | Kurulum, güncelleme ve gerçek oyun penceresini |
+| Mobil | Android cihaz testi, iOS simülatör kesinti testi | Gerçek telefonda arka plan ve ses yolunu |
+| Rust sunucusu | Kendi testleri ve Go ile karşılaştırma | Canlı geçişi |
 
-Client envanterinde 423 test dosyası bulunması test altyapısının genişliğini gösterir; başarı oranı ya da ölçülmüş kod kapsamı vermez. `client/vitest.config.ts:5` jsdom ortamını tanımlar, coverage sağlayıcısı/eşiği tanımlamaz. Mevcut `.github/workflows/server-ci.yml` Go race/coverage shard'ları, lint, güvenlik kontrolleri, client test/build, E2E ve Electron kontrolleri içerir. Plan bunları genişletir; sıfırdan alternatif CI kurmaz.
-
-Tam koşuda başarısız client dosyaları `UserBar.groupAudio.test.tsx` (5 test) ve `UserBar.p2pRinging.test.tsx` (3 test) idi: `GroupRemoteVideos.tsx:4` tarafından çağrılan `useTracks`, o anki `@livekit/components-react` mock'unda yoktu. Bu koşu devam ederken bağımsız çalışma `da506e3b` ile fixture'ları güncelledi; sonraki hedefli 2 dosya/9 test geçti. Bu nedenle mock eksikliği güncel kaynakta açık hata olarak listelenmez; RF02 son revision ve dosya içeriklerini sabitleyip tam suite/build durumunu yeniden üretmelidir. Bu doküman çalışması uygulama/test kodunu değiştirmedi. İlk tam koşunun sonucu kesinti sonrasında alınamadı; tablodaki tam sonuç rapor dosyasına yazılan tekrar koşusudur. JSON kanıtı yerel geçici dizinde `C:\Users\PARS\AppData\Local\Temp\hichat-refactoring-baseline-20261025\client-vitest.json` konumundadır; kalıcı teslimatta RF02 kanıt kaydına taşınmalıdır.
+`implementation/coverage.json` ürün kabul defteridir; kod kapsamı yüzdesi değildir.
 
 ## 2. Test katmanları ve bağımlılık politikası
 
@@ -69,9 +63,9 @@ Aşağıdaki senaryolar, ilgili refactoring PR'ının asgari kontrol kümesidir.
 | i18n/erişilebilirlik / RF25 | 21 EN/TR namespace; plural istisnaları; interpolation anahtarları; dinamik hata anahtarı; klavye focus/escape/geri dönüş; 200% zoom; reduced motion/high contrast; sanal mesaj listesi | Locale/style/store unit + browser E2E + kısa screen reader kabulü. Ham çeviri anahtarı görünmez; kritik diyaloglar klavyeyle tamamlanır. |
 | Bot ve operasyon araçları / RF27 | Bot/human gateway ayrımı; izin/token retire; reconnect/rate limit; bozuk payload; SIGTERM/shutdown; standalone module build | Ayrı Go modül testi + gateway integration; dış servise mesaj göndermeden yerel fixture. Yardımcı modül root server suite içinde test edilmiş varsayılmaz. |
 
-RF12 için mevcut somut boşluk: `client/src/hooks/useScreenShareToggle.ts:286` üç platformun yaşam döngüsünü birleştirir; inceleme sırasında `client/src/**/*.test.*` içinde bu hook'u kullanan doğrudan test bulunmadı. Alt seviye P2P/screen testlerinin varlığı bu sınırı kapatmaz. `useMicTest.ts:57/83` ile çağrı çıkış adaptörlerinin kayıp aygıt fallback davranışı da ayrı characterization konusudur.
+`useScreenShareToggle.ts` için doğrudan test ve platform denetleyicilerinin testleri vardır; hook büyük kaldığından değişiklikte ikisi birlikte çalıştırılır. Kayıp ses aygıtı davranışı ayrı karakterizasyon konusudur.
 
-RF25 için mevcut parity testi 21 namespace'in 12'sini kontrol eder (`client/src/i18n/localeParity.test.ts:73`); auth, channels, dm, errors, landing, privacy, servers, soundboard, terms envantere eklenecektir. Bu tespit eksik çevirilerin tamamının doğrulandığı anlamına gelmez.
+`client/src/i18n/localeParity.test.ts` bütün `en` ve `tr` dosyalarını karşılaştırır. Anahtarların eşit olması çevirinin doğru olduğunu göstermez.
 
 ## 4. İzolasyon, zaman ve eşzamanlılık
 
@@ -80,12 +74,12 @@ RF25 için mevcut parity testi 21 namespace'in 12'sini kontrol eder (`client/src
 - Race senaryolarında sıra test tarafından kontrol edilir: işlem başlat → owner/permission değiştir → eski sonucu tamamla → yan etki olmadığını doğrula. Stale sonuç yalnız store yazımı için değil yayın, notification ve cleanup sahipliği için de kontrol edilir.
 - SQLite dosyası `t.TempDir` içindedir. PostgreSQL helper zaten yalnız localhost/127.0.0.1 DSN kabul eder ve `hichat_test_*` schema oluşturur (`server/repository/postgres_testdb_test.go:17`). CI'da yalnız bu izole servis kullanılır; üretim DSN'i taşınmaz.
 - PostgreSQL CI servisi `deploy/infra/compose.yaml:5` ile aynı 18.6 image/digest ailesine bağlanır. Zaman, JSON, `RETURNING`, kilit, concurrency ve transaction hataları SQLite başarısından türetilemez. LibSQL uyumluluğu ayrı CGO-enabled kontrollü lane'de kanıtlanır.
-- E2E mevcut durumda tek account/backend ve tek worker kullanır. RF28'de veri ve port sahipliği worker bazında ayrılmadan `fullyParallel` açılmaz. Başka geliştiricinin Vite/backend süreçleri kabul koşusunda yeniden kullanılmaz; bundle testi ayrıca eklenir.
+- E2E tek account/backend ve tek worker kullanır. Veri ve port sahipliği worker bazında ayrılmadan `fullyParallel` açılmaz. Başka geliştiricinin Vite/backend süreçleri kabul koşusunda yeniden kullanılmaz.
 - Kripto test verisi sentetiktir. Üretimdeki güvenli rastgelelik deterministik yapılmaz; yalnız test factory'si sabit vektör alır. Yanlış-password ve legacy KDF uyumluluğu en az bir gerçek crypto integration testinde korunur.
 
 ## 5. Coverage hedefleri ve kalite kapıları
 
-Bu eşikler yeni veya yeniden ayrıştırılan mantık çekirdekleri için hedeftir. Bir satır değişti diye mevcut geniş dosya/paketin tamamına veya ölçülmemiş tüm projeye aynı gün yeni global eşik uygulanmaz. RF02 önce kaynak kapsamı, hariç tutmalar, yürütülen testler ve commit'i kaydeder; RF03 mevcut modül/global baseline'ını bundan sonra geriye düşmeyecek şekilde sabitler.
+Bu eşikler yeni veya yeniden ayrıştırılan mantık çekirdekleri için hedeftir. Bir satır değişti diye mevcut geniş dosya/paketin tamamına veya ölçülmemiş tüm projeye aynı gün yeni global eşik uygulanmaz. Mevcut alt sınırlar `client/vitest.config.ts` ve `server-ci.yml` içindedir; düşürülmez.
 
 | Kod sınıfı | Hedef | Sayısal hedefe ek zorunluluk |
 |---|---|---|
@@ -95,9 +89,9 @@ Bu eşikler yeni veya yeniden ayrıştırılan mantık çekirdekleri için hedef
 | Diğer yeni/ayrıştırılan Go çekirdeği | En az %80 statement | Sınır değerleri ve hata sonucu. Saf forwarding/generated kod için gerekçeli dar istisna. |
 | Native ve cihaz adaptörleri | İlk aşamada sayı dayatılmaz; ölçüm baseline'ı çıkarılır | Kaynak sahipliği, process/permission failure ve gerçek cihaz matrisi; kapsam eksikliği görünür kalır. |
 
-Client için mevcut Vitest sürümüyle **tam eşleşen** `@vitest/coverage-v8` geliştirme bağımlılığı RF03 kapsamında eklenebilir; bu, ölçüm boşluğunu kapatan tek amaçlı araçtır. Runtime bağımlılığı değildir. `all` kaynak envanteri yalnız import edilmiş dosyaları saymamalı; test, generated/vendored dosyalar ve deklarasyon istisnaları açık olmalıdır.
+Client kapsamı, Vitest sürümüyle **tam eşleşen** `@vitest/coverage-v8` ile ölçülür. Runtime bağımlılığı değildir. `all` kaynak envanteri yalnız import edilmiş dosyaları saymamalı; test, generated/vendored dosyalar ve deklarasyon istisnaları açık olmalıdır.
 
-Go shard coverage yüzdeleri ortalanmaz. Her shard benzersiz `coverprofile` üretir; aynı kaynak bloklarının hit bilgisi commit ve coverage modu eşleşerek birleştirilir. Birleştirme aracı zero-hit blokları atamaz, çakışan kaynak özetlerini reddeder; testleri RF03'ün parçasıdır. Mümkünse ayrı tam coverage lane'i birleştirilmiş sonucu doğrular. Şu anki `-cover` konsol çıktısı global eşik için yeterli değildir.
+Go shard coverage yüzdeleri ortalanmaz. Her shard benzersiz `coverprofile` üretir; aynı kaynak bloklarının hit bilgisi commit ve coverage modu eşleşerek birleştirilir. Birleştirme aracı zero-hit blokları atamaz, çakışan kaynak özetlerini reddeder. Bu işi `scripts/merge-go-coverage.py` yapar.
 
 `implementation/coverage.json` gereksinim/kabul izleyicisidir. `npm run check:coverage` yapısal tutarlılığı, `npm run check:acceptance` strict kabulü denetler. Birim test veya build geçmesi acceptance satırını otomatik `accepted` yapmaz. Hedef modül testi geçmediyse oran ne olursa olsun PR tamamlanmış değildir.
 
@@ -140,7 +134,7 @@ npm run test:audio:wasm
 node --test scripts/audio-build-csp.test.mjs
 ```
 
-Coverage bağımlılığı/config'i RF03'te eklendikten sonra: `npm test -- --coverage`. `test:audio` geniş audio güvenlik ağının tamamının yerine geçmez; bu script'in kapsamı değişen medya modülleriyle birlikte güncellenir. Build başarılı olmadan `audio-build-csp` çıktısı yeni bundle kanıtı sayılamaz.
+Kapsam için: `npm test -- --coverage`. `test:audio` geniş audio güvenlik ağının tamamının yerine geçmez; bu script'in kapsamı değişen medya modülleriyle birlikte güncellenir. Build başarılı olmadan `audio-build-csp` çıktısı yeni bundle kanıtı sayılamaz.
 
 Server: `C:\Users\PARS\Desktop\PROJELER\HiChat\discordd\server`
 

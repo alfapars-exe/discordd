@@ -1,8 +1,12 @@
 # Mimari iyileştirme kararları
 
-26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
+Karar tarihi: 25 Ekim 2026. Durum notu: 2 Ocak 2027.
 
-Tarih: 25 Ekim 2026. Kaynak: `313acf8e` HEAD'i ve inceleme sırasında değişen yerel çalışma ağacı. Bu belge uygulanmış mimari değişiklik bildirimi değil, [RF görevleri](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) için uygulanabilir karar kaydıdır. 26 Ekim kullanıcı talebiyle aşağıdaki kararların ilk bölümü uygulanmaya başladı; görev bazlı durum REFACTORING_TASKS.md içindedir. Yerel uygulama/test değişiklikleri ile üretim kabulü ayrı izlenir.
+Bu belge mimari kararları ve gerekçelerini kaydeder. Metindeki dosya satırları ve "eklenecek", "taşınacak" gibi ifadeler karar gününe aittir; kararların büyük bölümü sonradan uygulandı. Neyin bittiği ve neyin açık kaldığı yalnız [TECHNICAL_DEBT.md](TECHNICAL_DEBT.md) içinde izlenir. `RF` kimliklerinin ilk tanımı [geçmişteki görev tablosunda](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) durur ve güncellenmez.
+
+## Bugünkü durum: Rust ve Tauri
+
+Canlı sunucu Go'dur (`server/`). Aynı HTTP, WebSocket ve veritabanı sözleşmesini taşıyan Rust sunucusu `crates/server` içinde hazırdır ama canlıda çalışmaz; geçiş adımları [RUST_CUTOVER.md](RUST_CUTOVER.md), geri dönüş [GO_ROLLBACK.md](GO_ROLLBACK.md) içindedir. Kullanıcılara dağıtılan masaüstü uygulaması Electron'dur (`electron/`); `crates/desktop` aynı istemciyi açan Tauri kabuğudur. İstemci iki kabuğa `client/src/platform` arayüzüyle bağlanır. Geçiş bitene kadar davranış değişikliği iki sunucuda da yapılır. Aşağıdaki kararlar Go ve Electron için yazıldı.
 
 ## 1. Korunacak mimari ve değişim sınırı
 
@@ -147,18 +151,12 @@ Welcome bot ayrı Go modülü olarak kontrol edilecek. Config ve event parse, RE
 
 ## 6. CI, yayın bütünlüğü ve uygulama sırası
 
-Mevcut Go race+shard, lint, client test/build, E2E, Electron ve Docker/security işlerinin yerine yeni paralel bir kalite sistemi kurulmaz. Eksikler mevcut gate'lere eklenir: kodlama/derleme engelinin giderilmesi, frozen baseline manifesti, birleştirilmiş coverage artifact'ları, gerekli PostgreSQL lane ve riskli alan regresyonları. Kabul defteri ile code coverage farklı raporlar olarak kalır.
+Mevcut Go race+shard, lint, client test/build, E2E, Electron ve Docker/security işlerinin yerine yeni paralel bir kalite sistemi kurulmaz. Yeni denetimler mevcut gate'lere eklenir. Kabul defteri ile code coverage farklı raporlar olarak kalır.
 
-`publish-hf-space.py:57–58` plan manifesti dosya yolu yanında içerik hash'i, source revision ve remote parent içerir hale getirilecek. Uygulama öncesi tekrar hesaplama uyuşmazlığı işlemi durduracak. Dry-run aynı içeriği incelemeye açacak; testler içerik değişti/yol aynı, remote parent değişti, managed removal ve no-op senaryolarını kapsayacak. Bu belge yayın çalıştırma yetkisi veya başarılı yayın kanıtı değildir.
+`publish-hf-space.py` planı dosya yolu yanında içerik özetini, kaynak commit'i ve Space'in üst commit'ini içerir. Uygulama sırasında özet onaylanandan farklıysa işlem durur. Bu belge yayın çalıştırma yetkisi veya başarılı yayın kanıtı değildir.
 
-Uygulama küçük paralel PR'larla yapılır; aynı ownership alanına iki refactor aynı anda uygulanmaz. Önerilen sıra:
-
-1. **RF01–RF03:** encoding engeli, güncel baseline/kabul defteri ve coverage kanıtı. Başlangıç başarısızlıkları ayrılır.
-2. **RF04–RF08, RF18–RF19, RF23:** veri sözleşmesi ve lifecycle güvenlik ağı; picker/updater/release bağımsız dosya sahipleriyle paralel yürütülebilir.
-3. **RF09–RF17, RF20:** bulk query, music, composition, medya/preferences/history/crypto/cache refactoring. Her alan kendi karakterizasyon testi tamamlandıktan sonra başlar.
-4. **RF21–RF22, RF24–RF29:** native/mobile, mevcut logging diff'inin doğrulanması, locale/a11y, standartlar, bot, E2E ve ölçüme dayalı performans; donanım/ortam işleri erken hazırlanır.
-5. **RF30:** bütün task/doc/test referansları, CI ve gerekli runtime kabulü uzlaştırılır; açık kapılar görünür bırakılır.
+Uygulama küçük paralel PR'larla yapılır; aynı ownership alanına iki refactor aynı anda uygulanmaz. Her alan, kendi karakterizasyon testi tamamlandıktan sonra değiştirilir.
 
 Migration ve dış protokol değişikliği olmadan yapılan refactor için önceki artifact'a dönme temel rollback'tir. Veri veya client storage değişmişse eski artifact'ın uyumluluğu ayrıca test edilir. Yeni cache/index/worker tuning ancak önce/sonra ölçüm ve geri alma planı ile tamamlanır. Her PR somut davranış/okunabilirlik/test edilebilirlik kazanımını, kanıtını ve kalan kabul sınırını açıklar.
 
-Kaynak bulgular [TECHNICAL_DEBT.md](TECHNICAL_DEBT.md), uygulanabilir iş matrisi [REFACTORING_TASKS.md](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md), senaryolar ve coverage politikası [TEST_STRATEGY.md](TEST_STRATEGY.md), kod standardı [CODE_QUALITY_STANDARDS.md](CODE_QUALITY_STANDARDS.md) ile birlikte okunmalıdır.
+Kaynak bulgular [TECHNICAL_DEBT.md](TECHNICAL_DEBT.md), senaryolar ve coverage politikası [TEST_STRATEGY.md](TEST_STRATEGY.md), kod standardı [CODE_QUALITY_STANDARDS.md](CODE_QUALITY_STANDARDS.md) ile birlikte okunmalıdır.
