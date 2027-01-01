@@ -1721,7 +1721,7 @@
         "Server rail, channel/DM sidebar, main content and persistent voice region match references; navigation and browser history never produce split panes or duplicate chat tabs."
       ],
       "code": [
-        "UI_SHELL_V2.md"
+        "client/src/utils/uiShell.ts"
       ],
       "evidence": []
     },
@@ -1746,7 +1746,7 @@
         "Switch conversations/accounts while sending; only confirmed successful send clears its own draft, files and reply."
       ],
       "code": [
-        "UI_SHELL_V2.md",
+        "client/src/utils/uiShell.ts",
         "client/src/stores/composerDraftStore.ts",
         "client/src/stores/dmStore.ts",
         "client/src/api/dm.ts"
@@ -1787,7 +1787,7 @@
         "Server menu, invite, channel settings, search, pins, notifications and member list act on the selected server/channel."
       ],
       "code": [
-        "UI_SHELL_V2.md"
+        "client/src/utils/uiShell.ts"
       ],
       "evidence": []
     },
@@ -1812,7 +1812,7 @@
         "Navigating elsewhere preserves the existing call; return-to-call targets the actual voice server and channel."
       ],
       "code": [
-        "UI_SHELL_V2.md"
+        "client/src/utils/uiShell.ts"
       ],
       "evidence": []
     },

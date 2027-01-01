@@ -1,10 +1,10 @@
 # HiChat kod kalitesi ve okunabilirlik standardı
 
-26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
+26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
 
 > 26 Ekim uygulaması: .editorconfig ve check-text-encoding.py kaynak kapısı eklendi. Kayıp çıktı cihazı ve kaynak yaşam döngüsü iyileştirmeleri ilgili sahiplik testleriyle ilerliyor; bu belgenin bütün standartlarının tüm depoda tamamlandığı iddia edilmez.
 
-Tarih: 25 Ekim 2026. Bu standart mevcut React/TypeScript, Go, Electron, Windows native, Capacitor ve yayın araçları mimarisine uygulanır. Bir yeniden yazım talimatı değildir. Refactoring görevi, korunacak davranışı ve ölçülebilir faydayı [REFACTORING_TASKS.md](REFACTORING_TASKS.md) içinde belirtir; test kabulü [TEST_STRATEGY.md](TEST_STRATEGY.md) ile değerlendirilir. Mevcut `SECURE-CODING.md` ve somut repository sözleşmeleri korunur.
+Tarih: 25 Ekim 2026. Bu standart mevcut React/TypeScript, Go, Electron, Windows native, Capacitor ve yayın araçları mimarisine uygulanır. Bir yeniden yazım talimatı değildir. Refactoring görevi, korunacak davranışı ve ölçülebilir faydayı [REFACTORING_TASKS.md](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) içinde belirtir; test kabulü [TEST_STRATEGY.md](TEST_STRATEGY.md) ile değerlendirilir. Mevcut `SECURE-CODING.md` ve somut repository sözleşmeleri korunur.
 
 ## 1. Değişikliğin birimi ve kapsamı
 
