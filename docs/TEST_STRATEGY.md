@@ -1,10 +1,10 @@
 # HiChat test ve doğrulama stratejisi
 
-26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
+26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
 
 > 26 Ekim uygulaması: quality:baseline / quality:postgres profilleri, V8 coverage, Go coverage merge ve PostgreSQL CI kapıları eklendi. Aşağıdaki 25 Ekim başlangıç sonuçları tarihsel kayıttır. Yeni sonuçlar REFACTORING_TASKS.md uygulama bölümünde ve implementation/verification/refactoring-*-2026-10-26.json raporlarında izlenir; son CI/cihaz kabulü ayrı kalır.
 
-Tarih: 25 Ekim 2026. Bu belge, mevcut davranışı koruyan refactoring için uygulanacak test planıdır. Görev kimlikleri [REFACTORING_TASKS.md](REFACTORING_TASKS.md), fazlar [REFACTORING_PLAN.md](REFACTORING_PLAN.md) içindedir. Burada önerilen yeni testler, CI değişiklikleri ve coverage eşikleri henüz uygulanmış sayılmaz.
+Tarih: 25 Ekim 2026. Bu belge, mevcut davranışı koruyan refactoring için uygulanacak test planıdır. Görev kimlikleri [REFACTORING_TASKS.md](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md), fazlar [REFACTORING_PLAN.md](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_PLAN.md) içindedir. Burada önerilen yeni testler, CI değişiklikleri ve coverage eşikleri henüz uygulanmış sayılmaz.
 
 ## 1. Başlangıç durumu ve kanıt sınırı
 

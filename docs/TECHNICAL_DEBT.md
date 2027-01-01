@@ -1,10 +1,10 @@
 # Teknik borç envanteri
 
-26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
+26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
 
 > 26 Ekim uygulaması: encoding engeli güncel kaynakta giderilmişti ve yeniden doğrulandı. Kaynak/CI coverage, PG fixture, auth cleanup, output routing, picker/subscription ve publish manifest işleri uygulanıyor. İlk bulgu tabloları 25 Ekim tarihsel durumudur; güncel kapanış yalnız REFACTORING_TASKS.md uygulama tablosu ve manifestli kanıtlarla belirlenir.
 
-Tarih: 25 Ekim 2026. Bu envanter, `313acf8e` HEAD'i üzerinde bulunan **değişen yerel çalışma ağacını** inceler. İnceleme sırasında uygulama dosyalarında başka çalışmaların değişiklikleri vardı; sonuçlar tek, değişmez bir commit'in sertifikası değildir. Bu çalışma uygulama kodunu düzeltmez. Görevlerin bağımlılıkları, eforu ve tam kabul ölçütleri [REFACTORING_TASKS.md](REFACTORING_TASKS.md) içinde `RF01`–`RF30` kimlikleriyle tutulur.
+Tarih: 25 Ekim 2026. Bu envanter, `313acf8e` HEAD'i üzerinde bulunan **değişen yerel çalışma ağacını** inceler. İnceleme sırasında uygulama dosyalarında başka çalışmaların değişiklikleri vardı; sonuçlar tek, değişmez bir commit'in sertifikası değildir. Bu çalışma uygulama kodunu düzeltmez. Görevlerin bağımlılıkları, eforu ve tam kabul ölçütleri [REFACTORING_TASKS.md](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) içinde `RF01`–`RF30` kimlikleriyle tutulur.
 
 ## Kanıt ve öncelik politikası
 
@@ -103,4 +103,4 @@ Repository fixture'ları gerçek migration'ları çalıştırıyor; PostgreSQL f
 
 Her borç kapanırken ilgili RF görevi, commit/diff, test komutu, sonuç ve kalan ortam gereksinimi birbirine bağlanır. Test atlama, altyapı yokluğu veya başarısız baseline açıkça yazılır. Performans iddiası ölçümle; güvenlik iddiası ulaşılabilir yol ve negatif testle desteklenir. İstisna kabulü kapsam, gerekçe ve yeniden değerlendirme koşulu içerir; `excluded` bir görevin implementasyonu tamamlandı anlamına gelmez.
 
-Bu envanterin tam görev matrisi [REFACTORING_TASKS.md](REFACTORING_TASKS.md), mimari kararları [ARCHITECTURE_IMPROVEMENTS.md](ARCHITECTURE_IMPROVEMENTS.md), test ayrıntıları [TEST_STRATEGY.md](TEST_STRATEGY.md) içindedir.
+Bu envanterin tam görev matrisi [REFACTORING_TASKS.md](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md), mimari kararları [ARCHITECTURE_IMPROVEMENTS.md](ARCHITECTURE_IMPROVEMENTS.md), test ayrıntıları [TEST_STRATEGY.md](TEST_STRATEGY.md) içindedir.

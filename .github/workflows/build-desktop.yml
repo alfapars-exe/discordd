@@ -5,13 +5,14 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Write access is granted only to the jobs that need it.
 permissions:
-  contents: write
-  # Required for the docker-publish job to push to GitHub Container Registry.
-  packages: write
+  contents: read
 
 jobs:
   build:
+    permissions:
+      contents: write # Creates the draft release and uploads its files.
     strategy:
       fail-fast: false
       matrix:
@@ -108,11 +109,13 @@ jobs:
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       # ─── Install dependencies ───
+      # No install scripts: uiohook-napi ships prebuilt binaries for both
+      # platforms, and electron-winstaller is only used by Squirrel builds.
       - name: Install root dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Install client dependencies
-        run: npm ci --prefix client
+        run: npm ci --prefix client --ignore-scripts
 
       - name: Verify packaged microphone worklet remains CSP-compatible
         run: node --test scripts/audio-build-csp.test.mjs
@@ -286,7 +289,7 @@ jobs:
           HF_RELEASE_TOKEN: ${{ secrets.HF_RELEASE_TOKEN }}
         run: |
           test -n "$HF_RELEASE_TOKEN" || { echo "HF_RELEASE_TOKEN is required for release artifact publishing"; exit 1; }
-          python -m pip install --disable-pip-version-check --no-input "huggingface_hub==1.26.0"
+          python -m pip install --only-binary=:all: --disable-pip-version-check --no-input "huggingface_hub==1.26.0"
           python - <<'PY'
           import os
           from pathlib import Path
@@ -326,6 +329,8 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" "${FILES[@]}" --clobber
 
   publish-legacy-bridge:
+    permissions:
+      contents: write # Makes the draft release visible.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
@@ -344,6 +349,9 @@ jobs:
   # reproducibly from the same Dockerfile that HF Spaces builds from,
   # and gives self-hosters a single `docker run` UX.
   docker-publish:
+    permissions:
+      contents: read
+      packages: write # Pushes the image to GitHub Container Registry.
     # Tag pushes only: a tagless workflow_dispatch (CI smoke test) must not
     # overwrite :latest on GHCR — and github.ref_name for a branch containing
     # a slash would be an invalid docker tag anyway.
