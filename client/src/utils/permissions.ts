@@ -46,23 +46,6 @@ export function hasPermission(
 }
 
 /**
- * Permissions that can be overridden per-channel.
- * Server management perms (ManageChannels, ManageRoles, Kick, Ban, Admin, ManageInvites)
- * cannot be overridden at channel level.
- */
-export const ChannelOverridablePerms =
-  Permissions.SendMessages |
-  Permissions.ReadMessages |
-  Permissions.ManageMessages |
-  Permissions.ConnectVoice |
-  Permissions.Speak |
-  Permissions.Stream |
-  Permissions.ViewChannel |
-  Permissions.MoveMembers |
-  Permissions.MuteMembers |
-  Permissions.DeafenMembers;
-
-/**
  * Resolves channel-level effective permissions using Discord's algorithm:
  * 1. base = OR of all role permissions
  * 2. Admin -> all permissions (bypass overrides)

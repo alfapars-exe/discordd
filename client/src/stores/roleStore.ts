@@ -277,14 +277,3 @@ export function useActiveRoles(): Role[] {
   if (!serverId) return EMPTY_ROLES_HOOK;
   return rolesByServer[serverId] ?? EMPTY_ROLES_HOOK;
 }
-
-/**
- * Derived selector: roles for a specific server (falls back to active).
- */
-export function useRolesForServer(serverId?: string): Role[] {
-  const activeServerId = useServerStore((s) => s.activeServerId);
-  const rolesByServer = useRoleStore((s) => s.rolesByServer);
-  const id = serverId ?? activeServerId;
-  if (!id) return EMPTY_ROLES_HOOK;
-  return rolesByServer[id] ?? EMPTY_ROLES_HOOK;
-}

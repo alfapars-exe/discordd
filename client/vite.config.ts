@@ -137,13 +137,6 @@ export default defineConfig(({ command, mode }) => {
           ) {
             return "vendor";
           }
-          // krisp-noise-filter is dynamic-imported from useAudioProcessor
-          // only when the user opts into the Krisp engine — keep it OUT
-          // of the livekit chunk so it splits naturally and isn't
-          // downloaded by users sticking with the RNNoise default.
-          if (id.includes("@livekit/krisp-noise-filter")) {
-            return "krisp";
-          }
           if (
             id.includes("livekit-client") ||
             id.includes("@livekit/components-react")

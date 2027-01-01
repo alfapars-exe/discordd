@@ -54,36 +54,6 @@ func (r *BotRepository) CreateBotWithToken(ctx context.Context, username, displa
 	return botID, nil
 }
 
-// InsertBotUser creates the users row backing a bot (disabled password) and
-// returns the SQLite-generated id. owner_user_id has a FK to users(id), so the
-// owner row must already exist.
-func (r *BotRepository) InsertBotUser(ctx context.Context, username, displayName, ownerID string) (string, error) {
-	id, err := generateID()
-	if err != nil {
-		return "", err
-	}
-	_, err = r.db.ExecContext(ctx,
-		`INSERT INTO users (id, username, display_name, password_hash, status, language, is_bot, owner_user_id)
-		 VALUES (?, ?, ?, '!disabled!', 'online', 'en', 1, ?)`,
-		id, username, displayName, ownerID)
-	return id, err
-}
-
-// InsertToken stores a bot token by its hash and returns the generated token id.
-// bot_tokens.id is a TEXT PRIMARY KEY with no default, so it is generated here.
-func (r *BotRepository) InsertToken(ctx context.Context, botUserID, hash string, name *string) (string, error) {
-	// 16 bytes (32 hex chars) to match the previous lower(hex(randomblob(16))).
-	id, err := generateIDN(16)
-	if err != nil {
-		return "", err
-	}
-	_, err = r.db.ExecContext(ctx,
-		`INSERT INTO bot_tokens (id, bot_user_id, token_hash, name)
-		 VALUES (?, ?, ?, ?)`,
-		id, botUserID, hash, name)
-	return id, err
-}
-
 // BotUserIDByTokenHash returns the bot user id for a live (non-revoked) token
 // and stamps last_used_at. Returns sql.ErrNoRows if absent or revoked.
 func (r *BotRepository) BotUserIDByTokenHash(ctx context.Context, hash string) (string, error) {

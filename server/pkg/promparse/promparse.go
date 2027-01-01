@@ -106,19 +106,6 @@ func (m *Metrics) SumUint64(name string) uint64 {
 
 // ─── Label-filtered access ───
 
-func (m *Metrics) Float64WithLabel(name, labelKey, labelValue string) float64 {
-	for _, e := range m.data[name] {
-		if e.labels[labelKey] == labelValue {
-			f, err := strconv.ParseFloat(e.value, 64)
-			if err != nil {
-				return 0
-			}
-			return f
-		}
-	}
-	return 0
-}
-
 func (m *Metrics) Uint64WithLabel(name, labelKey, labelValue string) uint64 {
 	for _, e := range m.data[name] {
 		if e.labels[labelKey] == labelValue {

@@ -24,18 +24,6 @@ export async function checkMicPermission(): Promise<PermissionStatus> {
 }
 
 /**
- * Check current camera permission status.
- */
-export async function checkCameraPermission(): Promise<PermissionStatus> {
-  try {
-    const result = await navigator.permissions.query({ name: "camera" as PermissionName });
-    return result.state as PermissionStatus;
-  } catch {
-    return "prompt";
-  }
-}
-
-/**
  * Request microphone permission.
  * On Capacitor, this triggers the native OS permission dialog.
  * Returns true if permission was granted.
@@ -44,20 +32,6 @@ export async function requestMicPermission(): Promise<boolean> {
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     // Stop tracks immediately — we only needed the permission prompt
-    stream.getTracks().forEach((t) => t.stop());
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Request camera permission.
- * Returns true if permission was granted.
- */
-export async function requestCameraPermission(): Promise<boolean> {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
     stream.getTracks().forEach((t) => t.stop());
     return true;
   } catch {

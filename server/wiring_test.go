@@ -72,7 +72,7 @@ func countParamNames(fl *ast.FieldList) int {
 // SetVoiceDisconnecter, SetUploadDir, SetDMAcceptor, ...) takes exactly one
 // parameter and returns nothing; every business method named Set<X> takes a
 // context.Context plus more and returns a value and/or error. This also
-// cleanly excludes ws.Hub's SetInvisible/SetClientServerIDs/SetUserInfo
+// cleanly excludes ws.Hub's SetInvisible/SetUserInfo
 // (2-4 params, no return, per-event notifications rather than one-time
 // wiring) without needing to special-case them.
 func isWiringSetter(ft *ast.FuncType) bool {

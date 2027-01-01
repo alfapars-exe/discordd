@@ -342,26 +342,6 @@ export type SenderKeyEnvelopeUpload = {
   ciphertext: string;
 };
 
-/**
- * A sealed distribution as served back to THIS device.
- *
- * The server filters by the requesting device_id, so every row returned is
- * already addressed to us and carries no recipient fields.
- *
- * Structurally identical to types/e2ee.ts ChannelGroupSessionResponse; kept
- * separate so the crypto layer does not depend on the API type layer.
- */
-export type SenderKeyEnvelopeRow = {
-  sender_user_id: string;
-  sender_device_id: string;
-  /** Equals the distributionId of the sealed distribution. */
-  session_id: string;
-  version: number;
-  message_type: number;
-  ciphertext: string;
-  created_at: string;
-};
-
 /** Message encrypted with Sender Key. */
 export type SenderKeyMessage = {
   /** Which sender key was used */

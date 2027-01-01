@@ -8,9 +8,6 @@
   "hero_h1_1": "Chat with friends.",
   "hero_h1_2": "Open. Talk. Done.",
   "hero_sub": "Voice, video, screen sharing, and messaging — all in one place. Lightweight and fast.",
-  "hero_cta": "Get Started",
-  "hero_cta2": "See Features",
-  "hero_download": "Download for Windows",
   "hero_download_windows": "Download for Windows",
   "hero_download_macos": "Download for macOS",
   "hero_download_linux": "Download for Linux",
@@ -142,17 +139,10 @@
   "cta_t2": "It's free.",
   "cta_desc": "Private communication without unnecessary tracking. Just sign up and start talking.",
   "cta_btn1": "Get Started",
-  "cta_btn2": "Learn more",
 
   "footer_copy": "© 2026 HiChat! — Private communication.",
   "footer_privacy": "Privacy",
   "footer_terms": "Terms",
 
-  "ss_title": "Before you install",
-  "ss_subtitle": "Windows may show a SmartScreen warning. This is completely normal and does not mean the app is unsafe. It simply means we haven't paid Microsoft for a code signing certificate.",
-  "ss_step1": "When you see this screen, click \"More info\" to reveal the install option.",
-  "ss_step2": "Then click \"Run anyway\" to start the installation. That's it!",
-  "ss_back": "Back",
-  "ss_next": "Next",
-  "ss_download": "Got it, download"
+  "ss_title": "Before you install"
 }

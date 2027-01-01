@@ -525,9 +525,6 @@ export function takeVoiceOverlayOpenChatComposerIntent(event: { sender: unknown;
   return openChatComposer(session, mainWindow) ? { session } : null;
 }
 
-export type OverlayChatSendRequest = { session: string; requestId: string; text: string };
-export type OverlayChatSendResult = ChatSendResult;
-
 function isChatRequestToken(value: unknown, maxLength: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= maxLength && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
 }

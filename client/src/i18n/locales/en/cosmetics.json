@@ -30,7 +30,6 @@
   "grantsTitle": "Granted cosmetics",
   "grantedBy": "Granted by {{name}}",
   "grantedByDeleted": "Granted by a deleted user",
-  "noGrants": "No granted cosmetics yet.",
   "serverItemBadge": "Server",
   "errors": {
     "notOwned": "You don't have this cosmetic.",

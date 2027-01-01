@@ -113,8 +113,6 @@
 /* Keep the left edge aligned with the wider row padding (3 px / 2 px borders). */
 .ui-redesign .msg-mentioned { padding-left:15px; }
 .ui-redesign .msg-official-subtle { padding-left:16px; }
-.ui-redesign .date-divider { padding:6px 18px; }
-.ui-redesign .date-divider span { font-size:12px;text-transform:none;letter-spacing:0;color:var(--t2); }
 .ui-redesign .msg-reaction-btn { border-radius:8px; }
 
 /* Composer: same box, send button carries the accent. */
@@ -535,7 +533,7 @@
 .ui-redesign .now-playing-mini--strip .now-playing-mini-toggle { width:44px;height:44px; }
 /* These buttons point at --accent, --color-accent and --brand-primary, which no theme defines, so their
    background was transparent and their white text vanished on light themes. The redesign gives them the accent. */
-.ui-redesign .dm-request-accept,.ui-redesign .sb-upload-btn,.ui-redesign .sb-submit-btn,.ui-redesign .metrics-period-btn.active,.ui-redesign .new-conversation-mode button.active { background:var(--primary);border-color:var(--primary);color:var(--on-primary); }
+.ui-redesign .dm-request-accept,.ui-redesign .sb-submit-btn,.ui-redesign .metrics-period-btn.active,.ui-redesign .new-conversation-mode button.active { background:var(--primary);border-color:var(--primary);color:var(--on-primary); }
 .ui-redesign .mention-nav-fab { background:var(--primary);color:var(--on-primary); }
 .ui-redesign .mention-nav-fab:hover { background:var(--primary-h); }
 /* Phone voice card above the tab bar (draft: "Ses bağlı" + room, mic, leave). */

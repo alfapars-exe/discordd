@@ -104,10 +104,6 @@ export async function unmuteServer(serverId: string) {
   });
 }
 
-export async function getMutedServers() {
-  return apiClient<string[]>("/servers/mutes");
-}
-
 /** Uploads server icon — multipart/form-data. */
 export async function uploadServerIcon(serverId: string, file: File) {
   const formData = new FormData();

@@ -18,7 +18,6 @@ export const setGroupDMMuted = (groupId:string,muted:boolean,context:GroupDMMemb
 
 export const listGroupDMs = (scope?:GroupDMRequestScope) => apiClient<{ group_dms: GroupDM[] }>("/group-dms",scope);
 export const createGroupDM = (name: string, userIds: string[],scope?:GroupDMRequestScope) => apiClient<GroupDM>("/group-dms", { method: "POST", body: { name, user_ids: userIds },...scope });
-export const updateGroupDM = (groupId: string, name: string, iconUrl: string | null) => apiClient<GroupDM>(`/group-dms/${groupId}`, { method: "PATCH", body: { name, icon_url: iconUrl } });
 export const addGroupDMMember = (groupId: string, userId: string, context:GroupDMMembershipRequestScope={}) => {const request=membershipScope(context);return apiClient<GroupDM>(`/group-dms/${encodeURIComponent(groupId)}/members${request.query}`, { ...request.options,method: "POST", body: { user_id: userId } });};
 export const removeGroupDMMember = (groupId: string, userId: string, context:GroupDMMembershipRequestScope={}) => {const request=membershipScope(context);return apiClient<GroupDM>(`/group-dms/${encodeURIComponent(groupId)}/members/${encodeURIComponent(userId)}${request.query}`, { ...request.options,method: "DELETE" });};
 export const leaveGroupDM = (groupId: string, context:GroupDMMembershipRequestScope={}) => {const request=membershipScope(context);return apiClient<void>(`/group-dms/${encodeURIComponent(groupId)}/leave${request.query}`, { ...request.options,method: "POST" });};

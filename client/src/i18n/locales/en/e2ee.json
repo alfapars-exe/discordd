@@ -3,13 +3,7 @@
   "description": "End-to-end encryption protects your messages so that only you and the recipient can read them.",
 
   "setupTitle": "Set Up Encryption",
-  "setupDescription": "This device needs to be set up for end-to-end encryption. You can generate new keys or restore from a recovery password.",
-  "setupDescriptionHasBackup": "A backup of your encryption keys was found. Restore with your recovery password to access your previous messages.",
-  "generateNewKeys": "Generate New Keys",
-  "generateNewKeysWarning": "This will create new encryption keys. You will not be able to read your previous encrypted messages.",
-  "generateNewKeysConfirm": "I understand, generate new keys",
   "restoreFromRecovery": "Restore from Recovery Password",
-  "generatingKeys": "Generating encryption keys...",
 
   "recoveryPasswordTitle": "Recovery Password",
   "recoveryPasswordDescription": "Set a recovery password to back up your encryption keys. If you lose access to all your devices, you can restore your keys with this password.",
@@ -18,9 +12,7 @@
   "recoveryPasswordSet": "Recovery password set successfully",
   "recoveryPasswordMismatch": "Passwords do not match",
   "recoveryPasswordRequired": "Recovery password is required",
-  "recoveryPasswordSaved": "Recovery password backup saved",
   "recoveryPasswordSaveError": "Failed to save recovery password",
-  "recoveryPasswordNotSet": "Not set",
   "recoveryPasswordTooShort": "Recovery password must be at least {{min}} characters.",
   "recoveryPasswordTooLong": "Recovery password must be at most {{max}} characters.",
   "recoveryPasswordTooFewDistinct": "Recovery password uses too few different characters.",
@@ -44,7 +36,6 @@
   "restoring": "Restoring...",
   "restoreSuccess": "Keys restored successfully",
   "restoreInvalidPassword": "Invalid recovery password. Please try again.",
-  "restoreNoBackup": "No backup found on server",
 
   "legacyRecoveryTitle": "Recover legacy encryption keys",
   "legacyRecoveryDescription": "This device found a legacy local key archive. Choose whether to import it into this account's isolated key store or start with fresh keys.",
@@ -74,7 +65,6 @@
   "thisDevice": "This device",
   "lastSeen": "Last seen {{time}}",
   "removeDevice": "Remove Device",
-  "removeDeviceConfirm": "Are you sure you want to remove this device? It will no longer be able to decrypt messages.",
   "noDevices": "No other devices registered",
 
   "keyFingerprint": "Key Fingerprint",
@@ -86,20 +76,16 @@
   "encryptionFailed": "Failed to encrypt message",
   "rosterSuppressed": "Message not sent: the server listed no recipients for this channel even though other members can read it. Your message would have been unreadable.",
   "encryptedMessage": "Encrypted message",
-  "e2eeIndicator": "End-to-end encrypted",
 
   "initError": "Failed to initialize encryption",
-  "retryInit": "Retry",
 
   "decryptingFile": "Decrypting file...",
   "fileDecryptFailed": "Failed to decrypt file",
   "clientSearchNote": "Searching locally (E2EE)",
 
-  "voiceE2eeEnabled": "Room audio is encrypted with a server-managed key; this does not hide calls from the server.",
   "voiceE2eeError": "Voice encryption error",
   "encryptionActive": "Encryption is active",
   "encryptionNotSetup": "Encryption not set up",
-  "fingerprintLabel": "Your key fingerprint",
   "fingerprintCopied": "Fingerprint copied to clipboard",
   "fingerprintCopyFailed": "Failed to copy fingerprint",
   "removeDeviceSuccess": "Device removed successfully",
@@ -107,7 +93,6 @@
   "noRecoveryWarning": "No recovery password set. If you lose access to all devices, you will not be able to recover your encryption keys.",
   "setupRequired": "Set up encryption to start sending encrypted messages.",
   "setupBackToChoice": "Back",
-  "recipientNoKeys": "This user hasn't set up encryption yet. They need to log in first.",
 
   "enableE2EE": "Enable End-to-End Encryption",
   "disableE2EE": "Disable End-to-End Encryption",
@@ -120,8 +105,6 @@
   "enableE2EEConfirmServer": "All new messages in this server will be encrypted end-to-end. Only members with encryption keys set up will be able to read them. Members without keys will see encrypted messages they cannot decrypt.",
   "disableE2EEConfirmServer": "New messages will no longer be encrypted. Previously encrypted messages will remain encrypted but new messages will be sent as plain text. This affects all channels in this server.",
 
-  "mandatoryRecoveryDescription": "Your encryption keys have been generated. Set a recovery password to protect them. If you lose access to all your devices, this password will be the only way to recover your encrypted messages.",
-  "mandatoryRecoveryHint": "You can change this password anytime from Settings > Encryption.",
 
   "recipientNoKeysBanner": "This user hasn't set up encryption yet. Messages will be sent unencrypted until they set up their encryption keys.",
 

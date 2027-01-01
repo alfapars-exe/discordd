@@ -116,13 +116,6 @@ export function downloadKeyBackup() {
   return apiClient<KeyBackupResponse | null>("/e2ee/key-backup");
 }
 
-/** Delete key backup. DELETE /api/e2ee/key-backup */
-export function deleteKeyBackup() {
-  return apiClient<null>("/e2ee/key-backup", {
-    method: "DELETE",
-  });
-}
-
 // ──────────────────────────────────
 // Group Sessions (Server-scoped)
 // ──────────────────────────────────

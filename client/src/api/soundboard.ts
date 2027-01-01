@@ -30,17 +30,6 @@ export async function createSound(
   });
 }
 
-export async function updateSound(
-  serverId: string,
-  soundId: string,
-  data: { name?: string; emoji?: string | null }
-) {
-  return apiClient<SoundboardSound>(
-    `/servers/${serverId}/soundboard/sounds/${soundId}`,
-    { method: "PATCH", body: data }
-  );
-}
-
 export async function deleteSound(serverId: string, soundId: string, isCurrent?: () => boolean) {
   return apiClient<void>(
     `/servers/${serverId}/soundboard/sounds/${soundId}`,

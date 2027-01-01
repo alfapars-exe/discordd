@@ -57,16 +57,8 @@ negative_metric -5.5
 	}
 
 	// Label filters
-	if val := m.Float64WithLabel("http_requests_total", "code", "400"); val != 3 {
-		t.Errorf("Float64WithLabel code=400 = %v, want 3", val)
-	}
-
 	if val := m.Uint64WithLabel("http_requests_total", "method", "get"); val != 2000 {
 		t.Errorf("Uint64WithLabel method=get = %v, want 2000", val)
-	}
-
-	if val := m.Float64WithLabel("http_requests_total", "code", "500"); val != 0 {
-		t.Errorf("Float64WithLabel code=500 = %v, want 0", val)
 	}
 }
 

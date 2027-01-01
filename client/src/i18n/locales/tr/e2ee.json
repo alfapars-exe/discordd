@@ -3,13 +3,7 @@
   "description": "Uçtan uca şifreleme, mesajlarınızı korur. Sadece siz ve alıcı okuyabilir.",
 
   "setupTitle": "Şifreleme Kurulumu",
-  "setupDescription": "Bu cihazın uçtan uca şifreleme için kurulması gerekiyor. Yeni anahtarlar oluşturabilir veya kurtarma parolasıyla geri yükleyebilirsiniz.",
-  "setupDescriptionHasBackup": "Şifreleme anahtarlarınızın bir yedeği bulundu. Önceki mesajlarınıza erişmek için kurtarma parolanızla geri yükleyin.",
-  "generateNewKeys": "Yeni Anahtarlar Oluştur",
-  "generateNewKeysWarning": "Bu işlem yeni şifreleme anahtarları oluşturur. Önceki şifreli mesajlarınızı okuyamayacaksınız.",
-  "generateNewKeysConfirm": "Anlıyorum, yeni anahtarlar oluştur",
   "restoreFromRecovery": "Kurtarma Parolasıyla Geri Yükle",
-  "generatingKeys": "Şifreleme anahtarları oluşturuluyor...",
 
   "recoveryPasswordTitle": "Kurtarma Parolası",
   "recoveryPasswordDescription": "Şifreleme anahtarlarınızı yedeklemek için kurtarma parolası belirleyin. Tüm cihazlarınıza erişiminizi kaybederseniz bu parola ile anahtarlarınızı geri yükleyebilirsiniz.",
@@ -18,9 +12,7 @@
   "recoveryPasswordSet": "Kurtarma parolası başarıyla ayarlandı",
   "recoveryPasswordMismatch": "Parolalar eşleşmiyor",
   "recoveryPasswordRequired": "Kurtarma parolası gerekli",
-  "recoveryPasswordSaved": "Kurtarma parolası yedeği kaydedildi",
   "recoveryPasswordSaveError": "Kurtarma parolası kaydedilemedi",
-  "recoveryPasswordNotSet": "Ayarlanmadı",
   "recoveryPasswordTooShort": "Kurtarma parolası en az {{min}} karakter olmalı.",
   "recoveryPasswordTooLong": "Kurtarma parolası en fazla {{max}} karakter olabilir.",
   "recoveryPasswordTooFewDistinct": "Kurtarma parolasında çok az sayıda farklı karakter var.",
@@ -44,7 +36,6 @@
   "restoring": "Geri yükleniyor...",
   "restoreSuccess": "Anahtarlar başarıyla geri yüklendi",
   "restoreInvalidPassword": "Geçersiz kurtarma parolası. Lütfen tekrar deneyin.",
-  "restoreNoBackup": "Sunucuda yedek bulunamadı",
 
   "legacyRecoveryTitle": "Eski şifreleme anahtarlarını kurtar",
   "legacyRecoveryDescription": "Bu cihazda eski bir yerel anahtar arşivi bulundu. Bu hesabın yalıtılmış anahtar deposuna aktarmayı veya yeni anahtarlarla başlamayı seçin.",
@@ -74,7 +65,6 @@
   "thisDevice": "Bu cihaz",
   "lastSeen": "Son görülme: {{time}}",
   "removeDevice": "Cihazı Kaldır",
-  "removeDeviceConfirm": "Bu cihazı kaldırmak istediğinizden emin misiniz? Artık mesajları çözemeyecek.",
   "noDevices": "Kayıtlı başka cihaz yok",
 
   "keyFingerprint": "Anahtar Parmak İzi",
@@ -86,20 +76,16 @@
   "encryptionFailed": "Mesaj şifrelenemedi",
   "rosterSuppressed": "Mesaj gönderilmedi: bu kanalı okuyabilen başka üyeler olmasına rağmen sunucu hiç alıcı bildirmedi. Mesajınız kimse tarafından okunamayacaktı.",
   "encryptedMessage": "Şifreli mesaj",
-  "e2eeIndicator": "Uçtan uca şifreli",
 
   "initError": "Şifreleme başlatılamadı",
-  "retryInit": "Tekrar Dene",
 
   "decryptingFile": "Dosya çözülüyor...",
   "fileDecryptFailed": "Dosya çözülemedi",
   "clientSearchNote": "Yerel arama (E2EE)",
 
-  "voiceE2eeEnabled": "Oda sesi sunucunun yönettiği anahtarla şifrelenir; sunucuya karşı gizlilik sağlamaz.",
   "voiceE2eeError": "Ses şifreleme hatası",
   "encryptionActive": "Şifreleme aktif",
   "encryptionNotSetup": "Şifreleme kurulmadı",
-  "fingerprintLabel": "Anahtar parmak iziniz",
   "fingerprintCopied": "Parmak izi panoya kopyalandı",
   "fingerprintCopyFailed": "Parmak izi kopyalanamadı",
   "removeDeviceSuccess": "Cihaz başarıyla kaldırıldı",
@@ -107,7 +93,6 @@
   "noRecoveryWarning": "Kurtarma parolası belirlenmedi. Tüm cihazlarınıza erişiminizi kaybederseniz şifreleme anahtarlarınızı kurtaramazsınız.",
   "setupRequired": "Şifreli mesaj göndermek için şifreleme kurulumunu tamamlayın.",
   "setupBackToChoice": "Geri",
-  "recipientNoKeys": "Bu kullanıcı henüz şifreleme kurulumunu yapmamış. Önce giriş yapması gerekiyor.",
 
   "enableE2EE": "Uçtan Uca Şifrelemeyi Aç",
   "disableE2EE": "Uçtan Uca Şifrelemeyi Kapat",
@@ -120,8 +105,6 @@
   "enableE2EEConfirmServer": "Bu sunucudaki tüm yeni mesajlar uçtan uca şifrelenecek. Sadece şifreleme anahtarları kurulu olan üyeler mesajları okuyabilecek. Anahtarı olmayan üyeler şifreli mesajları çözemeyecek.",
   "disableE2EEConfirmServer": "Yeni mesajlar artık şifrelenmeyecek. Daha önce şifrelenmiş mesajlar şifreli kalır ancak yeni mesajlar düz metin olarak gönderilir. Bu sunucudaki tüm kanalları etkiler.",
 
-  "mandatoryRecoveryDescription": "Şifreleme anahtarlarınız oluşturuldu. Onları korumak için bir kurtarma parolası belirleyin. Tüm cihazlarınıza erişiminizi kaybederseniz, şifreli mesajlarınızı kurtarmanın tek yolu bu parola olacaktır.",
-  "mandatoryRecoveryHint": "Bu parolayı istediğiniz zaman Ayarlar > Şifreleme bölümünden değiştirebilirsiniz.",
 
   "recipientNoKeysBanner": "Bu kullanıcı henüz şifreleme kurulumu yapmamış. Şifreleme anahtarlarını kurana kadar mesajlar şifrelenmeden gönderilecek.",
 

@@ -6,10 +6,7 @@ P2P arama oturumu ve bağımsız mikrofon testi bu fabrikayı kullanır.
 Görüşme sırasında mikrofon testi kayıtlı görüşme hattının işlenmiş track'ini
 dinler; aynı sesi tekrar temizlemez.
 
-Eski `RNNoiseProcessor`, `DtlnProcessor`, `SpeexProcessor` ve
-`VadGateProcessor` dosyaları bu akışlardan çağrılmaz. Yeni entegrasyonlar
-`createMicrophonePipeline` kullanmalıdır; eski DTLN sınıfındaki
-ScriptProcessor yolu yeni canlı işleme hattının parçası değildir.
+Yeni entegrasyonlar `createMicrophonePipeline` kullanmalıdır.
 
 ```text
 Kaynak mikrofon track'i
@@ -40,7 +37,7 @@ azaltması kapalıdır. Mikrofon kazancı müzikte de kullanılabilir.
 - **WebRTC:** tarayıcının kaynak track üzerindeki gürültü azaltması.
 - **Kapalı:** model kullanılmaz; hassasiyet 100 değilse enerji kapısı çalışır.
 
-Krisp arayüzden gizlidir. Kod, paket ve eski değerlerin okunması korunur;
+Krisp desteklenmez; kodu ve paketi kaldırıldı. Eski değerler okunmaya devam eder:
 eski Krisp tercihleri yerel kayıt ve hesap senkronizasyonunda RNNoise'a
 dönüştürülür. Diğer tercihler korunur.
 

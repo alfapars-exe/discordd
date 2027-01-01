@@ -68,10 +68,6 @@ export async function reorderChannels(serverId: string, items: { id: string; pos
 
 // ─── Category API ───
 
-export async function getCategories(serverId: string) {
-  return apiClient<Category[]>(`/servers/${serverId}/categories`);
-}
-
 export async function createCategory(serverId: string, data: { name: string }) {
   return apiClient<Category>(`/servers/${serverId}/categories`, {
     method: "POST",
@@ -112,8 +108,4 @@ export async function unmuteChannel(serverId: string, channelId: string) {
   return apiClient<{ message: string }>(`/servers/${serverId}/channels/${channelId}/mute`, {
     method: "DELETE",
   });
-}
-
-export async function getMutedChannels() {
-  return apiClient<string[]>("/channels/mutes");
 }

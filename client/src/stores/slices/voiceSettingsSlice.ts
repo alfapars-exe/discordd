@@ -42,7 +42,7 @@ const OVERLAY_GAME_MODE_MIGRATION_KEY = "mqvi_voice_settings_v3_overlayGameMode"
  * of these values get quietly migrated to "rnnoise" on load:
  *  - "dpdfnet" (v2.11.81): was an alias for "deepfilter" with a different
  *    label — UI lie, removed alongside DTLN/DeepFilter real-engine wiring.
- *  - "krisp": paid integration retained internally, removed from the picker.
+ *  - "krisp": paid integration, removed; stored values move to RNNoise.
  */
 const REMOVED_ENGINES = new Set<string>(["dpdfnet", "krisp"]);
 

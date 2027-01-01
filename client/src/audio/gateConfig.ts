@@ -1,11 +1,8 @@
 /**
  * gateConfig — shared VAD-gate configuration helpers.
  *
- * Both RNNoiseProcessor (RNNoise + gate pipeline) and VadGateProcessor
- * (gate-only, no denoiser) feed the same `vad-gate-processor` worklet
- * with the same level + sensitivity → threshold curve. Centralising
- * the mapping + the postMessage shape here means a future tweak to the
- * curve only needs one edit.
+ * The microphone pipeline feeds the `vad-gate-processor` worklet through
+ * these mappings, so the curve and the message shape live in one place.
  */
 
 import type { NoiseSuppressionLevel } from "../stores/slices/voiceSettingsSlice";

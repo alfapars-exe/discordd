@@ -85,14 +85,3 @@ export type Ban = {
    *  the moderator picked a duration via the temp-ban dialog. */
   expires_at?: string;
 };
-
-/** Active moderator-imposed timeout on a member. Server enforces — this
- *  type only mirrors what the WS event delivers and what the member list
- *  needs to draw the clock badge. */
-export type MemberTimeout = {
-  server_id: string;
-  user_id: string;
-  expires_at: string;
-  applied_by?: string;
-  reason?: string;
-};

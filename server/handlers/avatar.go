@@ -359,7 +359,7 @@ func (h *AvatarHandler) processUpload(w http.ResponseWriter, r *http.Request, ki
 	// Content-Type header is attacker-controlled and was never actually
 	// validated against the file bytes. The image pipeline below is the only
 	// gate — the binary links exactly one decoder set (jpeg/png/gif/webp;
-	// see image_resize.go's imports and pkg/thumbnail's matching set), so a
+	// see image_resize.go's imports), so a
 	// successful full decode IS proof of allowlist membership, and it comes
 	// from the real bytes instead of a 512-byte sniff.
 	//

@@ -22,8 +22,8 @@ const ACCEPTED = new Set([
   "MIT", "MIT-0", "Apache-2.0", "ISC", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "Zlib", "Unicode-3.0",
   "Unlicense", "CC0-1.0", "MPL-2.0", "BSL-1.0",
 ]);
-/** Part of the client for years, under terms of its maker and not a free licence. */
-const TERMS = { "@livekit/krisp-noise-filter": "https://livekit.io/legal/terms-of-service" };
+/** Parts that come under terms of their maker and not a free licence: name to address. */
+const TERMS = {};
 
 /** Parts whose text comes in under another title. */
 const COVERED = {
