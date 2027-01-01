@@ -77,14 +77,21 @@ function VoiceDestination({ channel, serverId, onJoinVoice, sendTyping }: {
       <span className="ch-name">{channel.name}</span>
       {canToggleText && <button
         type="button"
-        className="btn-secondary"
+        className="voice-chat-toggle"
         aria-label={t(showingText ? "voiceRoomView" : "voiceTextView")}
         aria-pressed={showingText}
         title={t(showingText ? "voiceRoomView" : "voiceTextView")}
         onClick={() => {
           if (canToggleText && isCurrentScope()) setShowText((value) => !value);
         }}
-      >{t(showingText ? "voiceRoomView" : "voiceTextView")}</button>}
+      >
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          {showingText
+            ? <path d="M4 14v-2a8 8 0 0 1 16 0v2M4 13h4v7H6a2 2 0 0 1-2-2zm16 0h-4v7h2a2 2 0 0 0 2-2z" />
+            : <path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2zm2 5h10M7 13h6" />}
+        </svg>
+        {t(showingText ? "voiceRoomView" : "voiceTextView")}
+      </button>}
     </div>
     {showingText ? <ChatArea channelId={channel.id} channel={channel} serverId={serverId} sendTyping={sendTyping} /> :
       connectedHere ? <VoiceRoom /> : <div className="shell-empty">

@@ -68,6 +68,18 @@ function harness() {
 beforeEach(() => { publishAuthOwnerChange("mic-owner");publishAuthGenerationChange(1);vi.clearAllMocks(); mock.processors = [];mock.sources=[];mock.storeListeners.clear();useMicrophoneCaptureViewStore.setState({failedCall:null,privateFailure:null,view:null}); });
 
 describe("live microphone publication ownership", () => {
+  it("ignores an ended event from the microphone being retired during a device switch", async () => {
+    const h = harness();
+    await h.controller.setEnabled(true);
+    h.participant.unpublishTrack.mockImplementationOnce(async () => {
+      mock.sources[0].dispatchEvent(new Event("ended"));
+    });
+    h.state.inputDevice = "second-microphone";
+    await h.controller.refresh();
+    expect(h.controller.getStatus().phase).toBe("ready");
+    expect(h.tracks[1].unmute).toHaveBeenCalledOnce();
+    await releaseLiveMicrophone(h.sdkParticipant);
+  });
   it("does not publish before the selected processor is ready", async () => {
     const h = harness();
     const ready = deferred();

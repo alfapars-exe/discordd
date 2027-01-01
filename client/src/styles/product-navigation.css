@@ -42,6 +42,23 @@
 .channel-bar .ch-search-trigger { width:auto;min-width:32px;gap:8px;padding:0 10px; }
 .ch-search-trigger span { font-size:13px; }
 .channel-bar { min-height:48px; }
+.voice-chat-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid color-mix(in srgb, var(--primary) 55%, var(--b1));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--primary) 16%, var(--bg-2));
+  color: var(--t0);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.voice-chat-toggle:hover { background: color-mix(in srgb, var(--primary) 28%, var(--bg-2)); }
+.voice-chat-toggle:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .channel-bar .ch-actions button { min-height:32px; }
 @media (min-width:769px) {
   .settings-overlay { justify-content:center;padding:clamp(16px,4vh,48px) 24px;gap:0; }

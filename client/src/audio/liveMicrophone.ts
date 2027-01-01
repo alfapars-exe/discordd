@@ -117,6 +117,9 @@ class LiveMicrophone {
           if (!candidateCurrent()) return;
           const old = this.track ?? this.participant.getTrackPublication(Track.Source.Microphone)?.track;
           if (old) {
+            // Unpublishing retires this source. Only the candidate can fail the handover now.
+            this.removeSourceListener?.();
+            this.removeSourceListener = undefined;
             await this.participant.unpublishTrack(old, true);
             await this.processor?.destroy();
             this.track = undefined;

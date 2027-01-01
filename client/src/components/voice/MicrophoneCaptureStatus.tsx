@@ -14,5 +14,9 @@ export default function MicrophoneCaptureStatus({participant}:{participant:Local
  useLayoutEffect(()=>{if(binding.auth.ownerId&&binding.channelId&&useVoiceStore.getState().currentVoiceChannelId===binding.channelId)bindMicrophoneCaptureView({nonce:binding.nonce,owner:binding.auth.ownerId,generation:binding.auth.generation,channelId:binding.channelId,joinGeneration:binding.joinGeneration,failed:status.phase==="failed"});},[binding,status.phase]);
  if(status.phase!=="failed")return null;
  const retry=(useDefault:boolean)=>{if(!isMicrophoneCaptureViewCurrent(binding.nonce)||!controller.canRecover())return;const voice=useVoiceStore.getState();if(useDefault)voice.setInputDevice("");const current=useVoiceStore.getState();void controller.retry(current.inputMode!=="push_to_talk"&&!current.isMuted&&!current.isServerMuted&&!current.isDeafened&&!current.isServerDeafened).catch(()=>{});};
- return <div role="alert"><p>{t("microphoneCaptureStopped")}</p><button type="button" onClick={()=>retry(false)}>{t("microphoneCaptureRetry")}</button><button type="button" onClick={()=>retry(true)}>{t("microphoneUseDefault")}</button></div>;
+ return <div role="alert">
+   <p>{t(status.reason === "source_ended" ? "microphoneSourceEnded" : "microphoneUnavailable")}</p>
+   <button type="button" onClick={()=>retry(false)}>{t("microphoneCaptureRetry")}</button>
+   <button type="button" onClick={()=>retry(true)}>{t("microphoneUseDefault")}</button>
+ </div>;
 }
