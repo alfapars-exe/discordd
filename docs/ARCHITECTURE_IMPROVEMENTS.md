@@ -1,8 +1,8 @@
 # Mimari iyileştirme kararları
 
-26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
+26 Ekim uygulama kanıtı: ilk grup yerelde doğrulandı. Güncel sonuçlar ve kalan kabul sınırları [görev izleme tablosunda](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) ve [manifestli raporda](../implementation/verification/refactoring-implementation-2026-10-26.json) izlenir. Bu belge tüm görevlerin tamamlandığını göstermez.
 
-Tarih: 25 Ekim 2026. Kaynak: `313acf8e` HEAD'i ve inceleme sırasında değişen yerel çalışma ağacı. Bu belge uygulanmış mimari değişiklik bildirimi değil, [RF görevleri](REFACTORING_TASKS.md) için uygulanabilir karar kaydıdır. 26 Ekim kullanıcı talebiyle aşağıdaki kararların ilk bölümü uygulanmaya başladı; görev bazlı durum REFACTORING_TASKS.md içindedir. Yerel uygulama/test değişiklikleri ile üretim kabulü ayrı izlenir.
+Tarih: 25 Ekim 2026. Kaynak: `313acf8e` HEAD'i ve inceleme sırasında değişen yerel çalışma ağacı. Bu belge uygulanmış mimari değişiklik bildirimi değil, [RF görevleri](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md) için uygulanabilir karar kaydıdır. 26 Ekim kullanıcı talebiyle aşağıdaki kararların ilk bölümü uygulanmaya başladı; görev bazlı durum REFACTORING_TASKS.md içindedir. Yerel uygulama/test değişiklikleri ile üretim kabulü ayrı izlenir.
 
 ## 1. Korunacak mimari ve değişim sınırı
 
@@ -161,4 +161,4 @@ Uygulama küçük paralel PR'larla yapılır; aynı ownership alanına iki refac
 
 Migration ve dış protokol değişikliği olmadan yapılan refactor için önceki artifact'a dönme temel rollback'tir. Veri veya client storage değişmişse eski artifact'ın uyumluluğu ayrıca test edilir. Yeni cache/index/worker tuning ancak önce/sonra ölçüm ve geri alma planı ile tamamlanır. Her PR somut davranış/okunabilirlik/test edilebilirlik kazanımını, kanıtını ve kalan kabul sınırını açıklar.
 
-Kaynak bulgular [TECHNICAL_DEBT.md](TECHNICAL_DEBT.md), uygulanabilir iş matrisi [REFACTORING_TASKS.md](REFACTORING_TASKS.md), senaryolar ve coverage politikası [TEST_STRATEGY.md](TEST_STRATEGY.md), kod standardı [CODE_QUALITY_STANDARDS.md](CODE_QUALITY_STANDARDS.md) ile birlikte okunmalıdır.
+Kaynak bulgular [TECHNICAL_DEBT.md](TECHNICAL_DEBT.md), uygulanabilir iş matrisi [REFACTORING_TASKS.md](https://github.com/alfapars-exe/discordd/blob/3da97b9d4357b65e78cdfa0ce03dcecfe7a4299c/docs/REFACTORING_TASKS.md), senaryolar ve coverage politikası [TEST_STRATEGY.md](TEST_STRATEGY.md), kod standardı [CODE_QUALITY_STANDARDS.md](CODE_QUALITY_STANDARDS.md) ile birlikte okunmalıdır.
